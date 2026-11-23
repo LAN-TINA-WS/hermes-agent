@@ -491,6 +491,10 @@ class TestStdinHelpers:
         proc.stdin.close.assert_called_once()
         assert result["status"] == "ok"
 
+    @pytest.mark.skipif(
+        sys.platform == "win32",
+        reason="ConPTY/winpty sendeof sends Ctrl-D (\\x04) which Windows console stdin does not treat as EOF",
+    )
     def test_close_stdin_allows_eof_driven_process_to_finish(self, registry, tmp_path):
         """PTY mode: writing data + sending EOF lets an EOF-driven child finish.
 
@@ -645,6 +649,7 @@ class TestSpawnEnvSanitization:
         with patch.dict(os.environ, {
             "PATH": "/usr/bin:/bin",
             "HOME": "/home/user",
+            "USERPROFILE": "/home/user",
             "USER": "tester",
             "TELEGRAM_BOT_TOKEN": "bot-secret",
             "FIRECRAWL_API_KEY": "fc-secret",
@@ -765,7 +770,7 @@ class TestPopenLeakOnSetupFailure:
         with patch("tools.process_registry._find_shell", return_value="/bin/bash"), \
              patch("subprocess.Popen", return_value=proc), \
              patch("threading.Thread", side_effect=boom), \
-             patch("os.getpgid", side_effect=ProcessLookupError), \
+             patch("os.getpgid", side_effect=ProcessLookupError, create=True), \
              patch.object(registry, "_write_checkpoint"):
             with pytest.raises(RuntimeError, match="Thread creation failed"):
                 registry.spawn_local("echo hello", cwd="/tmp")
@@ -941,7 +946,8 @@ class TestKillProcess:
             # touches ``os.kill`` directly. Mock both seams.  Disable the
             # SIGKILL-escalation step (grace=0) so it doesn't call
             # ``psutil.wait_procs`` on the FakeProcess.
-            with patch("gateway.status._pid_exists", return_value=True), \
+            with patch("tools.process_registry._IS_WINDOWS", False), \
+                 patch("gateway.status._pid_exists", return_value=True), \
                  patch.object(ProcessRegistry, "_daemon_term_grace_seconds",
                               staticmethod(lambda: 0.0)), \
                  patch.object(_psutil, "Process", side_effect=lambda pid: FakeProcess(pid)):
@@ -949,6 +955,28 @@ class TestKillProcess:
 
             assert result["status"] == "killed"
             assert ("terminate", 424242) in terminate_calls
+        finally:
+            registry._running.pop(s.id, None)
+
+    def test_kill_detached_session_windows_uses_taskkill(self, registry):
+        s = _make_session(sid="proc_detached_win")
+        s.pid = 424243
+        s.detached = True
+        registry._running[s.id] = s
+        captured = {}
+
+        def fake_run(args, **kwargs):
+            captured["args"] = args
+            return MagicMock(returncode=0, stdout="", stderr="")
+
+        try:
+            with patch("tools.process_registry._IS_WINDOWS", True), \
+                 patch("gateway.status._pid_exists", return_value=True), \
+                 patch("tools.process_registry.subprocess.run", side_effect=fake_run):
+                result = registry.kill_process(s.id)
+            assert result["status"] == "killed"
+            assert captured["args"][:3] == ["taskkill", "/PID", "424243"]
+            assert "/T" in captured["args"] and "/F" in captured["args"]
         finally:
             registry._running.pop(s.id, None)
 
@@ -1533,4 +1561,239 @@ class TestReaderLoopOrphanedPipe:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+
+# =========================================================================
+# T3-P1-6 regression tests: kill_process race, winpty tree kill, Windows pipe peek
+# =========================================================================
+
+
+class TestKillProcessPreMarkingAndWindowsPty:
+    def test_kill_process_marks_consumed_and_killed_before_terminate_runs(
+        self, registry, monkeypatch
+    ):
+        s = _make_session(sid="proc_premark")
+        s.notify_on_complete = True
+        proc = MagicMock()
+        proc.pid = 99901
+        proc.returncode = 0
+        proc.stdout = None
+        s.process = proc
+        registry._running[s.id] = s
+
+        observed = {}
+
+        def _fake_terminate(pid, expected_start=None):
+            observed["consumed_during_terminate"] = registry.is_completion_consumed(s.id)
+            observed["reason_during_terminate"] = s.completion_reason
+            observed["source_during_terminate"] = s.termination_source
+            observed["exit_code_during_terminate"] = s.exit_code
+            # Simulate a concurrent reader thread finishing and calling _move_to_finished
+            # while termination is still in flight.
+            with s._lock:
+                s.exited = True
+                if s.completion_reason != "killed":
+                    s.exit_code = 0
+                    s.completion_reason = "exited"
+            registry._move_to_finished(s)
+
+        monkeypatch.setattr(registry, "_terminate_host_pid", _fake_terminate)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+
+        res = registry.kill_process(
+            s.id, source="gateway_turn_timeout", consume_output=True
+        )
+        assert res["status"] == "killed"
+        assert observed["consumed_during_terminate"] is True
+        assert observed["reason_during_terminate"] == "killed"
+        assert observed["source_during_terminate"] == "gateway_turn_timeout"
+        assert observed["exit_code_during_terminate"] == -15
+        assert registry.completion_queue.empty()
+
+    def test_kill_process_rollback_when_terminate_raises(self, registry):
+        s = _make_session(sid="proc_rollback")
+        s.env_ref = MagicMock()
+        s.env_ref.execute.side_effect = RuntimeError("boom")
+        s.pid = 777
+        s.completion_reason = "exited"
+        s.termination_source = None
+        s.exit_code = None
+        registry._running[s.id] = s
+
+        res = registry.kill_process(s.id, source="process.kill", consume_output=True)
+        assert res["status"] == "error"
+        assert "boom" in res["error"]
+        assert registry.is_completion_consumed(s.id) is False
+        assert s.completion_reason == "exited"
+        assert s.termination_source is None
+        assert s.exit_code is None
+
+    def test_kill_all_consume_output_false_preserves_killed_completion_event(
+        self, registry, monkeypatch
+    ):
+        s = _make_session(sid="proc_kill_all", task_id="task_ka")
+        s.notify_on_complete = True
+        s.process = MagicMock()
+        s.process.pid = 88801
+        registry._running[s.id] = s
+
+        monkeypatch.setattr(registry, "_terminate_host_pid", lambda *_a, **_kw: None)
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+
+        killed_count = registry.kill_all("task_ka", consume_output=False)
+        assert killed_count == 1
+        assert registry.is_completion_consumed(s.id) is False
+        evt = registry.completion_queue.get_nowait()
+        assert evt["type"] == "completion"
+        assert evt["session_id"] == s.id
+        assert evt["completion_reason"] == "killed"
+        assert evt["termination_source"] == "kill_all"
+
+    def test_kill_process_windows_pty_uses_terminate_host_pid_and_closes(
+        self, registry, monkeypatch
+    ):
+        from tools import process_registry as pr
+
+        s = _make_session(sid="proc_win_pty")
+        s.pid = 54321
+        s.host_start_time = 123456
+        fake_pty = MagicMock()
+        fake_pty.pid = 54321
+        s._pty = fake_pty
+        registry._running[s.id] = s
+
+        term_calls = []
+        monkeypatch.setattr(pr, "_IS_WINDOWS", True)
+        monkeypatch.setattr(
+            registry,
+            "_terminate_host_pid",
+            lambda pid, expected_start=None: term_calls.append((pid, expected_start)),
+        )
+        monkeypatch.setattr(registry, "_write_checkpoint", lambda: None)
+
+        res = registry.kill_process(s.id)
+        assert res["status"] == "killed"
+        assert term_calls == [(54321, 123456)]
+        fake_pty.terminate.assert_not_called()
+        fake_pty.close.assert_called_once_with(force=False)
+
+
+class TestWindowsReaderLoopPipePeek:
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows PeekNamedPipe test")
+    def test_windows_reader_loop_exits_when_orphan_holds_pipe(self, registry):
+        import re
+
+        script = (
+            "import subprocess, sys; "
+            "child = subprocess.Popen("
+            "[sys.executable, '-c', 'import time; time.sleep(30)'], "
+            "stdout=sys.stdout, stderr=sys.stderr, "
+            "creationflags=subprocess.CREATE_NEW_PROCESS_GROUP); "
+            "print(f'CHILD_PID={child.pid}', flush=True); "
+            "print('win-started', flush=True)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", script],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        s = _make_session(sid="proc_win_orphan_pipe")
+        s.process = proc
+        s.pid = proc.pid
+        s.notify_on_complete = True
+        registry._running[s.id] = s
+
+        done = threading.Event()
+
+        def _run():
+            registry._reader_loop(s)
+            done.set()
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        try:
+            assert done.wait(timeout=5.0), (
+                "_reader_loop blocked on Windows pipe held open by grandchild"
+            )
+            assert s.exited is True
+            assert s.exit_code == 0
+            assert "win-started" in s.output_buffer
+            evt = registry.completion_queue.get_nowait()
+            assert evt["type"] == "completion"
+            assert evt["session_id"] == s.id
+        finally:
+            m = re.search(r"CHILD_PID=(\d+)", s.output_buffer or "")
+            if m:
+                subprocess.run(
+                    ["taskkill", "/PID", m.group(1), "/T", "/F"],
+                    capture_output=True,
+                    stdin=subprocess.DEVNULL,
+                )
+            try:
+                proc.kill()
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+
+    def test_windows_reader_loop_drains_buffered_bytes_and_falls_back_on_non_pipe(
+        self, registry, monkeypatch
+    ):
+        import io
+        from tools import process_registry as pr
+
+        monkeypatch.setattr(pr, "_IS_WINDOWS", True)
+        import msvcrt
+
+        monkeypatch.setattr(msvcrt, "get_osfhandle", lambda fd: 111)
+
+        # Case 1: PeekNamedPipe reports avail=5 bytes, then ERROR_BROKEN_PIPE (109).
+        peek_seq = iter([(True, 5, 0), (True, 5, 0), (False, 0, 109)])
+        monkeypatch.setattr(
+            pr, "_windows_peek_named_pipe", lambda _h: next(peek_seq)
+        )
+
+        class _FakePipeStdout:
+            def __init__(self, data: bytes):
+                self._buf = io.BytesIO(data)
+                self.buffer = self
+
+            def fileno(self):
+                return 3
+
+            def read1(self, n):
+                return self._buf.read(n)
+
+            def close(self):
+                pass
+
+        s1 = _make_session(sid="proc_win_peek_drain")
+        s1.process = MagicMock()
+        s1.process.stdout = _FakePipeStdout(b"hello")
+        s1.process.returncode = 0
+        s1.process.poll.return_value = 0
+        registry._running[s1.id] = s1
+
+        registry._reader_loop(s1)
+        assert s1.output_buffer == "hello"
+        assert s1.exited is True
+        assert s1.exit_code == 0
+
+        # Case 2: ERROR_INVALID_FUNCTION (1) falls back cleanly to raw_read(4096).
+        monkeypatch.setattr(
+            pr, "_windows_peek_named_pipe", lambda _h: (False, 0, 1)
+        )
+        s2 = _make_session(sid="proc_win_peek_fallback")
+        s2.process = MagicMock()
+        s2.process.stdout = _FakePipeStdout(b"file-fallback")
+        s2.process.returncode = 0
+        registry._running[s2.id] = s2
+
+        registry._reader_loop(s2)
+        assert s2.output_buffer == "file-fallback"
+        assert s2.exited is True
+        assert s2.exit_code == 0
+
 

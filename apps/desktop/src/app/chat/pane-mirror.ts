@@ -113,6 +113,7 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
       if (!wanted.has(key)) {
         entry.dispose()
         registered.delete(key)
+        registerPaneCloser(paneId(key))
         removeTreePane(paneId(key))
       }
     }

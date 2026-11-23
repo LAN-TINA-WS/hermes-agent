@@ -403,6 +403,7 @@ _LOCAL_CTX_PROBE_CACHE: Dict[tuple, tuple] = {}
 # all miss. Replaced the previous 80+ entry dict.
 # For provider-specific context lengths, models.dev is the primary source.
 DEFAULT_CONTEXT_LENGTHS = {
+    "claude-opus-5-5": 1_000_000,
     # Anthropic Claude 4.6 (1M context) — bare IDs only to avoid
     # fuzzy-match collisions (e.g. "anthropic/claude-sonnet-4" is a
     # substring of "anthropic/claude-sonnet-4.6").
@@ -433,6 +434,7 @@ DEFAULT_CONTEXT_LENGTHS = {
     "gpt-5.6-luna": 1050000,
     "gpt-5.6-terra": 1050000,
     "gpt-5.6-sol": 1050000,
+    "gpt-6.1-sol": 1050000,          # 2026-09-29, near-Astra
     "gpt-5.5": 1050000,
     "gpt-5.4-nano": 400000,           # 400k (not 1.05M like full 5.4)
     "gpt-5.4-mini": 400000,           # 400k (not 1.05M like full 5.4)
@@ -465,6 +467,15 @@ DEFAULT_CONTEXT_LENGTHS = {
     # https://api-docs.deepseek.com/zh-cn/quick_start/pricing
     "deepseek-v4-pro": 1_000_000,
     "deepseek-v4-flash": 1_000_000,
+    "deepseek-v4.1-flash-uncensored": 1_000_000,   # yeta 平台，2026-11-08 用户确认 1M
+    "deepseek-v4.1-flash": 1_000_000,              # yeta 平台
+    # deepseek-flash: DeepSeek renamed the v4-flash family (API now serves
+    # this id; "deepseek" substring entry below must not catch it at 128K).
+    "deepseek-flash": 1_000_000,
+    # deepseek-v4.1-flash-expires-on-* : expired experiment alias. The API
+    # keeps the name registered but routes it to deepseek-flash (verified
+    # 2026-09-11 by response `model` echo), so it inherits the 1M window.
+    "deepseek-v4.1-flash-expires-on-0910": 1_000_000,
     "deepseek-chat": 1_000_000,
     "deepseek-reasoner": 1_000_000,
     "deepseek": 128000,
@@ -725,6 +736,13 @@ def _infer_provider_from_url(base_url: str) -> Optional[str]:
         return None
     parsed = urlparse(normalized if "://" in normalized else f"https://{normalized}")
     host = parsed.netloc.lower() or parsed.path.lower()
+    host_only = host.split(":", 1)[0]
+    try:
+        from agent.gemini_native_adapter import _is_vertex_host
+        if _is_vertex_host(host_only):
+            return "vertex"
+    except Exception:
+        pass
     for url_part, provider in _URL_TO_PROVIDER.items():
         if url_part in host:
             return provider
@@ -1533,6 +1551,7 @@ def parse_context_limit_from_error(error_msg: str) -> Optional[int]:
     error_lower = error_msg.lower()
     # Pattern: look for numbers near context-related keywords
     patterns = [
+        r'maximum number of tokens allowed\s*[:=(]?\s*(\d{4,})',  # Gemini/Vertex: "exceeds the maximum number of tokens allowed (1048576)"
         r'max_model_len\s*(?:is\s*)?[:=(]?\s*(\d{4,})',  # vLLM: "max_model_len 32768", "=32768", ": 32768", "(32768)", "is 32768"
         r'maximum model length\s*(?:is\s*)?[:=(]?\s*(\d{4,})',  # vLLM alt: "maximum model length 131072", "... is 131072"
         r'(?:max(?:imum)?|limit)\s*(?:context\s*)?(?:length|size|window)?\s*(?:is|of|:)?\s*(\d{4,})',
@@ -1722,6 +1741,7 @@ def is_output_cap_error(error_msg: str) -> bool:
     mentions_output_param = (
         "max_tokens" in error_lower
         or "max_output_tokens" in error_lower
+        or "maxoutputtokens" in error_lower
         or "max_completion_tokens" in error_lower
     )
     if not mentions_output_param:
@@ -2240,6 +2260,7 @@ _CODEX_OAUTH_CONTEXT_FALLBACK: Dict[str, int] = {
     "gpt-5.2-codex": 272_000,
     "gpt-5.4-mini": 272_000,
     "gpt-5.6-sol": 272_000,
+    "gpt-6.1-sol": 872_000,      # 目录 max_context_window；默认 context_window 500K，配置可上探至 max
     "gpt-5.6-terra": 272_000,
     "gpt-5.6-luna": 272_000,
     "gpt-5.5": 272_000,

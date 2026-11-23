@@ -1190,6 +1190,23 @@ export const zhHant = defineLocale({
     restartGateway: '重新啟動閘道',
     gatewayRestartFailed: '閘道重新啟動失敗。',
     updateHermes: '更新 Hermes',
+    vertexRegion: {
+      autoFailover: '自動跨區容災',
+      failoverHeading: '容災策略',
+      failoverOn: '自動容災',
+      failoverPinned: '鎖定目前區域',
+      pinnedShort: '鎖定',
+      placeholder: '搜尋或切換 Vertex 區域…',
+      regionLabels: {
+        'asia-southeast1': '新加坡',
+        eu: '歐洲多區域',
+        'europe-west2': '倫敦',
+        global: '全球路由',
+        us: '美國多區域'
+      },
+      regionsHeading: '區域節點',
+      title: 'Vertex 區域'
+    },
     actionRunning: '執行中',
     actionDone: '完成',
     actionFailed: '失敗',
@@ -2260,6 +2277,7 @@ export const zhHant = defineLocale({
       turnRunning: '執行中',
       contextUsage: '上下文使用量',
       contextUsagePanel: {
+        cacheHit: '快取命中率',
         categories: {
           conversation: '對話',
           mcp: 'MCP',
@@ -2271,10 +2289,13 @@ export const zhHant = defineLocale({
           tool_definitions: '工具定義'
         },
         empty: '尚無上下文資料',
+        lastTurnTps: '上一輪 TPS',
         loading: '正在載入明細…',
+        pendingTurn: '待本輪請求',
         percentFull: percent => `已用 ${percent}%`,
         title: '上下文使用量',
-        tokenSummary: (used, max) => `${used} / ${max} Tokens`
+        tokenSummary: (used, max) => `${used} / ${max} Tokens`,
+        vertexRegion: 'Vertex 區域'
       },
       session: '工作階段',
       yoloOn: 'YOLO 已開啟 — 自動核准危險指令。Shift+點擊可全域切換。',

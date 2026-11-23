@@ -20,6 +20,7 @@ import { FileDiffPanel } from '@/components/chat/diff-lines'
 import { chunkTextLines, useFixedRowWindow } from '@/components/chat/fixed-row-window'
 import { LazyShiki as ShikiHighlighter } from '@/components/chat/shiki-highlighter'
 import { PageLoader } from '@/components/page-loader'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { Tip } from '@/components/ui/tooltip'
 import { translateNow, useI18n } from '@/i18n'
 import {
@@ -32,6 +33,7 @@ import {
 } from '@/lib/desktop-fs'
 import { Check, Pencil, X } from '@/lib/icons'
 import { shikiLanguageForFilename } from '@/lib/markdown-code'
+import { fileUrlToPath } from '@/lib/path-url'
 import { cn } from '@/lib/utils'
 import type { PreviewTarget } from '@/store/preview'
 import { setPreviewDirty } from '@/store/preview-edit'
@@ -173,13 +175,7 @@ function filePathForTarget(target: PreviewTarget) {
     return target.path
   }
 
-  try {
-    const url = new URL(target.url)
-
-    return url.protocol === 'file:' ? decodeURIComponent(url.pathname) : target.url
-  } catch {
-    return target.url
-  }
+  return /^file:/i.test(target.url) ? fileUrlToPath(target.url) : target.url
 }
 
 function formatBytes(bytes: number | undefined) {
@@ -530,10 +526,12 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
 
   // ⌘/Ctrl+L with a line selection drops the same `@line:path:start-end` ref the
   // gutter drag produces — so the keyboard path mirrors dragging the lines into
-  // the composer. Capture-phase + stopPropagation so it beats the terminal's
-  // global ⌘L handler (which would otherwise grab the native text selection).
+  // the composer. Capture-phase + stopImmediatePropagation so it beats the
+  // terminal's global ⌘L handler and stays gated on pane visibility.
+  const paneVisible = usePaneVisible()
+
   useEffect(() => {
-    if (!selection || !filePath) {
+    if (!paneVisible || !selection || !filePath) {
       return
     }
 
@@ -550,7 +548,7 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
       }
 
       event.preventDefault()
-      event.stopPropagation()
+      event.stopImmediatePropagation()
       // Insert into and focus the SAME composer — 'active' — so a tile that owns
       // focus keeps it instead of the ref landing in a tile but main stealing focus.
       requestComposerInsertRefs([ref])
@@ -560,10 +558,10 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
     window.addEventListener('keydown', onKeyDown, { capture: true })
 
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [filePath, selection])
+  }, [filePath, paneVisible, selection])
 
   return (
-    <div className="h-full overflow-auto" onScroll={onScroll} ref={scrollerRef}>
+    <div className="h-full overflow-auto" data-preview-source="" onScroll={onScroll} ref={scrollerRef}>
       <div className="grid min-w-max grid-cols-[auto_minmax(0,1fr)] font-mono text-[0.7rem] leading-relaxed">
         {beforeRows > 0 && <div aria-hidden className="col-span-2" style={{ height: beforeRows * SOURCE_LINE_PX }} />}
         {visibleChunks.map(chunk => (
@@ -619,7 +617,7 @@ export type PreviewViewMode = 'diff' | 'rendered' | 'source'
 export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; target: PreviewTarget }) {
   const { t } = useI18n()
   const [state, setState] = useState<LocalPreviewState>({ loading: true })
-  const [forcePreview, setForcePreview] = useState(false)
+  const [forcedFilePath, setForcedFilePath] = useState<string | null>(null)
   const [pdfError, setPdfError] = useState<string>()
   const [pdfUrl, setPdfUrl] = useState<string>()
   // User-picked view; null = auto (diff when changed, else rendered markdown,
@@ -643,14 +641,25 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
   // hover flag (no state — only the keydown handler reads it).
   const readViewRef = useRef<HTMLDivElement>(null)
   const hoverRef = useRef(false)
+  const editingRef = useRef(editing)
+  editingRef.current = editing
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
+  const savingRef = useRef(saving)
+  savingRef.current = saving
+  const prevReloadKeyRef = useRef(reloadKey)
   const connection = useStore($connection)
   const fsCacheKey = desktopFsCacheKey(connection)
   const filePath = filePathForTarget(target)
+  const forcePreview = forcedFilePath === filePath
   const isImage = target.previewKind === 'image'
   const isPdf = target.previewKind === 'pdf'
 
+  // Reset edit & preview-override state only when the viewed file changes, so a
+  // background file-watcher reloadKey bump never discards unsaved CodeEditor edits.
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
+    setForcedFilePath(null)
     setUserMode(null)
     setEditing(false)
     setDirty(false)
@@ -659,7 +668,19 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
     setConflict(false)
     draftRef.current = ''
     baselineRef.current = ''
-  }, [filePath, reloadKey])
+    prevReloadKeyRef.current = reloadKey
+  }, [filePath])
+
+  // If the file watcher reloads the preview while the user has unsaved edits,
+  // keep the editor open and surface the disk-conflict banner instead of wiping.
+  useEffect(() => {
+    const prev = prevReloadKeyRef.current
+    prevReloadKeyRef.current = reloadKey
+
+    if (reloadKey !== prev && editingRef.current && dirtyRef.current && !savingRef.current) {
+      setConflict(true)
+    }
+  }, [reloadKey])
 
   // HTML files are rendered as source code, not in a webview - so they take
   // the same path as plain text files. `previewKind === 'binary'` arrives
@@ -993,7 +1014,7 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
     return (
       <PreviewEmptyState
         body={binary ? t.preview.binaryBody(target.label) : t.preview.largeBody(target.label, formatBytes(size))}
-        primaryAction={{ label: t.preview.previewAnyway, onClick: () => setForcePreview(true) }}
+        primaryAction={{ label: t.preview.previewAnyway, onClick: () => setForcedFilePath(filePath) }}
         title={binary ? t.preview.binaryTitle : t.preview.largeTitle}
         tone="warning"
       />

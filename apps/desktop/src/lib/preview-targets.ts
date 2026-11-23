@@ -1,3 +1,5 @@
+import { fileUrlToPath, hasUrlScheme } from '@/lib/path-url'
+
 const PREVIEW_MARKDOWN_RE = /\[Preview:[^\]]+\]\((?<href>#preview[:/][^)]+)\)/gi
 
 export function stripPreviewTargets(text: string): string {
@@ -41,19 +43,22 @@ export function previewTargetFromMarkdownHref(href?: string): string | null {
 }
 
 export function previewName(target: string): string {
-  try {
-    const url = new URL(target)
-
-    if (url.protocol === 'file:') {
-      return decodeURIComponent(url.pathname).split(/[\\/]/).filter(Boolean).pop() || target
-    }
-
-    const file = url.pathname.split('/').filter(Boolean).pop()
-
-    return file || url.host
-  } catch {
-    return target.split(/[\\/]/).filter(Boolean).pop() || target
+  if (/^file:/i.test(target)) {
+    return fileUrlToPath(target).split(/[\\/]/).filter(Boolean).pop() || target
   }
+
+  if (hasUrlScheme(target)) {
+    try {
+      const url = new URL(target)
+      const file = url.pathname.split('/').filter(Boolean).pop()
+
+      return file || url.host
+    } catch {
+      // Fall through to path segment split.
+    }
+  }
+
+  return target.split(/[\\/]/).filter(Boolean).pop() || target
 }
 
 export function previewDisplayLabel(target: string): string {

@@ -1225,6 +1225,23 @@ export const ja = defineLocale({
     restartGateway: 'ゲートウェイを再起動',
     gatewayRestartFailed: 'ゲートウェイの再起動に失敗しました。',
     updateHermes: 'Hermes を更新',
+    vertexRegion: {
+      autoFailover: 'リージョン自動フェイルオーバー',
+      failoverHeading: 'フェイルオーバー',
+      failoverOn: '自動フェイルオーバー',
+      failoverPinned: '固定',
+      pinnedShort: '固定',
+      placeholder: 'Vertex リージョンを検索または切り替え…',
+      regionLabels: {
+        'asia-southeast1': 'シンガポール',
+        eu: 'EU マルチリージョン',
+        'europe-west2': 'ロンドン',
+        global: 'グローバル',
+        us: 'US マルチリージョン'
+      },
+      regionsHeading: 'リージョン',
+      title: 'Vertex リージョン'
+    },
     actionRunning: '実行中',
     actionDone: '完了',
     actionFailed: '失敗',
@@ -2337,6 +2354,7 @@ export const ja = defineLocale({
       turnRunning: '実行中',
       contextUsage: 'コンテキスト使用状況',
       contextUsagePanel: {
+        cacheHit: 'キャッシュ命中率',
         categories: {
           conversation: '会話',
           mcp: 'MCP',
@@ -2348,10 +2366,13 @@ export const ja = defineLocale({
           tool_definitions: 'ツール定義'
         },
         empty: 'コンテキストデータはまだありません',
+        lastTurnTps: '前回 TPS',
         loading: '内訳を読み込み中…',
+        pendingTurn: '次の応答後',
         percentFull: percent => `${percent}% 使用中`,
         title: 'コンテキスト使用状況',
-        tokenSummary: (used, max) => `${used} / ${max} Tokens`
+        tokenSummary: (used, max) => `${used} / ${max} Tokens`,
+        vertexRegion: 'Vertex リージョン'
       },
       session: 'セッション',
       yoloOn: 'YOLO オン — 危険なコマンドを自動承認中。Shift+クリックで全体に切り替え。',

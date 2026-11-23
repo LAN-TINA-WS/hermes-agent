@@ -11,6 +11,7 @@ import time
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 # Monotonic counter for jitter seed uniqueness within the same process.
 # Protected by a lock to avoid race conditions in concurrent retry paths
@@ -33,6 +34,11 @@ _ZAI_CODING_OVERLOAD_LONG_BACKOFF = (30.0, 60.0, 90.0, 120.0)
 # long-tier entry is reachable). Keeping it a single module constant prevents
 # the two from silently desyncing if the short-retry count is ever tuned.
 _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS = 3
+
+# Vertex AI Dynamic Shared Quota (DSQ) 429 (RESOURCE_EXHAUSTED) typically lacks
+# a Retry-After header; spacing retries at ~8s -> ~20s -> ~35s gives upstream
+# DSQ windows real recovery room instead of burning 3 rapid attempts in ~7s.
+_VERTEX_DSQ_429_BACKOFF = (8.0, 20.0, 35.0)
 
 
 def parse_retry_after_seconds(value_or_headers: Any) -> Optional[float]:
@@ -159,6 +165,32 @@ def is_zai_coding_overload_error(*, base_url: str | None, model: str | None, err
     )
 
 
+def is_vertex_rate_limit_error(
+    *,
+    base_url: str | None = None,
+    provider: str | None = None,
+    error: Any,
+) -> bool:
+    """Return True for Vertex AI HTTP 429 (RESOURCE_EXHAUSTED / DSQ throttle)."""
+    status = getattr(error, "status_code", None)
+    if status != 429:
+        return False
+    text = _error_text(error)
+    if "free_tier" in text:
+        return False
+    prov = (provider or "").strip().lower()
+    if prov in {"vertex", "custom:vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai"}:
+        return True
+    host = (urlsplit(str(base_url or "")).hostname or "").lower()
+    if (
+        host == "aiplatform.googleapis.com"
+        or host.endswith("-aiplatform.googleapis.com")
+        or (host.startswith("aiplatform.") and host.endswith(".rep.googleapis.com"))
+    ):
+        return True
+    return "cloud.google.com/vertex-ai" in text
+
+
 def adaptive_rate_limit_backoff(
     attempt: int,
     *,
@@ -167,28 +199,37 @@ def adaptive_rate_limit_backoff(
     error: Any,
     default_wait: float,
     short_attempts: int = _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS,
+    provider: str | None = None,
 ) -> tuple[float, str | None]:
     """Provider-aware rate-limit backoff.
 
     For most providers this returns ``default_wait`` unchanged. For Z.AI
     Coding Plan GLM-5.2 overloads, keep the first ``short_attempts`` retries on
     the normal short exponential schedule, then switch to progressively longer
-    waits (30s → 60s → 90s → 120s, capped) plus light jitter.
+    waits (30s → 60s → 90s → 120s, capped) plus light jitter. For Vertex AI
+    DSQ 429s without a Retry-After header, space retries across ~8s → ~20s →
+    ~35s so transient DSQ congestion can recover.
 
     ``attempt`` is 1-based, matching the retry loop's logged attempt number.
     Returns ``(wait_seconds, reason_label)`` where ``reason_label`` is suitable
     for status/log decoration when a provider-specific policy fired.
     """
-    if not is_zai_coding_overload_error(base_url=base_url, model=model, error=error):
-        return default_wait, None
-    if attempt <= short_attempts:
-        return default_wait, "zai_coding_overload_short"
+    if is_zai_coding_overload_error(base_url=base_url, model=model, error=error):
+        if attempt <= short_attempts:
+            return default_wait, "zai_coding_overload_short"
 
-    idx = min(attempt - short_attempts - 1, len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF) - 1)
-    base_delay = _ZAI_CODING_OVERLOAD_LONG_BACKOFF[idx]
-    # A smaller jitter ratio keeps long waits readable while still avoiding
-    # synchronized retry storms across concurrent Hermes sessions.
-    return jittered_backoff(1, base_delay=base_delay, max_delay=base_delay, jitter_ratio=0.2), "zai_coding_overload_long"
+        idx = min(attempt - short_attempts - 1, len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF) - 1)
+        base_delay = _ZAI_CODING_OVERLOAD_LONG_BACKOFF[idx]
+        # A smaller jitter ratio keeps long waits readable while still avoiding
+        # synchronized retry storms across concurrent Hermes sessions.
+        return jittered_backoff(1, base_delay=base_delay, max_delay=base_delay, jitter_ratio=0.2), "zai_coding_overload_long"
+
+    if is_vertex_rate_limit_error(base_url=base_url, provider=provider, error=error):
+        idx = min(max(int(attempt), 1) - 1, len(_VERTEX_DSQ_429_BACKOFF) - 1)
+        base_delay = _VERTEX_DSQ_429_BACKOFF[idx]
+        return jittered_backoff(1, base_delay=base_delay, max_delay=base_delay, jitter_ratio=0.25), "vertex_dsq_429"
+
+    return default_wait, None
 
 
 def zai_coding_overload_retry_ceiling(short_attempts: int = _ZAI_CODING_OVERLOAD_SHORT_ATTEMPTS) -> int:
@@ -206,3 +247,8 @@ def zai_coding_overload_retry_ceiling(short_attempts: int = _ZAI_CODING_OVERLOAD
     value for Z.AI Coding overload 429s so the 30/60/90/120s waits run.
     """
     return short_attempts + len(_ZAI_CODING_OVERLOAD_LONG_BACKOFF) + 1
+
+
+def vertex_dsq_429_retry_ceiling() -> int:
+    """Retry-loop ceiling needed for all Vertex DSQ 429 backoff tiers (8s/20s/35s)."""
+    return len(_VERTEX_DSQ_429_BACKOFF) + 1

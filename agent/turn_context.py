@@ -468,6 +468,7 @@ def build_turn_context(
     agent._incomplete_scratchpad_retries = 0
     agent._codex_incomplete_retries = 0
     agent._thinking_prefill_retries = 0
+    agent._malformed_tool_retries = 0
     agent._post_tool_empty_retried = False
     agent._last_content_with_tools = None
     agent._last_content_tools_all_housekeeping = False
@@ -510,8 +511,21 @@ def build_turn_context(
         _msg_preview,
     )
 
-    # Initialize conversation (copy to avoid mutating the caller's list).
-    messages = list(conversation_history) if conversation_history else []
+    # Initialize conversation (shallow-copy both list and message dicts so
+    # pre-request sanitization / sequence repair never mutate the caller's
+    # historical dicts in-place).
+    if conversation_history:
+        messages = [
+            dict(m) if isinstance(m, dict) else m for m in conversation_history
+        ]
+        agent._seeded_history_copy_source = conversation_history
+        agent._seeded_history_copy_ids = {
+            id(m) for m in messages if isinstance(m, dict)
+        }
+    else:
+        messages = []
+        agent._seeded_history_copy_source = None
+        agent._seeded_history_copy_ids = None
 
     # The CLI may already have staged this input outside the history passed to
     # ``run_conversation``. Reuse it only when its clean transcript text matches
@@ -667,6 +681,7 @@ def build_turn_context(
     # work; nothing has touched it yet this turn, so it measures the gap since
     # the previous turn finished. The cheap gap pre-check gates the (more
     # expensive) token estimate, mirroring ``_should_run_preflight_estimate``.
+    _preflight_compressed = False
     _idle_after = getattr(agent, "compression_idle_compact_after_seconds", 0)
     if agent.compression_enabled and _idle_after > 0 and messages:
         _idle_gap = time.time() - getattr(agent, "_last_activity_ts", time.time())
@@ -726,6 +741,7 @@ def build_turn_context(
                 # must leave the turn's flush baseline and user-message index
                 # untouched.
                 if messages is not _idle_input:
+                    _preflight_compressed = True
                     conversation_history = conversation_history_after_compression(
                         agent, messages, conversation_history
                     )
@@ -741,7 +757,6 @@ def build_turn_context(
     # Gate the (expensive) full token estimate behind a cheap pre-check.
     # See ``_should_run_preflight_estimate`` for the OR semantics that fix
     # issue #27405 (a few very large messages slipping past the count gate).
-    _preflight_compressed = False
     _preflight_compression_blocked = False
     agent._turn_received_provider_response = False
     agent._turn_preflight_display_snapshot = None
@@ -930,6 +945,7 @@ def build_turn_context(
                 )
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0
+                agent._malformed_tool_retries = 0
                 agent._last_content_with_tools = None
                 agent._last_content_tools_all_housekeeping = False
                 agent._mute_post_response = False
@@ -1039,6 +1055,7 @@ def build_turn_context(
                     )
                     agent._empty_content_retries = 0
                     agent._thinking_prefill_retries = 0
+                    agent._malformed_tool_retries = 0
                     agent._last_content_with_tools = None
                     agent._last_content_tools_all_housekeeping = False
                     agent._mute_post_response = False
@@ -1202,17 +1219,14 @@ def build_turn_context(
         )
         if _api_content is not None and _api_content != _turn_user_msg.get("content"):
             _turn_user_msg["api_content"] = _api_content
-            # In-place preflight compaction has ALREADY inserted this turn's
-            # user row (archive_and_compact runs before prefetch/pre_llm_call
-            # can compose the sidecar), and the crash persist below identity-
-            # skips every compacted dict (they are all in the rebound
-            # conversation_history) — so the stamp would never reach the DB.
-            # Backfill it onto the freshly-inserted row directly. Rotation
-            # mode needs nothing here: its compacted copies flush to the
-            # child session after this stamp.
-            if _preflight_compressed and bool(
-                getattr(agent, "_last_compaction_in_place", False)
-            ):
+            # Both in-place compaction (archive_and_compact) and rotation-mode
+            # compaction (publish_compression_child) have ALREADY inserted this
+            # turn's user row into SQLite before prefetch/pre_llm_call ran, and
+            # the crash persist below identity-skips every compacted dict (via
+            # conversation_history in in-place mode, or _flushed_db_message_ids
+            # in rotation mode) — so the stamp would never reach the DB.
+            # Backfill it onto the freshly-inserted row in BOTH modes.
+            if _preflight_compressed:
                 _db = getattr(agent, "_session_db", None)
                 if _db is not None:
                     try:
@@ -1223,7 +1237,7 @@ def build_turn_context(
                         )
                     except Exception:
                         logger.warning(
-                            "in-place compaction api_content backfill failed "
+                            "compaction api_content backfill failed "
                             "for session=%s",
                             agent.session_id or "none",
                             exc_info=True,

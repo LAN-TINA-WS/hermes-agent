@@ -1,10 +1,12 @@
 import { useStore } from '@nanostores/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { findBarKeyAction, formatMatchLabel } from '@/lib/find-in-page'
+import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import {
   $findInPage,
@@ -121,7 +123,10 @@ export function FindBar() {
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
   }, [active])
 
-  if (!active) {
+  const enterSec = motionSec(0.165)
+  const exitSec = motionSec(0.12)
+
+  if (!active && enterSec === 0) {
     return null
   }
 
@@ -157,66 +162,76 @@ export function FindBar() {
   const matchLabel = formatMatchLabel(query, matchOrdinal, matchCount)
 
   return (
-    <div
-      className={cn(
-        'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-height,0px)+0.5rem)] z-50',
-        'flex items-center gap-1 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1 shadow-md'
-      )}
-      role="search"
-    >
-      <input
-        aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
-        className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-tertiary)"
-        onChange={onInput}
-        onKeyDown={onKeyDown}
-        placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
-        ref={inputRef}
-        type="text"
-        value={localQuery}
-      />
-
-      {matchLabel && (
-        <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
-          {matchLabel}
-        </span>
-      )}
-
-      <Tip label={t.findInPage.previous}>
-        <button
-          aria-label={t.findInPage.previous}
-          className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={findPrevious}
-          type="button"
+    <AnimatePresence>
+      {active && (
+        <motion.div
+          animate={{ opacity: 1, scale: 1, y: 0 }}
+          className={cn(
+            'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-height,0px)+0.5rem)] z-50',
+            'flex items-center gap-1 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1 shadow-md'
+          )}
+          data-native-motion="findbar"
+          exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -8 }}
+          initial={{ opacity: 0, scale: 0.97, y: -10 }}
+          key="find-bar"
+          role="search"
+          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
         >
-          <svg height="12" viewBox="0 0 16 16" width="12">
-            <path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          </svg>
-        </button>
-      </Tip>
+          <input
+            aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+            className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-tertiary)"
+            onChange={onInput}
+            onKeyDown={onKeyDown}
+            placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+            ref={inputRef}
+            type="text"
+            value={localQuery}
+          />
 
-      <Tip label={t.findInPage.next}>
-        <button
-          aria-label={t.findInPage.next}
-          className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-          onClick={findNext}
-          type="button"
-        >
-          <svg height="12" viewBox="0 0 16 16" width="12">
-            <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
-          </svg>
-        </button>
-      </Tip>
+          {matchLabel && (
+            <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
+              {matchLabel}
+            </span>
+          )}
 
-      <button
-        aria-label={t.common.close}
-        className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-        onClick={closeFindBar}
-        type="button"
-      >
-        <svg height="10" viewBox="0 0 12 12" width="10">
-          <path d="M1 1l10 10M11 1L1 11" stroke="currentColor" strokeWidth="1.5" />
-        </svg>
-      </button>
-    </div>
+          <Tip label={t.findInPage.previous}>
+            <button
+              aria-label={t.findInPage.previous}
+              className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+              onClick={findPrevious}
+              type="button"
+            >
+              <svg height="12" viewBox="0 0 16 16" width="12">
+                <path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+              </svg>
+            </button>
+          </Tip>
+
+          <Tip label={t.findInPage.next}>
+            <button
+              aria-label={t.findInPage.next}
+              className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+              onClick={findNext}
+              type="button"
+            >
+              <svg height="12" viewBox="0 0 16 16" width="12">
+                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+              </svg>
+            </button>
+          </Tip>
+
+          <button
+            aria-label={t.common.close}
+            className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+            onClick={closeFindBar}
+            type="button"
+          >
+            <svg height="10" viewBox="0 0 12 12" width="10">
+              <path d="M1 1l10 10M11 1L1 11" stroke="currentColor" strokeWidth="1.5" />
+            </svg>
+          </button>
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }

@@ -145,8 +145,18 @@ function normalizedText(value: string): string {
   return value.replace(/\s+/g, ' ').trim()
 }
 
+function normalizeAttachmentRef(ref: string): string {
+  const trimmed = ref.trim()
+
+  if (trimmed.startsWith('data:image/') || trimmed.startsWith('@image:')) {
+    return '@image-slot'
+  }
+
+  return trimmed
+}
+
 function attachmentSignature(message: ChatMessage): string {
-  return (message.attachmentRefs ?? []).join('\n')
+  return (message.attachmentRefs ?? []).map(normalizeAttachmentRef).join('\n')
 }
 
 function userMessagesMatch(left: ChatMessage, right: ChatMessage): boolean {
@@ -338,8 +348,9 @@ export function mergeInFlightMessages(
   }
 
   const tailUserIndex = tail.findIndex(message => message.role === 'user')
+  const tailLastUserIndex = tail.findLastIndex(message => message.role === 'user')
   const tailUser = tailUserIndex >= 0 ? tail[tailUserIndex] : null
-  const tailAssistants = tail.slice(tailUserIndex + 1)
+  const tailAssistants = tail.slice(tailLastUserIndex + 1).filter(message => message.role !== 'user')
   const lastJournalRow = tailAssistants.findLast(assistantHasRecoverableContent) ?? null
   const matchingUserIndex = tailUser ? baseMessages.findLastIndex(message => userMessagesMatch(message, tailUser)) : -1
 
@@ -369,6 +380,13 @@ export function mergeInFlightMessages(
     return { ...noop, caughtUp: true }
   }
 
+  // If newer user prompts already followed this journaled turn in the
+  // authoritative transcript (and we aren't actively streaming it), do not
+  // re-append an older turn's assistants after those newer user prompts.
+  if (!options.keepPending && afterUser.some(message => message.role === 'user' && !message.hidden)) {
+    return { ...noop, caughtUp: true }
+  }
+
   const projectionIndex = baseMessages.findIndex(
     (message, index) => index > matchingUserIndex && message.role === 'assistant' && isLiveProjectionRow(message)
   )
@@ -395,8 +413,9 @@ export function mergeInFlightMessages(
   const projection = baseMessages[projectionIndex]
   const merged = lastJournalRow ? overlayProjectionRow(projection, lastJournalRow) : projection
 
-  const sealedRows = tailAssistants.filter(
-    message => message !== lastJournalRow && assistantHasRecoverableContent(message)
+  const sealedRows = withoutBaseIds(
+    tailAssistants.filter(message => message !== lastJournalRow && assistantHasRecoverableContent(message)),
+    baseMessages
   )
 
   const messages = [

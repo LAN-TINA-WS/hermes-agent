@@ -1984,14 +1984,6 @@ def _run_single_child(
     # Get the progress callback from the child agent
     child_progress_cb = getattr(child, "tool_progress_callback", None)
 
-    # Restore parent tool names using the value saved before child construction
-    # mutated the global. This is the correct parent toolset, not the child's.
-    import model_tools
-
-    _saved_tool_names = getattr(
-        child, "_delegate_saved_tool_names", list(model_tools._last_resolved_tool_names)
-    )
-
     child_pool = getattr(child, "_credential_pool", None)
     leased_cred_id = None
     if child_pool is not None:
@@ -2316,7 +2308,7 @@ def _run_single_child(
         finally:
             # Shut down executor without waiting — if the child thread
             # is stuck on blocking I/O, wait=True would hang forever.
-            _timeout_executor.shutdown(wait=False)
+            _timeout_executor.shutdown(wait=False, cancel_futures=True)
 
         # Flush any remaining batched progress to gateway
         if child_progress_cb and hasattr(child_progress_cb, "_flush"):
@@ -2578,16 +2570,6 @@ def _run_single_child(
                 child_pool.release_lease(leased_cred_id)
             except Exception as exc:
                 logger.debug("Failed to release credential lease: %s", exc)
-
-        # Restore the parent's tool names so the process-global is correct
-        # for any subsequent execute_code calls or other consumers.
-        import model_tools
-
-        saved_tool_names = getattr(child, "_delegate_saved_tool_names", None)
-        if isinstance(saved_tool_names, list):
-            model_tools._last_resolved_tool_names = list(saved_tool_names)
-
-        # Remove child from active tracking
 
         # Unregister child from interrupt propagation
         if hasattr(parent_agent, "_active_children"):
@@ -2950,49 +2932,124 @@ def delegate_task(
 
     _origin_wake_sid = _current_origin_session_id()
 
+    def _detach_child(c) -> None:
+        if hasattr(parent_agent, "_active_children"):
+            _ac_lock = getattr(parent_agent, "_active_children_lock", None)
+            try:
+                if _ac_lock:
+                    with _ac_lock:
+                        parent_agent._active_children.remove(c)
+                else:
+                    parent_agent._active_children.remove(c)
+            except ValueError:
+                pass
+
+    def _cleanup_unstarted_children(
+        built_items, *, status: str, reason: str
+    ) -> None:
+        cleanup_results = []
+        for idx, _task, built_child in built_items:
+            _detach_child(built_child)
+            sid = getattr(built_child, "_subagent_id", "")
+            if sid:
+                try:
+                    _unregister_subagent(sid)
+                except Exception:
+                    pass
+            cb = getattr(built_child, "tool_progress_callback", None)
+            if cb:
+                try:
+                    cb(
+                        "subagent.complete",
+                        preview=reason,
+                        status=status,
+                        duration_seconds=0.0,
+                        summary=reason,
+                    )
+                except Exception:
+                    pass
+                if hasattr(cb, "_flush"):
+                    try:
+                        cb._flush()
+                    except Exception:
+                        pass
+            try:
+                if hasattr(built_child, "close"):
+                    built_child.close()
+            except Exception:
+                logger.debug(
+                    "Failed to close unstarted child %d", idx, exc_info=True
+                )
+            entry = {"task_index": idx, "status": status, "error": reason}
+            _w = (
+                live_writers[idx]
+                if isinstance(idx, int) and 0 <= idx < len(live_writers)
+                else None
+            )
+            if _w is not None:
+                try:
+                    _w.finalize(entry)
+                except Exception:
+                    pass
+            cleanup_results.append(entry)
+        if cleanup_results and live_deleg_id:
+            try:
+                update_manifest_statuses(live_deleg_id, cleanup_results)
+            except Exception:
+                pass
+
     # Build all child agents on the main thread (thread-safe construction).
     # _build_child_preserving_parent_tools saves/restores the parent's
     # resolved tool names around each construction under a lock, so child
     # toolset resolution never leaks into the parent (shared with the plugin
     # subagent-lifecycle API).
     children = []
-    for i, t in enumerate(task_list):
-        # Per-task role beats top-level; normalise again so unknown
-        # per-task values warn and degrade to leaf uniformly.
-        effective_role = _normalize_role(t.get("role") or top_role)
-        child = _build_child_preserving_parent_tools(
-            task_index=i,
-            goal=t["goal"],
-            context=t.get("context"),
-            # Subagents always inherit the parent's toolsets; the model
-            # cannot choose or narrow them (no model-facing toolsets arg).
-            toolsets=None,
-            model=creds["model"],
-            max_iterations=effective_max_iter,
-            task_count=n_tasks,
-            parent_agent=parent_agent,
-            override_provider=creds["provider"],
-            override_base_url=creds["base_url"],
-            override_api_key=creds["api_key"],
-            override_api_mode=creds["api_mode"],
-            override_request_overrides=creds.get("request_overrides"),
-            override_max_tokens=creds.get("max_output_tokens"),
-            override_acp_command=creds.get("command"),
-            override_acp_args=creds.get("args"),
-            role=effective_role,
-        )
-        # Tee the child's progress events into its live transcript log.
-        # wrap_progress_callback preserves the inner callback contract
-        # (including the _flush attribute) and never lets writer failures
-        # reach the agent loop. When no parent display exists the inner
-        # callback is None and the wrapper still records events.
-        _writer = live_writers[i] if i < len(live_writers) else None
-        if _writer is not None:
-            child.tool_progress_callback = wrap_progress_callback(
-                getattr(child, "tool_progress_callback", None), _writer
+    try:
+        for i, t in enumerate(task_list):
+            # Per-task role beats top-level; normalise again so unknown
+            # per-task values warn and degrade to leaf uniformly.
+            effective_role = _normalize_role(t.get("role") or top_role)
+            child = _build_child_preserving_parent_tools(
+                task_index=i,
+                goal=t["goal"],
+                context=t.get("context"),
+                # Subagents always inherit the parent's toolsets; the model
+                # cannot choose or narrow them (no model-facing toolsets arg).
+                toolsets=None,
+                model=creds["model"],
+                max_iterations=effective_max_iter,
+                task_count=n_tasks,
+                parent_agent=parent_agent,
+                override_provider=creds["provider"],
+                override_base_url=creds["base_url"],
+                override_api_key=creds["api_key"],
+                override_api_mode=creds["api_mode"],
+                override_request_overrides=creds.get("request_overrides"),
+                override_max_tokens=creds.get("max_output_tokens"),
+                override_acp_command=creds.get("command"),
+                override_acp_args=creds.get("args"),
+                role=effective_role,
             )
-            child._live_transcript_path = str(_writer.path)
-        children.append((i, t, child))
+            # Record immediately so even a wrap_progress_callback failure cleans up child i.
+            children.append((i, t, child))
+            # Tee the child's progress events into its live transcript log.
+            # wrap_progress_callback preserves the inner callback contract
+            # (including the _flush attribute) and never lets writer failures
+            # reach the agent loop. When no parent display exists the inner
+            # callback is None and the wrapper still records events.
+            _writer = live_writers[i] if i < len(live_writers) else None
+            if _writer is not None:
+                child.tool_progress_callback = wrap_progress_callback(
+                    getattr(child, "tool_progress_callback", None), _writer
+                )
+                child._live_transcript_path = str(_writer.path)
+    except BaseException as exc:
+        _cleanup_unstarted_children(
+            children,
+            status="failed",
+            reason=f"Batch build failed: {exc}",
+        )
+        raise
 
     def _execute_and_aggregate(*, honor_parent_interrupt: bool = True) -> dict:
         """Run all built children (1 or N), join on them, aggregate results,
@@ -3014,12 +3071,16 @@ def delegate_task(
             completed_count = 0
             spinner_ref = getattr(parent_agent, "_delegate_spinner", None)
 
-            # Daemon workers (tools.daemon_pool): the `with` block still joins
-            # normally, but if the parent is interrupted while a child is
-            # wedged, the abandoned worker must not block interpreter exit.
+            # Daemon workers (tools.daemon_pool): explicit shutdown in finally
+            # joins normally when completed, or abandons wedged workers on
+            # parent interrupt without blocking in Executor.__exit__.
             from tools.daemon_pool import DaemonThreadPoolExecutor
-            with DaemonThreadPoolExecutor(max_workers=max_children) as executor:
-                futures = {}
+
+            executor = DaemonThreadPoolExecutor(max_workers=max_children)
+            abandoned = False
+            futures = {}
+            _child_by_index = {i: child for (i, _, child) in children}
+            try:
                 for i, t, child in children:
                     child_context = contextvars.copy_context()
                     future = executor.submit(
@@ -3037,10 +3098,6 @@ def delegate_task(
                 # the parent blocks forever even after interrupt propagation.
                 # Instead, use wait() with a short timeout so we can bail
                 # when the parent is interrupted.
-                # Map task_index -> child agent, so fabricated entries for
-                # still-pending futures can carry the correct _delegate_role.
-                _child_by_index = {i: child for (i, _, child) in children}
-
                 pending = set(futures.keys())
                 while pending:
                     if (
@@ -3048,8 +3105,8 @@ def delegate_task(
                         and getattr(parent_agent, "_interrupt_requested", False) is True
                     ):
                         # Parent interrupted — collect whatever finished and
-                        # abandon the rest.  Children already received the
-                        # interrupt signal; we just can't wait forever.
+                        # abandon the rest without waiting for wedged threads.
+                        abandoned = True
                         for f in pending:
                             idx = futures[f]
                             if f.done():
@@ -3068,6 +3125,13 @@ def delegate_task(
                                         ),
                                     }
                             else:
+                                f.cancel()
+                                _c = _child_by_index.get(idx)
+                                if _c is not None:
+                                    try:
+                                        request_hard_interrupt(_c, "Parent agent interrupted")
+                                    except Exception:
+                                        pass
                                 entry = {
                                     "task_index": idx,
                                     "status": "interrupted",
@@ -3075,9 +3139,7 @@ def delegate_task(
                                     "error": "Parent agent interrupted — child did not finish in time",
                                     "api_calls": 0,
                                     "duration_seconds": 0,
-                                    "_child_role": getattr(
-                                        _child_by_index.get(idx), "_delegate_role", None
-                                    ),
+                                    "_child_role": getattr(_c, "_delegate_role", None),
                                 }
                             results.append(entry)
                             completed_count += 1
@@ -3133,6 +3195,21 @@ def delegate_task(
                                 )
                             except Exception as e:
                                 logger.debug("Spinner update_text failed: %s", e)
+            except BaseException:
+                abandoned = True
+                raise
+            finally:
+                executor.shutdown(wait=not abandoned, cancel_futures=abandoned)
+                if abandoned:
+                    for f, idx in futures.items():
+                        if f.cancelled():
+                            _c = _child_by_index.get(idx)
+                            if _c is not None:
+                                _cleanup_unstarted_children(
+                                    [(idx, task_list[idx], _c)],
+                                    status="interrupted",
+                                    reason="Parent agent interrupted — queued child cancelled",
+                                )
 
             # Sort by task_index so results match input order
             results.sort(key=lambda r: r["task_index"])
@@ -3272,21 +3349,6 @@ def delegate_task(
         _parent_session_id = getattr(parent_agent, "session_id", None)
         _child_agents = [c for (_, _, c) in children]
 
-        # Detach every child from the parent's interrupt-propagation list — the
-        # batch's lifecycle is owned by the async registry now, not the parent
-        # turn. _build_child_agent attached them (correct for sync runs).
-        if hasattr(parent_agent, "_active_children"):
-            _ac_lock = getattr(parent_agent, "_active_children_lock", None)
-            for _c in _child_agents:
-                try:
-                    if _ac_lock:
-                        with _ac_lock:
-                            parent_agent._active_children.remove(_c)
-                    else:
-                        parent_agent._active_children.remove(_c)
-                except ValueError:
-                    pass
-
         def _batch_runner():
             # This batch is detached from the foreground turn. Its lifecycle is
             # owned by the async registry and cancelled only via _batch_interrupt.
@@ -3334,28 +3396,40 @@ def delegate_task(
             return tuple(parts), in_tool
 
         _goals = [t["goal"] for t in task_list]
-        dispatch = dispatch_async_delegation_batch(
-            goals=_goals,
-            context=context,
-            # Metadata for the completion block only; subagents inherit the
-            # parent's toolsets (no model-facing toolsets arg).
-            toolsets=None,
-            role=top_role,
-            model=creds["model"],
-            session_key=_session_key,
-            origin_ui_session_id=_origin_ui_session_id,
-            origin_session_id=_wake_sid,
-            parent_session_id=_parent_session_id,
-            runner=_batch_runner,
-            interrupt_fn=_batch_interrupt,
-            max_async_children=_get_max_async_children(),
-            # Reuse the live-transcript directory's id (when created) so the
-            # returned delegation_id matches cache/delegation/live/<id>/.
-            delegation_id=live_deleg_id,
-            progress_fn=_batch_progress,
-        )
+        try:
+            dispatch = dispatch_async_delegation_batch(
+                goals=_goals,
+                context=context,
+                # Metadata for the completion block only; subagents inherit the
+                # parent's toolsets (no model-facing toolsets arg).
+                toolsets=None,
+                role=top_role,
+                model=creds["model"],
+                session_key=_session_key,
+                origin_ui_session_id=_origin_ui_session_id,
+                origin_session_id=_wake_sid,
+                parent_session_id=_parent_session_id,
+                runner=_batch_runner,
+                interrupt_fn=_batch_interrupt,
+                max_async_children=_get_max_async_children(),
+                # Reuse the live-transcript directory's id (when created) so the
+                # returned delegation_id matches cache/delegation/live/<id>/.
+                delegation_id=live_deleg_id,
+                progress_fn=_batch_progress,
+            )
+        except BaseException as exc:
+            _cleanup_unstarted_children(
+                children,
+                status="failed",
+                reason=f"Async delegation dispatch failed: {exc}",
+            )
+            raise
 
         if dispatch.get("status") == "dispatched":
+            # Detach every child from the parent's interrupt-propagation list
+            # only after the async batch is actually accepted by the registry.
+            for _c in _child_agents:
+                _detach_child(_c)
             n = len(_goals)
             note = (
                 "Subagent is running in the background. You and the user can "
@@ -3387,9 +3461,9 @@ def delegate_task(
                 )
             return json.dumps(payload, ensure_ascii=False)
 
-        # Pool at capacity / schedule failure — children are still attached
-        # (we detach above only on the parent list, but the async unit was
-        # never accepted, so re-attaching isn't needed: we just run inline).
+        # Pool at capacity / schedule failure — children remain attached to
+        # parent_agent._active_children so the synchronous fallback retains
+        # full parent interrupt propagation.
         logger.info(
             "delegate_task: async pool at capacity (%s); running the whole "
             "batch synchronously instead.",

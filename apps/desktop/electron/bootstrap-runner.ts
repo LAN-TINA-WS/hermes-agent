@@ -227,6 +227,152 @@ function cachedScriptPath(hermesHome, commit) {
   return path.join(bootstrapCacheDir(hermesHome), `install-${commit}.${process.platform === 'win32' ? 'ps1' : 'sh'}`)
 }
 
+const DOWNLOAD_SCRIPT_TIMEOUT_MS = 20_000
+
+function closeStreamAndRemove(stream: fs.WriteStream, targetPath: string): Promise<void> {
+  return new Promise(resolve => {
+    let done = false
+
+    const finish = () => {
+      if (done) {
+        return
+      }
+
+      done = true
+
+      try {
+        fs.unlinkSync(targetPath)
+      } catch {
+        void 0
+      }
+
+      resolve()
+    }
+
+    stream.once('close', finish)
+
+    try {
+      stream.close(finish)
+    } catch {
+      finish()
+    }
+  })
+}
+
+function closeStreamAndRename(stream: fs.WriteStream, srcPath: string, destPath: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false
+
+    const finish = () => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+
+      try {
+        fs.renameSync(srcPath, destPath)
+        resolve()
+      } catch (err) {
+        reject(err)
+      }
+    }
+
+    stream.once('close', finish)
+
+    try {
+      stream.close(finish)
+    } catch (err) {
+      if (!settled) {
+        settled = true
+        reject(err)
+      }
+    }
+  })
+}
+
+function downloadInstallScriptOnce(url: string, scriptName: string, destPath: string, redirectsRemaining: number): Promise<string> {
+  return new Promise((resolve, reject) => {
+    fs.mkdirSync(path.dirname(destPath), { recursive: true })
+    const tmpPath = destPath + '.tmp'
+    const out = fs.createWriteStream(tmpPath)
+    let settled = false
+
+    const fail = (err: unknown) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      void closeStreamAndRemove(out, tmpPath).finally(() => reject(err))
+    }
+
+    const req = https.get(url, res => {
+      const statusCode = res.statusCode || 500
+
+      if (statusCode === 301 || statusCode === 302 || statusCode === 307 || statusCode === 308) {
+        const location = res.headers.location
+        res.resume()
+
+        if (!location || redirectsRemaining <= 0) {
+          fail(new Error(`Failed to download ${scriptName}: invalid or excessive redirect from ${url}`))
+
+          return
+        }
+
+        let redirectUrl: string
+
+        try {
+          redirectUrl = new URL(location, url).toString()
+        } catch {
+          fail(new Error(`Failed to download ${scriptName}: invalid redirect URL ${location}`))
+
+          return
+        }
+
+        if (settled) {
+          return
+        }
+
+        settled = true
+        void closeStreamAndRemove(out, tmpPath)
+          .then(() => downloadInstallScriptOnce(redirectUrl, scriptName, destPath, redirectsRemaining - 1))
+          .then(resolve, reject)
+
+        return
+      }
+
+      if (statusCode !== 200) {
+        res.resume()
+        fail(new Error(`Failed to download ${scriptName}: HTTP ${statusCode} from ${url}`))
+
+        return
+      }
+
+      res.on('error', fail)
+      res.pipe(out)
+      out.on('finish', () => {
+        if (settled) {
+          return
+        }
+
+        settled = true
+        void closeStreamAndRename(out, tmpPath, destPath)
+          .then(() => resolve(destPath))
+          .catch(err => void closeStreamAndRemove(out, tmpPath).finally(() => reject(err)))
+      })
+      out.on('error', fail)
+    })
+
+    req.on('error', fail)
+    req.setTimeout(DOWNLOAD_SCRIPT_TIMEOUT_MS, () => {
+      const err = new Error(`Failed to download ${scriptName}: timed out after ${DOWNLOAD_SCRIPT_TIMEOUT_MS}ms`)
+      req.destroy(err)
+      fail(err)
+    })
+  })
+}
+
 function downloadInstallScript(ref, destPath) {
   // Fetch from GitHub raw at the install ref. Normal production builds pass a
   // pinned SHA (immutable). Non-git fallback builds pass an unpinned branch
@@ -235,83 +381,7 @@ function downloadInstallScript(ref, destPath) {
   const scriptName = installScriptName()
   const url = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${ref}/scripts/${scriptName}`
 
-  return new Promise((resolve, reject) => {
-    fs.mkdirSync(path.dirname(destPath), { recursive: true })
-    const tmpPath = destPath + '.tmp'
-    const out = fs.createWriteStream(tmpPath)
-    https
-      .get(url, res => {
-        if (res.statusCode === 301 || res.statusCode === 302) {
-          // GitHub raw shouldn't redirect for a SHA URL, but follow once
-          // defensively.
-          out.close()
-          fs.unlinkSync(tmpPath)
-          https
-            .get(res.headers.location, res2 => {
-              if (res2.statusCode !== 200) {
-                reject(
-                  new Error(
-                    `Failed to download ${scriptName}: HTTP ${res2.statusCode} from redirect ${res.headers.location}`
-                  )
-                )
-
-                return
-              }
-
-              const out2 = fs.createWriteStream(tmpPath)
-              res2.pipe(out2)
-              out2.on('finish', () => {
-                out2.close()
-                fs.renameSync(tmpPath, destPath)
-                resolve(destPath)
-              })
-              out2.on('error', reject)
-            })
-            .on('error', reject)
-
-          return
-        }
-
-        if (res.statusCode !== 200) {
-          out.close()
-
-          try {
-            fs.unlinkSync(tmpPath)
-          } catch {
-            void 0
-          }
-
-          reject(new Error(`Failed to download ${scriptName}: HTTP ${res.statusCode} from ${url}`))
-
-          return
-        }
-
-        res.pipe(out)
-        out.on('finish', () => {
-          out.close()
-          fs.renameSync(tmpPath, destPath)
-          resolve(destPath)
-        })
-        out.on('error', err => {
-          try {
-            fs.unlinkSync(tmpPath)
-          } catch {
-            void 0
-          }
-
-          reject(err)
-        })
-      })
-      .on('error', err => {
-        try {
-          fs.unlinkSync(tmpPath)
-        } catch {
-          void 0
-        }
-
-        reject(err)
-      })
-  })
+  return downloadInstallScriptOnce(url, scriptName, destPath, 2)
 }
 
 async function resolveInstallScript({
@@ -482,6 +552,20 @@ function spawnPowerShell(scriptPath, args, { emit, stageName, abortSignal, herme
     const onAbort = () => {
       killed = true
 
+      if (IS_WINDOWS && Number.isInteger(child.pid) && (child.pid as number) > 0) {
+        try {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], hiddenWindowsChildOptions({ stdio: 'ignore' }))
+        } catch {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            void 0
+          }
+        }
+
+        return
+      }
+
       try {
         child.kill('SIGTERM')
       } catch {
@@ -576,6 +660,20 @@ function spawnBash(scriptPath, args, { emit, stageName, abortSignal, hermesHome 
 
     const onAbort = () => {
       killed = true
+
+      if (IS_WINDOWS && Number.isInteger(child.pid) && (child.pid as number) > 0) {
+        try {
+          execFileSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], hiddenWindowsChildOptions({ stdio: 'ignore' }))
+        } catch {
+          try {
+            child.kill('SIGTERM')
+          } catch {
+            void 0
+          }
+        }
+
+        return
+      }
 
       try {
         child.kill('SIGTERM')
@@ -1023,6 +1121,8 @@ export {
   buildPinArgs,
   buildPosixPinArgs,
   cachedScriptPath,
+  closeStreamAndRemove,
+  closeStreamAndRename,
   hasExistingGitCheckout,
   installedAgentInstallScript,
   installRefForStamp,

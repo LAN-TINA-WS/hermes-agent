@@ -121,6 +121,9 @@ _BILLING_PATTERNS = [
     "balance_depleted",
     "model_not_supported_on_free_tier",
     "not available on the free tier",
+    "billing_disabled",
+    "billing to be enabled",
+    "billing account",
 ]
 
 # xAI's explicit Grok credit-exhaustion code. Keep the HTTP 403 special case
@@ -134,6 +137,7 @@ _XAI_SPENDING_LIMIT_ERROR_CODE = "personal-team-blocked:spending-limit"
 _BILLING_ERROR_CODES = frozenset({
     "insufficient_quota",
     "billing_not_active",
+    "billing_disabled",
     "payment_required",
     "insufficient_credits",
     "no_usable_credits",
@@ -226,6 +230,7 @@ _PAYLOAD_TOO_LARGE_PATTERNS = [
     # the same compression recovery.  (port of anomalyco/opencode#37848)
     "request_too_large",
     "request exceeds the maximum size",
+    "request payload size exceeds the limit",
 ]
 
 # Image-size patterns.  Matched against 400 bodies (not 413) because most
@@ -337,6 +342,8 @@ _MODEL_NOT_FOUND_PATTERNS = [
     # and the error surfaces as a confusing "model not found" message
     # instead of automatically failing over.  See PR #58446.
     "no endpoints found that support tool use",
+    "is not found for api version",
+    "not supported for generatecontent",
 ]
 
 
@@ -467,6 +474,9 @@ _CONTENT_POLICY_BLOCKED_PATTERNS = [
     # echo back; the underscore form is provider-specific enough.
     "content_filter",
     "responsibleaipolicyviolation",
+    # Gemini native / Google AI Studio & Vertex policy filter markers.
+    "prohibited_content",
+    "generative ai prohibited use policy",
     # MiniMax output-layer safety filter. The error string is surfaced
     # verbatim by MiniMax SDK / OpenAI-compatible endpoints, usually in the
     # form "output new_sensitive (1027)" when the model's *output* (often a
@@ -489,6 +499,12 @@ _AUTH_PATTERNS = [
     "token expired",
     "token revoked",
     "access denied",
+    "unauthenticated",
+    "invalid_grant",
+    "access_token_expired",
+    "reauthentication is needed",
+    "认证刷新失败",
+    "认证令牌为空",
 ]
 
 # Anthropic thinking block signature patterns
@@ -993,8 +1009,25 @@ def classify_api_error(
 
     # ── 8. Transport / timeout heuristics ───────────────────────────
 
-    if error_type in _TRANSPORT_ERROR_TYPES or isinstance(error, (TimeoutError, ConnectionError, OSError)):
+    if (
+        error_type in _TRANSPORT_ERROR_TYPES
+        or isinstance(error, (TimeoutError, ConnectionError, OSError))
+        or getattr(error, "code", None) == "gemini_stream_error"
+    ):
         return _result(FailoverReason.timeout, retryable=True)
+    _cause = getattr(error, "__cause__", None) or getattr(error, "__context__", None)
+    for _ in range(4):
+        if _cause is None:
+            break
+        if (
+            type(_cause).__name__ in _TRANSPORT_ERROR_TYPES
+            or isinstance(_cause, (TimeoutError, ConnectionError, OSError))
+        ):
+            return _result(FailoverReason.timeout, retryable=True)
+        _next = getattr(_cause, "__cause__", None) or getattr(_cause, "__context__", None)
+        if _next is _cause:
+            break
+        _cause = _next
 
     # ── 9. Fallback: unknown ────────────────────────────────────────
 
@@ -1039,6 +1072,7 @@ def _classify_by_status(
                 provider == "xai-oauth"
                 and error_code.lower() == _XAI_SPENDING_LIMIT_ERROR_CODE
             )
+            or error_code.lower() == "billing_disabled"
             or "key limit exceeded" in error_msg
             or "spending limit" in error_msg
             or any(p in error_msg for p in _BILLING_PATTERNS)
@@ -1081,7 +1115,11 @@ def _classify_by_status(
                 retryable=False,
                 should_fallback=False,
             )
-        if any(p in error_msg for p in _MODEL_NOT_FOUND_PATTERNS):
+        if (
+            any(p in error_msg for p in _MODEL_NOT_FOUND_PATTERNS)
+            or ("publisher model" in error_msg and "was not found" in error_msg)
+            or error_code.lower() == "gemini_model_not_found"
+        ):
             return result_fn(
                 FailoverReason.model_not_found,
                 retryable=False,
@@ -1232,7 +1270,7 @@ def _classify_by_status(
     # client + retry) instead of falling through to the generic 4xx bucket
     # below, which would abort the turn on a retry-safe error the same way it
     # aborts a 400 Bad Request.
-    if status_code == 408:
+    if status_code in {408, 499}:
         return result_fn(FailoverReason.timeout, retryable=True)
 
     # Other 4xx — non-retryable
@@ -1400,6 +1438,15 @@ def _classify_400(
             FailoverReason.server_error,
             retryable=True,
             should_compress=False,
+        )
+
+    # Payload size limits (e.g. Gemini 20MB request cap) MUST be checked before
+    # context_overflow so vision/media stripping recovery runs before compression.
+    if any(p in error_msg for p in _PAYLOAD_TOO_LARGE_PATTERNS):
+        return result_fn(
+            FailoverReason.payload_too_large,
+            retryable=True,
+            should_compress=True,
         )
 
     # Context overflow from 400
@@ -1701,17 +1748,28 @@ def _extract_error_body(error: Exception) -> dict:
     current = error
     for _ in range(5):  # Match _extract_status_code() traversal depth.
         body = getattr(current, "body", None)
-        if isinstance(body, dict):
+        if isinstance(body, list) and body and isinstance(body[0], dict):
+            body = body[0]
+        if isinstance(body, dict) and body:
             return body
         # Some errors have .response.json()
         response = getattr(current, "response", None)
         if response is not None:
             try:
                 json_body = response.json()
-                if isinstance(json_body, dict):
+                if isinstance(json_body, list) and json_body and isinstance(json_body[0], dict):
+                    json_body = json_body[0]
+                if isinstance(json_body, dict) and json_body:
                     return json_body
             except Exception:
                 pass
+        # GeminiAPIError exposes structured metadata in .details even when the
+        # streaming response body was already drained via iter_bytes().
+        details = getattr(current, "details", None)
+        if isinstance(details, dict) and (
+            details.get("message") or details.get("reason") or details.get("status")
+        ):
+            return {"error": dict(details)}
         cause = getattr(current, "__cause__", None) or getattr(current, "__context__", None)
         if cause is None or cause is current:
             break
@@ -1745,6 +1803,18 @@ def _extract_error_code(body: dict) -> str:
         code = error_obj.get("code") or error_obj.get("type") or ""
         if isinstance(code, str) and code.strip() and code.strip() != "400":
             return code.strip()
+
+        # Google RPC ErrorInfo details[*].reason (e.g. BILLING_DISABLED, API_KEY_INVALID)
+        reason = error_obj.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+        rpc_details = error_obj.get("details")
+        if isinstance(rpc_details, list):
+            for entry in rpc_details:
+                if isinstance(entry, dict):
+                    r = entry.get("reason")
+                    if isinstance(r, str) and r.strip():
+                        return r.strip()
 
         # Some providers wrap the real JSON error body as a string inside
         # error.message — peek into it for a nested code (e.g. Responses API

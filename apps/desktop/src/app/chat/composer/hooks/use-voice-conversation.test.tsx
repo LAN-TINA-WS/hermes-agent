@@ -264,3 +264,116 @@ describe('useVoiceConversation full-duplex barge-in', () => {
     expect(monitorCalls.length).toBe(armed)
   })
 })
+
+describe('useVoiceConversation T5-P1-8 teardown, post-await guard & Space exclusion', () => {
+  beforeEach(() => {
+    micHandle.cancel.mockClear()
+    micHandle.start.mockClear()
+    micHandle.stop.mockClear()
+    stopVoicePlayback.mockClear()
+    stopMonitor.mockClear()
+  })
+
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  it('cleans up mic and playback on unmount', async () => {
+    const hook = renderHook(() =>
+      useVoiceConversation({
+        busy: false,
+        consumePendingResponse: vi.fn(),
+        enabled: true,
+        onSubmit: vi.fn(),
+        onTranscribeAudio: vi.fn(async () => 'hi'),
+        pendingResponse: () => null
+      })
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    expect(micHandle.start).toHaveBeenCalledTimes(1)
+    micHandle.cancel.mockClear()
+    stopVoicePlayback.mockClear()
+
+    hook.unmount()
+
+    expect(micHandle.cancel).toHaveBeenCalled()
+    expect(stopVoicePlayback).toHaveBeenCalled()
+  })
+
+  it('does not submit transcribed audio if voice conversation ended while transcribing', async () => {
+    let resolveTranscribe!: (text: string) => void
+    const onSubmit = vi.fn()
+    micHandle.stop.mockResolvedValueOnce({ audio: new Blob(['a']), heardSpeech: true } as unknown as MicRecording)
+
+    const hook = renderHook(
+      ({ enabled }: { enabled: boolean }) =>
+        useVoiceConversation({
+          busy: false,
+          consumePendingResponse: vi.fn(),
+          enabled,
+          onSubmit,
+          onTranscribeAudio: () =>
+            new Promise<string>(resolve => {
+              resolveTranscribe = resolve
+            }),
+          pendingResponse: () => null
+        }),
+      { initialProps: { enabled: true } }
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    expect(micHandle.start).toHaveBeenCalledTimes(1)
+
+    act(() => {
+      hook.result.current.stopTurn()
+    })
+
+    await waitFor(() => expect(resolveTranscribe).toBeTypeOf('function'))
+
+    // User stops voice conversation while transcription is still in flight.
+    hook.rerender({ enabled: false })
+
+    await act(async () => {
+      resolveTranscribe('late ghost transcript')
+      await Promise.resolve()
+    })
+
+    expect(onSubmit).not.toHaveBeenCalled()
+  })
+
+  it('does not hijack Space keydown when focus is inside an editable element', async () => {
+    const hook = renderHook(() =>
+      useVoiceConversation({
+        busy: false,
+        consumePendingResponse: vi.fn(),
+        enabled: true,
+        onSubmit: vi.fn(),
+        onTranscribeAudio: vi.fn(async () => 'hi'),
+        pendingResponse: () => null
+      })
+    )
+
+    await act(async () => {
+      await hook.result.current.start()
+    })
+    expect(micHandle.start).toHaveBeenCalledTimes(1)
+
+    const input = document.createElement('input')
+    document.body.appendChild(input)
+    input.focus()
+
+    const event = new KeyboardEvent('keydown', { cancelable: true, code: 'Space' })
+    input.dispatchEvent(event)
+
+    expect(event.defaultPrevented).toBe(false)
+    expect(micHandle.stop).not.toHaveBeenCalled()
+
+    input.remove()
+  })
+})

@@ -54,8 +54,8 @@ function hasStructuralParts(message: ChatMessage): boolean {
 
 /**
  * A live-turn row — the gateway's text-only `inflight` projection, a
- * still-streaming local bubble, or an interim row sealed inside the running
- * turn — as opposed to a committed transcript row.
+ * still-streaming local bubble, or a projection shell — as opposed to a
+ * committed historical transcript row.
  */
 function isLiveTailRow(message: ChatMessage): boolean {
   return (
@@ -64,6 +64,28 @@ function isLiveTailRow(message: ChatMessage): boolean {
     message.id.startsWith('inflight-assistant-') ||
     message.interim === true
   )
+}
+
+/** True only for a genuinely active / projection-shell assistant row. */
+function isActiveLiveProjectionRow(message: ChatMessage): boolean {
+  return (
+    message.pending === true ||
+    message.id.startsWith('assistant-stream-') ||
+    message.id.startsWith('inflight-assistant-')
+  )
+}
+
+/** Index of the last visible non-marker user message, or -1 if none. */
+function lastVisibleUserIndex(messages: ChatMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const candidate = messages[index]
+
+    if (candidate.role === 'user' && !candidate.hidden && !isGatewaySystemMarker(candidate)) {
+      return index
+    }
+  }
+
+  return -1
 }
 
 /**
@@ -181,18 +203,43 @@ export function chatPartsEquivalent(aPart: ChatMessage['parts'][number], bPart: 
   }
 
   if (aPart.type === 'tool-call') {
-    const aCall = aPart as { toolCallId?: string; toolName?: string; result?: unknown }
-    const bCall = bPart as { toolCallId?: string; toolName?: string; result?: unknown }
+    const aCall = aPart as {
+      argsText?: string
+      isError?: boolean
+      result?: unknown
+      toolCallId?: string
+      toolName?: string
+    }
+    const bCall = bPart as {
+      argsText?: string
+      isError?: boolean
+      result?: unknown
+      toolCallId?: string
+      toolName?: string
+    }
 
-    if (aCall.toolCallId !== bCall.toolCallId || aCall.toolName !== bCall.toolName) {
+    if (
+      aCall.toolCallId !== bCall.toolCallId ||
+      aCall.toolName !== bCall.toolName ||
+      Boolean(aCall.isError) !== Boolean(bCall.isError) ||
+      aCall.argsText !== bCall.argsText
+    ) {
       return false
     }
 
-    // Compare whether result is present (undefined on both or defined on both)
+    // Compare whether result is present and primitive equality when scalar.
     const aHasResult = aCall.result !== undefined
     const bHasResult = bCall.result !== undefined
 
-    return aHasResult === bHasResult
+    if (aHasResult !== bHasResult) {
+      return false
+    }
+
+    if (typeof aCall.result !== 'object' && typeof bCall.result !== 'object') {
+      return aCall.result === bCall.result
+    }
+
+    return true
   }
 
   // For all other handled part types (source, image, file, data, generative-ui,
@@ -262,41 +309,67 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
     return nextMessages
   }
 
-  const previousByRoleOrdinal = new Map<string, ChatMessage>()
+  const lastPrevUserIdx = lastVisibleUserIndex(previousMessages)
+  const lastNextUserIdx = lastVisibleUserIndex(nextMessages)
+
+  const previousByRowId = new Map<number, { index: number; message: ChatMessage }>()
+  const previousByRoleOrdinal = new Map<string, { index: number; message: ChatMessage }>()
   const previousRoleCounts = new Map<string, number>()
 
-  for (const message of previousMessages) {
+  for (let index = 0; index < previousMessages.length; index += 1) {
+    const message = previousMessages[index]
+
+    if (message.rowId !== undefined) {
+      previousByRowId.set(message.rowId, { index, message })
+    }
+
     const ordinal = previousRoleCounts.get(message.role) ?? 0
     previousRoleCounts.set(message.role, ordinal + 1)
-    previousByRoleOrdinal.set(`${message.role}:${ordinal}`, message)
+    previousByRoleOrdinal.set(`${message.role}:${ordinal}`, { index, message })
   }
 
   const nextRoleCounts = new Map<string, number>()
 
-  return nextMessages.map(message => {
+  return nextMessages.map((message, nextIndex) => {
     const ordinal = nextRoleCounts.get(message.role) ?? 0
     nextRoleCounts.set(message.role, ordinal + 1)
 
-    const previous = previousByRoleOrdinal.get(`${message.role}:${ordinal}`)
+    const byRowId = message.rowId !== undefined ? previousByRowId.get(message.rowId) : undefined
+    const byRoleOrdinal = !byRowId ? previousByRoleOrdinal.get(`${message.role}:${ordinal}`) : undefined
+    const previousEntry =
+      byRowId ??
+      (byRoleOrdinal &&
+      (message.rowId === undefined ||
+        byRoleOrdinal.message.rowId === undefined ||
+        message.rowId === byRoleOrdinal.message.rowId)
+        ? byRoleOrdinal
+        : undefined)
 
-    if (!previous) {
+    if (!previousEntry) {
       return message
     }
 
+    const previous = previousEntry.message
     const nextText = chatMessageText(message).trim()
     const previousText = chatMessageText(previous)
     const previousVisibleText = textWithoutEmbeddedImages(previousText)
     const previousTrimmed = previousVisibleText.trim()
     let preserved = message
 
+    const previousIsTrailingLive = previousEntry.index > lastPrevUserIdx && isLiveTailRow(previous)
+    const nextIsTrailingProjection = nextIndex > lastNextUserIdx && isActiveLiveProjectionRow(message)
+    const sameRowOrTrailingLive =
+      (previousIsTrailingLive && nextIsTrailingProjection) ||
+      (message.rowId !== undefined && message.rowId === previous.rowId) ||
+      message.id === previous.id
+
     // #75825: resume can project an empty (or lagging) inflight assistant shell
     // at the same role-ordinal as the live stream row that still holds the
     // streamed text, reasoning and tool calls. Prefer that richer pending row
     // instead of painting the shell — otherwise the reply vanishes until
-    // restart. Guarded to the same reply further along (see
-    // localPendingSupersedes) so a different turn at the same ordinal cannot
-    // hijack the slot.
-    if (localPendingSupersedes(previous, message)) {
+    // restart. Guarded to the same reply (same rowId/id or both trailing live)
+    // so an older multi-step interim bubble cannot hijack a later turn's slot.
+    if (sameRowOrTrailingLive && localPendingSupersedes(previous, message)) {
       return withAuthoritativeTurnState(previous, message)
     }
 
@@ -305,33 +378,32 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
     // Mid-turn, the authoritative text has advanced past the cached copy by one
     // or more deltas. That is still the same turn, and the cached row holds the
     // only copy of its reasoning / tool calls, so treat an extension as a match
-    // for structural carry-over. Attachment refs and image re-appending stay on
-    // the strict equality path — they reconcile a SETTLED row, and a growing
-    // row is by definition not settled.
-    //
-    // Live-tail identity: structure-only same-turn carry is allowed only when
-    // the *structure-bearing cached row* is still the in-flight stream
-    // (pending / stream id / interim). Marking only the text-only next row
-    // live is not enough — after compression a new live assistant can share a
-    // role ordinal with an unrelated historical structured row and must not
-    // inherit its reasoning/tool parts (#76444 review / salvage).
+    // for structural carry-over — only when both rows belong to the same
+    // trailing live turn (or share a durable id/rowId) so shifted ordinals from
+    // coalesced multi-step turns cannot graft old parts onto a newer answer.
     const sameTurn =
       sameText ||
-      (nextText.length > 0 && previousTrimmed.length > 0 && isStrictAnswerTextExtension(nextText, previousTrimmed)) ||
+      (sameRowOrTrailingLive &&
+        nextText.length > 0 &&
+        previousTrimmed.length > 0 &&
+        isStrictAnswerTextExtension(nextText, previousTrimmed)) ||
       (message.role === 'assistant' &&
         previous.role === 'assistant' &&
         hasStructuralParts(previous) &&
         !hasStructuralParts(message) &&
-        isLiveTailRow(previous))
+        previousIsTrailingLive &&
+        nextIsTrailingProjection)
 
     if (sameTurn) {
       preserved = preserveStructuralParts(preserved, previous)
 
-      // Never replace structured answer text with a non-extending flat dump.
+      // Never replace structured live-tail answer text with a non-extending flat dump.
       if (
         message.role === 'assistant' &&
         hasStructuralParts(previous) &&
         !hasStructuralParts(message) &&
+        previousIsTrailingLive &&
+        nextIsTrailingProjection &&
         !isStrictAnswerTextExtension(nextText, previousVisibleText)
       ) {
         const nonText = preserved.parts.filter(part => part.type !== 'text')
@@ -484,37 +556,88 @@ export function preserveLocalPendingTurnMessages(
   const nextIds = new Set(nextMessages.map(message => message.id))
   const previousRoleCounts = new Map<ChatMessage['role'], number>()
 
-  const newestOptimisticUser = [...previousMessages]
-    .reverse()
-    .find(message => message.role === 'user' && message.id.startsWith('user-'))
+  const lastPrevUserIdx = lastVisibleUserIndex(previousMessages)
+  const lastNextUserIdx = lastVisibleUserIndex(nextMessages)
+
+  const isTailOptimisticUser = (message: ChatMessage): boolean =>
+    message.role === 'user' &&
+    message.id.startsWith('user-') &&
+    !message.id.startsWith('user-inflight-') &&
+    !message.id.startsWith('user-queued-') &&
+    !message.id.startsWith('user-auto-')
+
+  const newestOptimisticUser = [...previousMessages].reverse().find(isTailOptimisticUser)
 
   // A mid-turn redirect inserts its correction as a second optimistic user row
   // directly before the live reply, so one turn can own a contiguous RUN of
   // them. Preserving only the newest keeps the correction and drops the prompt
-  // that started the turn. Widen to the run — but only the contiguous one: any
-  // `user-*` row separated by an assistant reply is stale post-compression
-  // history, which is what the newest-only rule exists to discard.
+  // that started the turn. Widen to the run — but only when it has not already
+  // received a completed assistant reply (if a settled `pending !== true`
+  // assistant sits after it, that turn already finished and must never
+  // teleport to the bottom when a newer background turn lands).
   const liveOptimisticUsers = new Set<ChatMessage>()
 
   if (newestOptimisticUser) {
-    for (let index = previousMessages.indexOf(newestOptimisticUser); index >= 0; index -= 1) {
-      const candidate = previousMessages[index]
+    const newestIdx = previousMessages.indexOf(newestOptimisticUser)
+    const hasSettledAssistantAfter = previousMessages
+      .slice(newestIdx + 1)
+      .some(candidate => candidate.role === 'assistant' && !candidate.hidden && candidate.pending !== true)
 
-      if (candidate.role !== 'user' || !candidate.id.startsWith('user-')) {
-        break
+    if (!hasSettledAssistantAfter) {
+      for (let index = newestIdx; index >= 0; index -= 1) {
+        const candidate = previousMessages[index]
+
+        if (!isTailOptimisticUser(candidate)) {
+          break
+        }
+
+        liveOptimisticUsers.add(candidate)
       }
-
-      liveOptimisticUsers.add(candidate)
     }
   }
 
+  const normalizeUserText = (value: string) => textWithoutReferenceLines(value).replace(/\s+/g, ' ').trim()
+  let lastNextAssistantIdx = -1
+
+  for (let index = nextMessages.length - 1; index >= 0; index -= 1) {
+    if (nextMessages[index].role === 'assistant' && !nextMessages[index].hidden) {
+      lastNextAssistantIdx = index
+      break
+    }
+  }
+
+  const trailingAuthoritativeUserTexts = new Set(
+    nextMessages
+      .slice(lastNextAssistantIdx + 1)
+      .filter(message => message.role === 'user' && !message.hidden)
+      .map(message => normalizeUserText(chatMessageText(message)))
+      .filter(Boolean)
+  )
   const latestAuthoritativeUser = [...nextMessages].reverse().find(message => message.role === 'user')
+  const latestPreviousUser = lastPrevUserIdx >= 0 ? previousMessages[lastPrevUserIdx] : null
+  const latestNextUser = lastNextUserIdx >= 0 ? nextMessages[lastNextUserIdx] : null
+  const trailingUserMatches =
+    !latestPreviousUser ||
+    !latestNextUser ||
+    normalizeUserText(chatMessageText(latestPreviousUser)) === normalizeUserText(chatMessageText(latestNextUser))
+  const trailingCommittedNextAssistants = nextMessages
+    .slice(lastNextUserIdx + 1)
+    .filter(
+      candidate =>
+        candidate.role === 'assistant' &&
+        !candidate.hidden &&
+        !candidate.pending &&
+        !candidate.id.startsWith('assistant-stream-') &&
+        !candidate.id.startsWith('inflight-assistant-')
+    )
   const preserved: ChatMessage[] = []
   // Authoritative id → richer local pending row. Replacing (not appending)
   // avoids painting both the empty inflight shell and the full stream bubble.
   const replacements = new Map<string, ChatMessage>()
 
-  for (const message of previousMessages) {
+  for (let prevIndex = 0; prevIndex < previousMessages.length; prevIndex += 1) {
+    const message = previousMessages[prevIndex]
+
     if (isGatewaySystemMarker(message)) {
       continue
     }
@@ -522,10 +645,17 @@ export function preserveLocalPendingTurnMessages(
     const ordinal = previousRoleCounts.get(message.role) ?? 0
     previousRoleCounts.set(message.role, ordinal + 1)
 
-    const isOptimisticUser = message.role === 'user' && message.id.startsWith('user-')
+    const isOptimisticUser = isTailOptimisticUser(message)
 
+    // Only assistant bubbles belonging to the TRAILING turn (after the last
+    // visible user message) can represent an uncommitted live reply. Earlier
+    // historical `assistant-stream-*` bubbles from prior multi-step tool turns
+    // are already committed (and coalesced by REST `toChatMessages`) — never
+    // let them overflow role ordinals and teleport to the bottom of the chat!
     const isPendingAssistant =
-      message.role === 'assistant' && (message.pending === true || message.id.startsWith('assistant-stream-'))
+      message.role === 'assistant' &&
+      prevIndex > lastPrevUserIdx &&
+      (message.pending === true || message.id.startsWith('assistant-stream-'))
 
     if (!isOptimisticUser && !isPendingAssistant) {
       continue
@@ -551,31 +681,38 @@ export function preserveLocalPendingTurnMessages(
 
     if (
       isOptimisticUser &&
-      latestAuthoritativeUser &&
-      textWithoutReferenceLines(chatMessageText(latestAuthoritativeUser)) ===
-        textWithoutReferenceLines(chatMessageText(message))
+      ((latestAuthoritativeUser &&
+        normalizeUserText(chatMessageText(latestAuthoritativeUser)) === normalizeUserText(chatMessageText(message))) ||
+        trailingAuthoritativeUserTexts.has(normalizeUserText(chatMessageText(message))))
     ) {
       continue
     }
 
     const authoritative = nextByRoleOrdinal.get(`${message.role}:${ordinal}`)
 
-    // A settled stream row (`pending: false` after message.complete) whose reply
-    // the authoritative transcript already carries under its committed id is
-    // stale: ordinal pairing can't see it, because the commit shifted the row
-    // one ordinal earlier, and re-appending it renders the same answer twice
-    // (#70209). Only text-identical rows are dropped — a settled row the backend
-    // has NOT committed yet is the only copy of that reply and must survive.
-    if (
-      isPendingAssistant &&
-      message.pending !== true &&
-      nextMessages.some(
-        candidate =>
-          candidate.role === 'assistant' &&
-          textWithoutReferenceLines(chatMessageText(candidate)) === textWithoutReferenceLines(chatMessageText(message))
-      )
-    ) {
-      continue
+    // A settled stream row (`pending: false` after message.complete or
+    // message.interim) whose reply the authoritative transcript already carries
+    // under its committed id — either verbatim OR merged into a single
+    // multi-step tool bubble by `toChatMessages` — is stale and must never be
+    // re-appended at the bottom of the chat (#70209 / multi-step ghost-surfing).
+    if (isPendingAssistant && message.pending !== true) {
+      const normalizedLocal = normalizeUserText(chatMessageText(message))
+      const alreadyInNext = nextMessages.some(candidate => {
+        if (candidate.role !== 'assistant' || candidate.hidden) {
+          return false
+        }
+
+        const normalizedCandidate = normalizeUserText(chatMessageText(candidate))
+
+        return (
+          normalizedCandidate === normalizedLocal ||
+          (normalizedLocal.length > 0 && normalizedCandidate.includes(normalizedLocal))
+        )
+      })
+
+      if (alreadyInNext || (trailingUserMatches && trailingCommittedNextAssistants.length > 0)) {
+        continue
+      }
     }
 
     if (authoritative) {
@@ -659,22 +796,98 @@ export function appendLiveSessionProjection(
   // A mid-turn redirect gives that turn a RUN of user rows (prompt +
   // corrections), so match the contiguous run ending at the latest user row
   // rather than the single last one.
-  const latestUserIndex = messages.map(message => message.role).lastIndexOf('user')
-  const latestUserRun: ChatMessage[] = []
+  const latestUserIndex = messages.findLastIndex(message => message.role === 'user' && !message.hidden)
+  const latestUserRun: Array<{ index: number; message: ChatMessage }> = []
 
-  for (let index = latestUserIndex; index >= 0 && messages[index].role === 'user'; index -= 1) {
-    latestUserRun.unshift(messages[index])
+  for (let index = latestUserIndex; index >= 0; index -= 1) {
+    const candidate = messages[index]
+
+    if (candidate.role === 'system' || candidate.hidden) {
+      continue
+    }
+
+    if (candidate.role !== 'user') {
+      break
+    }
+
+    latestUserRun.unshift({ index, message: candidate })
   }
 
-  const persistedInLatestRun = (text: string): boolean =>
-    latestUserRun.some(
-      message => textWithoutReferenceLines(chatMessageText(message)) === textWithoutReferenceLines(text)
-    )
+  const normalizeRunText = (value: string) => textWithoutReferenceLines(value).replace(/\s+/g, ' ').trim()
 
-  const inflightUserAlreadyPersisted = Boolean(inflightUser) && persistedInLatestRun(inflightUser)
+  const findInLatestRun = (text: string): number => {
+    const target = normalizeRunText(text)
+    const found = latestUserRun.find(({ message }) => normalizeRunText(chatMessageText(message)) === target)
+
+    return found ? found.index : -1
+  }
+
+  const persistedInLatestRun = (text: string): boolean => findInLatestRun(text) >= 0
+
+  const inflightUserIndex = inflightUser ? findInLatestRun(inflightUser) : -1
+  const inflightUserAlreadyPersisted = inflightUserIndex >= 0
+
+  // If the backend retained a non-streaming error snapshot for an OLDER user
+  // prompt in the trailing unanswered run and newer user prompts already follow
+  // it, never duplicate the older user or pin the stale error after the newer
+  // prompts — splice it right after its owning user (or drop if already there).
+  const staleErrorOwnerIndex =
+    inflightError &&
+    !inflightStreaming &&
+    !queuedUser &&
+    inflightUserIndex >= 0 &&
+    latestUserIndex > inflightUserIndex
+      ? inflightUserIndex
+      : -1
+
+  if (staleErrorOwnerIndex >= 0) {
+    const liveStreamId = `assistant-stream-${sessionId}`
+    let alreadyHasError = false
+
+    for (let probe = staleErrorOwnerIndex + 1; probe < messages.length; probe += 1) {
+      const candidate = messages[probe]
+
+      if (candidate.hidden || candidate.role === 'system') {
+        continue
+      }
+
+      if (candidate.role === 'user') {
+        break
+      }
+
+      if (
+        candidate.role === 'assistant' &&
+        (candidate.id === liveStreamId ||
+          (candidate.error && normalizeRunText(candidate.error) === normalizeRunText(inflightError)))
+      ) {
+        alreadyHasError = true
+        break
+      }
+    }
+
+    if (alreadyHasError) {
+      return messages
+    }
+
+    const splicedError: ChatMessage = {
+      id: liveStreamId,
+      role: 'assistant',
+      parts: inflightAssistant ? [assistantTextPart(inflightAssistant)] : [],
+      pending: false,
+      error: inflightError
+    }
+
+    return [
+      ...messages.slice(0, staleErrorOwnerIndex + 1),
+      splicedError,
+      ...messages.slice(staleErrorOwnerIndex + 1)
+    ]
+  }
+
+  const missingInflightUsers: ChatMessage[] = []
 
   if (inflightUser && !inflightUserAlreadyPersisted) {
-    projected.push({
+    missingInflightUsers.push({
       id: `user-inflight-${sessionId}`,
       role: 'user',
       parts: [textPart(inflightUser)]
@@ -690,11 +903,42 @@ export function appendLiveSessionProjection(
       continue
     }
 
-    projected.push({
+    missingInflightUsers.push({
       id: `user-inflight-correction-${index}-${sessionId}`,
       role: 'user',
       parts: [textPart(correction)]
     })
+  }
+
+  let baseMessages = messages
+  let effectiveLatestUserIndex = latestUserIndex
+
+  if (missingInflightUsers.length > 0) {
+    let firstTrailingLiveAssistantIdx = -1
+
+    for (let i = Math.max(0, latestUserIndex + 1); i < messages.length; i += 1) {
+      const candidate = messages[i]
+
+      if (candidate.role === 'assistant' && !candidate.hidden && isLiveTailRow(candidate)) {
+        firstTrailingLiveAssistantIdx = i
+        break
+      }
+    }
+
+    if (firstTrailingLiveAssistantIdx >= 0) {
+      // A live assistant stream row already arrived before its triggering
+      // user/bg-process row landed (e.g. autonomous turn or missed message.start).
+      // Splice the missing user row(s) BEFORE the live assistant so we never
+      // render [Assistant Above, User Below].
+      baseMessages = [
+        ...messages.slice(0, firstTrailingLiveAssistantIdx),
+        ...missingInflightUsers,
+        ...messages.slice(firstTrailingLiveAssistantIdx)
+      ]
+      effectiveLatestUserIndex = firstTrailingLiveAssistantIdx + missingInflightUsers.length - 1
+    } else {
+      projected.push(...missingInflightUsers)
+    }
   }
 
   // Keep a pending assistant boundary even before the first delta when a
@@ -709,20 +953,22 @@ export function appendLiveSessionProjection(
   const liveStreamId = `assistant-stream-${sessionId}`
 
   const liveAssistantOfCurrentTurn = ((): ChatMessage | null => {
-    const byStreamId = messages.find(message => message.id === liveStreamId)
+    const byStreamId = baseMessages.find(
+      (message, index) => index > effectiveLatestUserIndex && message.id === liveStreamId
+    )
 
     if (byStreamId) {
       return byStreamId
     }
 
     // Assistants after the latest user row belong to this turn's tail.
-    if (latestUserIndex < 0) {
+    if (effectiveLatestUserIndex < 0 && baseMessages.length === 0) {
       return null
     }
 
-    for (let index = messages.length - 1; index > latestUserIndex; index -= 1) {
-      if (messages[index].role === 'assistant') {
-        return messages[index]
+    for (let index = baseMessages.length - 1; index > effectiveLatestUserIndex; index -= 1) {
+      if (baseMessages[index].role === 'assistant' && !baseMessages[index].hidden) {
+        return baseMessages[index]
       }
     }
 
@@ -735,12 +981,59 @@ export function appendLiveSessionProjection(
     isLiveTailRow(liveAssistantOfCurrentTurn)
   )
 
+  const canUpdateLiveAssistantInPlace = Boolean(
+    liveAssistantOfCurrentTurn &&
+    (liveAssistantOfCurrentTurn.id === liveStreamId ||
+      liveAssistantOfCurrentTurn.id.startsWith('inflight-assistant-') ||
+      (liveAssistantOfCurrentTurn.pending === true && !liveAssistantOfCurrentTurn.interim) ||
+      (Boolean(inflightError) &&
+        !inflightStreaming &&
+        liveAssistantOfCurrentTurn.id.startsWith('assistant-stream-') &&
+        !liveAssistantOfCurrentTurn.interim))
+  )
+
   if (inflightAssistant || inflightStreaming || inflightError || (inflightUser && queuedUser)) {
     if (turnAlreadyStructured && !inflightError) {
       // Structure is authoritative; skip the text-only dump row.
+    } else if (canUpdateLiveAssistantInPlace && liveAssistantOfCurrentTurn) {
+      // Update existing live stream row in place instead of pushing a second
+      // row (whether it uses `assistant-stream-${sessionId}` or `assistant-stream-${ts}-${seq}`).
+      const targetId = liveAssistantOfCurrentTurn.id
+
+      baseMessages = baseMessages.map((message, index) => {
+        if (index <= effectiveLatestUserIndex || message.id !== targetId) {
+          return message
+        }
+
+        const existingText = chatMessageText(message).trim()
+        const shouldExtendText =
+          !hasStructuralParts(message) &&
+          inflightAssistant.trim().length > 0 &&
+          (message.parts.length === 0 || isStrictAnswerTextExtension(inflightAssistant, existingText))
+
+        return {
+          ...message,
+          parts: shouldExtendText
+            ? [assistantTextPart(inflightAssistant)]
+            : message.parts.length > 0
+              ? message.parts
+              : inflightAssistant
+                ? [assistantTextPart(inflightAssistant)]
+                : [],
+          pending: inflightStreaming,
+          ...(inflightError ? { error: inflightError } : {})
+        }
+      })
     } else {
+      // Avoid id collision with a historical error row from an earlier turn
+      // that still carries `assistant-stream-${sessionId}`.
+      const hasHistoricalStreamIdCollision = baseMessages.some(message => message.id === liveStreamId)
+      const projectedAssistantId = hasHistoricalStreamIdCollision
+        ? `${liveStreamId}-turn-${Math.max(0, effectiveLatestUserIndex + 1)}`
+        : liveStreamId
+
       projected.push({
-        id: liveStreamId,
+        id: projectedAssistantId,
         role: 'assistant',
         parts: inflightAssistant ? [assistantTextPart(inflightAssistant)] : [],
         pending: inflightStreaming,
@@ -757,7 +1050,7 @@ export function appendLiveSessionProjection(
     })
   }
 
-  return projected.length ? [...messages, ...projected] : messages
+  return projected.length ? [...baseMessages, ...projected] : baseMessages
 }
 
 export interface BranchMessage {

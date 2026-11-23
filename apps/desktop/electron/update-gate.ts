@@ -25,13 +25,15 @@
  * waiter could slip through mid-update.
  */
 
-export type UpdateGateReason = 'marker' | 'update-in-flight' | null
+export type UpdateGateReason = 'marker' | 'update-in-flight' | 'uninstall-in-flight' | null
 
 export interface UpdateGateDeps {
   /** True when a live on-disk update marker exists (see update-marker.ts). */
   hasLiveMarker: () => boolean
   /** True while this process is inside applyUpdates()' critical section. */
   isUpdateInFlight: () => boolean
+  /** True while this process is inside runDesktopUninstall()'s teardown/handoff. */
+  isUninstallInFlight?: () => boolean
 }
 
 /** Why the gate is closed right now, or null when it is open. */
@@ -42,6 +44,10 @@ export function updateGateReason(deps: UpdateGateDeps): UpdateGateReason {
 
   if (deps.isUpdateInFlight()) {
     return 'update-in-flight'
+  }
+
+  if (deps.isUninstallInFlight?.()) {
+    return 'uninstall-in-flight'
   }
 
   return null

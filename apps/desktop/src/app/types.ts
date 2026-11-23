@@ -173,6 +173,8 @@ export interface SidebarNavItem {
 
 export interface ClientSessionState {
   storedSessionId: string | null
+  /** Normalized profile key owning this runtime (e.g. 'default', 'work'). */
+  profile?: string
   messages: ChatMessage[]
   branch: string
   cwd: string

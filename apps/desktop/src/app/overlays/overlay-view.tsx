@@ -1,4 +1,4 @@
-import { type CSSProperties, type ReactNode, useEffect } from 'react'
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 
 import { TITLEBAR_HEIGHT } from '@/app/shell/titlebar'
 import { Button } from '@/components/ui/button'
@@ -6,6 +6,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { translateNow } from '@/i18n'
 import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { triggerHaptic } from '@/lib/haptics'
+import { motionMs } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 // Shared top clearance for overlay content that sits *beside* the floating
@@ -33,15 +34,52 @@ export function OverlayView({
   headerContent,
   rootClassName
 }: OverlayViewProps) {
-  const closeOverlay = () => {
+  const [closing, setClosing] = useState(false)
+  const closingRef = useRef(false)
+  const closeTimerRef = useRef<number | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
+
+  const closeOverlay = useCallback(() => {
+    if (closingRef.current) {
+      return
+    }
+
     triggerHaptic('close')
-    onClose()
-  }
+    const exitMs = motionMs(135)
+
+    if (exitMs <= 0) {
+      onCloseRef.current()
+
+      return
+    }
+
+    closingRef.current = true
+    setClosing(true)
+    closeTimerRef.current = window.setTimeout(() => {
+      closeTimerRef.current = null
+      onCloseRef.current()
+    }, exitMs)
+  }, [])
+
+  // eslint-disable-next-line no-restricted-syntax -- timer handle cleanup on unmount
+  useEffect(() => {
+    return () => {
+      if (closeTimerRef.current !== null) {
+        window.clearTimeout(closeTimerRef.current)
+        closeTimerRef.current = null
+      }
+    }
+  }, [])
 
   // Esc dismisses every OverlayView-based overlay. Nested Radix dialogs
   // stop propagation themselves, so opening (e.g.) the model picker inside
   // Settings still closes the picker first instead of the underlying overlay.
   useEffect(() => {
+    if (closing) {
+      return undefined
+    }
+
     const releaseLayer = pushEscapeLayer(ESCAPE_PRIORITY.overlay)
 
     const onKeyDown = (event: KeyboardEvent) => {
@@ -50,8 +88,7 @@ export function OverlayView({
       }
 
       event.preventDefault()
-      triggerHaptic('close')
-      onClose()
+      closeOverlay()
     }
 
     window.addEventListener('keydown', onKeyDown)
@@ -60,19 +97,21 @@ export function OverlayView({
       window.removeEventListener('keydown', onKeyDown)
       releaseLayer()
     }
-  }, [onClose])
+  }, [closeOverlay, closing])
 
   return (
     <div
       className={cn(
-        'fixed inset-0 z-50 bg-black/22 backdrop-blur-[0.125rem]',
+        'hermes-overlay-backdrop fixed inset-0 z-50 bg-black/22 backdrop-blur-[0.125rem]',
         // Equidistant inset on every side. The top value is driven by the
         // titlebar height so the card clears the OS traffic-lights vertically;
         // since the card top already sits below them, the left needs no extra
         // inset — keeping all sides equal so the card is ~full-width at any size.
         'p-[calc(var(--titlebar-height)+0.625rem)]',
-        'sm:p-[calc(var(--titlebar-height)+0.875rem)]'
+        'sm:p-[calc(var(--titlebar-height)+0.875rem)]',
+        closing && 'pointer-events-none'
       )}
+      data-native-motion="overlay"
       // Every OverlayView-based overlay (settings, command-center, agents, cron,
       // profiles, star map, …) covers the chat while the composer stays mounted
       // beneath it. This marker tells `composerFocusBlockedBySurface` to stand
@@ -80,6 +119,7 @@ export function OverlayView({
       // leak into the hidden composer (and the overlay's own bare-key shortcuts,
       // e.g. star map's Space, keep working).
       data-overlay-surface=""
+      data-state={closing ? 'closed' : 'open'}
       onClick={event => {
         if (event.target === event.currentTarget) {
           closeOverlay()
@@ -95,9 +135,10 @@ export function OverlayView({
     >
       <div
         className={cn(
-          'relative flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-chat-surface-background) shadow-md',
+          'hermes-overlay-card relative flex h-full min-h-0 flex-col overflow-hidden rounded-xl border border-(--ui-stroke-secondary) bg-(--ui-chat-surface-background) shadow-md',
           rootClassName
         )}
+        data-state={closing ? 'closed' : 'open'}
       >
         <div className="pointer-events-none absolute inset-x-0 top-0 z-10 h-[calc(var(--titlebar-height)+0.1875rem)] [-webkit-app-region:drag]">
           {headerContent && (

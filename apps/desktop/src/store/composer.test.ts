@@ -148,4 +148,19 @@ describe('session drafts', () => {
     clearSessionDraft('from')
     clearSessionDraft('to')
   })
+
+  it('T5-P1-10: caps in-memory draftsBySession at 50 entries via LRU eviction', () => {
+    for (let i = 0; i < 60; i += 1) {
+      stashSessionDraft(`lru-${i}`, `draft-${i}`, [attachment({ id: `att-${i}` })])
+    }
+
+    for (let i = 0; i < 10; i += 1) {
+      expect(takeSessionDraft(`lru-${i}`)).toEqual({ attachments: [], text: '' })
+    }
+
+    for (let i = 10; i < 60; i += 1) {
+      expect(takeSessionDraft(`lru-${i}`).text).toBe(`draft-${i}`)
+      clearSessionDraft(`lru-${i}`)
+    }
+  })
 })

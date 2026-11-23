@@ -1626,6 +1626,7 @@ def switch_model(
                 _kenv = str(_ucfg.get("key_env", "") or "").strip()
                 if _kenv:
                     _ukey = os.environ.get(_kenv, "").strip()
+            from hermes_cli.auth import AuthError
             try:
                 runtime = resolve_runtime_provider(
                     requested=target_provider,
@@ -1636,6 +1637,15 @@ def switch_model(
                 api_key = runtime.get("api_key", "") or _ukey
                 base_url = runtime.get("base_url", "") or _user_pdef.base_url
                 api_mode = runtime.get("api_mode", "")
+            except AuthError:
+                if target_provider in {
+                    "vertex", "custom:vertex", "google-vertex",
+                    "vertex-ai", "gcp-vertex", "vertexai",
+                }:
+                    raise
+                api_key = _ukey
+                base_url = _user_pdef.base_url
+                api_mode = ""
             except Exception:
                 api_key = _ukey
                 base_url = _user_pdef.base_url
@@ -2443,6 +2453,13 @@ def list_authenticated_providers(
                 model_ids = curated.get(hermes_slug, []) or curated.get(pid, [])
                 if hermes_slug in _MODELS_DEV_PREFERRED:
                     model_ids = _merge_with_models_dev(hermes_slug, model_ids)
+        configured_models: list[str] = []
+        if isinstance(user_providers, dict):
+            configured = user_providers.get(hermes_slug) or user_providers.get(pid)
+            if isinstance(configured, dict):
+                configured_models = _declared_model_ids(configured.get("models"))
+        if configured_models:
+            model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
         total = len(model_ids)
         if hermes_slug in _UNCAPPED_PICKER_PROVIDERS:
             top = model_ids  # Aggregator: show full catalog regardless of max_models
@@ -2844,6 +2861,9 @@ def list_authenticated_providers(
         groups: "OrderedDict[tuple, dict]" = OrderedDict()
         for entry in custom_providers:
             if not isinstance(entry, dict):
+                continue
+            _pkey = str(entry.get("provider_key") or "").strip().lower()
+            if _pkey and _pkey in seen_slugs:
                 continue
 
             raw_name = (entry.get("name") or "").strip()

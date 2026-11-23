@@ -147,6 +147,27 @@ _log = logging.getLogger(__name__)
 # when the same module is used across TestClient instances or uvicorn reloads.
 # ---------------------------------------------------------------------------
 
+def _desktop_cron_can_dispatch() -> bool:
+    """Return False when a live gateway owns the current HERMES_HOME."""
+    try:
+        from gateway.status import (
+            get_running_pid,
+            get_runtime_status_running_pid,
+            read_runtime_status,
+        )
+        from hermes_constants import get_hermes_home
+
+        home = get_hermes_home()
+        if get_running_pid(home / "gateway.pid", cleanup_stale=False) is not None:
+            return False
+        runtime = read_runtime_status(path=home / "gateway_state.json")
+        if get_runtime_status_running_pid(runtime, expected_home=home) is not None:
+            return False
+    except Exception as exc:
+        _log.debug("Desktop cron gateway-ownership probe failed: %s", exc)
+    return True
+
+
 def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60) -> None:
     """Tick the cron scheduler from inside the desktop dashboard backend.
 
@@ -156,16 +177,24 @@ def _start_desktop_cron_ticker(stop_event: "threading.Event", interval: int = 60
     scheduler provider here (no live adapters; delivery falls back to the
     per-platform send path).
 
-    Cross-process safe: the built-in provider's ``cron.scheduler.tick`` takes
-    the ``cron/.tick.lock`` file lock, so this never double-fires alongside a
-    real gateway on the same HERMES_HOME — whichever process grabs the lock
-    first wins the tick.
+    Cross-process safe: yields to any live gateway owning the same HERMES_HOME
+    before startup and on every tick via ``can_dispatch``, in addition to
+    ``cron/.tick.lock`` and durable run claims.
     """
-    from cron.scheduler_provider import resolve_cron_scheduler
+    from cron.scheduler_provider import InProcessCronScheduler, resolve_cron_scheduler
+
+    while not stop_event.is_set() and not _desktop_cron_can_dispatch():
+        _log.debug("Desktop cron ticker yielding to live gateway on same HERMES_HOME")
+        stop_event.wait(interval)
+    if stop_event.is_set():
+        return
 
     provider = resolve_cron_scheduler()
     _log.info("Desktop cron scheduler started (provider=%s, interval=%ds)", provider.name, interval)
-    provider.start(stop_event, interval=interval)
+    if isinstance(provider, InProcessCronScheduler):
+        provider.start(stop_event, interval=interval, can_dispatch=_desktop_cron_can_dispatch)
+    else:
+        provider.start(stop_event, interval=interval)
 
 
 def _warm_gateway_module() -> None:
@@ -366,17 +395,6 @@ _reveal_timestamps: List[float] = []
 _REVEAL_MAX_PER_WINDOW = 5
 _REVEAL_WINDOW_SECONDS = 30
 
-# CORS: restrict to localhost origins only.  The web UI is intended to run
-# locally; binding to 0.0.0.0 with allow_origins=["*"] would let any website
-# read/modify config and secrets.
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
 # ---------------------------------------------------------------------------
 # Endpoints that do NOT require the session token.  Everything else under
 # /api/ is gated by the auth middleware below.
@@ -535,156 +553,6 @@ def _is_accepted_host(host_header: str, bound_host: str) -> bool:
     return host_only == bound_lc
 
 
-@app.middleware("http")
-async def host_header_middleware(request: Request, call_next):
-    """Reject requests whose Host header doesn't match the bound interface.
-
-    Defends against DNS rebinding: a victim browser on a localhost
-    dashboard is tricked into fetching from an attacker hostname that
-    TTL-flips to 127.0.0.1. CORS and same-origin checks don't help —
-    the browser now treats the attacker origin as same-origin with the
-    dashboard. Host-header validation at the app layer catches it.
-
-    See GHSA-ppp5-vxwm-4cf7.
-    """
-    # Store the bound host on app.state so this middleware can read it —
-    # set by start_server() at listen time.
-    bound_host = getattr(app.state, "bound_host", None)
-    if bound_host:
-        host_header = request.headers.get("host", "")
-        if not _is_accepted_host(host_header, bound_host):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "detail": (
-                        "Invalid Host header. Dashboard requests must use "
-                        "the hostname the server was bound to."
-                    ),
-                },
-            )
-    return await call_next(request)
-
-
-@app.middleware("http")
-async def _plugin_api_runtime_gate(request: Request, call_next):
-    """Block requests to disabled plugin API routes at request time.
-
-    :func:`_mount_plugin_api_routes` gates at import time, but if a plugin
-    is disabled *after* the dashboard is already running, its FastAPI router
-    remains mounted until restart.  This middleware enforces the enabled/
-    disabled policy on every request to ``/api/plugins/{name}/...`` so that
-    runtime config changes take effect immediately.
-
-    Registered BEFORE the auth middlewares (so it executes AFTER them): a
-    request that hasn't cleared auth must get auth's 401 first, never this
-    gate's 404 — otherwise an unauthenticated caller could fingerprint which
-    plugins are installed/enabled by reading the status code. We only reach
-    the enabled/disabled check for a request that auth already let through.
-    """
-    path = request.url.path
-    if path.startswith("/api/plugins/"):
-        # Only gate authenticated requests. Unauthenticated ones fall
-        # through so auth_middleware / the OAuth gate return 401 first and
-        # this route can't be used as a plugin-name oracle.
-        _authed = (
-            getattr(request.state, "token_authenticated", False)
-            or getattr(request.app.state, "auth_required", False)
-            or _has_valid_session_token(request)
-            or _has_valid_query_token(request, path)
-        )
-        if _authed:
-            # Extract plugin name from /api/plugins/<name>/...
-            parts = path.split("/")
-            # parts: ['', 'api', 'plugins', '<name>', ...]
-            if len(parts) >= 4:
-                plugin_name = parts[3]
-                if plugin_name:
-                    try:
-                        from hermes_cli.plugins_cmd import (
-                            _get_enabled_set,
-                            _get_disabled_set,
-                        )
-                        enabled_set = _get_enabled_set()
-                        disabled_set = _get_disabled_set()
-                    except Exception:
-                        enabled_set = set()
-                        disabled_set = set()
-                    # Determine plugin source.  Check the cached plugin list;
-                    # if not found, assume user plugin (safe default — blocks).
-                    plugins = _get_dashboard_plugins()
-                    plugin = next(
-                        (p for p in plugins if p.get("name") == plugin_name),
-                        None,
-                    )
-                    source = plugin.get("source") if plugin else "user"
-                    if source == "user":
-                        if plugin_name in disabled_set or plugin_name not in enabled_set:
-                            return JSONResponse(
-                                status_code=404,
-                                content={"detail": "Plugin not found"},
-                            )
-                    elif source == "bundled":
-                        if plugin_name in disabled_set:
-                            return JSONResponse(
-                                status_code=404,
-                                content={"detail": "Plugin not found"},
-                            )
-    return await call_next(request)
-
-
-# ---------------------------------------------------------------------------
-# Dashboard OAuth auth gate — engaged only when start_server flags the
-# bind as non-loopback-without-insecure.  No-op pass-through in loopback
-# mode so the legacy auth_middleware (below) handles those binds via
-# the injected ``_SESSION_TOKEN``.  Registered between host_header and
-# auth_middleware so the order is: host check → cookie auth → token auth.
-# ---------------------------------------------------------------------------
-
-
-@app.middleware("http")
-async def _dashboard_auth_gate(request: Request, call_next):
-    from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
-    return await gated_auth_middleware(request, call_next)
-
-
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
-    """Require the session token on all /api/ routes except the public list."""
-    # A request already authenticated by the token-auth seam (a service caller
-    # presenting a bearer token on a registered token route) carries
-    # ``token_authenticated`` — never bounce it through the cookie/session gate.
-    if getattr(request.state, "token_authenticated", False):
-        return await call_next(request)
-    # When the OAuth gate is active, cookie-based auth (gated_auth_middleware
-    # above) is authoritative.  The legacy _SESSION_TOKEN path is loopback-only
-    # and is skipped here so the gate's session attachment isn't overridden.
-    if getattr(request.app.state, "auth_required", False):
-        return await call_next(request)
-    path = request.url.path
-    is_mcp_oauth_callback = path.startswith("/api/mcp/oauth/callback/")
-    if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not is_mcp_oauth_callback:
-        if not _has_valid_session_token(request) and not _has_valid_query_token(request, path):
-            return JSONResponse(
-                status_code=401,
-                content={"detail": "Unauthorized"},
-            )
-    return await call_next(request)
-
-
-@app.middleware("http")
-async def _token_auth_seam(request: Request, call_next):
-    """Outermost auth seam: non-interactive bearer-token auth for opted-in routes.
-
-    Registered LAST so it runs FIRST (Starlette middleware is outermost-last).
-    A registered token route is fully owned here — authenticate by token,
-    attach the principal + ``token_authenticated`` flag, and let the downstream
-    cookie/session gates skip enforcement. Non-token routes pass straight
-    through untouched.
-    """
-    from hermes_cli.dashboard_auth.token_auth import token_auth_middleware
-    return await token_auth_middleware(request, call_next)
-
-
 # ---------------------------------------------------------------------------
 # Dashboard component health — in-process error/self-test counters that feed
 # the ``components`` dict on ``/api/status``.  That endpoint is in
@@ -748,14 +616,180 @@ class DashboardHealth:
 DASHBOARD_HEALTH = DashboardHealth()
 
 
+# ---------------------------------------------------------------------------
+# Middleware stack (Starlette wraps LIFO: innermost first -> outermost last).
+# Incoming request execution order:
+#   1. _dashboard_health_middleware (outermost: counts 5xx / unhandled errors)
+#   2. host_header_middleware       (rejects DNS-rebinding Host headers -> 400)
+#   3. CORSMiddleware               (handles localhost OPTIONS preflight -> 200)
+#   4. _token_auth_seam             (non-interactive service bearer token)
+#   5. auth_middleware              (loopback session token check -> 401)
+#   6. _dashboard_auth_gate         (non-loopback OAuth/cookie gate)
+#   7. _plugin_api_runtime_gate     (innermost: 404 disabled plugins post-auth)
+# ---------------------------------------------------------------------------
+
+
+@app.middleware("http")
+async def _plugin_api_runtime_gate(request: Request, call_next):
+    """Block requests to disabled plugin API routes at request time.
+
+    :func:`_mount_plugin_api_routes` gates at import time, but if a plugin
+    is disabled *after* the dashboard is already running, its FastAPI router
+    remains mounted until restart.  This middleware enforces the enabled/
+    disabled policy on every request to ``/api/plugins/{name}/...`` so that
+    runtime config changes take effect immediately.
+
+    Registered FIRST (innermost) so it executes AFTER the auth middlewares: a
+    request that hasn't cleared auth must get auth's 401 first, never this
+    gate's 404 — otherwise an unauthenticated caller could fingerprint which
+    plugins are installed/enabled by reading the status code.
+    """
+    path = request.url.path
+    if path.startswith("/api/plugins/"):
+        # Only gate authenticated requests. Unauthenticated ones fall
+        # through so auth_middleware / the OAuth gate return 401 first and
+        # this route can't be used as a plugin-name oracle.
+        _authed = (
+            getattr(request.state, "token_authenticated", False)
+            or getattr(request.app.state, "auth_required", False)
+            or _has_valid_session_token(request)
+            or _has_valid_query_token(request, path)
+        )
+        if _authed:
+            # Extract plugin name from /api/plugins/<name>/...
+            parts = path.split("/")
+            # parts: ['', 'api', 'plugins', '<name>', ...]
+            if len(parts) >= 4:
+                plugin_name = parts[3]
+                if plugin_name:
+                    try:
+                        from hermes_cli.plugins_cmd import (
+                            _get_enabled_set,
+                            _get_disabled_set,
+                        )
+                        enabled_set = _get_enabled_set()
+                        disabled_set = _get_disabled_set()
+                    except Exception:
+                        enabled_set = set()
+                        disabled_set = set()
+                    # Determine plugin source.  Check the cached plugin list;
+                    # if not found, assume user plugin (safe default — blocks).
+                    plugins = _get_dashboard_plugins()
+                    plugin = next(
+                        (p for p in plugins if p.get("name") == plugin_name),
+                        None,
+                    )
+                    source = plugin.get("source") if plugin else "user"
+                    if source == "user":
+                        if plugin_name in disabled_set or plugin_name not in enabled_set:
+                            return JSONResponse(
+                                status_code=404,
+                                content={"detail": "Plugin not found"},
+                            )
+                    elif source == "bundled":
+                        if plugin_name in disabled_set:
+                            return JSONResponse(
+                                status_code=404,
+                                content={"detail": "Plugin not found"},
+                            )
+    return await call_next(request)
+
+
+# Dashboard OAuth auth gate — engaged only when start_server flags the
+# bind as non-loopback-without-insecure.  No-op pass-through in loopback
+# mode so auth_middleware handles those binds via ``_SESSION_TOKEN``.
+@app.middleware("http")
+async def _dashboard_auth_gate(request: Request, call_next):
+    from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
+    return await gated_auth_middleware(request, call_next)
+
+
+@app.middleware("http")
+async def auth_middleware(request: Request, call_next):
+    """Require the session token on all /api/ routes except the public list."""
+    # A request already authenticated by the token-auth seam (a service caller
+    # presenting a bearer token on a registered token route) carries
+    # ``token_authenticated`` — never bounce it through the cookie/session gate.
+    if getattr(request.state, "token_authenticated", False):
+        return await call_next(request)
+    # When the OAuth gate is active, cookie-based auth (gated_auth_middleware)
+    # is authoritative.  The legacy _SESSION_TOKEN path is loopback-only
+    # and is skipped here so the gate's session attachment isn't overridden.
+    if getattr(request.app.state, "auth_required", False):
+        return await call_next(request)
+    path = request.url.path
+    is_mcp_oauth_callback = path.startswith("/api/mcp/oauth/callback/")
+    if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not is_mcp_oauth_callback:
+        if not _has_valid_session_token(request) and not _has_valid_query_token(request, path):
+            return JSONResponse(
+                status_code=401,
+                content={"detail": "Unauthorized"},
+            )
+    return await call_next(request)
+
+
+@app.middleware("http")
+async def _token_auth_seam(request: Request, call_next):
+    """Non-interactive bearer-token auth for opted-in routes.
+
+    Executes before ``auth_middleware`` and ``_dashboard_auth_gate`` (and after
+    ``CORSMiddleware`` and ``host_header_middleware``). A registered token route
+    is authenticated here, attaching the principal + ``token_authenticated``
+    flag so downstream cookie/session gates skip enforcement.
+    """
+    from hermes_cli.dashboard_auth.token_auth import token_auth_middleware
+    return await token_auth_middleware(request, call_next)
+
+
+# CORS: restrict to localhost origins only.  The web UI is intended to run
+# locally; binding to 0.0.0.0 with allow_origins=["*"] would let any website
+# read/modify config and secrets. Registered outside auth middlewares so
+# unauthenticated OPTIONS preflight requests receive CORS headers.
+app.add_middleware(
+    CORSMiddleware,
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def host_header_middleware(request: Request, call_next):
+    """Reject requests whose Host header doesn't match the bound interface.
+
+    Defends against DNS rebinding: a victim browser on a localhost
+    dashboard is tricked into fetching from an attacker hostname that
+    TTL-flips to 127.0.0.1. CORS and same-origin checks don't help —
+    the browser now treats the attacker origin as same-origin with the
+    dashboard. Host-header validation at the app layer catches it.
+
+    Registered outside CORS and auth middlewares so forged Host headers are
+    rejected with 400 before auth or CORS processing. See GHSA-ppp5-vxwm-4cf7.
+    """
+    bound_host = getattr(app.state, "bound_host", None)
+    if bound_host:
+        host_header = request.headers.get("host", "")
+        if not _is_accepted_host(host_header, bound_host):
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": (
+                        "Invalid Host header. Dashboard requests must use "
+                        "the hostname the server was bound to."
+                    ),
+                },
+            )
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def _dashboard_health_middleware(request: Request, call_next):
     """Outermost middleware: count unhandled exceptions and 5xx responses.
 
-    Registered after ``_token_auth_seam`` so it is the outermost layer
-    (Starlette middleware is outermost-last) — nothing below can raise past
-    it unseen.  Records into :data:`DASHBOARD_HEALTH` and re-raises; never
-    swallows or alters the response.
+    Registered LAST so it is the outermost layer (Starlette middleware is
+    outermost-last) — nothing below can raise past it unseen. Records into
+    :data:`DASHBOARD_HEALTH` and re-raises; never swallows or alters the
+    response.
     """
     try:
         response = await call_next(request)
@@ -1830,10 +1864,9 @@ def _is_sensitive_path(path: Path) -> bool:
     the canonical guards cover as directory trees but a basename-only check
     would miss.
 
-    Read-side only: this guards list/read/download (the #57505 exfil surface).
-    The write endpoints (upload/mkdir/delete) are a separate threat class
-    handled by the write-path checks; extending this guard to them is out of
-    scope for this fix.
+    Protects both reads and writes/deletes across ``/api/files/*`` and
+    ``/api/fs/*`` (list/read/download/upload/mkdir/delete/write-text) so
+    credential material cannot be exposed, overwritten, or deleted.
     """
     if _is_sensitive_filename(path.name):
         return True
@@ -1903,7 +1936,7 @@ _FS_MIME_TYPES = {
 }
 
 
-def _fs_path(raw_path: str) -> Path:
+def _fs_candidate_path(raw_path: str, policy: ManagedFilesPolicy) -> Path:
     raw = str(raw_path or "").strip()
     if not raw:
         raise HTTPException(status_code=400, detail="Path is required")
@@ -1917,10 +1950,40 @@ def _fs_path(raw_path: str) -> Path:
             raw = urllib.request.url2pathname(parsed.path)
         candidate = Path(raw).expanduser()
         if not candidate.is_absolute():
-            candidate = Path.cwd() / candidate
-        return candidate.resolve(strict=False)
+            if policy.locked_root is not None:
+                if ".." in candidate.parts:
+                    raise HTTPException(status_code=400, detail="Path cannot contain '..'")
+                candidate = policy.locked_root / candidate
+            else:
+                candidate = Path.cwd() / candidate
+        return candidate
+    except HTTPException:
+        raise
     except (OSError, RuntimeError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid path")
+
+
+def _fs_path_and_candidate(
+    raw_path: str,
+    request: Optional[Request] = None,
+    *,
+    check_sensitive: bool = False,
+) -> Path:
+    policy = _managed_files_policy(request)
+    candidate = _fs_candidate_path(raw_path, policy)
+    try:
+        resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        raise HTTPException(status_code=400, detail="Invalid path")
+    if policy.locked_root is not None and not _path_is_under(policy.locked_root, resolved):
+        raise HTTPException(status_code=403, detail="Path outside managed files root")
+    if check_sensitive and (_is_sensitive_path(candidate) or _is_sensitive_path(resolved)):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    return resolved
+
+
+def _fs_path(raw_path: str, request: Optional[Request] = None) -> Path:
+    return _fs_path_and_candidate(raw_path, request, check_sensitive=False)
 
 
 def _fs_mime_type(path: Path) -> str:
@@ -1940,8 +2003,8 @@ def _fs_looks_binary(data: bytes) -> bool:
     return suspicious / len(data) > 0.12
 
 
-def _fs_regular_file(path: Path) -> tuple[Path, os.stat_result]:
-    target = _fs_path(str(path))
+def _fs_regular_file(path: Path, request: Optional[Request] = None) -> tuple[Path, os.stat_result]:
+    target = _fs_path(str(path), request)
     try:
         st = target.stat()
     except FileNotFoundError:
@@ -2038,25 +2101,28 @@ async def get_media(path: str):
     an image-extension allowlist, a size cap, AND the gateway's own media roots
     (resolved, symlink-safe) so it can't be used to read arbitrary files.
     """
-    try:
-        target = Path(path).expanduser().resolve()
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=400, detail="Invalid path")
+    def _run():
+        try:
+            target = Path(path).expanduser().resolve()
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=400, detail="Invalid path")
 
-    if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
-        raise HTTPException(status_code=415, detail="Unsupported media type")
+        if target.suffix.lower() not in _MEDIA_CONTENT_TYPES:
+            raise HTTPException(status_code=415, detail="Unsupported media type")
 
-    roots = _media_serve_roots()
-    if not any(target == root or root in target.parents for root in roots):
-        raise HTTPException(status_code=403, detail="Path outside media roots")
+        roots = _media_serve_roots()
+        if not any(target == root or root in target.parents for root in roots):
+            raise HTTPException(status_code=403, detail="Path outside media roots")
 
-    if not target.is_file():
-        raise HTTPException(status_code=404, detail="File not found")
-    if target.stat().st_size > _MEDIA_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found")
+        if target.stat().st_size > _MEDIA_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
 
-    encoded = base64.b64encode(target.read_bytes()).decode("ascii")
-    return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
+        return {"data_url": f"data:{_MEDIA_CONTENT_TYPES[target.suffix.lower()]};base64,{encoded}"}
+
+    return await asyncio.to_thread(_run)
 
 
 def _canonical_path(path: Path, *, require_exists: bool = False) -> Path:
@@ -2153,7 +2219,11 @@ def _dashboard_local_update_managed_externally() -> bool:
     return True
 
 
-def _managed_files_policy(request: Request, *, create_root: bool = True) -> ManagedFilesPolicy:
+def _managed_files_policy(
+    request: Optional[Request] = None,
+    *,
+    create_root: bool = True,
+) -> ManagedFilesPolicy:
     raw_forced_root = os.environ.get(_MANAGED_FILES_ROOT_ENV, "").strip()
     if raw_forced_root:
         root = _ensure_managed_root(raw_forced_root) if create_root else _canonical_path(Path(raw_forced_root))
@@ -2172,9 +2242,18 @@ def _managed_files_policy(request: Request, *, create_root: bool = True) -> Mana
     return ManagedFilesPolicy(default_path=home, locked_root=None, can_change_path=True)
 
 
+def _check_managed_sensitive(target: Path, raw_path: Optional[str] = None) -> None:
+    if _is_sensitive_path(target):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    if raw_path:
+        raw_text = _path_text(raw_path)
+        if raw_text and _is_sensitive_path(Path(raw_text).expanduser()):
+            raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+
+
 def _resolve_managed_path(
     raw_path: str | None,
-    request: Request,
+    request: Optional[Request],
     *,
     for_write: bool = False,
 ) -> tuple[ManagedFilesPolicy, Path, str]:
@@ -2198,7 +2277,7 @@ def _resolve_managed_path(
     if ".." in candidate.parts:
         raise HTTPException(status_code=400, detail="Path cannot contain '..'")
 
-    if for_write and not candidate.exists():
+    if for_write and not candidate.exists() and not candidate.is_symlink():
         parent = _canonical_path(candidate.parent)
         resolved = parent / candidate.name
     else:
@@ -2315,102 +2394,111 @@ async def upload_chat_image(payload: ChatImageUpload, profile: Optional[str] = N
     ``image.attach`` already use.
     """
     data, mime_type, ext = _decode_chat_image_upload(payload)
-    with _profile_scope(profile) as scoped_home:
-        home = scoped_home or get_hermes_home()
-        img_dir = Path(home) / "images"
-        try:
-            img_dir.mkdir(parents=True, exist_ok=True)
-        except PermissionError:
-            raise HTTPException(status_code=403, detail="Image directory is not writable")
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not create image directory: {exc}")
 
-        stem = Path(_sanitize_chat_image_filename(payload.filename)).stem or "pasted-image"
-        stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._-") or "pasted-image"
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-        target = img_dir / f"dashboard_{ts}_{secrets.token_hex(4)}_{stem}{ext}"
+    def _run():
+        with _config_profile_scope(profile) as scoped_home:
+            home = scoped_home or get_hermes_home()
+            img_dir = Path(home) / "images"
+            try:
+                img_dir.mkdir(parents=True, exist_ok=True)
+            except PermissionError:
+                raise HTTPException(status_code=403, detail="Image directory is not writable")
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Could not create image directory: {exc}")
 
-        try:
-            target.write_bytes(data)
-        except PermissionError:
-            raise HTTPException(status_code=403, detail="Image directory is not writable")
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not write image: {exc}")
+            stem = Path(_sanitize_chat_image_filename(payload.filename)).stem or "pasted-image"
+            stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", stem).strip("._-") or "pasted-image"
+            ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+            target = img_dir / f"dashboard_{ts}_{secrets.token_hex(4)}_{stem}{ext}"
 
-    return {
-        "ok": True,
-        "path": str(target),
-        "name": target.name,
-        "bytes": len(data),
-        "mime_type": mime_type,
-    }
+            try:
+                target.write_bytes(data)
+            except PermissionError:
+                raise HTTPException(status_code=403, detail="Image directory is not writable")
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Could not write image: {exc}")
+
+        return {
+            "ok": True,
+            "path": str(target),
+            "name": target.name,
+            "bytes": len(data),
+            "mime_type": mime_type,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/files")
 async def list_managed_files(request: Request, path: Optional[str] = None):
-    policy, target, display_path = _resolve_managed_path(path, request)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
-    if not target.is_dir():
-        raise HTTPException(status_code=400, detail="Path is not a directory")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(path, request)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
+        if not target.is_dir():
+            raise HTTPException(status_code=400, detail="Path is not a directory")
 
-    try:
-        entries = [
-            _managed_file_entry(policy, child)
-            for child in target.iterdir()
-            if not _is_sensitive_path(child)
-        ]
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="Directory is not readable")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not read directory: {exc}")
+        try:
+            entries = [
+                _managed_file_entry(policy, child)
+                for child in target.iterdir()
+                if not _is_sensitive_path(child)
+            ]
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="Directory is not readable")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not read directory: {exc}")
 
-    entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
-    locked_root = policy.locked_root
-    parent = None
-    if target.parent != target and (locked_root is None or target != locked_root):
-        parent = str(target.parent)
-    return {
-        "path": display_path,
-        "parent": parent,
-        "entries": entries,
-        **_managed_response_meta(policy),
-    }
+        entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
+        locked_root = policy.locked_root
+        parent = None
+        if target.parent != target and (locked_root is None or target != locked_root):
+            parent = str(target.parent)
+        return {
+            "path": display_path,
+            "parent": parent,
+            "entries": entries,
+            **_managed_response_meta(policy),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/files/read")
 async def read_managed_file(request: Request, path: str):
-    policy, target, display_path = _resolve_managed_path(path, request)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    if not target.is_file():
-        raise HTTPException(status_code=400, detail="Path is not a file")
-    if _is_sensitive_path(target):
-        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(path, request)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="File not found")
+        if not target.is_file():
+            raise HTTPException(status_code=400, detail="Path is not a file")
+        _check_managed_sensitive(target, path)
 
-    try:
-        size = target.stat().st_size
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not stat file: {exc}")
-    if size > _MANAGED_FILE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File is too large")
+        try:
+            size = target.stat().st_size
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not stat file: {exc}")
+        if size > _MANAGED_FILE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File is too large")
 
-    mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
-    try:
-        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not readable")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not read file: {exc}")
+        mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        try:
+            encoded = base64.b64encode(target.read_bytes()).decode("ascii")
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not readable")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not read file: {exc}")
 
-    return {
-        "name": target.name,
-        "path": display_path,
-        "size": size,
-        "mime_type": mime_type,
-        "data_url": f"data:{mime_type};base64,{encoded}",
-        **_managed_response_meta(policy),
-    }
+        return {
+            "name": target.name,
+            "path": display_path,
+            "size": size,
+            "mime_type": mime_type,
+            "data_url": f"data:{mime_type};base64,{encoded}",
+            **_managed_response_meta(policy),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/files/download")
@@ -2424,22 +2512,25 @@ async def download_managed_file(request: Request, path: str):
     (which can't set the session header) still authenticates. See ``/api/pty``
     for the same query-token precedent.
     """
-    policy, target, _display_path = _resolve_managed_path(path, request)
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="File not found")
-    if not target.is_file():
-        raise HTTPException(status_code=400, detail="Path is not a file")
-    if _is_sensitive_path(target):
-        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
+    def _prepare():
+        policy, target, _display_path = _resolve_managed_path(path, request)
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="File not found")
+        if not target.is_file():
+            raise HTTPException(status_code=400, detail="Path is not a file")
+        _check_managed_sensitive(target, path)
 
-    try:
-        size = target.stat().st_size
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not stat file: {exc}")
-    if size > _MANAGED_FILE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File is too large")
+        try:
+            size = target.stat().st_size
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not stat file: {exc}")
+        if size > _MANAGED_FILE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File is too large")
 
-    mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        mime_type = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        return target, mime_type
+
+    target, mime_type = await asyncio.to_thread(_prepare)
 
     return FileResponse(
         path=str(target),
@@ -2451,27 +2542,31 @@ async def download_managed_file(request: Request, path: str):
 
 @app.post("/api/files/upload")
 async def upload_managed_file(payload: ManagedFileUpload, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
-    if target.exists() and target.is_dir():
-        raise HTTPException(status_code=409, detail="A directory already exists at that path")
-    if target.exists() and not payload.overwrite:
-        raise HTTPException(status_code=409, detail="File already exists")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+        _check_managed_sensitive(target, payload.path)
+        if target.exists() and target.is_dir():
+            raise HTTPException(status_code=409, detail="A directory already exists at that path")
+        if target.exists() and not payload.overwrite:
+            raise HTTPException(status_code=409, detail="File already exists")
 
-    data, _mime_type = _decode_data_url(payload.data_url)
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
+        data, _mime_type = _decode_data_url(payload.data_url)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
 
-    return {
-        "ok": True,
-        "entry": _managed_file_entry(policy, target),
-        "path": display_path,
-        **_managed_response_meta(policy),
-    }
+        return {
+            "ok": True,
+            "entry": _managed_file_entry(policy, target),
+            "path": display_path,
+            **_managed_response_meta(policy),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 # Stream uploads to disk in fixed-size chunks. The legacy JSON endpoint above
@@ -2492,6 +2587,7 @@ async def upload_managed_file_stream(
     overwrite: bool = Form(True),
 ):
     policy, target, display_path = _resolve_managed_path(path, request, for_write=True)
+    _check_managed_sensitive(target, path)
     if target.exists() and target.is_dir():
         raise HTTPException(status_code=409, detail="A directory already exists at that path")
     if target.exists() and not overwrite:
@@ -2550,102 +2646,129 @@ async def upload_managed_file_stream(
 
 @app.post("/api/files/mkdir")
 async def create_managed_directory(payload: ManagedDirectoryCreate, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
-    if target.exists() and not target.is_dir():
-        raise HTTPException(status_code=409, detail="A file already exists at that path")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(payload.path, request, for_write=True)
+        _check_managed_sensitive(target, payload.path)
+        if target.exists() and not target.is_dir():
+            raise HTTPException(status_code=409, detail="A file already exists at that path")
 
-    try:
-        target.mkdir(parents=True, exist_ok=True)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="Directory is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not create directory: {exc}")
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="Directory is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not create directory: {exc}")
 
-    return {
-        "ok": True,
-        "entry": _managed_file_entry(policy, target),
-        "path": display_path,
-        **_managed_response_meta(policy),
-    }
+        return {
+            "ok": True,
+            "entry": _managed_file_entry(policy, target),
+            "path": display_path,
+            **_managed_response_meta(policy),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/files")
 async def delete_managed_file(payload: ManagedFileDelete, request: Request):
-    policy, target, display_path = _resolve_managed_path(payload.path, request)
-    if policy.locked_root is not None and target == policy.locked_root:
-        raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
-    if target.parent == target:
-        raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
-    if not target.exists():
-        raise HTTPException(status_code=404, detail="Path not found")
+    def _run():
+        policy, target, display_path = _resolve_managed_path(payload.path, request)
+        _check_managed_sensitive(target, payload.path)
+        if policy.locked_root is not None and target == policy.locked_root:
+            raise HTTPException(status_code=400, detail="Cannot delete the managed files root")
+        if target.parent == target:
+            raise HTTPException(status_code=400, detail="Cannot delete the filesystem root")
+        if not target.exists():
+            raise HTTPException(status_code=404, detail="Path not found")
 
-    try:
-        if target.is_dir():
-            if payload.recursive:
-                shutil.rmtree(target)
+        try:
+            if target.is_dir():
+                if payload.recursive:
+                    shutil.rmtree(target)
+                else:
+                    target.rmdir()
             else:
-                target.rmdir()
-        else:
-            target.unlink()
-    except OSError as exc:
-        status_code = 409 if target.is_dir() and not payload.recursive else 500
-        raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
+                target.unlink()
+        except OSError as exc:
+            status_code = 409 if target.is_dir() and not payload.recursive else 500
+            raise HTTPException(status_code=status_code, detail=f"Could not delete path: {exc}")
 
-    return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+        return {"ok": True, "path": display_path, **_managed_response_meta(policy)}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/fs/list")
-async def fs_list(path: str):
-    target = _fs_path(path)
-    try:
-        entries = []
-        with os.scandir(target) as scan:
-            for entry in scan:
-                if entry.name in _FS_READDIR_HIDDEN:
-                    continue
-                entries.append({
-                    "name": entry.name,
-                    "path": str(target / entry.name),
-                    "isDirectory": entry.is_dir(follow_symlinks=False),
-                })
-        entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
-        return {"entries": entries}
-    except FileNotFoundError:
-        return {"entries": [], "error": "ENOENT"}
-    except NotADirectoryError:
-        return {"entries": [], "error": "ENOTDIR"}
-    except PermissionError:
-        return {"entries": [], "error": "EACCES"}
-    except OSError as exc:
-        return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+async def fs_list(path: str, request: Request):
+    def _run():
+        policy = _managed_files_policy(request)
+        target = _fs_path_and_candidate(path, request, check_sensitive=True)
+        try:
+            entries = []
+            with os.scandir(target) as scan:
+                for entry in scan:
+                    if entry.name in _FS_READDIR_HIDDEN:
+                        continue
+                    child_path = target / entry.name
+                    try:
+                        child_resolved = child_path.resolve(strict=False)
+                    except (OSError, RuntimeError):
+                        continue
+                    if _is_sensitive_path(child_path) or _is_sensitive_path(child_resolved):
+                        continue
+                    if policy.locked_root is not None and not _path_is_under(
+                        policy.locked_root, child_resolved
+                    ):
+                        continue
+                    entries.append({
+                        "name": entry.name,
+                        "path": str(child_path),
+                        "isDirectory": entry.is_dir(follow_symlinks=False),
+                    })
+            entries.sort(key=lambda item: (not item["isDirectory"], item["name"].lower(), item["name"]))
+            return {"entries": entries}
+        except FileNotFoundError:
+            return {"entries": [], "error": "ENOENT"}
+        except NotADirectoryError:
+            return {"entries": [], "error": "ENOTDIR"}
+        except PermissionError:
+            return {"entries": [], "error": "EACCES"}
+        except OSError as exc:
+            return {"entries": [], "error": getattr(exc, "strerror", None) or "read-error"}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/fs/read-text")
-async def fs_read_text(path: str):
-    target, st = _fs_regular_file(_fs_path(path))
-    if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    bytes_to_read = min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES)
-    try:
-        with target.open("rb") as handle:
-            data = handle.read(bytes_to_read)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not readable")
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
-    return {
-        "binary": _fs_looks_binary(data[:4096]),
-        "byteSize": st.st_size,
-        "language": _FS_PREVIEW_LANGUAGE_BY_EXT.get(target.suffix.lower(), "text"),
-        "mimeType": _fs_mime_type(target),
-        "path": str(target),
-        "text": data.decode("utf-8", errors="replace"),
-        "truncated": st.st_size > _FS_TEXT_PREVIEW_MAX_BYTES,
-    }
+async def fs_read_text(path: str, request: Request):
+    def _run():
+        resolved = _fs_path_and_candidate(path, request, check_sensitive=True)
+        target, st = _fs_regular_file(resolved, request)
+        if st.st_size > _FS_TEXT_SOURCE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        bytes_to_read = min(st.st_size, _FS_TEXT_PREVIEW_MAX_BYTES)
+        try:
+            with target.open("rb") as handle:
+                data = handle.read(bytes_to_read)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not readable")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
+        return {
+            "binary": _fs_looks_binary(data[:4096]),
+            "byteSize": st.st_size,
+            "language": _FS_PREVIEW_LANGUAGE_BY_EXT.get(target.suffix.lower(), "text"),
+            "mimeType": _fs_mime_type(target),
+            "path": str(target),
+            "text": data.decode("utf-8", errors="replace"),
+            "truncated": st.st_size > _FS_TEXT_PREVIEW_MAX_BYTES,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/fs/write-text")
-async def fs_write_text(payload: FsWriteText):
+async def fs_write_text(payload: FsWriteText, request: Request):
     """Overwrite (or create) a UTF-8 text file for the in-app spot editor.
 
     Mirrors the local Electron ``hermes:fs:writeText`` hardening: the path is
@@ -2656,70 +2779,91 @@ async def fs_write_text(payload: FsWriteText):
     original. Stale-on-disk detection is the client's job (re-read before save),
     so both transports behave identically.
     """
-    target = _fs_path(payload.path)
-    text = payload.content or ""
-    if len(text.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="Content too large")
+    def _run():
+        target = _fs_path_and_candidate(payload.path, request, check_sensitive=True)
+        text = payload.content or ""
+        if len(text.encode("utf-8")) > _FS_TEXT_WRITE_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="Content too large")
 
-    try:
-        st: Optional[os.stat_result] = target.stat()
-    except FileNotFoundError:
-        st = None
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
+        try:
+            st: Optional[os.stat_result] = target.stat()
+        except FileNotFoundError:
+            st = None
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "Invalid path")
 
-    if st is not None and stat.S_ISDIR(st.st_mode):
-        raise HTTPException(status_code=400, detail="Path points to a directory")
-    if st is not None and not stat.S_ISREG(st.st_mode):
-        raise HTTPException(status_code=400, detail="Only regular files can be written")
-    if not target.parent.is_dir():
-        raise HTTPException(status_code=400, detail="Parent directory does not exist")
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            raise HTTPException(status_code=400, detail="Path points to a directory")
+        if st is not None and not stat.S_ISREG(st.st_mode):
+            raise HTTPException(status_code=400, detail="Only regular files can be written")
+        if not target.parent.is_dir():
+            raise HTTPException(status_code=400, detail="Parent directory does not exist")
 
-    tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
-    try:
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, target)
-    except PermissionError:
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        tmp.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
+        tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
+        try:
+            tmp.write_text(text, encoding="utf-8")
+            os.replace(tmp, target)
+        except PermissionError:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            tmp.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
 
-    return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+        return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/fs/read-data-url")
-async def fs_read_data_url(path: str):
-    target, st = _fs_regular_file(_fs_path(path))
-    if st.st_size > _FS_DATA_URL_MAX_BYTES:
-        raise HTTPException(status_code=413, detail="File too large")
-    try:
-        encoded = base64.b64encode(target.read_bytes()).decode("ascii")
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not readable")
-    except OSError as exc:
-        raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
-    return {"dataUrl": f"data:{_fs_mime_type(target)};base64,{encoded}"}
+async def fs_read_data_url(path: str, request: Request):
+    def _run():
+        resolved = _fs_path_and_candidate(path, request, check_sensitive=True)
+        target, st = _fs_regular_file(resolved, request)
+        if st.st_size > _FS_DATA_URL_MAX_BYTES:
+            raise HTTPException(status_code=413, detail="File too large")
+        try:
+            encoded = base64.b64encode(target.read_bytes()).decode("ascii")
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not readable")
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=str(exc) or "File read failed")
+        return {"dataUrl": f"data:{_fs_mime_type(target)};base64,{encoded}"}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/fs/git-root")
-async def fs_git_root(path: str):
-    target = _fs_path(path)
-    try:
-        st = target.stat()
-        start = target if stat.S_ISDIR(st.st_mode) else target.parent
-    except OSError:
-        start = target
-    return {"root": _fs_find_git_root(start)}
+async def fs_git_root(path: str, request: Request):
+    def _run():
+        target = _fs_path(path, request)
+        try:
+            st = target.stat()
+            start = target if stat.S_ISDIR(st.st_mode) else target.parent
+        except OSError:
+            start = target
+        return {"root": _fs_find_git_root(start)}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/fs/default-cwd")
-async def fs_default_cwd():
-    cwd = _fs_default_cwd()
-    return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+async def fs_default_cwd(request: Request):
+    def _run():
+        policy = _managed_files_policy(request)
+        cwd = _fs_default_cwd()
+        if policy.locked_root is not None:
+            try:
+                cwd_resolved = Path(cwd).resolve(strict=False)
+            except (OSError, RuntimeError):
+                cwd_resolved = policy.locked_root
+            if not _path_is_under(policy.locked_root, cwd_resolved):
+                cwd = str(policy.locked_root)
+        return {"cwd": cwd, "branch": _fs_git_branch(cwd)}
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -3292,18 +3436,24 @@ async def get_status(profile: Optional[str] = None):
         # update. None/absent when no rebuild is pending (the common case).
         # Read-only probe, never blocks startup, never raises.
         try:
-            from hermes_state import SessionDB as _SDB
-            from hermes_constants import get_hermes_home as _ghh
+            def _probe_fts_rebuild():
+                from hermes_state import SessionDB as _SDB
+                from hermes_constants import get_hermes_home as _ghh
 
-            _db_path = _ghh() / "state.db"
-            if _db_path.exists():
+                _db_path = _ghh() / "state.db"
+                if not _db_path.exists():
+                    return None
                 _sdb = _SDB(db_path=_db_path, read_only=True)
                 try:
-                    _rebuild = _sdb.fts_rebuild_status()
+                    return _sdb.fts_rebuild_status()
                 finally:
                     _sdb.close()
-                if _rebuild is not None:
-                    status["fts_rebuild"] = _rebuild
+
+            _rebuild = await asyncio.get_running_loop().run_in_executor(
+                None, _probe_fts_rebuild
+            )
+            if _rebuild is not None:
+                status["fts_rebuild"] = _rebuild
         except Exception:
             pass
 
@@ -3405,75 +3555,78 @@ async def get_system_stats():
     """
     import platform as _platform
 
-    info: Dict[str, Any] = {
-        **_display_system_platform(
-            system=_platform.system(),
-            release=_platform.release(),
-            version=_platform.version(),
-            platform_label=_platform.platform(),
-        ),
-        "arch": _platform.machine(),
-        "hostname": _platform.node(),
-        "python_version": _platform.python_version(),
-        "python_impl": _platform.python_implementation(),
-        "hermes_version": __version__,
-        "cpu_count": os.cpu_count(),
-    }
-
-    # psutil enriches the picture when present; everything below is optional.
-    try:
-        import psutil  # type: ignore
-
-        vm = psutil.virtual_memory()
-        info["memory"] = {
-            "total": vm.total,
-            "available": vm.available,
-            "used": vm.used,
-            "percent": vm.percent,
+    def _collect() -> Dict[str, Any]:
+        info: Dict[str, Any] = {
+            **_display_system_platform(
+                system=_platform.system(),
+                release=_platform.release(),
+                version=_platform.version(),
+                platform_label=_platform.platform(),
+            ),
+            "arch": _platform.machine(),
+            "hostname": _platform.node(),
+            "python_version": _platform.python_version(),
+            "python_impl": _platform.python_implementation(),
+            "hermes_version": __version__,
+            "cpu_count": os.cpu_count(),
         }
-        try:
-            du = psutil.disk_usage(str(get_hermes_home()))
-            info["disk"] = {
-                "total": du.total,
-                "used": du.used,
-                "free": du.free,
-                "percent": du.percent,
-            }
-        except Exception:
-            pass
-        try:
-            info["cpu_percent"] = psutil.cpu_percent(interval=0.1)
-            la = getattr(psutil, "getloadavg", None)
-            if la:
-                info["load_avg"] = list(la())
-        except Exception:
-            pass
-        try:
-            boot = psutil.boot_time()
-            info["uptime_seconds"] = int(time.time() - boot)
-        except Exception:
-            pass
-        try:
-            proc = psutil.Process()
-            info["process"] = {
-                "pid": proc.pid,
-                "rss": proc.memory_info().rss,
-                "create_time": int(proc.create_time()),
-                "num_threads": proc.num_threads(),
-            }
-        except Exception:
-            pass
-        info["psutil"] = True
-    except Exception:
-        info["psutil"] = False
-        # stdlib-only fallbacks for load average + uptime where the kernel
-        # exposes them.
-        try:
-            info["load_avg"] = list(os.getloadavg())
-        except (OSError, AttributeError):
-            pass
 
-    return info
+        # psutil enriches the picture when present; everything below is optional.
+        try:
+            import psutil  # type: ignore
+
+            vm = psutil.virtual_memory()
+            info["memory"] = {
+                "total": vm.total,
+                "available": vm.available,
+                "used": vm.used,
+                "percent": vm.percent,
+            }
+            try:
+                du = psutil.disk_usage(str(get_hermes_home()))
+                info["disk"] = {
+                    "total": du.total,
+                    "used": du.used,
+                    "free": du.free,
+                    "percent": du.percent,
+                }
+            except Exception:
+                pass
+            try:
+                info["cpu_percent"] = psutil.cpu_percent(interval=0.1)
+                la = getattr(psutil, "getloadavg", None)
+                if la:
+                    info["load_avg"] = list(la())
+            except Exception:
+                pass
+            try:
+                boot = psutil.boot_time()
+                info["uptime_seconds"] = int(time.time() - boot)
+            except Exception:
+                pass
+            try:
+                proc = psutil.Process()
+                info["process"] = {
+                    "pid": proc.pid,
+                    "rss": proc.memory_info().rss,
+                    "create_time": int(proc.create_time()),
+                    "num_threads": proc.num_threads(),
+                }
+            except Exception:
+                pass
+            info["psutil"] = True
+        except Exception:
+            info["psutil"] = False
+            # stdlib-only fallbacks for load average + uptime where the kernel
+            # exposes them.
+            try:
+                info["load_avg"] = list(os.getloadavg())
+            except (OSError, AttributeError):
+                pass
+
+        return info
+
+    return await asyncio.to_thread(_collect)
 
 
 # ---------------------------------------------------------------------------
@@ -3531,11 +3684,16 @@ async def get_learning_graph(profile: Optional[str] = None):
     Profile-scoped view of learned, non-base skills plus memory chunks, with
     graph links derived from skill relations and memory-skill overlap.
     """
-    try:
+    def _run():
         from agent.learning_graph import build_learning_graph
 
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             return build_learning_graph()
+
+    try:
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except Exception:
         _log.exception("GET /api/learning/graph failed")
         raise HTTPException(status_code=500, detail="Failed to build learning graph")
@@ -3544,37 +3702,46 @@ async def get_learning_graph(profile: Optional[str] = None):
 @app.get("/api/learning/node")
 async def get_learning_node(id: str, profile: Optional[str] = None):
     """Current content of a journey node (skill SKILL.md or memory chunk), for an edit prefill."""
-    from agent.learning_mutations import node_detail
+    def _run():
+        from agent.learning_mutations import node_detail
 
-    with _profile_scope(profile):
-        res = node_detail(id)
-    if not res.get("ok"):
-        raise HTTPException(status_code=404, detail=res.get("message", "not found"))
-    return res
+        with _config_profile_scope(profile):
+            res = node_detail(id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=404, detail=res.get("message", "not found"))
+        return res
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/learning/node")
 async def delete_learning_node(body: LearningNodeRef):
     """Delete a journey node — skills are archived (restorable), memories removed."""
-    from agent.learning_mutations import delete_node
+    def _run():
+        from agent.learning_mutations import delete_node
 
-    with _profile_scope(body.profile):
-        res = delete_node(body.id)
-    if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("message", "delete failed"))
-    return res
+        with _config_profile_scope(body.profile):
+            res = delete_node(body.id)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "delete failed"))
+        return res
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/learning/node")
 async def update_learning_node(body: LearningNodeEdit):
     """Rewrite a journey node's content (SKILL.md or memory chunk)."""
-    from agent.learning_mutations import edit_node
+    def _run():
+        from agent.learning_mutations import edit_node
 
-    with _profile_scope(body.profile):
-        res = edit_node(body.id, body.content)
-    if not res.get("ok"):
-        raise HTTPException(status_code=400, detail=res.get("message", "edit failed"))
-    return res
+        with _config_profile_scope(body.profile):
+            res = edit_node(body.id, body.content)
+        if not res.get("ok"):
+            raise HTTPException(status_code=400, detail=res.get("message", "edit failed"))
+        return res
+
+    return await asyncio.to_thread(_run)
 
 
 def _safe_call(mod, fn_name: str, default):
@@ -4170,6 +4337,19 @@ def _recent_upstream_commits(n: int = 20) -> List[Dict[str, Any]]:
     or git is unavailable. Never raises into the request path.
     """
     try:
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            # git log emits UTF-8 (commit subjects can carry emoji/CJK). On
+            # Windows text=True defaults to the ANSI code page — a byte like
+            # 0x90 (3rd byte of 🐛) is undefined in cp1252 and crashed the
+            # stdlib _readerthread, killing the desktop backend (#52649).
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 5,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = windows_hide_flags()
         out = subprocess.run(
             [
                 "git",
@@ -4180,15 +4360,7 @@ def _recent_upstream_commits(n: int = 20) -> List[Dict[str, Any]]:
                 "HEAD..origin/main",
                 f"-n{int(n)}",
             ],
-            capture_output=True,
-            text=True,
-            # git log emits UTF-8 (commit subjects can carry emoji/CJK). On
-            # Windows text=True defaults to the ANSI code page — a byte like
-            # 0x90 (3rd byte of 🐛) is undefined in cp1252 and crashed the
-            # stdlib _readerthread, killing the desktop backend (#52649).
-            encoding="utf-8",
-            errors="replace",
-            timeout=5,
+            **run_kwargs,
         )
         if out.returncode != 0:
             return []
@@ -5359,20 +5531,22 @@ def _run_setup_command(
     shell: bool = False,
     timeout: int = 180,
 ) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        command,
-        shell=shell,
-        executable="/bin/bash" if shell else None,
-        env=_memory_provider_setup_env(),
-        capture_output=True,
-        text=True,
+    run_kwargs: Dict[str, Any] = {
+        "shell": shell,
+        "executable": "/bin/bash" if shell else None,
+        "env": _memory_provider_setup_env(),
+        "capture_output": True,
+        "text": True,
         # Lossy UTF-8 decode — setup tools emit UTF-8; never let a
         # locale-mismatched byte raise in the reader thread (#52649).
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
-    )
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+    }
+    if sys.platform == "win32":
+        run_kwargs["creationflags"] = windows_hide_flags()
+    return subprocess.run(command, **run_kwargs)
 
 
 def _memory_provider_dependencies_installed(setup: Dict[str, Any]) -> bool:
@@ -6038,7 +6212,7 @@ async def get_memory_provider_config(name: str, surface: Optional[str] = None, p
     _require_valid_memory_provider_name(name)
 
     def _run():
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             if surface == "declared":
                 declared = get_provider_config_schema(name)
                 if declared is None:
@@ -6059,23 +6233,27 @@ async def get_memory_provider_config(name: str, surface: Optional[str] = None, p
 @app.post("/api/memory/providers/{name}/setup")
 async def setup_memory_provider(name: str, body: MemoryProviderSetupRequest):
     _require_valid_memory_provider_name(name)
-    provider = _load_memory_provider(name)
-    if provider is None and not _memory_provider_manifest(name):
-        # No discoverable plugin directory → nothing whose manifest could
-        # legitimately declare setup commands. Refuse before the
-        # command-running path. (provider may be None with a manifest present
-        # when its pip deps aren't installed yet — that's the setup use case.)
-        raise HTTPException(status_code=404, detail=f"Unknown memory provider: {name}")
-    if provider is not None and body.values:
-        try:
-            _write_memory_provider_config_values(name, provider, body.values)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception:
-            _log.exception("Failed to persist memory provider setup values for %s", name)
-            raise HTTPException(status_code=500, detail="Internal server error")
-    _invalidate_plugins_hub_cache()
-    return _install_memory_provider_setup(name)
+
+    def _run():
+        provider = _load_memory_provider(name)
+        if provider is None and not _memory_provider_manifest(name):
+            # No discoverable plugin directory → nothing whose manifest could
+            # legitimately declare setup commands. Refuse before the
+            # command-running path. (provider may be None with a manifest present
+            # when its pip deps aren't installed yet — that's the setup use case.)
+            raise HTTPException(status_code=404, detail=f"Unknown memory provider: {name}")
+        if provider is not None and body.values:
+            try:
+                _write_memory_provider_config_values(name, provider, body.values)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            except Exception:
+                _log.exception("Failed to persist memory provider setup values for %s", name)
+                raise HTTPException(status_code=500, detail="Internal server error")
+        _invalidate_plugins_hub_cache()
+        return _install_memory_provider_setup(name)
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/memory/providers/{name}/config")
@@ -6086,7 +6264,7 @@ async def update_memory_provider_config(
     values = body.values or {}
 
     def _run():
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             if surface == "declared":
                 declared = get_provider_config_schema(name)
                 if declared is None:
@@ -6123,10 +6301,13 @@ async def update_memory_provider_config(
 
 @app.get("/api/config")
 async def get_config(profile: Optional[str] = None):
-    with _profile_scope(profile):
-        config = _normalize_config_for_web(load_config())
-    # Strip internal keys that the frontend shouldn't see or send back
-    return {k: v for k, v in config.items() if not k.startswith("_")}
+    def _run():
+        with _config_profile_scope(profile):
+            config = _normalize_config_for_web(load_config())
+        # Strip internal keys that the frontend shouldn't see or send back
+        return {k: v for k, v in config.items() if not k.startswith("_")}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/config/defaults")
@@ -6171,7 +6352,7 @@ def get_model_info(profile: Optional[str] = None):
     Also returns model capabilities (vision, reasoning, tools) when available.
     """
     try:
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             cfg = load_config()
         model_cfg = cfg.get("model", "")
 
@@ -6296,7 +6477,7 @@ async def get_model_options(
             # Keep the profile override inside the worker thread so the full
             # sync picker build (config load, pricing, refresh probes) runs
             # off the event loop under the requested profile.
-            with _profile_scope(profile):
+            with _config_profile_scope(profile):
                 return build_model_options_payload(
                     load_picker_context(),
                     explicit_only=bool(explicit_only),
@@ -6407,7 +6588,7 @@ def get_auxiliary_models(profile: Optional[str] = None):
     selected profile's (read/write asymmetry).
     """
     try:
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             cfg = load_config()
         aux_cfg = cfg.get("auxiliary", {})
         if not isinstance(aux_cfg, dict):
@@ -6446,7 +6627,7 @@ def get_moa_models(profile: Optional[str] = None):
     try:
         from hermes_cli.moa_config import normalize_moa_config
 
-        with _profile_scope(profile):
+        with _config_profile_scope(profile):
             cfg = load_config()
             return normalize_moa_config(cfg.get("moa") if isinstance(cfg, dict) else {})
     except HTTPException:
@@ -6480,7 +6661,7 @@ def set_moa_models(body: MoaConfigPayload, profile: Optional[str] = None):
                 "enabled": preset.enabled,
             }
 
-        with _profile_scope(body.profile or profile):
+        with _config_profile_scope(body.profile or profile):
             cfg = load_config()
             if body.presets:
                 raw = {
@@ -6578,7 +6759,7 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
                 }
 
         def _apply_assignment():
-            with _profile_scope(body.profile or profile):
+            with _config_profile_scope(body.profile or profile):
                 return _apply_model_assignment_sync(
                     scope, provider, model, task, base_url, api_key
                 )
@@ -6910,8 +7091,8 @@ def _denormalize_config_from_web(config: Dict[str, Any]) -> Dict[str, Any]:
 
 @app.put("/api/config")
 async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
-    try:
-        with _profile_scope(body.profile or profile):
+    def _run():
+        with _config_profile_scope(body.profile or profile):
             # The dashboard form is schema-driven (see CONFIG_SCHEMA). Any root
             # key absent from the schema — most visibly ``custom_providers``, but
             # also ``agent.personalities``, ``terminal.lifetime_seconds``, etc. —
@@ -6922,6 +7103,9 @@ async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
             incoming = _denormalize_config_from_web(body.config)
             save_config(_deep_merge(existing, incoming))
         return {"ok": True}
+
+    try:
+        return await asyncio.to_thread(_run)
     except HTTPException:
         raise
     except Exception:
@@ -7038,71 +7222,74 @@ def _catalog_provider_env_metadata() -> dict:
 
 @app.get("/api/env")
 async def get_env_vars(profile: Optional[str] = None):
-    with _profile_scope(profile):
-        env_on_disk = load_env()
-    channel_keys = _channel_managed_env_keys()
-    catalog_meta = _catalog_provider_env_metadata()
+    def _run():
+        with _config_profile_scope(profile):
+            env_on_disk = load_env()
+        channel_keys = _channel_managed_env_keys()
+        catalog_meta = _catalog_provider_env_metadata()
 
-    def _row(var_name: str, info: dict, *, custom: bool = False) -> dict:
-        value = env_on_disk.get(var_name)
-        cat_meta = catalog_meta.get(var_name) or {}
-        # Hand OPTIONAL_ENV_VARS prose wins where present; the catalog fills any
-        # gaps (description/url) and always supplies provider grouping hints.
-        return {
-            "is_set": bool(value),
-            "redacted_value": redact_key(value) if value else None,
-            "description": info.get("description") or cat_meta.get("description", ""),
-            "url": info.get("url") if info.get("url") is not None else cat_meta.get("url"),
-            "category": info.get("category") or cat_meta.get("category", ""),
-            "is_password": info.get("password", cat_meta.get("is_password", False)),
-            "tools": info.get("tools", []),
-            "advanced": info.get("advanced", cat_meta.get("advanced", False)),
-            # True when this var is a messaging-platform credential owned by a
-            # Channels page card. The Keys/Env page uses this to hide it and
-            # avoid duplicating the (richer) Channels configuration UI.
-            "channel_managed": var_name in channel_keys,
-            # Provider grouping hints derived from the unified provider catalog
-            # so the desktop Keys tab groups by the SAME provider identity the
-            # CLI `hermes model` picker uses (not desktop-only prefix guesses).
-            "provider": cat_meta.get("provider", ""),
-            "provider_label": cat_meta.get("provider_label", ""),
-            # True when this key exists in the user's .env but is NOT in any
-            # catalog (OPTIONAL_ENV_VARS or the provider catalog) — an
-            # arbitrary/custom env var the user added directly. Surfaced so the
-            # Keys page can list (and let the user manage) them instead of
-            # hiding everything it doesn't recognise.
-            "custom": custom,
-        }
+        def _row(var_name: str, info: dict, *, custom: bool = False) -> dict:
+            value = env_on_disk.get(var_name)
+            cat_meta = catalog_meta.get(var_name) or {}
+            # Hand OPTIONAL_ENV_VARS prose wins where present; the catalog fills any
+            # gaps (description/url) and always supplies provider grouping hints.
+            return {
+                "is_set": bool(value),
+                "redacted_value": redact_key(value) if value else None,
+                "description": info.get("description") or cat_meta.get("description", ""),
+                "url": info.get("url") if info.get("url") is not None else cat_meta.get("url"),
+                "category": info.get("category") or cat_meta.get("category", ""),
+                "is_password": info.get("password", cat_meta.get("is_password", False)),
+                "tools": info.get("tools", []),
+                "advanced": info.get("advanced", cat_meta.get("advanced", False)),
+                # True when this var is a messaging-platform credential owned by a
+                # Channels page card. The Keys/Env page uses this to hide it and
+                # avoid duplicating the (richer) Channels configuration UI.
+                "channel_managed": var_name in channel_keys,
+                # Provider grouping hints derived from the unified provider catalog
+                # so the desktop Keys tab groups by the SAME provider identity the
+                # CLI `hermes model` picker uses (not desktop-only prefix guesses).
+                "provider": cat_meta.get("provider", ""),
+                "provider_label": cat_meta.get("provider_label", ""),
+                # True when this key exists in the user's .env but is NOT in any
+                # catalog (OPTIONAL_ENV_VARS or the provider catalog) — an
+                # arbitrary/custom env var the user added directly. Surfaced so the
+                # Keys page can list (and let the user manage) them instead of
+                # hiding everything it doesn't recognise.
+                "custom": custom,
+            }
 
-    result = {}
-    for var_name, info in OPTIONAL_ENV_VARS.items():
-        result[var_name] = _row(var_name, info)
-    # Synthesize rows for catalog provider env vars that have no hand entry in
-    # OPTIONAL_ENV_VARS — these are the providers that were CLI-configurable but
-    # invisible in the desktop app until now.
-    for var_name in catalog_meta:
-        if var_name not in result:
-            result[var_name] = _row(var_name, {})
-    # Surface arbitrary/custom keys the user set in .env that aren't in any
-    # catalog. These are always "set" (they're on disk). Treated as secrets by
-    # default (is_password=True → redacted, reveal-gated) since an unrecognised
-    # key could hold anything. Channel-managed credentials are excluded — those
-    # belong to the Channels page. This makes the "add a custom key" surface
-    # round-trip: a key added there reappears here under its own section.
-    for var_name in env_on_disk:
-        if var_name in result or var_name in channel_keys:
-            continue
-        row = _row(var_name, {}, custom=True)
-        row["category"] = "custom"
-        row["is_password"] = True
-        result[var_name] = row
-    return result
+        result = {}
+        for var_name, info in OPTIONAL_ENV_VARS.items():
+            result[var_name] = _row(var_name, info)
+        # Synthesize rows for catalog provider env vars that have no hand entry in
+        # OPTIONAL_ENV_VARS — these are the providers that were CLI-configurable but
+        # invisible in the desktop app until now.
+        for var_name in catalog_meta:
+            if var_name not in result:
+                result[var_name] = _row(var_name, {})
+        # Surface arbitrary/custom keys the user set in .env that aren't in any
+        # catalog. These are always "set" (they're on disk). Treated as secrets by
+        # default (is_password=True → redacted, reveal-gated) since an unrecognised
+        # key could hold anything. Channel-managed credentials are excluded — those
+        # belong to the Channels page. This makes the "add a custom key" surface
+        # round-trip: a key added there reappears here under its own section.
+        for var_name in env_on_disk:
+            if var_name in result or var_name in channel_keys:
+                continue
+            row = _row(var_name, {}, custom=True)
+            row["category"] = "custom"
+            row["is_password"] = True
+            result[var_name] = row
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/env")
 async def set_env_var(body: EnvVarUpdate, profile: Optional[str] = None):
-    try:
-        with _profile_scope(body.profile or profile):
+    def _run():
+        with _config_profile_scope(body.profile or profile):
             # Unified credential lifecycle: writes .env AND reconciles any
             # config.yaml mirror still holding the previous value of this var
             # (model.api_key / auxiliary.*.api_key / custom_providers[*]),
@@ -7110,8 +7297,10 @@ async def set_env_var(body: EnvVarUpdate, profile: Optional[str] = None):
             # keeps authenticating with the old key (#62269).
             from hermes_cli.credential_lifecycle import save_provider_env_credential
 
-            result = save_provider_env_credential(body.key, body.value)
-        return result
+            return save_provider_env_credential(body.key, body.value)
+
+    try:
+        return await asyncio.to_thread(_run)
     except ValueError as exc:
         # save_env_value raises ValueError for invalid names and for keys
         # on the denylist (LD_PRELOAD, PATH, PYTHONPATH, …). Surface the
@@ -7568,8 +7757,8 @@ async def validate_provider_credential(body: EnvVarUpdate, request: Request):
 
 @app.delete("/api/env")
 async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
-    try:
-        with _profile_scope(body.profile or profile):
+    def _run():
+        with _config_profile_scope(body.profile or profile):
             # Unified credential lifecycle: clears the .env entry AND every
             # mirror of the credential — env-seeded credential_pool entries in
             # auth.json (stale ones kept providers alive in the model picker,
@@ -7578,7 +7767,10 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
             # manual pool entries for the same provider are preserved.
             from hermes_cli.credential_lifecycle import remove_provider_env_credential
 
-            result = remove_provider_env_credential(body.key)
+            return remove_provider_env_credential(body.key)
+
+    try:
+        result = await asyncio.to_thread(_run)
         if not result.get("found"):
             raise HTTPException(status_code=404, detail=f"{body.key} not found in .env")
         return result
@@ -7617,9 +7809,12 @@ async def reveal_env_var(
     _reveal_timestamps.append(now)
 
     # --- Reveal ---
-    with _profile_scope(body.profile or profile):
-        env_on_disk = load_env()
-    value = env_on_disk.get(body.key)
+    def _run():
+        with _config_profile_scope(body.profile or profile):
+            env_on_disk = load_env()
+        return env_on_disk.get(body.key)
+
+    value = await asyncio.to_thread(_run)
     if value is None:
         raise HTTPException(status_code=404, detail=f"{body.key} not found in .env")
 
@@ -9254,11 +9449,18 @@ async def apply_telegram_onboarding(
             )
 
     effective_profile = body.profile or profile
-    try:
-        with _profile_scope(effective_profile):
+
+    def _save_and_restart():
+        with _config_profile_scope(effective_profile):
             save_env_value("TELEGRAM_BOT_TOKEN", bot_token)
             save_env_value("TELEGRAM_ALLOWED_USERS", ",".join(allowed_user_ids))
             _write_platform_enabled("telegram", True)
+        with _telegram_onboarding_lock:
+            _telegram_onboarding_pairings.pop(pairing_id, None)
+        return _restart_gateway_after_telegram_onboarding(effective_profile)
+
+    try:
+        restart_result = await asyncio.to_thread(_save_and_restart)
     except HTTPException:
         raise
     except ValueError as exc:
@@ -9269,11 +9471,6 @@ async def apply_telegram_onboarding(
             status_code=500,
             detail="Failed to save Telegram setup.",
         ) from exc
-
-    with _telegram_onboarding_lock:
-        _telegram_onboarding_pairings.pop(pairing_id, None)
-
-    restart_result = _restart_gateway_after_telegram_onboarding(effective_profile)
 
     return {
         "ok": True,
@@ -9298,27 +9495,30 @@ async def get_messaging_platforms(profile: Optional[str] = None):
     # load_env() honors the HERMES_HOME contextvar override; the gateway
     # status readers do NOT (they resolve process-level paths), so the
     # profile directory is passed explicitly for those (#71211).
-    with _profile_scope(profile) as scoped_dir:
-        env_on_disk = load_env()
-        runtime = (
-            read_runtime_status(path=scoped_dir / "gateway_state.json")
-            if scoped_dir is not None
-            else read_runtime_status()
-        )
-        return {
-            "env_path": str(get_env_path()),
-            "gateway_start_command": _gateway_display_command(profile, "start"),
-            "platforms": [
-                _messaging_platform_payload(
-                    entry,
-                    env_on_disk,
-                    runtime,
-                    scoped=scoped_dir is not None,
-                    profile_home=scoped_dir,
-                )
-                for entry in _messaging_platform_catalog()
-            ]
-        }
+    def _run():
+        with _config_profile_scope(profile) as scoped_dir:
+            env_on_disk = load_env()
+            runtime = (
+                read_runtime_status(path=scoped_dir / "gateway_state.json")
+                if scoped_dir is not None
+                else read_runtime_status()
+            )
+            return {
+                "env_path": str(get_env_path()),
+                "gateway_start_command": _gateway_display_command(profile, "start"),
+                "platforms": [
+                    _messaging_platform_payload(
+                        entry,
+                        env_on_disk,
+                        runtime,
+                        scoped=scoped_dir is not None,
+                        profile_home=scoped_dir,
+                    )
+                    for entry in _messaging_platform_catalog()
+                ]
+            }
+
+    return await asyncio.to_thread(_run)
 
 
 def _multiplex_port_binding_conflict(
@@ -9376,29 +9576,29 @@ def _multiplex_port_binding_conflict(
 async def update_messaging_platform(
     platform_id: str, body: MessagingPlatformUpdate, profile: Optional[str] = None
 ):
-    entry = _catalog_lookup(platform_id)
-    if not entry:
-        raise HTTPException(
-            status_code=404, detail=f"Unknown messaging platform: {platform_id}"
-        )
-
-    target_profile = body.profile or profile
-    if body.enabled:
-        conflict = _multiplex_port_binding_conflict(platform_id, target_profile)
-        if conflict:
-            # Reject BEFORE any .env/config.yaml write so the profile stays
-            # loadable by the multiplexed gateway.
-            _log.info(
-                "Rejected messaging platform update: platform=%s profile=%s "
-                "(multiplex port-binding conflict)",
-                platform_id,
-                target_profile or "current",
+    def _run():
+        entry = _catalog_lookup(platform_id)
+        if not entry:
+            raise HTTPException(
+                status_code=404, detail=f"Unknown messaging platform: {platform_id}"
             )
-            raise HTTPException(status_code=409, detail=conflict)
 
-    allowed_env = set(entry["env_vars"])
-    try:
-        with _profile_scope(body.profile or profile):
+        target_profile = body.profile or profile
+        if body.enabled:
+            conflict = _multiplex_port_binding_conflict(platform_id, target_profile)
+            if conflict:
+                # Reject BEFORE any .env/config.yaml write so the profile stays
+                # loadable by the multiplexed gateway.
+                _log.info(
+                    "Rejected messaging platform update: platform=%s profile=%s "
+                    "(multiplex port-binding conflict)",
+                    platform_id,
+                    target_profile or "current",
+                )
+                raise HTTPException(status_code=409, detail=conflict)
+
+        allowed_env = set(entry["env_vars"])
+        with _config_profile_scope(body.profile or profile):
             for key in body.clear_env:
                 if key not in allowed_env:
                     raise HTTPException(
@@ -9432,6 +9632,9 @@ async def update_messaging_platform(
             sorted(body.clear_env),
         )
         return {"ok": True, "platform": platform_id}
+
+    try:
+        return await asyncio.to_thread(_run)
     except HTTPException:
         raise
     except Exception:
@@ -9441,26 +9644,30 @@ async def update_messaging_platform(
 
 @app.post("/api/messaging/platforms/{platform_id}/test")
 async def test_messaging_platform(platform_id: str, profile: Optional[str] = None):
-    entry = _catalog_lookup(platform_id)
-    if not entry:
-        raise HTTPException(
-            status_code=404, detail=f"Unknown messaging platform: {platform_id}"
-        )
+    def _run():
+        entry = _catalog_lookup(platform_id)
+        if not entry:
+            raise HTTPException(
+                status_code=404, detail=f"Unknown messaging platform: {platform_id}"
+            )
 
-    with _profile_scope(profile) as scoped_dir:
-        env_on_disk = load_env()
-        runtime = (
-            read_runtime_status(path=scoped_dir / "gateway_state.json")
-            if scoped_dir is not None
-            else read_runtime_status()
-        )
-        payload = _messaging_platform_payload(
-            entry,
-            env_on_disk,
-            runtime,
-            scoped=scoped_dir is not None,
-            profile_home=scoped_dir,
-        )
+        with _config_profile_scope(profile) as scoped_dir:
+            env_on_disk = load_env()
+            runtime = (
+                read_runtime_status(path=scoped_dir / "gateway_state.json")
+                if scoped_dir is not None
+                else read_runtime_status()
+            )
+            payload = _messaging_platform_payload(
+                entry,
+                env_on_disk,
+                runtime,
+                scoped=scoped_dir is not None,
+                profile_home=scoped_dir,
+            )
+        return entry, payload
+
+    entry, payload = await asyncio.to_thread(_run)
     if not payload["enabled"]:
         message = f"{entry['name']} is disabled. Enable it, then restart the gateway."
         return {"ok": False, "state": payload["state"], "message": message}
@@ -9953,23 +10160,26 @@ async def list_oauth_providers(profile: Optional[str] = None):
     sync with the `hermes model` picker; _OAUTH_OVERRIDES supplies per-provider
     flow/status/cli metadata.
     """
-    with _profile_scope(profile):
-        providers = []
-        for p in _build_oauth_catalog():
-            status = _resolve_provider_status(p["id"], p.get("status_fn"))
-            disconnect_hint = _oauth_provider_disconnect_hint(p, status)
-            providers.append({
-                "id": p["id"],
-                "name": p["name"],
-                "flow": p["flow"],
-                "cli_command": p["cli_command"],
-                "docs_url": p["docs_url"],
-                "disconnect_hint": disconnect_hint,
-                "disconnect_command": _oauth_provider_disconnect_command(p),
-                "disconnectable": disconnect_hint is None,
-                "status": status,
-            })
-        return {"providers": providers}
+    def _run():
+        with _config_profile_scope(profile):
+            providers = []
+            for p in _build_oauth_catalog():
+                status = _resolve_provider_status(p["id"], p.get("status_fn"))
+                disconnect_hint = _oauth_provider_disconnect_hint(p, status)
+                providers.append({
+                    "id": p["id"],
+                    "name": p["name"],
+                    "flow": p["flow"],
+                    "cli_command": p["cli_command"],
+                    "docs_url": p["docs_url"],
+                    "disconnect_hint": disconnect_hint,
+                    "disconnect_command": _oauth_provider_disconnect_command(p),
+                    "disconnectable": disconnect_hint is None,
+                    "status": status,
+                })
+            return {"providers": providers}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/providers/oauth/{provider_id}")
@@ -9981,63 +10191,66 @@ async def disconnect_oauth_provider(
     """Disconnect an OAuth provider. Token-protected (matches /env/reveal)."""
     _require_token(request)
 
-    with _profile_scope(profile):
-        catalog_by_id = {p["id"]: p for p in _build_oauth_catalog()}
-        provider = catalog_by_id.get(provider_id)
-        if provider is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown provider: {provider_id}. "
-                       f"Available: {', '.join(sorted(catalog_by_id))}",
-            )
+    def _run():
+        with _config_profile_scope(profile):
+            catalog_by_id = {p["id"]: p for p in _build_oauth_catalog()}
+            provider = catalog_by_id.get(provider_id)
+            if provider is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown provider: {provider_id}. "
+                           f"Available: {', '.join(sorted(catalog_by_id))}",
+                )
 
-        disconnect_hint = _oauth_provider_disconnect_hint(provider, {})
-        if disconnect_hint:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{provider['name']} cannot be disconnected automatically. {disconnect_hint}",
-            )
+            disconnect_hint = _oauth_provider_disconnect_hint(provider, {})
+            if disconnect_hint:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{provider['name']} cannot be disconnected automatically. {disconnect_hint}",
+                )
 
-        status = _resolve_provider_status(provider_id, provider.get("status_fn"))
-        disconnect_hint = _oauth_provider_disconnect_hint(provider, status)
-        if disconnect_hint:
-            raise HTTPException(
-                status_code=400,
-                detail=f"{provider['name']} cannot be disconnected automatically. {disconnect_hint}",
-            )
+            status = _resolve_provider_status(provider_id, provider.get("status_fn"))
+            disconnect_hint = _oauth_provider_disconnect_hint(provider, status)
+            if disconnect_hint:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{provider['name']} cannot be disconnected automatically. {disconnect_hint}",
+                )
 
-        # Anthropic clears only the Hermes-managed PKCE file and auth-store entry.
-        # The separate claude-code catalog row is external/read-only and rejected
-        # above so we never pretend to remove ~/.claude/* credentials owned by the CLI.
-        if provider_id == "anthropic":
-            cleared = False
+            # Anthropic clears only the Hermes-managed PKCE file and auth-store entry.
+            # The separate claude-code catalog row is external/read-only and rejected
+            # above so we never pretend to remove ~/.claude/* credentials owned by the CLI.
+            if provider_id == "anthropic":
+                cleared = False
+                try:
+                    from agent.anthropic_adapter import _get_hermes_oauth_file
+                    oauth_file = _get_hermes_oauth_file()
+                    if oauth_file.exists():
+                        oauth_file.unlink()
+                        cleared = True
+                except Exception:
+                    pass
+                # Also clear the credential pool entry if present.
+                try:
+                    from hermes_cli.auth import clear_provider_auth
+                    cleared = clear_provider_auth("anthropic") or cleared
+                except Exception:
+                    pass
+                _log.info("oauth/disconnect: %s", provider_id)
+                return {"ok": bool(cleared), "provider": provider_id}
+
             try:
-                from agent.anthropic_adapter import _get_hermes_oauth_file
-                oauth_file = _get_hermes_oauth_file()
-                if oauth_file.exists():
-                    oauth_file.unlink()
-                    cleared = True
-            except Exception:
-                pass
-            # Also clear the credential pool entry if present.
-            try:
-                from hermes_cli.auth import clear_provider_auth
-                cleared = clear_provider_auth("anthropic") or cleared
-            except Exception:
-                pass
-            _log.info("oauth/disconnect: %s", provider_id)
-            return {"ok": bool(cleared), "provider": provider_id}
+                from hermes_cli.auth import clear_provider_auth, invalidate_nous_auth_status_cache
+                cleared = clear_provider_auth(provider_id)
+                if provider_id == "nous":
+                    invalidate_nous_auth_status_cache()
+                _log.info("oauth/disconnect: %s (cleared=%s)", provider_id, cleared)
+                return {"ok": bool(cleared), "provider": provider_id}
+            except Exception as e:
+                _log.exception("disconnect %s failed", provider_id)
+                raise HTTPException(status_code=500, detail=str(e))
 
-        try:
-            from hermes_cli.auth import clear_provider_auth, invalidate_nous_auth_status_cache
-            cleared = clear_provider_auth(provider_id)
-            if provider_id == "nous":
-                invalidate_nous_auth_status_cache()
-            _log.info("oauth/disconnect: %s (cleared=%s)", provider_id, cleared)
-            return {"ok": bool(cleared), "provider": provider_id}
-        except Exception as e:
-            _log.exception("disconnect %s failed", provider_id)
-            raise HTTPException(status_code=500, detail=str(e))
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -10304,7 +10517,7 @@ def _submit_anthropic_pkce(
 
     expires_at_ms = int(time.time() * 1000) + (expires_in * 1000)
     try:
-        with _profile_scope(_oauth_session_profile(session_id, profile)):
+        with _config_profile_scope(_oauth_session_profile(session_id, profile)):
             _save_anthropic_oauth_creds(access_token, refresh_token, expires_at_ms)
     except Exception as e:
         with _oauth_sessions_lock:
@@ -10575,7 +10788,7 @@ def _nous_poller(session_id: str) -> None:
             ),
             "expires_in": token_ttl,
         }
-        with _profile_scope(_oauth_session_profile(session_id)):
+        with _config_profile_scope(_oauth_session_profile(session_id)):
             full_state = refresh_nous_oauth_from_state(
                 auth_state,
                 timeout_seconds=15.0,
@@ -10665,7 +10878,7 @@ def _minimax_poller(session_id: str) -> None:
             ).isoformat(),
             "expires_in": expires_in_s,
         }
-        with _profile_scope(_oauth_session_profile(session_id)):
+        with _config_profile_scope(_oauth_session_profile(session_id)):
             _minimax_save_auth_state(auth_state)
         with _oauth_sessions_lock:
             sess["status"] = "approved"
@@ -10715,7 +10928,7 @@ def _xai_device_poller(session_id: str) -> None:
             "expires_in": token_data.get("expires_in"),
             "token_type": str(token_data.get("token_type") or "Bearer").strip() or "Bearer",
         }
-        with _profile_scope(_oauth_session_profile(session_id)):
+        with _config_profile_scope(_oauth_session_profile(session_id)):
             _save_xai_oauth_tokens(
                 tokens,
                 discovery=discovery,
@@ -10923,7 +11136,7 @@ def _codex_full_login_worker(session_id: str) -> None:
             if sess.get("cancelled"):
                 _log.info("oauth/device: openai-codex login cancelled before token save (session=%s)", session_id)
                 return
-            with _profile_scope(session_profile):
+            with _config_profile_scope(session_profile):
                 _save_codex_tokens({
                     "access_token": access_token,
                     "refresh_token": refresh_token,
@@ -11293,7 +11506,8 @@ def _maybe_auto_archive_for_profile(profile: Optional[str]) -> None:
         _last_auto_archive_check[key] = now
 
         from hermes_cli.config import load_config as _load_full_config
-        cfg = (_load_full_config().get("sessions") or {})
+        with _config_profile_scope(profile):
+            cfg = (_load_full_config().get("sessions") or {})
         if not cfg.get("auto_archive", False):
             return
         db = _open_session_db_for_profile(profile, read_only=False)
@@ -12738,38 +12952,44 @@ async def remove_credential_pool_entry(provider: str, index: int):
 
 @app.get("/api/memory")
 async def get_memory_status():
-    cfg = load_config()
-    active = ""
-    mem = cfg.get("memory")
-    if isinstance(mem, dict):
-        active = _normalize_memory_provider_name(mem.get("provider"))
+    def _run():
+        cfg = load_config()
+        active = ""
+        mem = cfg.get("memory")
+        if isinstance(mem, dict):
+            active = _normalize_memory_provider_name(mem.get("provider"))
 
-    # Built-in memory file sizes (so the UI can show what a reset would erase).
-    mem_dir = get_hermes_home() / "memories"
-    files = {}
-    for fname, key in (("MEMORY.md", "memory"), ("USER.md", "user")):
-        path = mem_dir / fname
-        files[key] = path.stat().st_size if path.exists() else 0
+        # Built-in memory file sizes (so the UI can show what a reset would erase).
+        mem_dir = get_hermes_home() / "memories"
+        files = {}
+        for fname, key in (("MEMORY.md", "memory"), ("USER.md", "user")):
+            path = mem_dir / fname
+            files[key] = path.stat().st_size if path.exists() else 0
 
-    return {
-        "active": active,
-        "providers": _discover_memory_provider_statuses(),
-        "builtin_files": files,
-    }
+        return {
+            "active": active,
+            "providers": _discover_memory_provider_statuses(),
+            "builtin_files": files,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/memory/provider")
 async def set_memory_provider(body: MemoryProviderSelect):
     provider = _normalize_memory_provider_name(body.provider)
 
-    _require_memory_provider_ready(provider)
+    def _run():
+        _require_memory_provider_ready(provider)
 
-    cfg = load_config()
-    if not isinstance(cfg.get("memory"), dict):
-        cfg["memory"] = {}
-    cfg["memory"]["provider"] = provider
-    save_config(cfg)
-    return {"ok": True, "active": provider}
+        cfg = load_config()
+        if not isinstance(cfg.get("memory"), dict):
+            cfg["memory"] = {}
+        cfg["memory"]["provider"] = provider
+        save_config(cfg)
+        return {"ok": True, "active": provider}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/memory/reset")
@@ -12778,22 +12998,25 @@ async def reset_memory(body: MemoryReset):
     if target not in {"all", "memory", "user"}:
         raise HTTPException(status_code=400, detail="target must be all, memory, or user")
 
-    mem_dir = get_hermes_home() / "memories"
-    deleted = []
-    targets = []
-    if target in {"all", "memory"}:
-        targets.append("MEMORY.md")
-    if target in {"all", "user"}:
-        targets.append("USER.md")
-    for fname in targets:
-        path = mem_dir / fname
-        if path.exists():
-            try:
-                path.unlink()
-                deleted.append(fname)
-            except OSError as exc:
-                raise HTTPException(status_code=500, detail=f"Could not delete {fname}: {exc}")
-    return {"ok": True, "deleted": deleted}
+    def _run():
+        mem_dir = get_hermes_home() / "memories"
+        deleted = []
+        targets = []
+        if target in {"all", "memory"}:
+            targets.append("MEMORY.md")
+        if target in {"all", "user"}:
+            targets.append("USER.md")
+        for fname in targets:
+            path = mem_dir / fname
+            if path.exists():
+                try:
+                    path.unlink()
+                    deleted.append(fname)
+                except OSError as exc:
+                    raise HTTPException(status_code=500, detail=f"Could not delete {fname}: {exc}")
+        return {"ok": True, "deleted": deleted}
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -13144,29 +13367,32 @@ async def list_checkpoints():
     # total size so the dashboard can show what a prune would reclaim; the
     # actual prune is a spawned action so confirmation/pruning logic stays
     # in one place (the CLI).
-    cp_dir = get_hermes_home() / "checkpoints"
-    sessions = []
-    total_bytes = 0
-    if cp_dir.is_dir():
-        for child in sorted(cp_dir.iterdir()):
-            if not child.is_dir():
-                continue
-            size = 0
-            count = 0
-            for f in child.rglob("*"):
-                if f.is_file():
-                    try:
-                        size += f.stat().st_size
-                        count += 1
-                    except OSError:
-                        pass
-            total_bytes += size
-            sessions.append({
-                "session": child.name,
-                "files": count,
-                "bytes": size,
-            })
-    return {"sessions": sessions, "total_bytes": total_bytes}
+    def _run():
+        cp_dir = get_hermes_home() / "checkpoints"
+        sessions = []
+        total_bytes = 0
+        if cp_dir.is_dir():
+            for child in sorted(cp_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                size = 0
+                count = 0
+                for f in child.rglob("*"):
+                    if f.is_file():
+                        try:
+                            size += f.stat().st_size
+                            count += 1
+                        except OSError:
+                            pass
+                total_bytes += size
+                sessions.append({
+                    "session": child.name,
+                    "files": count,
+                    "bytes": size,
+                })
+        return {"sessions": sessions, "total_bytes": total_bytes}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/ops/checkpoints/prune")
@@ -13567,81 +13793,14 @@ from hermes_cli.web_routers.profiles import (  # noqa: E402,F401 — legacy re-e
 # ---------------------------------------------------------------------------
 
 
-_SKILLS_PROFILE_LOCK = threading.RLock()
-
-
-@contextmanager
-def _profile_scope(profile: Optional[str]):
-    """Scope config + skill-directory resolution to ``profile`` for one request.
-
-    Two seams must be redirected for skills/toolsets endpoints:
-
-    1. ``load_config``/``save_config`` resolve ``get_hermes_home()`` at call
-       time — the context-local override from ``set_hermes_home_override``
-       reaches them (same pattern as ``_write_profile_model``).
-    2. ``tools.skills_tool`` and ``tools.skill_manager_tool`` bind
-       ``SKILLS_DIR`` at import time, so the override CANNOT reach them.
-       Like ``_call_cron_for_profile`` does for cron's module globals,
-       temporarily retarget both under a lock and restore them
-       immediately after.
-
-    ``profile`` of None/""/"current" means "the dashboard's own profile" —
-    config resolution is untouched, but the skill-module globals are still
-    retargeted to the *current* ``get_hermes_home()`` so writes land in the
-    live home even when the import-time binding is stale (e.g. the process
-    imported the modules before a HERMES_HOME override, or under test
-    isolation).
-    """
-    requested = (profile or "").strip()
-
-    from hermes_constants import (
-        get_hermes_home,
-        set_hermes_home_override,
-        reset_hermes_home_override,
-    )
-    from tools import skills_tool as _skills_tool
-    from tools import skill_manager_tool as _skill_mgr
-
-    token = None
-    if not requested or requested.lower() == "current":
-        profile_dir = get_hermes_home()
-    else:
-        profile_dir = _resolve_profile_dir(requested)
-        token = set_hermes_home_override(str(profile_dir))
-
-    with _SKILLS_PROFILE_LOCK:
-        old_home = _skills_tool.HERMES_HOME
-        old_skills_dir = _skills_tool.SKILLS_DIR
-        old_mgr_home = _skill_mgr.HERMES_HOME
-        old_mgr_skills_dir = _skill_mgr.SKILLS_DIR
-        _skills_tool.HERMES_HOME = profile_dir
-        _skills_tool.SKILLS_DIR = profile_dir / "skills"
-        _skill_mgr.HERMES_HOME = profile_dir
-        _skill_mgr.SKILLS_DIR = profile_dir / "skills"
-        try:
-            yield profile_dir if token is not None else None
-        finally:
-            _skills_tool.HERMES_HOME = old_home
-            _skills_tool.SKILLS_DIR = old_skills_dir
-            _skill_mgr.HERMES_HOME = old_mgr_home
-            _skill_mgr.SKILLS_DIR = old_mgr_skills_dir
-            if token is not None:
-                reset_hermes_home_override(token)
-
-
 @contextmanager
 def _config_profile_scope(profile: Optional[str]):
-    """Await-safe, config-only profile scope for handlers that ``await``.
+    """Await-safe profile scope backed solely by the HERMES_HOME ContextVar.
 
-    Unlike ``_profile_scope`` this touches ONLY the context-local
-    ``set_hermes_home_override`` contextvar — it does NOT swap the
-    process-global ``skills_tool``/``skill_manager`` module attributes.
-    Those globals are shared across all event-loop tasks, so holding them
-    across an ``await`` lets a concurrent skills request restore THIS
-    request's profile dir on its ``finally`` (cross-contamination). The
-    contextvar override is task-local and survives an ``await`` cleanly,
-    which is all endpoints that resolve ``get_hermes_home()`` at call time
-    (config, env, gateway status) actually need.
+    Sets ``set_hermes_home_override`` in a task/thread-local ContextVar so
+    ``load_config``, ``save_config``, ``get_skills_dir()``, and env helpers
+    resolve the requested profile without mutating module globals or holding
+    any process-global lock.
 
     None/""/"current" means the dashboard's own profile — no override.
     """
@@ -13661,6 +13820,11 @@ def _config_profile_scope(profile: Optional[str]):
         yield profile_dir
     finally:
         reset_hermes_home_override(token)
+
+
+def _profile_scope(profile: Optional[str]):
+    """Backwards-compatible lock-free alias for :func:`_config_profile_scope`."""
+    return _config_profile_scope(profile)
 
 
 app.include_router(_skills_routes.router)
@@ -13852,13 +14016,18 @@ def _probe_docker_backend() -> tuple:
             "Docker CLI not found — install Docker Desktop or docker-ce.",
         )
     try:
+        run_kwargs: Dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "timeout": 2,
+        }
+        if sys.platform == "win32":
+            run_kwargs["creationflags"] = windows_hide_flags()
         proc = subprocess.run(
             ["docker", "info", "--format", "{{.ServerVersion}}"],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=2,
+            **run_kwargs,
         )
         if proc.returncode == 0:
             return ("ready", "")
@@ -13978,31 +14147,35 @@ def _probe_terminal_backend(name: str, terminal_cfg: dict) -> tuple:
 async def get_config_raw(profile: Optional[str] = None):
     """Raw config.yaml text plus its resolved path.
 
-    ``path`` is resolved inside ``_profile_scope`` so the Config page header
-    shows the file the switched profile actually reads/writes — /api/status's
-    ``config_path`` is machine-global and always reports the dashboard
-    process's own profile, which is wrong under the global profile switcher.
+    ``path`` is resolved inside ``_config_profile_scope`` so the Config page
+    header shows the file the switched profile actually reads/writes.
     """
-    with _profile_scope(profile):
-        path = get_config_path()
-    if not path.exists():
-        return {"yaml": "", "path": str(path)}
-    return {"yaml": path.read_text(encoding="utf-8"), "path": str(path)}
+    def _run():
+        with _config_profile_scope(profile):
+            path = get_config_path()
+        if not path.exists():
+            return {"yaml": "", "path": str(path)}
+        return {"yaml": path.read_text(encoding="utf-8"), "path": str(path)}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/config/raw")
 async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None):
-    try:
-        parsed = yaml.safe_load(body.yaml_text)
-        if not isinstance(parsed, dict):
-            raise HTTPException(status_code=400, detail="YAML must be a mapping")
-        with _profile_scope(body.profile or profile):
-            # Full-document replacement: the editor owns the whole file; do not
-            # merge omitted sections back from disk (#62723).
-            save_config(parsed, merge_existing=False)
-        return {"ok": True}
-    except yaml.YAMLError as e:
-        raise HTTPException(status_code=400, detail=f"Invalid YAML: {e}")
+    def _run():
+        try:
+            parsed = yaml.safe_load(body.yaml_text)
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="YAML must be a mapping")
+            with _config_profile_scope(body.profile or profile):
+                # Full-document replacement: the editor owns the whole file; do not
+                # merge omitted sections back from disk (#62723).
+                save_config(parsed, merge_existing=False)
+            return {"ok": True}
+        except yaml.YAMLError as e:
+            raise HTTPException(status_code=400, detail=f"Invalid YAML: {e}")
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -15143,9 +15316,7 @@ def _execute_console_line(
     confirmed: bool,
     profile: Optional[str],
 ) -> Any:
-    # _profile_scope swaps process-global skill module paths; keep it inside
-    # the worker thread and never hold it across awaits.
-    with _profile_scope(profile):
+    with _config_profile_scope(profile):
         return engine.execute(line, confirmed=confirmed)
 
 
@@ -16977,7 +17148,7 @@ async def get_plugins_hub(request: Request):
     """Unified agent plugins + dashboard extension metadata (session protected)."""
     _require_token(request)
     try:
-        return _merged_plugins_hub()
+        return await asyncio.to_thread(_merged_plugins_hub)
     except Exception as exc:
         _log.warning("plugins/hub failed: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to build plugins hub.") from exc
@@ -16986,23 +17157,27 @@ async def get_plugins_hub(request: Request):
 @app.post("/api/dashboard/agent-plugins/install")
 async def post_agent_plugin_install(request: Request, body: _AgentPluginInstallBody):
     _require_token(request)
-    from hermes_cli.plugins_cmd import dashboard_install_plugin
 
-    result = dashboard_install_plugin(
-        body.identifier.strip(),
-        force=body.force,
-        enable=body.enable,
-    )
-    if not result.get("ok"):
-        raise HTTPException(
-            status_code=400,
-            detail=result.get("error") or "Install failed.",
+    def _run():
+        from hermes_cli.plugins_cmd import dashboard_install_plugin
+
+        result = dashboard_install_plugin(
+            body.identifier.strip(),
+            force=body.force,
+            enable=body.enable,
         )
-    _get_dashboard_plugins(force_rescan=True)
-    _invalidate_plugins_hub_cache()
-    # Strip internal paths from the response
-    result.pop("after_install_path", None)
-    return result
+        if not result.get("ok"):
+            raise HTTPException(
+                status_code=400,
+                detail=result.get("error") or "Install failed.",
+            )
+        _get_dashboard_plugins(force_rescan=True)
+        _invalidate_plugins_hub_cache()
+        # Strip internal paths from the response
+        result.pop("after_install_path", None)
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 def _validate_plugin_name(name: str) -> str:
@@ -17017,73 +17192,93 @@ def _validate_plugin_name(name: str) -> str:
 async def post_agent_plugin_enable(request: Request, name: str):
     _require_token(request)
     name = _validate_plugin_name(name)
-    from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
 
-    result = dashboard_set_agent_plugin_enabled(name, enabled=True)
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or "Enable failed.")
-    _invalidate_plugins_hub_cache()
-    return result
+    def _run():
+        from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
+
+        result = dashboard_set_agent_plugin_enabled(name, enabled=True)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "Enable failed.")
+        _invalidate_plugins_hub_cache()
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/dashboard/agent-plugins/{name:path}/disable")
 async def post_agent_plugin_disable(request: Request, name: str):
     _require_token(request)
     name = _validate_plugin_name(name)
-    from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
 
-    result = dashboard_set_agent_plugin_enabled(name, enabled=False)
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or "Disable failed.")
-    _invalidate_plugins_hub_cache()
-    return result
+    def _run():
+        from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
+
+        result = dashboard_set_agent_plugin_enabled(name, enabled=False)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "Disable failed.")
+        _invalidate_plugins_hub_cache()
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/dashboard/agent-plugins/{name:path}/update")
 async def post_agent_plugin_update(request: Request, name: str):
     _require_token(request)
     name = _validate_plugin_name(name)
-    from hermes_cli.plugins_cmd import dashboard_update_user_plugin
 
-    result = dashboard_update_user_plugin(name)
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or "Update failed.")
-    _get_dashboard_plugins(force_rescan=True)
-    _invalidate_plugins_hub_cache()
-    return result
+    def _run():
+        from hermes_cli.plugins_cmd import dashboard_update_user_plugin
+
+        result = dashboard_update_user_plugin(name)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "Update failed.")
+        _get_dashboard_plugins(force_rescan=True)
+        _invalidate_plugins_hub_cache()
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/dashboard/agent-plugins/{name:path}")
 async def delete_agent_plugin(request: Request, name: str):
     _require_token(request)
     name = _validate_plugin_name(name)
-    from hermes_cli.plugins_cmd import dashboard_remove_user_plugin
 
-    result = dashboard_remove_user_plugin(name)
-    if not result.get("ok"):
-        raise HTTPException(status_code=400, detail=result.get("error") or "Remove failed.")
-    _get_dashboard_plugins(force_rescan=True)
-    _invalidate_plugins_hub_cache()
-    return result
+    def _run():
+        from hermes_cli.plugins_cmd import dashboard_remove_user_plugin
+
+        result = dashboard_remove_user_plugin(name)
+        if not result.get("ok"):
+            raise HTTPException(status_code=400, detail=result.get("error") or "Remove failed.")
+        _get_dashboard_plugins(force_rescan=True)
+        _invalidate_plugins_hub_cache()
+        return result
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/dashboard/plugin-providers")
 async def put_plugin_providers(request: Request, body: _PluginProvidersPutBody):
     """Persist memory provider / context engine selection (writes config.yaml)."""
     _require_token(request)
-    from hermes_cli.plugins_cmd import (
-        _save_context_engine,
-        _save_memory_provider,
-    )
 
-    if body.memory_provider is not None:
-        memory_provider = _normalize_memory_provider_name(body.memory_provider)
-        _require_memory_provider_ready(memory_provider)
-        _save_memory_provider(memory_provider)
-    if body.context_engine is not None:
-        _save_context_engine(body.context_engine)
-    _invalidate_plugins_hub_cache()
-    return {"ok": True}
+    def _run():
+        from hermes_cli.plugins_cmd import (
+            _save_context_engine,
+            _save_memory_provider,
+        )
+
+        if body.memory_provider is not None:
+            memory_provider = _normalize_memory_provider_name(body.memory_provider)
+            _require_memory_provider_ready(memory_provider)
+            _save_memory_provider(memory_provider)
+        if body.context_engine is not None:
+            _save_context_engine(body.context_engine)
+        _invalidate_plugins_hub_cache()
+        return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/dashboard/plugins/{name:path}/visibility")
@@ -17092,22 +17287,25 @@ async def post_plugin_visibility(request: Request, name: str, body: _PluginVisib
     _require_token(request)
     name = _validate_plugin_name(name)
 
-    config = load_config()
-    if "dashboard" not in config or not isinstance(config.get("dashboard"), dict):
-        config["dashboard"] = {}
-    hidden_list: list = config["dashboard"].get("hidden_plugins") or []
-    if not isinstance(hidden_list, list):
-        hidden_list = []
+    def _run():
+        config = load_config()
+        if "dashboard" not in config or not isinstance(config.get("dashboard"), dict):
+            config["dashboard"] = {}
+        hidden_list: list = config["dashboard"].get("hidden_plugins") or []
+        if not isinstance(hidden_list, list):
+            hidden_list = []
 
-    if body.hidden and name not in hidden_list:
-        hidden_list.append(name)
-    elif not body.hidden and name in hidden_list:
-        hidden_list.remove(name)
+        if body.hidden and name not in hidden_list:
+            hidden_list.append(name)
+        elif not body.hidden and name in hidden_list:
+            hidden_list.remove(name)
 
-    config["dashboard"]["hidden_plugins"] = hidden_list
-    save_config(config)
-    _invalidate_plugins_hub_cache()
-    return {"ok": True, "name": name, "hidden": body.hidden}
+        config["dashboard"]["hidden_plugins"] = hidden_list
+        save_config(config)
+        _invalidate_plugins_hub_cache()
+        return {"ok": True, "name": name, "hidden": body.hidden}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/dashboard-plugins/{plugin_name}/{file_path:path}")

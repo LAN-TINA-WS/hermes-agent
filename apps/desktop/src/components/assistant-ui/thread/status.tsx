@@ -17,6 +17,7 @@ import { sessionCompacting } from '@/store/compaction'
 import { sessionAwaitingInput } from '@/store/prompts'
 import { $turnStartedAt } from '@/store/session'
 import { type DraftingTool, sessionDraftingTool } from '@/store/tool-drafting'
+import { sessionWaitStatus, type WaitStatus } from '@/store/wait-status'
 
 // A status line is scaffolding like any other — "Editing" while the model
 // drafts a call is the same kind of line as "Explored 3 files" once it has run,
@@ -58,6 +59,7 @@ function useThreadSessionStatus() {
   const turnStartedAt = useStore($turnStartedAt)
   const compacting = useStore(useMemo(() => sessionCompacting(sessionId), [sessionId]))
   const drafting = useStore(useMemo(() => sessionDraftingTool(sessionId), [sessionId]))
+  const waitStatus = useStore(useMemo(() => sessionWaitStatus(sessionId), [sessionId]))
   // A pending clarify / approval / sudo / secret means the turn is paused on the
   // user, not working — so don't resurrect the "thinking" timer while they
   // decide (matches the pet's awaitingInput pose taking priority over busy).
@@ -67,7 +69,8 @@ function useThreadSessionStatus() {
     awaitingInput,
     compacting,
     drafting,
-    turnTimerKey: sessionId && turnStartedAt ? `turn:${sessionId}:${turnStartedAt}` : undefined
+    turnTimerKey: sessionId && turnStartedAt ? `turn:${sessionId}:${turnStartedAt}` : undefined,
+    waitStatus
   }
 }
 
@@ -76,10 +79,10 @@ function useThreadSessionStatus() {
 const DRAFTING_REVEAL_MS = 200
 
 /**
- * What to call the wait, if it deserves a name. Compaction outranks a draft —
- * it's rarer, slower, and explains a transcript that looks like it reset.
+ * What to call the wait, if it deserves a name. Compaction outranks a live wait
+ * notice (429 backoff / slow response / failover), which outranks a tool draft.
  */
-function useStatusHint(compacting: boolean, drafting: DraftingTool | null): string {
+function useStatusHint(compacting: boolean, drafting: DraftingTool | null, waitStatus: WaitStatus | null): string {
   const [revealed, setRevealed] = useState(false)
   const name = drafting?.name ?? ''
 
@@ -97,6 +100,10 @@ function useStatusHint(compacting: boolean, drafting: DraftingTool | null): stri
 
   if (compacting) {
     return COMPACTION_LABEL
+  }
+
+  if (waitStatus?.text) {
+    return waitStatus.text
   }
 
   return revealed && name ? toolPresentVerb(name) : ''
@@ -125,9 +132,9 @@ export const CenteredThreadSpinner: FC = () => {
 
 export const ResponseLoadingIndicator: FC = () => {
   const { t } = useI18n()
-  const { compacting, drafting, turnTimerKey } = useThreadSessionStatus()
+  const { compacting, drafting, turnTimerKey, waitStatus } = useThreadSessionStatus()
   const elapsed = useElapsedSeconds(true, turnTimerKey)
-  const hint = useStatusHint(compacting, drafting)
+  const hint = useStatusHint(compacting, drafting, waitStatus)
 
   return (
     <StatusRow data-slot="aui_response-loading" label={hint || t.assistant.thread.loadingResponse}>
@@ -205,8 +212,8 @@ export const StreamStallIndicator: FC = () => {
   // what lets the timer read "quiet for 12s" rather than the age of this
   // component, which is the whole turn so far.
   const [quietSince, setQuietSince] = useState<number | undefined>(undefined)
-  const { awaitingInput, compacting, drafting, turnTimerKey } = useThreadSessionStatus()
-  const hint = useStatusHint(compacting, drafting)
+  const { awaitingInput, compacting, drafting, turnTimerKey, waitStatus } = useThreadSessionStatus()
+  const hint = useStatusHint(compacting, drafting, waitStatus)
 
   // A tool run at the tail already narrates the wait — its summary counts the
   // calls, its ticker names the current one, and it carries its own timer. A
@@ -232,7 +239,7 @@ export const StreamStallIndicator: FC = () => {
   const elapsed = useElapsedSeconds(
     active,
     compacting ? turnTimerKey : undefined,
-    compacting ? undefined : (quietSince ?? drafting?.since)
+    compacting ? undefined : (quietSince ?? waitStatus?.since ?? drafting?.since)
   )
 
   if (!active) {

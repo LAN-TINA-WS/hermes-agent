@@ -59,8 +59,14 @@ const delta = (text: string) => act(() => handleEvent!({ payload: { text }, sess
 const interim = (text: string) =>
   act(() => handleEvent!({ payload: { text, already_streamed: true }, session_id: SID, type: 'message.interim' }))
 
-const complete = (text: string) =>
-  act(() => handleEvent!({ payload: { text }, session_id: SID, type: 'message.complete' }))
+const complete = (text: string, payload: Record<string, unknown> = {}) =>
+  act(() => handleEvent!({ payload: { text, ...payload }, session_id: SID, type: 'message.complete' }))
+
+const reasoningDelta = (text: string) =>
+  act(() => handleEvent!({ payload: { text }, session_id: SID, type: 'reasoning.delta' }))
+
+const reasoningTexts = (message: ClientSessionState['messages'][number]) =>
+  message.parts.filter(part => part.type === 'reasoning').map(part => part.text)
 
 const completePreviewed = (text: string) =>
   act(() => handleEvent!({ payload: { text, response_previewed: true }, session_id: SID, type: 'message.complete' }))
@@ -109,6 +115,148 @@ describe('useMessageStream interim text sealing', () => {
     const texts = assistantMessages()
     expect(texts).toContain('awaaaaa clean!! tsc zero errors')
     expect(texts).toContain('All checks passed.')
+  })
+
+  it('creates separate reasoning and text parts from a first completion without streaming', async () => {
+    await mountStream()
+    await complete('Final answer.', { reasoning: 'Completion reasoning.' })
+
+    const [message] = getState().messages
+    expect(getState().messages).toHaveLength(1)
+    expect(reasoningTexts(message)).toEqual(['Completion reasoning.'])
+    expect(chatMessageText(message)).toBe('Final answer.')
+    expect(message.pending).toBeFalsy()
+  })
+
+  it('deduplicates the completion snapshot against queued reasoning deltas', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('First ')
+    await reasoningDelta('second.')
+    await delta('Partial answer.')
+    await complete('Final answer.', { reasoning: 'First second.' })
+
+    const [message] = getState().messages
+    expect(reasoningTexts(message)).toEqual(['First second.'])
+    expect(chatMessageText(message)).toBe('Final answer.')
+  })
+
+  it('updates the current reasoning snapshot without appending its streamed prefix', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Partial')
+    await delta('Answer')
+    await complete('Answer', { reasoning: 'Partial reasoning completed.' })
+
+    expect(reasoningTexts(getState().messages[0])).toEqual(['Partial reasoning completed.'])
+  })
+
+  it('preserves streamed reasoning when the completion omits reasoning', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Streamed reasoning.')
+    await complete('Final answer.')
+
+    expect(reasoningTexts(getState().messages[0])).toEqual(['Streamed reasoning.'])
+  })
+
+  it('keeps sealed interim reasoning isolated from the current streamed segment', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Earlier reasoning.')
+    await interim('Earlier commentary.')
+    const sealed = getState().messages[0]
+    await reasoningDelta('Current')
+    await complete('Final answer.', { reasoning: 'Current reasoning.' })
+
+    const [earlier, final] = getState().messages
+    expect(earlier).toBe(sealed)
+    expect(reasoningTexts(earlier)).toEqual(['Earlier reasoning.'])
+    expect(reasoningTexts(final)).toEqual(['Current reasoning.'])
+  })
+
+  it('creates a new reasoning segment after a sealed interim without new deltas', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Earlier reasoning.')
+    await interim('Earlier commentary.')
+    await complete('Final answer.', { reasoning: 'Current reasoning.' })
+
+    const [earlier, final] = getState().messages
+    expect(reasoningTexts(earlier)).toEqual(['Earlier reasoning.'])
+    expect(reasoningTexts(final)).toEqual(['Current reasoning.'])
+  })
+
+  it('preserves sealed reasoning when a previewed final reuses its interim bubble', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Earlier reasoning.')
+    await interim('Preview answer.')
+    await complete('Preview answer.', { reasoning: 'Current reasoning.', response_previewed: true })
+
+    expect(getState().messages).toHaveLength(1)
+    expect(reasoningTexts(getState().messages[0])).toEqual(['Earlier reasoning.', 'Current reasoning.'])
+  })
+
+  it('does not duplicate identical sealed reasoning when settling a previewed final', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Same reasoning.')
+    await interim('Preview answer.')
+    await complete('Preview answer.', { reasoning: 'Same reasoning.', response_previewed: true })
+
+    expect(reasoningTexts(getState().messages[0])).toEqual(['Same reasoning.'])
+  })
+
+  it('retains reasoning-only completions with empty final text', async () => {
+    await mountStream()
+    await complete('', { reasoning: 'Completion reasoning.' })
+
+    const [message] = getState().messages
+    expect(reasoningTexts(message)).toEqual(['Completion reasoning.'])
+    expect(message.parts.some(part => part.type === 'text')).toBe(false)
+    expect(getState().busy).toBe(false)
+  })
+
+  it('settles streamed reasoning with empty final text without duplicating it', async () => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Streamed reasoning.')
+    await complete('', { reasoning: 'Streamed reasoning.' })
+
+    const [message] = getState().messages
+    expect(reasoningTexts(message)).toEqual(['Streamed reasoning.'])
+    expect(message.pending).toBe(false)
+  })
+
+  it.each([false, true])('retains completion reasoning on terminal errors (partial=%s)', async partial => {
+    await mountStream()
+    await start()
+    await reasoningDelta('Partial reasoning')
+    await delta('Partial answer.')
+    await complete('Partial answer.', {
+      status: 'error',
+      error: 'Connection failed',
+      partial,
+      reasoning: 'Partial reasoning completed.'
+    })
+
+    const [message] = getState().messages
+    expect(reasoningTexts(message)).toEqual(['Partial reasoning completed.'])
+    expect(message.error).toBe('Connection failed')
+    expect(chatMessageText(message)).toBe(partial ? 'Partial answer.' : '')
+    expect(message.pending).toBe(false)
+    expect(getState().busy).toBe(false)
+  })
+
+  it('retains reasoning on an empty terminal error without streaming', async () => {
+    await mountStream()
+    await complete('', { status: 'error', error: 'Connection failed', reasoning: 'Completion reasoning.' })
+
+    const [message] = getState().messages
+    expect(reasoningTexts(message)).toEqual(['Completion reasoning.'])
+    expect(message.error).toBe('Connection failed')
+    expect(chatMessageText(message)).toBe('')
   })
 
   it('marks sealed interim bubbles interim and leaves the final reply unmarked', async () => {

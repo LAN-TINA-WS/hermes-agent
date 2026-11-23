@@ -819,7 +819,10 @@ class TestBadNextRunAtRecovery:
             # If still present it must now be parseable
             datetime.fromisoformat(nr)
 
-        # Calling again must remain stable (no crash on re-scan)
+        # Calling again must remain stable (no crash on re-scan) once the
+        # first scan's run_claim is released (e.g. aborted dispatch).
+        from cron.jobs import release_run_claims
+        release_run_claims(["good-sibling"])
         due2 = get_due_jobs()
         assert any(j["id"] == "good-sibling" for j in due2)
 
@@ -872,7 +875,10 @@ class TestPerJobScanContainment:
         assert "good-sibling" in ids, f"healthy sibling starved: {ids}"
         assert "poison" not in ids
 
-        # Scheduler stays alive on subsequent ticks too.
+        # Scheduler stays alive on subsequent ticks too once the prior scan's
+        # run_claim is released.
+        from cron.jobs import release_run_claims
+        release_run_claims(["good-sibling"])
         with mock_patch.object(jobs_mod, "_compute_grace_seconds", selective_grace):
             due2 = get_due_jobs()
         assert any(j["id"] == "good-sibling" for j in due2)
@@ -1250,3 +1256,170 @@ class TestCompletedOneshotRetentionSweep:
         assert updated["enabled"] is True
         assert updated["state"] == "scheduled"
         assert updated["next_run_at"] is not None
+
+
+class TestRecurringRunClaimAndRollback:
+    """T2-P0-5 / T2-P2-2: durable run_claim + heartbeat + rollback for recurring jobs."""
+
+    @pytest.mark.parametrize(
+        "schedule",
+        [
+            {"kind": "interval", "minutes": 5},
+            {"kind": "cron", "expr": "* * * * *"},
+        ],
+        ids=("interval", "cron"),
+    )
+    def test_recurring_run_claim_blocks_concurrent_get_due_jobs_and_heartbeats_past_ttl(
+        self, tmp_cron_dir, monkeypatch, schedule
+    ):
+        from cron.jobs import _hermes_now, _oneshot_run_claim_ttl_seconds
+
+        monkeypatch.delenv("HERMES_CRON_TIMEOUT", raising=False)
+        ttl = _oneshot_run_claim_ttl_seconds()
+        t0 = _hermes_now()
+        due_at = (t0 - timedelta(seconds=10)).isoformat()
+        save_jobs([{
+            "id": "rec-claim",
+            "name": "Recurring",
+            "prompt": "work",
+            "schedule": schedule,
+            "next_run_at": due_at,
+            "enabled": True,
+            "state": "scheduled",
+        }])
+
+        due = get_due_jobs()
+        assert [j["id"] for j in due] == ["rec-claim"]
+        owner = get_job("rec-claim")["run_claim"]["by"]
+        assert owner
+
+        # Concurrent process scanning while the run is in flight must skip it.
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: t0 + timedelta(seconds=30))
+        assert get_due_jobs() == []
+
+        # Heartbeat before TTL keeps the recurring job claimed past original TTL.
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: t0 + timedelta(seconds=ttl - 30))
+        assert heartbeat_run_claim("rec-claim", expected_owner=owner) is True
+        assert heartbeat_run_claim("rec-claim", expected_owner="wrong-owner") is False
+
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: t0 + timedelta(seconds=ttl + 10))
+        assert get_due_jobs() == []
+
+        # Completing the run clears run_claim; once stale without heartbeat, re-claim works.
+        mark_job_run("rec-claim", True)
+        finished = get_job("rec-claim")
+        assert finished["run_claim"] is None
+
+    def test_recurring_stale_claim_recovers_after_ttl(self, tmp_cron_dir, monkeypatch):
+        from cron.jobs import _hermes_now, _oneshot_run_claim_ttl_seconds
+
+        ttl = _oneshot_run_claim_ttl_seconds()
+        t0 = _hermes_now()
+        due_at = (t0 - timedelta(seconds=10)).isoformat()
+        save_jobs([{
+            "id": "rec-stale",
+            "name": "Stale",
+            "prompt": "work",
+            "schedule": {"kind": "interval", "minutes": 5},
+            "next_run_at": due_at,
+            "enabled": True,
+            "state": "scheduled",
+            "run_claim": {"at": (t0 - timedelta(seconds=ttl + 5)).isoformat(), "by": "dead-host:1"},
+        }])
+
+        due = get_due_jobs()
+        assert [j["id"] for j in due] == ["rec-stale"]
+        assert get_job("rec-stale")["run_claim"]["by"] != "dead-host:1"
+
+    def test_release_and_rollback_respect_expected_owner(self, tmp_cron_dir):
+        from cron.jobs import release_run_claims, rollback_dispatches
+
+        old_next = "2020-01-01T00:00:00+00:00"
+        new_next = "2099-01-01T00:00:00+00:00"
+        save_jobs([
+            {
+                "id": "j-owned",
+                "schedule": {"kind": "interval", "minutes": 5},
+                "next_run_at": new_next,
+                "enabled": True,
+                "run_claim": {"at": old_next, "by": "owner-a"},
+            },
+            {
+                "id": "j-other",
+                "schedule": {"kind": "interval", "minutes": 5},
+                "next_run_at": new_next,
+                "enabled": True,
+                "run_claim": {"at": old_next, "by": "owner-b"},
+            },
+        ])
+
+        # Wrong owner must not rollback or release.
+        assert rollback_dispatches({"j-owned": old_next, "j-other": old_next}, expected_owner="owner-a") == 1
+        assert get_job("j-owned")["next_run_at"] == old_next
+        assert get_job("j-owned")["run_claim"] is None
+        assert get_job("j-other")["next_run_at"] == new_next
+        assert get_job("j-other")["run_claim"] == {"at": old_next, "by": "owner-b"}
+
+        assert release_run_claims(["j-other"], expected_owner="owner-a") == 0
+        assert get_job("j-other")["run_claim"] is not None
+        assert release_run_claims(["j-other"], expected_owner="owner-b") == 1
+        assert get_job("j-other")["run_claim"] is None
+
+
+class TestIntervalScheduleDST:
+    """T2-P2-2: interval & duration schedules step in UTC across DST boundaries."""
+
+    def test_interval_spring_forward_and_fall_back_preserve_exact_elapsed_seconds(self, monkeypatch):
+        from zoneinfo import ZoneInfo
+        from cron.jobs import compute_next_run, parse_schedule
+
+        ny = ZoneInfo("America/New_York")
+
+        # Spring forward: 2026-03-08 01:30 EST (-05:00) + 60m -> 03:30 EDT (-04:00)
+        spring_base = datetime(2026, 3, 8, 1, 30, tzinfo=ny)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: spring_base)
+
+        nxt_spring = datetime.fromisoformat(
+            compute_next_run({"kind": "interval", "minutes": 60}, spring_base.isoformat())
+        )
+        assert (nxt_spring - spring_base).total_seconds() == 3600
+        assert nxt_spring.hour == 3 and nxt_spring.minute == 30
+        assert nxt_spring.utcoffset() == timedelta(hours=-4)
+
+        parsed_once = parse_schedule("60m")
+        once_dt = datetime.fromisoformat(parsed_once["run_at"])
+        assert (once_dt - spring_base).total_seconds() == 3600
+
+        # Fall back: 2026-11-01 01:30 EDT (-04:00, fold=0) + 60m -> 01:30 EST (-05:00, fold=1)
+        fall_base = datetime(2026, 11, 1, 1, 30, tzinfo=ny, fold=0)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: fall_base)
+        nxt_fall = datetime.fromisoformat(
+            compute_next_run({"kind": "interval", "minutes": 60}, fall_base.isoformat())
+        )
+        assert (nxt_fall - fall_base).total_seconds() == 3600
+        assert nxt_fall.hour == 1 and nxt_fall.minute == 30
+        assert nxt_fall.utcoffset() == timedelta(hours=-5)
+
+
+class TestWindowsJobsLockFailureCleanup:
+    """T2-P2-2: failed Windows msvcrt LK_LOCK closes lock_fd and never calls LK_UNLCK."""
+
+    def test_msvcrt_lock_failure_closes_fd_without_unlock(self, tmp_cron_dir, monkeypatch):
+        import types
+        import cron.jobs as cj
+
+        calls = []
+
+        def fake_locking(fd, mode, nbytes):
+            calls.append(mode)
+            if mode == 1:  # LK_LOCK
+                raise OSError("deadlock")
+
+        fake_msvcrt = types.SimpleNamespace(LK_LOCK=1, LK_UNLCK=2, locking=fake_locking)
+        monkeypatch.setattr(cj, "fcntl", None)
+        monkeypatch.setattr(cj, "msvcrt", fake_msvcrt)
+
+        with cj._jobs_lock():
+            pass
+
+        assert calls == [1], f"expected only LK_LOCK call without LK_UNLCK, got {calls}"

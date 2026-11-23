@@ -260,7 +260,11 @@ def test_fresh_marker_schedules_continuation(emits, schedule_env, marker_home):
     assert text.startswith("[System note: Your previous turn was interrupted")
     assert "fix the flaky test" in text
     assert kwargs["display_kind"] == "auto_continue"
-    assert ("message.start", "sid", None) in [(e, s, p) for e, s, p in emits]
+    assert kwargs["emit_user_bubble"] is True
+    assert ("status.update", "sid", {"kind": "process", "text": "Resuming interrupted turn…"}) in [
+        (e, s, p) for e, s, p in emits
+    ]
+    assert not any(e == "message.start" for e, _s, _p in emits)
 
 
 def test_stale_marker_is_cleared_not_continued(schedule_env, marker_home, monkeypatch):

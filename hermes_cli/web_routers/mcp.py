@@ -40,7 +40,6 @@ _mcp_oauth_callback_url = late("_mcp_oauth_callback_url")
 _mcp_server_summary = late("_mcp_server_summary")
 _normalize_mcp_server_create = late("_normalize_mcp_server_create")
 _profile_cli_args = late("_profile_cli_args")
-_profile_scope = late("_profile_scope")
 _require_token = late("_require_token")
 _run_dashboard_mcp_oauth = late("_run_dashboard_mcp_oauth")
 _spawn_hermes_action = late("_spawn_hermes_action")
@@ -59,13 +58,16 @@ _MAX_PENDING_MCP_OAUTH_FLOWS = LateState("_MAX_PENDING_MCP_OAUTH_FLOWS")
 async def list_mcp_servers(profile: Optional[str] = None):
     from hermes_cli.mcp_config import _get_mcp_servers
 
-    with _profile_scope(profile):
-        servers = _get_mcp_servers()
-    return {
-        "servers": [
-            _mcp_server_summary(name, cfg) for name, cfg in sorted(servers.items())
-        ]
-    }
+    def _run():
+        with _config_profile_scope(profile):
+            servers = _get_mcp_servers()
+        return {
+            "servers": [
+                _mcp_server_summary(name, cfg) for name, cfg in sorted(servers.items())
+            ]
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/mcp/servers")
@@ -81,27 +83,27 @@ async def add_mcp_server(body: MCPServerCreate, profile: Optional[str] = None):
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    with _profile_scope(body.profile or profile):
-        existing = _get_mcp_servers()
-    if name in existing:
-        raise HTTPException(status_code=409, detail=f"Server '{name}' already exists")
+    def _run():
+        with _config_profile_scope(body.profile or profile):
+            existing = _get_mcp_servers()
+            if name in existing:
+                raise HTTPException(status_code=409, detail=f"Server '{name}' already exists")
+            try:
+                if bearer_token is not None:
+                    server_config["headers"] = _save_bearer_auth_token(name, bearer_token)
+                if not _save_mcp_server(name, server_config):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Server '{name}' rejected: suspicious command/args configuration",
+                    )
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _log.exception("POST /api/mcp/servers failed")
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _mcp_server_summary(name, server_config)
 
-    try:
-        with _profile_scope(body.profile or profile):
-            if bearer_token is not None:
-                server_config["headers"] = _save_bearer_auth_token(name, bearer_token)
-            if not _save_mcp_server(name, server_config):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Server '{name}' rejected: suspicious command/args configuration",
-                )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _log.exception("POST /api/mcp/servers failed")
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    return _mcp_server_summary(name, server_config)
+    return await asyncio.to_thread(_run)
 
 
 @router.put("/api/mcp/servers")
@@ -116,22 +118,28 @@ async def replace_mcp_servers(body: MCPServersReplace, profile: Optional[str] = 
     """
     from hermes_cli.mcp_config import _replace_mcp_servers
 
-    with _profile_scope(body.profile or profile):
-        ok, issues = _replace_mcp_servers(body.servers)
-    if not ok:
-        raise HTTPException(status_code=400, detail="; ".join(issues))
-    return {"ok": True}
+    def _run():
+        with _config_profile_scope(body.profile or profile):
+            ok, issues = _replace_mcp_servers(body.servers)
+        if not ok:
+            raise HTTPException(status_code=400, detail="; ".join(issues))
+        return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.delete("/api/mcp/servers/{name}")
 async def remove_mcp_server(name: str, profile: Optional[str] = None):
     from hermes_cli.mcp_config import _remove_mcp_server
 
-    with _profile_scope(profile):
-        removed = _remove_mcp_server(name)
-    if not removed:
-        raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
-    return {"ok": True}
+    def _run():
+        with _config_profile_scope(profile):
+            removed = _remove_mcp_server(name)
+        if not removed:
+            raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
+        return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/mcp/servers/{name}/test")
@@ -143,8 +151,11 @@ async def test_mcp_server(name: str, profile: Optional[str] = None):
         _probe_single_server,
     )
 
-    with _profile_scope(profile):
-        servers = _get_mcp_servers()
+    def _load_servers():
+        with _config_profile_scope(profile):
+            return _get_mcp_servers()
+
+    servers = await asyncio.to_thread(_load_servers)
     if name not in servers:
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
 
@@ -204,10 +215,14 @@ async def auth_mcp_server(name: str, request: Request, profile: Optional[str] = 
     _gc_mcp_oauth_flows()
     from hermes_constants import get_hermes_home
 
-    process_home = str(get_hermes_home().expanduser().resolve(strict=False))
-    with _profile_scope(profile):
-        servers = _get_mcp_servers()
-        flow_home = str(get_hermes_home().expanduser().resolve(strict=False))
+    def _load_auth_target():
+        process_home = str(get_hermes_home().expanduser().resolve(strict=False))
+        with _config_profile_scope(profile):
+            servers = _get_mcp_servers()
+            flow_home = str(get_hermes_home().expanduser().resolve(strict=False))
+        return process_home, servers, flow_home
+
+    process_home, servers, flow_home = await asyncio.to_thread(_load_auth_target)
     if name not in servers:
         raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
     cfg = dict(servers[name])
@@ -325,16 +340,19 @@ async def set_mcp_server_enabled(
     flag the agent reads at startup.  Disabled servers stay in config so they
     can be re-enabled without re-entering their settings.
     """
-    with _profile_scope(body.profile or profile):
-        cfg = load_config()
-        servers = cfg.get("mcp_servers")
-        if not isinstance(servers, dict) or name not in servers:
-            raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
-        if not isinstance(servers[name], dict):
-            raise HTTPException(status_code=400, detail="Malformed server config")
-        servers[name]["enabled"] = bool(body.enabled)
-        save_config(cfg)
-    return {"ok": True, "name": name, "enabled": bool(body.enabled)}
+    def _run():
+        with _config_profile_scope(body.profile or profile):
+            cfg = load_config()
+            servers = cfg.get("mcp_servers")
+            if not isinstance(servers, dict) or name not in servers:
+                raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
+            if not isinstance(servers[name], dict):
+                raise HTTPException(status_code=400, detail="Malformed server config")
+            servers[name]["enabled"] = bool(body.enabled)
+            save_config(cfg)
+        return {"ok": True, "name": name, "enabled": bool(body.enabled)}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.get("/api/mcp/catalog")
@@ -353,65 +371,68 @@ async def list_mcp_catalog(profile: Optional[str] = None):
         _log.exception("mcp_catalog import failed")
         raise HTTPException(status_code=500, detail=f"Catalog unavailable: {exc}")
 
-    entries = []
-    try:
-        with _profile_scope(profile):
-            catalog_entries = list(mcp_catalog.list_catalog())
-            installed_state = {
-                e.name: (mcp_catalog.is_installed(e.name), mcp_catalog.is_enabled(e.name))
-                for e in catalog_entries
-            }
-        for entry in catalog_entries:
-            auth = entry.auth
-            transport = entry.transport
-            install = entry.install
-            entries.append({
-                "name": entry.name,
-                "description": entry.description,
-                "source": entry.source,
-                "transport": transport.type,
-                "auth_type": getattr(auth, "type", "none"),
-                # Env vars the user must supply (names + prompts only, never values).
-                "required_env": [
-                    {"name": e.name, "prompt": e.prompt, "required": e.required}
-                    for e in getattr(auth, "env", []) or []
-                ],
-                # Transport details so the UI can show exactly what connects/runs.
-                # The trust model (docs: user-guide/features/mcp) tells users to
-                # inspect command/args/url and the install bootstrap before
-                # installing — surface them rather than hiding them in the repo.
-                "command": transport.command,
-                "args": list(transport.args or []),
-                "url": transport.url,
-                # Git bootstrap (present only for entries that clone + build).
-                "install_url": install.url if install else None,
-                "install_ref": install.ref if install else None,
-                "bootstrap": list(install.bootstrap) if install else [],
-                # Default tool pre-selection hint and post-install guidance.
-                "default_enabled": list(entry.tools.default_enabled)
-                if entry.tools.default_enabled is not None
-                else None,
-                "post_install": entry.post_install or "",
-                "needs_install": entry.install is not None,
-                "installed": installed_state.get(entry.name, (False, False))[0],
-                "enabled": installed_state.get(entry.name, (False, False))[1],
-            })
-    except HTTPException:
-        # Unknown/invalid profile → 404, not a silently-empty catalog.
-        raise
-    except Exception:
-        _log.exception("list_mcp_catalog failed")
+    def _run():
+        entries = []
+        try:
+            with _config_profile_scope(profile):
+                catalog_entries = list(mcp_catalog.list_catalog())
+                installed_state = {
+                    e.name: (mcp_catalog.is_installed(e.name), mcp_catalog.is_enabled(e.name))
+                    for e in catalog_entries
+                }
+            for entry in catalog_entries:
+                auth = entry.auth
+                transport = entry.transport
+                install = entry.install
+                entries.append({
+                    "name": entry.name,
+                    "description": entry.description,
+                    "source": entry.source,
+                    "transport": transport.type,
+                    "auth_type": getattr(auth, "type", "none"),
+                    # Env vars the user must supply (names + prompts only, never values).
+                    "required_env": [
+                        {"name": e.name, "prompt": e.prompt, "required": e.required}
+                        for e in getattr(auth, "env", []) or []
+                    ],
+                    # Transport details so the UI can show exactly what connects/runs.
+                    # The trust model (docs: user-guide/features/mcp) tells users to
+                    # inspect command/args/url and the install bootstrap before
+                    # installing — surface them rather than hiding them in the repo.
+                    "command": transport.command,
+                    "args": list(transport.args or []),
+                    "url": transport.url,
+                    # Git bootstrap (present only for entries that clone + build).
+                    "install_url": install.url if install else None,
+                    "install_ref": install.ref if install else None,
+                    "bootstrap": list(install.bootstrap) if install else [],
+                    # Default tool pre-selection hint and post-install guidance.
+                    "default_enabled": list(entry.tools.default_enabled)
+                    if entry.tools.default_enabled is not None
+                    else None,
+                    "post_install": entry.post_install or "",
+                    "needs_install": entry.install is not None,
+                    "installed": installed_state.get(entry.name, (False, False))[0],
+                    "enabled": installed_state.get(entry.name, (False, False))[1],
+                })
+        except HTTPException:
+            # Unknown/invalid profile → 404, not a silently-empty catalog.
+            raise
+        except Exception:
+            _log.exception("list_mcp_catalog failed")
 
-    diagnostics = []
-    try:
-        diagnostics = [
-            {"name": n, "kind": k, "message": m}
-            for (n, k, m) in mcp_catalog.catalog_diagnostics()
-        ]
-    except Exception:
-        pass
+        diagnostics = []
+        try:
+            diagnostics = [
+                {"name": n, "kind": k, "message": m}
+                for (n, k, m) in mcp_catalog.catalog_diagnostics()
+            ]
+        except Exception:
+            pass
 
-    return {"entries": entries, "diagnostics": diagnostics}
+        return {"entries": entries, "diagnostics": diagnostics}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/mcp/catalog/install")
@@ -426,18 +447,20 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
     from hermes_cli import mcp_catalog
 
     name = (body.name or "").strip()
-    entry = mcp_catalog.get_entry(name)
-    if entry is None:
-        raise HTTPException(status_code=404, detail=f"No catalog entry '{name}'")
-
-    # Persist any supplied env vars first (catalog entries declare which names
-    # they need; we only write the ones the user provided).
     effective_profile = body.profile or profile
-    if body.env:
-        with _profile_scope(effective_profile):
-            for k, v in body.env.items():
-                if v:
-                    save_env_value(k, v)
+
+    def _prepare():
+        entry = mcp_catalog.get_entry(name)
+        if entry is None:
+            raise HTTPException(status_code=404, detail=f"No catalog entry '{name}'")
+        if body.env:
+            with _config_profile_scope(effective_profile):
+                for k, v in body.env.items():
+                    if v:
+                        save_env_value(k, v)
+        return entry
+
+    entry = await asyncio.to_thread(_prepare)
 
     # Git-bootstrap entries can take a while to clone — run via the background
     # action path so the request returns immediately and the UI can tail logs.
@@ -465,7 +488,7 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
     # to_thread the other way around — asyncio.to_thread copies context, so
     # setting it here works; keep it explicit for clarity).
     def _install_scoped():
-        with _profile_scope(effective_profile):
+        with _config_profile_scope(effective_profile):
             mcp_catalog.install_entry(entry, enable=body.enable)
 
     try:

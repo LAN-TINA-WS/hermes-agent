@@ -9,24 +9,61 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import threading
 import uuid
 from contextlib import contextmanager
-from typing import Any, Dict, Iterator, List, Optional
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
 from hermes_time import now as _hermes_now
 
-EXECUTIONS_FILE = get_hermes_home().resolve() / "cron" / "executions.db"
+_IMPORT_EXECUTIONS_FILE = get_hermes_home().resolve() / "cron" / "executions.db"
+EXECUTIONS_FILE = _IMPORT_EXECUTIONS_FILE
 MAX_TERMINAL_EXECUTIONS = 1000
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
 _PROCESS_ID = uuid.uuid4().hex
+_INITIALIZED_SCHEMA_FILES: Set[Tuple[str, int, int]] = set()
 
 
-def _connect() -> sqlite3.Connection:
-    EXECUTIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    return sqlite3.connect(EXECUTIONS_FILE, timeout=5)
+def _get_executions_file() -> Path:
+    """Resolve the active profile's executions.db path dynamically.
+
+    Precedence mirrors ``cron.jobs._current_cron_store()``:
+    1. Active ``cron.jobs._cron_store_override`` ContextVar (``use_cron_store``).
+    2. Deliberately monkeypatched ``executions.EXECUTIONS_FILE`` module global.
+    3. Dynamic ``get_hermes_home().resolve() / "cron" / "executions.db"``.
+    """
+    jobs_mod = sys.modules.get("cron.jobs")
+    if jobs_mod is not None:
+        ctx_var = getattr(jobs_mod, "_cron_store_override", None)
+        if ctx_var is not None:
+            override = ctx_var.get()
+            if override is not None:
+                return Path(override.cron_dir) / "executions.db"
+    if EXECUTIONS_FILE != _IMPORT_EXECUTIONS_FILE:
+        return Path(EXECUTIONS_FILE)
+    return get_hermes_home().resolve() / "cron" / "executions.db"
+
+
+def _db_file_key(db_path: Path) -> Optional[Tuple[str, int, int]]:
+    """Return ``(norm_path, st_dev, st_ino)`` when *db_path* exists and is non-empty."""
+    try:
+        st = db_path.stat()
+    except OSError:
+        return None
+    if st.st_size <= 0:
+        return None
+    norm_path = os.path.normcase(os.path.abspath(os.fspath(db_path)))
+    return (norm_path, st.st_dev, st.st_ino)
+
+
+def _connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
+    target = _get_executions_file() if db_path is None else Path(db_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return sqlite3.connect(target, timeout=5)
 
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
@@ -74,9 +111,20 @@ def _transaction() -> Iterator[sqlite3.Connection]:
     ``connect()`` still closes the connection instead of leaking it.
     """
     with _lock:
-        conn = _connect()
+        db_path = _get_executions_file()
+        key = _db_file_key(db_path)
+        already_initialized = key is not None and key in _INITIALIZED_SCHEMA_FILES
+        conn = _connect(db_path)
         try:
-            _initialize_schema(conn)
+            if already_initialized:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA busy_timeout=5000")
+                conn.execute("PRAGMA synchronous=FULL")
+            else:
+                _initialize_schema(conn)
+                new_key = _db_file_key(db_path)
+                if new_key is not None:
+                    _INITIALIZED_SCHEMA_FILES.add(new_key)
             with conn:
                 yield conn
         finally:
@@ -115,9 +163,15 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
     except Exception:
         return True  # fail safe: inability to prove death must not rewrite state
     if started_at is None:
-        return pid == os.getpid()
+        return True
     current = _process_start_time(pid)
-    return current is not None and current == started_at
+    if current is None:
+        try:
+            from gateway.status import _pid_exists
+            return bool(_pid_exists(pid))
+        except Exception:
+            return True
+    return current == started_at
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:

@@ -441,10 +441,10 @@
        markdown block and between consecutive prose parts. Single knob; tweak
        freely. */
     --paragraph-gap: 0.7rem;
-    --sticky-human-top: 0.23rem;
+    --sticky-human-top: 0px;
     --file-tree-row-height: 1.375rem;
 
-    --composer-width: 48.75rem;
+    --composer-width: min(100% - 4rem, 68rem);
     --composer-control-size: 1.5rem;
     --composer-control-primary-size: 1.625rem;
     --composer-control-gap: 0.25rem;
@@ -1330,6 +1330,7 @@ code {
    enables that path before React swaps in the inline editor. */
 [data-slot='aui_thread-viewport'] {
   overflow-anchor: none;
+  scrollbar-gutter: stable;
 }
 
 [data-slot='aui_thread-viewport'][data-following='false'],
@@ -1885,6 +1886,10 @@ button[data-slot='aui_msg-reactions'] svg {
    surface-vars.ts. */
 [data-chat-surface] {
   --thread-last-message-clearance: calc(var(--composer-measured-height) + 2rem);
+  --thread-viewport-height: max(
+    0rem,
+    calc(100% - var(--composer-measured-height) + var(--composer-surface-measured-height))
+  );
 }
 
 /* A live tool run, shown as one line. `ToolRunTicker` stacks the run's rows
@@ -2263,4 +2268,97 @@ button[data-slot='aui_msg-reactions'] svg {
     width: 100%;
     opacity: 0.4;
   }
+}
+
+/* Native bidirectional motion choreography (Plan B) ---------------------------- */
+/* Synchronized with `:root[data-hm-motion]` ("standard" | "snappy" | "off").    */
+:root {
+  --hermes-overlay-in-ms: 200ms;
+  --hermes-overlay-out-ms: 135ms;
+  --hermes-backdrop-in-ms: 150ms;
+  --hermes-backdrop-out-ms: 125ms;
+}
+
+:root[data-hm-motion='snappy'] {
+  --hermes-overlay-in-ms: 135ms;
+  --hermes-overlay-out-ms: 95ms;
+  --hermes-backdrop-in-ms: 105ms;
+  --hermes-backdrop-out-ms: 90ms;
+}
+
+:root[data-hm-motion='off'] {
+  --hermes-overlay-in-ms: 0.01ms;
+  --hermes-overlay-out-ms: 0.01ms;
+  --hermes-backdrop-in-ms: 0.01ms;
+  --hermes-backdrop-out-ms: 0.01ms;
+}
+
+@keyframes hermes-overlay-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes hermes-overlay-backdrop-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes hermes-overlay-card-in {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.976);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes hermes-overlay-card-out {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.978);
+  }
+}
+
+.hermes-overlay-backdrop[data-state='open'] {
+  animation: hermes-overlay-backdrop-in var(--hermes-backdrop-in-ms) ease-out backwards;
+}
+
+.hermes-overlay-backdrop[data-state='closed'] {
+  animation: hermes-overlay-backdrop-out var(--hermes-backdrop-out-ms) cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+.hermes-overlay-card[data-state='open'] {
+  transform-origin: 50% 44%;
+  animation: hermes-overlay-card-in var(--hermes-overlay-in-ms) cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.hermes-overlay-card[data-state='closed'] {
+  transform-origin: 50% 44%;
+  animation: hermes-overlay-card-out var(--hermes-overlay-out-ms) cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+
+/* Lock inner content size during docked pane push-expand / pull-collapse so
+   sidebars and panels unroll cleanly without per-frame internal text reflow. */
+[data-pane-anim='row'] > :not([role='separator']) {
+  min-width: var(--pane-anim-size);
+  flex-shrink: 0;
+}
+
+[data-pane-anim='column'] > :not([role='separator']) {
+  min-height: var(--pane-anim-size);
+  flex-shrink: 0;
 }

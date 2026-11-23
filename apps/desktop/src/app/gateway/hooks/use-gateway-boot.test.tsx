@@ -1,8 +1,14 @@
 import { act, cleanup, render } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { HermesConnection } from '@/global'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $desktopBoot } from '@/store/boot'
-import { $gatewayState } from '@/store/session'
+import { closeSecondaryGateways, ensureGatewayForProfile } from '@/store/gateway'
+import { $activeGatewayProfile } from '@/store/profile'
+import { $connection, $gatewayState, $sessions, setConnection } from '@/store/session'
+import { $sessionTiles, clearAllSessionStates, publishSessionState } from '@/store/session-states'
+import type { RpcEvent } from '@/types/hermes'
 
 import { takeGatewaySurvivor } from './gateway-hmr-survivor'
 import { useGatewayBoot } from './use-gateway-boot'
@@ -69,6 +75,12 @@ class FakeWebSocket {
     this.emit('close', {})
   }
 
+  emitRpcEvent(params: Record<string, unknown>) {
+    this.emit('message', {
+      data: JSON.stringify({ jsonrpc: '2.0', method: 'event', params })
+    })
+  }
+
   private emit(type: string, ev: unknown) {
     for (const fn of this.listeners[type] ?? []) {
       fn(ev)
@@ -115,13 +127,21 @@ function fakeDesktop() {
 
 function Harness({
   beforeConnectionSwitch = () => undefined,
+  handleGatewayEvent = () => undefined,
+  onReconnect,
   refreshSessions
-}: { beforeConnectionSwitch?: () => void; refreshSessions?: () => Promise<void> } = {}) {
+}: {
+  beforeConnectionSwitch?: () => void
+  handleGatewayEvent?: (event: RpcEvent) => void
+  onReconnect?: () => void
+  refreshSessions?: () => Promise<void>
+} = {}) {
   useGatewayBoot({
     beforeConnectionSwitch,
-    handleGatewayEvent: () => undefined,
+    handleGatewayEvent,
     onConnectionReady: () => undefined,
     onGatewayReady: () => undefined,
+    onReconnect,
     refreshHermesConfig: async () => undefined,
     refreshSessions: refreshSessions ?? (async () => undefined)
   })
@@ -149,6 +169,12 @@ beforeEach(() => {
   connectionApplied = null
   ;(globalThis as { WebSocket: unknown }).WebSocket = FakeWebSocket
   ;(window as { hermesDesktop?: unknown }).hermesDesktop = fakeDesktop()
+  closeSecondaryGateways()
+  clearAllSessionStates()
+  $sessionTiles.set([])
+  $sessions.set([])
+  $activeGatewayProfile.set('default')
+  setConnection(null)
   $gatewayState.set('idle')
   $desktopBoot.set({
     error: null,
@@ -177,6 +203,12 @@ afterEach(() => {
     }
   }
 
+  closeSecondaryGateways()
+  clearAllSessionStates()
+  $sessionTiles.set([])
+  $sessions.set([])
+  $activeGatewayProfile.set('default')
+  setConnection(null)
   vi.useRealTimers()
   ;(globalThis as { WebSocket: unknown }).WebSocket = originalWebSocket
   delete (window as { hermesDesktop?: unknown }).hermesDesktop
@@ -336,5 +368,240 @@ describe('useGatewayBoot remote reconnect loop (real hook, fake socket)', () => 
     expect($desktopBoot.get().error).toBeNull()
     expect($desktopBoot.get().visible).toBe(false)
     expect($desktopBoot.get().phase).toBe('renderer.ready')
+  })
+})
+
+describe('useGatewayBoot M6.1 regressions (T5-P0-5, T5-P0-6, T5-P1-6)', () => {
+  it('T5-P0-5a: non-default primary profile stamps event.profile dynamically instead of freezing default', async () => {
+    const desktop = fakeDesktop()
+    desktop.profile.get = vi.fn(async () => ({ profile: 'work' }))
+    desktop.getConnection = vi.fn(async (profile?: string) => ({
+      authMode: 'token' as const,
+      baseUrl: 'https://vps.example.com',
+      profile: profile ?? 'work',
+      token: 't',
+      wsUrl: 'wss://vps.example.com/api/ws?token=t'
+    }))
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    const handleGatewayEvent = vi.fn()
+    render(<Harness handleGatewayEvent={handleGatewayEvent} />)
+    await flushAsync()
+
+    expect($activeGatewayProfile.get()).toBe('work')
+    expect(FakeWebSocket.instances).toHaveLength(1)
+
+    act(() => {
+      FakeWebSocket.instances[0].emitRpcEvent({ type: 'sessions.changed', session_id: '', payload: {} })
+    })
+
+    expect(handleGatewayEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'sessions.changed', profile: 'work' }))
+  })
+
+  it('T5-P0-5b: attemptReconnect targets primaryProfile (not $activeGatewayProfile) and spares secondary $connection', async () => {
+    const desktop = fakeDesktop()
+    desktop.profile.get = vi.fn(async () => ({ profile: 'work' }))
+    desktop.getConnection = vi.fn(async (profile?: string) => ({
+      authMode: 'token' as const,
+      baseUrl: `https://${profile ?? 'work'}.example.com`,
+      profile: profile ?? 'work',
+      token: 't',
+      wsUrl: `wss://${profile ?? 'work'}.example.com/api/ws?token=t`
+    }))
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    render(<Harness />)
+    await flushAsync()
+    expect($activeGatewayProfile.get()).toBe('work')
+
+    // Rail-switch to secondary profile 'personal'.
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('personal')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+    })
+
+    const personalConn = {
+      authMode: 'token' as const,
+      baseUrl: 'https://personal.example.com',
+      profile: 'personal',
+      token: 't',
+      wsUrl: 'wss://personal.example.com/api/ws?token=t'
+    } as HermesConnection
+
+    $activeGatewayProfile.set('personal')
+    setConnection(personalConn)
+    desktop.getConnection.mockClear()
+
+    // Drop the primary socket while viewing 'personal'.
+    act(() => FakeWebSocket.instances[0].drop())
+    await flushAsync()
+    await advanceBackoff()
+
+    expect(desktop.getConnection).toHaveBeenCalledWith('work')
+    expect(desktop.getConnection).not.toHaveBeenCalledWith('personal')
+    expect($connection.get()?.profile).toBe('personal')
+  })
+
+  it('T5-P0-5c: softSwitch and HMR survivor preserve primaryProfile while rail-switched to a secondary', async () => {
+    const desktop = fakeDesktop()
+    desktop.profile.get = vi.fn(async () => ({ profile: 'work' }))
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    const handleGatewayEvent = vi.fn()
+    const { unmount } = render(<Harness handleGatewayEvent={handleGatewayEvent} />)
+    await flushAsync()
+
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('personal')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+    })
+
+    $activeGatewayProfile.set('personal')
+
+    // Soft switch restores primary 'work' and subsequent socket events carry 'work'.
+    act(() => connectionApplied?.())
+    await flushAsync()
+
+    expect($activeGatewayProfile.get()).toBe('work')
+    const reopenedSocket = FakeWebSocket.instances.at(-1)!
+    act(() => {
+      reopenedSocket.emitRpcEvent({ type: 'skin.changed', session_id: '', payload: {} })
+    })
+    expect(handleGatewayEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'skin.changed', profile: 'work' }))
+
+    // Even if rail-switched to 'personal' again before HMR unmount, survivor preserves 'work'.
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('personal')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+    })
+    $activeGatewayProfile.set('personal')
+
+    unmount()
+    const survivor = takeGatewaySurvivor()
+    expect(survivor?.profile).toBe('work')
+    survivor?.gateway.close()
+  })
+
+  it('T5-P0-6a: keeps secondary socket open for unlisted busy or needsInput session states absent from $sessions', async () => {
+    render(<Harness />)
+    await flushAsync()
+
+    // Open secondary socket for 'work', then return active focus to 'default'.
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('work')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+    })
+
+    const workSocket = FakeWebSocket.instances[1]
+    expect(workSocket).toBeDefined()
+    expect(workSocket.readyState).toBe(FakeWebSocket.OPEN)
+
+    // Unlisted ⌘T / unpaginated / compression-rotated session (NOT in $sessions).
+    act(() => {
+      publishSessionState('rt-unlisted', {
+        ...createClientSessionState('unlisted-tab', [], 'work'),
+        busy: true
+      })
+    })
+
+    await act(async () => {
+      await ensureGatewayForProfile('default')
+      $activeGatewayProfile.set('default')
+    })
+
+    // 'work' must stay open because $liveSessionProfiles includes 'work'.
+    expect(workSocket.readyState).toBe(FakeWebSocket.OPEN)
+
+    // Transition to idle but needsInput: true -> still kept open.
+    act(() => {
+      publishSessionState('rt-unlisted', {
+        ...createClientSessionState('unlisted-tab', [], 'work'),
+        busy: false,
+        needsInput: true
+      })
+    })
+    expect(workSocket.readyState).toBe(FakeWebSocket.OPEN)
+
+    // Once both busy and needsInput clear, secondary socket is pruned/closed.
+    act(() => {
+      publishSessionState('rt-unlisted', {
+        ...createClientSessionState('unlisted-tab', [], 'work'),
+        busy: false,
+        needsInput: false
+      })
+    })
+    expect(workSocket.readyState).toBe(FakeWebSocket.CLOSED)
+  })
+
+  it('T5-P0-6b: primary "work" is never pruned while secondary "default" is pruned once idle', async () => {
+    const desktop = fakeDesktop()
+    desktop.profile.get = vi.fn(async () => ({ profile: 'work' }))
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = desktop
+
+    render(<Harness />)
+    await flushAsync()
+
+    const primaryWorkSocket = FakeWebSocket.instances[0]
+
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('default')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+    })
+    const secondaryDefaultSocket = FakeWebSocket.instances[1]
+
+    act(() => {
+      publishSessionState('rt-def', {
+        ...createClientSessionState('def-1', [], 'default'),
+        busy: true
+      })
+    })
+
+    await act(async () => {
+      const switchPromise = ensureGatewayForProfile('personal')
+      await vi.advanceTimersByTimeAsync(0)
+      await switchPromise
+      $activeGatewayProfile.set('personal')
+    })
+
+    expect(primaryWorkSocket.readyState).toBe(FakeWebSocket.OPEN)
+    expect(secondaryDefaultSocket.readyState).toBe(FakeWebSocket.OPEN)
+
+    act(() => {
+      publishSessionState('rt-def', {
+        ...createClientSessionState('def-1', [], 'default'),
+        busy: false
+      })
+    })
+
+    expect(secondaryDefaultSocket.readyState).toBe(FakeWebSocket.CLOSED)
+    expect(primaryWorkSocket.readyState).toBe(FakeWebSocket.OPEN)
+  })
+
+  it('T5-P1-6: softSwitch clears tile runtime bindings and attemptReconnect invokes onReconnect', async () => {
+    const beforeConnectionSwitch = vi.fn()
+    const onReconnect = vi.fn()
+    render(<Harness beforeConnectionSwitch={beforeConnectionSwitch} onReconnect={onReconnect} />)
+    await flushAsync()
+
+    $sessionTiles.set([{ storedSessionId: 'tile-1', runtimeId: 'old-rt' }])
+
+    act(() => connectionApplied?.())
+    expect(beforeConnectionSwitch).toHaveBeenCalledTimes(1)
+    expect($sessionTiles.get()).toEqual([{ storedSessionId: 'tile-1' }])
+    await flushAsync()
+    expect($gatewayState.get()).toBe('open')
+
+    $sessionTiles.set([{ storedSessionId: 'tile-1', runtimeId: 'rt-before-drop' }])
+    act(() => FakeWebSocket.instances.at(-1)!.drop())
+    await flushAsync()
+    await advanceBackoff()
+
+    expect(onReconnect).toHaveBeenCalledTimes(1)
+    expect($sessionTiles.get()).toEqual([{ storedSessionId: 'tile-1' }])
   })
 })

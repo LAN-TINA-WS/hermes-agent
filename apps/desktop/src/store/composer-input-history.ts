@@ -150,6 +150,22 @@ export function resetBrowseState(sessionId: string | null | undefined) {
   $perSessionBrowse.set(all)
 }
 
+/** Drop browse state entry for an evicted/deleted session so the map cannot leak. */
+export function dropBrowseState(sessionId: string | null | undefined) {
+  if (!valid(sessionId)) {
+    return
+  }
+
+  const all = $perSessionBrowse.get()
+
+  if (!(sessionId in all)) {
+    return
+  }
+
+  const { [sessionId]: _dropped, ...rest } = all
+  $perSessionBrowse.set(rest)
+}
+
 /** True if the user is currently browsing history for this session. */
 export function isBrowsingHistory(sessionId: string | null | undefined): boolean {
   if (!valid(sessionId)) {

@@ -28,20 +28,25 @@ import { closeSessionTile, nextSessionTileForWorkspace } from '@/store/session-s
  * into main"; omitting it disables the promotion half.
  */
 export function closeWorkspaceTab(loadSessionIntoWorkspace?: (storedSessionId: string) => void): boolean {
+  if ($workspaceIsPage.get()) {
+    return false
+  }
+
   // Order matters — close the tile FIRST so the selection homes to the
-  // workspace instead of re-fronting the tile.
+  // workspace instead of re-fronting the tile. Do not record the promoted
+  // session onto the ⌘⇧T closed-tab stack since it is staying open in main.
   if (loadSessionIntoWorkspace) {
     const next = nextSessionTileForWorkspace()
 
     if (next) {
-      closeSessionTile(next)
+      closeSessionTile(next, { recordHistory: false })
       loadSessionIntoWorkspace(next)
 
       return true
     }
   }
 
-  if ($workspaceIsPage.get() || !mainChatOccupied($activeSessionId.get(), $selectedStoredSessionId.get())) {
+  if (!mainChatOccupied($activeSessionId.get(), $selectedStoredSessionId.get())) {
     return false
   }
 

@@ -496,6 +496,10 @@ _PROVIDER_ALIASES = {
     "google": "gemini",
     "google-gemini": "gemini",
     "google-ai-studio": "gemini",
+    "google-vertex": "vertex",
+    "vertex-ai": "vertex",
+    "gcp-vertex": "vertex",
+    "vertexai": "vertex",
     "x-ai": "xai",
     "x.ai": "xai",
     "grok": "xai",
@@ -3751,10 +3755,13 @@ def _is_payment_error(exc: Exception) -> bool:
             "requires a subscription", "upgrade for access",
             "upgrade for higher limits", "reached your session usage limit",
             # Daily / monthly / weekly quota exhaustion keywords
+            # NOTE: Do NOT treat Vertex AI transient DSQ HTTP 429
+            # ("RESOURCE_EXHAUSTED: Resource exhausted. Please try again later.")
+            # as a 10-minute payment/credit failure — it is transient capacity
+            # throttling and must stay on the rate-limit path.
             "quota exceeded", "quota_exceeded",
             "too many tokens per day", "daily limit",
             "tokens per day", "daily quota",
-            "resource exhausted",  # Vertex AI / gRPC quota errors
             "weekly usage limit", "weekly limit",  # OpenCode Go weekly subscription cap
         )):
             return True
@@ -3826,7 +3833,8 @@ def _is_timeout_error(exc: Exception) -> bool:
             return True
     except ImportError:
         pass
-    if "Timeout" in type(exc).__name__:
+    cause = getattr(exc, "__cause__", None)
+    if "Timeout" in type(exc).__name__ or (cause is not None and "Timeout" in type(cause).__name__):
         return True
     return "timed out" in str(exc).lower()
 
@@ -3845,10 +3853,16 @@ def _is_connection_error(exc: Exception) -> bool:
             return True
     except ImportError:
         pass
-    # urllib3 / httpx / httpcore connection errors
-    err_type = type(exc).__name__
-    if any(kw in err_type for kw in ("Connection", "Timeout", "DNS", "SSL")):
+    # Unwrap GeminiAPIError(code="gemini_stream_error") wrapping httpx transport errors
+    if getattr(exc, "code", None) == "gemini_stream_error":
         return True
+    # urllib3 / httpx / httpcore connection errors (including wrapped __cause__)
+    for candidate in (exc, getattr(exc, "__cause__", None)):
+        if candidate is None:
+            continue
+        err_type = type(candidate).__name__
+        if any(kw in err_type for kw in ("Connection", "Timeout", "DNS", "SSL", "ConnectError", "ReadError", "WriteError", "RemoteProtocolError")):
+            return True
     err_lower = str(exc).lower()
     if any(kw in err_lower for kw in (
         "connection refused", "name or service not known",
@@ -4193,6 +4207,12 @@ def _recoverable_pool_provider(
         return "kimi-coding"
     if base_url_host_matches(base, "api.x.ai"):
         return "xai-oauth"
+    try:
+        from agent.gemini_native_adapter import _is_vertex_host
+        if _is_vertex_host(base_url_hostname(base)):
+            return "vertex"
+    except Exception:
+        pass
     # For api_key providers not in the hardcoded list (e.g. opencode-go), match
     # the client base URL against all registered api_key providers so that
     # credential-pool rotation works for any provider the user configured.
@@ -4351,6 +4371,7 @@ async def _retry_same_provider_async(
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
     extra_headers: Optional[Dict[str, str]] = None,
+    main_runtime: Optional[Dict[str, Any]] = None,
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -4359,6 +4380,7 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=True,
+            main_runtime=main_runtime,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -4368,6 +4390,7 @@ async def _retry_same_provider_async(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
+            main_runtime=main_runtime,
         )
     if retry_client is None:
         raise RuntimeError(
@@ -4483,7 +4506,7 @@ def _refresh_provider_credentials(provider: str) -> bool:
             # auxiliary Vertex call keeps 401ing until process restart.
             from agent.vertex_adapter import get_vertex_config
 
-            token, base_url = get_vertex_config()
+            token, base_url = get_vertex_config(force_refresh=True)
             if not isinstance(token, str) or not token.strip():
                 return False
             if not isinstance(base_url, str) or not base_url.strip():
@@ -4518,6 +4541,9 @@ def _auth_refresh_provider_for_route(
         return "anthropic"
     if base_url_host_matches(client_base_url, "inference-api.nousresearch.com"):
         return "nous"
+    from agent.gemini_native_adapter import _is_vertex_host
+    if _is_vertex_host(base_url_hostname(client_base_url or "")):
+        return "vertex"
     return normalized
 
 
@@ -6054,10 +6080,11 @@ def resolve_provider_client(
         # entries that coincidentally match a canonical provider (e.g. ``nous``)
         # still defer to the built-in per `_get_named_custom_provider`'s guard.
         custom_entry = None
-        if original_provider and original_provider != provider:
-            custom_entry = _get_named_custom_provider(original_provider)
-        if custom_entry is None:
-            custom_entry = _get_named_custom_provider(provider)
+        if provider != "vertex":
+            if original_provider and original_provider != provider:
+                custom_entry = _get_named_custom_provider(original_provider)
+            if custom_entry is None:
+                custom_entry = _get_named_custom_provider(provider)
         if custom_entry:
             custom_base = (custom_entry.get("base_url") or "").strip()
             custom_key = (custom_entry.get("api_key") or "").strip()
@@ -6373,10 +6400,9 @@ def resolve_provider_client(
         return None, None
 
     elif pconfig.auth_type == "vertex":
-        # Google Vertex AI — Gemini via the OpenAI-compatible endpoint with an
-        # OAuth2 bearer token (NOT a static key). We build a standard OpenAI
-        # client pointed at the runtime-computed Vertex base_url with a fresh
-        # token; no custom SDK or message translation needed.
+        # Google Vertex AI — Gemini uses the native publisher endpoint and
+        # OAuth2 bearer authentication. Non-Gemini Model Garden models retain
+        # the OpenAI-compatible sibling endpoint.
         try:
             from agent.vertex_adapter import get_vertex_config, has_vertex_credentials
         except ImportError:
@@ -6395,11 +6421,17 @@ def resolve_provider_client(
                            "could not mint token / resolve project")
             return None, None
 
-        default_model = "google/gemini-3-flash-preview"
+        default_model = "google/gemini-3.6-flash"
         final_model = _normalize_resolved_model(model or default_model, provider)
         try:
-            from openai import OpenAI
-            client = OpenAI(api_key=token, base_url=base_url)
+            from agent.vertex_adapter import vertex_base_url_for_model
+            from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+            base_url = vertex_base_url_for_model(base_url, final_model)
+            if is_native_gemini_base_url(base_url):
+                client = GeminiNativeClient(api_key=token, base_url=base_url)
+            else:
+                from openai import OpenAI
+                client = OpenAI(api_key=token, base_url=base_url)
         except Exception as exc:
             logger.warning("resolve_provider_client: cannot create Vertex "
                            "client: %s", exc)
@@ -7977,7 +8009,26 @@ def _build_call_kwargs(
         from providers import get_provider_profile
         from providers.base import ProviderProfile
 
-        profile = get_provider_profile(str(provider or "").strip().lower())
+        _profile_name = str(provider or "").strip().lower()
+        if _profile_name in {"", "auto", "custom"} and effective_base:
+            from agent.gemini_native_adapter import _is_vertex_host, is_native_gemini_base_url
+
+            _eff_host = base_url_hostname(effective_base)
+            if _is_vertex_host(_eff_host):
+                _profile_name = "vertex"
+            elif is_native_gemini_base_url(effective_base):
+                _profile_name = "gemini"
+        if (
+            reasoning_config is None
+            and _profile_name in {"vertex", "gemini"}
+            and isinstance(max_tokens, int)
+            and 0 < max_tokens <= 512
+        ):
+            # Short-budget auxiliary calls (e.g. approval max_tokens=16,
+            # title_generation=500) would otherwise have Gemini thinking
+            # consume the entire output budget and return empty content.
+            reasoning_config = {"enabled": False}
+        profile = get_provider_profile(_profile_name)
         if profile is not None:
             profile_body = profile.build_extra_body(
                 model=model,
@@ -9271,22 +9322,38 @@ def _call_llm_impl(
             #   2. For auto: top-level main fallback_providers/fallback_model
             #   3. For auto: built-in auxiliary discovery chain
             #   4. For explicit aux providers: main agent model safety net
+            # Respect Vertex data isolation and agent.auto_model_fallback=False:
+            # explicit per-task fallback_chain still runs, but automatic
+            # cross-provider fallback chains are skipped.
+            _effective_aux_prov = (
+                _recoverable_pool_provider(resolved_provider, client, main_runtime=main_runtime)
+                or _normalize_aux_provider(resolved_provider)
+            )
+            _allow_auto_aux_fallback = _effective_aux_prov != "vertex"
+            if _allow_auto_aux_fallback:
+                try:
+                    from hermes_cli.config import load_config as _load_aux_cfg
+                    from hermes_cli.fallback_config import is_auto_model_fallback_enabled
+
+                    _allow_auto_aux_fallback = bool(is_auto_model_fallback_enabled(_load_aux_cfg()))
+                except Exception:
+                    pass
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
                     task, resolved_provider or "auto", reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_main_fallback_chain(
                         task, resolved_provider or "auto", reason=reason)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_payment_fallback(
                         resolved_provider, task, reason=reason)
             else:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
                     task, resolved_provider or "auto", reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
                         resolved_provider, task, reason=reason,
                         failed_model=_chain_failed_model)
@@ -9301,21 +9368,22 @@ def _call_llm_impl(
                     reasoning_config=reasoning_config)
                 if fb_resp is not None:
                     return fb_resp
-                # The candidate had a stale/unrefreshable credential and was
-                # quarantined — walk the discovery chain once more; unhealthy
-                # entries are skipped so the next viable candidate serves.
-                fb_client, fb_model, fb_label = _try_payment_fallback(
-                    resolved_provider, task, reason="stale fallback credential")
-                if fb_client is not None:
-                    fb_resp = _call_fallback_candidate_sync(
-                        fb_client, fb_model, fb_label,
-                        task=task, messages=messages,
-                        temperature=temperature, max_tokens=max_tokens,
-                        tools=tools, effective_timeout=effective_timeout,
-                        effective_extra_body=effective_extra_body,
-                        reasoning_config=reasoning_config)
-                    if fb_resp is not None:
-                        return fb_resp
+                if _allow_auto_aux_fallback:
+                    # The candidate had a stale/unrefreshable credential and was
+                    # quarantined — walk the discovery chain once more; unhealthy
+                    # entries are skipped so the next viable candidate serves.
+                    fb_client, fb_model, fb_label = _try_payment_fallback(
+                        resolved_provider, task, reason="stale fallback credential")
+                    if fb_client is not None:
+                        fb_resp = _call_fallback_candidate_sync(
+                            fb_client, fb_model, fb_label,
+                            task=task, messages=messages,
+                            temperature=temperature, max_tokens=max_tokens,
+                            tools=tools, effective_timeout=effective_timeout,
+                            effective_extra_body=effective_extra_body,
+                            reasoning_config=reasoning_config)
+                        if fb_resp is not None:
+                            return fb_resp
             # All fallback layers exhausted — emit a single user-visible
             # warning so the operator knows aux task is about to fail.
             # (#26882) The error itself is re-raised below.
@@ -9795,6 +9863,7 @@ async def _async_call_llm_impl(
                     effective_timeout=effective_timeout,
                     effective_extra_body=effective_extra_body,
                     reasoning_config=reasoning_config,
+                    main_runtime=main_runtime,
                 )
 
         # ── Same-provider credential-pool recovery (mirrors sync) ─────
@@ -9908,22 +9977,38 @@ async def _async_call_llm_impl(
             #   2. For auto: top-level main fallback_providers/fallback_model
             #   3. For auto: built-in auxiliary discovery chain
             #   4. For explicit aux providers: main agent model safety net
+            # Respect Vertex data isolation and agent.auto_model_fallback=False:
+            # explicit per-task fallback_chain still runs, but automatic
+            # cross-provider fallback chains are skipped.
+            _effective_aux_prov = (
+                _recoverable_pool_provider(resolved_provider, client, main_runtime=main_runtime)
+                or _normalize_aux_provider(resolved_provider)
+            )
+            _allow_auto_aux_fallback = _effective_aux_prov != "vertex"
+            if _allow_auto_aux_fallback:
+                try:
+                    from hermes_cli.config import load_config as _load_aux_cfg
+                    from hermes_cli.fallback_config import is_auto_model_fallback_enabled
+
+                    _allow_auto_aux_fallback = bool(is_auto_model_fallback_enabled(_load_aux_cfg()))
+                except Exception:
+                    pass
             fb_client, fb_model, fb_label = (None, None, "")
             if is_auto:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
                     task, resolved_provider or "auto", reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_main_fallback_chain(
                         task, resolved_provider or "auto", reason=reason)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_payment_fallback(
                         resolved_provider, task, reason=reason)
             else:
                 fb_client, fb_model, fb_label = _try_configured_fallback_chain(
                     task, resolved_provider or "auto", reason=reason,
                     failed_model=_chain_failed_model)
-                if fb_client is None:
+                if fb_client is None and _allow_auto_aux_fallback:
                     fb_client, fb_model, fb_label = _try_main_agent_model_fallback(
                         resolved_provider, task, reason=reason,
                         failed_model=_chain_failed_model)
@@ -9942,23 +10027,24 @@ async def _async_call_llm_impl(
                     reasoning_config=reasoning_config)
                 if fb_resp is not None:
                     return fb_resp
-                # Stale/unrefreshable candidate credential — quarantined; walk
-                # the discovery chain once more (unhealthy entries skipped).
-                fb_client, fb_model, fb_label = _try_payment_fallback(
-                    resolved_provider, task, reason="stale fallback credential")
-                if fb_client is not None:
-                    async_fb, async_fb_model = _to_async_client(
-                        fb_client, fb_model or "", is_vision=(task == "vision")
-                    )
-                    fb_resp = await _call_fallback_candidate_async(
-                        async_fb, async_fb_model or fb_model, fb_label,
-                        task=task, messages=messages,
-                        temperature=temperature, max_tokens=max_tokens,
-                        tools=tools, effective_timeout=effective_timeout,
-                        effective_extra_body=effective_extra_body,
-                        reasoning_config=reasoning_config)
-                    if fb_resp is not None:
-                        return fb_resp
+                if _allow_auto_aux_fallback:
+                    # Stale/unrefreshable candidate credential — quarantined; walk
+                    # the discovery chain once more (unhealthy entries skipped).
+                    fb_client, fb_model, fb_label = _try_payment_fallback(
+                        resolved_provider, task, reason="stale fallback credential")
+                    if fb_client is not None:
+                        async_fb, async_fb_model = _to_async_client(
+                            fb_client, fb_model or "", is_vision=(task == "vision")
+                        )
+                        fb_resp = await _call_fallback_candidate_async(
+                            async_fb, async_fb_model or fb_model, fb_label,
+                            task=task, messages=messages,
+                            temperature=temperature, max_tokens=max_tokens,
+                            tools=tools, effective_timeout=effective_timeout,
+                            effective_extra_body=effective_extra_body,
+                            reasoning_config=reasoning_config)
+                        if fb_resp is not None:
+                            return fb_resp
             # All fallback layers exhausted — warn before re-raising. (#26882)
             logger.warning(
                 "Auxiliary %s (async): %s on %s and all fallbacks exhausted "

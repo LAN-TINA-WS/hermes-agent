@@ -5,7 +5,7 @@ import { $currentCwd } from '@/store/session'
 
 import { setTerminalTakeover } from '../store'
 
-import { seedAgentTerminalCommand } from './agent-terminal-stream'
+import { deleteAgentTerminalStream, seedAgentTerminalCommand } from './agent-terminal-stream'
 
 /** One in-app terminal tab. `id` is the renderer-side handle (distinct from the
  *  PTY session id the main process mints); each instance owns its own shell. */
@@ -117,17 +117,25 @@ function loadPersistedTerminals(): PersistedTerminalState {
 // Persist synchronously on every change (the app-wide convention — see panes.ts
 // / layout.ts). Capturing history this way means a snapshot is already on disk
 // well before the renderer tears down, so app quit needs no unload hook.
+// Keep scrollback snapshots out of the reactive `$terminals` atom so updating a
+// terminal's buffer never triggers subscriber re-renders across the workspace.
+const reviveBuffers = new Map<string, string>()
+
 function persistTerminals(list: readonly TerminalEntry[], activeTerminalId: null | string) {
   const terminals = list
     .filter(term => term.kind === 'user')
-    .map(term => ({
-      auto: term.auto,
-      cwd: term.cwd,
-      id: term.id,
-      ...(term.restoreCwd ? { restoreCwd: term.restoreCwd } : {}),
-      ...(term.reviveBuffer ? { reviveBuffer: term.reviveBuffer } : {}),
-      title: term.title
-    }))
+    .map(term => {
+      const reviveBuffer = reviveBuffers.get(term.id)
+
+      return {
+        auto: term.auto,
+        cwd: term.cwd,
+        id: term.id,
+        ...(term.restoreCwd ? { restoreCwd: term.restoreCwd } : {}),
+        ...(reviveBuffer ? { reviveBuffer } : {}),
+        title: term.title
+      }
+    })
 
   if (!terminals.length) {
     writeKey(TERMINALS_STORAGE_KEY, null)
@@ -141,10 +149,20 @@ function persistTerminals(list: readonly TerminalEntry[], activeTerminalId: null
 
 const restored = loadPersistedTerminals()
 
+for (const term of restored.terminals) {
+  if (term.reviveBuffer) {
+    reviveBuffers.set(term.id, term.reviveBuffer)
+  }
+}
+
 export const $terminals = atom<readonly TerminalEntry[]>(
-  restored.terminals.map(term => ({ ...term, kind: 'user' as const }))
+  restored.terminals.map(({ reviveBuffer: _reviveBuffer, ...term }) => ({ ...term, kind: 'user' as const }))
 )
 export const $activeTerminalId = atom<string | null>(restored.activeTerminalId)
+
+export function getTerminalReviveBuffer(id: string): string | undefined {
+  return reviveBuffers.get(id)
+}
 
 $terminals.subscribe(list => persistTerminals(list, $activeTerminalId.get()))
 $activeTerminalId.subscribe(active => persistTerminals($terminals.get(), active))
@@ -289,7 +307,14 @@ export function closeTerminal(id: string): void {
     return
   }
 
+  const removed = list[index]
   const next = list.filter(term => term.id !== id)
+  reviveBuffers.delete(id)
+
+  if (removed?.kind === 'agent' && removed.procId) {
+    deleteAgentTerminalStream(removed.procId)
+  }
+
   $terminals.set(next)
 
   if ($activeTerminalId.get() === id) {
@@ -331,6 +356,7 @@ export function closeAllTerminals(): void {
     return
   }
 
+  reviveBuffers.clear()
   $terminals.set([])
   $activeTerminalId.set(null)
   setTerminalTakeover(false)
@@ -340,6 +366,12 @@ export function closeOtherTerminals(id: string): void {
   const keep = $terminals.get().find(term => term.id === id)
 
   if (keep) {
+    for (const key of reviveBuffers.keys()) {
+      if (key !== keep.id) {
+        reviveBuffers.delete(key)
+      }
+    }
+
     $terminals.set([keep])
     $activeTerminalId.set(keep.id)
   }
@@ -347,14 +379,31 @@ export function closeOtherTerminals(id: string): void {
 
 /** Record the latest serialized scrollback for a tab so it can be replayed on
  *  the next launch. Oversized buffers are tail-trimmed to stay under the storage
- *  budget; only user tabs ever carry one. */
+ *  budget; only user tabs ever carry one. Kept out of `$terminals` with an
+ *  equality check so streaming output never triggers subscriber re-renders or
+ *  redundant localStorage serialization. */
 export function updateTerminalReviveBuffer(id: string, reviveBuffer: string): void {
+  const term = $terminals.get().find(entry => entry.id === id && entry.kind === 'user')
+
+  if (!term) {
+    return
+  }
+
   const capped =
     reviveBuffer.length > MAX_REVIVE_BUFFER_CHARS ? reviveBuffer.slice(-MAX_REVIVE_BUFFER_CHARS) : reviveBuffer
+  const previous = reviveBuffers.get(id) ?? ''
 
-  $terminals.set(
-    $terminals.get().map(term => (term.id === id && term.kind === 'user' ? { ...term, reviveBuffer: capped } : term))
-  )
+  if (previous === capped) {
+    return
+  }
+
+  if (capped) {
+    reviveBuffers.set(id, capped)
+  } else {
+    reviveBuffers.delete(id)
+  }
+
+  persistTerminals($terminals.get(), $activeTerminalId.get())
 }
 
 /** Record the shell's latest working directory for a tab so the next launch can

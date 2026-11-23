@@ -960,8 +960,8 @@ class ShellFileOperations(FileOperations):
                 home = result.stdout.strip()
                 if path == '~':
                     return home
-                elif path.startswith('~/'):
-                    return home + path[1:]  # Replace ~ with home
+                elif path.startswith(('~/', '~\\')):
+                    return home + ('/' if not home.endswith(('/', '\\')) else '') + path[2:]  # Replace ~/ or ~\ with home/
                 # ~username format - extract and validate username before
                 # letting shell expand it (prevent shell injection via
                 # paths like "~; rm -rf /").
@@ -980,7 +980,12 @@ class ShellFileOperations(FileOperations):
         return path
     
     def _escape_shell_arg(self, arg: str) -> str:
-        """Escape a string for safe use in shell commands.
+        """Quote an arbitrary non-path string argument safely for POSIX shells."""
+        # Use single quotes and escape any single quotes in the string
+        return "'" + arg.replace("'", "'\"'\"'") + "'"
+
+    def _escape_shell_path(self, path: str) -> str:
+        """Escape a filesystem path for safe use in shell commands.
 
         On Windows native drive paths (``C:\\Users\\x`` / ``C:/Users/x``)
         and mixed MSYS leftovers (``/c/Users\\x``) are rewritten to the
@@ -992,9 +997,7 @@ class ShellFileOperations(FileOperations):
         """
         from tools.environments.local import _bash_safe_path
 
-        arg = _bash_safe_path(arg)
-        # Use single quotes and escape any single quotes in the string
-        return "'" + arg.replace("'", "'\"'\"'") + "'"
+        return self._escape_shell_arg(_bash_safe_path(path))
 
     def _atomic_write(self, path: str, content: str) -> "ExecuteResult":
         """Write ``content`` to ``path`` atomically via temp-file + rename.
@@ -1014,9 +1017,9 @@ class ShellFileOperations(FileOperations):
         was swapped into place atomically. A non-zero exit means nothing was
         renamed and the original (if any) is intact.
         """
-        q_path = self._escape_shell_arg(path)
+        q_path = self._escape_shell_path(path)
         parent = os.path.dirname(path) or "."
-        q_parent = self._escape_shell_arg(parent)
+        q_parent = self._escape_shell_path(parent)
         # template basename: hidden so it doesn't show up in casual `ls`,
         # carries a marker so an orphaned temp (only possible on a hard
         # crash *between* cat and mv) is identifiable.
@@ -1068,7 +1071,7 @@ class ShellFileOperations(FileOperations):
             '|| mktemp "$d/.hermes-tmp.$$.XXXXXX" 2>/dev/null '
             '|| { tmp="$d/.hermes-tmp.$$"; : > "$tmp" && echo "$tmp"; })"; '
             '[ -n "$tmp" ] || { echo "atomic write: could not create temp file" >&2; exit 1; }; '
-            "trap 'rm -f \\\"$tmp\\\"' EXIT; "
+            "trap 'rm -f \"$tmp\"' EXIT; "
             # preserve mode of an existing target (best-effort, never fatal)
             'if [ -e "$t" ]; then '
             'm="$(stat -c%a "$t" 2>/dev/null || stat -f%Lp "$t" 2>/dev/null || true)"; '
@@ -1099,7 +1102,7 @@ class ShellFileOperations(FileOperations):
             return _detect_line_ending(pre_content)
         # File may not exist (new write) — `head` exits 0 with empty
         # stdout in that case which yields None below.  Cheap probe.
-        head_cmd = f"head -c 4096 {self._escape_shell_arg(path)} 2>/dev/null"
+        head_cmd = f"head -c 4096 {self._escape_shell_path(path)} 2>/dev/null"
         head_result = self._exec(head_cmd)
         if head_result.exit_code != 0 or not head_result.stdout:
             return None
@@ -1118,7 +1121,7 @@ class ShellFileOperations(FileOperations):
         A missing/empty file returns False (new writes get no BOM
         unless the caller explicitly includes one).
         """
-        head_cmd = f"head -c 3 {self._escape_shell_arg(path)} 2>/dev/null"
+        head_cmd = f"head -c 3 {self._escape_shell_path(path)} 2>/dev/null"
         head_result = self._exec(head_cmd)
         if head_result.exit_code != 0 or not head_result.stdout:
             return False
@@ -1158,7 +1161,7 @@ class ShellFileOperations(FileOperations):
         offset, limit = normalize_read_pagination(offset, limit)
         
         # Check if file exists and get size (wc -c is POSIX, works on Linux + macOS)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
+        stat_cmd = f"wc -c < {self._escape_shell_path(path)} 2>/dev/null"
         stat_result = self._exec(stat_cmd)
         
         if stat_result.exit_code != 0:
@@ -1189,7 +1192,7 @@ class ShellFileOperations(FileOperations):
             )
         
         # Read a sample to check for binary content
-        sample_cmd = f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null"
+        sample_cmd = f"head -c 1000 {self._escape_shell_path(path)} 2>/dev/null"
         sample_result = self._exec(sample_cmd)
         sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
         
@@ -1202,7 +1205,7 @@ class ShellFileOperations(FileOperations):
         
         # Read with pagination using sed
         end_line = offset + limit - 1
-        read_cmd = f"sed -n '{offset},{end_line}p' {self._escape_shell_arg(path)}"
+        read_cmd = f"sed -n '{offset},{end_line}p' {self._escape_shell_path(path)}"
         read_result = self._exec(read_cmd)
         
         if read_result.exit_code != 0:
@@ -1215,7 +1218,7 @@ class ShellFileOperations(FileOperations):
             read_output, _ = _strip_bom(read_output)
         
         # Get total line count
-        wc_cmd = f"wc -l < {self._escape_shell_arg(path)}"
+        wc_cmd = f"wc -l < {self._escape_shell_path(path)}"
         wc_result = self._exec(wc_cmd)
         wc_output = _strip_terminal_fence_leaks(wc_result.stdout)
         try:
@@ -1246,7 +1249,7 @@ class ShellFileOperations(FileOperations):
         lower_name = filename.lower()
 
         # List files in the target directory
-        ls_cmd = f"ls -1 {self._escape_shell_arg(dir_path)} 2>/dev/null | head -50"
+        ls_cmd = f"ls -1 {self._escape_shell_path(dir_path)} 2>/dev/null | head -50"
         ls_result = self._exec(ls_cmd)
 
         scored: list = []  # (score, filepath) — higher is better
@@ -1296,7 +1299,7 @@ class ShellFileOperations(FileOperations):
         Uses cat so the full file is returned regardless of size.
         """
         path = self._expand_path(path)
-        stat_cmd = f"wc -c < {self._escape_shell_arg(path)} 2>/dev/null"
+        stat_cmd = f"wc -c < {self._escape_shell_path(path)} 2>/dev/null"
         stat_result = self._exec(stat_cmd)
         if stat_result.exit_code != 0:
             return self._suggest_similar_files(path)
@@ -1307,14 +1310,14 @@ class ShellFileOperations(FileOperations):
             file_size = 0
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
-        sample_result = self._exec(f"head -c 1000 {self._escape_shell_arg(path)} 2>/dev/null")
+        sample_result = self._exec(f"head -c 1000 {self._escape_shell_path(path)} 2>/dev/null")
         sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
         if self._is_likely_binary(path, sample_output):
             return ReadResult(
                 is_binary=True, file_size=file_size,
                 error="Binary file — cannot display as text."
             )
-        cat_result = self._exec(f"cat {self._escape_shell_arg(path)}")
+        cat_result = self._exec(f"cat {self._escape_shell_path(path)}")
         if cat_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {cat_result.stdout}")
         # Strip a leading UTF-8 BOM so patch's fuzzy matcher operates on
@@ -1399,7 +1402,7 @@ class ShellFileOperations(FileOperations):
             if denied:
                 return WriteResult(error=denied)
         result = self._exec(
-            f"mv {self._escape_shell_arg(src)} {self._escape_shell_arg(dst)}"
+            f"mv {self._escape_shell_path(src)} {self._escape_shell_path(dst)}"
         )
         if result.exit_code != 0:
             return WriteResult(error=f"Failed to move {src} -> {dst}: {result.stdout}")
@@ -1522,7 +1525,7 @@ class ShellFileOperations(FileOperations):
                 # pre_content as None which makes both downstream consumers
                 # degrade gracefully (lint reports all errors; LSP skips the
                 # shift map).
-                read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
+                read_cmd = f"cat {self._escape_shell_path(path)} 2>/dev/null"
                 read_result = self._exec(read_cmd)
                 if read_result.exit_code == 0 and read_result.stdout:
                     pre_content = read_result.stdout
@@ -1607,7 +1610,7 @@ class ShellFileOperations(FileOperations):
         # (mirrors patch_replace's post-write verification).
         content_verified: Optional[bool] = None
         try:
-            hash_cmd = f"sha256sum {self._escape_shell_arg(path)} 2>/dev/null"
+            hash_cmd = f"sha256sum {self._escape_shell_path(path)} 2>/dev/null"
             hash_result = self._exec(hash_cmd)
             if hash_result.exit_code == 0 and hash_result.stdout.strip():
                 disk_sha = hash_result.stdout.strip().split()[0]
@@ -1677,7 +1680,7 @@ class ShellFileOperations(FileOperations):
             return PatchResult(error=denied)
 
         # Read current content
-        read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
+        read_cmd = f"cat {self._escape_shell_path(path)} 2>/dev/null"
         read_result = self._exec(read_cmd)
         
         if read_result.exit_code != 0:
@@ -1752,7 +1755,7 @@ class ShellFileOperations(FileOperations):
         # failures (backend FS oddities, race with another task, truncated
         # pipe, etc.) that would otherwise return success-with-diff while the
         # file is unchanged on disk.
-        verify_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
+        verify_cmd = f"cat {self._escape_shell_path(path)} 2>/dev/null"
         verify_result = self._exec(verify_cmd)
         if verify_result.exit_code != 0:
             return PatchResult(error=f"Post-write verification failed: could not re-read {path}")
@@ -1858,7 +1861,7 @@ class ShellFileOperations(FileOperations):
         if inproc is not None:
             # Need content — either passed in or read from disk.
             if content is None:
-                read_cmd = f"cat {self._escape_shell_arg(path)} 2>/dev/null"
+                read_cmd = f"cat {self._escape_shell_path(path)} 2>/dev/null"
                 read_result = self._exec(read_cmd)
                 if read_result.exit_code != 0:
                     return LintResult(skipped=True, message=f"Failed to read {path} for lint")
@@ -1893,7 +1896,7 @@ class ShellFileOperations(FileOperations):
             return LintResult(skipped=True, message=f"{base_cmd} not available")
 
         # Run linter
-        cmd = linter_cmd.replace("{file}", self._escape_shell_arg(path))
+        cmd = linter_cmd.replace("{file}", self._escape_shell_path(path))
         result = self._exec(cmd, timeout=30)
 
         if result.exit_code != 0 and _looks_like_linter_unusable(base_cmd, result.stdout):
@@ -2200,7 +2203,7 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
         
         # Validate that the path exists before searching
-        check = self._exec(f"test -e {self._escape_shell_arg(path)} && echo exists || echo not_found")
+        check = self._exec(f"test -e {self._escape_shell_path(path)} && echo exists || echo not_found")
         if "not_found" in check.stdout:
             # Multi-path recovery: models frequently pass several paths in
             # one string ("dir1 dir2 dir3" or comma-separated). Instead of
@@ -2217,11 +2220,11 @@ class ShellFileOperations(FileOperations):
             hint_parts = [f"Path not found: {path}"]
             # Check if parent directory exists and list similar entries
             parent_check = self._exec(
-                f"test -d {self._escape_shell_arg(parent)} && echo yes || echo no"
+                f"test -d {self._escape_shell_path(parent)} && echo yes || echo no"
             )
             if "yes" in parent_check.stdout and basename_query:
                 ls_result = self._exec(
-                    f"ls -1 {self._escape_shell_arg(parent)} 2>/dev/null | head -20"
+                    f"ls -1 {self._escape_shell_path(parent)} 2>/dev/null | head -20"
                 )
                 if ls_result.exit_code == 0 and ls_result.stdout.strip():
                     lower_q = basename_query.lower()
@@ -2265,7 +2268,7 @@ class ShellFileOperations(FileOperations):
         for p in parts:
             expanded = self._expand_path(p)
             chk = self._exec(
-                f"test -e {self._escape_shell_arg(expanded)} && echo exists || echo not_found"
+                f"test -e {self._escape_shell_path(expanded)} && echo exists || echo not_found"
             )
             (existing if "exists" in chk.stdout else missing).append(expanded)
         if not existing:
@@ -2311,7 +2314,7 @@ class ShellFileOperations(FileOperations):
         glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
         probe = self._exec(
             f"rg -i --count-matches{glob_expr} "
-            f"{self._escape_shell_arg(pattern)} {self._escape_shell_arg(path)} "
+            f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
             f"2>/dev/null | head -50",
             timeout=30,
         )
@@ -2333,7 +2336,7 @@ class ShellFileOperations(FileOperations):
         # missing from results).
         hidden = self._exec(
             f"rg --hidden --no-ignore --count-matches{glob_expr} "
-            f"{self._escape_shell_arg(pattern)} {self._escape_shell_arg(path)} "
+            f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
             f"2>/dev/null | head -50",
             timeout=30,
         )
@@ -2353,7 +2356,7 @@ class ShellFileOperations(FileOperations):
         if re.search(r"[.\[\](){}?*+^$\\|]", pattern):
             fixed = self._exec(
                 f"rg -F --count-matches{glob_expr} "
-                f"{self._escape_shell_arg(pattern)} {self._escape_shell_arg(path)} "
+                f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
                 f"2>/dev/null | head -50",
                 timeout=30,
             )
@@ -2409,7 +2412,7 @@ class ShellFileOperations(FileOperations):
         if not has_hidden_path_ancestor:
             pagination_expr = f" | tail -n +{offset + 1} | head -n {limit}"
 
-        cmd = f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
+        cmd = f"find {self._escape_shell_path(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
               f"-printf '%T@ %p\\n' 2>/dev/null | sort -rn{pagination_expr}"
 
         result = self._exec(cmd, timeout=60)
@@ -2417,7 +2420,7 @@ class ShellFileOperations(FileOperations):
 
         if not stdout.strip() and not limit_reason:
             # Try without -printf (BSD find compatibility -- macOS)
-            cmd_simple = f"find {self._escape_shell_arg(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
+            cmd_simple = f"find {self._escape_shell_path(path)}{hidden_filter_expr} -type f -name {self._escape_shell_arg(search_pattern)} " \
                         f"2>/dev/null | sort -rn{pagination_expr}"
             result = self._exec(cmd_simple, timeout=60)
             stdout, limit_reason = _search_stdout_and_limit(result)
@@ -2475,7 +2478,7 @@ class ShellFileOperations(FileOperations):
         # Try mtime-sorted first (rg 13+); fall back to unsorted if not supported.
         cmd_sorted = (
             f"rg --files --sortr=modified -g {self._escape_shell_arg(glob_pattern)} "
-            f"{self._escape_shell_arg(path)} 2>/dev/null "
+            f"{self._escape_shell_path(path)} 2>/dev/null "
             f"| head -n {fetch_limit}"
         )
         result = self._exec(cmd_sorted, timeout=60)
@@ -2486,7 +2489,7 @@ class ShellFileOperations(FileOperations):
             # --sortr may have failed on older rg; retry without it.
             cmd_plain = (
                 f"rg --files -g {self._escape_shell_arg(glob_pattern)} "
-                f"{self._escape_shell_arg(path)} 2>/dev/null "
+                f"{self._escape_shell_path(path)} 2>/dev/null "
                 f"| head -n {fetch_limit}"
             )
             result = self._exec(cmd_plain, timeout=60)
@@ -2570,7 +2573,7 @@ class ShellFileOperations(FileOperations):
         
         # Add pattern and path
         cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_arg(path))
+        cmd_parts.append(self._escape_shell_path(path))
         
         # Fetch extra rows so we can report the true total before slicing.
         # For context mode, rg emits separator lines ("--") between groups,
@@ -2706,7 +2709,7 @@ class ShellFileOperations(FileOperations):
         
         # Add pattern and path
         cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_arg(path))
+        cmd_parts.append(self._escape_shell_path(path))
         
         # Fetch generously so we can compute total before slicing
         fetch_limit = limit + offset + (200 if context > 0 else 0)

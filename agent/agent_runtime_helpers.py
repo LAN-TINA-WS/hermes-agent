@@ -39,6 +39,7 @@ from agent.trajectory import convert_scratchpad_to_think
 from agent.credential_pool import STATUS_EXHAUSTED, credential_pool_matches_provider
 from agent.error_classifier import FailoverReason
 from agent.turn_context import drop_stale_api_content
+from hermes_state_common import NON_MODEL_DISPLAY_KINDS
 from utils import base_url_host_matches, base_url_hostname, env_var_enabled, atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -612,7 +613,11 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
         }
 
     collapsed: List[Dict] = []
+    flushed_ids: Optional[set[int]] = getattr(agent, "_repair_flushed_ids", None) if agent is not None else None
     for msg in messages:
+        if isinstance(msg, dict) and msg.get("display_kind") in NON_MODEL_DISPLAY_KINDS:
+            repairs += 1
+            continue
         if (
             collapsed
             and isinstance(msg, dict)
@@ -622,17 +627,21 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
             and not _is_codex_interim(msg)
             and not _is_codex_interim(collapsed[-1])
         ):
-            prev = collapsed[-1]
+            orig_prev = collapsed[-1]
             # Verification candidate collapsing: when the earlier assistant
             # message is a provisional candidate (finish_reason =
             # verification_required / verify_hook_continue), the later
             # response supersedes it for model replay — replace rather than
             # union. Both remain durable in state.db; this only affects the
             # in-memory sequence sent to the model. (#65919 §7)
-            if _is_verification_candidate(prev):
+            if _is_verification_candidate(orig_prev):
                 collapsed[-1] = msg
                 repairs += 1
                 continue
+            prev = dict(orig_prev)
+            collapsed[-1] = prev
+            if flushed_ids is not None and id(orig_prev) in flushed_ids:
+                flushed_ids.add(id(prev))
             # Union tool_calls (preserve order, both may carry them).
             prev_calls = list(prev.get("tool_calls") or [])
             new_calls = list(msg.get("tool_calls") or [])
@@ -658,6 +667,10 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
             # non-empty one suffices).
             if not prev.get("reasoning_content") and msg.get("reasoning_content"):
                 prev["reasoning_content"] = msg["reasoning_content"]
+            # Merging mutated prev's content/tool_calls; drop cached raw
+            # Anthropic blocks so the fast path does not shadow the merged turn
+            # or replay an invalidated thinking signature.
+            prev.pop("anthropic_content_blocks", None)
             repairs += 1
             continue
         collapsed.append(msg)
@@ -728,13 +741,17 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
             and isinstance(merged[-1], dict)
             and merged[-1].get("role") == "user"
         ):
-            prev = merged[-1]
-            prev_content = prev.get("content", "")
+            orig_prev = merged[-1]
+            prev_content = orig_prev.get("content", "")
             new_content = msg.get("content", "")
             # Only merge plain-text content; leave multimodal (list)
             # content alone — collapsing image/audio blocks risks
             # mangling the attachment structure.
             if isinstance(prev_content, str) and isinstance(new_content, str):
+                prev = dict(orig_prev)
+                merged[-1] = prev
+                if flushed_ids is not None and id(orig_prev) in flushed_ids:
+                    flushed_ids.add(id(prev))
                 prev["content"] = (
                     (prev_content + "\n\n" + new_content)
                     if prev_content and new_content
@@ -780,7 +797,21 @@ def repair_message_sequence_with_cursor(agent, messages: List[Dict]) -> int:
     if isinstance(flush_cursor, int) and flush_cursor > 0:
         pre_repair_flushed_ids = {id(m) for m in messages[:flush_cursor]}
 
-    repairs = repair_message_sequence(agent, messages)
+    had_attr = hasattr(agent, "_repair_flushed_ids")
+    prev_attr = getattr(agent, "_repair_flushed_ids", None)
+    if agent is not None:
+        agent._repair_flushed_ids = pre_repair_flushed_ids
+    try:
+        repairs = repair_message_sequence(agent, messages)
+    finally:
+        if agent is not None:
+            if had_attr:
+                agent._repair_flushed_ids = prev_attr
+            else:
+                try:
+                    delattr(agent, "_repair_flushed_ids")
+                except AttributeError:
+                    pass
 
     if repairs > 0 and hasattr(agent, "_last_flushed_db_idx"):
         if pre_repair_flushed_ids is not None:
@@ -1263,9 +1294,18 @@ def try_recover_primary_transport(
     if agent._fallback_activated:
         return False
 
-    # Only for transient transport errors
+    # Only for transient transport errors (unwrap GeminiAPIError transport wrapper too)
     error_type = type(api_error).__name__
-    if error_type not in _TRANSIENT_TRANSPORT_ERRORS:
+    cause_type = (
+        type(api_error.__cause__).__name__
+        if getattr(api_error, "__cause__", None) is not None
+        else ""
+    )
+    if (
+        error_type not in _TRANSIENT_TRANSPORT_ERRORS
+        and cause_type not in _TRANSIENT_TRANSPORT_ERRORS
+        and getattr(api_error, "code", None) != "gemini_stream_error"
+    ):
         return False
 
     # Skip for aggregator providers — they manage their own retry infra
@@ -2266,7 +2306,12 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
             agent._client_log_context(),
         )
         return client
-    if agent.provider == "gemini":
+    if agent.provider in {"vertex", "custom:vertex"}:
+        from agent.vertex_adapter import vertex_base_url_for_model
+        client_kwargs["base_url"] = vertex_base_url_for_model(
+            str(client_kwargs.get("base_url", "") or ""), getattr(agent, "model", None)
+        )
+    if agent.provider in {"gemini", "vertex", "custom:vertex"}:
         from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
         base_url = str(client_kwargs.get("base_url", "") or "")
@@ -2281,7 +2326,15 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
                 )
                 if keepalive_http is not None:
                     safe_kwargs["http_client"] = keepalive_http
+            if agent.provider in {"vertex", "custom:vertex"}:
+                try:
+                    from agent.vertex_adapter import is_vertex_region_failover_enabled
+                    safe_kwargs["auto_region_failover"] = is_vertex_region_failover_enabled()
+                except Exception:
+                    pass
             client = GeminiNativeClient(**safe_kwargs)
+            client._hermes_session_id = str(getattr(agent, "session_id", "") or "")
+            client._status_callback = getattr(agent, "_emit_status", None)
             _ra().logger.info(
                 "Gemini native client created (%s, shared=%s) %s",
                 reason,
@@ -2373,6 +2426,9 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     turn-scoped).
     """
     from hermes_cli.providers import determine_api_mode
+
+    if new_provider == "custom:vertex":
+        new_provider = "vertex"
 
     # ── Determine api_mode if not provided ──
     # Pass model so dual-wire providers (Nous Portal anthropic/* → Messages)
@@ -3282,27 +3338,34 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
     # and dedup passes below.
     messages = repair_empty_non_final_messages(messages)
 
-    # --- Drop empty / malformed tool_calls arrays on assistant messages ---
-    # An assistant message carrying ``tool_calls: []`` (an empty array) — or a
-    # non-list value under the key — is semantically identical to an assistant
-    # message with no tool calls, but strict OpenAI-compatible providers reject
-    # the empty array outright: DeepSeek v4 returns HTTP 400 "Invalid
+    # --- Drop empty / malformed tool_calls arrays on ANY message ---
+    # A message carrying ``tool_calls: []`` (an empty array) — or a
+    # non-list value under the key — is semantically identical to one
+    # without tool calls, but strict OpenAI-compatible providers reject the
+    # empty array outright: DeepSeek v4 returns HTTP 400 "Invalid
     # 'messages[N].tool_calls': empty array. Expected an array with minimum
-    # length 1, but got an empty array instead." (#58755, follow-up to #56980).
-    # Empty arrays reach here from session resume, host-fed histories, or the
-    # consecutive-assistant merge in ``repair_message_sequence`` (which
-    # preserves a pre-existing ``[]`` on the surviving turn). This is the final
-    # pre-API chokepoint, so normalize defensively — and, per the #56980
-    # review, do it HERE on the per-call copy rather than in
-    # ``repair_message_sequence``, which would destructively rewrite the
-    # persisted trajectory. Shallow-copy the message before dropping the key so
-    # stored history (and prompt caching) stays byte-stable.
+    # length 1, but got an empty array instead." (#58755, follow-up to
+    # #56980). Empty arrays reach here from session resume, host-fed
+    # histories, or the consecutive-assistant merge in
+    # ``repair_message_sequence`` (which preserves a pre-existing ``[]`` on
+    # the surviving turn). This is the final pre-API chokepoint, so
+    # normalize defensively — and, per the #56980 review, do it HERE on the
+    # per-call copy rather than in ``repair_message_sequence``, which would
+    # destructively rewrite the persisted trajectory. Shallow-copy the
+    # message before dropping the key so stored history (and prompt
+    # caching) stays byte-stable.
+    #
+    # The guard deliberately does NOT test ``role``: the wire validator
+    # in front of DeepSeek/flash judges the key positionally on every
+    # message object it receives, and observed 400s carried the empty
+    # array on host-fed turns whose role was not ``assistant``. Any
+    # message holding an empty/non-list ``tool_calls`` is malformed for
+    # every role, so dropping the key is safe in all of them.
     normalized: List[Dict[str, Any]] = []
     dropped_empty_tool_calls = 0
     for msg in messages:
         if (
             isinstance(msg, dict)
-            and msg.get("role") == "assistant"
             and "tool_calls" in msg
             and not (isinstance(msg["tool_calls"], list) and msg["tool_calls"])
         ):
@@ -3439,7 +3502,22 @@ def sanitize_api_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]
                     seen_assistant_call_ids.add(cid)
                 kept_tcs.append(tc)
             if len(kept_tcs) != len(msg.get("tool_calls") or []):
-                msg = {**msg, "tool_calls": kept_tcs}
+                # Tool calls were deduped; drop cached raw Anthropic blocks so
+                # the adapter does not resurrect the removed tool_use blocks.
+                msg = {
+                    k: v
+                    for k, v in msg.items()
+                    if k not in ("tool_calls", "anthropic_content_blocks")
+                }
+                if kept_tcs:
+                    msg["tool_calls"] = kept_tcs
+                else:
+                    # Never re-create empty ``tool_calls: []`` (strict
+                    # providers like DeepSeek return HTTP 400). Ensure the
+                    # surviving assistant turn still has non-empty content.
+                    _c = msg.get("content")
+                    if not _c or (isinstance(_c, str) and not _c.strip()):
+                        msg["content"] = "(tool call removed)"
             deduped.append(msg)
         elif role == "tool":
             cid = (msg.get("tool_call_id") or "").strip()
@@ -3731,7 +3809,7 @@ def _iter_pool_sockets(client: Any):
     Also walks ``httpx`` mount transports — see ``_iter_httpx_pool_objects``.
     """
     try:
-        http_client = getattr(client, "_client", None)
+        http_client = getattr(client, "_client", None) or getattr(client, "_http", None)
         if http_client is None:
             # Some SDK wrappers *are* the httpx client (or expose the pool
             # directly). Fall through so mount-aware discovery still runs.

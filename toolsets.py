@@ -42,6 +42,13 @@ _HERMES_CORE_TOOLS = [
     "read_file", "write_file", "patch", "search_files",
     # Vision + image generation
     "vision_analyze", "image_generate",
+    # Native media attach (video/audio straight into context).
+    # Kept in the core list on purpose: the tool-search deferral path
+    # (tool_search/tool_describe/tool_call) stringifies the underlying
+    # result, which strips the `_multimodal` envelope and the model ends
+    # up answering from `text_summary` alone. Same rationale as
+    # vision_analyze above.
+    "video_attach", "audio_attach",
     # BFL FLUX 3 video generation
     "bfl_flux3_text_to_video", "bfl_flux3_image_to_video",
     "bfl_flux3_keyframes_to_video", "bfl_flux3_video_continuation",
@@ -132,8 +139,8 @@ TOOLSETS = {
     },
 
     "video": {
-        "description": "Video analysis and understanding tools (opt-in, not in default toolset)",
-        "tools": ["video_analyze"],
+        "description": "Video and audio native attach + video analysis tools (video_attach, audio_attach, video_analyze)",
+        "tools": ["video_analyze", "video_attach", "audio_attach"],
         "includes": []
     },
     

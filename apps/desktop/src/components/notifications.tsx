@@ -1,4 +1,5 @@
 import { useStore } from '@nanostores/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
@@ -9,6 +10,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { AlertCircle, AlertTriangle, CheckCircle2, type IconComponent, Info } from '@/lib/icons'
+import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import {
   $notifications,
@@ -79,15 +81,13 @@ export function NotificationStack() {
 
   return (
     <>
-      {defaultStack.length > 0 && (
-        <TopCenterStack
-          copy={copy}
-          expanded={expanded}
-          notifications={defaultStack}
-          onToggleExpanded={() => setExpanded(v => !v)}
-        />
-      )}
-      {bottomRightStack.length > 0 && <BottomRightStack copy={copy} notifications={bottomRightStack} />}
+      <TopCenterStack
+        copy={copy}
+        expanded={expanded}
+        notifications={defaultStack}
+        onToggleExpanded={() => setExpanded(v => !v)}
+      />
+      <BottomRightStack copy={copy} notifications={bottomRightStack} />
     </>
   )
 }
@@ -113,29 +113,68 @@ function TopCenterStack({
   onToggleExpanded: () => void
 }) {
   const [latest, ...older] = notifications
+  const enterSec = motionSec(0.18)
+  const exitSec = motionSec(0.13)
+
+  if (enterSec === 0 && notifications.length === 0) {
+    return null
+  }
 
   return createPortal(
-    <div
-      aria-label={copy.region}
-      className={cn(
-        REGION_BASE,
-        'left-1/2 top-[calc(var(--titlebar-height,34px)+0.75rem)] w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 flex-col'
+    <AnimatePresence>
+      {notifications.length > 0 && latest && (
+        <motion.div
+          animate={{ opacity: 1, y: 0 }}
+          aria-label={copy.region}
+          className={cn(
+            REGION_BASE,
+            'left-1/2 top-[calc(var(--titlebar-height,34px)+0.75rem)] w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 flex-col'
+          )}
+          data-native-motion="toast"
+          exit={{ opacity: 0, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -10 }}
+          initial={{ opacity: 0, y: -12 }}
+          key="top-center-stack"
+          role="region"
+          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+        >
+          <AnimatePresence initial={false} mode="popLayout">
+            <motion.div
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -8 }}
+              initial={{ opacity: 0, scale: 0.97, y: -10 }}
+              key={latest.id}
+              layout={enterSec > 0 ? 'position' : false}
+              transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+            >
+              <NotificationItem notification={latest} />
+            </motion.div>
+            {expanded &&
+              older.map(n => (
+                <motion.div
+                  animate={{ opacity: 1, scale: 1, y: 0 }}
+                  exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -6 }}
+                  initial={{ opacity: 0, scale: 0.98, y: -6 }}
+                  key={n.id}
+                  layout={enterSec > 0 ? 'position' : false}
+                  transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+                >
+                  <NotificationItem notification={n} />
+                </motion.div>
+              ))}
+          </AnimatePresence>
+          {older.length > 0 && (
+            <div className={cn(STACK_SURFACE, 'flex min-h-8 items-center justify-between rounded-lg px-3 text-xs')}>
+              <Button className="-ml-2" onClick={onToggleExpanded} size="xs" type="button" variant="text">
+                {expanded ? copy.hide : copy.show} {copy.more(older.length)}
+              </Button>
+              <Button className="-mr-2" onClick={clearNotifications} size="xs" type="button" variant="text">
+                {copy.clearAll}
+              </Button>
+            </div>
+          )}
+        </motion.div>
       )}
-      role="region"
-    >
-      <NotificationItem notification={latest} />
-      {expanded && older.map(n => <NotificationItem key={n.id} notification={n} />)}
-      {older.length > 0 && (
-        <div className={cn(STACK_SURFACE, 'flex min-h-8 items-center justify-between rounded-lg px-3 text-xs')}>
-          <Button className="-ml-2" onClick={onToggleExpanded} size="xs" type="button" variant="text">
-            {expanded ? copy.hide : copy.show} {copy.more(older.length)}
-          </Button>
-          <Button className="-mr-2" onClick={clearNotifications} size="xs" type="button" variant="text">
-            {copy.clearAll}
-          </Button>
-        </div>
-      )}
-    </div>,
+    </AnimatePresence>,
     document.body
   )
 }
@@ -149,16 +188,44 @@ function BottomRightStack({
   copy: ReturnType<typeof useI18n>['t']['notifications']
   notifications: AppNotification[]
 }) {
+  const enterSec = motionSec(0.18)
+  const exitSec = motionSec(0.13)
+
+  if (enterSec === 0 && notifications.length === 0) {
+    return null
+  }
+
   return createPortal(
-    <div
-      aria-label={copy.region}
-      className={cn(REGION_BASE, 'right-4 bottom-4 w-[min(24rem,calc(100%-2rem))] flex-col-reverse')}
-      role="region"
-    >
-      {notifications.map(n => (
-        <NotificationItem key={n.id} notification={n} />
-      ))}
-    </div>,
+    <AnimatePresence>
+      {notifications.length > 0 && (
+        <motion.div
+          animate={{ opacity: 1 }}
+          aria-label={copy.region}
+          className={cn(REGION_BASE, 'right-4 bottom-4 w-[min(24rem,calc(100%-2rem))] flex-col-reverse')}
+          data-native-motion="toast"
+          exit={{ opacity: 0, transition: { duration: exitSec, ease: MOTION_EASE_IN } }}
+          initial={{ opacity: 0 }}
+          key="bottom-right-stack"
+          role="region"
+          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+        >
+          <AnimatePresence initial={false} mode="popLayout">
+            {notifications.map(n => (
+              <motion.div
+                animate={{ opacity: 1, scale: 1, x: 0 }}
+                exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, x: 20 }}
+                initial={{ opacity: 0, scale: 0.97, x: 22 }}
+                key={n.id}
+                layout={enterSec > 0 ? 'position' : false}
+                transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+              >
+                <NotificationItem notification={n} />
+              </motion.div>
+            ))}
+          </AnimatePresence>
+        </motion.div>
+      )}
+    </AnimatePresence>,
     document.body
   )
 }

@@ -226,10 +226,17 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     webhooksOpen
   } = useOverlayRouting()
 
+  const onEvictSessionRuntimeRef = useRef<((runtimeId: string, storedSessionId?: string | null) => void) | undefined>(
+    undefined
+  )
+
   const {
     activeSessionIdRef,
+    clearSessionStateCache,
     ensureSessionState,
+    evictSessionRuntime,
     getRuntimeIdForStoredSession,
+    messagesOwnerStoredIdRef,
     resetViewSync,
     runtimeIdByStoredSessionIdRef,
     selectedStoredSessionIdRef,
@@ -239,6 +246,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   } = useSessionStateCache({
     activeSessionId,
     busyRef,
+    onEvictSessionRuntime: (runtimeId, storedId) => onEvictSessionRuntimeRef.current?.(runtimeId, storedId),
     selectedStoredSessionId,
     setAwaitingResponse,
     setBusy,
@@ -331,12 +339,33 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       for (let index = 0; index < Math.max(1, attempts); index += 1) {
         try {
           const latest = await getSessionMessages(storedSessionId, storedProfile)
+          const currentCached = sessionStateByRuntimeIdRef.current.get(runtimeSessionId)
+
+          if (!currentCached || currentCached.storedSessionId !== storedSessionId) {
+            return
+          }
+
           const messages = toChatMessages(latest.messages)
+          let applied = false
+
           updateSessionState(
             runtimeSessionId,
-            state => ({ ...state, messages: preserveLocalAssistantErrors(messages, state.messages) }),
-            storedSessionId
+            state => {
+              if (state.busy || state.awaitingResponse || state.streamId !== null) {
+                return state
+              }
+
+              applied = true
+
+              return { ...state, messages: preserveLocalAssistantErrors(messages, state.messages) }
+            },
+            storedSessionId,
+            storedProfile ? normalizeProfileKey(storedProfile) : undefined
           )
+
+          if (!applied) {
+            return
+          }
 
           const restored = todosForHydration(latestSessionTodos(messages))
 
@@ -385,22 +414,36 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         return
       }
 
+      const currentCached = sessionStateByRuntimeIdRef.current.get(runtimeSessionId)
+
+      if (!currentCached || currentCached.storedSessionId !== storedSessionId) {
+        return
+      }
+
       messagingTranscriptSignatureRef.current.set(signatureKey, sig)
       const messages = toChatMessages(latest.messages)
 
       updateSessionState(
         runtimeSessionId,
-        state => ({ ...state, messages: preserveLocalAssistantErrors(messages, state.messages) }),
-        storedSessionId
+        state => {
+          if (state.busy || state.awaitingResponse || state.streamId !== null) {
+            return state
+          }
+
+          return { ...state, messages: preserveLocalAssistantErrors(messages, state.messages) }
+        },
+        storedSessionId,
+        stored.profile ? normalizeProfileKey(stored.profile) : undefined
       )
     } catch {
       // Non-fatal: next poll or manual refresh can hydrate.
     }
   }, [activeSessionIdRef, busyRef, selectedStoredSessionIdRef, updateSessionState])
 
-  const { handleGatewayEvent } = useMessageStream({
+  const { flushQueuedDeltas, handleGatewayEvent, nativeSubagentSessionsRef } = useMessageStream({
     activeGatewayProfile,
     activeSessionIdRef,
+    evictSessionRuntime,
     hydrateFromStoredSession,
     queryClient,
     refreshHermesConfig,
@@ -408,6 +451,21 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     sessionStateByRuntimeIdRef,
     updateSessionState
   })
+
+  onEvictSessionRuntimeRef.current = (runtimeId, storedId) => {
+    if (runtimeId) {
+      nativeSubagentSessionsRef.current.delete(runtimeId)
+      messagingTranscriptSignatureRef.current.delete(runtimeId)
+    }
+
+    if (storedId) {
+      for (const key of [...messagingTranscriptSignatureRef.current.keys()]) {
+        if (key === storedId || key.endsWith(`:${storedId}`)) {
+          messagingTranscriptSignatureRef.current.delete(key)
+        }
+      }
+    }
+  }
 
   // Agent-driven preview routing (agent opens a URL/file -> the preview rail
   // follows) + the preview server restart handler, layered over the base
@@ -451,8 +509,12 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     busyRef,
     creatingSessionRef,
     ensureSessionState,
+    flushQueuedDeltas,
     getRouteToken,
     getRoutedStoredSessionId,
+    messagingTranscriptSignatures: messagingTranscriptSignatureRef.current,
+    messagesOwnerStoredIdRef,
+    nativeSubagentSessions: nativeSubagentSessionsRef.current,
     navigate,
     onFreshDraftRouteIntent: clearRoutedSessionIntent,
     requestGateway,
@@ -550,8 +612,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const composer = useComposerActions({ activeSessionId, currentCwd, requestGateway })
 
   const branchInNewChat = useCallback(
-    async (messageId?: string) => {
-      const branched = await branchCurrentSession(messageId)
+    async (messageId?: string, targetRuntimeId?: string | null) => {
+      const branched = await branchCurrentSession(messageId, targetRuntimeId)
 
       if (branched) {
         await refreshSessions().catch(() => undefined)
@@ -580,11 +642,14 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     branchCurrentSession: branchInNewChat,
     busyRef,
     createBackendSessionForSend,
+    evictSessionRuntime,
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
     handleSkinCommand,
     openMemoryGraph: openStarmap,
+    openNewSessionTile: (options?: { cwd?: null | string; listed?: boolean }) =>
+      openNewSessionTile('center', options),
     refreshSessions,
     requestGateway,
     resumeStoredSession: resumeSession,
@@ -608,6 +673,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   useSessionTileDelegate({
     archiveSession,
     branchStoredSession,
+    evictSessionRuntime,
     executeSlashCommand,
     removeSession,
     requestGateway,
@@ -637,6 +703,12 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         return
       }
 
+      const dismissedRowId =
+        $messages.get().find(message => message.id === messageId)?.rowId ??
+        sessionStateByRuntimeIdRef.current
+          .get(runtimeSessionId)
+          ?.messages.find(message => message.id === messageId)?.rowId
+
       const clearErrorIn = (messages: ChatMessage[]): ChatMessage[] =>
         messages.flatMap(message => {
           if (message.id !== messageId || !message.error) {
@@ -658,8 +730,16 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         ...state,
         messages: clearErrorIn(state.messages)
       }))
+
+      // Also clear any backend-retained failed inflight snapshot (and durable
+      // `turn_error` row when rowId is known) so tab switches or reconnects do
+      // not resurrect the dismissed banner.
+      void requestGateway('session.clear_error', {
+        session_id: runtimeSessionId,
+        ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {})
+      }).catch(() => undefined)
     },
-    [activeSessionIdRef, updateSessionState]
+    [activeSessionIdRef, requestGateway, updateSessionState]
   )
 
   useRouteResume({
@@ -727,6 +807,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   useGatewayBoot({
     beforeConnectionSwitch: () => {
+      clearSessionStateCache()
       startFreshSessionDraft({ preserveRoute: true, workspaceTarget: null })
       resetOverlayReturnRoute()
       resetProjectTreeState()
@@ -739,6 +820,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onGatewayReady: g => {
       gatewayRef.current = g
     },
+    onReconnect: clearSessionStateCache,
     refreshHermesConfig,
     refreshSessions
   })

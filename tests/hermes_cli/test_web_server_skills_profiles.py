@@ -129,3 +129,68 @@ class TestProfileScopedHubActions:
             json={"identifier": "official/demo", "profile": "ghost"},
         )
         assert resp.status_code == 404
+
+
+def test_skills_profile_lock_removed_and_concurrent_requests_nonblocking(
+    isolated_profiles, monkeypatch
+):
+    """T3-P1-1: _SKILLS_PROFILE_LOCK is gone and slow model/options does not stall /api/skills or /api/config."""
+    import asyncio
+    import threading
+    import time
+
+    import httpx
+
+    import hermes_cli.inventory as inventory
+    from hermes_cli import web_server
+
+    assert not hasattr(web_server, "_SKILLS_PROFILE_LOCK")
+
+    entered_slow = threading.Event()
+    release_slow = threading.Event()
+
+    def slow_build(*_args, **_kwargs):
+        entered_slow.set()
+        assert release_slow.wait(timeout=5)
+        return {"providers": [], "current": {}}
+
+    monkeypatch.setattr(inventory, "build_model_options_payload", slow_build)
+    monkeypatch.setattr(inventory, "load_picker_context", lambda: {})
+    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+
+    async def _exercise():
+        headers = {web_server._SESSION_HEADER_NAME: web_server._SESSION_TOKEN}
+        transport = httpx.ASGITransport(app=web_server.app)
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://localhost:9119", headers=headers
+        ) as ac:
+            slow_task = asyncio.create_task(
+                ac.get("/api/model/options", params={"profile": "worker_alpha"})
+            )
+            # Wait for slow_build to enter its worker thread.
+            for _ in range(100):
+                if entered_slow.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered_slow.is_set()
+
+            t0 = time.monotonic()
+            skills_resp, cfg_resp, mcp_resp, tools_resp = await asyncio.gather(
+                ac.get("/api/skills", params={"profile": "default"}),
+                ac.get("/api/config", params={"profile": "worker_alpha"}),
+                ac.get("/api/mcp/servers", params={"profile": "worker_alpha"}),
+                ac.get("/api/tools/toolsets", params={"profile": "worker_alpha"}),
+            )
+            elapsed = time.monotonic() - t0
+            release_slow.set()
+            slow_resp = await slow_task
+            return slow_resp, skills_resp, cfg_resp, mcp_resp, tools_resp, elapsed
+
+    slow_resp, skills_resp, cfg_resp, mcp_resp, tools_resp, elapsed = asyncio.run(_exercise())
+    assert slow_resp.status_code == 200
+    assert skills_resp.status_code == 200
+    assert cfg_resp.status_code == 200
+    assert mcp_resp.status_code == 200
+    assert tools_resp.status_code == 200
+    assert elapsed < 3.0
+

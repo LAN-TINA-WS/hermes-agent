@@ -1265,6 +1265,23 @@ export const en: Translations = {
     restartGateway: 'Restart gateway',
     gatewayRestartFailed: 'Gateway restart failed.',
     updateHermes: 'Update Hermes',
+    vertexRegion: {
+      autoFailover: 'Auto region failover',
+      failoverHeading: 'Failover',
+      failoverOn: 'Auto failover',
+      failoverPinned: 'Pinned',
+      pinnedShort: 'pinned',
+      placeholder: 'Search or switch Vertex region…',
+      regionLabels: {
+        'asia-southeast1': 'Singapore',
+        eu: 'EU Multi-Region',
+        'europe-west2': 'London',
+        global: 'Global',
+        us: 'US Multi-Region'
+      },
+      regionsHeading: 'Regions',
+      title: 'Vertex Region'
+    },
     actionRunning: 'running',
     actionDone: 'done',
     actionFailed: 'failed',
@@ -2513,6 +2530,7 @@ export const en: Translations = {
       turnRunning: 'Running',
       contextUsage: 'Context usage',
       contextUsagePanel: {
+        cacheHit: 'Prompt cache',
         categories: {
           conversation: 'Conversation',
           mcp: 'MCP',
@@ -2524,10 +2542,13 @@ export const en: Translations = {
           tool_definitions: 'Tool definitions'
         },
         empty: 'No context data yet',
+        lastTurnTps: 'Last turn TPS',
         loading: 'Loading breakdown…',
+        pendingTurn: 'After next turn',
         percentFull: percent => `${percent}% Full`,
         title: 'Context Usage',
-        tokenSummary: (used, max) => `${used} / ${max} Tokens`
+        tokenSummary: (used, max) => `${used} / ${max} Tokens`,
+        vertexRegion: 'Vertex region'
       },
       session: 'Session',
       yoloOn: 'YOLO on — auto-approving dangerous commands. Shift+click toggles globally.',

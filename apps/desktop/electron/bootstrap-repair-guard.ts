@@ -119,3 +119,41 @@ export function decideBootstrapRepair(input: RepairDecisionInput): RepairDecisio
         `has exited; restarting before escalating to reinstall`
   }
 }
+
+export interface BootstrapRepairExecutionDeps {
+  incrementAttempt: () => number
+  maxSoftAttempts: number
+  getPrimaryProcess: () => { exitCode?: number | null; signalCode?: string | null } | null | undefined
+  setRepairRequested: (hardReinstall: boolean) => void
+  teardownPrimary: () => Promise<void>
+  teardownAllPool: () => Promise<void>
+  clearFailures: () => void
+  resetGate: () => void
+  log: (message: string) => void
+}
+
+export async function executeBootstrapRepair(deps: BootstrapRepairExecutionDeps): Promise<{ ok: true }> {
+  const attempt = deps.incrementAttempt()
+  const primaryProc = deps.getPrimaryProcess()
+  const primaryBackendAlive = Boolean(primaryProc && primaryProc.exitCode === null && primaryProc.signalCode === null)
+
+  const repairDecision = decideBootstrapRepair({
+    attempt,
+    maxSoftAttempts: deps.maxSoftAttempts,
+    primaryBackendAlive
+  })
+
+  deps.log(
+    `[bootstrap] repair requested by renderer; forcing reinstall + clearing latched failure ` +
+      `(attempt=${repairDecision.attempt}/${deps.maxSoftAttempts}, ` +
+      `primaryBackendAlive=${primaryBackendAlive}, ` +
+      `hardReinstall=${repairDecision.hardReinstall}): ${repairDecision.reason}`
+  )
+
+  deps.setRepairRequested(repairDecision.hardReinstall)
+  await Promise.all([deps.teardownPrimary(), deps.teardownAllPool()])
+  deps.clearFailures()
+  deps.resetGate()
+
+  return { ok: true }
+}

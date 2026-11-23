@@ -3,13 +3,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ClientSessionState } from '@/app/types'
 import { findGroupOfPane, group, split } from '@/components/pane-shell/tree/model'
 import { $layoutTree } from '@/components/pane-shell/tree/store'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { $selectedStoredSessionId } from '@/store/session'
 import type { SessionTile } from '@/store/session-states'
 import {
+  $liveSessionProfiles,
+  $sessionTiles,
   blankDraftTile,
+  clearAllSessionStates,
+  clearTileRuntimeBinding,
   focusedSessionNeedsRoute,
   markSelectionRestore,
   orderTilesByTree,
+  publishSessionState,
   selectionHomesToWorkspace
 } from '@/store/session-states'
 
@@ -225,5 +231,72 @@ describe('reopenLastClosedTile focuses the restored tab', () => {
     expect(states.$sessionTiles.get().some(t => t.storedSessionId === 'closed')).toBe(true)
     expect(findGroupOfPane(tree.$layoutTree.get()!, tilePane('closed'))?.active).toBe(tilePane('closed'))
     expect(tree.$activeTreeGroup.get()).toBe('grp-main')
+  })
+})
+
+describe('$liveSessionProfiles and clearTileRuntimeBinding (M6.1)', () => {
+  beforeEach(() => {
+    clearAllSessionStates()
+    $sessionTiles.set([])
+  })
+
+  afterEach(() => {
+    clearAllSessionStates()
+    $sessionTiles.set([])
+  })
+
+  it('tracks normalized profiles for busy or needsInput sessions even without storedSessionId and preserves stableArray identity', () => {
+    expect($liveSessionProfiles.get()).toEqual([])
+
+    publishSessionState('rt-idle', {
+      ...createClientSessionState('stored-idle', [], 'idle-prof'),
+      busy: false,
+      needsInput: false
+    })
+    expect($liveSessionProfiles.get()).toEqual([])
+
+    publishSessionState('rt-busy', {
+      ...createClientSessionState(null, [], ' work '),
+      busy: true
+    })
+    const firstSnapshot = $liveSessionProfiles.get()
+    expect(firstSnapshot).toEqual(['work'])
+
+    // Unrelated delta on same session keeps reference equality via stableArray.
+    publishSessionState('rt-busy', {
+      ...createClientSessionState(null, [{ id: 'm1', role: 'assistant', parts: [{ type: 'text', text: 'hi' }] }], 'work'),
+      busy: true
+    })
+    expect($liveSessionProfiles.get()).toBe(firstSnapshot)
+
+    publishSessionState('rt-attn', {
+      ...createClientSessionState('stored-attn', [], 'personal'),
+      busy: false,
+      needsInput: true
+    })
+    expect($liveSessionProfiles.get()).toEqual(['personal', 'work'])
+
+    clearAllSessionStates()
+    expect($liveSessionProfiles.get()).toEqual([])
+  })
+
+  it('clearTileRuntimeBinding drops runtimeId and error only for the matching runtimeId', () => {
+    $sessionTiles.set([
+      { storedSessionId: 's1', runtimeId: 'rt-1', error: 'err' },
+      { storedSessionId: 's2', runtimeId: 'rt-2' }
+    ])
+
+    clearTileRuntimeBinding('')
+    clearTileRuntimeBinding('rt-missing')
+    expect($sessionTiles.get()).toEqual([
+      { storedSessionId: 's1', runtimeId: 'rt-1', error: 'err' },
+      { storedSessionId: 's2', runtimeId: 'rt-2' }
+    ])
+
+    clearTileRuntimeBinding('rt-1')
+    expect($sessionTiles.get()).toEqual([
+      { storedSessionId: 's1' },
+      { storedSessionId: 's2', runtimeId: 'rt-2' }
+    ])
   })
 })

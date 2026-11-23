@@ -16,6 +16,58 @@ def _bump_view_many(hermes_home: str, skill_name: str, iterations: int) -> None:
         bump_view(skill_name)
 
 
+def _add_suppressed_many(hermes_home: str, worker_id: int, count: int) -> None:
+    import logging
+
+    os.environ["HERMES_HOME"] = hermes_home
+    from tools import skill_usage
+
+    warnings_seen: list[str] = []
+
+    class _CaptureWarnings(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warnings_seen.append(record.getMessage())
+
+    handler = _CaptureWarnings()
+    skill_usage.logger.addHandler(handler)
+    try:
+        for idx in range(count):
+            skill_usage.add_suppressed_name(f"w{worker_id}-s{idx}")
+            if idx % 5 == 0:
+                skill_usage.read_suppressed_names()
+    finally:
+        skill_usage.logger.removeHandler(handler)
+
+    if warnings_seen:
+        raise AssertionError(f"Unexpected warnings in worker {worker_id}: {warnings_seen}")
+
+
+def _remove_suppressed_many(hermes_home: str, names: list[str]) -> None:
+    import logging
+
+    os.environ["HERMES_HOME"] = hermes_home
+    from tools import skill_usage
+
+    warnings_seen: list[str] = []
+
+    class _CaptureWarnings(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.levelno >= logging.WARNING:
+                warnings_seen.append(record.getMessage())
+
+    handler = _CaptureWarnings()
+    skill_usage.logger.addHandler(handler)
+    try:
+        for name in names:
+            skill_usage.remove_suppressed_name(name)
+    finally:
+        skill_usage.logger.removeHandler(handler)
+
+    if warnings_seen:
+        raise AssertionError(f"Unexpected warnings during remove: {warnings_seen}")
+
+
 @pytest.fixture
 def skills_home(tmp_path, monkeypatch):
     """Isolated HERMES_HOME with a clean skills/ dir for each test.
@@ -553,3 +605,208 @@ def test_adopt_rejects_empty_name(skills_home):
     from tools.skill_usage import adopt_skill
 
     assert adopt_skill("")[0] is False
+
+
+# ---------------------------------------------------------------------------
+# T2-P0-7 & T2-P1-5: Checked readers + atomic_replace routing
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{ broken json",
+        b"[1, 2, 3]",
+        b"\xff\xfe invalid utf-8 \x80",
+    ],
+)
+def test_mutate_aborts_and_preserves_usage_file_on_corrupt_or_binary_contents(
+    skills_home, payload
+):
+    from tools.skill_usage import (
+        _usage_file,
+        bump_view,
+        mark_agent_created,
+        seed_record_if_missing,
+        set_pinned,
+        forget,
+    )
+
+    usage_path = _usage_file()
+    usage_path.parent.mkdir(parents=True, exist_ok=True)
+    usage_path.write_bytes(payload)
+
+    _write_skill(skills_home / "skills", "existing-skill")
+    assert bump_view("existing-skill") is None
+    set_pinned("existing-skill", True)
+    mark_agent_created("existing-skill")
+    seed_record_if_missing("existing-skill")
+    forget("existing-skill")
+
+    assert usage_path.read_bytes() == payload
+
+
+def test_mutate_and_seed_and_forget_abort_on_permission_error_read(
+    skills_home, monkeypatch
+):
+    from tools import skill_usage
+
+    skill_usage.save_usage({"keep-me": {"use_count": 7, "state": "active"}})
+    usage_path = skill_usage._usage_file()
+    original_bytes = usage_path.read_bytes()
+
+    real_read_text = Path.read_text
+
+    def fail_usage_read(self, *args, **kwargs):
+        if self == usage_path:
+            raise PermissionError("transient sharing violation")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_usage_read)
+
+    _write_skill(skills_home / "skills", "keep-me")
+    assert skill_usage.bump_view("keep-me") is None
+    skill_usage.seed_record_if_missing("keep-me")
+    skill_usage.forget("keep-me")
+
+    assert usage_path.read_bytes() == original_bytes
+
+
+def test_mutate_initializes_usage_file_when_missing(skills_home):
+    from tools.skill_usage import _usage_file, bump_view, load_usage
+
+    assert not _usage_file().exists()
+    bump_view("brand-new")
+    assert _usage_file().exists()
+    assert load_usage()["brand-new"]["view_count"] == 1
+
+
+def test_save_usage_and_suppressed_names_use_atomic_replace_with_retry(
+    skills_home, monkeypatch
+):
+    from tools import skill_usage
+
+    replace_calls = []
+    real_atomic_replace = skill_usage.atomic_replace
+
+    def spying_atomic_replace(tmp, dst):
+        replace_calls.append((Path(tmp), Path(dst)))
+        return real_atomic_replace(tmp, dst)
+
+    monkeypatch.setattr(skill_usage, "atomic_replace", spying_atomic_replace)
+
+    assert skill_usage.save_usage({"skill-a": {"use_count": 1}}) is True
+    skill_usage.add_suppressed_name("suppressed-skill")
+
+    assert any(dst == skill_usage._usage_file() for _, dst in replace_calls)
+    assert any(dst == skill_usage._suppressed_file() for _, dst in replace_calls)
+
+
+def test_suppressed_names_rmw_aborts_on_unreadable_file(skills_home, monkeypatch):
+    from tools import skill_usage
+
+    sup_path = skill_usage._suppressed_file()
+    sup_path.write_text("alpha\nbeta\n", encoding="utf-8")
+    original = sup_path.read_bytes()
+
+    real_read_text = Path.read_text
+
+    def fail_sup_read(self, *args, **kwargs):
+        if self == sup_path:
+            raise PermissionError("locked")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_sup_read)
+
+    skill_usage.add_suppressed_name("gamma")
+    skill_usage.remove_suppressed_name("alpha")
+
+    assert sup_path.read_bytes() == original
+
+
+def test_concurrent_suppressed_names_preserves_all_updates(skills_home):
+    from tools.skill_usage import read_suppressed_names
+
+    process_count = 6
+    per_worker = 20
+    ctx = mp.get_context("spawn")
+
+    add_procs = [
+        ctx.Process(
+            target=_add_suppressed_many,
+            args=(str(skills_home), wid, per_worker),
+        )
+        for wid in range(process_count)
+    ]
+    for proc in add_procs:
+        proc.start()
+    for proc in add_procs:
+        proc.join(timeout=30)
+    for proc in add_procs:
+        assert proc.exitcode == 0
+
+    expected_all = {
+        f"w{wid}-s{idx}"
+        for wid in range(process_count)
+        for idx in range(per_worker)
+    }
+    assert read_suppressed_names() == expected_all
+
+    # Concurrent remove_suppressed_name across 6 processes (remove half per worker)
+    remove_procs = [
+        ctx.Process(
+            target=_remove_suppressed_many,
+            args=(str(skills_home), [f"w{wid}-s{idx}" for idx in range(per_worker // 2)]),
+        )
+        for wid in range(process_count)
+    ]
+    for proc in remove_procs:
+        proc.start()
+    for proc in remove_procs:
+        proc.join(timeout=30)
+    for proc in remove_procs:
+        assert proc.exitcode == 0
+
+    expected_remaining = {
+        f"w{wid}-s{idx}"
+        for wid in range(process_count)
+        for idx in range(per_worker // 2, per_worker)
+    }
+    assert read_suppressed_names() == expected_remaining
+
+
+def test_curator_backup_excludes_suppressed_lock(skills_home):
+    import importlib
+    import tarfile
+
+    import agent.curator_backup as curator_backup
+    from tools import skill_usage
+
+    importlib.reload(curator_backup)
+    assert ".curator_suppressed.lock" in curator_backup._EXCLUDE_TOP_LEVEL
+
+    skills_dir = skills_home / "skills"
+    _write_skill(skills_dir, "kept-skill")
+    skill_usage.add_suppressed_name("pruned-builtin")
+
+    lock_file = skills_dir / ".curator_suppressed.lock"
+    assert lock_file.exists()
+
+    # Hold the OS lock on .curator_suppressed.lock while snapshotting and rolling back
+    with skill_usage._suppressed_file_lock():
+        snap = curator_backup.snapshot_skills(
+            reason="suppressed-lock-held",
+            force=True,
+        )
+        assert snap is not None
+        with tarfile.open(snap / "skills.tar.gz", "r:gz") as tf:
+            names = set(tf.getnames())
+        assert ".curator_suppressed" in names
+        assert ".curator_suppressed.lock" not in names
+
+        (skills_dir / "kept-skill" / "SKILL.md").write_text("mutated", encoding="utf-8")
+        ok, _msg, _restored = curator_backup.rollback(backup_id=snap.name)
+        assert ok is True
+        assert lock_file.exists()
+        assert "name: kept-skill" in (skills_dir / "kept-skill" / "SKILL.md").read_text(
+            encoding="utf-8"
+        )

@@ -9,6 +9,8 @@ type ToolDisclosureStates = Record<string, boolean>
 const TOOL_VIEW_TECHNICAL_STORAGE_KEY = 'hermes.desktop.toolView.technical'
 const TOOL_DISCLOSURE_STORAGE_KEY = 'hermes.desktop.toolDisclosure.v1'
 const MAX_DISCLOSURE_STATES = 240
+const MAX_DISCLOSURE_ATOMS = 300
+const MAX_ANY_DISCLOSURE_ATOMS = 150
 
 export const $toolViewMode = atom<ToolViewMode>(
   storedBoolean(TOOL_VIEW_TECHNICAL_STORAGE_KEY, false) ? 'technical' : 'product'
@@ -20,6 +22,32 @@ const anyDisclosureOpenCache = new Map<string, ReadableAtom<boolean>>()
 $toolViewMode.subscribe(mode => persistBoolean(TOOL_VIEW_TECHNICAL_STORAGE_KEY, mode === 'technical'))
 $toolDisclosureStates.subscribe(persistToolDisclosureStates)
 
+function evictIdleAtoms<T>(cache: Map<string, ReadableAtom<T>>, maxEntries: number): void {
+  if (cache.size <= maxEntries) {
+    return
+  }
+
+  for (const [key, entry] of cache) {
+    if (cache.size <= maxEntries) {
+      break
+    }
+
+    if ((entry as { lc?: number }).lc === 0) {
+      cache.delete(key)
+    }
+  }
+
+  while (cache.size > maxEntries) {
+    const oldest = cache.keys().next().value
+
+    if (oldest === undefined) {
+      break
+    }
+
+    cache.delete(oldest)
+  }
+}
+
 export function setToolViewMode(mode: ToolViewMode) {
   $toolViewMode.set(mode)
 }
@@ -27,10 +55,16 @@ export function setToolViewMode(mode: ToolViewMode) {
 export function $toolDisclosureOpen(id: string): ReadableAtom<boolean | undefined> {
   let cached = disclosureOpenCache.get(id)
 
-  if (!cached) {
-    cached = computed($toolDisclosureStates, states => states[id])
+  if (cached) {
+    disclosureOpenCache.delete(id)
     disclosureOpenCache.set(id, cached)
+
+    return cached
   }
+
+  cached = computed($toolDisclosureStates, states => states[id])
+  disclosureOpenCache.set(id, cached)
+  evictIdleAtoms(disclosureOpenCache, MAX_DISCLOSURE_ATOMS)
 
   return cached
 }
@@ -45,10 +79,16 @@ export function $anyToolDisclosureOpen(ids: readonly string[]): ReadableAtom<boo
   const key = ids.join('|')
   let cached = anyDisclosureOpenCache.get(key)
 
-  if (!cached) {
-    cached = computed($toolDisclosureStates, states => ids.some(id => Boolean(states[id])))
+  if (cached) {
+    anyDisclosureOpenCache.delete(key)
     anyDisclosureOpenCache.set(key, cached)
+
+    return cached
   }
+
+  cached = computed($toolDisclosureStates, states => ids.some(id => Boolean(states[id])))
+  anyDisclosureOpenCache.set(key, cached)
+  evictIdleAtoms(anyDisclosureOpenCache, MAX_ANY_DISCLOSURE_ATOMS)
 
   return cached
 }
@@ -106,5 +146,17 @@ export function setToolDisclosureOpen(id: string, open: boolean) {
     return
   }
 
-  $toolDisclosureStates.set({ ...current, [id]: open })
+  const next: ToolDisclosureStates = { ...current }
+  delete next[id]
+  next[id] = open
+
+  const keys = Object.keys(next)
+
+  if (keys.length > MAX_DISCLOSURE_STATES) {
+    for (const staleKey of keys.slice(0, keys.length - MAX_DISCLOSURE_STATES)) {
+      delete next[staleKey]
+    }
+  }
+
+  $toolDisclosureStates.set(next)
 }

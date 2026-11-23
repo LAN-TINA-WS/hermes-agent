@@ -26,14 +26,43 @@ interface Props {
 
 export class MessageRenderBoundary extends Component<Props, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
+  private recoveryTimer: ReturnType<typeof setTimeout> | null = null
+  private recoveryRetries = 0
 
   static getDerivedStateFromError(error: Error) {
     return { error }
   }
 
+  componentDidCatch(error: Error) {
+    // If a transient out-of-bounds lookup threw on the SAME commit where
+    // `resetKey` already settled to the target session, `componentDidUpdate`
+    // will never observe `prev.resetKey !== this.props.resetKey`. Schedule a
+    // bounded one-shot retry so the turn recovers instead of staying blank.
+    if (isTransientLookupError(error) && this.recoveryRetries < 2) {
+      this.recoveryRetries += 1
+      if (this.recoveryTimer !== null) {
+        clearTimeout(this.recoveryTimer)
+      }
+      this.recoveryTimer = setTimeout(() => {
+        this.recoveryTimer = null
+        this.setState({ error: null })
+      }, 0)
+    }
+  }
+
   componentDidUpdate(prev: Props) {
-    if (this.state.error && prev.resetKey !== this.props.resetKey) {
-      this.setState({ error: null })
+    if (prev.resetKey !== this.props.resetKey) {
+      this.recoveryRetries = 0
+      if (this.state.error) {
+        this.setState({ error: null })
+      }
+    }
+  }
+
+  componentWillUnmount() {
+    if (this.recoveryTimer !== null) {
+      clearTimeout(this.recoveryTimer)
+      this.recoveryTimer = null
     }
   }
 

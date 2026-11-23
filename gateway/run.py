@@ -678,6 +678,8 @@ def _prepare_gateway_status_message(platform: Any, event_type: str, message: str
         return None
     if _gateway_surface_passes_raw_text(platform):
         return text
+    if event_type == "wait":
+        return None
 
     text = _redact_gateway_user_facing_secrets(text)
     if _TELEGRAM_NOISY_STATUS_RE.search(text):
@@ -18751,21 +18753,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
         max_turns = self._goal_max_turns_from_config()
 
-        mgr = GoalManager(session_id=sid, default_max_turns=max_turns)
-        if not mgr.is_active():
+        def _evaluate_goal_sync():
+            mgr = GoalManager(session_id=sid, default_max_turns=max_turns)
+            if not mgr.is_active():
+                return None
+
+            try:
+                from hermes_cli.goals import gather_background_processes as _gather_bg
+                _bg_procs = _gather_bg()
+            except Exception:
+                _bg_procs = None
+
+            return mgr.evaluate_after_turn(
+                final_response or "",
+                user_initiated=True,
+                background_processes=_bg_procs,
+            )
+
+        decision = await asyncio.to_thread(_evaluate_goal_sync)
+        if decision is None:
             return
-
-        try:
-            from hermes_cli.goals import gather_background_processes as _gather_bg
-            _bg_procs = _gather_bg()
-        except Exception:
-            _bg_procs = None
-
-        decision = mgr.evaluate_after_turn(
-            final_response or "",
-            user_initiated=True,
-            background_processes=_bg_procs,
-        )
         msg = decision.get("message") or ""
 
         # Defer the status line until after the adapter has delivered the

@@ -20,15 +20,17 @@ import {
 } from '@/store/composer'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { requestDesktopOnboarding } from '@/store/onboarding'
+import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
   $sessions,
   resolveComposerSessionKey,
+  setActiveSessionId,
   setAwaitingResponse,
   setBusy,
   setMessages,
   touchSessionActivity
 } from '@/store/session'
-import { $sessionStates } from '@/store/session-states'
+import { $sessionStates, dropSessionState } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../../types'
 import { sessionContextDrift } from '../session-context-drift'
@@ -53,6 +55,7 @@ interface SubmitPromptDeps {
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
   createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
+  evictSessionRuntime?: (runtimeId: string) => void
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
@@ -67,13 +70,15 @@ interface SubmitPromptDeps {
   updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
+    storedSessionId?: string | null,
+    profile?: string | null
   ) => ClientSessionState
   /** Composer-scope seams: the main chat runs on the module-level globals
    *  (defaults); a session tile injects its own so a tile submit never writes
    *  the primary view's $busy/$messages or clears the main attachment chips. */
   scope?: {
     clearAttachments: () => void
+    onRuntimeRecovered?: (newRuntimeId: string, storedSessionId: string | null) => void
     readAttachments: () => ComposerAttachment[]
     setAwaitingResponse: (awaiting: boolean) => void
     setBusy: (busy: boolean) => void
@@ -85,6 +90,7 @@ interface SubmitPromptDeps {
 // useCallback below on every render.
 const MAIN_SUBMIT_SCOPE: NonNullable<SubmitPromptDeps['scope']> = {
   clearAttachments: clearComposerAttachments,
+  onRuntimeRecovered: newId => setActiveSessionId(newId),
   readAttachments: () => $composerAttachments.get(),
   setAwaitingResponse,
   setBusy,
@@ -98,6 +104,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     busyRef,
     copy,
     createBackendSessionForSend,
+    evictSessionRuntime,
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
@@ -333,9 +340,15 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         }
       }
 
+      let resolvedTargetProfile: string | undefined
+
       // Idempotent optimistic insert — re-running with the resolved sessionId
       // after createBackendSessionForSend just overwrites with the same id.
-      const seedOptimistic = (sid: string) => {
+      const seedOptimistic = (sid: string, profile?: string) => {
+        if (profile) {
+          resolvedTargetProfile = profile
+        }
+
         // Recents jump on send — not stream start, not turn resolve.
         const activity = bubbleText.trim() ? { preview: bubbleText.trim() } : undefined
         touchSessionActivity(sid, activity)
@@ -365,7 +378,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // (what made drained-after-interrupt sends go silent).
             interrupted: false
           }),
-          targetStoredSessionId
+          targetStoredSessionId,
+          profile ?? resolvedTargetProfile
         )
       }
 
@@ -378,7 +392,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             ...state,
             messages: state.messages.map(message => (message.id === optimisticId ? buildUserMessage() : message))
           }),
-          targetStoredSessionId
+          targetStoredSessionId,
+          resolvedTargetProfile
         )
 
       const dropOptimistic = (sid: null | string) => {
@@ -399,7 +414,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             awaitingResponse: false,
             pendingBranchGroup: null
           }),
-          targetStoredSessionId
+          targetStoredSessionId,
+          resolvedTargetProfile
         )
       }
 
@@ -480,6 +496,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           // Re-register on the session's OWNING profile — resuming on whichever
           // profile is live would fork the conversation into the wrong DB (#67603).
           const resumeProfile = await resolveSessionProfile(targetStoredSessionId)
+          resolvedTargetProfile = normalizeProfileKey(resumeProfile ?? $activeGatewayProfile.get())
 
           const resumed = await requestGateway<{ session_id: string }>('session.resume', {
             session_id: targetStoredSessionId,
@@ -501,6 +518,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
             if (targetIsCurrentView()) {
               activeSessionIdRef.current = sessionId
+              scope.onRuntimeRecovered?.(sessionId, targetStoredSessionId)
             }
           }
         } catch {
@@ -524,7 +542,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           return abortForSessionSwitch(null)
         }
 
-        seedOptimistic(sessionId)
+        seedOptimistic(sessionId, resolvedTargetProfile)
       }
 
       if (!sessionId) {
@@ -618,11 +636,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // On sleep/wake the gateway's in-memory session may have been cleared
         // while the desktop app still holds the old session ID. Detect this,
         // resume the stored session to re-register it, and retry once.
+        const initialSessionId = sessionId
         let submitErr: unknown = null
 
         try {
           await withSessionBusyRetry(() =>
-            requestGateway('prompt.submit', submitParams(sessionId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+            requestGateway('prompt.submit', submitParams(initialSessionId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
           )
         } catch (firstErr) {
           const recoverStoredSessionId = targetStoredSessionId ?? selectedStoredSessionIdRef.current
@@ -653,8 +672,45 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             const recoveredId = resumed?.session_id
 
             if (recoveredId) {
+              const previousSessionId = sessionId
+
+              if (recoveredId !== previousSessionId) {
+                const previousState = $sessionStates.get()[previousSessionId]
+                const recoveredProfile = resumeProfile
+                  ? normalizeProfileKey(resumeProfile)
+                  : (previousState?.profile ?? resolvedTargetProfile)
+
+                if (previousState) {
+                  updateSessionState(
+                    recoveredId,
+                    state => ({
+                      ...previousState,
+                      storedSessionId: recoverStoredSessionId ?? previousState.storedSessionId ?? state.storedSessionId,
+                      busy: true,
+                      awaitingResponse: true,
+                      interrupted: false
+                    }),
+                    recoverStoredSessionId,
+                    recoveredProfile
+                  )
+                }
+
+                if (!previousState || !previousState.messages.some(m => m.id === optimisticId)) {
+                  seedOptimistic(recoveredId, recoveredProfile)
+                }
+
+                evictSessionRuntime?.(previousSessionId)
+
+                if (!evictSessionRuntime) {
+                  dropSessionState(previousSessionId)
+                }
+              }
+
+              sessionId = recoveredId
+
               if (targetIsCurrentView()) {
                 activeSessionIdRef.current = recoveredId
+                scope.onRuntimeRecovered?.(recoveredId, recoverStoredSessionId)
               }
 
               await withSessionBusyRetry(() =>
@@ -682,14 +738,31 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         return true
       } catch (err) {
-        releaseBusy()
-
         // A queued drain that raced a not-yet-settled turn gets a transient
-        // "session busy" (4009). Don't surface an error bubble/toast — the entry
-        // stays queued and the composer's bounded auto-drain retries when idle.
+        // "session busy" (4009). Drop only this attempt's optimistic user bubble
+        // without clearing live busy state, and release only the submit lock so
+        // the composer's bounded auto-drain retries cleanly.
         if (options?.fromQueue && isSessionBusyError(err)) {
+          releaseSubmitLock()
+
+          if (sessionId) {
+            updateSessionState(
+              sessionId,
+              state => ({
+                ...state,
+                messages: state.messages.filter(m => m.id !== optimisticId)
+              }),
+              targetStoredSessionId,
+              resolvedTargetProfile
+            )
+          } else if (targetIsCurrentView()) {
+            scope.setMessages(current => current.filter(m => m.id !== optimisticId))
+          }
+
           return false
         }
+
+        releaseBusy()
 
         const message = inlineErrorMessage(err, copy.promptFailed)
 
@@ -712,7 +785,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             pendingBranchGroup: null,
             sawAssistantPayload: true
           }),
-          targetStoredSessionId
+          targetStoredSessionId,
+          resolvedTargetProfile
         )
 
         if (targetIsCurrentView() && isProviderSetupError(err)) {

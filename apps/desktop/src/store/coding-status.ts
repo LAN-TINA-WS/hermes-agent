@@ -2,6 +2,7 @@ import { atom, computed, type ReadableAtom } from 'nanostores'
 
 import type { HermesGitWorktree, HermesRepoStatus } from '@/global'
 import { desktopGit } from '@/lib/desktop-git'
+import { normalizePathKey } from '@/lib/path-url'
 
 import {
   $projectScope,
@@ -141,7 +142,7 @@ export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, c
 
   for (const file of status.files) {
     const kind: RepoChangeKind = file.conflicted ? 'conflicted' : file.untracked ? 'added' : 'modified'
-    map.set(`${root}/${file.path}`, kind)
+    map.set(normalizePathKey(`${root}/${file.path}`), kind)
   }
 
   return map
@@ -152,7 +153,9 @@ export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, c
  * a fresh repo-status map only re-renders that row when its own kind changed.
  */
 export function repoChangeKindForPath(path: string): ReadableAtom<RepoChangeKind | undefined> {
-  return computed($repoChangeByPath, changes => changes.get(path))
+  const key = normalizePathKey(path)
+
+  return computed($repoChangeByPath, changes => changes.get(key))
 }
 
 // Cwds whose rails are on screen right now (refcounted — two tiles in one

@@ -37,3 +37,26 @@ class TestResolveEntryApiKey:
         # secret scope installed, resolution still reads os.environ.
         monkeypatch.setenv("FB_KEY", "env-key")
         assert resolve_entry_api_key({"key_env": "FB_KEY"}) == "env-key"
+
+
+class TestAutoModelFallbackFlag:
+    def test_auto_model_fallback_defaults_to_enabled(self):
+        from hermes_cli.fallback_config import get_fallback_chain, is_auto_model_fallback_enabled
+
+        cfg = {
+            "fallback_providers": [{"provider": "deepseek", "model": "deepseek-flash"}],
+        }
+        assert is_auto_model_fallback_enabled(cfg) is True
+        assert get_fallback_chain(cfg) == [{"provider": "deepseek", "model": "deepseek-flash"}]
+
+    def test_auto_model_fallback_disabled_suppresses_chain(self):
+        from hermes_cli.fallback_config import get_fallback_chain, is_auto_model_fallback_enabled
+
+        for raw in (False, "false", "0", "off", "no"):
+            cfg = {
+                "agent": {"auto_model_fallback": raw},
+                "fallback_providers": [{"provider": "deepseek", "model": "deepseek-flash"}],
+                "fallback_model": {"provider": "yeta", "model": "deepseek-v4"},
+            }
+            assert is_auto_model_fallback_enabled(cfg) is False
+            assert get_fallback_chain(cfg) == []

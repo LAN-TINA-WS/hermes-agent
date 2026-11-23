@@ -391,10 +391,15 @@ export function SidebarSessionsSection({
       />
     ))
   } else if (flatVirtualized) {
+    const virtualClassName = contentClassName
+      ?.split(/\s+/)
+      .filter(token => token && !/^(?:compact:|overflow-)/.test(token))
+      .join(' ')
+
     const virtual = (
       <VirtualSessionList
         activeSessionId={activeSessionId}
-        className={contentClassName}
+        className={virtualClassName}
         onArchiveSession={onArchiveSession}
         onBranchSession={onBranchSession}
         onDeleteSession={onDeleteSession}

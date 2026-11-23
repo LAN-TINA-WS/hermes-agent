@@ -74,12 +74,15 @@ export function useLiveCompletionAdapter(options: {
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     // Invalidate by forgetting which query the held items answer, so the next
-    // search() re-fetches. The items themselves stay until the new answer
-    // lands — an open popover must not blink empty on a background refresh.
-    // On mount this is already the state, so the first run is a no-op.
+    // search() re-fetches. Also bump tokenRef so any in-flight fetch from the
+    // previous fetcher/epoch (e.g. previous cwd or sessionId) is ignored when
+    // it settles. The items themselves stay until the new answer lands — an open
+    // popover must not blink empty on a background refresh.
+    cancelTimer()
+    tokenRef.current += 1
     pendingQueryRef.current = null
     setState(current => (current.query === EMPTY_QUERY ? current : { ...current, query: EMPTY_QUERY }))
-  }, [epoch])
+  }, [cancelTimer, epoch, fetcher])
 
   const scheduleFetch = useCallback(
     (query: string) => {

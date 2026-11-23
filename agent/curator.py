@@ -21,6 +21,7 @@ Strict invariants:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -30,9 +31,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, NamedTuple, Optional, Set
 
+from agent.thread_scoped_output import thread_scoped_silence
 from hermes_constants import get_hermes_home
 from tools import skill_usage
 from utils import atomic_json_write
+
+msvcrt = None
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - platform-specific fallback
+    fcntl = None
+    try:
+        import msvcrt
+    except ImportError:
+        pass
 
 logger = logging.getLogger(__name__)
 
@@ -84,6 +96,134 @@ DEFAULT_CONSOLIDATE = False
 
 def _state_file() -> Path:
     return get_hermes_home() / "skills" / ".curator_state"
+
+
+def _curator_lock_file() -> Path:
+    return get_hermes_home() / "skills" / ".curator.lock"
+
+
+_CURATOR_IN_PROCESS_LOCKS_GUARD = threading.Lock()
+_CURATOR_IN_PROCESS_LOCKS: Dict[str, threading.Lock] = {}
+
+
+def _is_curator_lock_contention(exc: OSError) -> bool:
+    if isinstance(exc, (BlockingIOError, PermissionError)):
+        return True
+    if exc.errno in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EWOULDBLOCK,
+        errno.EDEADLK,
+    ):
+        return True
+    if getattr(exc, "winerror", None) in (32, 33):
+        return True
+    return False
+
+
+class _CuratorLockHandle:
+    """Idempotent lock handle guarding a single curator run across threads/processes."""
+
+    def __init__(
+        self,
+        thread_lock: threading.Lock,
+        fd: Optional[Any] = None,
+        backend: Optional[str] = None,
+    ) -> None:
+        self._thread_lock: Optional[threading.Lock] = thread_lock
+        self._fd = fd
+        self._backend = backend
+        self._release_guard = threading.Lock()
+        self._released = False
+
+    def release(self) -> None:
+        with self._release_guard:
+            if self._released:
+                return
+            self._released = True
+            fd = self._fd
+            backend = self._backend
+            thread_lock = self._thread_lock
+            self._fd = None
+            self._backend = None
+            self._thread_lock = None
+
+        if fd is not None:
+            try:
+                if backend == "fcntl" and fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                elif backend == "msvcrt" and msvcrt is not None:
+                    fd.seek(0)
+                    msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+            except (OSError, IOError):
+                pass
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+        if thread_lock is not None:
+            try:
+                thread_lock.release()
+            except RuntimeError:
+                pass
+
+
+def _try_acquire_curator_lock() -> Optional[_CuratorLockHandle]:
+    """Acquire non-blocking in-process + cross-process curator lock, or None."""
+    lock_path = _curator_lock_file()
+    try:
+        resolved_key = str(lock_path.resolve())
+    except OSError:
+        resolved_key = str(lock_path)
+
+    with _CURATOR_IN_PROCESS_LOCKS_GUARD:
+        thread_lock = _CURATOR_IN_PROCESS_LOCKS.get(resolved_key)
+        if thread_lock is None:
+            thread_lock = threading.Lock()
+            _CURATOR_IN_PROCESS_LOCKS[resolved_key] = thread_lock
+
+    if not thread_lock.acquire(blocking=False):
+        return None
+
+    if fcntl is None and msvcrt is None:
+        return _CuratorLockHandle(thread_lock)
+
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = open(lock_path, "a+b")
+    except OSError as exc:
+        logger.debug("Curator lock open failed (%s); using in-process lock only", exc)
+        return _CuratorLockHandle(thread_lock)
+
+    try:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return _CuratorLockHandle(thread_lock, fd=fd, backend="fcntl")
+        fd.seek(0, os.SEEK_END)
+        if fd.tell() == 0:
+            fd.write(b" ")
+            fd.flush()
+        fd.seek(0)
+        msvcrt.locking(fd.fileno(), msvcrt.LK_NBLCK, 1)
+        return _CuratorLockHandle(thread_lock, fd=fd, backend="msvcrt")
+    except OSError as exc:
+        try:
+            fd.close()
+        except OSError:
+            pass
+        if _is_curator_lock_contention(exc):
+            thread_lock.release()
+            return None
+        logger.debug("Curator OS lock failed (%s); using in-process lock only", exc)
+        return _CuratorLockHandle(thread_lock)
+    except BaseException:
+        try:
+            fd.close()
+        except OSError:
+            pass
+        thread_lock.release()
+        raise
 
 
 def _default_state() -> Dict[str, Any]:
@@ -1101,6 +1241,7 @@ def _write_run_report(
     before_names: Set[str],
     after_report: List[Dict[str, Any]],
     llm_meta: Dict[str, Any],
+    dry_run: bool = False,
 ) -> Optional[Path]:
     """Write run.json + REPORT.md under logs/curator/{YYYYMMDD-HHMMSS}/.
 
@@ -1196,30 +1337,41 @@ def _write_run_report(
     # consolidation passes. Best-effort: never let a cron-module issue
     # break the curator.
     cron_rewrites: Dict[str, Any] = {"rewrites": [], "jobs_updated": 0, "jobs_scanned": 0}
-    try:
-        consolidated_map = {
-            e["name"]: e["into"]
-            for e in consolidated
-            if isinstance(e, dict) and e.get("name") and e.get("into")
-        }
-        pruned_names = [
-            e["name"] for e in pruned
-            if isinstance(e, dict) and e.get("name")
-        ]
-        if consolidated_map or pruned_names:
-            from cron.jobs import rewrite_skill_refs as _rewrite_cron_refs
-            cron_rewrites = _rewrite_cron_refs(
-                consolidated=consolidated_map,
-                pruned=pruned_names,
-            )
-    except Exception as e:
-        logger.debug("Curator cron skill rewrite failed: %s", e, exc_info=True)
-        cron_rewrites = {
-            "rewrites": [],
-            "jobs_updated": 0,
-            "jobs_scanned": 0,
-            "error": str(e),
-        }
+    if not dry_run:
+        try:
+            consolidated_map = {
+                e["name"]: e["into"]
+                for e in consolidated
+                if isinstance(e, dict) and e.get("name") and e.get("into")
+            }
+            pruned_names = [
+                e["name"] for e in pruned
+                if isinstance(e, dict) and e.get("name")
+            ]
+            if consolidated_map or pruned_names:
+                from cron.jobs import rewrite_skill_refs as _rewrite_cron_refs
+                cron_rewrites = _rewrite_cron_refs(
+                    consolidated=consolidated_map,
+                    pruned=pruned_names,
+                )
+        except Exception as e:
+            logger.debug("Curator cron skill rewrite failed: %s", e, exc_info=True)
+            cron_rewrites = {
+                "rewrites": [],
+                "jobs_updated": 0,
+                "jobs_scanned": 0,
+                "error": str(e),
+            }
+
+    serialized_tool_calls: List[Dict[str, Any]] = []
+    for tc in llm_meta.get("tool_calls", []) or []:
+        if not isinstance(tc, dict):
+            continue
+        tc_copy = dict(tc)
+        args_val = tc_copy.get("arguments")
+        if isinstance(args_val, str) and len(args_val) > 400:
+            tc_copy["arguments"] = args_val[:400] + "…"
+        serialized_tool_calls.append(tc_copy)
 
     payload = {
         "started_at": started_at.isoformat(),
@@ -1250,7 +1402,7 @@ def _write_run_report(
         "llm_final": llm_meta.get("final", ""),
         "llm_summary": llm_meta.get("summary", ""),
         "llm_error": llm_meta.get("error"),
-        "tool_calls": llm_meta.get("tool_calls", []),
+        "tool_calls": serialized_tool_calls,
     }
 
     # run.json — machine-readable, full fidelity
@@ -1498,6 +1650,7 @@ def run_curator_review(
     synchronous: bool = False,
     dry_run: bool = False,
     consolidate: Optional[bool] = None,
+    _lock_handle: Optional[_CuratorLockHandle] = None,
 ) -> Dict[str, Any]:
     """Execute a single curator review pass.
 
@@ -1527,234 +1680,266 @@ def run_curator_review(
     *consolidate*: when consolidation is off, the preview only reports the
     deterministic prune candidates.
     """
-    if consolidate is None:
-        consolidate = get_consolidate()
-    start = datetime.now(timezone.utc)
-    if dry_run:
-        # Count candidates without mutating state.
-        try:
-            report = skill_usage.curated_report()
-            counts = {
-                "checked": len(report),
-                "marked_stale": 0,
-                "archived": 0,
-                "reactivated": 0,
-            }
-        except Exception:
-            counts = {"checked": 0, "marked_stale": 0, "archived": 0, "reactivated": 0}
-    else:
-        # Pre-mutation snapshot — best-effort, never blocks the run. A
-        # failed snapshot logs at debug and continues (the alternative is
-        # that a transient disk issue silently disables curator forever,
-        # which is worse). Users who want to require snapshots can disable
-        # curator entirely until they can fix disk space.
-        try:
-            from agent import curator_backup
-            snap = curator_backup.snapshot_skills(reason="pre-curator-run")
-            if snap is not None and on_summary:
-                try:
-                    on_summary(f"curator: snapshot created ({snap.name})")
-                except Exception:
-                    pass
-        except Exception as e:
-            logger.debug("Curator pre-run snapshot failed: %s", e, exc_info=True)
-        counts = apply_automatic_transitions(now=start)
-
-    auto_summary_parts = []
-    if counts["marked_stale"]:
-        auto_summary_parts.append(f"{counts['marked_stale']} marked stale")
-    if counts["archived"]:
-        auto_summary_parts.append(f"{counts['archived']} archived")
-    if counts["reactivated"]:
-        auto_summary_parts.append(f"{counts['reactivated']} reactivated")
-    auto_summary = ", ".join(auto_summary_parts) if auto_summary_parts else "no changes"
-
-    # Persist state before the LLM pass so a crash mid-review still records
-    # the run and doesn't immediately re-trigger. In dry-run we do NOT bump
-    # last_run_at or run_count — a preview shouldn't push the next scheduled
-    # real pass out. We still record a summary so `hermes curator status`
-    # shows that a preview ran.
-    state = load_state()
-    if not dry_run:
-        state["last_run_at"] = start.isoformat()
-        state["run_count"] = int(state.get("run_count", 0)) + 1
-    prefix = "dry-run auto: " if dry_run else "auto: "
-    state["last_run_summary"] = f"{prefix}{auto_summary}"
-    save_state(state)
-
-    def _llm_pass():
-        nonlocal auto_summary
-        # Snapshot skill state BEFORE the LLM pass so the report can diff.
-        try:
-            before_report = skill_usage.curated_report()
-        except Exception:
-            before_report = []
-        before_names = {r.get("name") for r in before_report if isinstance(r, dict)}
-
-        # Consolidation gate. When off (the default), the curator does ONLY the
-        # deterministic inactivity prune above — no forked aux-model review, no
-        # umbrella-building, no aux-model cost. Record the run, write a report
-        # reflecting the prune-only outcome, and return without spawning a fork.
-        if not consolidate:
-            final_summary = (
-                f"{prefix}{auto_summary}; llm: skipped (consolidation off)"
-            )
-            llm_meta = {
-                "final": "",
-                "summary": "skipped (consolidation off)",
-                "model": "",
-                "provider": "",
-                "tool_calls": [],
-                "error": None,
-            }
-            elapsed = (datetime.now(timezone.utc) - start).total_seconds()
-            state2 = load_state()
-            state2["last_run_duration_seconds"] = elapsed
-            state2["last_run_summary"] = final_summary
-            try:
-                after_report = skill_usage.curated_report()
-            except Exception:
-                after_report = []
-            try:
-                report_path = _write_run_report(
-                    started_at=start,
-                    elapsed_seconds=elapsed,
-                    auto_counts=counts,
-                    auto_summary=auto_summary,
-                    before_report=before_report,
-                    before_names=before_names,
-                    after_report=after_report,
-                    llm_meta=llm_meta,
-                )
-                if report_path is not None:
-                    state2["last_report_path"] = str(report_path)
-            except Exception as e:
-                logger.debug("Curator report write failed: %s", e, exc_info=True)
-            save_state(state2)
+    lock_handle = _lock_handle
+    if lock_handle is None:
+        lock_handle = _try_acquire_curator_lock()
+        if lock_handle is None:
             if on_summary:
                 try:
-                    on_summary(f"curator: {final_summary}")
+                    on_summary("curator: skipped (curator already running)")
                 except Exception:
                     pass
-            return
-
-        llm_meta: Dict[str, Any] = {}
-        try:
-            candidate_list = _render_candidate_list()
-            if "No agent-created skills" in candidate_list:
-                final_summary = f"{prefix}{auto_summary}; llm: skipped (no candidates)"
-                llm_meta = {
-                    "final": "",
-                    "summary": "skipped (no candidates)",
-                    "model": "",
-                    "provider": "",
-                    "tool_calls": [],
-                    "error": None,
-                }
-            else:
-                # When pruning built-ins is enabled, the candidate list now
-                # includes bundled skills. Override the default "don't touch
-                # bundled" rule for them — but only archiving is permitted, and
-                # hub-installed skills remain strictly off-limits.
-                builtins_note = ""
-                if get_prune_builtins():
-                    builtins_note = (
-                        "\n\nPRUNE-BUILTINS MODE IS ON: bundled built-in skills "
-                        "ARE included in the candidate list below and MAY be "
-                        "archived for staleness/irrelevance, overriding hard "
-                        "rule #1 for bundled skills ONLY. Hub-installed skills "
-                        "remain strictly off-limits. Treat a stale built-in the "
-                        "same as a stale agent-created skill: archive it (never "
-                        "delete). It will be restored on `hermes update` only if "
-                        "the user explicitly restores it."
-                    )
-                if dry_run:
-                    prompt = (
-                        f"{CURATOR_DRY_RUN_BANNER}\n\n"
-                        f"{CURATOR_REVIEW_PROMPT}{builtins_note}\n\n"
-                        f"{candidate_list}"
-                    )
-                else:
-                    prompt = f"{CURATOR_REVIEW_PROMPT}{builtins_note}\n\n{candidate_list}"
-                llm_meta = _run_llm_review(prompt)
-                final_summary = (
-                    f"{prefix}{auto_summary}; llm: {llm_meta.get('summary', 'no change')}"
-                )
-        except Exception as e:
-            logger.debug("Curator LLM pass failed: %s", e, exc_info=True)
-            final_summary = f"{prefix}{auto_summary}; llm: error ({e})"
-            llm_meta = {
-                "final": "",
-                "summary": f"error ({e})",
-                "model": "",
-                "provider": "",
-                "tool_calls": [],
-                "error": str(e),
+            return {
+                "started_at": None,
+                "skipped": True,
+                "reason": "already_running",
+                "auto_transitions": {},
+                "summary_so_far": "skipped (curator already running)",
             }
 
-        # Append the rename map (`old-name → umbrella`) to the user-visible
-        # summary so people don't have to dig into REPORT.md to find out where
-        # their skills went. Best-effort: classification is pure but never
-        # block the run on a formatting issue.
-        try:
-            rename_lines = _build_rename_summary(
-                before_names=before_names,
-                after_report=skill_usage.curated_report(),
-                tool_calls=llm_meta.get("tool_calls", []) or [],
-                model_final=llm_meta.get("final", "") or "",
-            )
-            if rename_lines:
-                final_summary = f"{final_summary}\n{rename_lines}"
-        except Exception as e:
-            logger.debug("Curator rename summary build failed: %s", e, exc_info=True)
-
-        elapsed = (datetime.now(timezone.utc) - start).total_seconds()
-        state2 = load_state()
-        state2["last_run_duration_seconds"] = elapsed
-        state2["last_run_summary"] = final_summary
-
-        # Write the per-run report. Runs in a best-effort try so a
-        # reporting bug never breaks the curator itself. Report path is
-        # recorded in state so `hermes curator status` can point at it.
-        try:
-            after_report = skill_usage.curated_report()
-        except Exception:
-            after_report = []
-        try:
-            report_path = _write_run_report(
-                started_at=start,
-                elapsed_seconds=elapsed,
-                auto_counts=counts,
-                auto_summary=auto_summary,
-                before_report=before_report,
-                before_names=before_names,
-                after_report=after_report,
-                llm_meta=llm_meta,
-            )
-            if report_path is not None:
-                state2["last_report_path"] = str(report_path)
-        except Exception as e:
-            logger.debug("Curator report write failed: %s", e, exc_info=True)
-
-        save_state(state2)
-
-        if on_summary:
+    handed_to_thread = False
+    try:
+        if consolidate is None:
+            consolidate = get_consolidate()
+        start = datetime.now(timezone.utc)
+        if dry_run:
+            # Count candidates without mutating state.
             try:
-                on_summary(f"curator: {final_summary}")
+                report = skill_usage.curated_report()
+                counts = {
+                    "checked": len(report),
+                    "marked_stale": 0,
+                    "archived": 0,
+                    "reactivated": 0,
+                }
             except Exception:
-                pass
+                counts = {"checked": 0, "marked_stale": 0, "archived": 0, "reactivated": 0}
+        else:
+            # Pre-mutation snapshot — best-effort, never blocks the run. A
+            # failed snapshot logs at debug and continues (the alternative is
+            # that a transient disk issue silently disables curator forever,
+            # which is worse). Users who want to require snapshots can disable
+            # curator entirely until they can fix disk space.
+            try:
+                from agent import curator_backup
+                snap = curator_backup.snapshot_skills(reason="pre-curator-run")
+                if snap is not None and on_summary:
+                    try:
+                        on_summary(f"curator: snapshot created ({snap.name})")
+                    except Exception:
+                        pass
+            except Exception as e:
+                logger.debug("Curator pre-run snapshot failed: %s", e, exc_info=True)
+            counts = apply_automatic_transitions(now=start)
 
-    if synchronous:
-        _llm_pass()
-    else:
-        t = threading.Thread(target=_llm_pass, daemon=True, name="curator-review")
-        t.start()
+        auto_summary_parts = []
+        if counts["marked_stale"]:
+            auto_summary_parts.append(f"{counts['marked_stale']} marked stale")
+        if counts["archived"]:
+            auto_summary_parts.append(f"{counts['archived']} archived")
+        if counts["reactivated"]:
+            auto_summary_parts.append(f"{counts['reactivated']} reactivated")
+        auto_summary = ", ".join(auto_summary_parts) if auto_summary_parts else "no changes"
 
-    return {
-        "started_at": start.isoformat(),
-        "auto_transitions": counts,
-        "summary_so_far": auto_summary,
-    }
+        # Persist state before the LLM pass so a crash mid-review still records
+        # the run and doesn't immediately re-trigger. In dry-run we do NOT bump
+        # last_run_at or run_count — a preview shouldn't push the next scheduled
+        # real pass out. We still record a summary so `hermes curator status`
+        # shows that a preview ran.
+        state = load_state()
+        if not dry_run:
+            state["last_run_at"] = start.isoformat()
+            state["run_count"] = int(state.get("run_count", 0)) + 1
+        prefix = "dry-run auto: " if dry_run else "auto: "
+        state["last_run_summary"] = f"{prefix}{auto_summary}"
+        save_state(state)
+
+        def _llm_pass():
+            nonlocal auto_summary
+            try:
+                # Snapshot skill state BEFORE the LLM pass so the report can diff.
+                try:
+                    before_report = skill_usage.curated_report()
+                except Exception:
+                    before_report = []
+                before_names = {
+                    r.get("name")
+                    for r in before_report
+                    if isinstance(r, dict) and r.get("name")
+                }
+
+                # Consolidation gate. When off (the default), the curator does ONLY the
+                # deterministic inactivity prune above — no forked aux-model review, no
+                # umbrella-building, no aux-model cost. Record the run, write a report
+                # reflecting the prune-only outcome, and return without spawning a fork.
+                if not consolidate:
+                    final_summary = (
+                        f"{prefix}{auto_summary}; llm: skipped (consolidation off)"
+                    )
+                    llm_meta = {
+                        "final": "",
+                        "summary": "skipped (consolidation off)",
+                        "model": "",
+                        "provider": "",
+                        "tool_calls": [],
+                        "error": None,
+                    }
+                    elapsed = (datetime.now(timezone.utc) - start).total_seconds()
+                    state2 = load_state()
+                    state2["last_run_duration_seconds"] = elapsed
+                    state2["last_run_summary"] = final_summary
+                    try:
+                        after_report = skill_usage.curated_report()
+                    except Exception:
+                        after_report = []
+                    try:
+                        report_path = _write_run_report(
+                            started_at=start,
+                            elapsed_seconds=elapsed,
+                            auto_counts=counts,
+                            auto_summary=auto_summary,
+                            before_report=before_report,
+                            before_names=before_names,
+                            after_report=after_report,
+                            llm_meta=llm_meta,
+                            dry_run=dry_run,
+                        )
+                        if report_path is not None:
+                            state2["last_report_path"] = str(report_path)
+                    except Exception as e:
+                        logger.debug("Curator report write failed: %s", e, exc_info=True)
+                    save_state(state2)
+                    if on_summary:
+                        try:
+                            on_summary(f"curator: {final_summary}")
+                        except Exception:
+                            pass
+                    return
+
+                llm_meta: Dict[str, Any] = {}
+                try:
+                    if not before_names:
+                        final_summary = f"{prefix}{auto_summary}; llm: skipped (no candidates)"
+                        llm_meta = {
+                            "final": "",
+                            "summary": "skipped (no candidates)",
+                            "model": "",
+                            "provider": "",
+                            "tool_calls": [],
+                            "error": None,
+                        }
+                    else:
+                        candidate_list = _render_candidate_list()
+                        # When pruning built-ins is enabled, the candidate list now
+                        # includes bundled skills. Override the default "don't touch
+                        # bundled" rule for them — but only archiving is permitted, and
+                        # hub-installed skills remain strictly off-limits.
+                        builtins_note = ""
+                        if get_prune_builtins():
+                            builtins_note = (
+                                "\n\nPRUNE-BUILTINS MODE IS ON: bundled built-in skills "
+                                "ARE included in the candidate list below and MAY be "
+                                "archived for staleness/irrelevance, overriding hard "
+                                "rule #1 for bundled skills ONLY. Hub-installed skills "
+                                "remain strictly off-limits. Treat a stale built-in the "
+                                "same as a stale agent-created skill: archive it (never "
+                                "delete). It will be restored on `hermes update` only if "
+                                "the user explicitly restores it."
+                            )
+                        if dry_run:
+                            prompt = (
+                                f"{CURATOR_DRY_RUN_BANNER}\n\n"
+                                f"{CURATOR_REVIEW_PROMPT}{builtins_note}\n\n"
+                                f"{candidate_list}"
+                            )
+                        else:
+                            prompt = f"{CURATOR_REVIEW_PROMPT}{builtins_note}\n\n{candidate_list}"
+                        llm_meta = _run_llm_review(prompt)
+                        final_summary = (
+                            f"{prefix}{auto_summary}; llm: {llm_meta.get('summary', 'no change')}"
+                        )
+                except Exception as e:
+                    logger.debug("Curator LLM pass failed: %s", e, exc_info=True)
+                    final_summary = f"{prefix}{auto_summary}; llm: error ({e})"
+                    llm_meta = {
+                        "final": "",
+                        "summary": f"error ({e})",
+                        "model": "",
+                        "provider": "",
+                        "tool_calls": [],
+                        "error": str(e),
+                    }
+
+                # Append the rename map (`old-name → umbrella`) to the user-visible
+                # summary so people don't have to dig into REPORT.md to find out where
+                # their skills went. Best-effort: classification is pure but never
+                # block the run on a formatting issue.
+                try:
+                    rename_lines = _build_rename_summary(
+                        before_names=before_names,
+                        after_report=skill_usage.curated_report(),
+                        tool_calls=llm_meta.get("tool_calls", []) or [],
+                        model_final=llm_meta.get("final", "") or "",
+                    )
+                    if rename_lines:
+                        final_summary = f"{final_summary}\n{rename_lines}"
+                except Exception as e:
+                    logger.debug("Curator rename summary build failed: %s", e, exc_info=True)
+
+                elapsed = (datetime.now(timezone.utc) - start).total_seconds()
+                state2 = load_state()
+                state2["last_run_duration_seconds"] = elapsed
+                state2["last_run_summary"] = final_summary
+
+                # Write the per-run report. Runs in a best-effort try so a
+                # reporting bug never breaks the curator itself. Report path is
+                # recorded in state so `hermes curator status` can point at it.
+                try:
+                    after_report = skill_usage.curated_report()
+                except Exception:
+                    after_report = []
+                try:
+                    report_path = _write_run_report(
+                        started_at=start,
+                        elapsed_seconds=elapsed,
+                        auto_counts=counts,
+                        auto_summary=auto_summary,
+                        before_report=before_report,
+                        before_names=before_names,
+                        after_report=after_report,
+                        llm_meta=llm_meta,
+                        dry_run=dry_run,
+                    )
+                    if report_path is not None:
+                        state2["last_report_path"] = str(report_path)
+                except Exception as e:
+                    logger.debug("Curator report write failed: %s", e, exc_info=True)
+
+                save_state(state2)
+
+                if on_summary:
+                    try:
+                        on_summary(f"curator: {final_summary}")
+                    except Exception:
+                        pass
+            finally:
+                lock_handle.release()
+
+        if synchronous:
+            _llm_pass()
+        else:
+            t = threading.Thread(target=_llm_pass, daemon=True, name="curator-review")
+            t.start()
+            handed_to_thread = True
+
+        return {
+            "started_at": start.isoformat(),
+            "auto_transitions": counts,
+            "summary_so_far": auto_summary,
+        }
+    finally:
+        if not handed_to_thread:
+            lock_handle.release()
 
 
 def _resolve_review_runtime(cfg: Dict[str, Any]) -> _ReviewRuntimeBinding:
@@ -1832,12 +2017,12 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
       - summary: short summary suitable for state file (240-char cap)
       - model, provider: what the fork actually ran on
       - tool_calls: list of {name, arguments} for every tool call made during
-        the pass (arguments may be truncated for readability)
+        the pass (arguments kept untruncated for downstream classification;
+        truncated when serialized to run.json)
       - error: set if the pass failed mid-run; final/summary may still be empty
 
     Never raises; callers get a structured failure instead.
     """
-    import contextlib
     result_meta: Dict[str, Any] = {
         "final": "",
         "summary": "",
@@ -1947,14 +2132,10 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         # start (see agent/turn_context.py).
         review_agent._memory_write_origin = "background_review"
 
-        # Redirect the forked agent's stdout/stderr to /dev/null while it
-        # runs so its tool-call chatter doesn't pollute the foreground
-        # terminal. The background-thread runner also hides it; this
-        # belt-and-suspenders path matters when a caller invokes
-        # run_curator_review(synchronous=True) from the CLI.
-        with open(os.devnull, "w", encoding="utf-8") as _devnull, \
-             contextlib.redirect_stdout(_devnull), \
-             contextlib.redirect_stderr(_devnull):
+        # Silence only the executing thread while the forked agent runs so its
+        # tool-call chatter doesn't pollute the foreground terminal or swallow
+        # output from sibling threads (gateway / CLI).
+        with thread_scoped_silence():
             conv_result = review_agent.run_conversation(user_message=prompt)
 
         final = ""
@@ -1963,10 +2144,10 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
         result_meta["final"] = final
         result_meta["summary"] = (final[:240] + "…") if len(final) > 240 else (final or "no change")
 
-        # Collect tool calls for the report. Walk the forked agent's
-        # session messages and extract every tool_call made during the
-        # pass. Truncate argument payloads so a giant skill_manage create
-        # doesn't blow up the report.
+        # Collect tool calls for downstream classification + reporting. Keep
+        # full arguments here so _classify_removed_skills() and
+        # _extract_absorbed_into_declarations() parse complete JSON;
+        # _write_run_report() truncates copies when writing run.json.
         _calls: List[Dict[str, Any]] = []
         for msg in getattr(review_agent, "_session_messages", []) or []:
             if not isinstance(msg, dict):
@@ -1978,8 +2159,6 @@ def _run_llm_review(prompt: str) -> Dict[str, Any]:
                 fn = tc.get("function") or {}
                 name = fn.get("name") or ""
                 args_raw = fn.get("arguments") or ""
-                if isinstance(args_raw, str) and len(args_raw) > 400:
-                    args_raw = args_raw[:400] + "…"
                 _calls.append({"name": name, "arguments": args_raw})
         result_meta["tool_calls"] = _calls
     except Exception as e:
@@ -2005,7 +2184,12 @@ def maybe_run_curator(
 ) -> Optional[Dict[str, Any]]:
     """Best-effort: run a curator pass if all gates pass. Returns the result
     dict if a pass was started, else None. Never raises."""
+    lock_handle: Optional[_CuratorLockHandle] = None
     try:
+        lock_handle = _try_acquire_curator_lock()
+        if lock_handle is None:
+            logger.debug("Curator lock held; skipping maybe_run_curator")
+            return None
         if not should_run_now():
             return None
         # Idle gating: only enforce when the caller provided a measurement.
@@ -2013,7 +2197,12 @@ def maybe_run_curator(
             min_idle_s = get_min_idle_hours() * 3600.0
             if idle_for_seconds < min_idle_s:
                 return None
-        return run_curator_review(on_summary=on_summary)
+        handed_off = lock_handle
+        lock_handle = None
+        return run_curator_review(on_summary=on_summary, _lock_handle=handed_off)
     except Exception as e:
         logger.debug("maybe_run_curator failed: %s", e, exc_info=True)
         return None
+    finally:
+        if lock_handle is not None:
+            lock_handle.release()

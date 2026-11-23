@@ -1,6 +1,9 @@
 """Google Vertex AI provider profile.
 
-vertex: Gemini models via Google Cloud's OpenAI-compatible endpoint.
+vertex: Gemini models via Google's native generateContent/streamGenerateContent.
+
+Based on the native-routing design proposed by haizaar in upstream PR #141002;
+backported to this checkout without importing unrelated timeout changes.
 
 Auth is OAuth2 — short-lived access tokens minted from a service-account JSON
 or Application Default Credentials (ADC), NOT a static API key. Token
@@ -44,10 +47,16 @@ class VertexProfile(ProviderProfile):
         if not raw_thinking_config:
             return {}
 
+        from agent.gemini_native_adapter import is_native_gemini_base_url
+        if is_native_gemini_base_url(context.get("base_url") or ""):
+            return {"thinking_config": raw_thinking_config}
         thinking_config = _snake_case_gemini_thinking_config(raw_thinking_config)
         if not thinking_config:
             return {}
-        return {"extra_body": {"google": {"thinking_config": thinking_config}}}
+        google_extra = {"thinking_config": thinking_config}
+        if thinking_config.get("include_thoughts"):
+            google_extra["thought_tag_marker"] = "think"
+        return {"extra_body": {"google": google_extra}}
 
     def fetch_models(
         self,
@@ -64,7 +73,7 @@ class VertexProfile(ProviderProfile):
 
 vertex = VertexProfile(
     name="vertex",
-    aliases=("google-vertex", "vertex-ai", "gcp-vertex"),
+    aliases=("google-vertex", "vertex-ai", "gcp-vertex", "vertexai", "custom:vertex"),
     api_mode="chat_completions",
     env_vars=(),  # OAuth2 via service account / ADC — not a static key env var
     base_url="https://aiplatform.googleapis.com",  # real base_url computed at runtime

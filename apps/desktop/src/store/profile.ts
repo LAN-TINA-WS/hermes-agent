@@ -263,7 +263,7 @@ export async function ensureGatewayProfile(profile: string | null | undefined): 
     // (e.g. the user just picked a profile in the switcher) is still in flight,
     // let it settle first so a new chat doesn't race session.create against a
     // half-open socket and land on the wrong backend.
-    if (gatewaySwitch) {
+    while (gatewaySwitch) {
       await gatewaySwitch.catch(() => undefined)
     }
 
@@ -272,22 +272,19 @@ export async function ensureGatewayProfile(profile: string | null | undefined): 
 
   const target = normalizeProfileKey(profile)
 
+  // Serialize concurrent activations so two rapid session switches don't race
+  // the active pointer. Wait for all queued swaps before checking equality so
+  // a rapid switch-back (default -> B -> default) cannot short-circuit early.
+  while (gatewaySwitch) {
+    await gatewaySwitch.catch(() => undefined)
+  }
+
   if (normalizeProfileKey($activeGatewayProfile.get()) === target && $gateway.get()) {
     return
   }
 
-  // Serialize concurrent activations so two rapid session switches don't race
-  // the active pointer.
-  if (gatewaySwitch) {
-    await gatewaySwitch.catch(() => undefined)
-
-    if (normalizeProfileKey($activeGatewayProfile.get()) === target && $gateway.get()) {
-      return
-    }
-  }
-
   $gatewaySwapTarget.set(target)
-  gatewaySwitch = (async () => {
+  const ownPromise = (async () => {
     // ensureGatewayForProfile opens (or reuses) the target's socket and points
     // the active gateway at it — without closing the profile you came from.
     await ensureGatewayForProfile(target)
@@ -296,12 +293,15 @@ export async function ensureGatewayProfile(profile: string | null | undefined): 
     // paths (image.attach_bytes vs image.attach, /api/fs/*, /api/media) follow.
     await syncConnectionToActiveProfile(target)
   })()
+  gatewaySwitch = ownPromise
 
   try {
-    await gatewaySwitch
+    await ownPromise
   } finally {
-    gatewaySwitch = null
-    $gatewaySwapTarget.set(null)
+    if (gatewaySwitch === ownPromise) {
+      gatewaySwitch = null
+      $gatewaySwapTarget.set(null)
+    }
   }
 }
 

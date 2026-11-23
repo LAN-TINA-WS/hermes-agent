@@ -193,6 +193,15 @@ function useMessagesWhileVisible($messages: ReadableAtom<ChatMessage[]>): ChatMe
   const visible = usePaneVisible()
   const [messages, setMessages] = useState(() => $messages.get())
 
+  // When a keep-alive tab reveals (`visible` flips false → true), catch up
+  // synchronously during render so the reveal frame never paints 1-2 stale
+  // commits of the frozen transcript before `useEffect` re-subscribes.
+  const liveMessages = visible ? ($messages.get() as ChatMessage[]) : messages
+
+  if (visible && liveMessages !== messages) {
+    setMessages(liveMessages)
+  }
+
   // nanostores types the listener value ReadonlyIfObject; the store publishes
   // a fresh array per flush, so the cast is safe and avoids a per-token clone.
   useEffect(
@@ -200,7 +209,7 @@ function useMessagesWhileVisible($messages: ReadableAtom<ChatMessage[]>): ChatMe
     [$messages, visible]
   )
 
-  return messages
+  return liveMessages
 }
 
 /**
@@ -220,20 +229,23 @@ function ChatRuntimeBoundary({
   onEdit,
   onReload,
   onThreadMessagesChange,
+  sessionKey,
   suppressMessages
-}: ChatRuntimeBoundaryProps) {
+}: ChatRuntimeBoundaryProps & { sessionKey?: string | null }) {
   const view = useSessionView()
   const runtimeId = useStore(view.$runtimeId)
   const storeMessages = useMessagesWhileVisible(view.$messages)
   const messages = suppressMessages ? NO_MESSAGES : storeMessages
 
   const [windowPages, setWindowPages] = useState(1)
-  const [windowSessionKey, setWindowSessionKey] = useState(runtimeId)
+  const [windowSessionKey, setWindowSessionKey] = useState(sessionKey ?? runtimeId)
 
   // Reset the window on session swap during RENDER, so a large expand from the
   // previous chat can't leak into the next one's first paint (#55191).
-  if (windowSessionKey !== runtimeId) {
-    setWindowSessionKey(runtimeId)
+  const nextWindowKey = sessionKey ?? runtimeId
+
+  if (windowSessionKey !== nextWindowKey) {
+    setWindowSessionKey(nextWindowKey)
     setWindowPages(1)
   }
 
@@ -247,8 +259,10 @@ function ChatRuntimeBoundary({
   const expandWindow = useCallback(() => setWindowPages(pages => pages + 1), [])
 
   const transcriptWindow = useMemo(() => ({ olderAvailable: windowed, expandWindow }), [expandWindow, windowed])
+  const runtimeExtras = useMemo(() => ({ sessionKey: sessionKey ?? null }), [sessionKey])
 
   const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({
+    extras: runtimeExtras,
     messageRepository: runtimeMessageRepository,
     isRunning: busy,
     setMessages: onThreadMessagesChange,
@@ -535,6 +549,7 @@ export const ChatView = memo(function ChatView({
         onEdit={onEdit}
         onReload={onReload}
         onThreadMessagesChange={onThreadMessagesChange}
+        sessionKey={threadKey}
         suppressMessages={routeSessionMismatch}
       >
         <div

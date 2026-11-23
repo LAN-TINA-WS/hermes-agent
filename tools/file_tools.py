@@ -43,7 +43,7 @@ def _expand_tilde(path: str) -> str:
         home = get_subprocess_home()
     except Exception:
         home = None
-    if home and (path == "~" or path.startswith("~/")):
+    if home and (path == "~" or path.startswith(("~/", "~\\"))):
         return home if path == "~" else os.path.join(home, path[2:])
     return os.path.expanduser(path)
 
@@ -145,6 +145,16 @@ _BLOCKED_DEVICE_PATHS = frozenset({
     "/dev/stdout", "/dev/stderr",
     # fd aliases
     "/dev/fd/0", "/dev/fd/1", "/dev/fd/2",
+})
+
+# Windows reserved DOS device names that block/hang or trigger port I/O
+# regardless of directory prefix, extension, trailing dots/spaces, or ADS.
+# Bare NUL is intentionally omitted (mirrors /dev/null immediate EOF), while
+# Win32 device namespace paths like \\.\NUL are still blocked via //./.
+_WINDOWS_BLOCKED_DEVICES = frozenset({
+    "CON", "PRN", "AUX", "CONIN$", "CONOUT$",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
 })
 
 
@@ -414,18 +424,40 @@ def _path_resolution_warning(filepath: str, resolved: Path, task_id: str = "defa
     (no ``cd`` run yet) is warned on the very first write.
     """
     try:
-        if Path(_expand_tilde(filepath)).is_absolute():
-            return None
+        container_paths = _uses_container_paths(task_id)
+        if container_paths:
+            if posixpath.isabs(_expand_tilde(filepath)):
+                return None
+        elif sys.platform == "win32":
+            import ntpath
+            from tools.environments.local import _msys_to_windows_path
+
+            if ntpath.isabs(_expand_tilde(_msys_to_windows_path(filepath))):
+                return None
+        else:
+            if Path(_expand_tilde(filepath)).is_absolute():
+                return None
         workspace_root = _authoritative_workspace_root(task_id)
         if not workspace_root:
             return None  # No authoritative workspace root to compare against.
-        if _uses_container_paths(task_id):
+        if container_paths:
             root = _normalize_without_host_deref(Path(_expand_tilde(workspace_root)))
+            resolved_cmp = resolved
+            root_cmp = root
+        elif sys.platform == "win32":
+            from tools.environments.local import _msys_to_windows_path
+
+            root = Path(_expand_tilde(_msys_to_windows_path(workspace_root))).resolve()
+            resolved_real = resolved.resolve()
+            resolved_cmp = Path(os.path.normcase(str(resolved_real)))
+            root_cmp = Path(os.path.normcase(str(root)))
         else:
             root = Path(_expand_tilde(workspace_root)).resolve()
+            resolved_cmp = resolved.resolve()
+            root_cmp = root
         # Is `resolved` inside `root`?
         try:
-            resolved.relative_to(root)
+            resolved_cmp.relative_to(root_cmp)
             return None  # Inside the workspace — expected.
         except ValueError:
             return (
@@ -514,11 +546,15 @@ def _rewrite_v4a_patch_paths_for_host(
 
 def _is_blocked_device_path(path: str) -> bool:
     """Return True for concrete device/fd paths that can hang reads."""
-    normalized = os.path.normpath(_expand_tilde(path))
-    if normalized in _BLOCKED_DEVICE_PATHS:
+    expanded = _expand_tilde(path)
+    # Normalize with POSIX slashes first so Windows os.path.normpath
+    # (which turns "/" into "\") cannot bypass /dev/* or /proc/* guards.
+    slash_norm = expanded.replace("\\", "/")
+    posix_norm = posixpath.normpath(slash_norm)
+    if posix_norm in _BLOCKED_DEVICE_PATHS:
         return True
     # /proc/self/fd/0-2 and /proc/<pid>/fd/0-2 are Linux aliases for stdio
-    if normalized.startswith("/proc/") and normalized.endswith(
+    if posix_norm.startswith("/proc/") and posix_norm.endswith(
         ("/fd/0", "/fd/1", "/fd/2")
     ):
         return True
@@ -531,7 +567,7 @@ def _is_blocked_device_path(path: str) -> bool:
     # load addresses — an ASLR oracle on par with maps. /proc/*/pagemap exposes
     # virtual->physical translation. Both are blocked alongside the maps family.
     # endswith matches both /proc/<pid>/X and /proc/<pid>/task/<tid>/X.
-    if normalized.startswith("/proc/") and normalized.endswith(
+    if posix_norm.startswith("/proc/") and posix_norm.endswith(
         (
             "/environ",
             "/cmdline",
@@ -545,6 +581,19 @@ def _is_blocked_device_path(path: str) -> bool:
         )
     ):
         return True
+    if sys.platform == "win32":
+        import ntpath
+
+        # Win32 device namespace (\\.\CON, \\.\PhysicalDrive0, \\.\NUL, //./...)
+        if slash_norm.startswith("//./") or slash_norm == "//.":
+            return True
+        # Reserved DOS device names regardless of directory, extension,
+        # trailing dots/spaces, or alternate data stream (:stream).
+        base = ntpath.basename(expanded.rstrip("/\\ "))
+        if base:
+            stem = base.split(":", 1)[0].rstrip(" .").split(".", 1)[0].upper()
+            if stem in _WINDOWS_BLOCKED_DEVICES:
+                return True
     return False
 
 
@@ -1269,7 +1318,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
         # ── Device path guard ─────────────────────────────────────────
         # Block paths that would hang the process (infinite output,
         # blocking on input).  Pure path check — no I/O.
-        device_base = None if Path(path).expanduser().is_absolute() else _resolve_base_dir(task_id)
+        device_base = None if os.path.isabs(_expand_tilde(path)) else _resolve_base_dir(task_id)
         if _is_blocked_device(path, base_dir=device_base):
             return tool_error(
                 f"Cannot read '{path}': this is a device file that would "

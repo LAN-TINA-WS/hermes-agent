@@ -168,6 +168,8 @@ function sameRect(a: Rect | null, b: Rect | null) {
 // chrome — republishing once on release is visually identical.
 let sashDragDepth = 0
 let onSashDragEnd: null | (() => void) = null
+let layoutTransitionDepth = 0
+const layoutTransitionEndListeners = new Set<() => void>()
 
 export function beginSashDrag() {
   sashDragDepth += 1
@@ -178,6 +180,41 @@ export function endSashDrag() {
 
   if (sashDragDepth === 0) {
     onSashDragEnd?.()
+  }
+}
+
+/**
+ * Defer global `:root` geometry var writes and xterm `fit()` bursts while a
+ * docked pane split is smoothly expanding or collapsing, then flush exactly
+ * once when every in-flight pane animation settles.
+ */
+export function beginLayoutTransition() {
+  layoutTransitionDepth += 1
+  beginSashDrag()
+}
+
+export function endLayoutTransition() {
+  if (layoutTransitionDepth <= 0) {
+    return
+  }
+
+  layoutTransitionDepth -= 1
+  endSashDrag()
+
+  if (layoutTransitionDepth === 0) {
+    layoutTransitionEndListeners.forEach(cb => cb())
+  }
+}
+
+export function isLayoutTransitioning(): boolean {
+  return layoutTransitionDepth > 0
+}
+
+export function subscribeLayoutTransitionEnd(cb: () => void): () => void {
+  layoutTransitionEndListeners.add(cb)
+
+  return () => {
+    layoutTransitionEndListeners.delete(cb)
   }
 }
 

@@ -324,12 +324,14 @@ function PreviewDiffRows({
   afterLines = 0,
   beforeLines = 0,
   chunks,
-  tokens
+  tokens,
+  tokensByChunk
 }: {
   afterLines?: number
   beforeLines?: number
   chunks: Array<LineChunk<DiffLine>>
   tokens?: ThemedToken[][] | null
+  tokensByChunk?: Record<number, ThemedToken[][]>
 }) {
   return (
     <>
@@ -338,7 +340,7 @@ function PreviewDiffRows({
         <div className="block" key={chunk.start}>
           {chunk.lines.map((line, offset) => {
             const index = chunk.start + offset
-            const rowTokens = tokens?.[index] ?? []
+            const rowTokens = tokensByChunk ? (tokensByChunk[chunk.start]?.[offset] ?? []) : (tokens?.[index] ?? [])
 
             return (
               <span className={cn(PREVIEW_DIFF_LINE_BASE, DIFF_KIND_TINT[line.kind])} key={`${index}-${line.text}`}>
@@ -359,6 +361,24 @@ function PreviewDiffRows({
   )
 }
 
+const MAX_CHUNK_TOKEN_CACHE = 120
+const chunkTokenCache = new Map<string, ThemedToken[][]>()
+
+function setChunkTokensCached(key: string, value: ThemedToken[][]): void {
+  chunkTokenCache.delete(key)
+  chunkTokenCache.set(key, value)
+
+  while (chunkTokenCache.size > MAX_CHUNK_TOKEN_CACHE) {
+    const oldest = chunkTokenCache.keys().next().value
+
+    if (oldest === undefined) {
+      break
+    }
+
+    chunkTokenCache.delete(oldest)
+  }
+}
+
 function TokenizedDiffBody({
   afterLines,
   beforeLines,
@@ -374,18 +394,75 @@ function TokenizedDiffBody({
   language: string
   lines: DiffLine[]
 }) {
-  const code = React.useMemo(() => lines.map(line => line.text).join('\n'), [lines])
   const theme = useThemeName()
+  const activeChunks = React.useMemo(
+    () => (chunked ? (chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)) : []),
+    [chunked, chunks, lines]
+  )
+  const fullCode = React.useMemo(
+    () => (chunked ? '' : lines.map(line => line.text).join('\n')),
+    [chunked, lines]
+  )
   const [tokens, setTokens] = React.useState<ThemedToken[][] | null>(null)
+  const [tokensByChunk, setTokensByChunk] = React.useState<Record<number, ThemedToken[][]>>({})
 
   React.useEffect(() => {
     let cancelled = false
+
+    if (chunked) {
+      const cachedMap: Record<number, ThemedToken[][]> = {}
+      const missing: Array<{ cacheKey: string; code: string; start: number }> = []
+
+      for (const chunk of activeChunks) {
+        const chunkCode = chunk.lines.map(line => line.text).join('\n')
+        const cacheKey = `${language}:${theme}:${chunkCode}`
+        const hit = chunkTokenCache.get(cacheKey)
+
+        if (hit) {
+          chunkTokenCache.delete(cacheKey)
+          chunkTokenCache.set(cacheKey, hit)
+          cachedMap[chunk.start] = hit
+        } else {
+          missing.push({ cacheKey, code: chunkCode, start: chunk.start })
+        }
+      }
+
+      setTokensByChunk(cachedMap)
+
+      if (missing.length === 0) {
+        return
+      }
+
+      void import('shiki')
+        .then(async ({ codeToTokens }) => {
+          const resolved: Record<number, ThemedToken[][]> = {}
+
+          for (const item of missing) {
+            if (cancelled) {
+              return
+            }
+
+            const result = await codeToTokens(item.code, { lang: language as BundledLanguage, theme })
+            setChunkTokensCached(item.cacheKey, result.tokens)
+            resolved[item.start] = result.tokens
+          }
+
+          if (!cancelled) {
+            setTokensByChunk(prev => ({ ...prev, ...resolved }))
+          }
+        })
+        .catch(() => undefined)
+
+      return () => {
+        cancelled = true
+      }
+    }
 
     setTokens(null)
     // Dynamic import so the multi-MB shiki chunk stays off the cold-start
     // path — this effect only runs once a highlightable diff is on screen.
     void import('shiki')
-      .then(({ codeToTokens }) => codeToTokens(code, { lang: language as BundledLanguage, theme }))
+      .then(({ codeToTokens }) => codeToTokens(fullCode, { lang: language as BundledLanguage, theme }))
       .then(result => {
         if (!cancelled) {
           setTokens(result.tokens)
@@ -400,29 +477,21 @@ function TokenizedDiffBody({
     return () => {
       cancelled = true
     }
-  }, [code, language, theme])
-
-  if (!tokens) {
-    return chunked ? (
-      <PreviewDiffRows
-        afterLines={afterLines}
-        beforeLines={beforeLines}
-        chunks={chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)}
-      />
-    ) : (
-      <DiffBody lines={lines} />
-    )
-  }
+  }, [activeChunks, chunked, fullCode, language, theme])
 
   if (chunked) {
     return (
       <PreviewDiffRows
         afterLines={afterLines}
         beforeLines={beforeLines}
-        chunks={chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)}
-        tokens={tokens}
+        chunks={activeChunks}
+        tokensByChunk={tokensByChunk}
       />
     )
+  }
+
+  if (!tokens) {
+    return <DiffBody lines={lines} />
   }
 
   return (
@@ -596,7 +665,8 @@ export function FileDiffPanel({
   const visibleLineChunks = lineChunks.slice(startChunk, endChunk + 1)
 
   const language = shikiLanguageForFilename(path)
-  const canHighlight = Boolean(language) && !exceedsHighlightBudget(fullText ?? diff)
+  const combinedText = React.useMemo(() => lines.map(line => line.text).join('\n'), [lines])
+  const canHighlight = Boolean(language) && !exceedsHighlightBudget(combinedText)
   const windowed = showLineNumbers || virtualized
 
   // Windowed: we own fixed-height rows and render only the visible chunks, so a
@@ -637,9 +707,9 @@ export function FileDiffPanel({
   // a left column; the scroller owns scroll so the overview ruler (an absolute
   // sibling) stays viewport-fixed.
   return (
-    <div className={cn(DIFF_BOX_CLASS, 'relative overflow-hidden', className)} data-slot="file-diff-panel">
+    <div className={cn(DIFF_BOX_CLASS, 'relative flex flex-col overflow-hidden', className)} data-slot="file-diff-panel">
       <div
-        className={cn('absolute inset-0 overflow-auto', showLineNumbers && 'pr-2.5')}
+        className={cn('min-h-0 flex-auto overflow-auto', showLineNumbers && 'pr-2.5')}
         onScroll={onScroll}
         ref={scrollerRef}
       >
@@ -665,7 +735,7 @@ export function FileDiffPanel({
               ))}
               {afterRows > 0 && <div aria-hidden style={{ height: afterRows * PREVIEW_LINE_PX }} />}
             </div>
-            <div className="min-w-0">{windowedBody}</div>
+            <div className="min-w-0 py-3">{windowedBody}</div>
           </div>
         ) : (
           <div className="min-w-0">{windowedBody}</div>

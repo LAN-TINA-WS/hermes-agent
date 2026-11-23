@@ -582,12 +582,19 @@ def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list
     """Keep only rows backed by explicit user configuration.
 
     ``list_authenticated_providers`` intentionally discovers ambient / auto-
-    seeded credentials (for example GitHub CLI -> Copilot). Desktop chat model
-    pickers want the narrower subset the user explicitly configured for Hermes.
+    seeded credentials (for example GitHub CLI -> Copilot, or bare gcloud ADC).
+    Desktop chat model pickers want the narrower subset the user explicitly
+    configured for Hermes.
     """
     from hermes_cli.auth import is_provider_explicitly_configured
+    from hermes_cli.config import is_provider_enabled
 
     current_slug = str(ctx.current_provider or "").strip().lower()
+    explicit_user_slugs = {
+        str(k).strip().lower()
+        for k, v in (ctx.user_providers or {}).items()
+        if str(k).strip() and isinstance(v, dict) and is_provider_enabled(v)
+    }
     kept: list[dict] = []
     for row in rows:
         slug = str(row.get("slug", "")).strip().lower()
@@ -607,6 +614,9 @@ def _filter_explicit_provider_rows(rows: list[dict], ctx: ConfigContext) -> list
             # DEFAULT_CONFIG preset does not make every desktop picker show MoA.
             if _raw_config_has_enabled_moa_preset():
                 kept.append(row)
+            continue
+        if slug in explicit_user_slugs:
+            kept.append(row)
             continue
         if is_provider_explicitly_configured(slug):
             kept.append(row)

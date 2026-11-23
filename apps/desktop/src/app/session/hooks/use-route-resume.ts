@@ -86,6 +86,10 @@ export function useRouteResume({
   const lastPathnameRef = useRef<string | null>(null)
   const seenGatewayStateRef = useRef(false)
   const wasGatewayOpenRef = useRef(false)
+  // Latches a closed->open gateway transition that happens while the user is
+  // on a non-chat view (Settings, Skills, etc.) so returning to chat re-resumes
+  // the routed session instead of trusting a pre-disconnect runtime binding.
+  const pendingReconnectResumeRef = useRef(false)
   // True until the FIRST resume this window dispatches. That resume is the
   // cold-start restore of a route that was already loaded before the reload —
   // a re-attachment, not a navigation — so it must not home focus/tabs to the
@@ -116,9 +120,16 @@ export function useRouteResume({
     seenGatewayStateRef.current = true
     wasGatewayOpenRef.current = gatewayOpen
 
+    if (gatewayBecameOpen && currentView !== 'chat') {
+      pendingReconnectResumeRef.current = true
+    }
+
     if (currentView !== 'chat' || !gatewayOpen) {
       return
     }
+
+    const reconnected = gatewayBecameOpen || pendingReconnectResumeRef.current
+    pendingReconnectResumeRef.current = false
 
     if (routedSessionId) {
       const cachedRuntime = runtimeIdByStoredSessionIdRef.current.get(routedSessionId)
@@ -148,13 +159,13 @@ export function useRouteResume({
       // we're stranded on a routed session that never loaded. The first two
       // guard against a transient /:sid re-resume during "new chat" state clears
       // before the pathname updates from /:sid -> /.
-      const shouldResume = pathnameChanged || gatewayBecameOpen || stuckOnRoutedSession
+      const shouldResume = pathnameChanged || reconnected || stuckOnRoutedSession
 
-      // On a reconnect (gatewayBecameOpen) re-resume even when the route looks
+      // On a reconnect (reconnected) re-resume even when the route looks
       // `alreadyActive`: the cached runtime id can be stale once the gateway
       // rebinds/reaps the session on its side, and trusting it strands Desktop on
       // a dead id ("session not found"). Otherwise keep skipping when already active.
-      if ((gatewayBecameOpen || !alreadyActive) && shouldResume && !creatingSessionRef.current) {
+      if ((reconnected || !alreadyActive) && shouldResume && !creatingSessionRef.current) {
         // The window's FIRST resume re-attaches the pre-reload route rather
         // than navigating anywhere, so the selection listener must not home
         // focus/tabs to the workspace over the persisted layout (see

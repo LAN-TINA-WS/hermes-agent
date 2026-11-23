@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { ClientSessionState } from '@/app/types'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { $sessionStates, publishSessionState } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, publishSessionState } from '@/store/session-states'
 import type { RpcEvent } from '@/types/hermes'
 
 import { useMessageStream } from './index'
@@ -20,24 +20,35 @@ const ACTIVE_PROFILE = 'compass'
 let handleEvent: ((event: RpcEvent) => void) | null = null
 let queryClient: QueryClient
 
-function Harness() {
+function Harness({
+  evictSessionRuntime,
+  onUpdateSessionState
+}: {
+  evictSessionRuntime?: (runtimeId: string) => void
+  onUpdateSessionState?: (sessionId: string, storedSessionId?: string | null, profile?: string | null) => void
+} = {}) {
   const activeSessionIdRef = useRef<string | null>(ACTIVE_SID)
   const sessionStateByRuntimeIdRef = useRef(new Map<string, ClientSessionState>())
 
   const stream = useMessageStream({
     activeGatewayProfile: ACTIVE_PROFILE,
     activeSessionIdRef,
+    evictSessionRuntime,
     hydrateFromStoredSession: vi.fn(async () => undefined),
     queryClient,
     refreshHermesConfig: vi.fn<() => Promise<void>>(async () => undefined),
     refreshSessions: vi.fn<() => Promise<void>>(async () => undefined),
     sessionStateByRuntimeIdRef,
-    updateSessionState: (sessionId, updater) => {
-      const current = sessionStateByRuntimeIdRef.current.get(sessionId) ?? createClientSessionState()
+    updateSessionState: (sessionId, updater, storedSessionId, profile) => {
+      onUpdateSessionState?.(sessionId, storedSessionId, profile)
+      const current =
+        sessionStateByRuntimeIdRef.current.get(sessionId) ??
+        createClientSessionState(storedSessionId ?? null, [], profile ?? undefined)
       const next = updater(current)
-      sessionStateByRuntimeIdRef.current.set(sessionId, next)
+      const stamped = profile && next.profile !== profile ? { ...next, profile } : next
+      sessionStateByRuntimeIdRef.current.set(sessionId, stamped)
 
-      return next
+      return stamped
     }
   })
 
@@ -48,8 +59,11 @@ function Harness() {
   return null
 }
 
-async function mountStream() {
-  render(<Harness />)
+async function mountStream(props?: {
+  evictSessionRuntime?: (runtimeId: string) => void
+  onUpdateSessionState?: (sessionId: string, storedSessionId?: string | null, profile?: string | null) => void
+}) {
+  render(<Harness {...props} />)
   await waitFor(() => expect(handleEvent).not.toBeNull())
 }
 
@@ -66,11 +80,13 @@ beforeEach(() => {
   handleEvent = null
   queryClient = new QueryClient()
   $sessionStates.set({})
+  $sessionTiles.set([])
 })
 
 afterEach(() => {
   cleanup()
   $sessionStates.set({})
+  $sessionTiles.set([])
   vi.restoreAllMocks()
 })
 
@@ -121,5 +137,66 @@ describe('session.reclaimed', () => {
 
       expect($sessionStates.get()['live-gone'], reason).toBeUndefined()
     }
+  })
+
+  it('T5-P1-6: clears bound tile runtimeId on session.reclaimed without evictSessionRuntime', async () => {
+    await mountStream()
+    publishSessionState('live-gone', createClientSessionState('stored-1'))
+    publishSessionState('live-kept', createClientSessionState('stored-2'))
+    $sessionTiles.set([
+      { storedSessionId: 'stored-1', runtimeId: 'live-gone' },
+      { storedSessionId: 'stored-2', runtimeId: 'live-kept' }
+    ])
+
+    reclaim('live-gone')
+
+    expect($sessionTiles.get()).toEqual([
+      { storedSessionId: 'stored-1' },
+      { storedSessionId: 'stored-2', runtimeId: 'live-kept' }
+    ])
+  })
+
+  it('T5-P1-6: invokes evictSessionRuntime when provided on session.reclaimed', async () => {
+    const evict = vi.fn()
+    await mountStream({ evictSessionRuntime: evict })
+
+    reclaim('live-gone')
+
+    expect(evict).toHaveBeenCalledWith('live-gone')
+  })
+
+  it('T5-P0-6: forwards event.profile into updateSessionState for message.start, message.delta, clarify.request, approval.request', async () => {
+    const onUpdate = vi.fn()
+    await mountStream({ onUpdateSessionState: onUpdate })
+
+    act(() => {
+      handleEvent!({
+        profile: 'work',
+        session_id: 'rt-bg',
+        type: 'message.start',
+        payload: {}
+      } as RpcEvent)
+      handleEvent!({
+        profile: 'work',
+        session_id: 'rt-bg',
+        type: 'message.delta',
+        payload: { text: 'hello' }
+      } as RpcEvent)
+      handleEvent!({
+        profile: 'work',
+        session_id: 'rt-bg',
+        type: 'clarify.request',
+        payload: { request_id: 'req-1', question: 'Pick one?' }
+      } as RpcEvent)
+      handleEvent!({
+        profile: 'work',
+        session_id: 'rt-bg',
+        type: 'approval.request',
+        payload: { command: 'rm -rf /tmp/x', description: 'test' }
+      } as RpcEvent)
+    })
+
+    expect(onUpdate).toHaveBeenCalledWith('rt-bg', undefined, 'work')
+    expect(onUpdate.mock.calls.every(([, , prof]) => prof === 'work')).toBe(true)
   })
 })

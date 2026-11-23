@@ -435,8 +435,9 @@ export function ChatSidebar({
   // sessions stay findable. Debounced; loaded sessions are matched instantly
   // client-side and merged ahead of the server hits.
   useEffect(() => {
+    setServerMatches([])
+
     if (!trimmedQuery) {
-      setServerMatches([])
       setSearchPending(false)
 
       return
@@ -453,7 +454,11 @@ export function ChatSidebar({
             setServerMatches(res.results)
           }
         })
-        .catch(() => undefined)
+        .catch(() => {
+          if (!cancelled) {
+            setServerMatches([])
+          }
+        })
         .finally(() => {
           if (!cancelled) {
             setSearchPending(false)
@@ -475,13 +480,13 @@ export function ChatSidebar({
     const out = new Map<string, SessionInfo>()
 
     for (const s of sortedSessions) {
-      if (sessionMatchesSearch(s, trimmedQuery)) {
+      if (!removedSessionIds.has(s.id) && sessionMatchesSearch(s, trimmedQuery)) {
         out.set(s.id, s)
       }
     }
 
     for (const match of serverMatches) {
-      if (out.has(match.session_id)) {
+      if (removedSessionIds.has(match.session_id) || out.has(match.session_id)) {
         continue
       }
 
@@ -490,7 +495,7 @@ export function ChatSidebar({
     }
 
     return [...out.values()]
-  }, [trimmedQuery, sortedSessions, serverMatches, sessionByAnyId])
+  }, [trimmedQuery, sortedSessions, serverMatches, sessionByAnyId, removedSessionIds])
 
   const unpinnedAgentSessions = useMemo(
     () => sortedSessions.filter(s => !isPinnedSession(s)),

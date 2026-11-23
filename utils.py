@@ -7,6 +7,7 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Union
 from urllib.parse import urlparse
@@ -88,6 +89,55 @@ def _restore_file_mode(path: Path, mode: "int | None") -> None:
         pass
 
 
+_ATOMIC_REPLACE_RETRY_DELAYS = (0.01, 0.02, 0.04, 0.08, 0.16, 0.32)
+
+
+def _is_retryable_replace_error(exc: OSError) -> bool:
+    """Return True for transient busy/Windows sharing errors on os.replace."""
+    if exc.errno == errno.EBUSY:
+        return True
+    winerr = getattr(exc, "winerror", None)
+    if winerr in (5, 32):
+        return True
+    if (
+        os.name == "nt"
+        and (isinstance(exc, PermissionError) or exc.errno == errno.EACCES)
+        and winerr is None
+    ):
+        return True
+    return False
+
+
+def _replace_with_retry(src: str, dst: str) -> None:
+    """Call os.replace(src, dst) with bounded exponential backoff on transient locks."""
+    for attempt in range(len(_ATOMIC_REPLACE_RETRY_DELAYS) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if (
+                not _is_retryable_replace_error(exc)
+                or attempt >= len(_ATOMIC_REPLACE_RETRY_DELAYS)
+            ):
+                raise
+            time.sleep(_ATOMIC_REPLACE_RETRY_DELAYS[attempt])
+
+
+def _copy_fallback(tmp_str: str, real_path: str) -> None:
+    """Last-resort copy/fsync/unlink fallback for persistent bind-mounts or EXDEV."""
+    shutil.copyfile(tmp_str, real_path)
+    try:
+        shutil.copystat(tmp_str, real_path)
+    except OSError:
+        pass
+    try:
+        with open(real_path, "rb") as f:
+            os.fsync(f.fileno())
+    except OSError:
+        pass
+    os.unlink(tmp_str)
+
+
 def atomic_replace(tmp_path: Union[str, Path], target: Union[str, Path]) -> str:
     """Atomically move *tmp_path* onto *target*, preserving symlinks.
 
@@ -99,11 +149,12 @@ def atomic_replace(tmp_path: Union[str, Path], target: Union[str, Path]) -> str:
     (GitHub #16743).
 
     This helper resolves the symlink first so ``os.replace`` writes to
-    the real file in-place while the symlink survives.  For non-symlink
-    and non-existent paths the behavior is identical to a plain
-    ``os.replace`` call unless the rename fails with ``EXDEV`` or ``EBUSY``;
-    those cases fall back to copy/fsync/unlink for cross-device, bind-mount,
-    and busy-file deployments.
+    the real file in-place while the symlink survives.  On Windows sharing
+    violations (``WinError 5`` / ``WinError 32``) or ``EBUSY``, it retries
+    with bounded exponential backoff.  On cross-device ``EXDEV``, it stages
+    a temporary file in the target's directory and performs an atomic
+    ``os.replace`` on the target filesystem before ever resorting to an
+    in-place copy fallback.
 
     Returns the resolved real path used for the replace, so callers that
     need to re-apply permissions can target it instead of the symlink.
@@ -112,27 +163,66 @@ def atomic_replace(tmp_path: Union[str, Path], target: Union[str, Path]) -> str:
     real_path = os.path.realpath(target_str) if os.path.islink(target_str) else target_str
     tmp_str = str(tmp_path)
     try:
-        os.replace(tmp_str, real_path)
+        _replace_with_retry(tmp_str, real_path)
+        return real_path
     except OSError as exc:
-        if exc.errno not in (errno.EXDEV, errno.EBUSY):
+        if exc.errno == errno.EXDEV:
+            target_dir = os.path.dirname(os.path.abspath(real_path))
+            base_name = os.path.basename(real_path) or "target"
+            staged_fd, staged_tmp = tempfile.mkstemp(
+                dir=target_dir,
+                prefix=f".{base_name}.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(staged_fd, "wb") as dst_f:
+                    with open(tmp_str, "rb") as src_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                    dst_f.flush()
+                    os.fsync(dst_f.fileno())
+            except BaseException:
+                try:
+                    os.unlink(staged_tmp)
+                except OSError:
+                    pass
+                raise
+            try:
+                shutil.copystat(tmp_str, staged_tmp)
+            except OSError:
+                pass
+            try:
+                _replace_with_retry(staged_tmp, real_path)
+                os.unlink(tmp_str)
+                return real_path
+            except OSError as staged_exc:
+                try:
+                    os.unlink(staged_tmp)
+                except OSError:
+                    pass
+                if staged_exc.errno not in (errno.EXDEV, errno.EBUSY):
+                    raise
+                logger.debug(
+                    "atomic_replace: staged %s -> %s failed with %s; falling back to copy",
+                    staged_tmp,
+                    real_path,
+                    errno.errorcode.get(staged_exc.errno, staged_exc.errno),
+                )
+            except BaseException:
+                try:
+                    os.unlink(staged_tmp)
+                except OSError:
+                    pass
+                raise
+        elif exc.errno == errno.EBUSY:
+            logger.debug(
+                "atomic_replace: %s -> %s failed with EBUSY after retries; falling back to copy",
+                tmp_str,
+                real_path,
+            )
+        else:
             raise
-        logger.debug(
-            "atomic_replace: %s -> %s failed with %s; falling back to copy",
-            tmp_str,
-            real_path,
-            errno.errorcode.get(exc.errno, exc.errno),
-        )
-        shutil.copyfile(tmp_str, real_path)
-        try:
-            shutil.copystat(tmp_str, real_path)
-        except OSError:
-            pass
-        try:
-            with open(real_path, "rb") as f:
-                os.fsync(f.fileno())
-        except OSError:
-            pass
-        os.unlink(tmp_str)
+
+    _copy_fallback(tmp_str, real_path)
     return real_path
 
 

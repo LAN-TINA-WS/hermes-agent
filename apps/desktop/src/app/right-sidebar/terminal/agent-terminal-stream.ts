@@ -13,6 +13,68 @@ const lastSnapshots = new Map<string, string>()
 const seededCommands = new Set<string>()
 
 const MAX_BACKLOG = 256_000
+const MAX_SNAPSHOT = 512_000
+const MAX_PROCS = 64
+
+function touchProc(procId: string): void {
+  // Refresh insertion order on active maps so LRU eviction keeps recent procs.
+  for (const map of [backlog, commandHeaders, lastSnapshots]) {
+    const val = map.get(procId)
+
+    if (val !== undefined) {
+      map.delete(procId)
+      map.set(procId, val)
+    }
+  }
+
+  if (seededCommands.has(procId)) {
+    seededCommands.delete(procId)
+    seededCommands.add(procId)
+  }
+
+  evictOldProcs()
+}
+
+function evictOldProcs(): void {
+  const keys = new Set<string>([
+    ...backlog.keys(),
+    ...commandHeaders.keys(),
+    ...lastSnapshots.keys(),
+    ...seededCommands
+  ])
+
+  if (keys.size <= MAX_PROCS) {
+    return
+  }
+
+  for (const candidate of keys) {
+    if (keys.size <= MAX_PROCS) {
+      break
+    }
+
+    if (writers.has(candidate)) {
+      continue
+    }
+
+    backlog.delete(candidate)
+    commandHeaders.delete(candidate)
+    lastSnapshots.delete(candidate)
+    seededCommands.delete(candidate)
+    keys.delete(candidate)
+  }
+}
+
+export function deleteAgentTerminalStream(procId: string): void {
+  if (!procId) {
+    return
+  }
+
+  writers.delete(procId)
+  backlog.delete(procId)
+  commandHeaders.delete(procId)
+  lastSnapshots.delete(procId)
+  seededCommands.delete(procId)
+}
 
 /** A live agent terminal registers its xterm write and replays the backlog.
  *  Returns an idempotent unregister. */
@@ -40,7 +102,9 @@ export function writeAgentTerminalChunk(procId: string, chunk: string): void {
   }
 
   const next = (backlog.get(procId) ?? '') + chunk
+  backlog.delete(procId)
   backlog.set(procId, next.length > MAX_BACKLOG ? next.slice(-MAX_BACKLOG) : next)
+  touchProc(procId)
   writers.get(procId)?.(chunk)
 }
 
@@ -59,6 +123,12 @@ export function seedAgentTerminalCommand(procId: string, command: string): void 
   writeAgentTerminalChunk(procId, header)
 }
 
+function setSnapshot(procId: string, output: string): void {
+  lastSnapshots.delete(procId)
+  lastSnapshots.set(procId, output.length > MAX_SNAPSHOT ? output.slice(-MAX_SNAPSHOT) : output)
+  touchProc(procId)
+}
+
 /** Ingest a full output snapshot from process.list/status-stack. This is the
  *  fallback for older/not-yet-restarted gateways and a seed for tabs opened
  *  after output already exists. If it extends our current backlog, append only
@@ -74,27 +144,28 @@ export function syncAgentTerminalSnapshot(procId: string, output: string): void 
   const previous = lastSnapshots.get(procId) ?? ''
 
   if (output === previous || output === body || body.endsWith(output)) {
-    lastSnapshots.set(procId, output)
+    setSnapshot(procId, output)
 
     return
   }
 
-  if (output.startsWith(previous)) {
+  if (output.startsWith(previous) && previous.length > 0) {
     writeAgentTerminalChunk(procId, output.slice(previous.length))
-    lastSnapshots.set(procId, output)
+    setSnapshot(procId, output)
 
     return
   }
 
   if (output.startsWith(body)) {
     writeAgentTerminalChunk(procId, output.slice(body.length))
-    lastSnapshots.set(procId, output)
+    setSnapshot(procId, output)
 
     return
   }
 
   const next = `${header}${output}`.slice(-MAX_BACKLOG)
-  lastSnapshots.set(procId, output)
+  backlog.delete(procId)
   backlog.set(procId, next)
+  setSnapshot(procId, output)
   writers.get(procId)?.(`\x1bc${next}`)
 }

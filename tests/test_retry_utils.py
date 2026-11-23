@@ -208,3 +208,42 @@ class TestParseRetryAfterSeconds:
                 raise RuntimeError("boom")
 
         assert parse_retry_after_seconds(Explosive()) is None
+
+
+def test_vertex_dsq_429_adaptive_backoff_and_detection(monkeypatch):
+    from agent.retry_utils import (
+        _VERTEX_DSQ_429_BACKOFF,
+        adaptive_rate_limit_backoff,
+        is_vertex_rate_limit_error,
+    )
+
+    monkeypatch.setattr(retry_utils, "jittered_backoff", lambda *a, **kw: kw["base_delay"])
+
+    err = SimpleNamespace(
+        status_code=429,
+        body={"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "Resource exhausted."}},
+    )
+    assert is_vertex_rate_limit_error(
+        base_url="https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/p/locations/eu/publishers/google",
+        provider="vertex",
+        error=err,
+    )
+    assert not is_vertex_rate_limit_error(
+        base_url="https://generativelanguage.googleapis.com/v1beta",
+        provider="gemini",
+        error=SimpleNamespace(status_code=429, body={"error": {"message": "free_tier"}}),
+    )
+
+    waits = []
+    for attempt in (1, 2, 3):
+        w, policy = adaptive_rate_limit_backoff(
+            attempt,
+            base_url="https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google",
+            provider="vertex",
+            model="google/gemini-4-hydrogen",
+            error=err,
+            default_wait=2.0,
+        )
+        assert policy == "vertex_dsq_429"
+        waits.append(w)
+    assert waits == list(_VERTEX_DSQ_429_BACKOFF)

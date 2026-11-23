@@ -305,10 +305,16 @@ def close_interrupted_tool_sequence(messages: list, final_response: Any = None) 
     if not isinstance(last, dict) or last.get("role") != "tool":
         return False
     text = final_response if isinstance(final_response, str) else ""
-    messages.append({
+    content = text.strip() or "Operation interrupted."
+    entry: dict = {
         "role": "assistant",
-        "content": text.strip() or "Operation interrupted.",
-    })
+        "content": content,
+    }
+    if content.startswith("Operation interrupted: waiting for model response ("):
+        # Pure cancellation metadata — keep in DB for role-alternation replay
+        # safety, but hide from UI transcripts to match live message.complete.
+        entry["display_kind"] = "hidden"
+    messages.append(entry)
     return True
 
 

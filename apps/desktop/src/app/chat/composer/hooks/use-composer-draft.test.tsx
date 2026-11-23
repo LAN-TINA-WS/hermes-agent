@@ -2,6 +2,7 @@ import { act, cleanup, render } from '@testing-library/react'
 import { useLayoutEffect } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { PaneVisibleContext } from '@/components/pane-shell/pane-visibility'
 import { type ComposerAttachment, mainComposerScope, stashSessionDraft } from '@/store/composer'
 
 import type { QueueEditState } from '../composer-utils'
@@ -173,5 +174,24 @@ describe('useComposerDraft — a closing composer hands the focus-bus key back',
     unmount()
 
     expect(getActiveComposer()).toBe('tile:other')
+  })
+
+  it('T5-P2-1: does not steal active composer focus when paneVisible is false (background keep-alive tab)', () => {
+    markActiveComposer('main')
+    const scope: ComposerScope = { ...MAIN_COMPOSER_SCOPE, target: 'tile:bg' }
+
+    render(
+      <PaneVisibleContext.Provider value={false}>
+        <ComposerScopeProvider value={scope}>
+          <ProbeHarness
+            activeQueueSessionKey="session-bg"
+            onLayoutSnapshot={() => undefined}
+            sessionId="session-bg"
+          />
+        </ComposerScopeProvider>
+      </PaneVisibleContext.Provider>
+    )
+
+    expect(getActiveComposer()).toBe('main')
   })
 })

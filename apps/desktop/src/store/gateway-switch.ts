@@ -20,7 +20,7 @@ import {
   setSessions,
   setSessionsLoading
 } from '@/store/session'
-import { clearAllSessionStates } from '@/store/session-states'
+import { clearAllSessionStates, resetTileRuntimeBindings } from '@/store/session-states'
 
 // True while a soft gateway-mode apply is mid-flight (wipe → re-dial). Lets the
 // boot hook suppress the backend-exit toast and keeps the cold-boot CONNECTING
@@ -53,6 +53,7 @@ export function wipeSessionListsForGatewaySwitch(): void {
   // $attentionSessionIds (computed) and $stalledSessionIds (owned beside it).
   // $unreadFinishedSessionIds is separate, so wipe it explicitly.
   clearAllSessionStates()
+  resetTileRuntimeBindings()
   resetLiveRuntimeTracking()
   resetLiveSync()
   $unreadFinishedSessionIds.set([])

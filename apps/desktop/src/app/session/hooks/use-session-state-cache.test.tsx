@@ -21,6 +21,16 @@ import {
   setCurrentServiceTier,
   setTurnStartedAt
 } from '@/store/session'
+import { $clarifyRequests, setClarifyRequest } from '@/store/clarify'
+import { $compactingSessions, setSessionCompacting } from '@/store/compaction'
+import { $composerActionsBySession, setComposerActions } from '@/store/composer-actions'
+import { $goalsBySession, setSessionGoal } from '@/store/goals'
+import { $previewStatusBySession, recordPreviewArtifact } from '@/store/preview-status'
+import { $sessionStates, $sessionTiles, clearAllSessionStates } from '@/store/session-states'
+import { $subagentsBySession } from '@/store/subagents'
+import { $todosBySession, setSessionTodos } from '@/store/todos'
+import { $draftingToolSessions, setSessionDraftingTool } from '@/store/tool-drafting'
+import { $waitStatusBySession, setSessionWaitStatus } from '@/store/wait-status'
 
 import { useSessionStateCache } from './use-session-state-cache'
 
@@ -491,5 +501,127 @@ describe('useSessionStateCache — cross-thread error isolation', () => {
     // check must reject it instead of allowing a submit into stored-B.
     cache.runtimeIdByStoredSessionIdRef.current.set('stored-A', 'runtime-B')
     expect(cache.getRuntimeIdForStoredSession('stored-A')).toBeNull()
+  })
+})
+
+describe('useSessionStateCache — M6.1 clearSessionStateCache, evictSessionRuntime & profile stamping', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+    clearAllSessionStates()
+    $sessionTiles.set([])
+  })
+
+  it('clearSessionStateCache empties both maps and cancels any staged RAF view sync', () => {
+    const cancelSpy = vi.spyOn(window, 'cancelAnimationFrame')
+    vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 42)
+
+    let cache!: Cache
+    render(<Harness activeSessionId="runtime-A" onReady={value => (cache = value)} selectedStoredSessionId="stored-A" />)
+
+    act(() => {
+      cache.updateSessionState('runtime-A', state => ({ ...state, busy: true }), 'stored-A', 'work')
+    })
+
+    expect(cache.sessionStateByRuntimeIdRef.current.size).toBe(1)
+    expect(cache.runtimeIdByStoredSessionIdRef.current.size).toBe(1)
+    expect(cache.getRuntimeIdForStoredSession('stored-A')).toBe('runtime-A')
+
+    act(() => {
+      cache.clearSessionStateCache()
+    })
+
+    expect(cancelSpy).toHaveBeenCalledWith(42)
+    expect(cache.sessionStateByRuntimeIdRef.current.size).toBe(0)
+    expect(cache.runtimeIdByStoredSessionIdRef.current.size).toBe(0)
+    expect(cache.getRuntimeIdForStoredSession('stored-A')).toBeNull()
+  })
+
+  it('evictSessionRuntime clears only the matching tile runtime binding', () => {
+    let cache!: Cache
+    render(<Harness activeSessionId={null} onReady={value => (cache = value)} selectedStoredSessionId={null} />)
+
+    $sessionTiles.set([
+      { storedSessionId: 'stored-A', runtimeId: 'runtime-A' },
+      { storedSessionId: 'stored-B', runtimeId: 'runtime-B' }
+    ])
+
+    act(() => {
+      cache.updateSessionState('runtime-A', state => ({ ...state, busy: true }), 'stored-A', 'work')
+      cache.updateSessionState('runtime-B', state => ({ ...state, busy: true }), 'stored-B', 'work')
+      cache.evictSessionRuntime('runtime-A')
+    })
+
+    expect($sessionTiles.get()).toEqual([
+      { storedSessionId: 'stored-A' },
+      { storedSessionId: 'stored-B', runtimeId: 'runtime-B' }
+    ])
+    expect($sessionStates.get()['runtime-A']).toBeUndefined()
+    expect($sessionStates.get()['runtime-B']).toBeDefined()
+  })
+
+  it('stamps profile onto new and existing states even when updater returns previous reference', () => {
+    let cache!: Cache
+    render(<Harness activeSessionId={null} onReady={value => (cache = value)} selectedStoredSessionId={null} />)
+
+    act(() => {
+      cache.updateSessionState('rt-1', state => ({ ...state, busy: true }), 'stored-1')
+    })
+    expect($sessionStates.get()['rt-1']?.profile).toBeUndefined()
+
+    act(() => {
+      cache.updateSessionState('rt-1', state => state, 'stored-1', 'work')
+    })
+    expect(cache.sessionStateByRuntimeIdRef.current.get('rt-1')?.profile).toBe('work')
+    expect($sessionStates.get()['rt-1']?.profile).toBe('work')
+  })
+
+  it('T5-P1-10: evictSessionRuntime cleans up all per-session stores for the evicted runtime', () => {
+    let cache!: Cache
+    render(<Harness activeSessionId={null} onReady={value => (cache = value)} selectedStoredSessionId={null} />)
+
+    act(() => {
+      cache.updateSessionState('rt-leak', state => ({ ...state, busy: true }), 'stored-leak', 'default')
+    })
+
+    setSessionTodos('rt-leak', [{ id: '1', content: 't', status: 'pending' }])
+    $subagentsBySession.set({
+      'rt-leak': [
+        {
+          filesRead: [],
+          filesWritten: [],
+          goal: 'g',
+          id: 'sub-1',
+          parentId: null,
+          startedAt: 0,
+          status: 'running',
+          stream: [],
+          taskCount: 1,
+          taskIndex: 0,
+          updatedAt: 0
+        }
+      ]
+    })
+    setSessionGoal('rt-leak', { status: 'active', title: 'goal', updatedAt: Date.now() })
+    setSessionDraftingTool('rt-leak', 'bash')
+    setSessionWaitStatus('rt-leak', '429 backoff')
+    setSessionCompacting('rt-leak', true)
+    recordPreviewArtifact('rt-leak', '/tmp/index.html', '/tmp')
+    setComposerActions('rt-leak', [{ id: 'act-1', label: 'Act', run: () => undefined }])
+    setClarifyRequest({ choices: ['a'], question: 'q?', requestId: 'c1', sessionId: 'rt-leak' })
+
+    act(() => {
+      cache.evictSessionRuntime('rt-leak')
+    })
+
+    expect($todosBySession.get()['rt-leak']).toBeUndefined()
+    expect($subagentsBySession.get()['rt-leak']).toBeUndefined()
+    expect($goalsBySession.get()['rt-leak']).toBeUndefined()
+    expect($draftingToolSessions.get()['rt-leak']).toBeUndefined()
+    expect($waitStatusBySession.get()['rt-leak']).toBeUndefined()
+    expect($compactingSessions.get()['rt-leak']).toBeUndefined()
+    expect($previewStatusBySession.get()['rt-leak']).toBeUndefined()
+    expect($composerActionsBySession.get()['rt-leak']).toBeUndefined()
+    expect($clarifyRequests.get()['rt-leak']).toBeUndefined()
   })
 })

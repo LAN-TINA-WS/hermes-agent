@@ -98,6 +98,55 @@ export function finalizeInterruptedMessages(messages: ChatMessage[], streamId?: 
     .map(message => (message.pending || message.id === streamId ? { ...message, pending: false } : message))
 }
 
+/**
+ * Append a compact interrupted notice when stopping a turn leaves the
+ * transcript ending on an unanswered user prompt (e.g. cancelled during 429
+ * retry wait before any assistant output streamed).
+ */
+export function withInterruptedNoticeIfTrailingUser(messages: ChatMessage[]): ChatMessage[] {
+  const lastVisible = [...messages].reverse().find(message => !message.hidden)
+
+  if (!lastVisible || lastVisible.role !== 'user') {
+    return messages
+  }
+
+  return [
+    ...messages,
+    {
+      id: `system-interrupted-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      role: 'system',
+      parts: [textPart('Interrupted by user.')],
+      timestamp: Math.floor(Date.now() / 1000)
+    }
+  ]
+}
+
+/**
+ * Resolve where a steering user message should land during an active turn:
+ * before an empty/pre-output assistant placeholder, or after the active reply
+ * once it already carries streamed text or completed tool results (matching DB
+ * replay order).
+ */
+export function activeReplyInsertionIndex(messages: ChatMessage[], streamId?: null | string): number {
+  const streamIndex = streamId ? messages.findIndex(candidate => candidate.id === streamId) : -1
+  const lastUserIndex = messages.map(candidate => candidate.role).lastIndexOf('user')
+  const activePendingAssistantIndex = messages.findIndex(
+    (candidate, index) => index > lastUserIndex && candidate.role === 'assistant' && Boolean(candidate.pending)
+  )
+  const targetIndex = streamIndex >= 0 ? streamIndex : activePendingAssistantIndex
+
+  if (targetIndex < 0) {
+    return -1
+  }
+
+  const target = messages[targetIndex]
+  const hasOutput =
+    chatMessageText(target).trim().length > 0 ||
+    target.parts.some(part => part.type === 'tool-call' && part.result !== undefined)
+
+  return hasOutput ? -1 : targetIndex
+}
+
 // ---------------------------------------------------------------------------
 // Reload (regenerate)
 // ---------------------------------------------------------------------------

@@ -20,6 +20,7 @@ export function MemoryConnect({ provider }: { provider: string }) {
   const [detail, setDetail] = useState('')
   const timer = useRef<ReturnType<typeof setInterval> | null>(null)
   const deadline = useRef(0)
+  const aliveRef = useRef(true)
 
   const stop = useCallback(() => {
     if (timer.current !== null) {
@@ -27,6 +28,15 @@ export function MemoryConnect({ provider }: { provider: string }) {
       timer.current = null
     }
   }, [])
+
+  useEffect(() => {
+    aliveRef.current = true
+
+    return () => {
+      aliveRef.current = false
+      stop()
+    }
+  }, [stop])
 
   useEffect(() => {
     let active = true
@@ -74,10 +84,18 @@ export function MemoryConnect({ provider }: { provider: string }) {
     try {
       await startMemoryProviderOAuth(provider)
     } catch (err) {
+      if (!aliveRef.current) {
+        return
+      }
+
       setPhase('error')
       setDetail('Could not start the connection.')
       notifyError(err, 'Failed to start connection')
 
+      return
+    }
+
+    if (!aliveRef.current) {
       return
     }
 
@@ -87,6 +105,12 @@ export function MemoryConnect({ provider }: { provider: string }) {
       void (async () => {
         try {
           const next = await getMemoryProviderOAuthStatus(provider)
+
+          if (!aliveRef.current) {
+            stop()
+
+            return
+          }
 
           if (next.state === 'pending') {
             if (Date.now() > deadline.current) {

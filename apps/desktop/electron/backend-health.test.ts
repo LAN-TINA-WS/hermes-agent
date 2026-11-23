@@ -338,3 +338,36 @@ test('error-shape predicates', () => {
   // A gated 401 must NOT be conflated with a missing route by the 404 predicate.
   assert.equal(isMissingHealthEndpointError(new Error(GATE_401)), false)
 })
+
+test('default sleep removes its abort listener once the poll timer resolves', async () => {
+  const controller = new AbortController()
+  let removed = 0
+  const origRemove = controller.signal.removeEventListener.bind(controller.signal)
+  controller.signal.removeEventListener = (type: any, listener: any, opts?: any) => {
+    if (type === 'abort') {
+      removed += 1
+    }
+
+    return origRemove(type, listener, opts)
+  }
+
+  let attempts = 0
+  await waitForHermesReady('http://127.0.0.1:9000', {
+    fetchPublicJson: async () => {
+      attempts += 1
+
+      if (attempts < 3) {
+        throw new Error('ECONNREFUSED')
+      }
+
+      return { ok: true }
+    },
+    fetchJson: async () => ({}),
+    pollMs: 5,
+    signal: controller.signal,
+    timeoutMs: 2_000
+  })
+
+  assert.equal(attempts, 3)
+  assert.equal(removed, 2)
+})

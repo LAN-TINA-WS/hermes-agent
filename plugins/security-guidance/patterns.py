@@ -53,7 +53,7 @@ If the file only contains tensors and simple data structures, pass weights_only=
 SECURITY_PATTERNS = [
     {
         "ruleName": "github_actions_workflow",
-        "path_check": lambda path: ".github/workflows/" in path
+        "path_check": lambda path: ".github/workflows/" in path.replace("\\", "/")
         and (path.endswith(".yml") or path.endswith(".yaml")),
         "reminder": """⚠️ Security Warning: You are editing a GitHub Actions workflow file. Be aware of these security risks:
 

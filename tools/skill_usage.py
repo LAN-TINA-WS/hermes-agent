@@ -24,10 +24,13 @@ Lifecycle states:
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import tempfile
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,6 +38,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 from hermes_constants import get_hermes_home
 from agent.skill_utils import is_excluded_skill_path, is_external_skill_path
+from utils import atomic_replace
 
 logger = logging.getLogger(__name__)
 
@@ -86,40 +90,125 @@ def _usage_file() -> Path:
     return _skills_dir() / ".usage.json"
 
 
+_USAGE_THREAD_LOCK = threading.RLock()
+_SUPPRESSED_THREAD_LOCK = threading.RLock()
+_HELD_FILE_LOCKS = threading.local()
+_FILE_LOCK_TIMEOUT_SECONDS = 15.0
+_FILE_LOCK_RETRY_INTERVAL = 0.005
+
+
+def _is_msvcrt_contention_error(exc: OSError) -> bool:
+    if isinstance(exc, PermissionError):
+        return True
+    if exc.errno in (
+        errno.EACCES,
+        errno.EAGAIN,
+        errno.EDEADLK,
+        getattr(errno, "EWOULDBLOCK", errno.EAGAIN),
+    ):
+        return True
+    return getattr(exc, "winerror", None) in (32, 33)
+
+
+@contextmanager
+def _file_lock(lock_path: Path, thread_lock: threading.RLock):
+    """Serialize read-modify-write cycles across threads and processes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    held = getattr(_HELD_FILE_LOCKS, "paths", None)
+    if held is None:
+        held = set()
+        _HELD_FILE_LOCKS.paths = held
+    lock_key = os.path.normcase(os.path.abspath(str(lock_path)))
+
+    with thread_lock:
+        if lock_key in held:
+            yield
+            return
+        if fcntl is None and msvcrt is None:
+            yield
+            return
+
+        flags = os.O_CREAT | os.O_RDWR
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        raw_fd = os.open(str(lock_path), flags, 0o600)
+        try:
+            fd = os.fdopen(raw_fd, "r+b" if msvcrt else "a+b")
+        except BaseException:
+            os.close(raw_fd)
+            raise
+
+        locked = False
+        try:
+            if fcntl:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            else:
+                lock_mode = getattr(msvcrt, "LK_NBLCK", None)
+                if lock_mode is None:
+                    fd.seek(0)
+                    msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+                    locked = True
+                else:
+                    deadline = time.monotonic() + _FILE_LOCK_TIMEOUT_SECONDS
+                    while True:
+                        try:
+                            fd.seek(0)
+                            msvcrt.locking(fd.fileno(), lock_mode, 1)
+                            locked = True
+                            break
+                        except OSError as exc:
+                            if not _is_msvcrt_contention_error(exc):
+                                raise
+                            if time.monotonic() >= deadline:
+                                raise TimeoutError(
+                                    f"Timed out waiting for lock on {lock_path.name}: {exc}"
+                                ) from exc
+                            time.sleep(_FILE_LOCK_RETRY_INTERVAL)
+                # Seed 1-byte lockfile AFTER acquiring the byte-range lock so
+                # concurrent processes observing st_size == 0 cannot race
+                # WriteFile against another holder's active lock.
+                if os.fstat(fd.fileno()).st_size == 0:
+                    fd.seek(0)
+                    fd.write(b" ")
+                    fd.flush()
+            held.add(lock_key)
+            yield
+        finally:
+            held.discard(lock_key)
+            if locked:
+                if fcntl:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except (OSError, IOError):
+                        pass
+                elif msvcrt:
+                    try:
+                        fd.seek(0)
+                        msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+                    except (OSError, IOError):
+                        pass
+            try:
+                fd.close()
+            except OSError:
+                pass
+
+
 @contextmanager
 def _usage_file_lock():
-    """Serialize .usage.json read-modify-write cycles across processes."""
-    lock_path = _usage_file().with_suffix(".json.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if fcntl is None and msvcrt is None:
+    """Serialize .usage.json read-modify-write cycles across threads and processes."""
+    with _file_lock(_usage_file().with_suffix(".json.lock"), _USAGE_THREAD_LOCK):
         yield
-        return
 
-    if msvcrt and (not lock_path.exists() or lock_path.stat().st_size == 0):
-        lock_path.write_text(" ", encoding="utf-8")
 
-    fd = open(lock_path, "r+" if msvcrt else "a+", encoding="utf-8")
-    try:
-        if fcntl:
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        else:
-            fd.seek(0)
-            msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+@contextmanager
+def _suppressed_file_lock():
+    """Serialize .curator_suppressed read-modify-write cycles across threads and processes."""
+    with _file_lock(
+        _suppressed_file().with_name(".curator_suppressed.lock"),
+        _SUPPRESSED_THREAD_LOCK,
+    ):
         yield
-    finally:
-        if fcntl:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except (OSError, IOError):
-                pass
-        elif msvcrt:
-            try:
-                fd.seek(0)
-                msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
-            except (OSError, IOError):
-                pass
-        fd.close()
 
 
 def _archive_dir() -> Path:
@@ -272,6 +361,24 @@ def _suppressed_file() -> Path:
     return _skills_dir() / ".curator_suppressed"
 
 
+def _read_suppressed_names_checked() -> Tuple[Set[str], bool]:
+    """Read .curator_suppressed, distinguishing missing from unreadable."""
+    path = _suppressed_file()
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return set(), True
+    except (OSError, UnicodeDecodeError) as e:
+        logger.debug("Failed to read curator suppression list: %s", e)
+        return set(), False
+    names: Set[str] = set()
+    for line in raw.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            names.add(line)
+    return names, True
+
+
 def read_suppressed_names() -> Set[str]:
     """Built-in skills the curator pruned — the re-seeder must leave archived.
 
@@ -282,15 +389,13 @@ def read_suppressed_names() -> Set[str]:
     path = _suppressed_file()
     if not path.exists():
         return set()
-    names: Set[str] = set()
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line and not line.startswith("#"):
-                names.add(line)
-    except OSError as e:
-        logger.debug("Failed to read curator suppression list: %s", e)
-    return names
+        with _suppressed_file_lock():
+            names, _ok = _read_suppressed_names_checked()
+            return names
+    except OSError:
+        names, _ok = _read_suppressed_names_checked()
+        return names
 
 
 def _write_suppressed_names(names: Set[str]) -> None:
@@ -304,7 +409,7 @@ def _write_suppressed_names(names: Set[str]) -> None:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, path)
+            atomic_replace(tmp, path)
         except BaseException:
             try:
                 os.unlink(tmp)
@@ -319,20 +424,34 @@ def add_suppressed_name(skill_name: str) -> None:
     """Record that a built-in skill was pruned, so sync won't restore it."""
     if not skill_name:
         return
-    names = read_suppressed_names()
-    if skill_name not in names:
-        names.add(skill_name)
-        _write_suppressed_names(names)
+    with _suppressed_file_lock():
+        names, ok = _read_suppressed_names_checked()
+        if not ok:
+            logger.warning(
+                "Aborting add_suppressed_name(%s): unreadable suppression list",
+                skill_name,
+            )
+            return
+        if skill_name not in names:
+            names.add(skill_name)
+            _write_suppressed_names(names)
 
 
 def remove_suppressed_name(skill_name: str) -> None:
     """Clear a built-in's suppression entry (e.g. on restore)."""
     if not skill_name:
         return
-    names = read_suppressed_names()
-    if skill_name in names:
-        names.discard(skill_name)
-        _write_suppressed_names(names)
+    with _suppressed_file_lock():
+        names, ok = _read_suppressed_names_checked()
+        if not ok:
+            logger.warning(
+                "Aborting remove_suppressed_name(%s): unreadable suppression list",
+                skill_name,
+            )
+            return
+        if skill_name in names:
+            names.discard(skill_name)
+            _write_suppressed_names(names)
 
 
 def list_agent_created_skill_names() -> List[str]:
@@ -659,24 +778,36 @@ def _empty_record() -> Dict[str, Any]:
     }
 
 
-def load_usage() -> Dict[str, Dict[str, Any]]:
-    """Read the entire .usage.json map. Returns empty dict on missing/corrupt."""
+def _load_usage_checked() -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    """Read .usage.json, distinguishing missing from unreadable or corrupt."""
     path = _usage_file()
-    if not path.exists():
-        return {}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as e:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, UnicodeDecodeError) as e:
         logger.debug("Failed to read %s: %s", path, e)
-        return {}
+        return {}, False
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.debug("Failed to parse %s: %s", path, e)
+        return {}, False
     if not isinstance(data, dict):
-        return {}
-    # Defensive: coerce any non-dict values to a fresh empty record
+        logger.debug("Unexpected non-dict JSON in %s", path)
+        return {}, False
+    # Defensive: coerce any non-dict values out
     clean: Dict[str, Dict[str, Any]] = {}
     for k, v in data.items():
         if isinstance(v, dict):
             clean[str(k)] = v
-    return clean
+    return clean, True
+
+
+def load_usage() -> Dict[str, Dict[str, Any]]:
+    """Read the entire .usage.json map. Returns empty dict on missing/corrupt."""
+    data, _ok = _load_usage_checked()
+    return data
 
 
 def save_usage(data: Dict[str, Dict[str, Any]]) -> bool:
@@ -692,7 +823,7 @@ def save_usage(data: Dict[str, Dict[str, Any]]) -> bool:
                 json.dump(data, f, indent=2, sort_keys=True, ensure_ascii=False)
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, path)
+            atomic_replace(tmp_path, path)
             return True
         except BaseException:
             try:
@@ -731,7 +862,13 @@ def seed_record_if_missing(skill_name: str) -> None:
         return
     try:
         with _usage_file_lock():
-            data = load_usage()
+            data, ok = _load_usage_checked()
+            if not ok:
+                logger.warning(
+                    "Aborting seed_record_if_missing(%s): unreadable/corrupt usage file",
+                    skill_name,
+                )
+                return
             if isinstance(data.get(skill_name), dict):
                 return
             data[skill_name] = _empty_record()
@@ -757,7 +894,13 @@ def _mutate(skill_name: str, mutator, *, require_curation_eligible: bool = False
         if require_curation_eligible and not is_curation_eligible(skill_name):
             return None
         with _usage_file_lock():
-            data = load_usage()
+            data, ok = _load_usage_checked()
+            if not ok:
+                logger.warning(
+                    "Aborting skill usage mutation for %s: unreadable/corrupt usage file",
+                    skill_name,
+                )
+                return None
             rec = data.get(skill_name)
             if not isinstance(rec, dict):
                 rec = _empty_record()
@@ -1056,7 +1199,13 @@ def forget(skill_name: str) -> None:
         return
     try:
         with _usage_file_lock():
-            data = load_usage()
+            data, ok = _load_usage_checked()
+            if not ok:
+                logger.warning(
+                    "Aborting forget(%s): unreadable/corrupt usage file",
+                    skill_name,
+                )
+                return
             if skill_name in data:
                 del data[skill_name]
                 save_usage(data)

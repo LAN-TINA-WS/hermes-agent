@@ -24,6 +24,7 @@ from hermes_state_common import (
     LEGACY_FTS_TRIGRAM_SQL,
     SCHEMA_SQL,
     SCHEMA_VERSION,
+    _FTS_BASE_TRIGGERS,
     _FTS_TRIGGERS,
     _ephemeral_child_sql,
 )
@@ -77,6 +78,16 @@ class SessionSchemaMixin:
             _FTS_TRIGGERS,
         ).fetchone()
         return int(row[0] if not isinstance(row, sqlite3.Row) else row[0])
+
+    @staticmethod
+    def _present_fts_triggers(cursor: sqlite3.Cursor) -> set[str]:
+        placeholders = ",".join("?" for _ in _FTS_TRIGGERS)
+        rows = cursor.execute(
+            f"SELECT name FROM sqlite_master "
+            f"WHERE type = 'trigger' AND name IN ({placeholders})",
+            _FTS_TRIGGERS,
+        ).fetchall()
+        return {r[0] if not isinstance(r, sqlite3.Row) else r[0] for r in rows}
 
 
     @staticmethod
@@ -396,58 +407,127 @@ class SessionSchemaMixin:
 
         Each failed save logs a warning and falls back to sessions.json,
         so a legacy-shaped table produces endless per-save warning spam.
-        Rebuild it once, preserving rows.  On a session_key collision across
-        scopes (possible while the PK was wrong) the newest row wins.
+        Rebuild it once atomically inside ``BEGIN IMMEDIATE``, preserving rows
+        and recovering any leftover ``gateway_routing_legacy_pk`` residue.
         """
-        try:
-            rows = cursor.execute(
-                'PRAGMA table_info("gateway_routing")'
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return
-        if not rows:
-            return
-
         def _col(row, idx, name):
             return row[idx] if isinstance(row, (tuple, list)) else row[name]
 
-        pk_cols = [
-            _col(r, 1, "name")
-            for r in sorted(
-                (r for r in rows if _col(r, 5, "pk")),
-                key=lambda r: _col(r, 5, "pk"),
+        def _inspect(cur):
+            try:
+                rows = cur.execute(
+                    'PRAGMA table_info("gateway_routing")'
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return None, False
+            legacy_exists = (
+                cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='gateway_routing_legacy_pk'"
+                ).fetchone()
+                is not None
             )
-        ]
-        if pk_cols == ["scope", "session_key"]:
+            if not rows:
+                return None, legacy_exists
+            pk_cols = [
+                _col(r, 1, "name")
+                for r in sorted(
+                    (r for r in rows if _col(r, 5, "pk")),
+                    key=lambda r: _col(r, 5, "pk"),
+                )
+            ]
+            return pk_cols, legacy_exists
+
+        pk_cols, legacy_exists = _inspect(cursor)
+        if pk_cols is None and not legacy_exists:
+            return
+        if pk_cols == ["scope", "session_key"] and not legacy_exists:
             return
 
-        logger.info(
-            "gateway_routing has legacy primary key %r; rebuilding with "
-            "composite (scope, session_key) key",
-            pk_cols,
-        )
-        cursor.execute(
-            "ALTER TABLE gateway_routing RENAME TO gateway_routing_legacy_pk"
-        )
-        cursor.execute(
-            """CREATE TABLE gateway_routing (
+        conn = cursor.connection
+        cursor.execute("BEGIN IMMEDIATE")
+        try:
+            pk_cols, legacy_exists = _inspect(cursor)
+            if pk_cols is None and not legacy_exists:
+                conn.commit()
+                return
+            if pk_cols == ["scope", "session_key"] and not legacy_exists:
+                conn.commit()
+                return
+
+            if legacy_exists and pk_cols == ["scope", "session_key"]:
+                logger.info(
+                    "Recovering leftover gateway_routing_legacy_pk rows into "
+                    "gateway_routing"
+                )
+                cursor.execute(
+                    "INSERT OR IGNORE INTO gateway_routing "
+                    "(scope, session_key, entry_json, updated_at) "
+                    "SELECT COALESCE(scope, ''), session_key, entry_json, updated_at "
+                    "FROM gateway_routing_legacy_pk ORDER BY updated_at DESC"
+                )
+                cursor.execute("DROP TABLE gateway_routing_legacy_pk")
+                conn.commit()
+                return
+
+            if pk_cols != ["scope", "session_key"]:
+                logger.info(
+                    "gateway_routing has legacy primary key %r; rebuilding with "
+                    "composite (scope, session_key) key",
+                    pk_cols,
+                )
+                if legacy_exists:
+                    cursor.execute(
+                        "ALTER TABLE gateway_routing RENAME TO gateway_routing_rebuild_src"
+                    )
+                    src_table = "gateway_routing_rebuild_src"
+                else:
+                    cursor.execute(
+                        "ALTER TABLE gateway_routing RENAME TO gateway_routing_legacy_pk"
+                    )
+                    src_table = "gateway_routing_legacy_pk"
+                cursor.execute(
+                    """CREATE TABLE gateway_routing (
     scope TEXT NOT NULL DEFAULT '',
     session_key TEXT NOT NULL,
     entry_json TEXT NOT NULL,
     updated_at REAL NOT NULL,
     PRIMARY KEY (scope, session_key)
 )"""
-        )
-        # INSERT OR REPLACE + updated_at ordering: if the broken PK ever let
-        # two scopes race over one session_key, keep the newest row per
-        # (scope, session_key) pair.
-        cursor.execute(
-            "INSERT OR REPLACE INTO gateway_routing "
-            "(scope, session_key, entry_json, updated_at) "
-            "SELECT COALESCE(scope, ''), session_key, entry_json, updated_at "
-            "FROM gateway_routing_legacy_pk ORDER BY updated_at ASC"
-        )
-        cursor.execute("DROP TABLE gateway_routing_legacy_pk")
+                )
+                if legacy_exists:
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO gateway_routing "
+                        "(scope, session_key, entry_json, updated_at) "
+                        "SELECT COALESCE(scope, ''), session_key, entry_json, updated_at "
+                        "FROM gateway_routing_legacy_pk ORDER BY updated_at ASC"
+                    )
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO gateway_routing "
+                        "(scope, session_key, entry_json, updated_at) "
+                        f"SELECT COALESCE(scope, ''), session_key, entry_json, updated_at "
+                        f"FROM {src_table} ORDER BY updated_at ASC"
+                    )
+                    cursor.execute(f"DROP TABLE {src_table}")
+                    cursor.execute("DROP TABLE gateway_routing_legacy_pk")
+                else:
+                    # INSERT OR REPLACE + updated_at ordering: if the broken PK ever let
+                    # two scopes race over one session_key, keep the newest row per
+                    # (scope, session_key) pair.
+                    cursor.execute(
+                        "INSERT OR REPLACE INTO gateway_routing "
+                        "(scope, session_key, entry_json, updated_at) "
+                        "SELECT COALESCE(scope, ''), session_key, entry_json, updated_at "
+                        "FROM gateway_routing_legacy_pk ORDER BY updated_at ASC"
+                    )
+                    cursor.execute("DROP TABLE gateway_routing_legacy_pk")
+            conn.commit()
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
 
     def _heal_session_model_usage_pk(self, cursor: sqlite3.Cursor) -> None:
         """Rebuild ``session_model_usage`` when its PRIMARY KEY lacks ``task``.
@@ -464,53 +544,109 @@ class SessionSchemaMixin:
         UNIQUE constraint" — aborting the enclosing write transaction and
         silently zeroing all token *and* cost accounting (#73823).
 
-        Idempotent; runs unconditionally on every open, same pattern as
-        :meth:`_heal_gateway_routing_pk` above.  On healthy databases the
-        PRAGMA check short-circuits and this is a no-op.
+        Idempotent; runs unconditionally on every open inside ``BEGIN IMMEDIATE``,
+        and recovers any leftover ``session_model_usage_legacy_pk`` table.
         """
-        try:
-            rows = cursor.execute(
-                'PRAGMA table_info("session_model_usage")'
-            ).fetchall()
-        except sqlite3.OperationalError:
-            return
-        if not rows:
-            # Table doesn't exist yet — SCHEMA_SQL creates it correctly.
-            return
-
         def _col(row, idx, name):
             return row[idx] if isinstance(row, (tuple, list)) else row[name]
 
-        pk_cols = {
-            _col(r, 1, "name") for r in rows if _col(r, 5, "pk")
-        }
-        if "task" in pk_cols:
-            # task is already in the PK — healthy.
+        def _inspect(cur):
+            try:
+                rows = cur.execute(
+                    'PRAGMA table_info("session_model_usage")'
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return None, False
+            legacy_exists = (
+                cur.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='session_model_usage_legacy_pk'"
+                ).fetchone()
+                is not None
+            )
+            if not rows:
+                return None, legacy_exists
+            pk_cols = {
+                _col(r, 1, "name") for r in rows if _col(r, 5, "pk")
+            }
+            return pk_cols, legacy_exists
+
+        pk_cols, legacy_exists = _inspect(cursor)
+        if pk_cols is None and not legacy_exists:
+            return
+        if pk_cols is not None and "task" in pk_cols and not legacy_exists:
+            # task is already in the PK and no leftover table — healthy.
             return
 
         logger.info(
-            "session_model_usage has legacy primary key %r (missing task); "
-            "rebuilding with composite 6-column key",
-            sorted(pk_cols),
+            "session_model_usage requires PK heal/recovery (pk=%r, legacy_exists=%s)",
+            sorted(pk_cols) if pk_cols is not None else None,
+            legacy_exists,
         )
-        # FK-off window: the connection enables PRAGMA foreign_keys=ON
-        # before _init_schema runs, and session_model_usage.session_id
-        # REFERENCES sessions(id).  INSERT OR IGNORE does NOT suppress
-        # foreign-key violations (OR IGNORE only covers uniqueness/NOT
-        # NULL conflicts), so an orphaned usage row — possible after a
-        # partial prune while accounting was broken — would abort the
-        # whole rebuild.  Disable FK enforcement for the copy and restore
-        # it afterwards.  PRAGMA foreign_keys is a no-op inside a
-        # transaction, which is fine here: _init_schema runs on an
-        # isolation_level=None connection with no transaction open.
+        conn = cursor.connection
+        fk_row = cursor.execute("PRAGMA foreign_keys").fetchone()
+        prev_fk = int(fk_row[0]) if fk_row is not None else 1
+        # FK-off window MUST precede BEGIN IMMEDIATE (SQLite ignores
+        # PRAGMA foreign_keys=OFF inside an active transaction).
         cursor.execute("PRAGMA foreign_keys=OFF")
         try:
-            cursor.execute(
-                "ALTER TABLE session_model_usage "
-                "RENAME TO session_model_usage_legacy_pk"
-            )
-            cursor.execute(
-                """CREATE TABLE session_model_usage (
+            cursor.execute("BEGIN IMMEDIATE")
+            try:
+                pk_cols, legacy_exists = _inspect(cursor)
+                if pk_cols is None and not legacy_exists:
+                    conn.commit()
+                    return
+                if pk_cols is not None and "task" in pk_cols and not legacy_exists:
+                    conn.commit()
+                    return
+
+                if legacy_exists and pk_cols is not None and "task" in pk_cols:
+                    cursor.execute(
+                        """INSERT OR IGNORE INTO session_model_usage (
+                               session_id, model, billing_provider, billing_base_url,
+                               billing_mode, task, api_call_count, input_tokens,
+                               output_tokens, cache_read_tokens, cache_write_tokens,
+                               reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                               cost_status, cost_source, first_seen, last_seen
+                           )
+                           SELECT session_id, model,
+                                  COALESCE(billing_provider, ''),
+                                  COALESCE(billing_base_url, ''),
+                                  COALESCE(billing_mode, ''),
+                                  COALESCE(task, ''),
+                                  api_call_count, input_tokens,
+                                  output_tokens, cache_read_tokens, cache_write_tokens,
+                                  reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                                  cost_status, cost_source, first_seen, last_seen
+                           FROM session_model_usage_legacy_pk"""
+                    )
+                    cursor.execute("DROP TABLE session_model_usage_legacy_pk")
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_model_usage_session "
+                        "ON session_model_usage(session_id)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_model_usage_model "
+                        "ON session_model_usage(model)"
+                    )
+                    conn.commit()
+                    return
+
+                if pk_cols is not None and "task" not in pk_cols:
+                    if legacy_exists:
+                        cursor.execute(
+                            "ALTER TABLE session_model_usage "
+                            "RENAME TO session_model_usage_rebuild_src"
+                        )
+                        src_table = "session_model_usage_rebuild_src"
+                    else:
+                        cursor.execute(
+                            "ALTER TABLE session_model_usage "
+                            "RENAME TO session_model_usage_legacy_pk"
+                        )
+                        src_table = "session_model_usage_legacy_pk"
+                    cursor.execute(
+                        """CREATE TABLE session_model_usage (
     session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
     model TEXT NOT NULL,
     billing_provider TEXT NOT NULL DEFAULT '',
@@ -531,43 +667,70 @@ class SessionSchemaMixin:
     last_seen REAL,
     PRIMARY KEY (session_id, model, billing_provider, billing_base_url, billing_mode, task)
 )"""
-            )
-            # OR IGNORE: while the PK was wrong the reconciler may have left
-            # ``task`` NULL on old rows; COALESCE to '' can theoretically
-            # collide with a genuine ''-task row — keep the first, drop the
-            # duplicate rather than fail the heal.
-            cursor.execute(
-                """INSERT OR IGNORE INTO session_model_usage (
-                       session_id, model, billing_provider, billing_base_url,
-                       billing_mode, task, api_call_count, input_tokens,
-                       output_tokens, cache_read_tokens, cache_write_tokens,
-                       reasoning_tokens, estimated_cost_usd, actual_cost_usd,
-                       cost_status, cost_source, first_seen, last_seen
-                   )
-                   SELECT session_id, model,
-                          COALESCE(billing_provider, ''),
-                          COALESCE(billing_base_url, ''),
-                          COALESCE(billing_mode, ''),
-                          COALESCE(task, ''),
-                          api_call_count, input_tokens,
-                          output_tokens, cache_read_tokens, cache_write_tokens,
-                          reasoning_tokens, estimated_cost_usd, actual_cost_usd,
-                          cost_status, cost_source, first_seen, last_seen
-                   FROM session_model_usage_legacy_pk"""
-            )
-            cursor.execute("DROP TABLE session_model_usage_legacy_pk")
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_model_usage_session "
-                "ON session_model_usage(session_id)"
-            )
-            cursor.execute(
-                "CREATE INDEX IF NOT EXISTS idx_session_model_usage_model "
-                "ON session_model_usage(model)"
-            )
-        except sqlite3.OperationalError as exc:
-            logger.debug("session_model_usage PK heal skipped: %s", exc)
+                    )
+                    # OR IGNORE: while the PK was wrong the reconciler may have left
+                    # ``task`` NULL on old rows; COALESCE to '' can theoretically
+                    # collide with a genuine ''-task row — keep the first, drop the
+                    # duplicate rather than fail the heal.
+                    cursor.execute(
+                        """INSERT OR IGNORE INTO session_model_usage (
+                               session_id, model, billing_provider, billing_base_url,
+                               billing_mode, task, api_call_count, input_tokens,
+                               output_tokens, cache_read_tokens, cache_write_tokens,
+                               reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                               cost_status, cost_source, first_seen, last_seen
+                           )
+                           SELECT session_id, model,
+                                  COALESCE(billing_provider, ''),
+                                  COALESCE(billing_base_url, ''),
+                                  COALESCE(billing_mode, ''),
+                                  COALESCE(task, ''),
+                                  api_call_count, input_tokens,
+                                  output_tokens, cache_read_tokens, cache_write_tokens,
+                                  reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                                  cost_status, cost_source, first_seen, last_seen
+                           FROM """
+                        + src_table
+                    )
+                    if legacy_exists:
+                        cursor.execute(
+                            """INSERT OR IGNORE INTO session_model_usage (
+                                   session_id, model, billing_provider, billing_base_url,
+                                   billing_mode, task, api_call_count, input_tokens,
+                                   output_tokens, cache_read_tokens, cache_write_tokens,
+                                   reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                                   cost_status, cost_source, first_seen, last_seen
+                               )
+                               SELECT session_id, model,
+                                      COALESCE(billing_provider, ''),
+                                      COALESCE(billing_base_url, ''),
+                                      COALESCE(billing_mode, ''),
+                                      COALESCE(task, ''),
+                                      api_call_count, input_tokens,
+                                      output_tokens, cache_read_tokens, cache_write_tokens,
+                                      reasoning_tokens, estimated_cost_usd, actual_cost_usd,
+                                      cost_status, cost_source, first_seen, last_seen
+                               FROM session_model_usage_legacy_pk"""
+                        )
+                        cursor.execute(f"DROP TABLE {src_table}")
+                    cursor.execute("DROP TABLE session_model_usage_legacy_pk")
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_model_usage_session "
+                        "ON session_model_usage(session_id)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_model_usage_model "
+                        "ON session_model_usage(model)"
+                    )
+                conn.commit()
+            except BaseException:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
         finally:
-            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute(f"PRAGMA foreign_keys={'ON' if prev_fk else 'OFF'}")
 
     def _init_schema(self):
         """Create tables and FTS if they don't exist, reconcile columns.
@@ -981,10 +1144,8 @@ class SessionSchemaMixin:
             # its inline triggers exist (via the legacy DDL), and skip the
             # v23 view/external tables entirely. Fresh installs and opted-in
             # DBs have no legacy inline FTS, so they get the v23 DDL.
+            existing_triggers = self._present_fts_triggers(cursor)
             if self._db_has_legacy_inline_fts(cursor):
-                triggers_need_repair = (
-                    self._fts_trigger_count(cursor) < len(_FTS_TRIGGERS)
-                )
                 self._fts_enabled = self._ensure_fts_schema(
                     cursor, "messages_fts", LEGACY_FTS_SQL
                 )
@@ -993,14 +1154,17 @@ class SessionSchemaMixin:
                         cursor, "messages_fts_trigram", LEGACY_FTS_TRIGRAM_SQL
                     )
                     self._trigram_available = trigram_enabled
+                    required_triggers = (
+                        set(_FTS_TRIGGERS) if trigram_enabled else set(_FTS_BASE_TRIGGERS)
+                    )
+                    triggers_need_repair = not required_triggers.issubset(
+                        existing_triggers
+                    )
                     if triggers_need_repair:
                         self._rebuild_legacy_fts_indexes(
                             cursor, include_trigram=trigram_enabled
                         )
             else:
-                triggers_need_repair = (
-                    self._fts_trigger_count(cursor) < len(_FTS_TRIGGERS)
-                )
                 self._fts_enabled = self._ensure_fts_schema(
                     cursor, "messages_fts", FTS_SQL
                 )
@@ -1013,6 +1177,12 @@ class SessionSchemaMixin:
                         cursor, "messages_fts_trigram", FTS_TRIGRAM_SQL
                     )
                     self._trigram_available = trigram_enabled
+                    required_triggers = (
+                        set(_FTS_TRIGGERS) if trigram_enabled else set(_FTS_BASE_TRIGGERS)
+                    )
+                    triggers_need_repair = not required_triggers.issubset(
+                        existing_triggers
+                    )
                     if triggers_need_repair:
                         self._rebuild_fts_indexes(
                             cursor,

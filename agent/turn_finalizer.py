@@ -195,6 +195,7 @@ def finalize_turn(
     completed = (
         final_response is not None
         and not failed
+        and not interrupted
         and (
             api_call_count < agent.max_iterations
             or normal_text_response
@@ -305,7 +306,16 @@ def finalize_turn(
         # Compare content (not just role) so a verification candidate that
         # matches the final response is not duplicated at budget
         # exhaustion. (#65919 §7)
-        if final_response and not interrupted:
+        # Never re-append delivery-only fallback text when the turn ended on
+        # ``empty_response_exhausted``: ``_drop_trailing_empty_response_scaffolding``
+        # just stripped the ``_empty_terminal_sentinel`` row specifically so
+        # neither ``"(empty)"`` nor raw chain-of-thought leaks into durable
+        # transcript history and poisons later turns.
+        if (
+            final_response
+            and not interrupted
+            and _turn_exit_reason != "empty_response_exhausted"
+        ):
             try:
                 _tail = messages[-1] if messages else None
             except Exception:

@@ -113,6 +113,46 @@ export function ContextUsagePanel({
       {loading && <p className="text-[0.6875rem] text-muted-foreground">{copy.loading}</p>}
 
       {!loading && !categories.length && <p className="text-[0.6875rem] text-muted-foreground">{copy.empty}</p>}
+
+      <div
+        className="flex flex-col gap-1 border-t border-(--ui-stroke-tertiary) pt-2 text-[0.6875rem]"
+        data-slot="context-usage-telemetry"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">{copy.cacheHit}</span>
+          {typeof currentUsage.cache_hit_percent === 'number' ? (
+            <span className="tabular-nums text-foreground">
+              {Math.max(0, Math.min(100, Math.round(currentUsage.cache_hit_percent)))}%
+              {typeof currentUsage.last_prompt_tokens === 'number' && currentUsage.last_prompt_tokens > 0
+                ? ` (${compactNumber(currentUsage.last_cache_read ?? 0)} / ${compactNumber(currentUsage.last_prompt_tokens)})`
+                : currentUsage.last_cache_read
+                  ? ` (${compactNumber(currentUsage.last_cache_read)} read)`
+                  : currentUsage.cache_read
+                    ? ` (${compactNumber(currentUsage.cache_read)} total)`
+                    : ''}
+            </span>
+          ) : (
+            <span className="text-muted-foreground">{copy.pendingTurn}</span>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-muted-foreground">{copy.lastTurnTps}</span>
+          {typeof currentUsage.last_tps === 'number' && currentUsage.last_tps > 0 ? (
+            <span className="tabular-nums text-foreground">
+              {currentUsage.last_tps.toFixed(1)} tok/s
+              {typeof currentUsage.last_output_tokens === 'number' &&
+              currentUsage.last_output_tokens > 0 &&
+              typeof currentUsage.last_latency_s === 'number' &&
+              currentUsage.last_latency_s > 0
+                ? ` (${compactNumber(currentUsage.last_output_tokens)} / ${currentUsage.last_latency_s.toFixed(1)}s)`
+                : ''}
+            </span>
+          ) : (
+            <span className="text-muted-foreground">{copy.pendingTurn}</span>
+          )}
+        </div>
+      </div>
     </div>
   )
 }

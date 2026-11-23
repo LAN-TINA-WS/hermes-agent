@@ -2,7 +2,13 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { mergeActiveWork, normalizeActiveWork, quitPromptFor } from './quit-guard'
+import {
+  type ActiveWork,
+  createBeforeQuitController,
+  mergeActiveWork,
+  normalizeActiveWork,
+  quitPromptFor
+} from './quit-guard'
 
 test('normalizeActiveWork drops junk and keeps the count at least the title count', () => {
   assert.deepEqual(normalizeActiveWork(null), { count: 0, titles: [] })
@@ -59,4 +65,185 @@ test('quitPromptFor speaks singular for one chat', () => {
   assert.ok(prompt)
   assert.equal(prompt.message, 'Hermes is still working on 1 chat.')
   assert.ok(prompt.detail.includes('mid-turn'))
+})
+
+test('before-quit while quitPromptOpen prevents second quit without stacking dialogs or running sync teardown', async () => {
+  let resolvePrompt!: (result: { response: number }) => void
+  let promptCalls = 0
+  let syncTeardowns = 0
+  let retriggered = 0
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 1, titles: ['Chat A'] }) as ActiveWork,
+    getParentWindow: () => ({ isDestroyed: () => false }),
+    hasPendingSsh: () => false,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {
+      retriggered += 1
+    },
+    runSshTeardown: async () => {},
+    runSyncTeardown: () => {
+      syncTeardowns += 1
+    },
+    showPrompt: () => {
+      promptCalls += 1
+
+      return new Promise(resolve => {
+        resolvePrompt = resolve
+      })
+    }
+  })
+
+  let prevented1 = false
+  let prevented2 = false
+
+  controller.handleBeforeQuit({ preventDefault: () => (prevented1 = true) })
+  controller.handleBeforeQuit({ preventDefault: () => (prevented2 = true) })
+
+  assert.equal(prevented1, true)
+  assert.equal(prevented2, true)
+  assert.equal(promptCalls, 1)
+  assert.equal(syncTeardowns, 0)
+  assert.equal(controller.getState().quitPromptOpen, true)
+
+  resolvePrompt({ response: 1 })
+  await Promise.resolve()
+
+  assert.equal(retriggered, 1)
+  assert.equal(controller.getState().quitConfirmedWithActiveWork, true)
+
+  let prevented3 = false
+
+  controller.handleBeforeQuit({ preventDefault: () => (prevented3 = true) })
+  assert.equal(prevented3, false)
+  assert.equal(syncTeardowns, 1)
+})
+
+test('before-quit async SSH teardown returns early without falling through to sync teardown, then runs sync teardown once on retrigger', async () => {
+  const events: string[] = []
+  let resolveSsh!: () => void
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 0, titles: [] }),
+    getParentWindow: () => ({ isDestroyed: () => false }),
+    hasPendingSsh: () => true,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {
+      events.push('retriggerQuit')
+      let preventedOnRetrigger = false
+
+      controller.handleBeforeQuit({ preventDefault: () => (preventedOnRetrigger = true) })
+      events.push(`retriggerPrevented:${preventedOnRetrigger}`)
+    },
+    runSshTeardown: () => {
+      events.push('sshTeardown:start')
+
+      return new Promise<void>(resolve => {
+        resolveSsh = () => {
+          events.push('sshTeardown:done')
+          resolve()
+        }
+      })
+    },
+    runSyncTeardown: () => {
+      events.push('syncTeardown')
+    },
+    showPrompt: async () => ({ response: 1 })
+  })
+
+  let prevented = false
+
+  controller.handleBeforeQuit({ preventDefault: () => (prevented = true) })
+  assert.equal(prevented, true)
+  assert.deepEqual(events, ['sshTeardown:start'])
+
+  resolveSsh()
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.deepEqual(events, [
+    'sshTeardown:start',
+    'sshTeardown:done',
+    'retriggerQuit',
+    'syncTeardown',
+    'retriggerPrevented:false'
+  ])
+})
+
+test('before-quit still sets sshQuitTeardownDone and retriggers quit if SSH teardown rejects', async () => {
+  let syncTeardowns = 0
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 0, titles: [] }),
+    getParentWindow: () => ({ isDestroyed: () => false }),
+    hasPendingSsh: () => true,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {
+      controller.handleBeforeQuit({ preventDefault: () => {} })
+    },
+    runSshTeardown: async () => {
+      throw new Error('ssh close failed')
+    },
+    runSyncTeardown: () => {
+      syncTeardowns += 1
+    },
+    showPrompt: async () => ({ response: 1 })
+  })
+
+  controller.handleBeforeQuit({ preventDefault: () => {} })
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(controller.getState().sshQuitTeardownDone, true)
+  assert.equal(syncTeardowns, 1)
+})
+
+test('before-quit while async SSH teardown is in flight prevents quit without starting duplicate SSH teardown or retriggering twice', async () => {
+  let sshStartCount = 0
+  let retriggered = 0
+  let syncTeardowns = 0
+  let resolveSsh!: () => void
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 0, titles: [] }),
+    getParentWindow: () => ({ isDestroyed: () => false }),
+    hasPendingSsh: () => true,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {
+      retriggered += 1
+      controller.handleBeforeQuit({ preventDefault: () => {} })
+    },
+    runSshTeardown: () => {
+      sshStartCount += 1
+
+      return new Promise<void>(resolve => {
+        resolveSsh = resolve
+      })
+    },
+    runSyncTeardown: () => {
+      syncTeardowns += 1
+    },
+    showPrompt: async () => ({ response: 1 })
+  })
+
+  let prevented1 = false
+  let prevented2 = false
+
+  controller.handleBeforeQuit({ preventDefault: () => (prevented1 = true) })
+  controller.handleBeforeQuit({ preventDefault: () => (prevented2 = true) })
+
+  assert.equal(prevented1, true)
+  assert.equal(prevented2, true)
+  assert.equal(sshStartCount, 1)
+  assert.equal(retriggered, 0)
+  assert.equal(syncTeardowns, 0)
+  assert.equal(controller.getState().sshQuitTeardownInFlight, true)
+  assert.equal(controller.getState().sshQuitTeardownDone, false)
+
+  resolveSsh()
+  await new Promise(resolve => setTimeout(resolve, 0))
+
+  assert.equal(sshStartCount, 1)
+  assert.equal(retriggered, 1)
+  assert.equal(syncTeardowns, 1)
+  assert.equal(controller.getState().sshQuitTeardownInFlight, false)
+  assert.equal(controller.getState().sshQuitTeardownDone, true)
 })

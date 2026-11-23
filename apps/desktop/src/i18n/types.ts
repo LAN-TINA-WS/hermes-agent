@@ -1106,6 +1106,17 @@ export interface Translations {
     restartGateway: string
     gatewayRestartFailed: string
     updateHermes: string
+    vertexRegion: {
+      autoFailover: string
+      failoverHeading: string
+      failoverOn: string
+      failoverPinned: string
+      pinnedShort: string
+      placeholder: string
+      regionLabels: Record<string, string>
+      regionsHeading: string
+      title: string
+    }
     actionRunning: string
     actionDone: string
     actionFailed: string
@@ -2112,6 +2123,7 @@ export interface Translations {
       turnRunning: string
       contextUsage: string
       contextUsagePanel: {
+        cacheHit: string
         categories: {
           conversation: string
           mcp: string
@@ -2123,10 +2135,13 @@ export interface Translations {
           tool_definitions: string
         }
         empty: string
+        lastTurnTps: string
         loading: string
+        pendingTurn: string
         percentFull: (percent: number) => string
         title: string
         tokenSummary: (used: string, max: string) => string
+        vertexRegion: string
       }
       session: string
       yoloOn: string

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -22,6 +23,21 @@ logger = logging.getLogger(__name__)
 
 _skill_commands: Dict[str, Dict[str, Any]] = {}
 _skill_commands_platform: Optional[str] = None
+_skill_commands_lock = threading.RLock()
+_skill_commands_state_lock = threading.Lock()
+
+
+def _resolve_skills_dir() -> Path:
+    """Resolve the active skills directory dynamically (honoring profile ContextVar & monkeypatches)."""
+    from tools import skills_tool
+
+    get_dir = getattr(skills_tool, "get_skills_dir", None)
+    if callable(get_dir):
+        return Path(get_dir())
+    private_get_dir = getattr(skills_tool, "_skills_dir", None)
+    if callable(private_get_dir):
+        return Path(private_get_dir())
+    return Path(skills_tool.SKILLS_DIR)
 # Patterns for sanitizing skill names into clean hyphen-separated slugs.
 _SKILL_INVALID_CHARS = re.compile(r"[^a-z0-9-]")
 _SKILL_MULTI_HYPHEN = re.compile(r"-{2,}")
@@ -196,7 +212,7 @@ def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tu
         return None
 
     try:
-        from tools.skills_tool import SKILLS_DIR, skill_view
+        from tools.skills_tool import skill_view
         from agent.skill_utils import normalize_skill_lookup_name
 
         normalized = normalize_skill_lookup_name(raw_identifier)
@@ -222,7 +238,7 @@ def _load_skill_payload(skill_identifier: str, task_id: str | None = None) -> tu
         skill_dir = Path(abs_skill_dir)
     elif skill_path:
         try:
-            skill_dir = SKILLS_DIR / Path(skill_path).parent
+            skill_dir = _resolve_skills_dir() / Path(skill_path).parent
         except Exception:
             skill_dir = None
 
@@ -277,8 +293,6 @@ def _build_skill_message(
     session_id: str | None = None,
 ) -> str:
     """Format a loaded skill into a user/system message payload."""
-    from tools.skills_tool import SKILLS_DIR
-
     content = str(loaded_skill.get("content") or "")
 
     # ── Template substitution and inline-shell expansion ──
@@ -346,7 +360,7 @@ def _build_skill_message(
 
     if supporting and skill_dir:
         try:
-            skill_view_target = str(skill_dir.relative_to(SKILLS_DIR))
+            skill_view_target = str(skill_dir.relative_to(_resolve_skills_dir()))
         except ValueError:
             # Skill is from an external dir — use the skill name instead
             skill_view_target = skill_dir.name
@@ -378,93 +392,98 @@ def scan_skill_commands() -> Dict[str, Dict[str, Any]]:
         Dict mapping "/skill-name" to {name, description, skill_md_path, skill_dir}.
     """
     global _skill_commands, _skill_commands_platform
-    _skill_commands_platform = _resolve_skill_commands_platform()
-    _skill_commands = {}
-    try:
-        from tools.skills_tool import SKILLS_DIR, _parse_frontmatter, skill_matches_platform, skill_matches_environment, _get_disabled_skill_names
-        from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
-        from hermes_cli.commands import resolve_command
-        disabled = _get_disabled_skill_names()
-        seen_names: set = set()
+    with _skill_commands_lock:
+        current_platform = _resolve_skill_commands_platform()
+        new_commands: Dict[str, Dict[str, Any]] = {}
+        try:
+            from tools.skills_tool import _parse_frontmatter, skill_matches_platform, skill_matches_environment, _get_disabled_skill_names
+            from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
+            from hermes_cli.commands import resolve_command
+            disabled = _get_disabled_skill_names()
+            seen_names: set = set()
+            skills_dir = _resolve_skills_dir()
 
-        # Scan local dir first, then external dirs
-        dirs_to_scan = []
-        if SKILLS_DIR.exists():
-            dirs_to_scan.append(SKILLS_DIR)
-        dirs_to_scan.extend(get_external_skills_dirs())
+            # Scan local dir first, then external dirs
+            dirs_to_scan = []
+            if skills_dir.exists():
+                dirs_to_scan.append(skills_dir)
+            dirs_to_scan.extend(get_external_skills_dirs())
 
-        for scan_dir in dirs_to_scan:
-            for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
-                if any(part in {'.git', '.github', '.hub', '.archive'} for part in skill_md.parts):
-                    continue
-                try:
-                    content = skill_md.read_text(encoding='utf-8')
-                    frontmatter, body = _parse_frontmatter(content)
-                    # Skip skills incompatible with the current OS platform
-                    if not skill_matches_platform(frontmatter):
+            for scan_dir in dirs_to_scan:
+                for skill_md in iter_skill_index_files(scan_dir, "SKILL.md"):
+                    if any(part in {'.git', '.github', '.hub', '.archive'} for part in skill_md.parts):
                         continue
-                    # Skip skills not relevant to the current runtime env
-                    # (kanban/docker/s6). Offer-time only; explicit load bypasses.
-                    if not skill_matches_environment(frontmatter):
+                    try:
+                        content = skill_md.read_text(encoding='utf-8')
+                        frontmatter, body = _parse_frontmatter(content)
+                        # Skip skills incompatible with the current OS platform
+                        if not skill_matches_platform(frontmatter):
+                            continue
+                        # Skip skills not relevant to the current runtime env
+                        # (kanban/docker/s6). Offer-time only; explicit load bypasses.
+                        if not skill_matches_environment(frontmatter):
+                            continue
+                        name = frontmatter.get('name', skill_md.parent.name)
+                        if name in seen_names:
+                            continue
+                        # Respect user's disabled skills config
+                        if name in disabled:
+                            continue
+                        description = frontmatter.get('description', '')
+                        if not description:
+                            for line in body.strip().split('\n'):
+                                line = line.strip()
+                                if line and not line.startswith('#'):
+                                    description = line[:80]
+                                    break
+                        seen_names.add(name)
+                        # Normalize to hyphen-separated slug, stripping
+                        # non-alnum chars (e.g. +, /) to avoid invalid
+                        # Telegram command names downstream.
+                        cmd_name = name.lower().replace(' ', '-').replace('_', '-')
+                        cmd_name = _SKILL_INVALID_CHARS.sub('', cmd_name)
+                        cmd_name = _SKILL_MULTI_HYPHEN.sub('-', cmd_name).strip('-')
+                        if not cmd_name:
+                            continue
+                        # Skip if this skill's auto-generated /command collides
+                        # with a core Hermes slash command (name or alias). The
+                        # skill remains fully loadable via /skill <name>.
+                        # Uses resolve_command() so aliases and case variants are
+                        # covered without maintaining a separate cache.
+                        if resolve_command(cmd_name) is not None:
+                            logger.warning(
+                                "Skill %r generates slash command '/%s' which "
+                                "collides with a core Hermes command; skipping "
+                                "auto-registration. Use '/skill %s' instead.",
+                                name, cmd_name, name,
+                            )
+                            continue
+                        # Dedup on the resolved slug, not just the raw name: two
+                        # distinct frontmatter names can normalize to the same
+                        # slug (e.g. "git_helper" vs "git-helper"). First-wins
+                        # preserves local-before-external precedence.
+                        cmd_key = f"/{cmd_name}"
+                        if cmd_key in new_commands:
+                            logger.warning(
+                                "Skill %r maps to slash command %s already claimed "
+                                "by %r; keeping the first and skipping this one.",
+                                name, cmd_key, new_commands[cmd_key]["name"],
+                            )
+                            continue
+                        new_commands[cmd_key] = {
+                            "name": name,
+                            "description": description or f"Invoke the {name} skill",
+                            "skill_md_path": str(skill_md),
+                            "skill_dir": str(skill_md.parent),
+                        }
+                    except Exception:
                         continue
-                    name = frontmatter.get('name', skill_md.parent.name)
-                    if name in seen_names:
-                        continue
-                    # Respect user's disabled skills config
-                    if name in disabled:
-                        continue
-                    description = frontmatter.get('description', '')
-                    if not description:
-                        for line in body.strip().split('\n'):
-                            line = line.strip()
-                            if line and not line.startswith('#'):
-                                description = line[:80]
-                                break
-                    seen_names.add(name)
-                    # Normalize to hyphen-separated slug, stripping
-                    # non-alnum chars (e.g. +, /) to avoid invalid
-                    # Telegram command names downstream.
-                    cmd_name = name.lower().replace(' ', '-').replace('_', '-')
-                    cmd_name = _SKILL_INVALID_CHARS.sub('', cmd_name)
-                    cmd_name = _SKILL_MULTI_HYPHEN.sub('-', cmd_name).strip('-')
-                    if not cmd_name:
-                        continue
-                    # Skip if this skill's auto-generated /command collides
-                    # with a core Hermes slash command (name or alias). The
-                    # skill remains fully loadable via /skill <name>.
-                    # Uses resolve_command() so aliases and case variants are
-                    # covered without maintaining a separate cache.
-                    if resolve_command(cmd_name) is not None:
-                        logger.warning(
-                            "Skill %r generates slash command '/%s' which "
-                            "collides with a core Hermes command; skipping "
-                            "auto-registration. Use '/skill %s' instead.",
-                            name, cmd_name, name,
-                        )
-                        continue
-                    # Dedup on the resolved slug, not just the raw name: two
-                    # distinct frontmatter names can normalize to the same
-                    # slug (e.g. "git_helper" vs "git-helper"). First-wins
-                    # preserves local-before-external precedence.
-                    cmd_key = f"/{cmd_name}"
-                    if cmd_key in _skill_commands:
-                        logger.warning(
-                            "Skill %r maps to slash command %s already claimed "
-                            "by %r; keeping the first and skipping this one.",
-                            name, cmd_key, _skill_commands[cmd_key]["name"],
-                        )
-                        continue
-                    _skill_commands[cmd_key] = {
-                        "name": name,
-                        "description": description or f"Invoke the {name} skill",
-                        "skill_md_path": str(skill_md),
-                        "skill_dir": str(skill_md.parent),
-                    }
-                except Exception:
-                    continue
-    except Exception:
-        pass
-    return _skill_commands
+        except Exception:
+            pass
+        with _skill_commands_state_lock:
+            _skill_commands_platform = current_platform
+            _skill_commands = new_commands
+        return dict(new_commands)
 
 
 def get_skill_commands() -> Dict[str, Dict[str, Any]]:
@@ -474,12 +493,20 @@ def get_skill_commands() -> Dict[str, Dict[str, Any]]:
     process serving Telegram and Discord concurrently) so each platform
     sees its own ``skills.platform_disabled`` view (#14536).
     """
-    if (
-        not _skill_commands
-        or _skill_commands_platform != _resolve_skill_commands_platform()
-    ):
-        scan_skill_commands()
-    return _skill_commands
+    current_platform = _resolve_skill_commands_platform()
+    with _skill_commands_state_lock:
+        commands = _skill_commands
+        cached_platform = _skill_commands_platform
+    if commands and cached_platform == current_platform:
+        return dict(commands)
+    with _skill_commands_lock:
+        current_platform = _resolve_skill_commands_platform()
+        with _skill_commands_state_lock:
+            commands = _skill_commands
+            cached_platform = _skill_commands_platform
+        if commands and cached_platform == current_platform:
+            return dict(commands)
+        return scan_skill_commands()
 
 
 def reload_skills() -> Dict[str, Any]:
@@ -521,13 +548,16 @@ def reload_skills() -> Dict[str, Any]:
             out[bare] = (info or {}).get("description") or ""
         return out
 
-    before = _snapshot(_skill_commands)
+    with _skill_commands_lock:
+        with _skill_commands_state_lock:
+            current_cmds = dict(_skill_commands)
+        before = _snapshot(current_cmds)
 
-    # Rescan the skills dir. ``scan_skill_commands`` resets
-    # ``_skill_commands = {}`` internally and repopulates it.
-    new_commands = scan_skill_commands()
+        # Rescan the skills dir. ``scan_skill_commands`` builds a fresh map and
+        # atomically swaps ``_skill_commands``.
+        new_commands = scan_skill_commands()
 
-    after = _snapshot(new_commands)
+        after = _snapshot(new_commands)
 
     added_names = sorted(set(after) - set(before))
     removed_names = sorted(set(before) - set(after))

@@ -274,6 +274,19 @@ export const $attentionSessionIds = computed(
     ))
 )
 
+let liveSessionProfiles: readonly string[] = []
+export const $liveSessionProfiles = computed($sessionStates, states => {
+  const profiles = new Set<string>()
+
+  for (const state of Object.values(states)) {
+    if ((state.busy || state.needsInput) && state.profile) {
+      profiles.add(normalizeProfileKey(state.profile))
+    }
+  }
+
+  return (liveSessionProfiles = stableArray(liveSessionProfiles, [...profiles].sort()))
+})
+
 // ---------------------------------------------------------------------------
 // Session tiles.
 // ---------------------------------------------------------------------------
@@ -430,6 +443,20 @@ export function resetTileRuntimeBindings() {
   }
 }
 
+/** Drop the live runtime binding for a single reclaimed runtime id so the
+ *  bound tile re-resumes against the backend. */
+export function clearTileRuntimeBinding(runtimeId: string) {
+  if (!runtimeId) {
+    return
+  }
+
+  const tiles = $sessionTiles.get()
+
+  if (tiles.some(t => t.runtimeId === runtimeId)) {
+    $sessionTiles.set(tiles.map(t => (t.runtimeId === runtimeId ? toStored(t) : t)))
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Delegate — the wiring layer (which owns the gateway + session cache) plugs
 // its actions in; tile UI calls through here. Same inversion as the tree
@@ -446,6 +473,8 @@ export interface SessionTileDelegate {
   /** Run a slash command against a tile's session (app-level effects — e.g.
    *  branch/handoff — act on the main surface, as they should). */
   executeSlash(rawCommand: string, sessionId: string): Promise<void>
+  /** Evict a stale runtime id from the wiring cache + tile bindings. */
+  evictRuntime?(runtimeId: string): void
   /** Interrupt a tile's running turn. */
   interruptSession(runtimeId: string): Promise<void>
   /** Bind a live runtime id for a stored session (resume without touching
@@ -458,14 +487,14 @@ export interface SessionTileDelegate {
   updateSession(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState): ClientSessionState
 }
 
-let delegate: SessionTileDelegate | null = null
+export const $sessionTileDelegate = atom<SessionTileDelegate | null>(null)
 
 export function setSessionTileDelegate(next: SessionTileDelegate) {
-  delegate = next
+  $sessionTileDelegate.set(next)
 }
 
 export function sessionTileDelegate(): SessionTileDelegate | null {
-  return delegate
+  return $sessionTileDelegate.get()
 }
 
 /** Reorder tiles to match layout-tree encounter order (stored ids in the order
@@ -678,10 +707,10 @@ export function reuseBlankDraftTile(storedSessionId: string): boolean {
 const closedTilesByProfile: Record<string, SessionTile[]> = {}
 const closedStack = (): SessionTile[] => (closedTilesByProfile[profileKey()] ??= [])
 
-export function closeSessionTile(storedSessionId: string) {
+export function closeSessionTile(storedSessionId: string, options?: { recordHistory?: boolean }) {
   const tile = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)
 
-  if (tile) {
+  if (tile && options?.recordHistory !== false) {
     closedStack().push({ anchor: tile.anchor, before: tile.before, dir: tile.dir, storedSessionId })
   }
 

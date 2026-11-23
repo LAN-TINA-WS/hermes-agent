@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
 import { useCallback, useEffect, useMemo } from 'react'
 
+import { normalizePathKey } from '@/lib/path-url'
 import { $connection } from '@/store/session'
 import { $workspaceChangeTick, consumeWorkspaceChange } from '@/store/workspace-events'
 
@@ -35,8 +36,10 @@ function patchNode(nodes: TreeNode[] | undefined | null, id: string, patch: (n: 
     return []
   }
 
+  const targetKey = normalizePathKey(id)
+
   return nodes.map(n => {
-    if (n.id === id) {
+    if (normalizePathKey(n.id) === targetKey) {
       return patch(n)
     }
 
@@ -49,8 +52,10 @@ function patchNode(nodes: TreeNode[] | undefined | null, id: string, patch: (n: 
 }
 
 function findNode(nodes: TreeNode[], id: string): null | TreeNode {
+  const targetKey = normalizePathKey(id)
+
   for (const node of nodes) {
-    if (node.id === id) {
+    if (normalizePathKey(node.id) === targetKey) {
       return node
     }
 
@@ -265,7 +270,27 @@ async function revalidateTree(cwd: string, change: { dirs: string[]; full: boole
   if (!change.full && change.dirs.length) {
     // Only re-read changed dirs that are actually loaded (root, or an expanded
     // folder); a change inside a collapsed/absent dir isn't visible → skip.
-    const targets = change.dirs.filter(dir => dir === rootPath || findNode(state.data, dir)?.children)
+    // Resolve back to the tree's native node id / rootPath spelling so Windows
+    // separator/casing differences (`D:/repo/src` vs `D:\repo\src`) still match.
+    const rootKey = normalizePathKey(rootPath)
+    const targetByKey = new Map<string, string>()
+
+    for (const dir of change.dirs) {
+      const dirKey = normalizePathKey(dir)
+
+      if (dirKey === rootKey) {
+        targetByKey.set(dirKey, rootPath)
+        continue
+      }
+
+      const existing = findNode(state.data, dir)
+
+      if (existing?.children) {
+        targetByKey.set(dirKey, existing.id)
+      }
+    }
+
+    const targets = [...targetByKey.values()]
 
     if (!targets.length) {
       return
@@ -286,7 +311,7 @@ async function revalidateTree(cwd: string, change: { dirs: string[]; full: boole
         }
 
         data =
-          dir === rootPath
+          normalizePathKey(dir) === rootKey
             ? mergeChildren(data, entries)
             : patchNode(data, dir, node =>
                 node.children ? { ...node, children: mergeChildren(node.children, entries) } : node

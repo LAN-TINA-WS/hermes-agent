@@ -61,6 +61,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List, Tuple, Union
 from pathlib import Path
@@ -363,7 +364,7 @@ def _read_command_output_files(stdout_path: str, stderr_path: str) -> tuple[str,
     stdout = stderr = ""
     for path, slot in ((stdout_path, "stdout"), (stderr_path, "stderr")):
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
                 text = f.read().strip()
         except OSError:
             continue
@@ -380,6 +381,29 @@ def _unlink_command_output_files(*paths: str) -> None:
             os.unlink(path)
         except OSError:
             pass
+
+
+def _kill_browser_proc_tree(proc: subprocess.Popen) -> None:
+    """Force-kill a timed-out browser subprocess and its descendant tree."""
+    pid = getattr(proc, "pid", None)
+    if pid:
+        try:
+            from gateway.status import terminate_pid
+            terminate_pid(pid, force=True)
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+    else:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _format_browser_timeout_error(
@@ -1176,72 +1200,74 @@ def _run_chrome_fallback_command(
         full = base_args + [cmd] + cmd_args
         # Use temp-file stdout/stderr pattern (same as _run_browser_command)
         # to avoid pipe hang from agent-browser daemon inheriting fds.
-        stdout_path = os.path.join(task_socket_dir, f"_stdout_{cmd}")
-        stderr_path = os.path.join(task_socket_dir, f"_stderr_{cmd}")
+        _nonce = uuid.uuid4().hex[:8]
+        stdout_path = os.path.join(task_socket_dir, f"_stdout_{cmd}_{_nonce}")
+        stderr_path = os.path.join(task_socket_dir, f"_stderr_{cmd}_{_nonce}")
         stdout_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            # On Windows, launch the child in a new process group so parent
-            # console Ctrl+C doesn't kill it with STATUS_CONTROL_C_EXIT
-            # (0xC000013A = rc 3221225786), AND insulate its stdio + handle
-            # inheritance from the parent.
-            #
-            # Additional Windows hardening beyond CREATE_NEW_PROCESS_GROUP:
-            # * STARTF_USESTDHANDLES + explicit handles → CreateProcess hands
-            #   the child ONLY our three chosen handles (DEVNULL stdin +
-            #   temp-file stdout/stderr). Without this, some parents leak
-            #   console handles that break downstream grandchild spawns — the
-            #   agent-browser Rust binary spawns a detached daemon grandchild,
-            #   and that grandchild's CreateProcess dies silently
-            #   ("Daemon process exited during startup with no error output")
-            #   when inherited parent handles are in a weird state. Observed
-            #   in the Hermes CLI where sys.stdout and sys.stderr both report
-            #   fileno=1 (stderr dup'd onto stdout at the OS level).
-            # * close_fds=True → block inheritance of every other handle.
-            #   (Default on POSIX; must be explicit on Windows for stdio.)
-            _popen_extra: dict = {}
-            if os.name == "nt":
-                # CREATE_NO_WINDOW → don't attach a console (cmd.exe would
-                # otherwise briefly allocate one for the .cmd shim).
-                # Do NOT add CREATE_NEW_PROCESS_GROUP: on Python 3.11 Windows
-                # it interacts with asyncio's ProactorEventLoop such that the
-                # subprocess creation cancels the running loop task, which
-                # surfaces as KeyboardInterrupt in app.run() and tears down
-                # the CLI mid-turn. The agent thread's subprocess spawn
-                # unwound MainThread's prompt_toolkit loop that way — see
-                # diag log: "asyncio.CancelledError → KeyboardInterrupt".
-                _popen_extra["creationflags"] = windows_hide_flags()
-                _popen_extra["close_fds"] = True
-                _si = subprocess.STARTUPINFO()
-                _si.dwFlags |= subprocess.STARTF_USESTDHANDLES
-                _popen_extra["startupinfo"] = _si
-            proc = subprocess.Popen(
-                full, stdout=stdout_fd, stderr=stderr_fd,
-                stdin=subprocess.DEVNULL, env=browser_env,
-                **_popen_extra,
-            )
-        finally:
+            stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        except Exception:
             os.close(stdout_fd)
-            os.close(stderr_fd)
+            _unlink_command_output_files(stdout_path, stderr_path)
+            raise
         try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            return {"success": False, "error": f"Chrome fallback '{cmd}' timed out"}
-        try:
-            with open(stdout_path, "r", encoding="utf-8") as f:
-                stdout = f.read().strip()
-            if stdout:
-                return json.loads(stdout.split("\n")[-1])
-        except Exception as exc:
-            logger.debug("Chrome fallback tmp cmd '%s' error: %s", cmd, exc)
+            try:
+                # On Windows, launch the child in a new process group so parent
+                # console Ctrl+C doesn't kill it with STATUS_CONTROL_C_EXIT
+                # (0xC000013A = rc 3221225786), AND insulate its stdio + handle
+                # inheritance from the parent.
+                #
+                # Additional Windows hardening beyond CREATE_NEW_PROCESS_GROUP:
+                # * STARTF_USESTDHANDLES + explicit handles → CreateProcess hands
+                #   the child ONLY our three chosen handles (DEVNULL stdin +
+                #   temp-file stdout/stderr). Without this, some parents leak
+                #   console handles that break downstream grandchild spawns — the
+                #   agent-browser Rust binary spawns a detached daemon grandchild,
+                #   and that grandchild's CreateProcess dies silently
+                #   ("Daemon process exited during startup with no error output")
+                #   when inherited parent handles are in a weird state. Observed
+                #   in the Hermes CLI where sys.stdout and sys.stderr both report
+                #   fileno=1 (stderr dup'd onto stdout at the OS level).
+                # * close_fds=True → block inheritance of every other handle.
+                #   (Default on POSIX; must be explicit on Windows for stdio.)
+                _popen_extra: dict = {}
+                if os.name == "nt":
+                    # CREATE_NO_WINDOW → don't attach a console (cmd.exe would
+                    # otherwise briefly allocate one for the .cmd shim).
+                    # Do NOT add CREATE_NEW_PROCESS_GROUP: on Python 3.11 Windows
+                    # it interacts with asyncio's ProactorEventLoop such that the
+                    # subprocess creation cancels the running loop task, which
+                    # surfaces as KeyboardInterrupt in app.run() and tears down
+                    # the CLI mid-turn. The agent thread's subprocess spawn
+                    # unwound MainThread's prompt_toolkit loop that way — see
+                    # diag log: "asyncio.CancelledError → KeyboardInterrupt".
+                    _popen_extra["creationflags"] = windows_hide_flags()
+                    _popen_extra["close_fds"] = True
+                    _si = subprocess.STARTUPINFO()
+                    _si.dwFlags |= subprocess.STARTF_USESTDHANDLES
+                    _popen_extra["startupinfo"] = _si
+                proc = subprocess.Popen(
+                    full, stdout=stdout_fd, stderr=stderr_fd,
+                    stdin=subprocess.DEVNULL, env=browser_env,
+                    **_popen_extra,
+                )
+            finally:
+                os.close(stdout_fd)
+                os.close(stderr_fd)
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                _kill_browser_proc_tree(proc)
+                return {"success": False, "error": f"Chrome fallback '{cmd}' timed out"}
+            try:
+                with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
+                    stdout = f.read().strip()
+                if stdout:
+                    return json.loads(stdout.split("\n")[-1])
+            except Exception as exc:
+                logger.debug("Chrome fallback tmp cmd '%s' error: %s", cmd, exc)
         finally:
-            for pth in (stdout_path, stderr_path):
-                try:
-                    os.unlink(pth)
-                except OSError:
-                    pass
+            _unlink_command_output_files(stdout_path, stderr_path)
         return {"success": False, "error": f"Chrome fallback '{cmd}' failed"}
 
     try:
@@ -2605,72 +2631,77 @@ def _run_browser_command(
         # descriptors.  With capture_output=True (pipes), the daemon keeps
         # the pipe fds open after the CLI exits, so communicate() never
         # sees EOF and blocks until the timeout fires.
-        stdout_path = os.path.join(task_socket_dir, f"_stdout_{command}")
-        stderr_path = os.path.join(task_socket_dir, f"_stderr_{command}")
+        _nonce = uuid.uuid4().hex[:8]
+        stdout_path = os.path.join(task_socket_dir, f"_stdout_{command}_{_nonce}")
+        stderr_path = os.path.join(task_socket_dir, f"_stderr_{command}_{_nonce}")
         stdout_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         try:
-            # See matching comment at the other Popen site above — on
-            # Windows we put agent-browser in its own process group, force
-            # STARTF_USESTDHANDLES so CreateProcess hands the child ONLY our
-            # three explicit handles (no leaked parent-console handles to
-            # confuse the Rust binary's daemon-spawn), and close_fds=True to
-            # block inheritance of everything else.
-            _popen_extra: dict = {}
-            if os.name == "nt":
-                # See matching block at the other Popen site — CREATE_NO_WINDOW
-                # only, NO CREATE_NEW_PROCESS_GROUP (cancels asyncio loop task
-                # on Python 3.11 Windows → KeyboardInterrupt in CLI MainThread).
-                _popen_extra["creationflags"] = windows_hide_flags()
-                _popen_extra["close_fds"] = True
-                _si = subprocess.STARTUPINFO()
-                _si.dwFlags |= subprocess.STARTF_USESTDHANDLES
-                _popen_extra["startupinfo"] = _si
-            proc = subprocess.Popen(
-                cmd_parts,
-                stdout=stdout_fd,
-                stderr=stderr_fd,
-                stdin=subprocess.DEVNULL,
-                env=browser_env,
-                **_popen_extra,
-            )
-        finally:
+            stderr_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        except Exception:
             os.close(stdout_fd)
-            os.close(stderr_fd)
-
-        try:
-            proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait()
-            stdout, stderr = _read_command_output_files(stdout_path, stderr_path)
             _unlink_command_output_files(stdout_path, stderr_path)
-            if stderr and stderr.strip():
-                logger.warning(
-                    "browser '%s' stderr after timeout: %s",
-                    command,
-                    stderr.strip()[:500],
+            raise
+        try:
+            try:
+                # See matching comment at the other Popen site above — on
+                # Windows we put agent-browser in its own process group, force
+                # STARTF_USESTDHANDLES so CreateProcess hands the child ONLY our
+                # three explicit handles (no leaked parent-console handles to
+                # confuse the Rust binary's daemon-spawn), and close_fds=True to
+                # block inheritance of everything else.
+                _popen_extra: dict = {}
+                if os.name == "nt":
+                    # See matching block at the other Popen site — CREATE_NO_WINDOW
+                    # only, NO CREATE_NEW_PROCESS_GROUP (cancels asyncio loop task
+                    # on Python 3.11 Windows → KeyboardInterrupt in CLI MainThread).
+                    _popen_extra["creationflags"] = windows_hide_flags()
+                    _popen_extra["close_fds"] = True
+                    _si = subprocess.STARTUPINFO()
+                    _si.dwFlags |= subprocess.STARTF_USESTDHANDLES
+                    _popen_extra["startupinfo"] = _si
+                proc = subprocess.Popen(
+                    cmd_parts,
+                    stdout=stdout_fd,
+                    stderr=stderr_fd,
+                    stdin=subprocess.DEVNULL,
+                    env=browser_env,
+                    **_popen_extra,
                 )
-            logger.warning("browser '%s' timed out after %ds (task=%s, socket_dir=%s)",
-                           command, timeout, task_id, task_socket_dir)
-            result = {
-                "success": False,
-                "error": _format_browser_timeout_error(command, timeout, stdout, stderr),
-            }
-            # Fall through to fallback check below
-        else:
-            with open(stdout_path, "r", encoding="utf-8") as f:
-                stdout = f.read()
-            with open(stderr_path, "r", encoding="utf-8") as f:
-                stderr = f.read()
-            returncode = proc.returncode
+            finally:
+                os.close(stdout_fd)
+                os.close(stderr_fd)
 
-            # Clean up temp files (best-effort)
-            for p in (stdout_path, stderr_path):
-                try:
-                    os.unlink(p)
-                except OSError:
-                    pass
+            timed_out = False
+            try:
+                proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_browser_proc_tree(proc)
+                stdout, stderr = _read_command_output_files(stdout_path, stderr_path)
+                if stderr and stderr.strip():
+                    logger.warning(
+                        "browser '%s' stderr after timeout: %s",
+                        command,
+                        stderr.strip()[:500],
+                    )
+                logger.warning("browser '%s' timed out after %ds (task=%s, socket_dir=%s)",
+                               command, timeout, task_id, task_socket_dir)
+                result = {
+                    "success": False,
+                    "error": _format_browser_timeout_error(command, timeout, stdout, stderr),
+                }
+                # Fall through to fallback check below
+            else:
+                with open(stdout_path, "r", encoding="utf-8", errors="replace") as f:
+                    stdout = f.read()
+                with open(stderr_path, "r", encoding="utf-8", errors="replace") as f:
+                    stderr = f.read()
+                returncode = proc.returncode
+        finally:
+            _unlink_command_output_files(stdout_path, stderr_path)
+
+        if not timed_out:
+            # Clean up handled in finally above; proceed with output processing.
 
             # Log stderr for diagnostics — use warning level on failure so it's visible
             if stderr and stderr.strip():

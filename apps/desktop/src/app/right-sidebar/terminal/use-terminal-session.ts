@@ -35,10 +35,10 @@ import { useTerminalFontController } from './use-terminal-font'
 // resulting string so a long line-wrapped buffer can't blow the storage budget.
 const PERSISTENT_SESSION_SCROLLBACK = 200
 
-// Leading-edge throttle window for capturing history. The first output after an
-// idle gap persists almost immediately (so `cmd; quit` is on disk before the
-// renderer tears down), then at most once per window while output streams.
-const SNAPSHOT_THROTTLE_MS = 750
+// Idle debounce window before serializing and persisting scrollback. Avoids
+// synchronous JSON.stringify + localStorage churn during streaming output while
+// blur/visibility/close handlers flush immediately on exit or tab switch.
+const SNAPSHOT_IDLE_MS = 1500
 
 // Minimum gap between main-side PTY cwd probes. The probe spawns lsof on macOS,
 // so keep it well throttled — cwd only changes on a `cd`, which the reporter
@@ -470,24 +470,43 @@ export function useTerminalSession({
     triggerHaptic('selection')
   }, [])
 
-  // Always listen — gating on the React selection state misses selections the
-  // TUI redraw races. Only swallow ⌘/Ctrl+L when there's text to send, else it
-  // must reach the shell as clear-screen.
+  // Gate on `active` AND terminal pane visibility so hidden/inactive tabs never
+  // hijack Ctrl/Cmd+L or duplicate composer quotes from native text selections.
   useEffect(() => {
+    if (!active) {
+      return
+    }
+
     const onKeyDown = (event: KeyboardEvent) => {
-      if (!isAddSelectionShortcut(event) || !readSelection().trim()) {
+      if (!isAddSelectionShortcut(event)) {
+        return
+      }
+
+      const host = hostRef.current
+
+      if (host?.closest('[data-persistent-terminal][aria-hidden="true"]') || host?.closest('[data-pane-hidden]')) {
+        return
+      }
+
+      const termSelection = termRef.current?.getSelection()?.trim() || ''
+
+      if (!termSelection && document.activeElement?.closest?.('[data-preview-source]')) {
+        return
+      }
+
+      if (!readSelection().trim()) {
         return
       }
 
       event.preventDefault()
-      event.stopPropagation()
+      event.stopImmediatePropagation()
       addSelectionToChat()
     }
 
     window.addEventListener('keydown', onKeyDown, { capture: true })
 
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
-  }, [addSelectionToChat, readSelection])
+  }, [active, addSelectionToChat, readSelection])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -610,18 +629,20 @@ export function useTerminalSession({
         })
     }
 
-    // Capture the buffer on a leading-edge throttle and persist synchronously via
-    // the store. No unload hook: by the time the user quits, a recent snapshot is
-    // already on disk (the prior beforeunload-based attempt lost the last output).
+    // Capture the buffer once output settles (idle), on window blur/hide, and on
+    // close/teardown — keeping streaming output free of main-thread serialize +
+    // localStorage churn.
     let snapshotTimer = 0
-    let lastSnapshotAt = 0
 
     const persistSnapshot = () => {
       if (disposed) {
         return
       }
 
-      lastSnapshotAt = Date.now()
+      if (snapshotTimer) {
+        window.clearTimeout(snapshotTimer)
+        snapshotTimer = 0
+      }
 
       // No user input this session: never re-serialize. The live buffer now holds
       // the replayed history plus a fresh boot prompt, and re-saving that is
@@ -652,26 +673,33 @@ export function useTerminalSession({
 
     const scheduleSnapshot = () => {
       if (snapshotTimer) {
-        return
-      }
-
-      const elapsed = Date.now() - lastSnapshotAt
-
-      if (elapsed >= SNAPSHOT_THROTTLE_MS) {
-        persistSnapshot()
-
-        return
+        window.clearTimeout(snapshotTimer)
       }
 
       snapshotTimer = window.setTimeout(() => {
         snapshotTimer = 0
         persistSnapshot()
-      }, SNAPSHOT_THROTTLE_MS - elapsed)
+      }, SNAPSHOT_IDLE_MS)
     }
 
+    const onVisibilityOrBlur = () => {
+      if (document.visibilityState === 'hidden' || !document.hasFocus()) {
+        persistSnapshot()
+      }
+    }
+
+    window.addEventListener('blur', persistSnapshot)
+    window.addEventListener('pagehide', persistSnapshot)
+    document.addEventListener('visibilitychange', onVisibilityOrBlur)
+
     cleanup.push(() => {
+      window.removeEventListener('blur', persistSnapshot)
+      window.removeEventListener('pagehide', persistSnapshot)
+      document.removeEventListener('visibilitychange', onVisibilityOrBlur)
+
       if (snapshotTimer) {
         window.clearTimeout(snapshotTimer)
+        snapshotTimer = 0
       }
     })
 
@@ -746,16 +774,16 @@ export function useTerminalSession({
       term.write(next)
     }
 
-    const fitAndResize = (visible: boolean) => {
+    const fitAndResize = (visible: boolean): boolean => {
       if (disposed || !host.isConnected || host.clientWidth <= 0 || host.clientHeight <= 0) {
-        return
+        return false
       }
 
       try {
         fit.fit()
         markRightPanePerf(visible ? 'terminal-fit-active' : 'terminal-fit-hidden', id)
       } catch {
-        return
+        return false
       }
 
       const sessionId = sessionIdRef.current
@@ -764,6 +792,8 @@ export function useTerminalSession({
         lastSentSize = { cols: term.cols, rows: term.rows }
         void terminalApi.resize(sessionId, { cols: term.cols, rows: term.rows })
       }
+
+      return true
     }
 
     fitRef.current = fitAndResize
@@ -832,12 +862,14 @@ export function useTerminalSession({
       return false
     })
 
-    const startSession = () =>
+    const startSession = () => {
+      const startSize = { cols: term.cols, rows: term.rows }
+
       void terminalApi
         // Prefer the prior session's last cwd so a reopened tab lands where the
         // user last `cd`'d; the main side falls back to the launch cwd (then
         // home) if that dir no longer exists.
-        .start({ cols: term.cols, cwd: initialRestoreCwdRef.current || cwd, rows: term.rows })
+        .start({ cols: startSize.cols, cwd: initialRestoreCwdRef.current || cwd, rows: startSize.rows })
         .then(session => {
           if (disposed) {
             void terminalApi.dispose(session.id)
@@ -846,6 +878,11 @@ export function useTerminalSession({
           }
 
           sessionIdRef.current = session.id
+
+          if (term.cols !== startSize.cols || term.rows !== startSize.rows) {
+            void terminalApi.resize(session.id, { cols: term.cols, rows: term.rows })
+          }
+
           lastSentSize = { cols: term.cols, rows: term.rows }
           shellNameRef.current = session.shell || 'shell'
           setShellName(session.shell || 'shell')
@@ -876,14 +913,26 @@ export function useTerminalSession({
             })
           )
 
-          window.requestAnimationFrame(() => {
-            term.clearSelection() // drop any selection painted over transient boot rows
+          let bootClearRaf = window.requestAnimationFrame(() => {
+            bootClearRaf = 0
+
+            if (!disposed) {
+              term.clearSelection() // drop any selection painted over transient boot rows
+            }
+          })
+
+          cleanup.push(() => {
+            if (bootClearRaf) {
+              window.cancelAnimationFrame(bootClearRaf)
+              bootClearRaf = 0
+            }
           })
         })
         .catch(error => {
           setStatus('closed')
           term.write(`Terminal failed to start: ${error instanceof Error ? error.message : String(error)}\r\n`)
         })
+    }
 
     // Open + fit + start only once webfonts settle. Fitting with fallback metrics
     // picks the wrong row count, the shell boots at that size, then the real font
@@ -912,8 +961,8 @@ export function useTerminalSession({
         console.warn('[hermes-terminal] WebGL unavailable; falling back to DOM', err)
       }
 
-      fitAndResize(initialActiveRef.current)
-      initialActiveFitRef.current = initialActiveRef.current
+      const didInitialFit = fitAndResize(initialActiveRef.current)
+      initialActiveFitRef.current = initialActiveRef.current && didInitialFit
       startSession()
     }
 
@@ -930,6 +979,10 @@ export function useTerminalSession({
     })
 
     return () => {
+      if (mountedRef.current) {
+        persistSnapshot()
+      }
+
       disposed = true
       mountedRef.current = false
       cleanup.forEach(run => run())

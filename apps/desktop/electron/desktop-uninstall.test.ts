@@ -10,12 +10,18 @@
  */
 
 import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 
 import { test } from 'vitest'
 
 import {
   buildPosixCleanupScript,
   buildWindowsCleanupScript,
+  type DesktopUninstallExecutionDeps,
+  executeDesktopUninstall,
   modeRemovesAgent,
   modeRemovesUserData,
   resolveRemovableAppPath,
@@ -224,9 +230,17 @@ test('buildWindowsCleanupScript waits (bounded) for PID, runs uninstall, rmdir b
   // PYTHONPATH set so a system python can import hermes_cli from source.
   assert.match(script, /set "PYTHONPATH=C:\\hermes;%PYTHONPATH%"/)
   assert.match(script, /"C:\\Python313\\python.exe" "-m" "hermes_cli\.uninstall" "--mode" "full"/)
-  // Bounded wait-loop (no infinite loop), whole-token PID match (no substring).
+  // Bounded wait-loop (no infinite loop), pure cmd.exe for/f CSV PID match (no pipe/findstr).
+  assert.match(script, /if %PID% leq 0 goto waited_done/)
   assert.match(script, /if %waited% geq 60 goto waited_done/)
-  assert.match(script, /findstr \/r \/c:" %PID% "/)
+  assert.match(script, /set "FOUND="/)
+  assert.match(
+    script,
+    /for \/f "usebackq tokens=2 delims=," %%A in \(`tasklist \/NH \/FO CSV \/FI "PID eq %PID%" 2\^>nul`\) do if "%%~A"=="%PID%" set "FOUND=1"/
+  )
+  assert.match(script, /if not defined FOUND goto waited_done/)
+  assert.doesNotMatch(script, /findstr/)
+  assert.doesNotMatch(script, /\|\s*find\b/)
   assert.doesNotMatch(script, /find "%PID%"/) // the old substring-prone form is gone
   // Removal is a retry loop (Windows releases dir handles lazily).
   assert.match(script, /:rmloop/)
@@ -248,4 +262,251 @@ test('buildWindowsCleanupScript omits PYTHONPATH + rmdir when not needed (gui, n
 
   assert.doesNotMatch(script, /rmdir/)
   assert.doesNotMatch(script, /set "PYTHONPATH=/)
+  assert.match(script, /ping -n 2 127\.0\.0\.1 >nul/)
+  assert.doesNotMatch(script, /timeout \/t/)
 })
+
+test('buildWindowsCleanupScript uses ping instead of timeout in both waitloop and rmloop', () => {
+  const script = buildWindowsCleanupScript({
+    desktopPid: 44,
+    pythonExe: 'C:\\Python313\\python.exe',
+    pythonPath: 'C:\\hermes',
+    agentRoot: 'C:\\hermes',
+    uninstallArgs: ['-m', 'hermes_cli.uninstall', '--mode', 'full'],
+    appPath: 'C:\\Users\\x\\AppData\\Local\\Programs\\Hermes',
+    hermesHome: 'C:\\Users\\x\\AppData\\Local\\hermes'
+  })
+
+  const pingMatches = script.match(/ping -n 2 127\.0\.0\.1 >nul/g) || []
+
+  assert.equal(pingMatches.length, 2)
+  assert.doesNotMatch(script, /timeout\s+\/t/i)
+})
+
+function makeUninstallDeps(overrides: Partial<DesktopUninstallExecutionDeps> = {}): {
+  deps: DesktopUninstallExecutionDeps
+  events: string[]
+  flags: { uninstallInFlight: boolean; softRehomeInProgress: boolean; isQuittingForHandoff: boolean }
+} {
+  const events: string[] = []
+
+  const flags = {
+    isQuittingForHandoff: false,
+    softRehomeInProgress: false,
+    uninstallInFlight: false
+  }
+
+  const deps: DesktopUninstallExecutionDeps = {
+    activeHermesRoot: 'C:\\hermes\\hermes-agent',
+    disposeTerminals: () => events.push('disposeTerminals'),
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+    execPath: 'C:\\Users\\x\\AppData\\Local\\Programs\\Hermes\\Hermes.exe',
+    fileExists: () => true,
+    findSystemPython: () => 'C:\\Python313\\python.exe',
+    getVenvPython: () => 'C:\\hermes\\hermes-agent\\venv\\Scripts\\python.exe',
+    hermesHome: 'C:\\hermes',
+    isPackaged: true,
+    isUninstallInFlight: () => flags.uninstallInFlight,
+    isWindows: true,
+    log: () => {},
+    now: () => 12345,
+    pid: 9001,
+    platform: 'win32',
+    releaseBackendLock: async () => {
+      events.push('releaseBackendLock')
+
+      return { unlocked: true }
+    },
+    restartBackend: () => events.push('restartBackend'),
+    scheduleQuit: () => events.push('scheduleQuit'),
+    setFlags: next => {
+      flags.uninstallInFlight = next.uninstallInFlight
+      flags.softRehomeInProgress = next.softRehomeInProgress
+      flags.isQuittingForHandoff = next.isQuittingForHandoff
+      events.push(`flags:${next.uninstallInFlight}:${next.softRehomeInProgress}:${next.isQuittingForHandoff}`)
+    },
+    spawnDetached: () => events.push('spawnDetached'),
+    tempDir: () => 'C:\\Temp',
+    venvRoot: 'C:\\hermes\\hermes-agent\\venv',
+    writeScript: () => events.push('writeScript'),
+    ...overrides
+  }
+
+  return { deps, events, flags }
+}
+
+test('executeDesktopUninstall disposes terminals before lock release and keeps handoff flags active on success', async () => {
+  const { deps, events, flags } = makeUninstallDeps()
+  const res = await executeDesktopUninstall('lite', deps)
+
+  assert.equal(res.ok, true)
+  assert.deepEqual(flags, {
+    isQuittingForHandoff: true,
+    softRehomeInProgress: true,
+    uninstallInFlight: true
+  })
+  assert.deepEqual(events, [
+    'flags:true:true:true',
+    'disposeTerminals',
+    'releaseBackendLock',
+    'writeScript',
+    'spawnDetached',
+    'scheduleQuit'
+  ])
+})
+
+test('executeDesktopUninstall aborts without writing script and rolls back flags when backend lock remains held', async () => {
+  const { deps, events, flags } = makeUninstallDeps({
+    releaseBackendLock: async () => {
+      events.push('releaseBackendLock')
+
+      return { unlocked: false }
+    }
+  })
+
+  const res = await executeDesktopUninstall('full', deps)
+
+  assert.equal(res.ok, false)
+
+  if (!res.ok) {
+    assert.equal(res.error, 'backend-locked')
+  }
+
+  assert.deepEqual(flags, {
+    isQuittingForHandoff: false,
+    softRehomeInProgress: false,
+    uninstallInFlight: false
+  })
+  assert.equal(events.includes('writeScript'), false)
+  assert.equal(events.includes('spawnDetached'), false)
+  assert.equal(events.includes('scheduleQuit'), false)
+  assert.equal(events.includes('restartBackend'), true)
+})
+
+test('executeDesktopUninstall rolls back flags on releaseBackendLock error or spawn error and rejects concurrent runs', async () => {
+  const errCase = makeUninstallDeps({
+    releaseBackendLock: async () => {
+      throw new Error('boom')
+    }
+  })
+
+  const errRes = await executeDesktopUninstall('gui', errCase.deps)
+
+  assert.equal(errRes.ok, false)
+  assert.deepEqual(errCase.flags, {
+    isQuittingForHandoff: false,
+    softRehomeInProgress: false,
+    uninstallInFlight: false
+  })
+  assert.equal(errCase.events.includes('writeScript'), false)
+  assert.equal(errCase.events.includes('restartBackend'), true)
+
+  const spawnCase = makeUninstallDeps({
+    spawnDetached: () => {
+      throw new Error('ENOENT')
+    }
+  })
+
+  const spawnRes = await executeDesktopUninstall('gui', spawnCase.deps)
+
+  assert.equal(spawnRes.ok, false)
+  assert.deepEqual(spawnCase.flags, {
+    isQuittingForHandoff: false,
+    softRehomeInProgress: false,
+    uninstallInFlight: false
+  })
+  assert.equal(spawnCase.events.includes('scheduleQuit'), false)
+  assert.equal(spawnCase.events.includes('restartBackend'), true)
+
+  const busyCase = makeUninstallDeps()
+
+  busyCase.flags.uninstallInFlight = true
+  const busyRes = await executeDesktopUninstall('gui', busyCase.deps)
+
+  assert.equal(busyRes.ok, false)
+
+  if (!busyRes.ok) {
+    assert.equal(busyRes.error, 'uninstall-in-progress')
+  }
+
+  assert.equal(busyCase.events.length, 0)
+})
+
+test.skipIf(process.platform !== 'win32')(
+  'buildWindowsCleanupScript completes waitloop, executes uninstall, removes bundle, and self-deletes under detached stdio: ignore',
+  async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-uninstall-detached-'))
+    const hermesHome = path.join(tmpDir, 'hermes-home')
+    const appPath = path.join(tmpDir, 'Hermes')
+    const markerPath = path.join(hermesHome, 'uninstall-ran.txt')
+    const scriptPath = path.join(tmpDir, 'hermes-uninstall-test.cmd')
+    let waitChild: ReturnType<typeof spawn> | null = null
+
+    try {
+      fs.mkdirSync(hermesHome, { recursive: true })
+      fs.mkdirSync(appPath, { recursive: true })
+      fs.writeFileSync(path.join(appPath, 'Hermes.exe'), 'stub')
+
+      waitChild = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 400)'], {
+        stdio: 'ignore',
+        windowsHide: true
+      })
+
+      assert.ok(waitChild.pid, 'expected short-lived child PID')
+
+      const script = buildWindowsCleanupScript({
+        agentRoot: tmpDir,
+        appPath,
+        desktopPid: waitChild.pid,
+        hermesHome,
+        pythonExe: process.execPath,
+        pythonPath: null,
+        uninstallArgs: [
+          '-e',
+          "require('node:fs').writeFileSync(require('node:path').join(process.env.HERMES_HOME,'uninstall-ran.txt'),'ok')"
+        ]
+      })
+
+      fs.writeFileSync(scriptPath, script)
+
+      const runner = process.env.ComSpec || 'cmd.exe'
+
+      const detached = spawn(runner, ['/c', scriptPath], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true
+      })
+
+      detached.unref()
+
+      const deadlineMs = Date.now() + 10_000
+      let completed = false
+
+      while (Date.now() < deadlineMs) {
+        if (fs.existsSync(markerPath) && !fs.existsSync(appPath) && !fs.existsSync(scriptPath)) {
+          completed = true
+
+          break
+        }
+
+        await new Promise(resolve => setTimeout(resolve, 50))
+      }
+
+      assert.equal(completed, true, 'detached Windows cleanup script should complete without hanging')
+      assert.equal(fs.readFileSync(markerPath, 'utf8'), 'ok')
+      assert.equal(fs.existsSync(appPath), false)
+      assert.equal(fs.existsSync(scriptPath), false)
+    } finally {
+      if (waitChild && !waitChild.killed) {
+        try {
+          waitChild.kill()
+        } catch {
+          void 0
+        }
+      }
+
+      fs.rmSync(tmpDir, { force: true, recursive: true })
+    }
+  },
+  15_000
+)

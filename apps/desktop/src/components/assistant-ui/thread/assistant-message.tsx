@@ -144,7 +144,7 @@ export const AssistantMessage: FC<{
             className="mt-1.5 flex items-start gap-1.5 text-[0.78rem] leading-5 text-[color-mix(in_srgb,var(--dt-destructive)_78%,var(--ui-text-secondary))]"
             role="alert"
           >
-            <ErrorPrimitive.Message className="min-w-0 flex-1" />
+            <ErrorPrimitive.Message className="min-w-0 flex-1 whitespace-pre-wrap break-words" />
             {onDismissError && (
               <TooltipIconButton
                 className="-my-0.5 shrink-0 text-current opacity-70 hover:opacity-100"

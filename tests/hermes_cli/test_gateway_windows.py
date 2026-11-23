@@ -247,6 +247,69 @@ def test_gateway_vbs_script_is_console_less(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
+def test_spawn_detached_rotates_oversized_gateway_stdio_log(monkeypatch, tmp_path):
+    """gateway-stdio.log exceeding max_bytes rotates (.1 -> .2 -> .3) before spawn."""
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    stray_log = logs_dir / "gateway-stdio.log"
+    stray_log.write_bytes(b"X" * 2048)
+    (logs_dir / "gateway-stdio.log.1").write_bytes(b"old-1")
+    (logs_dir / "gateway-stdio.log.2").write_bytes(b"old-2")
+
+    monkeypatch.setattr(gateway_windows, "_GATEWAY_STDIO_MAX_BYTES", 1024)
+    monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+    monkeypatch.setattr(
+        gateway_windows,
+        "_build_gateway_argv",
+        lambda: ([gateway_windows.sys.executable, "-V"], str(tmp_path), {}),
+    )
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: str(tmp_path))
+
+    class FakeProc:
+        pid = 98765
+
+    monkeypatch.setattr(gateway_windows.subprocess, "Popen", lambda *a, **kw: FakeProc())
+
+    pid = gateway_windows._spawn_detached()
+    assert pid == 98765
+    assert (logs_dir / "gateway-stdio.log.1").read_bytes() == b"X" * 2048
+    assert (logs_dir / "gateway-stdio.log.2").read_bytes() == b"old-1"
+    assert (logs_dir / "gateway-stdio.log.3").read_bytes() == b"old-2"
+    assert stray_log.exists()
+    assert stray_log.stat().st_size == 0
+
+
+def test_spawn_detached_continues_when_rotation_locked(monkeypatch, tmp_path):
+    """Sharing violation (WinError 32) during log rotation must not abort spawn."""
+    logs_dir = tmp_path / "logs"
+    logs_dir.mkdir(parents=True)
+    stray_log = logs_dir / "gateway-stdio.log"
+    stray_log.write_bytes(b"Y" * 2048)
+
+    monkeypatch.setattr(gateway_windows, "_GATEWAY_STDIO_MAX_BYTES", 1024)
+    monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+    monkeypatch.setattr(
+        gateway_windows,
+        "_build_gateway_argv",
+        lambda: ([gateway_windows.sys.executable, "-V"], str(tmp_path), {}),
+    )
+    monkeypatch.setattr("hermes_cli.config.get_hermes_home", lambda: str(tmp_path))
+    monkeypatch.setattr(
+        gateway_windows.os,
+        "replace",
+        lambda *a, **kw: (_ for _ in ()).throw(PermissionError(13, "locked")),
+    )
+
+    class FakeProc:
+        pid = 54321
+
+    monkeypatch.setattr(gateway_windows.subprocess, "Popen", lambda *a, **kw: FakeProc())
+
+    pid = gateway_windows._spawn_detached()
+    assert pid == 54321
+
+
+
 
 
 

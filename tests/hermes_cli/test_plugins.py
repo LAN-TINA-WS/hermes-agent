@@ -1186,3 +1186,130 @@ class TestDispatchToolWithoutCliRef:
             assert calls[0][1].get("parent_agent") is None
         finally:
             registry.deregister("_test_dispatch_probe")
+
+
+class TestPluginLoadAtomicityAndRollback:
+    """Regression tests for T7-P2-3: clean sys.modules & registry rollback."""
+
+    def test_failed_exec_module_cleans_sys_modules(self, tmp_path):
+        plugin_dir = tmp_path / "broken_import_plugin"
+        plugin_dir.mkdir()
+        (plugin_dir / "_helper.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (plugin_dir / "__init__.py").write_text(
+            "from . import _helper\nraise RuntimeError('import failure')\n",
+            encoding="utf-8",
+        )
+        manifest = PluginManifest(
+            name="broken-import-plugin",
+            key="broken-import-plugin",
+            source="user",
+            path=plugin_dir,
+        )
+        mgr = PluginManager()
+        mgr._load_plugin(manifest)
+
+        loaded = mgr._plugins["broken-import-plugin"]
+        assert loaded.enabled is False
+        assert "import failure" in (loaded.error or "")
+        assert "hermes_plugins.broken_import_plugin" not in sys.modules
+        assert "hermes_plugins.broken_import_plugin._helper" not in sys.modules
+
+    def test_failed_register_rolls_back_partial_registrations_and_restores_override(self, tmp_path):
+        from tools.registry import registry
+        from gateway.platform_registry import platform_registry
+        from agent.image_gen_provider import ImageGenProvider
+        from agent.image_gen_registry import get_provider
+
+        class _TestImgProvider(ImageGenProvider):
+            name = "_rollback_img_prov"
+
+            def generate(self, prompt, **kwargs):
+                return {}
+
+            def is_available(self):
+                return True
+
+        # Register an existing built-in tool to verify override=True rollback restores it
+        orig_handler = lambda args, **kw: '{"orig": true}'
+        registry.register(
+            name="_rollback_existing_tool",
+            toolset="debugging",
+            schema={"name": "_rollback_existing_tool", "description": "orig",
+                    "parameters": {"type": "object", "properties": {}}},
+            handler=orig_handler,
+        )
+
+        plugin_dir = tmp_path / "partial_fail_plugin"
+        plugin_dir.mkdir()
+        skill_dir = plugin_dir / "skills" / "s1"
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("# skill\n", encoding="utf-8")
+        (plugin_dir / "__init__.py").write_text("", encoding="utf-8")
+
+        manifest = PluginManifest(
+            name="partial-fail-plugin",
+            key="partial-fail-plugin",
+            source="bundled",
+            path=plugin_dir,
+        )
+
+        def _failing_register(ctx):
+            ctx.register_tool(
+                name="_rollback_new_tool",
+                toolset="debugging",
+                schema={"name": "_rollback_new_tool", "description": "new",
+                        "parameters": {"type": "object", "properties": {}}},
+                handler=lambda args, **kw: "{}",
+            )
+            ctx.register_tool(
+                name="_rollback_existing_tool",
+                toolset="debugging",
+                schema={"name": "_rollback_existing_tool", "description": "overridden",
+                        "parameters": {"type": "object", "properties": {}}},
+                handler=lambda args, **kw: '{"overridden": true}',
+                override=True,
+            )
+            ctx.register_hook("on_turn_start", lambda *a, **kw: None)
+            ctx.register_middleware("before_tool_call", lambda *a, **kw: None)
+            ctx.register_cli_command("rbcmd", "help", lambda p: None)
+            ctx.register_command("rbslash", lambda a: "ok")
+            ctx.register_skill("s1", skill_dir / "SKILL.md", "desc")
+            ctx.register_auxiliary_task("partial_fail_aux", display_name="aux", description="d")
+            ctx.register_slack_action_handler("act1", lambda ack, body, action: None)
+            ctx.register_platform("_rb_plat", "RB", lambda c: None, lambda: True)
+            ctx.register_image_gen_provider(_TestImgProvider())
+            raise RuntimeError("register boom")
+
+        mgr = PluginManager()
+        with patch.object(mgr, "_load_directory_module") as load_mod:
+            fake_mod = types.ModuleType("hermes_plugins.partial_fail_plugin")
+            fake_mod.register = _failing_register
+            sys.modules["hermes_plugins.partial_fail_plugin"] = fake_mod
+            load_mod.return_value = fake_mod
+            try:
+                mgr._load_plugin(manifest)
+                assert registry._tools["_rollback_existing_tool"].handler is orig_handler
+            finally:
+                registry.deregister("_rollback_new_tool")
+                registry.deregister("_rollback_existing_tool")
+                platform_registry.unregister("_rb_plat")
+                sys.modules.pop("hermes_plugins.partial_fail_plugin", None)
+
+        loaded = mgr._plugins["partial-fail-plugin"]
+        assert loaded.enabled is False
+        assert "register boom" in (loaded.error or "")
+        assert loaded.module is None
+        assert "_rollback_new_tool" not in mgr._plugin_tool_names
+        assert "_rollback_existing_tool" not in mgr._plugin_tool_names
+        assert mgr._hooks == {}
+        assert mgr._middleware == {}
+        assert mgr._cli_commands == {}
+        assert mgr._plugin_commands == {}
+        assert mgr._plugin_skills == {}
+        assert mgr._aux_tasks == {}
+        assert mgr._slack_action_handlers == []
+        assert mgr._plugin_platform_names == set()
+        assert registry._tools.get("_rollback_new_tool") is None
+        assert not platform_registry.is_registered("_rb_plat")
+        assert get_provider("_rollback_img_prov") is None
+        assert "hermes_plugins.partial_fail_plugin" not in sys.modules

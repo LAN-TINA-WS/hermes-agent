@@ -133,12 +133,23 @@ class WSTransport:
         # itself.
         if self._is_streaming_frame(obj):
             with self._token_lock:
+                if self._closed:
+                    return False
                 self._pending_tokens.append(line)
                 if not self._token_flush_armed:
                     self._token_flush_armed = True
                     # call_soon_threadsafe arms the call_later timer on the loop
                     # thread and is safe to call from a worker or the loop.
-                    self._loop.call_soon_threadsafe(self._arm_token_flush)
+                    try:
+                        self._loop.call_soon_threadsafe(self._arm_token_flush)
+                    except RuntimeError:
+                        # Event loop is closed during shutdown: latch _closed
+                        # and drop buffered tokens instead of crashing worker
+                        # callbacks.
+                        self._token_flush_armed = False
+                        self._pending_tokens.clear()
+                        self._closed = True
+                        return False
             return not self._closed
 
         # Non-streaming frame (RPC response, control frame, non-token event):

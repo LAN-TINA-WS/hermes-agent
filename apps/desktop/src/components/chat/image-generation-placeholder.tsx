@@ -1,5 +1,6 @@
-import { type FC, useCallback, useEffect, useRef } from 'react'
+import { type FC, useCallback, useEffect, useRef, useState } from 'react'
 
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { onThemeRepaint } from '@/hooks/use-theme-epoch'
 
@@ -252,6 +253,11 @@ export const DiffusionCanvas: FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const sizeRef = useRef({ width: 0, height: 0 })
   const themeRef = useRef<Theme>(FALLBACKS)
+  const paneVisible = usePaneVisible()
+  const [docVisible, setDocVisible] = useState(() =>
+    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
+  )
+  const [inView, setInView] = useState(true)
 
   const fitToContainer = useCallback(() => {
     const canvas = canvasRef.current
@@ -265,6 +271,39 @@ export const DiffusionCanvas: FC = () => {
   }, [])
 
   useResizeObserver(fitToContainer, canvasRef)
+
+  // Pause the rAF loop when the browser tab/window is hidden or the canvas is
+  // scrolled offscreen so background placeholders don't burn CPU.
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return
+    }
+
+    const onVisibilityChange = () => setDocVisible(document.visibilityState !== 'hidden')
+    document.addEventListener('visibilitychange', onVisibilityChange)
+
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+  }, [])
+
+  useEffect(() => {
+    const canvas = canvasRef.current
+
+    if (!canvas || typeof IntersectionObserver === 'undefined') {
+      return
+    }
+
+    const observer = new IntersectionObserver(entries => {
+      const entry = entries[0]
+
+      if (entry) {
+        setInView(entry.isIntersecting)
+      }
+    })
+
+    observer.observe(canvas)
+
+    return () => observer.disconnect()
+  }, [])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -299,6 +338,10 @@ export const DiffusionCanvas: FC = () => {
 
     sizeRef.current = fitCanvas(canvas, ctx)
 
+    if (!paneVisible || !docVisible || !inView) {
+      return
+    }
+
     let frame = requestAnimationFrame(function draw(now) {
       const { width, height } = sizeRef.current
       ctx.clearRect(0, 0, width, height)
@@ -309,7 +352,7 @@ export const DiffusionCanvas: FC = () => {
     return () => {
       cancelAnimationFrame(frame)
     }
-  }, [])
+  }, [docVisible, inView, paneVisible])
 
   return <canvas className="absolute inset-0 h-full w-full" ref={canvasRef} />
 }

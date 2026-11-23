@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { beginLayoutTransition, endLayoutTransition } from '@/components/pane-shell/geometry'
+
 import { observeActiveTerminalResize } from './active-resize'
 
 afterEach(() => {
@@ -155,5 +157,52 @@ describe('observeActiveTerminalResize', () => {
 
     expect(onActivate).toHaveBeenCalledOnce()
     expect(onFit).not.toHaveBeenCalled()
+  })
+
+  it('defers resize fits during pane layout transitions and flushes once on settle', () => {
+    const raf = installRaf()
+    const resize = { current: null as ResizeObserverCallback | null }
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize.current = callback
+        }
+
+        disconnect = vi.fn()
+        observe = vi.fn()
+        unobserve = vi.fn()
+      } as unknown as typeof ResizeObserver
+    )
+
+    const onFit = vi.fn()
+
+    const dispose = observeActiveTerminalResize(document.createElement('div'), {
+      onActivate: vi.fn(),
+      onFit
+    })
+
+    raf.flush()
+    expect(onFit).toHaveBeenCalledTimes(1)
+
+    // Absorb initial browser ResizeObserver delivery.
+    resize.current?.([], {} as ResizeObserver)
+    expect(raf.pending()).toBe(0)
+
+    // While a docked pane is animating open/closed, intermediate resize ticks do not fit.
+    beginLayoutTransition()
+    resize.current?.([], {} as ResizeObserver)
+    resize.current?.([], {} as ResizeObserver)
+    expect(raf.pending()).toBe(0)
+    expect(onFit).toHaveBeenCalledTimes(1)
+
+    // Once the transition settles, a single coalesced fit fires.
+    endLayoutTransition()
+    expect(raf.pending()).toBe(1)
+    raf.flush()
+    expect(onFit).toHaveBeenCalledTimes(2)
+
+    dispose()
   })
 })

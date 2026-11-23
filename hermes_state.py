@@ -18,6 +18,7 @@ import asyncio
 import atexit
 import errno
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ import sqlite3
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
@@ -43,13 +45,18 @@ from hermes_constants import get_hermes_home
 from hermes_cli.sqlite_runtime import (
     is_sqlite_wal_reset_vulnerable as _is_sqlite_wal_reset_vulnerable,
 )
-from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, TypeVar
 
 from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
     _BRANCH_CHILD_SQL,
     _COMPRESSION_CHILD_SQL,
     _FTS_CJK_TRIGGERS,
+    _FTS_CONTENT_EXPR,
+    _FTS_NEW_CONTENT_EXPR,
+    _FTS_OLD_CONTENT_EXPR,
     _FTS_TRIGGERS,
+    _fts_indexable_content_sql,
+    _hydrate_reasoning_fields,
     _LISTABLE_CHILD_SQL,
     _PREVIEW_RAW_SELECT,
     _ephemeral_child_sql,
@@ -72,6 +79,7 @@ from hermes_state_common import (  # noqa: F401  (re-exported for back-compat)
     _PREVIEW_MAX_CHARS,
     _PREVIEW_SCAFFOLD_WINDOW,
     _PREVIEW_SCAFFOLDED_SQL,
+    NON_MODEL_DISPLAY_KINDS,
 )
 from hermes_state_portability import SessionPortabilityMixin
 from hermes_state_schema import SessionSchemaMixin
@@ -209,6 +217,186 @@ def _workspace_key_clause(key: str) -> Tuple[str, List[str]]:
     )
 
 
+def _close_conn_quietly(conn: sqlite3.Connection) -> None:
+    try:
+        conn.close()
+    except Exception:
+        pass
+
+
+class _ReadConnHolder:
+    """Cycle-free wrapper closing a per-thread read connection on thread exit/GC."""
+
+    __slots__ = ("conn", "_finalizer", "__weakref__")
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn: Optional[sqlite3.Connection] = conn
+        # Finalizer holds only `conn`, never `self` or `SessionDB` (no ref cycles).
+        self._finalizer = weakref.finalize(self, _close_conn_quietly, conn)
+
+    def close(self) -> None:
+        conn = self.conn
+        self.conn = None
+        self._finalizer.detach()
+        if conn is not None:
+            _close_conn_quietly(conn)
+
+
+def _chunked(items: Iterable[Any], size: int = 900):
+    seq = list(items)
+    for idx in range(0, len(seq), size):
+        yield seq[idx : idx + size]
+
+
+_DATA_URI_B64_RE = re.compile(
+    r"data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9.+_=-]+)*;base64,"
+    r"([A-Za-z0-9+/=_-]+(?:\r?\n[A-Za-z0-9+/=_-]+)*)",
+    re.IGNORECASE,
+)
+_DATA_URI_B64_WHOLE_RE = re.compile(
+    r"^\s*data:([a-zA-Z0-9.+_-]+/[a-zA-Z0-9.+_-]+)(?:;[a-zA-Z0-9.+_=-]+)*;base64,"
+    r"([A-Za-z0-9+/=_\s-]*)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _format_base64_byte_size(b64_str: str) -> str:
+    if not b64_str:
+        return "0 B"
+    ws = b64_str.count("\n") + b64_str.count("\r") + b64_str.count(" ") + b64_str.count("\t")
+    eff_len = max(0, len(b64_str) - ws)
+    tail = b64_str[-16:].rstrip() if len(b64_str) > 16 else b64_str.rstrip()
+    pad = 2 if tail.endswith("==") else (1 if tail.endswith("=") else 0)
+    decoded_bytes = max(0, (eff_len * 3) // 4 - pad)
+    if decoded_bytes < 1024:
+        return f"{decoded_bytes} B"
+    if decoded_bytes < 1048576:
+        return f"{decoded_bytes / 1024:.1f} KB"
+    return f"{decoded_bytes / 1048576:.1f} MB"
+
+
+def _strip_inline_base64_in_str(text: str) -> str:
+    if "base64," not in text.lower():
+        return text
+
+    def _repl(match: re.Match) -> str:
+        return f"[{match.group(1)} attached, {_format_base64_byte_size(match.group(2))}]"
+
+    return _DATA_URI_B64_RE.sub(_repl, text)
+
+
+def _sanitize_content_for_storage(value: Any) -> Any:
+    if isinstance(value, str):
+        return _strip_inline_base64_in_str(value)
+    if isinstance(value, list):
+        return [_sanitize_content_for_storage(item) for item in value]
+    if isinstance(value, dict):
+        ptype = value.get("type")
+        if ptype in {"image_url", "input_image", "video_url", "audio_url"}:
+            url_val = None
+            inner = value.get(ptype)
+            if isinstance(inner, dict):
+                url_val = inner.get("url")
+            elif isinstance(inner, str):
+                url_val = inner
+            if url_val is None:
+                fallback_img = value.get("image_url")
+                if isinstance(fallback_img, dict):
+                    url_val = fallback_img.get("url")
+                elif isinstance(fallback_img, str):
+                    url_val = fallback_img
+                elif isinstance(value.get("url"), str):
+                    url_val = value.get("url")
+            if isinstance(url_val, str) and "base64," in url_val.lower():
+                m = _DATA_URI_B64_WHOLE_RE.match(url_val)
+                if m:
+                    return {
+                        "type": "text",
+                        "text": f"[{m.group(1)} attached, {_format_base64_byte_size(m.group(2))}]",
+                    }
+        if ptype == "input_audio" and isinstance(value.get("input_audio"), dict):
+            ia = value["input_audio"]
+            data = ia.get("data")
+            if isinstance(data, str) and len(data) >= 4:
+                m = _DATA_URI_B64_WHOLE_RE.match(data)
+                if m:
+                    mime, b64 = m.group(1), m.group(2)
+                else:
+                    fmt = str(ia.get("format") or "wav").strip().lower() or "wav"
+                    mime = fmt if "/" in fmt else f"audio/{fmt}"
+                    b64 = data
+                return {
+                    "type": "text",
+                    "text": f"[{mime} attached, {_format_base64_byte_size(b64)}]",
+                }
+        src = value.get("source")
+        if isinstance(src, dict) and src.get("type") == "base64" and isinstance(src.get("data"), str):
+            mime = str(
+                src.get("media_type")
+                or src.get("mime_type")
+                or src.get("mimeType")
+                or "application/octet-stream"
+            )
+            return {
+                "type": "text",
+                "text": f"[{mime} attached, {_format_base64_byte_size(src['data'])}]",
+            }
+        if ptype in {"file", "document"}:
+            file_obj = value.get("file")
+            if isinstance(file_obj, dict) and isinstance(file_obj.get("file_data"), str):
+                fd = file_obj["file_data"]
+                m = _DATA_URI_B64_WHOLE_RE.match(fd)
+                if m:
+                    return {
+                        "type": "text",
+                        "text": f"[{m.group(1)} attached, {_format_base64_byte_size(m.group(2))}]",
+                    }
+                if len(fd) >= 4:
+                    mime = str(
+                        file_obj.get("mime_type")
+                        or file_obj.get("mimeType")
+                        or value.get("mime_type")
+                        or "application/octet-stream"
+                    )
+                    return {
+                        "type": "text",
+                        "text": f"[{mime} attached, {_format_base64_byte_size(fd)}]",
+                    }
+            fd = value.get("file_data") if isinstance(value.get("file_data"), str) else value.get("data")
+            if isinstance(fd, str) and "base64," in fd.lower():
+                m = _DATA_URI_B64_WHOLE_RE.match(fd)
+                if m:
+                    return {
+                        "type": "text",
+                        "text": f"[{m.group(1)} attached, {_format_base64_byte_size(m.group(2))}]",
+                    }
+        inline = (
+            value.get("inlineData")
+            if isinstance(value.get("inlineData"), dict)
+            else value.get("inline_data")
+        )
+        if isinstance(inline, dict) and isinstance(inline.get("data"), str):
+            mime = str(
+                inline.get("mimeType")
+                or inline.get("mime_type")
+                or "application/octet-stream"
+            )
+            return {
+                "type": "text",
+                "text": f"[{mime} attached, {_format_base64_byte_size(inline['data'])}]",
+            }
+        return {k: _sanitize_content_for_storage(v) for k, v in value.items()}
+    return value
+
+
+def _normalize_reasoning_pair(reasoning: Any, reasoning_content: Any) -> Tuple[Any, Any]:
+    r = _scrub_surrogates(reasoning)
+    rc = _scrub_surrogates(reasoning_content)
+    if isinstance(r, str) and r and rc == r:
+        rc = None
+    return r, rc
+
+
 def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
     """Delegate-subagent ids to cascade-delete with *parent_ids*.
 
@@ -229,14 +417,22 @@ def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
     found: set[str] = set(seeds)
     frontier = list(seeds)
     while frontier:
-        ph = ",".join("?" * len(frontier))
-        cursor = conn.execute(
-            f"SELECT id FROM sessions WHERE {df} IN ({ph}) "
-            f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL)",
-            frontier + frontier,
-        )
-        frontier = [row["id"] for row in cursor.fetchall() if row["id"] not in found]
-        found.update(frontier)
+        next_frontier: List[str] = []
+        # Each chunk binds frontier + frontier (2 * len(chunk) params), so cap
+        # at 450 to stay safely below SQLite's 999 bind-variable limit.
+        for chunk in _chunked(frontier, size=450):
+            ph = ",".join("?" * len(chunk))
+            cursor = conn.execute(
+                f"SELECT id FROM sessions WHERE {df} IN ({ph}) "
+                f"OR (parent_session_id IN ({ph}) AND {df} IS NOT NULL)",
+                chunk + chunk,
+            )
+            for row in cursor.fetchall():
+                rid = row["id"] if isinstance(row, sqlite3.Row) else row[0]
+                if rid not in found:
+                    found.add(rid)
+                    next_frontier.append(rid)
+        frontier = next_frontier
     # Return only the discovered children — never the parents themselves.
     return [sid for sid in found if sid not in seeds]
 
@@ -244,15 +440,20 @@ def _collect_delegate_child_ids(conn, parent_ids: List[str]) -> List[str]:
 def _delete_delegate_children(conn, parent_ids: List[str]) -> List[str]:
     ids = _collect_delegate_child_ids(conn, parent_ids)
     if ids:
-        ph = ",".join("?" * len(ids))
-        conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", ids)
+        for chunk in _chunked(ids, size=900):
+            ph = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM messages WHERE session_id IN ({ph})", chunk)
         # FK safety: orphan any untagged stragglers pointing at a doomed row.
-        conn.execute(
-            f"UPDATE sessions SET parent_session_id = NULL "
-            f"WHERE parent_session_id IN ({ph})",
-            ids,
-        )
-        conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", ids)
+        for chunk in _chunked(ids, size=900):
+            ph = ",".join("?" * len(chunk))
+            conn.execute(
+                f"UPDATE sessions SET parent_session_id = NULL "
+                f"WHERE parent_session_id IN ({ph})",
+                chunk,
+            )
+        for chunk in _chunked(ids, size=900):
+            ph = ",".join("?" * len(chunk))
+            conn.execute(f"DELETE FROM sessions WHERE id IN ({ph})", chunk)
     return ids
 
 T = TypeVar("T")
@@ -1569,9 +1770,9 @@ def repair_state_db_schema(db_path: Path, *, backup: bool = True) -> Dict[str, A
 # an external-content 'delete' op for a rowid the index never held is the
 # canonical FTS5 index-corruption hazard the v23 marker gating exists to
 # prevent.
-FTS_CJK_TABLE_SQL = """
+FTS_CJK_TABLE_SQL = f"""
 CREATE VIEW IF NOT EXISTS messages_fts_cjk_src AS
-    SELECT id, role, content, tool_name, tool_calls
+    SELECT id, role, {_FTS_CONTENT_EXPR} AS content, tool_name, tool_calls
     FROM messages
     WHERE role <> 'tool';
 
@@ -1585,7 +1786,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts_cjk USING fts5(
 );
 """
 
-FTS_CJK_TRIGGER_SQL = """
+FTS_CJK_TRIGGER_SQL = f"""
 CREATE TRIGGER IF NOT EXISTS messages_fts_cjk_insert AFTER INSERT ON messages
 WHEN new.role <> 'tool'
    AND (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
@@ -1594,7 +1795,7 @@ WHEN new.role <> 'tool'
                             WHERE key = 'fts_cjk_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_cjk(rowid, content, tool_name, tool_calls)
-    VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+    VALUES (new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_cjk_delete AFTER DELETE ON messages
@@ -1605,7 +1806,7 @@ WHEN old.role <> 'tool'
                             WHERE key = 'fts_cjk_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_cjk(messages_fts_cjk, rowid, content, tool_name, tool_calls)
-    VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+    VALUES ('delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_cjk_update
@@ -1620,10 +1821,10 @@ WHEN (old.content IS NOT new.content
                             WHERE key = 'fts_cjk_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_cjk(messages_fts_cjk, rowid, content, tool_name, tool_calls)
-    SELECT 'delete', old.id, old.content, old.tool_name, old.tool_calls
+    SELECT 'delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls
     WHERE old.role <> 'tool';
     INSERT INTO messages_fts_cjk(rowid, content, tool_name, tool_calls)
-    SELECT new.id, new.content, new.tool_name, new.tool_calls
+    SELECT new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls
     WHERE new.role <> 'tool';
 END;
 """
@@ -2011,11 +2212,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # read-only connections so they never queue behind writer flushes on
         # self._lock. See _read_ctx().
         self._read_local = threading.local()
-        # Strong set of all live read connections across all threads.  We
-        # hold a reference so short-lived reader threads' connections are
-        # not GC'd without close() — that would leak tracked fds in
-        # _live_connections.  close() drains this set.
-        self._read_conns: "set[sqlite3.Connection]" = set()
+        # WeakSet of per-thread _ReadConnHolder objects. Worker thread exit clears
+        # threading.local(), triggering weakref.finalize to close the read
+        # connection immediately, while close() drains any still-live holders
+        # before PRAGMA wal_checkpoint(TRUNCATE).
+        self._read_conns: "weakref.WeakSet[_ReadConnHolder]" = weakref.WeakSet()
         self._read_conns_lock = threading.Lock()
         # Set when close() begins.  _get_read_conn checks this under the
         # lock so a reader that finishes opening after the drain finds the
@@ -2050,6 +2251,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._token_writer_thread: Optional[threading.Thread] = None
         self._token_writer_stop = False
         self._token_writer_busy = False
+        self._token_seq: int = 0
+        self._token_enqueue_seq: Dict[str, int] = {}
+        self._deleted_token_cutoff: Dict[str, int] = {}
+        self._token_apply_ctx = threading.local()
         try:
             if read_only:
                 # Read-only attach for cross-profile aggregation: SELECT-only,
@@ -2186,6 +2391,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                                 self._conn.close()
                         except Exception:
                             pass
+                        self._conn = None
                         now = time.monotonic()
                         if now >= deadline:
                             raise
@@ -2220,6 +2426,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                         self._conn.close()
                 except Exception:
                     pass
+                self._conn = None
                 report = repair_state_db_schema(self.db_path)
                 if not report.get("repaired"):
                     raise
@@ -2232,7 +2439,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # racing session lifecycle and the surprise disk/latency cost on
             # an unattended open. (An interrupted optimize resumes when the
             # user re-runs the command.)
-        except Exception as exc:
+        except BaseException as exc:
+            # Close any opened writable connection on init failure so the
+            # tracked FD does not leak in sqlite_safe_read._live_connections.
+            if self._conn is not None:
+                conn, self._conn = self._conn, None
+                try:
+                    conn.close()
+                except Exception:
+                    pass
             # Capture the cause so /resume and friends can surface WHY the
             # session DB is unavailable instead of a bare "Session database
             # not available."  Callers that catch this exception keep their
@@ -2245,7 +2460,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # cause that another thread's /resume is about to format.
             # Tests that need to reset the state can call
             # ``hermes_state._set_last_init_error(None)`` explicitly.
-            _set_last_init_error(f"{type(exc).__name__}: {exc}")
+            if isinstance(exc, Exception):
+                _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
 
     # ── Read-path split ──
@@ -2263,18 +2479,21 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         query observes everything committed so far — read-your-writes holds
         for the flush-then-search patterns in a turn.
         """
-        if not self._wal_active or self.read_only:
+        if not self._wal_active or self.read_only or self._read_conns_closed:
             return None
-        conn = getattr(self._read_local, "conn", None)
-        if conn is not None:
-            return conn
+        holder = getattr(self._read_local, "holder", None)
+        if holder is not None and holder.conn is not None:
+            return holder.conn
         if getattr(self._read_local, "failed", False):
             return None
+        conn: Optional[sqlite3.Connection] = None
+        new_holder: Optional[_ReadConnHolder] = None
         try:
             conn = _connect_tracked_db(
                 f"file:{self.db_path}?mode=ro",
                 tracking_path=self.db_path,
                 uri=True,
+                check_same_thread=False,
                 timeout=5.0,
                 isolation_level=None,
             )
@@ -2286,21 +2505,32 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # registry, not the database file, so mode=ro is fine.
             if self._fts_cjk_loaded:
                 load_fts5_cjk_extension(conn)
+            new_holder = _ReadConnHolder(conn)
             with self._read_conns_lock:
                 if self._read_conns_closed:
                     # close() already drained — don't register; close
                     # immediately so no tracked fd leaks.
-                    conn.close()
+                    new_holder.close()
                     self._read_local.failed = True
                     return None
-                self._read_conns.add(conn)
+                self._read_conns.add(new_holder)
         except sqlite3.Error:
+            if new_holder is not None:
+                new_holder.close()
+            elif conn is not None:
+                _close_conn_quietly(conn)
             # Mark this thread failed so we don't retry the open on every
             # query; the locked writer connection still serves reads.
             self._read_local.failed = True
             logger.debug("read-only connection open failed for %s", self.db_path, exc_info=True)
             return None
-        self._read_local.conn = conn
+        except BaseException:
+            if new_holder is not None:
+                new_holder.close()
+            elif conn is not None:
+                _close_conn_quietly(conn)
+            raise
+        self._read_local.holder = new_holder
         return conn
 
     @contextmanager
@@ -2836,14 +3066,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # connection after the drain.
         with self._read_conns_lock:
             self._read_conns_closed = True
-            read_conns = list(self._read_conns)
+            read_holders = list(self._read_conns)
             self._read_conns.clear()
-        for conn in read_conns:
-            try:
-                conn.close()
-            except Exception:
-                pass
-        self._read_local.conn = None
+        for holder in read_holders:
+            holder.close()
+        self._read_local.holder = None
         with self._lock:
             if self._conn:
                 if not self.read_only:
@@ -3094,6 +3321,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # first flush of a new session fails and the turn is aborted as
         # session_persistence_failed. Ride out long sibling holds.
         self._execute_write(_do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S)
+        with self._token_queue_cond:
+            self._deleted_token_cutoff.pop(session_id, None)
 
     def create_session(self, session_id: str, source: str, **kwargs) -> str:
         """Create a new session record. Returns the session_id."""
@@ -4173,11 +4402,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not session_id:
             return None
         now = time.time()
-        row = self._conn.execute(
-            "SELECT holder FROM compression_locks "
-            "WHERE session_id = ? AND expires_at >= ?",
-            (session_id, now),
-        ).fetchone()
+        with self._read_ctx() as conn:
+            if conn is None:
+                return None
+            row = conn.execute(
+                "SELECT holder FROM compression_locks "
+                "WHERE session_id = ? AND expires_at >= ?",
+                (session_id, now),
+            ).fetchone()
         if row is None:
             return None
         return row["holder"] if isinstance(row, sqlite3.Row) else row[0]
@@ -4249,13 +4481,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         from agent.session_activity import ActivityProvenance
 
         # No-op fast path: skip the transaction when there is nothing to
-        # clear. Read-only, no write lock.
+        # clear. Read-only, no write lock under WAL.
         try:
-            row = self._conn.execute(
-                "SELECT last_activity_description, last_activity_provenance "
-                "FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
+            with self._read_ctx() as conn:
+                if conn is None:
+                    return
+                row = conn.execute(
+                    "SELECT last_activity_description, last_activity_provenance "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                ).fetchone()
         except sqlite3.Error:
             row = None
         if row is not None:
@@ -4621,6 +4856,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 thread is None or not thread.is_alive()
             )
             if not writer_stopped:
+                self._token_seq += 1
+                self._token_enqueue_seq[session_id] = self._token_seq
                 self._token_queue.append((session_id, kwargs))
                 if thread is None or not thread.is_alive():
                     # Daemon so process exit never hangs on accounting; the
@@ -4650,6 +4887,25 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # update_token_counts path these call sites still guard for.
             self.update_token_counts(session_id, **kwargs)
 
+    def _purge_token_queue(self, session_ids: Iterable[str]) -> None:
+        """Drop queued/pending async token deltas for deleted session IDs."""
+        dead = {sid for sid in session_ids if isinstance(sid, str) and sid}
+        if not dead:
+            return
+        with self._token_queue_cond:
+            if self._token_queue:
+                self._token_queue = deque(
+                    item for item in self._token_queue if item[0] not in dead
+                )
+            for sid in dead:
+                self._token_seq += 1
+                self._deleted_token_cutoff[sid] = self._token_seq
+
+    def _is_token_delta_purged(self, session_id: str, seq: int) -> bool:
+        with self._token_queue_cond:
+            cutoff = self._deleted_token_cutoff.get(session_id)
+            return cutoff is not None and seq <= cutoff
+
     def flush_token_counts(self, timeout: float = 5.0) -> bool:
         """Block until every queued token delta has been applied.
 
@@ -4662,6 +4918,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not self._token_queue and not self._token_writer_busy:
             return True
         batch = None
+        popped_seq: Dict[str, int] = {}
         with self._token_queue_cond:
             deadline = time.monotonic() + timeout
             while self._token_queue or self._token_writer_busy:
@@ -4686,6 +4943,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 ):
                     self._token_writer_busy = True
                     batch = list(self._token_queue)
+                    popped_seq = {
+                        sid: self._token_enqueue_seq.get(sid, 0) for sid, _ in batch
+                    }
                     self._token_queue.clear()
                     break
                 remaining = deadline - time.monotonic()
@@ -4694,7 +4954,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 self._token_queue_cond.wait(remaining)
         if batch:
             try:
-                self._apply_token_batch(batch)
+                self._apply_token_batch(batch, popped_seq=popped_seq)
             finally:
                 with self._token_queue_cond:
                     self._token_writer_busy = False
@@ -4714,15 +4974,23 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # queue while the popped batch is still unapplied.
                 self._token_writer_busy = True
                 batch = list(self._token_queue)
+                popped_seq = {
+                    sid: self._token_enqueue_seq.get(sid, 0) for sid, _ in batch
+                }
                 self._token_queue.clear()
             try:
-                self._apply_token_batch(batch)
+                self._apply_token_batch(batch, popped_seq=popped_seq)
             finally:
                 with self._token_queue_cond:
                     self._token_writer_busy = False
                     self._token_queue_cond.notify_all()
 
-    def _apply_token_batch(self, batch: List[Tuple[str, Dict[str, Any]]]) -> None:
+    def _apply_token_batch(
+        self,
+        batch: List[Tuple[str, Dict[str, Any]]],
+        *,
+        popped_seq: Optional[Dict[str, int]] = None,
+    ) -> None:
         """Apply queued deltas in order, coalescing where safe. Never raises."""
         try:
             coalesced = self._coalesce_token_deltas(batch)
@@ -4736,8 +5004,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             )
             coalesced = batch
         for session_id, kwargs in coalesced:
+            seq = popped_seq.get(session_id, 0) if popped_seq is not None else None
+            if seq is not None and self._is_token_delta_purged(session_id, seq):
+                continue
             try:
-                self.update_token_counts(session_id, **kwargs)
+                self._token_apply_ctx.seq = seq
+                try:
+                    self.update_token_counts(session_id, **kwargs)
+                finally:
+                    self._token_apply_ctx.seq = None
             except Exception as exc:
                 # Same contract as the old inline call sites: accounting
                 # loss is logged, never raised into a turn.
@@ -4800,6 +5075,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # still being applied; conversely, wait out a flush caller-drain
         # that already claimed busy — close() nulls the connection right
         # after this returns, and must not yank it mid-batch.
+        popped_seq: Dict[str, int] = {}
         with self._token_queue_cond:
             deadline = time.monotonic() + join_timeout
             while self._token_writer_busy:
@@ -4821,10 +5097,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             batch = list(self._token_queue)
             if batch:
                 self._token_writer_busy = True
+                popped_seq = {
+                    sid: self._token_enqueue_seq.get(sid, 0) for sid, _ in batch
+                }
                 self._token_queue.clear()
         if batch:
             try:
-                self._apply_token_batch(batch)
+                self._apply_token_batch(batch, popped_seq=popped_seq)
             finally:
                 with self._token_queue_cond:
                     self._token_writer_busy = False
@@ -4865,6 +5144,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         the caller already holds cumulative totals (gateway path, where the
         cached agent accumulates across messages).
         """
+        active_seq = getattr(self._token_apply_ctx, "seq", None)
+        if active_seq is not None and self._is_token_delta_purged(session_id, active_seq):
+            return
         # Ensure the session row exists so the UPDATE doesn't silently affect
         # 0 rows.  Under concurrent load (cron + kanban + delegate_task) the
         # initial create_session() may have failed due to SQLite locking.
@@ -4956,6 +5238,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         )
 
         def _do(conn):
+            if active_seq is not None and self._is_token_delta_purged(session_id, active_seq):
+                return
             row = conn.execute(
                 "SELECT model, billing_provider, api_call_count FROM sessions WHERE id = ?",
                 (session_id,),
@@ -5180,6 +5464,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     def prune_empty_ghost_sessions(self, sessions_dir: "Optional[Path]" = None) -> int:
         """Remove empty TUI ghost sessions (no messages, no title, >24hr old)."""
         cutoff = time.time() - 86400  # Only sessions older than 24 hours
+        self.flush_token_counts()
 
         def _do(conn):
             rows = conn.execute("""
@@ -5194,11 +5479,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             """, (cutoff,)).fetchall()
             ids = [r[0] if isinstance(r, (tuple, list)) else r["id"] for r in rows]
             if ids:
-                placeholders = ",".join("?" * len(ids))
-                conn.execute(
-                    f"DELETE FROM sessions WHERE id IN ({placeholders})", ids
-                )
+                for chunk in _chunked(ids, size=900):
+                    placeholders = ",".join("?" * len(chunk))
+                    conn.execute(
+                        f"DELETE FROM sessions WHERE id IN ({placeholders})", chunk
+                    )
                 self._delete_unreferenced_system_prompts(conn)
+                self._purge_token_queue(ids)
             return ids
 
         removed_ids = self._execute_write(_do) or []
@@ -5484,6 +5771,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions child ON child.id = a.id
                     JOIN sessions parent ON parent.id = child.parent_session_id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   descendants(id) AS (
                     SELECT ?
@@ -5493,6 +5783,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions parent ON parent.id = d.id
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   lineage(id) AS (
                     SELECT id FROM ancestors
@@ -5536,6 +5829,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions child ON child.id = a.id
                     JOIN sessions parent ON parent.id = child.parent_session_id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   descendants(id) AS (
                     SELECT ?
@@ -5545,6 +5841,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions parent ON parent.id = d.id
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   lineage(id) AS (
                     SELECT id FROM ancestors
@@ -5596,6 +5895,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions child ON child.id = a.id
                     JOIN sessions parent ON parent.id = child.parent_session_id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   descendants(id) AS (
                     SELECT ?
@@ -5605,6 +5907,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     JOIN sessions parent ON parent.id = d.id
                     JOIN sessions child ON child.parent_session_id = parent.id
                     WHERE parent.end_reason = 'compression'
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._branched_from') IS NULL
+                      AND json_extract(COALESCE(child.model_config, '{}'), '$._delegate_from') IS NULL
+                      AND COALESCE(child.source, '') != 'tool'
                   ),
                   lineage(id) AS (
                     SELECT id FROM ancestors
@@ -6194,16 +6499,35 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # land. Left raw, sqlite3 raises UnicodeEncodeError, the flush is
             # abandoned, and the session silently stops persisting for the
             # rest of its life. Scrub so persistence never fails.
-            return _sanitize_surrogates(content)
+            # Also centrally strip/summarize inline data:*;base64,... payloads
+            # so raw media blobs never bloat SQLite or FTS5.
+            if content.startswith(cls._CONTENT_JSON_PREFIX):
+                lower = content.lower()
+                if (
+                    "base64," in lower
+                    or "inlinedata" in lower
+                    or "inline_data" in lower
+                    or "input_audio" in lower
+                    or '"base64"' in lower
+                ):
+                    try:
+                        parsed = json.loads(content[len(cls._CONTENT_JSON_PREFIX):])
+                        sanitized = _sanitize_content_for_storage(parsed)
+                        return cls._CONTENT_JSON_PREFIX + json.dumps(sanitized)
+                    except (json.JSONDecodeError, TypeError, ValueError):
+                        pass
+                return _sanitize_surrogates(_strip_inline_base64_in_str(content))
+            return _sanitize_surrogates(_strip_inline_base64_in_str(content))
         if content is None or isinstance(content, (bytes, int, float)):
             return content
+        sanitized = _sanitize_content_for_storage(content)
         try:
             # json.dumps defaults to ensure_ascii=True, which escapes any
             # surrogate as \udXXX — already safe to bind.
-            return cls._CONTENT_JSON_PREFIX + json.dumps(content)
+            return cls._CONTENT_JSON_PREFIX + json.dumps(sanitized)
         except (TypeError, ValueError):
             # Last-resort fallback: stringify so persistence never fails.
-            return _sanitize_surrogates(str(content))
+            return _sanitize_surrogates(_strip_inline_base64_in_str(str(sanitized)))
 
     @classmethod
     def _decode_content(cls, content: Any) -> Any:
@@ -6392,6 +6716,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if tool_calls is not None:
             num_tool_calls = len(tool_calls) if isinstance(tool_calls, list) else 1
 
+        r_val, rc_val = _normalize_reasoning_pair(reasoning, reasoning_content)
+
         def _do(conn):
             self._check_transcript_write_guards(
                 conn, session_id, compression_lock_holder
@@ -6413,8 +6739,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     message_timestamp,
                     token_count,
                     finish_reason,
-                    _scrub_surrogates(reasoning),
-                    _scrub_surrogates(reasoning_content),
+                    r_val,
+                    rc_val,
                     reasoning_details_json,
                     codex_items_json,
                     codex_message_items_json,
@@ -6457,6 +6783,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         messages: List[Dict[str, Any]],
         compression_lock_holder: Optional[str] = None,
         chunk_rows: Optional[int] = None,
+        row_ids_out: Optional[List[int]] = None,
     ) -> int:
         """Append multiple messages atomically in ONE write transaction.
 
@@ -6495,6 +6822,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     session_id,
                     messages[start:start + chunk_rows],
                     compression_lock_holder=compression_lock_holder,
+                    row_ids_out=row_ids_out,
                 )
             return inserted_total
 
@@ -6502,8 +6830,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             self._check_transcript_write_guards(
                 conn, session_id, compression_lock_holder
             )
+            chunk_ids: Optional[List[int]] = [] if row_ids_out is not None else None
             inserted, tool_calls_total = self._insert_message_rows(
-                conn, session_id, messages
+                conn, session_id, messages, row_ids_out=chunk_ids
             )
             # One aggregated counter update for the whole batch.
             if tool_calls_total > 0:
@@ -6517,12 +6846,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     "UPDATE sessions SET message_count = message_count + ? WHERE id = ?",
                     (inserted, session_id),
                 )
-            return inserted
+            return inserted, chunk_ids
 
         # Same criticality as append_message: this IS the turn's transcript.
-        return self._execute_write(
+        inserted, chunk_ids = self._execute_write(
             _do, patience_s=self._TRANSCRIPT_WRITE_PATIENCE_S
         )
+        if row_ids_out is not None and chunk_ids:
+            row_ids_out.extend(chunk_ids)
+        return inserted
 
     def set_latest_matching_message_display_kind(
         self, session_id: str, *, role: str, content: str, display_kind: str,
@@ -6557,6 +6889,48 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             return True
 
         return bool(self._execute_write(_do))
+
+    def dismiss_turn_error(
+        self,
+        session_id: str,
+        row_id: Optional[int] = None,
+        compression_lock_holder: Optional[str] = None,
+    ) -> int:
+        """Soft-delete persisted ``turn_error`` display row(s) for *session_id*.
+
+        Updates ``active = 0`` ONLY where ``session_id = ?`` and
+        ``display_kind = 'turn_error'`` (and ``id = ?`` when ``row_id`` is
+        given). Returns the number of rows dismissed.
+        """
+        if not session_id:
+            return 0
+
+        def _do(conn):
+            self._check_transcript_write_guards(
+                conn, session_id, compression_lock_holder
+            )
+            if row_id is not None:
+                cursor = conn.execute(
+                    "UPDATE messages SET active = 0 "
+                    "WHERE id = ? AND session_id = ? AND display_kind = 'turn_error' AND active = 1",
+                    (int(row_id), session_id),
+                )
+            else:
+                cursor = conn.execute(
+                    "UPDATE messages SET active = 0 "
+                    "WHERE session_id = ? AND display_kind = 'turn_error' AND active = 1",
+                    (session_id,),
+                )
+            dismissed = (
+                cursor.rowcount
+                if cursor.rowcount is not None and cursor.rowcount >= 0
+                else conn.execute("SELECT changes()").fetchone()[0]
+            )
+            if dismissed > 0:
+                self._recompute_session_message_counts(conn, session_id)
+            return int(dismissed)
+
+        return self._execute_write(_do)
 
     #: Key under which message reactions live inside ``display_metadata``.
     #: Reactions share the existing per-message JSON column rather than a side
@@ -6766,7 +7140,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         return row[0] if row else None
 
-    def _insert_message_rows(self, conn, session_id: str, messages: List[Dict[str, Any]]) -> tuple[int, int]:
+    def _insert_message_rows(
+        self,
+        conn,
+        session_id: str,
+        messages: List[Dict[str, Any]],
+        row_ids_out: Optional[List[int]] = None,
+    ) -> tuple[int, int]:
         """Insert *messages* as fresh active rows for *session_id*.
 
         Shared by :meth:`replace_messages` (delete-then-insert) and
@@ -6824,8 +7204,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             )
 
             api_content = msg.get("api_content")
+            if role == "assistant":
+                r_val, rc_val = _normalize_reasoning_pair(
+                    msg.get("reasoning"), msg.get("reasoning_content")
+                )
+            else:
+                r_val, rc_val = None, None
 
-            conn.execute(
+            cursor = conn.execute(
                 """INSERT INTO messages (session_id, role, content, tool_call_id,
                    tool_calls, tool_name, effect_disposition, timestamp, token_count, finish_reason,
                    reasoning, reasoning_content, reasoning_details, codex_reasoning_items,
@@ -6842,8 +7228,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     message_timestamp,
                     msg.get("token_count"),
                     msg.get("finish_reason"),
-                    _scrub_surrogates(msg.get("reasoning")) if role == "assistant" else None,
-                    _scrub_surrogates(msg.get("reasoning_content")) if role == "assistant" else None,
+                    r_val,
+                    rc_val,
                     reasoning_details_json,
                     codex_items_json,
                     codex_message_items_json,
@@ -6855,6 +7241,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     self._encode_display_metadata(msg.get("display_metadata")),
                 ),
             )
+            if row_ids_out is not None and cursor.lastrowid is not None:
+                row_ids_out.append(int(cursor.lastrowid))
             inserted += 1
             if tool_calls is not None:
                 tool_calls_total += (
@@ -6868,6 +7256,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         session_id: str,
         messages: List[Dict[str, Any]],
         active_only: bool = False,
+        compression_lock_holder: Optional[str] = None,
     ) -> None:
         """Atomically replace the stored messages for a session.
 
@@ -6893,16 +7282,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         active_clause = " AND active = 1" if active_only else ""
 
         def _do(conn):
-            session = conn.execute(
-                "SELECT ended_at, end_reason FROM sessions WHERE id = ?",
-                (session_id,),
-            ).fetchone()
-            if (
-                session is not None
-                and session["ended_at"] is not None
-                and session["end_reason"] == "compression"
-            ):
-                raise CompressionSessionClosedError(session_id)
+            self._check_transcript_write_guards(
+                conn, session_id, compression_lock_holder
+            )
             conn.execute(
                 f"DELETE FROM messages WHERE session_id = ?{active_clause}",
                 (session_id,),
@@ -6940,6 +7322,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         session_id: str,
         compacted_messages: List[Dict[str, Any]],
         model_config_patch: Optional[Dict[str, Any]] = None,
+        compression_lock_holder: Optional[str] = None,
     ) -> int:
         """Non-destructive in-place compaction for a single durable session id.
 
@@ -6968,6 +7351,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
 
         def _do(conn):
+            self._check_transcript_write_guards(
+                conn, session_id, compression_lock_holder
+            )
             patched_model_config = None
             if model_config_patch is not None:
                 # on_missing="raise": a prune/compaction must not commit
@@ -7041,12 +7427,49 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         return self._execute_write(_do)
 
+    def _compression_lineage_root_to_tip(self, session_id: str) -> List[str]:
+        """Walk ONLY genuine compression ancestors (root -> tip) for *session_id*.
+
+        Explicit branches (``_branched_from``) and delegate/subagent runs
+        (``_delegate_from``) also carry ``parent_session_id`` — they are NOT
+        compression continuations and must never pull their parent's messages.
+        """
+        if not session_id:
+            return [session_id]
+
+        chain: List[str] = []
+        current = session_id
+        seen: set[str] = set()
+        with self._read_ctx() as conn:
+            for _ in range(100):
+                if not current or current in seen:
+                    break
+                seen.add(current)
+                chain.append(current)
+                row = conn.execute(
+                    "SELECT c.parent_session_id "
+                    "FROM sessions c "
+                    "JOIN sessions p ON p.id = c.parent_session_id "
+                    "WHERE c.id = ? "
+                    "  AND p.end_reason = 'compression' "
+                    "  AND json_extract(COALESCE(c.model_config, '{}'), '$._branched_from') IS NULL "
+                    "  AND json_extract(COALESCE(c.model_config, '{}'), '$._delegate_from') IS NULL "
+                    "  AND COALESCE(c.source, '') != 'tool'",
+                    (current,),
+                ).fetchone()
+                if row is None:
+                    break
+                current = row["parent_session_id"] if hasattr(row, "keys") else row[0]
+        return list(reversed(chain)) or [session_id]
+
     def get_messages(
         self,
         session_id: str,
         include_inactive: bool = False,
         limit: Optional[int] = None,
         offset: int = 0,
+        include_ancestors: bool = False,
+        sanitize_display: bool = False,
     ) -> List[Dict[str, Any]]:
         """Load messages for a session in insertion order.
 
@@ -7063,13 +7486,34 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         pagination for the API endpoint to avoid loading entire transcripts.
         ``offset`` alone (without ``limit``) also pages — SQLite requires a
         LIMIT clause for OFFSET, so it's emitted as ``LIMIT -1`` (unbounded).
+
+        When ``include_ancestors=True``, loads the full compression lineage
+        (root -> tip) via :meth:`_compression_lineage_root_to_tip` so REST
+        transcripts match WS ``session.resume`` across auto-compression seams.
+        When ``sanitize_display=True``, applies the same display hygiene
+        filters (background-review harness strip, stale tool-call marker
+        cleanup, cross-compression-boundary replayed-user dedup, and
+        cancellation-sentinel hiding) used by conversation replay.
         """
-        active_clause = "" if include_inactive else " AND active = 1"
-        sql = (
-            "SELECT * FROM messages WHERE session_id = ?"
-            f"{active_clause} ORDER BY id"
+        session_ids = (
+            self._compression_lineage_root_to_tip(session_id)
+            if include_ancestors
+            else [session_id]
         )
-        params: list = [session_id]
+        active_clause = "" if include_inactive else " AND active = 1"
+        if len(session_ids) == 1:
+            sql = (
+                "SELECT * FROM messages WHERE session_id = ?"
+                f"{active_clause} ORDER BY id"
+            )
+            params: list = [session_ids[0]]
+        else:
+            placeholders = ",".join("?" for _ in session_ids)
+            sql = (
+                f"SELECT * FROM messages WHERE session_id IN ({placeholders})"
+                f"{active_clause} ORDER BY id"
+            )
+            params = list(session_ids)
         if limit is not None or offset:
             # SQLite's OFFSET requires LIMIT; -1 means "no limit".
             sql += " LIMIT ? OFFSET ?"
@@ -7077,6 +7521,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         with self._read_ctx() as conn:
             cursor = conn.execute(sql, params)
             rows = cursor.fetchall()
+        has_multiple_sessions = len(session_ids) > 1
         result = []
         for row in rows:
             msg = dict(row)
@@ -7090,7 +7535,29 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     msg["tool_calls"] = []
             if msg.get("display_metadata") is not None:
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
+            _hydrate_reasoning_fields(msg)
+            if (
+                sanitize_display
+                and has_multiple_sessions
+                and self._is_duplicate_replayed_user_message(
+                    result, msg, cross_session_only=True
+                )
+            ):
+                continue
+            if (
+                sanitize_display
+                and msg.get("role") == "assistant"
+                and not msg.get("display_kind")
+                and isinstance(msg.get("content"), str)
+                and msg["content"].strip().startswith(
+                    "Operation interrupted: waiting for model response ("
+                )
+            ):
+                msg["display_kind"] = "hidden"
             result.append(msg)
+        if sanitize_display:
+            result = _strip_background_review_harness(result)
+            result = _strip_stale_tool_call_markers(result)
         return result
 
     def get_messages_around(
@@ -7121,9 +7588,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if window < 0:
             window = 0
         with self._read_ctx() as conn:
-            # Confirm the anchor exists in this session.
+            # Confirm the anchor exists in this session (active or compacted;
+            # rewound active=0, compacted=0 rows stay hidden).
             anchor_exists = conn.execute(
-                "SELECT 1 FROM messages WHERE id = ? AND session_id = ? LIMIT 1",
+                "SELECT 1 FROM messages WHERE id = ? AND session_id = ? "
+                "AND (active = 1 OR compacted = 1) LIMIT 1",
                 (around_message_id, session_id),
             ).fetchone()
             if not anchor_exists:
@@ -7133,13 +7602,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # (ASC, take window). Final order is id ASC.
             before_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id <= ? "
+                "WHERE session_id = ? AND id <= ? AND (active = 1 OR compacted = 1) "
                 "ORDER BY id DESC LIMIT ?",
                 (session_id, around_message_id, window + 1),
             ).fetchall()
             after_rows = conn.execute(
                 "SELECT * FROM messages "
-                "WHERE session_id = ? AND id > ? "
+                "WHERE session_id = ? AND id > ? AND (active = 1 OR compacted = 1) "
                 "ORDER BY id ASC LIMIT ?",
                 (session_id, around_message_id, window),
             ).fetchall()
@@ -7161,6 +7630,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     msg["tool_calls"] = []
             if msg.get("display_metadata") is not None:
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
+            _hydrate_reasoning_fields(msg)
             result.append(msg)
 
         # before_rows includes the anchor itself; subtract 1 for the count of
@@ -7296,7 +7766,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
-                f"SELECT {self._CONVERSATION_ROW_COLUMNS} "
+                f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders})"
                 # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
                 # append_message stamps rows with time.time(), which is not
@@ -7345,7 +7815,26 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         desired session set / active state by the caller.
         """
         messages = []
+        message_session_ids: List[Optional[str]] = []
+        row_sids = {
+            row["session_id"]
+            for row in rows
+            if hasattr(row, "keys") and "session_id" in row.keys() and row["session_id"]
+        }
+        cross_session_lineage = len(row_sids) > 1
         for row in rows:
+            row_dk = (
+                row["display_kind"]
+                if hasattr(row, "keys") and "display_kind" in row.keys()
+                else None
+            )
+            if repair_alternation and row_dk in NON_MODEL_DISPLAY_KINDS:
+                continue
+            row_sid = (
+                row["session_id"]
+                if hasattr(row, "keys") and "session_id" in row.keys()
+                else None
+            )
             content = self._decode_content(row["content"])
             if row["role"] in {"user", "assistant"} and isinstance(content, str):
                 content = sanitize_context(content).strip()
@@ -7401,10 +7890,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if row["role"] == "assistant":
                 if row["finish_reason"]:
                     msg["finish_reason"] = row["finish_reason"]
-                if row["reasoning"]:
-                    msg["reasoning"] = row["reasoning"]
-                if row["reasoning_content"] is not None:
-                    msg["reasoning_content"] = row["reasoning_content"]
+                r_val = row["reasoning"]
+                rc_val = row["reasoning_content"]
+                if r_val:
+                    msg["reasoning"] = r_val
+                elif isinstance(rc_val, str) and rc_val.strip():
+                    msg["reasoning"] = rc_val
+                if rc_val is not None:
+                    msg["reasoning_content"] = rc_val
+                elif r_val:
+                    msg["reasoning_content"] = r_val
                 if row["reasoning_details"]:
                     try:
                         msg["reasoning_details"] = json.loads(row["reasoning_details"])
@@ -7423,9 +7918,24 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     except (json.JSONDecodeError, TypeError):
                         logger.warning("Failed to deserialize codex_message_items, falling back to None")
                         msg["codex_message_items"] = None
-            if include_ancestors and self._is_duplicate_replayed_user_message(messages, msg):
+            # Only suppress duplicate replayed user messages across genuine
+            # multi-session compression boundaries — never drop intentional
+            # single-session retries (e.g. re-sending "继续" after a 429 or
+            # model_switch), which must match REST row counts and ordinals.
+            if (
+                include_ancestors
+                and cross_session_lineage
+                and self._is_duplicate_replayed_user_message(
+                    messages,
+                    msg,
+                    message_session_ids=message_session_ids,
+                    current_session_id=row_sid,
+                    cross_session_only=True,
+                )
+            ):
                 continue
             messages.append(msg)
+            message_session_ids.append(row_sid)
         # DEFENSE-IN-DEPTH against background-review session pollution: a forked
         # skill/memory review that (in older builds, before the _persist_disabled
         # fix) shared the parent's session_id wrote its harness turn into this
@@ -7590,14 +8100,31 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         return list(reversed(chain)) or [session_id]
 
     @staticmethod
-    def _is_duplicate_replayed_user_message(messages: List[Dict[str, Any]], msg: Dict[str, Any]) -> bool:
+    def _is_duplicate_replayed_user_message(
+        messages: List[Dict[str, Any]],
+        msg: Dict[str, Any],
+        *,
+        message_session_ids: Optional[List[Optional[str]]] = None,
+        current_session_id: Optional[str] = None,
+        cross_session_only: bool = False,
+    ) -> bool:
         if msg.get("role") != "user":
             return False
         content = msg.get("content")
         if not isinstance(content, str) or not content:
             return False
-        for prev in reversed(messages):
+        cur_sid = current_session_id if current_session_id is not None else msg.get("session_id")
+        for idx in range(len(messages) - 1, -1, -1):
+            prev = messages[idx]
             if prev.get("role") == "user" and prev.get("content") == content:
+                if cross_session_only:
+                    prev_sid = (
+                        message_session_ids[idx]
+                        if message_session_ids is not None and idx < len(message_session_ids)
+                        else prev.get("session_id")
+                    )
+                    if not prev_sid or not cur_sid or prev_sid == cur_sid:
+                        return False
                 return True
             if prev.get("role") == "assistant" and (prev.get("content") or prev.get("tool_calls")):
                 return False
@@ -7607,8 +8134,33 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     # Rewind (soft-delete) — see /rewind slash command + issue #21910
     # =========================================================================
 
+    @staticmethod
+    def _recompute_session_message_counts(conn: sqlite3.Connection, session_id: str) -> None:
+        """Recompute sessions.message_count and tool_call_count from active=1 rows."""
+        rows = conn.execute(
+            "SELECT tool_calls FROM messages WHERE session_id = ? AND active = 1",
+            (session_id,),
+        ).fetchall()
+        msg_count = len(rows)
+        tc_count = 0
+        for row in rows:
+            raw_tc = row["tool_calls"] if isinstance(row, sqlite3.Row) else row[0]
+            if raw_tc:
+                try:
+                    parsed = json.loads(raw_tc)
+                    tc_count += len(parsed) if isinstance(parsed, list) else 1
+                except (json.JSONDecodeError, TypeError):
+                    tc_count += 1
+        conn.execute(
+            "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
+            (msg_count, tc_count, session_id),
+        )
+
     def rewind_to_message(
-        self, session_id: str, target_message_id: int
+        self,
+        session_id: str,
+        target_message_id: int,
+        compression_lock_holder: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Soft-delete all messages with id >= ``target_message_id`` in *session_id*.
 
@@ -7637,8 +8189,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
 
         # 1) Validate target up-front (read-only, outside the write txn).
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT * FROM messages WHERE id = ? AND session_id = ?",
                 (target_message_id, session_id),
             ).fetchone()
@@ -7656,65 +8208,70 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # Decode content for callers (prefill the prompt buffer).
         target_row["content"] = self._decode_content(target_row.get("content"))
 
-        rewound: List[int] = []
-
         def _do(conn):
+            self._check_transcript_write_guards(
+                conn, session_id, compression_lock_holder
+            )
             cursor = conn.execute(
-                "SELECT id FROM messages "
+                "UPDATE messages SET active = 0 "
                 "WHERE session_id = ? AND id >= ? AND active = 1",
                 (session_id, target_message_id),
             )
-            ids = [r[0] for r in cursor.fetchall()]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"UPDATE messages SET active = 0 WHERE id IN ({placeholders})",
-                    ids,
-                )
+            rewound_count = (
+                cursor.rowcount
+                if cursor.rowcount is not None and cursor.rowcount >= 0
+                else conn.execute("SELECT changes()").fetchone()[0]
+            )
             conn.execute(
                 "UPDATE sessions SET rewind_count = COALESCE(rewind_count, 0) + 1 "
                 "WHERE id = ?",
                 (session_id,),
             )
-            return ids
-
-        rewound = self._execute_write(_do)
-
-        # 2) Compute new head id (largest still-active row id in session).
-        with self._lock:
-            head_row = self._conn.execute(
+            self._recompute_session_message_counts(conn, session_id)
+            head_row = conn.execute(
                 "SELECT MAX(id) FROM messages WHERE session_id = ? AND active = 1",
                 (session_id,),
             ).fetchone()
-        new_head_id = head_row[0] if head_row and head_row[0] is not None else None
+            new_head_id = head_row[0] if head_row and head_row[0] is not None else None
+            return int(rewound_count), new_head_id
+
+        rewound_count, new_head_id = self._execute_write(_do)
 
         return {
-            "rewound_count": len(rewound),
+            "rewound_count": rewound_count,
             "target_message": target_row,
             "new_head_id": new_head_id,
         }
 
-    def restore_rewound(self, session_id: str, since_message_id: int) -> int:
-        """Mark inactive messages with id >= *since_message_id* active again.
+    def restore_rewound(
+        self,
+        session_id: str,
+        since_message_id: int,
+        compression_lock_holder: Optional[str] = None,
+    ) -> int:
+        """Mark inactive non-compacted messages with id >= *since_message_id* active again.
 
         Returns the number of rows flipped back to ``active=1``.
         Intended for undo-of-rewind and test cleanup; not wired to a
         slash command in v1.
         """
         def _do(conn):
+            self._check_transcript_write_guards(
+                conn, session_id, compression_lock_holder
+            )
             cursor = conn.execute(
-                "SELECT id FROM messages "
-                "WHERE session_id = ? AND id >= ? AND active = 0",
+                "UPDATE messages SET active = 1 "
+                "WHERE session_id = ? AND id >= ? AND active = 0 AND compacted = 0",
                 (session_id, since_message_id),
             )
-            ids = [r[0] for r in cursor.fetchall()]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"UPDATE messages SET active = 1 WHERE id IN ({placeholders})",
-                    ids,
-                )
-            return len(ids)
+            restored_count = (
+                cursor.rowcount
+                if cursor.rowcount is not None and cursor.rowcount >= 0
+                else conn.execute("SELECT changes()").fetchone()[0]
+            )
+            if restored_count > 0:
+                self._recompute_session_message_counts(conn, session_id)
+            return int(restored_count)
 
         return self._execute_write(_do)
 
@@ -8071,6 +8628,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         accepted for correctness. Returns True if the session was found and
         deleted.
         """
+        self.flush_token_counts()
         removed_delegate_ids: List[str] = []
         expected_ids = (
             set(expected_delete_ids) if expected_delete_ids is not None else None
@@ -8099,6 +8657,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             self._delete_unreferenced_system_prompts(conn)
+            self._purge_token_queue([session_id, *removed_delegate_ids])
             return True
 
         deleted = self._execute_write(_do)
@@ -8127,6 +8686,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         spawned work is not "empty" even if its own transcript never
         flushed. Returns True if the session was deleted.
         """
+        self.flush_token_counts()
+
         def _do(conn):
             cursor = conn.execute(
                 """
@@ -8145,6 +8706,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             )
             if cursor.rowcount > 0:
                 self._delete_unreferenced_system_prompts(conn)
+                self._purge_token_queue([session_id])
             return cursor.rowcount > 0
 
         deleted = self._execute_write(_do)
@@ -8190,42 +8752,51 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not unique_ids:
             return 0
 
+        self.flush_token_counts()
         removed_ids: list[str] = []
         removed_delegate_ids: list[str] = []
 
         def _do(conn):
-            placeholders = ",".join("?" * len(unique_ids))
-            # First, filter to IDs that actually exist — we want to
-            # return the real deleted count, not the input length.
-            cursor = conn.execute(
-                f"SELECT id FROM sessions WHERE id IN ({placeholders})",
-                unique_ids,
-            )
-            existing = [row["id"] for row in cursor.fetchall()]
+            existing: list[str] = []
+            for chunk in _chunked(unique_ids, size=900):
+                placeholders = ",".join("?" * len(chunk))
+                # First, filter to IDs that actually exist — we want to
+                # return the real deleted count, not the input length.
+                cursor = conn.execute(
+                    f"SELECT id FROM sessions WHERE id IN ({placeholders})",
+                    chunk,
+                )
+                existing.extend(row["id"] for row in cursor.fetchall())
             if not existing:
                 return 0
 
-            existing_placeholders = ",".join("?" * len(existing))
             removed_delegate_ids.extend(_delete_delegate_children(conn, existing))
             # Orphan remaining children whose parent is in the kill list so the
             # FK constraint stays satisfied. Pin children whose parent
             # is itself in the kill list rather than NULL-ing parents
             # of survivors — the IN list on ``parent_session_id`` does
             # exactly this.
-            conn.execute(
-                f"UPDATE sessions SET parent_session_id = NULL "
-                f"WHERE parent_session_id IN ({existing_placeholders})",
-                existing,
-            )
-            conn.execute(
-                f"DELETE FROM messages WHERE session_id IN ({existing_placeholders})",
-                existing,
-            )
-            conn.execute(
-                f"DELETE FROM sessions WHERE id IN ({existing_placeholders})",
-                existing,
-            )
+            for chunk in _chunked(existing, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"UPDATE sessions SET parent_session_id = NULL "
+                    f"WHERE parent_session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _chunked(existing, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM messages WHERE session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _chunked(existing, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM sessions WHERE id IN ({ph})",
+                    chunk,
+                )
             self._delete_unreferenced_system_prompts(conn)
+            self._purge_token_queue([*existing, *removed_delegate_ids])
             removed_ids.extend(existing)
             return len(existing)
 
@@ -8239,25 +8810,28 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     def count_empty_sessions(self) -> int:
         """Return the count of empty, non-active, non-archived sessions.
 
-        "Empty" = ``message_count = 0`` AND the session has ended
-        (``ended_at IS NOT NULL``) AND is not archived. The ``ended_at``
-        guard matches the safety contract used by :meth:`prune_sessions`:
-        only ended sessions are candidates for bulk deletion, so a freshly
-        spawned session whose first message hasn't landed yet — or one
-        held open by the live agent — is never sniped out from under
-        the runtime.
+        "Empty" = ``message_count = 0`` AND no actual rows in ``messages``
+        AND the session has ended (``ended_at IS NOT NULL``) AND is not
+        archived. The ``ended_at`` guard matches the safety contract used by
+        :meth:`prune_sessions`: only ended sessions are candidates for bulk
+        deletion, so a freshly spawned session whose first message hasn't
+        landed yet — or one held open by the live agent — is never sniped out
+        from under the runtime.
 
         Backs the ``GET /api/sessions/empty/count`` endpoint that lets the
         web dashboard hide its "Delete empty" button when there's nothing
         to clean up, and pre-populate the confirm dialog with the actual
         count.
         """
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            if conn is None:
+                return 0
+            cursor = conn.execute(
                 "SELECT COUNT(*) FROM sessions "
                 "WHERE message_count = 0 "
                 "AND ended_at IS NOT NULL "
-                "AND archived = 0"
+                "AND archived = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)"
             )
             return cursor.fetchone()[0]
 
@@ -8269,9 +8843,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         Mirrors :meth:`prune_sessions`' transactional shape:
 
-        * Selects candidate IDs first (``message_count = 0`` AND
-          ``ended_at IS NOT NULL`` AND ``archived = 0``) so we never
-          touch a live session or one the user deliberately archived.
+        * Selects candidate IDs first (``message_count = 0`` AND no rows in
+          ``messages`` AND ``ended_at IS NOT NULL`` AND ``archived = 0``) so
+          we never touch a live session, a drifted-counter session with real
+          messages, or one the user deliberately archived.
         * Orphans any child whose parent is in the kill list — children
           of an empty parent are kept and re-parented to ``NULL`` rather
           than cascade-deleted, matching ``delete_session`` /
@@ -8290,6 +8865,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         Returns the number of sessions deleted.
         """
+        self.flush_token_counts()
         removed_ids: list[str] = []
 
         def _do(conn):
@@ -8297,31 +8873,36 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "SELECT id FROM sessions "
                 "WHERE message_count = 0 "
                 "AND ended_at IS NOT NULL "
-                "AND archived = 0"
+                "AND archived = 0 "
+                "AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = sessions.id)"
             )
-            session_ids = {row["id"] for row in cursor.fetchall()}
+            session_ids = [row["id"] for row in cursor.fetchall()]
 
             if not session_ids:
                 return 0
 
-            placeholders = ",".join("?" * len(session_ids))
-            conn.execute(
-                f"UPDATE sessions SET parent_session_id = NULL "
-                f"WHERE parent_session_id IN ({placeholders})",
-                list(session_ids),
-            )
-
-            for sid in session_ids:
-                # DELETE FROM messages is paranoia — by construction
-                # these rows have ``message_count = 0`` — but if a
-                # bookkeeping bug ever lets the counter drift below the
-                # real row count, we still leave a clean FK state.
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
                 conn.execute(
-                    "DELETE FROM messages WHERE session_id = ?", (sid,)
+                    f"UPDATE sessions SET parent_session_id = NULL "
+                    f"WHERE parent_session_id IN ({ph})",
+                    chunk,
                 )
-                conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
-                removed_ids.append(sid)
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM messages WHERE session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM sessions WHERE id IN ({ph})",
+                    chunk,
+                )
+            removed_ids.extend(session_ids)
             self._delete_unreferenced_system_prompts(conn)
+            self._purge_token_queue(session_ids)
             return len(session_ids)
 
         count = self._execute_write(_do)
@@ -8355,11 +8936,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         max_cost: Optional[float] = None,
         min_tool_calls: Optional[int] = None,
         max_tool_calls: Optional[int] = None,
+        exclude_pinned: bool = True,
     ) -> Tuple[str, list]:
         """Build the shared WHERE clause for bulk prune/archive selection.
 
         All filters AND together. Only ended sessions are ever candidates
         (``ended_at IS NOT NULL``) so a live session is never selected.
+        ``pinned`` sessions are excluded by default (``exclude_pinned=True``).
         ``archived`` is a tri-state: ``None`` = both, ``True`` = only
         archived rows, ``False`` = only unarchived rows.
 
@@ -8375,6 +8958,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         ``FROM sessions s``.
         """
         clauses = ["s.ended_at IS NOT NULL"]
+        if exclude_pinned:
+            clauses.append("COALESCE(s.pinned, 0) = 0")
         params: list = []
         if last_active_before is not None:
             clauses.append(
@@ -8469,10 +9054,41 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             clauses.append("s.archived = 0")
         return " AND ".join(clauses), params
 
+    @staticmethod
+    def _prune_candidate_cte(where_sql: str) -> str:
+        """Shared recursive CTE excluding compression ancestors of non-pruned tips."""
+        return f"""
+            WITH RECURSIVE
+              prune_candidates(id) AS (
+                SELECT s.id FROM sessions s WHERE {where_sql}
+              ),
+              compression_reach(root_id, node_id) AS (
+                SELECT s.id, s.id
+                FROM sessions s
+                JOIN prune_candidates pc ON pc.id = s.id
+                WHERE s.end_reason = 'compression'
+                UNION
+                SELECT cr.root_id, child.id
+                FROM compression_reach cr
+                JOIN sessions parent ON parent.id = cr.node_id
+                JOIN sessions child ON child.parent_session_id = parent.id
+                WHERE parent.end_reason = 'compression'
+                  AND json_extract(COALESCE(child.model_config, '{{}}'), '$._branched_from') IS NULL
+                  AND json_extract(COALESCE(child.model_config, '{{}}'), '$._delegate_from') IS NULL
+                  AND COALESCE(child.source, '') != 'tool'
+              ),
+              protected_ancestors(id) AS (
+                SELECT DISTINCT cr.root_id
+                FROM compression_reach cr
+                WHERE cr.node_id NOT IN (SELECT id FROM prune_candidates)
+              )
+        """
+
     def list_prune_candidates(
         self,
         older_than_days: Optional[float] = None,
         source: str = None,
+        exclude_live_compression_ancestors: bool = True,
         **filters,
     ) -> List[Dict[str, Any]]:
         """Return the sessions a matching :meth:`prune_sessions` /
@@ -8495,8 +9111,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 older_than_days * 86400
             )
         where, params = self._prune_filter_where(source=source, **filters)
-        with self._lock:
-            cursor = self._conn.execute(
+        if exclude_live_compression_ancestors:
+            sql = (
+                f"{self._prune_candidate_cte(where)}\n"
                 f"""SELECT s.id, s.source, s.title, s.model, s.started_at,
                            COALESCE(
                                (SELECT MAX(m.timestamp) FROM messages m
@@ -8504,10 +9121,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                                s.started_at
                            ) AS last_active,
                            s.ended_at, s.message_count, s.archived
-                    FROM sessions s WHERE {where}
-                    ORDER BY last_active ASC, s.started_at ASC""",
-                params,
+                    FROM sessions s
+                    WHERE s.id IN (
+                        SELECT id FROM prune_candidates
+                        WHERE id NOT IN (SELECT id FROM protected_ancestors)
+                    )
+                    ORDER BY last_active ASC, s.started_at ASC"""
             )
+        else:
+            sql = f"""SELECT s.id, s.source, s.title, s.model, s.started_at,
+                           COALESCE(
+                               (SELECT MAX(m.timestamp) FROM messages m
+                                WHERE m.session_id = s.id),
+                               s.started_at
+                           ) AS last_active,
+                           s.ended_at, s.message_count, s.archived
+                    FROM sessions s WHERE {where}
+                    ORDER BY last_active ASC, s.started_at ASC"""
+        with self._read_ctx() as conn:
+            if conn is None:
+                return []
+            cursor = conn.execute(sql, params)
             return [dict(row) for row in cursor.fetchall()]
 
     def archive_sessions(
@@ -8587,6 +9221,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         older_than_days: Optional[float] = 90,
         source: str = None,
         sessions_dir: Optional[Path] = None,
+        exclude_live_compression_ancestors: bool = True,
         **filters,
     ) -> int:
         """Delete sessions matching the filters. Returns count deleted.
@@ -8618,12 +9253,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         * ``archived`` — tri-state: None = both (default), True = only
           archived, False = only unarchived.
 
-        Only prunes ended sessions (not active ones).  Child sessions outside
-        the prune window are orphaned (parent_session_id set to NULL) rather
-        than cascade-deleted.  When *sessions_dir* is provided, also removes
-        on-disk transcript files (``.json`` / ``.jsonl`` /
-        ``request_dump_*``) for every pruned session, outside the DB
-        transaction.
+        Only prunes ended sessions (not active ones), excludes pinned sessions
+        and compression ancestors of non-pruned tips by default, and cascades
+        delegate children while orphaning branch/other children. When
+        *sessions_dir* is provided, also removes on-disk transcript files
+        (``.json`` / ``.jsonl`` / ``request_dump_*``) for every pruned session
+        and cascade-deleted delegate, outside the DB transaction.
         """
         if (
             filters.get("last_active_before") is None
@@ -8634,34 +9269,56 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 older_than_days * 86400
             )
         where, where_params = self._prune_filter_where(source=source, **filters)
+        self.flush_token_counts()
         removed_ids: list[str] = []
+        removed_delegate_ids: list[str] = []
+
+        if exclude_live_compression_ancestors:
+            select_sql = (
+                f"{self._prune_candidate_cte(where)}\n"
+                "SELECT id FROM prune_candidates "
+                "WHERE id NOT IN (SELECT id FROM protected_ancestors)"
+            )
+        else:
+            select_sql = f"SELECT s.id FROM sessions s WHERE {where}"
 
         def _do(conn):
-            cursor = conn.execute(
-                f"SELECT s.id FROM sessions s WHERE {where}", where_params
-            )
-            session_ids = {row["id"] for row in cursor.fetchall()}
+            cursor = conn.execute(select_sql, where_params)
+            session_ids = [row["id"] for row in cursor.fetchall()]
 
             if not session_ids:
                 return 0
 
-            # Orphan any sessions whose parent is about to be deleted
-            placeholders = ",".join("?" * len(session_ids))
-            conn.execute(
-                f"UPDATE sessions SET parent_session_id = NULL "
-                f"WHERE parent_session_id IN ({placeholders})",
-                list(session_ids),
-            )
-
-            for sid in session_ids:
-                conn.execute("DELETE FROM messages WHERE session_id = ?", (sid,))
-                conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))
-                removed_ids.append(sid)
+            removed_delegate_ids.extend(_delete_delegate_children(conn, session_ids))
+            # Orphan any remaining non-delegate sessions whose parent is about to be deleted
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"UPDATE sessions SET parent_session_id = NULL "
+                    f"WHERE parent_session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM messages WHERE session_id IN ({ph})",
+                    chunk,
+                )
+            for chunk in _chunked(session_ids, size=900):
+                ph = ",".join("?" * len(chunk))
+                conn.execute(
+                    f"DELETE FROM sessions WHERE id IN ({ph})",
+                    chunk,
+                )
+            removed_ids.extend(session_ids)
             self._delete_unreferenced_system_prompts(conn)
+            self._purge_token_queue([*session_ids, *removed_delegate_ids])
             return len(session_ids)
 
         count = self._execute_write(_do)
         # Clean up on-disk files outside the DB transaction
+        for sid in removed_delegate_ids:
+            self._remove_session_files(sessions_dir, sid)
         for sid in removed_ids:
             self._remove_session_files(sessions_dir, sid)
         return count
@@ -8748,11 +9405,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         def _do(conn):
             ids = _find_affected(conn)
             if ids:
-                placeholders = ",".join("?" * len(ids))
-                conn.execute(
-                    f"UPDATE messages SET content = '' WHERE id IN ({placeholders})",
-                    ids,
-                )
+                for chunk in _chunked(ids, size=900):
+                    placeholders = ",".join("?" * len(chunk))
+                    conn.execute(
+                        f"UPDATE messages SET content = '' WHERE id IN ({placeholders})",
+                        chunk,
+                    )
             return ids
 
         affected_ids = self._execute_write(_do)
@@ -8862,7 +9520,23 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                automatically clears bindings.
         """
         def _do(conn):
-            conn.executescript(
+            existing_tables = {
+                r[0]
+                for r in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('telegram_dm_topic_bindings', 'telegram_dm_topic_bindings_new')"
+                ).fetchall()
+            }
+            if "telegram_dm_topic_bindings_new" in existing_tables:
+                if "telegram_dm_topic_bindings" not in existing_tables:
+                    conn.execute(
+                        "ALTER TABLE telegram_dm_topic_bindings_new "
+                        "RENAME TO telegram_dm_topic_bindings"
+                    )
+                else:
+                    conn.execute("DROP TABLE telegram_dm_topic_bindings_new")
+
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS telegram_dm_topic_mode (
                     chat_id TEXT PRIMARY KEY,
@@ -8875,8 +9549,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     capability_checked_at REAL,
                     intro_message_id TEXT,
                     pinned_message_id TEXT
-                );
-
+                )
+                """
+            )
+            conn.execute(
+                """
                 CREATE TABLE IF NOT EXISTS telegram_dm_topic_bindings (
                     chat_id TEXT NOT NULL,
                     thread_id TEXT NOT NULL,
@@ -8887,14 +9564,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     linked_at REAL NOT NULL,
                     updated_at REAL NOT NULL,
                     PRIMARY KEY (chat_id, thread_id)
-                );
-
-                CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_session
-                ON telegram_dm_topic_bindings(session_id);
-
-                CREATE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_user
-                ON telegram_dm_topic_bindings(user_id, chat_id);
+                )
                 """
+            )
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_session "
+                "ON telegram_dm_topic_bindings(session_id)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_telegram_dm_topic_bindings_user "
+                "ON telegram_dm_topic_bindings(user_id, chat_id)"
             )
 
             # v1 → v2: rebuild telegram_dm_topic_bindings if its session_id FK
@@ -8914,7 +9593,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     for row in fk_rows
                 )
                 if needs_rebuild:
-                    conn.executescript(
+                    conn.execute(
                         """
                         CREATE TABLE telegram_dm_topic_bindings_new (
                             chat_id TEXT NOT NULL,
@@ -8926,19 +9605,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                             linked_at REAL NOT NULL,
                             updated_at REAL NOT NULL,
                             PRIMARY KEY (chat_id, thread_id)
-                        );
-                        INSERT INTO telegram_dm_topic_bindings_new
-                            SELECT chat_id, thread_id, user_id, session_key,
-                                   session_id, managed_mode, linked_at, updated_at
-                            FROM telegram_dm_topic_bindings;
-                        DROP TABLE telegram_dm_topic_bindings;
-                        ALTER TABLE telegram_dm_topic_bindings_new
-                            RENAME TO telegram_dm_topic_bindings;
-                        CREATE UNIQUE INDEX idx_telegram_dm_topic_bindings_session
-                            ON telegram_dm_topic_bindings(session_id);
-                        CREATE INDEX idx_telegram_dm_topic_bindings_user
-                            ON telegram_dm_topic_bindings(user_id, chat_id);
+                        )
                         """
+                    )
+                    conn.execute(
+                        "INSERT INTO telegram_dm_topic_bindings_new "
+                        "SELECT chat_id, thread_id, user_id, session_key, "
+                        "session_id, managed_mode, linked_at, updated_at "
+                        "FROM telegram_dm_topic_bindings"
+                    )
+                    conn.execute("DROP TABLE telegram_dm_topic_bindings")
+                    conn.execute(
+                        "ALTER TABLE telegram_dm_topic_bindings_new "
+                        "RENAME TO telegram_dm_topic_bindings"
+                    )
+                    conn.execute(
+                        "CREATE UNIQUE INDEX idx_telegram_dm_topic_bindings_session "
+                        "ON telegram_dm_topic_bindings(session_id)"
+                    )
+                    conn.execute(
+                        "CREATE INDEX idx_telegram_dm_topic_bindings_user "
+                        "ON telegram_dm_topic_bindings(user_id, chat_id)"
                     )
 
             conn.execute(
@@ -9389,7 +10076,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             logger.debug("Could not read logical DB size: %s", exc)
             return None
 
-    def vacuum(self) -> int:
+    def vacuum(self, *, optimize_fts: bool = True) -> int:
         """Run VACUUM to reclaim disk space after large deletes.
 
         SQLite does not shrink the database file when rows are deleted —
@@ -9403,20 +10090,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         active. Safe to call at startup before the gateway/CLI starts
         serving traffic.
 
-        FTS5 segments are merged first via :meth:`optimize_fts` so the
-        subsequent VACUUM reclaims the pages freed by the merge. This is a
-        layout-only optimization — search results are unchanged.
+        When ``optimize_fts`` is True (default for manual callers), FTS5
+        segments are merged first via :meth:`optimize_fts` so the subsequent
+        VACUUM reclaims the pages freed by the merge. Auto-maintenance passes
+        ``optimize_fts=False`` to avoid unbounded startup stalls.
 
-        Returns the number of FTS indexes that were optimized (0 if the
-        merge step failed or no FTS tables exist).
+        Returns the number of FTS indexes that were optimized (0 if skipped,
+        failed, or no FTS tables exist).
         """
         # Merge FTS5 segments before VACUUM so the freed pages are returned
         # to the OS in the same pass. optimize_fts() manages its own lock.
         optimized = 0
-        try:
-            optimized = self.optimize_fts()
-        except Exception as exc:
-            logger.warning("FTS optimize before VACUUM failed: %s", exc)
+        if optimize_fts:
+            try:
+                optimized = self.optimize_fts()
+            except Exception as exc:
+                logger.warning("FTS optimize before VACUUM failed: %s", exc)
         # VACUUM cannot be executed inside a transaction.
         with self._lock:
             # Best-effort WAL checkpoint first, then VACUUM.
@@ -9437,12 +10126,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
     ) -> Dict[str, Any]:
         """Idempotent auto-maintenance: prune inactive sessions + optional VACUUM.
 
-        Records the last run timestamp in state_meta so subsequent calls
-        within ``min_interval_hours`` no-op. VACUUM has its own, typically
-        longer, throttle controlled by ``min_vacuum_interval_days`` so routine
-        pruning does not repeatedly rewrite the database. Designed to be
-        called once at startup from long-lived entrypoints (CLI, gateway, cron
-        scheduler).
+        Atomically claims ``last_auto_prune`` in ``state_meta`` up-front so
+        concurrent callers within ``min_interval_hours`` no-op. VACUUM has its
+        own, typically longer, throttle controlled by
+        ``min_vacuum_interval_days`` so routine pruning does not repeatedly
+        rewrite the database. Designed to be called once at startup from
+        long-lived entrypoints (CLI, gateway, cron scheduler).
 
         When *sessions_dir* is provided, on-disk transcript files
         (``.json`` / ``.jsonl`` / ``request_dump_*``) for pruned sessions
@@ -9459,17 +10148,30 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         result: Dict[str, Any] = {"skipped": False, "pruned": 0, "vacuumed": False}
         try:
-            # Skip if another process/call did maintenance recently.
-            last_raw = self.get_meta("last_auto_prune")
             now = time.time()
-            if last_raw:
-                try:
-                    last_ts = float(last_raw)
-                    if now - last_ts < min_interval_hours * 3600:
-                        result["skipped"] = True
-                        return result
-                except (TypeError, ValueError):
-                    pass  # corrupt meta; treat as no prior run
+
+            def _claim_auto_prune(conn) -> bool:
+                row = conn.execute(
+                    "SELECT value FROM state_meta WHERE key = 'last_auto_prune'"
+                ).fetchone()
+                last_raw = row[0] if row is not None else None
+                if min_interval_hours > 0 and last_raw:
+                    try:
+                        last_ts = float(last_raw)
+                        if now - last_ts < min_interval_hours * 3600:
+                            return False
+                    except (TypeError, ValueError):
+                        pass  # corrupt meta; treat as no prior run
+                conn.execute(
+                    "INSERT INTO state_meta (key, value) VALUES ('last_auto_prune', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(now),),
+                )
+                return True
+
+            if not self._execute_write(_claim_auto_prune):
+                result["skipped"] = True
+                return result
 
             pruned = self.prune_sessions(
                 older_than_days=retention_days,
@@ -9493,15 +10195,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     vacuum_due = True
             if vacuum and pruned > 0 and vacuum_due:
                 try:
-                    self.vacuum()
+                    try:
+                        sig = inspect.signature(self.vacuum)
+                        accepts_opt = "optimize_fts" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD
+                            for p in sig.parameters.values()
+                        )
+                    except (TypeError, ValueError):
+                        accepts_opt = False
+                    if accepts_opt:
+                        self.vacuum(optimize_fts=False)
+                    else:
+                        self.vacuum()
                     result["vacuumed"] = True
                     self.set_meta("last_vacuum", str(now))
                 except Exception as exc:
                     logger.warning("state.db VACUUM failed: %s", exc)
-
-            # Record the attempt even if pruned == 0, so we don't retry
-            # every startup within the min_interval_hours window.
-            self.set_meta("last_auto_prune", str(now))
 
             if pruned > 0:
                 logger.info(
@@ -9608,12 +10317,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         no handoff record.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT handoff_state, handoff_platform, handoff_error "
-                "FROM sessions WHERE id = ?",
-                (session_id,),
-            )
-            row = cur.fetchone()
+            with self._read_ctx() as conn:
+                if conn is None:
+                    return None
+                cur = conn.execute(
+                    "SELECT handoff_state, handoff_platform, handoff_error "
+                    "FROM sessions WHERE id = ?",
+                    (session_id,),
+                )
+                row = cur.fetchone()
             if not row:
                 return None
             return {
@@ -9630,15 +10342,19 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         Used by the gateway's handoff watcher.
         """
         try:
-            cur = self._conn.execute(
-                "SELECT s.*, "
-                "COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
-                "FROM sessions s "
-                "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
-                "WHERE s.handoff_state = 'pending' "
-                "ORDER BY s.started_at ASC"
-            )
-            return [self._session_row_dict(r) for r in cur.fetchall()]
+            with self._read_ctx() as conn:
+                if conn is None:
+                    return []
+                cur = conn.execute(
+                    "SELECT s.*, "
+                    "COALESCE(sp.prompt, s.system_prompt) AS _system_prompt_resolved "
+                    "FROM sessions s "
+                    "LEFT JOIN system_prompts sp ON sp.hash = s.system_prompt_hash "
+                    "WHERE s.handoff_state = 'pending' "
+                    "ORDER BY s.started_at ASC"
+                )
+                rows = cur.fetchall()
+            return [self._session_row_dict(r) for r in rows]
         except Exception:
             return []
 

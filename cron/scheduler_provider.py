@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import threading
 from abc import ABC, abstractmethod
+from pathlib import Path
 from typing import Any
 
 
@@ -182,9 +183,14 @@ class InProcessCronScheduler(CronScheduler):
         interval=60,
         can_dispatch=None,
         profile_homes=None,
+        yield_to_live_gateway: bool = False,
     ):
         import logging
-        from cron.scheduler import tick as cron_tick
+        from cron.scheduler import (
+            _get_hermes_home,
+            _is_live_gateway_active_for_home,
+            tick as cron_tick,
+        )
         from cron.jobs import (
             clear_ticker_error,
             record_ticker_error,
@@ -209,6 +215,7 @@ class InProcessCronScheduler(CronScheduler):
                 loop=loop,
                 interval=interval,
                 can_dispatch=can_dispatch,
+                yield_to_live_gateway=yield_to_live_gateway,
             )
             return
 
@@ -220,9 +227,21 @@ class InProcessCronScheduler(CronScheduler):
                 recovered,
             )
         # Heartbeat once before the first sleep so `hermes cron status` sees a
-        # live ticker immediately after startup, not only after the first tick.
-        record_ticker_heartbeat()
+        # live ticker immediately after startup, not only after the first tick —
+        # unless yielding to a live gateway owning this HERMES_HOME.
+        if not (
+            yield_to_live_gateway
+            and _is_live_gateway_active_for_home(_get_hermes_home())
+        ):
+            record_ticker_heartbeat()
         while not stop_event.is_set():
+            if (
+                yield_to_live_gateway
+                and _is_live_gateway_active_for_home(_get_hermes_home())
+            ):
+                logger.debug("Cron tick yielded to live gateway")
+                stop_event.wait(interval)
+                continue
             ok = False
             try:
                 if can_dispatch is not None and not can_dispatch():
@@ -234,6 +253,7 @@ class InProcessCronScheduler(CronScheduler):
                         loop=loop,
                         sync=False,
                         can_dispatch=can_dispatch,
+                        yield_to_live_gateway=yield_to_live_gateway,
                     )
                 ok = True
             except BaseException as e:
@@ -269,6 +289,7 @@ class InProcessCronScheduler(CronScheduler):
         loop=None,
         interval=60,
         can_dispatch=None,
+        yield_to_live_gateway: bool = False,
     ):
         """Tick every served profile's cron store when multiplex_profiles is on.
 
@@ -279,7 +300,10 @@ class InProcessCronScheduler(CronScheduler):
         ``web_server.py`` scopes per-profile cron API calls.
         """
         import logging
-        from cron.scheduler import tick as cron_tick
+        from cron.scheduler import (
+            _is_live_gateway_active_for_home,
+            tick as cron_tick,
+        )
         from cron.jobs import (
             clear_ticker_error,
             record_ticker_error,
@@ -295,63 +319,129 @@ class InProcessCronScheduler(CronScheduler):
             [p[0] if isinstance(p, tuple) else p for p in profile_homes],
         )
 
-        # Recovery + initial heartbeat for every profile.
+        # Recovery + initial heartbeat for every profile (isolated per profile).
         for entry in profile_homes:
             home = entry[1] if isinstance(entry, tuple) else entry
             home_token = set_hermes_home_override(str(home))
             try:
                 with use_cron_store(home):
-                    recovered = self.recover_interrupted()
-                    if recovered:
-                        logger.warning(
-                            "Marked %d interrupted cron execution(s) for profile at %s",
-                            recovered,
-                            home,
+                    try:
+                        recovered = self.recover_interrupted()
+                        if recovered:
+                            logger.warning(
+                                "Marked %d interrupted cron execution(s) for profile at %s",
+                                recovered,
+                                home,
+                            )
+                    except BaseException as e:
+                        logger.error(
+                            "Cron interrupted-execution recovery failed for profile %s: %s",
+                            home, e, exc_info=True,
                         )
-                    record_ticker_heartbeat()
+                    if not (
+                        yield_to_live_gateway
+                        and _is_live_gateway_active_for_home(Path(home))
+                    ):
+                        try:
+                            record_ticker_heartbeat()
+                        except BaseException as e:
+                            logger.debug(
+                                "Initial cron heartbeat failed for profile %s: %s",
+                                home, e,
+                            )
+            except BaseException as e:
+                logger.error(
+                    "Cron startup setup failed for profile %s: %s",
+                    home, e, exc_info=True,
+                )
             finally:
                 reset_hermes_home_override(home_token)
 
         while not stop_event.is_set():
-            ok = False
-            try:
-                if can_dispatch is not None and not can_dispatch():
-                    logger.debug("Cron dispatch paused while gateway drains existing work")
-                else:
-                    for entry in profile_homes:
-                        home = entry[1] if isinstance(entry, tuple) else entry
-                        home_token = set_hermes_home_override(str(home))
-                        try:
-                            with use_cron_store(home):
+            paused = False
+            if can_dispatch is not None:
+                try:
+                    paused = not can_dispatch()
+                except BaseException as e:
+                    logger.error("Cron can_dispatch check failed: %s", e, exc_info=True)
+                    paused = False
+
+            if paused:
+                logger.debug("Cron dispatch paused while gateway drains existing work")
+                for entry in profile_homes:
+                    home = entry[1] if isinstance(entry, tuple) else entry
+                    home_token = set_hermes_home_override(str(home))
+                    try:
+                        with use_cron_store(home):
+                            if (
+                                yield_to_live_gateway
+                                and _is_live_gateway_active_for_home(Path(home))
+                            ):
+                                continue
+                            try:
+                                record_ticker_heartbeat(success=True)
+                                clear_ticker_error()
+                            except BaseException as hb_err:
+                                logger.debug(
+                                    "Paused-dispatch cron heartbeat failed for profile %s: %s",
+                                    home, hb_err,
+                                )
+                    except BaseException as e:
+                        logger.error(
+                            "Cron paused heartbeat error for profile %s: %s",
+                            home, e, exc_info=True,
+                        )
+                    finally:
+                        reset_hermes_home_override(home_token)
+            else:
+                for entry in profile_homes:
+                    home = entry[1] if isinstance(entry, tuple) else entry
+                    home_token = set_hermes_home_override(str(home))
+                    try:
+                        with use_cron_store(home):
+                            if (
+                                yield_to_live_gateway
+                                and _is_live_gateway_active_for_home(Path(home))
+                            ):
+                                logger.debug(
+                                    "Cron tick yielded to live gateway for profile %s",
+                                    home,
+                                )
+                                continue
+                            profile_ok = False
+                            profile_error = None
+                            try:
                                 cron_tick(
                                     verbose=False,
                                     adapters=adapters,
                                     loop=loop,
                                     sync=False,
                                     can_dispatch=can_dispatch,
+                                    yield_to_live_gateway=yield_to_live_gateway,
                                 )
-                        finally:
-                            reset_hermes_home_override(home_token)
-                ok = True
-            except BaseException as e:
-                logger.error("Cron tick error: %s", e, exc_info=True)
-                _tick_error = f"{type(e).__name__}: {e}"
-            else:
-                _tick_error = None
-            # Record per-profile heartbeat after each tick cycle.
-            for entry in profile_homes:
-                home = entry[1] if isinstance(entry, tuple) else entry
-                home_token = set_hermes_home_override(str(home))
-                try:
-                    with use_cron_store(home):
-                        record_ticker_heartbeat(success=ok)
-                        # Surface the failure reason (or clear it) per profile
-                        # so `hermes cron status` can show WHY ticks fail
-                        # (#68483).
-                        if ok:
-                            clear_ticker_error()
-                        elif _tick_error:
-                            record_ticker_error(_tick_error)
-                finally:
-                    reset_hermes_home_override(home_token)
+                                profile_ok = True
+                            except BaseException as e:
+                                logger.error(
+                                    "Cron tick error for profile %s: %s",
+                                    home, e, exc_info=True,
+                                )
+                                profile_error = f"{type(e).__name__}: {e}"
+                            try:
+                                record_ticker_heartbeat(success=profile_ok)
+                                if profile_ok:
+                                    clear_ticker_error()
+                                elif profile_error:
+                                    record_ticker_error(profile_error)
+                            except BaseException as hb_err:
+                                logger.debug(
+                                    "Cron heartbeat/error write failed for profile %s: %s",
+                                    home, hb_err,
+                                )
+                    except BaseException as e:
+                        logger.error(
+                            "Cron profile tick scope failed for %s: %s",
+                            home, e, exc_info=True,
+                        )
+                    finally:
+                        reset_hermes_home_override(home_token)
             stop_event.wait(interval)

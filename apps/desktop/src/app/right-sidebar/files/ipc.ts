@@ -78,8 +78,16 @@ async function gitRootFor(start: string) {
   let cached = gitRootCache.get(key)
 
   if (!cached) {
-    cached = desktopGitRoot(clean(start))
-    gitRootCache.set(key, cached)
+    const pending = desktopGitRoot(clean(start)).catch(error => {
+      if (gitRootCache.get(key) === pending) {
+        gitRootCache.delete(key)
+      }
+
+      throw error
+    })
+
+    cached = pending
+    gitRootCache.set(key, pending)
   }
 
   return cached
@@ -107,8 +115,16 @@ async function gitignoreFor(dir: string) {
   let cached = gitignoreCache.get(key)
 
   if (!cached) {
-    cached = readGitignore(clean(dir))
-    gitignoreCache.set(key, cached)
+    const pending = readGitignore(clean(dir)).catch(error => {
+      if (gitignoreCache.get(key) === pending) {
+        gitignoreCache.delete(key)
+      }
+
+      throw error
+    })
+
+    cached = pending
+    gitignoreCache.set(key, pending)
   }
 
   return cached
@@ -151,6 +167,23 @@ export async function readProjectDir(dirPath: string, rootPath = dirPath): Promi
   return { ...result, entries: await filterIgnored(entries, rootPath, dirPath) }
 }
 
+function evictPrefix<T>(cache: Map<string, T>, rootPath: string, fsKey: string) {
+  const normRoot = comparisonPath(clean(rootPath))
+  const fsPrefix = `${fsKey}:`
+
+  for (const key of cache.keys()) {
+    if (!key.startsWith(fsPrefix)) {
+      continue
+    }
+
+    const entryPath = comparisonPath(clean(key.slice(fsPrefix.length)))
+
+    if (entryPath === normRoot || entryPath.startsWith(`${normRoot}/`)) {
+      cache.delete(key)
+    }
+  }
+}
+
 export function clearProjectDirCache(rootPath?: string) {
   if (!rootPath) {
     gitRootCache.clear()
@@ -159,7 +192,7 @@ export function clearProjectDirCache(rootPath?: string) {
     return
   }
 
-  const key = `${desktopFsCacheKey()}:${clean(rootPath)}`
-  gitRootCache.delete(key)
-  gitignoreCache.delete(key)
+  const fsKey = desktopFsCacheKey()
+  evictPrefix(gitRootCache, rootPath, fsKey)
+  evictPrefix(gitignoreCache, rootPath, fsKey)
 }

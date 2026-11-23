@@ -6,7 +6,7 @@ import type { ProfileInfo } from '@/types/hermes'
 
 // Keep profile.ts's side-effecting imports inert: the gateway socket layer and
 // the REST query client must not run for real in a unit test.
-const ensureGatewayForProfile = vi.fn(async () => undefined)
+const ensureGatewayForProfile = vi.fn(async (_profile?: string) => undefined)
 const openGatewayForProfile = vi.fn(async (_profile: string) => undefined)
 const $gateway = atom<unknown>({ id: 'live-socket' })
 const resetStarmapGraph = vi.fn()
@@ -19,8 +19,14 @@ vi.mock('@/hermes', () => ({
 vi.mock('@/lib/query-client', () => ({ invalidateProfileScopedQueries: vi.fn() }))
 vi.mock('@/store/starmap', () => ({ resetStarmapGraph }))
 
-const { $activeGatewayProfile, $profiles, ensureGatewayProfile, prewarmProfileBackend, refreshProfiles } =
-  await import('./profile')
+const {
+  $activeGatewayProfile,
+  $gatewaySwapTarget,
+  $profiles,
+  ensureGatewayProfile,
+  prewarmProfileBackend,
+  refreshProfiles
+} = await import('./profile')
 
 const { $connection } = await import('./session')
 const { invalidateProfileScopedQueries } = await import('@/lib/query-client')
@@ -170,5 +176,167 @@ describe('refreshProfiles shared rail list (#49289)', () => {
     await expect(refreshProfiles()).rejects.toThrow('backend unavailable')
 
     expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'test1'])
+  })
+})
+
+describe('ensureGatewayProfile concurrency serialization (T5-P1-5)', () => {
+  function deferred<T = void>() {
+    let resolve!: (value: T) => void
+    let reject!: (reason?: unknown) => void
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res
+      reject = rej
+    })
+
+    return { promise, reject, resolve }
+  }
+
+  it('serializes 3-way concurrent swaps (A -> B -> C) without overlapping or corrupting $connection', async () => {
+    const events: string[] = []
+    const dA = deferred()
+    const dB = deferred()
+    const dC = deferred()
+
+    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
+      events.push(`start:${profile}`)
+
+      if (profile === 'A') {
+        await dA.promise
+      } else if (profile === 'B') {
+        await dB.promise
+      } else if (profile === 'C') {
+        await dC.promise
+      }
+
+      events.push(`end:${profile}`)
+    })
+
+    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+
+    const pA = ensureGatewayProfile('A')
+    const pB = ensureGatewayProfile('B')
+    const pC = ensureGatewayProfile('C')
+
+    await Promise.resolve()
+    expect(events).toEqual(['start:A'])
+    expect($gatewaySwapTarget.get()).toBe('A')
+
+    dA.resolve()
+    await pA
+    // B starts only after A completely finishes (including syncConnectionToActiveProfile).
+    await Promise.resolve()
+    expect(events).toEqual(['start:A', 'end:A', 'start:B'])
+    expect($gatewaySwapTarget.get()).toBe('B')
+
+    dB.resolve()
+    await pB
+    await Promise.resolve()
+    expect(events).toEqual(['start:A', 'end:A', 'start:B', 'end:B', 'start:C'])
+    expect($gatewaySwapTarget.get()).toBe('C')
+
+    dC.resolve()
+    await pC
+
+    expect(events).toEqual(['start:A', 'end:A', 'start:B', 'end:B', 'start:C', 'end:C'])
+    expect($activeGatewayProfile.get()).toBe('C')
+    expect($connection.get()?.profile).toBe('C')
+    expect($gatewaySwapTarget.get()).toBeNull()
+  })
+
+  it('does not short-circuit switch-back (default -> B -> default) while B is in flight', async () => {
+    const dB = deferred()
+    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
+      if (profile === 'B') {
+        await dB.promise
+      }
+    })
+    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+
+    const pB = ensureGatewayProfile('B')
+    const pBack = ensureGatewayProfile('default')
+
+    await Promise.resolve()
+    dB.resolve()
+    await Promise.all([pB, pBack])
+
+    expect(ensureGatewayForProfile.mock.calls.map(args => args[0])).toEqual(['B', 'default'])
+    expect($activeGatewayProfile.get()).toBe('default')
+    expect($connection.get()?.profile).toBe('default')
+  })
+
+  it('deduplicates queued duplicate targets (A -> B -> B)', async () => {
+    const dA = deferred()
+    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
+      if (profile === 'A') {
+        await dA.promise
+      }
+    })
+    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+
+    const pA = ensureGatewayProfile('A')
+    const pB1 = ensureGatewayProfile('B')
+    const pB2 = ensureGatewayProfile('B')
+
+    dA.resolve()
+    await Promise.all([pA, pB1, pB2])
+
+    expect(ensureGatewayForProfile.mock.calls.map(args => args[0])).toEqual(['A', 'B'])
+    expect($activeGatewayProfile.get()).toBe('B')
+  })
+
+  it('isolates errors and guards finally with identity check so queued B proceeds cleanly', async () => {
+    const dA = deferred()
+    const dB = deferred()
+
+    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
+      if (profile === 'A') {
+        await dA.promise
+      } else if (profile === 'B') {
+        await dB.promise
+      }
+    })
+    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+
+    const pA = ensureGatewayProfile('A')
+    const pB = ensureGatewayProfile('B')
+
+    dA.reject(new Error('spawn A failed'))
+    await expect(pA).rejects.toThrow('spawn A failed')
+
+    await Promise.resolve()
+    expect($gatewaySwapTarget.get()).toBe('B')
+
+    dB.resolve()
+    await pB
+
+    expect($activeGatewayProfile.get()).toBe('B')
+    expect($gatewaySwapTarget.get()).toBeNull()
+  })
+
+  it('null/empty profile waits until all queued multi-step swaps settle', async () => {
+    const dA = deferred()
+    const dB = deferred()
+    let settledOrder: string[] = []
+
+    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
+      if (profile === 'A') {
+        await dA.promise
+      } else if (profile === 'B') {
+        await dB.promise
+      }
+    })
+    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+
+    const pA = ensureGatewayProfile('A').then(() => settledOrder.push('A'))
+    const pB = ensureGatewayProfile('B').then(() => settledOrder.push('B'))
+    const pNull = ensureGatewayProfile(null).then(() => settledOrder.push('null'))
+
+    dA.resolve()
+    await pA
+    expect(settledOrder).toEqual(['A'])
+
+    dB.resolve()
+    await Promise.all([pB, pNull])
+    expect(settledOrder).toEqual(['A', 'B', 'null'])
   })
 })

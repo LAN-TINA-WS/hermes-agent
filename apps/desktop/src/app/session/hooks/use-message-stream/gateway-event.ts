@@ -9,7 +9,7 @@ import { readActiveTerminal } from '@/app/right-sidebar/terminal/buffer'
 import { closeAgentTerminalByProc } from '@/app/right-sidebar/terminal/terminals'
 import { burstVibeHearts } from '@/components/chat/vibe-hearts'
 import { translateNow } from '@/i18n'
-import { type GatewayEventPayload, textPart } from '@/lib/chat-messages'
+import { chatMessageText, type GatewayEventPayload, textPart } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText, normalizePersonalityValue } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { resolveGatewayEventSessionId } from '@/lib/gateway-events'
@@ -55,17 +55,17 @@ import {
   setCurrentReasoningEffort,
   setCurrentServiceTier,
   setCurrentUsage,
-  setMessages,
   setSessions,
   setTurnStartedAt,
   setYoloActive
 } from '@/store/session'
-import { dropSessionState } from '@/store/session-states'
+import { clearTileRuntimeBinding, dropSessionState } from '@/store/session-states'
 import { pruneDelegateFallbackSubagents, pruneFinishedSessionSubagents, upsertSubagent } from '@/store/subagents'
 import { clearActiveSessionTodos } from '@/store/todos'
 import { recordToolDiff } from '@/store/tool-diffs'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
 import { reportInstallMethodWarning } from '@/store/updates'
+import { setSessionWaitStatus } from '@/store/wait-status'
 import { notifyWorkspaceChanged, toolChangedPath, toolMayMutateFiles } from '@/store/workspace-events'
 // Leaf import (not the `@/themes` barrel) to avoid pulling the ThemeProvider
 // module graph into the gateway event hot path.
@@ -159,23 +159,32 @@ const COMPACTION_RESUME_EVENT_TYPES = new Set([
   'tool.complete'
 ])
 
+let gatewayEventMessageSeq = 0
+
+function nextGatewayEventMessageId(prefix: string): string {
+  return `${prefix}-${Date.now()}-${++gatewayEventMessageSeq}`
+}
+
 interface GatewayEventDeps {
   activeGatewayProfile: string
   activeSessionIdRef: MutableRefObject<string | null>
   compactedTurnRef: MutableRefObject<Set<string>>
+  evictSessionRuntime?: (runtimeId: string) => void
   lastCwdInfoSessionRef: MutableRefObject<string | null>
   nativeSubagentSessionsRef: MutableRefObject<Set<string>>
-  appendAssistantDelta: (sessionId: string, delta: string) => void
-  appendReasoningDelta: (sessionId: string, delta: string, replace?: boolean) => void
+  appendAssistantDelta: (sessionId: string, delta: string, profile?: string) => void
+  appendReasoningDelta: (sessionId: string, delta: string, replace?: boolean, profile?: string) => void
   completeAssistantMessage: (
     sessionId: string,
     text: string,
     responsePreviewed?: boolean,
-    failure?: { error: string; partial: boolean }
+    failure?: { error: string; partial: boolean },
+    reasoning?: string,
+    profile?: string
   ) => void
-  failAssistantMessage: (sessionId: string, errorMessage: string) => void
+  failAssistantMessage: (sessionId: string, errorMessage: string, profile?: string) => void
   flushQueuedDeltas: (sessionId?: string) => void
-  finalizeInterimAssistantMessage: (sessionId: string, text: string) => void
+  finalizeInterimAssistantMessage: (sessionId: string, text: string, profile?: string) => void
   queryClient: QueryClient
   refreshHermesConfig: () => Promise<void>
   sessionInterrupted: (sessionId: string) => boolean
@@ -183,13 +192,15 @@ interface GatewayEventDeps {
   updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
+    storedSessionId?: string | null,
+    profile?: string | null
   ) => ClientSessionState
   upsertToolCall: (
     sessionId: string,
     payload: GatewayEventPayload | undefined,
     phase: 'running' | 'complete',
-    sourceEventType?: string
+    sourceEventType?: string,
+    profile?: string
   ) => void
 }
 
@@ -201,6 +212,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
     activeGatewayProfile,
     activeSessionIdRef,
     compactedTurnRef,
+    evictSessionRuntime,
     lastCwdInfoSessionRef,
     nativeSubagentSessionsRef,
     completeAssistantMessage,
@@ -272,6 +284,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
       const sessionId = route.sessionId
       const isActiveEvent = !!sessionId && sessionId === activeSessionIdRef.current
+      const eventProfile = event.profile?.trim() ? normalizeProfileKey(event.profile) : undefined
 
       // Mid-turn compaction does not emit another message.start. The first
       // model output or tool event proves summarization has finished and the
@@ -344,7 +357,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         const reclaimedRuntimeId = String((payload as { session_id?: string } | undefined)?.session_id ?? '')
 
         if (reclaimedRuntimeId) {
-          dropSessionState(reclaimedRuntimeId)
+          if (evictSessionRuntime) {
+            evictSessionRuntime(reclaimedRuntimeId)
+          } else {
+            dropSessionState(reclaimedRuntimeId)
+            clearTileRuntimeBinding(reclaimedRuntimeId)
+          }
         }
 
         // The row's ended_at moved, so refresh the lists that render it.
@@ -447,7 +465,8 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               branch: statePatch.branch ?? state.branch,
               cwd: statePatch.cwd ?? state.cwd
             }),
-            payload?.stored_session_id || undefined
+            payload?.stored_session_id || undefined,
+            eventProfile
           )
         }
 
@@ -509,8 +528,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                 turnStartedAt: null
               }
             },
-            payload?.stored_session_id || undefined
+            payload?.stored_session_id || undefined,
+            eventProfile
           )
+        }
+
+        if (runningChanged && sessionId && !payload?.running) {
+          setSessionWaitStatus(sessionId, null)
         }
 
         if (payload?.usage && (!explicitSid || isActiveEvent)) {
@@ -542,6 +566,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         flushQueuedDeltas(sessionId)
         pruneFinishedSessionSubagents(sessionId)
         setSessionCompacting(sessionId, false)
+        setSessionWaitStatus(sessionId, null)
         compactedTurnRef.current.delete(sessionId)
         nativeSubagentSessionsRef.current.delete(sessionId)
         // A fresh turn on this session optimistically clears its billing wall;
@@ -551,6 +576,8 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (isActiveEvent) {
           triggerHaptic('streamStart')
         }
+
+        const autoStartUserText = typeof payload?.user === 'string' ? payload.user.trim() : ''
 
         updateSessionState(sessionId, state => {
           // If the user clicked Stop (cancelRun set interrupted=true), don't
@@ -564,8 +591,56 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             return state
           }
 
+          // Finalize any dangling pending assistant bubble from a prior turn
+          // and reset `streamId: null` so the new turn NEVER appends deltas
+          // into an earlier turn's assistant bubble above a new user prompt.
+          let nextMessages = state.messages.some(m => m.role === 'assistant' && m.pending)
+            ? state.messages.map(m => (m.role === 'assistant' && m.pending ? { ...m, pending: false } : m))
+            : state.messages
+
+          // Autonomous backend-triggered turns (background process completion,
+          // goal continuation, kanban dispatch) carry `payload.user` so the
+          // triggering prompt renders BEFORE the assistant reply instead of
+          // appearing after it when `appendLiveSessionProjection` runs.
+          if (autoStartUserText) {
+            const normalizeLine = (value: string) => value.replace(/\s+/g, ' ').trim()
+            const targetNorm = normalizeLine(autoStartUserText)
+            let alreadyAtTail = false
+
+            for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+              const candidate = nextMessages[i]
+
+              if (candidate.hidden || candidate.role === 'system') {
+                continue
+              }
+
+              if (candidate.role === 'assistant') {
+                break
+              }
+
+              if (candidate.role === 'user' && normalizeLine(chatMessageText(candidate)) === targetNorm) {
+                alreadyAtTail = true
+                break
+              }
+            }
+
+            if (!alreadyAtTail) {
+              nextMessages = [
+                ...nextMessages,
+                {
+                  id: nextGatewayEventMessageId('user-auto'),
+                  role: 'user',
+                  parts: [textPart(autoStartUserText)],
+                  timestamp: Math.floor(Date.now() / 1000)
+                }
+              ]
+            }
+          }
+
           return {
             ...state,
+            messages: nextMessages,
+            streamId: null,
             busy: true,
             awaitingResponse: true,
             sawAssistantPayload: false,
@@ -573,14 +648,20 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             interimBoundaryPending: false,
             turnStartedAt: Date.now()
           }
-        })
+        }, undefined, eventProfile)
 
         if (isActiveEvent) {
           setTurnStartedAt(Date.now())
         }
       } else if (event.type === 'message.delta') {
         if (sessionId) {
-          appendAssistantDelta(sessionId, coerceGatewayText(payload?.text))
+          const deltaText = coerceGatewayText(payload?.text)
+
+          if (deltaText) {
+            setSessionWaitStatus(sessionId, null)
+          }
+
+          appendAssistantDelta(sessionId, deltaText, eventProfile)
         }
       } else if (event.type === 'message.interim') {
         // The agent emitted interim assistant commentary (text alongside tool
@@ -592,7 +673,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           const text = coerceGatewayText(payload?.text)
 
           if (text) {
-            finalizeInterimAssistantMessage(sessionId, text)
+            finalizeInterimAssistantMessage(sessionId, text, eventProfile)
           }
         }
       } else if (event.type === 'thinking.delta') {
@@ -608,7 +689,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         }
       } else if (event.type === 'reasoning.delta') {
         if (sessionId) {
-          appendReasoningDelta(sessionId, coerceThinkingText(payload?.text))
+          const reasoningText = coerceThinkingText(payload?.text)
+
+          if (reasoningText) {
+            setSessionWaitStatus(sessionId, null)
+          }
+
+          appendReasoningDelta(sessionId, reasoningText, false, eventProfile)
         }
 
         if (isActiveEvent) {
@@ -616,7 +703,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         }
       } else if (event.type === 'reasoning.available') {
         if (sessionId) {
-          appendReasoningDelta(sessionId, coerceThinkingText(payload?.text), true)
+          const reasoningText = coerceThinkingText(payload?.text)
+
+          if (reasoningText) {
+            setSessionWaitStatus(sessionId, null)
+          }
+
+          appendReasoningDelta(sessionId, reasoningText, true, eventProfile)
         }
 
         if (isActiveEvent) {
@@ -638,7 +731,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           if (idx === undefined || idx <= 1) {
             // First reference: clear any stale reasoning left over from
             // before this turn's references start, same as before.
-            appendReasoningDelta(sessionId, text, true)
+            appendReasoningDelta(sessionId, text, true, eventProfile)
           } else {
             // Later references must accumulate, not replace — otherwise
             // each new reference wipes out the ones already shown (#64658).
@@ -650,7 +743,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             // already-complete text, with no concurrent token stream for the
             // reference-gathering phase, so there is no in-flight delta to
             // collide with in the shared queue bucket.
-            appendReasoningDelta(sessionId, text, false)
+            appendReasoningDelta(sessionId, text, false, eventProfile)
             flushQueuedDeltas(sessionId)
           }
         }
@@ -677,7 +770,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             ? `◇ MoA refs ${payload.refs_done}/${payload.refs_total} — ${label}\n`
             : `◇ MoA refs ${payload.refs_done}/${payload.refs_total}\n`
 
-          appendReasoningDelta(sessionId, line, payload.refs_done <= 1)
+          appendReasoningDelta(sessionId, line, payload.refs_done <= 1, eventProfile)
           flushQueuedDeltas(sessionId)
         }
 
@@ -689,7 +782,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // aggregator acting). Append a one-line marker; the first
         // moa.reference that follows replaces the whole block.
         if (sessionId && payload?.phase === 'aggregator') {
-          appendReasoningDelta(sessionId, '◇ MoA aggregating…\n', false)
+          appendReasoningDelta(sessionId, '◇ MoA aggregating…\n', false, eventProfile)
           flushQueuedDeltas(sessionId)
         }
 
@@ -712,6 +805,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // last item stuck pending/in_progress. Finished lists keep their linger.
         clearActiveSessionTodos(sessionId)
         setSessionCompacting(sessionId, false)
+        setSessionWaitStatus(sessionId, null)
 
         flushQueuedDeltas(sessionId)
 
@@ -731,7 +825,14 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               }
             : undefined
 
-        completeAssistantMessage(sessionId, finalText, payload?.response_previewed, failure)
+        completeAssistantMessage(
+          sessionId,
+          finalText,
+          payload?.response_previewed,
+          failure,
+          coerceThinkingText(payload?.reasoning),
+          eventProfile
+        )
 
         // Structured billing wall forwarded by the gateway (out of credits /
         // payment required) — cache it + raise a billing-specific toast.
@@ -761,10 +862,15 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           // Per-session twin FIRST (the statusbar reads it for focused tiles);
           // the primary-only global mirrors the ACTIVE session — ungated it
           // let a background tile's turn overwrite the primary's count.
-          updateSessionState(sessionId, state => ({
-            ...state,
-            usage: { calls: 0, input: 0, output: 0, total: 0, ...state.usage, ...payload.usage }
-          }))
+          updateSessionState(
+            sessionId,
+            state => ({
+              ...state,
+              usage: { calls: 0, input: 0, output: 0, total: 0, ...state.usage, ...payload.usage }
+            }),
+            undefined,
+            eventProfile
+          )
 
           if (isActiveEvent) {
             setCurrentUsage(current => ({ ...current, ...payload.usage }))
@@ -802,8 +908,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           return
         }
 
+        if (event.type === 'tool.start') {
+          setSessionWaitStatus(sessionId, null)
+        }
+
         flushQueuedDeltas(sessionId)
-        upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'running', event.type)
+        upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'running', event.type, eventProfile)
 
         if (isActiveEvent) {
           setPetActivity({ reasoning: false, toolRunning: true })
@@ -811,7 +921,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
       } else if (event.type === 'tool.complete') {
         if (sessionId) {
           flushQueuedDeltas(sessionId)
-          upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'complete', event.type)
+          upsertToolCall(sessionId, toTodoPayload(payload) ?? payload, 'complete', event.type, eventProfile)
 
           if (isActiveEvent) {
             setPetActivity({ toolRunning: false })
@@ -821,7 +931,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           // one is the clarify resolving — drop the "needs input" flag here so
           // the sidebar indicator clears as soon as it's answered, not only at
           // message.complete.
-          updateSessionState(sessionId, state => (state.needsInput ? { ...state, needsInput: false } : state))
+          updateSessionState(
+            sessionId,
+            state => (state.needsInput ? { ...state, needsInput: false } : state),
+            undefined,
+            eventProfile
+          )
 
           // terminal/process tool calls are the only things that spawn or reap
           // background processes — sync the composer status stack right after.
@@ -897,14 +1012,20 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             // choices. Upsert a stable pending clarify tool row from the request
             // itself so the prompt stays answerable; a real tool.start/complete
             // with the same request id merges rather than duplicates.
-            upsertToolCall(sessionId, { args: { choices, question }, name: 'clarify', tool_id: requestId }, 'running')
+            upsertToolCall(
+              sessionId,
+              { args: { choices, question }, name: 'clarify', tool_id: requestId },
+              'running',
+              undefined,
+              eventProfile
+            )
 
             // The transcript only renders the active session, so a background
             // clarify is otherwise invisible (the row just keeps spinning like
             // it's working). Flag the session so the sidebar shows a persistent
             // "needs input" indicator on its row — works for the active session
             // too, and survives alt-tab / window blur (unlike a toast).
-            updateSessionState(sessionId, state => ({ ...state, needsInput: true }))
+            updateSessionState(sessionId, state => ({ ...state, needsInput: true }), undefined, eventProfile)
           }
 
           dispatchNativeNotification({
@@ -937,7 +1058,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         })
 
         if (sessionId) {
-          updateSessionState(sessionId, state => ({ ...state, needsInput: true }))
+          updateSessionState(sessionId, state => ({ ...state, needsInput: true }), undefined, eventProfile)
         }
 
         dispatchNativeNotification({
@@ -959,7 +1080,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           setSudoRequest({ requestId, sessionId: sessionId ?? null })
 
           if (sessionId) {
-            updateSessionState(sessionId, state => ({ ...state, needsInput: true }))
+            updateSessionState(sessionId, state => ({ ...state, needsInput: true }), undefined, eventProfile)
           }
 
           dispatchNativeNotification({
@@ -986,7 +1107,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           })
 
           if (sessionId) {
-            updateSessionState(sessionId, state => ({ ...state, needsInput: true }))
+            updateSessionState(sessionId, state => ({ ...state, needsInput: true }), undefined, eventProfile)
           }
 
           dispatchNativeNotification({
@@ -1050,44 +1171,56 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // keyed by ChatMessage identity.
         const reactedRowId = payload?.row_id
 
-        if (typeof reactedRowId === 'number') {
+        if (typeof reactedRowId === 'number' && sessionId) {
           const nextReactions = Array.isArray(payload?.reactions) ? payload.reactions : []
           const reactedRole = payload?.role === 'assistant' ? 'assistant' : 'user'
 
-          setMessages(messages => {
-            // Preferred leg: the message already knows its durable row id
-            // (rehydrated transcript, or a live row that has round-tripped).
-            const byRowId = messages.find(message => message.rowId === reactedRowId)
+          updateSessionState(
+            sessionId,
+            state => {
+              const messages = state.messages
+              // Preferred leg: the message already knows its durable row id
+              // (rehydrated transcript, or a live row that has round-tripped).
+              const byRowId = messages.find(message => message.rowId === reactedRowId)
 
-            if (byRowId) {
-              // Overlay survives the end-of-turn resume, which rebuilds from
-              // in-memory history that doesn't carry this mid-turn DB write.
+              if (byRowId) {
+                // Overlay survives the end-of-turn resume, which rebuilds from
+                // in-memory history that doesn't carry this mid-turn DB write.
+                recordAgentReaction(reactedRowId, nextReactions)
+
+                return {
+                  ...state,
+                  messages: messages.map(message =>
+                    message.rowId === reactedRowId ? { ...message, reactions: nextReactions } : message
+                  )
+                }
+              }
+
+              // Live leg: the targeted message is still optimistic (no rowId —
+              // it hasn't round-tripped through a resume). The agent's default
+              // target is the newest message of that role, so stamp the reaction
+              // AND the now-known row id onto it. Without this the event matches
+              // nothing and the reaction only appears after a reload.
+              const lastIndex = messages.findLastIndex(
+                message => message.role === reactedRole && message.rowId === undefined
+              )
+
+              if (lastIndex === -1) {
+                return state
+              }
+
               recordAgentReaction(reactedRowId, nextReactions)
 
-              return messages.map(message =>
-                message.rowId === reactedRowId ? { ...message, reactions: nextReactions } : message
-              )
-            }
-
-            // Live leg: the targeted message is still optimistic (no rowId —
-            // it hasn't round-tripped through a resume). The agent's default
-            // target is the newest message of that role, so stamp the reaction
-            // AND the now-known row id onto it. Without this the event matches
-            // nothing and the reaction only appears after a reload.
-            const lastIndex = messages.findLastIndex(
-              message => message.role === reactedRole && message.rowId === undefined
-            )
-
-            if (lastIndex === -1) {
-              return messages
-            }
-
-            recordAgentReaction(reactedRowId, nextReactions)
-
-            return messages.map((message, index) =>
-              index === lastIndex ? { ...message, rowId: reactedRowId, reactions: nextReactions } : message
-            )
-          })
+              return {
+                ...state,
+                messages: messages.map((message, index) =>
+                  index === lastIndex ? { ...message, rowId: reactedRowId, reactions: nextReactions } : message
+                )
+              }
+            },
+            undefined,
+            eventProfile
+          )
         }
       } else if (event.type === 'status.update') {
         if (sessionId && payload?.kind === 'compacting') {
@@ -1102,6 +1235,26 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           void refreshBackgroundProcesses(sessionId)
         } else if (sessionId && payload?.kind === 'goal') {
           applyGoalStatusText(sessionId, coerceGatewayText(payload?.text))
+        } else if (sessionId && payload?.kind === 'wait') {
+          setSessionWaitStatus(sessionId, coerceGatewayText(payload?.text))
+        } else if (sessionId && payload?.kind === 'lifecycle') {
+          const text = coerceGatewayText(payload?.text).trim()
+
+          if (text && /rate limit|overload|retry|failover|backoff|429|503|529|↻|⚡|⏳|⚠️/i.test(text)) {
+            setSessionWaitStatus(sessionId, text)
+          }
+        } else if (payload?.kind === 'warn') {
+          const text = coerceGatewayText(payload?.text).trim()
+
+          if (text) {
+            notify({
+              durationMs: 8_000,
+              id: `gateway-warn:${text}`,
+              kind: 'warning',
+              message: text,
+              title: 'Hermes'
+            })
+          }
         }
       } else if (event.type === 'review.summary') {
         // Self-improvement background review saved something to memory/skills
@@ -1116,18 +1269,23 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         if (text && sessionId) {
           flushQueuedDeltas(sessionId)
-          updateSessionState(sessionId, state => ({
-            ...state,
-            messages: [
-              ...state.messages,
-              {
-                id: `review-summary-${Date.now()}`,
-                role: 'system',
-                parts: [textPart(text)],
-                timestamp: Math.floor(Date.now() / 1000)
-              }
-            ]
-          }))
+          updateSessionState(
+            sessionId,
+            state => ({
+              ...state,
+              messages: [
+                ...state.messages,
+                {
+                  id: nextGatewayEventMessageId('review-summary'),
+                  role: 'system',
+                  parts: [textPart(text)],
+                  timestamp: Math.floor(Date.now() / 1000)
+                }
+              ]
+            }),
+            undefined,
+            eventProfile
+          )
         }
       } else if (event.type === 'notification.show') {
         // Driver-agnostic agent notice (credits usage/grant/depleted/restored
@@ -1172,6 +1330,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           clearClarifyRequest(undefined, sessionId)
           clearActiveSessionTodos(sessionId)
           setSessionCompacting(sessionId, false)
+          setSessionWaitStatus(sessionId, null)
           compactedTurnRef.current.delete(sessionId)
         }
 
@@ -1206,7 +1365,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         if (sessionId) {
           flushQueuedDeltas(sessionId)
-          failAssistantMessage(sessionId, errorMessage)
+          failAssistantMessage(sessionId, errorMessage, eventProfile)
         }
 
         if (isActiveEvent) {

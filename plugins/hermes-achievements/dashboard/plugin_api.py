@@ -6,7 +6,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -32,7 +34,7 @@ except Exception:  # Allows local unit tests without dashboard dependencies.
 router = APIRouter()
 
 SNAPSHOT_TTL_SECONDS = 120
-_SCAN_LOCK = threading.Lock()
+_SCAN_LOCK = threading.RLock()
 _SNAPSHOT_CACHE: Optional[Dict[str, Any]] = None
 _SNAPSHOT_CACHE_AT = 0
 _SCAN_STATUS: Dict[str, Any] = {
@@ -48,7 +50,10 @@ ERROR_RE = re.compile(r"\b(error|failed|failure|traceback|exception|permission d
 PORT_RE = re.compile(r"\b(port\s+)?(3000|5173|8000|8080|9119)\b.*\b(in use|already|taken|eaddrinuse)\b|\beaddrinuse\b", re.I)
 INSTALL_RE = re.compile(r"\b(npm|pnpm|yarn|pip|uv)\b.*\b(install|add)\b", re.I)
 SUCCESS_RE = re.compile(r"\b(success|passed|built|compiled|done|exit_code[\"']?\s*[:=]\s*0|verified|ok)\b", re.I)
-FILE_RE = re.compile(r"(?:/home/|~/?|\./|/mnt/)[\w./-]+\.(?:py|js|ts|tsx|jsx|css|html|md|json|yaml|yml|svg|sql|sh)")
+FILE_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9_])[A-Za-z]:[/\\]+|/home/|~[/\\]?|\.[/\\]|/mnt/)"
+    r"[\w./\\-]+\.(?:tsx|ts|jsx|json|js|yaml|yml|py|css|html|md|svg|sql|sh)(?![A-Za-z0-9_])"
+)
 
 TIER_NAMES = ["Copper", "Silver", "Gold", "Diamond", "Olympian"]
 
@@ -164,10 +169,40 @@ def load_state() -> Dict[str, Any]:
         return {"unlocks": {}}
 
 
-def save_state(state: Dict[str, Any]) -> None:
-    path = state_path()
+def _atomic_write_json(path: Path, payload: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+    content = json.dumps(payload, indent=2, sort_keys=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.stem}_",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        delay = 0.02
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except PermissionError:
+                if os.name != "nt" or attempt >= 4:
+                    raise
+                time.sleep(delay)
+                delay *= 2
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    _atomic_write_json(state_path(), state)
 
 
 def _json_safe(value: Any) -> Any:
@@ -194,9 +229,7 @@ def load_snapshot() -> Optional[Dict[str, Any]]:
 
 
 def save_snapshot(data: Dict[str, Any]) -> None:
-    path = snapshot_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_json_safe(data), indent=2, sort_keys=True), encoding="utf-8")
+    _atomic_write_json(snapshot_path(), _json_safe(data))
 
 
 def load_checkpoint() -> Dict[str, Any]:
@@ -217,9 +250,7 @@ def load_checkpoint() -> Dict[str, Any]:
 
 
 def save_checkpoint(data: Dict[str, Any]) -> None:
-    path = checkpoint_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(_json_safe(data), indent=2, sort_keys=True), encoding="utf-8")
+    _atomic_write_json(checkpoint_path(), _json_safe(data))
 
 
 def session_fingerprint(meta: Dict[str, Any]) -> Dict[str, Any]:
@@ -962,32 +993,37 @@ def evaluate_all(force: bool = False) -> Dict[str, Any]:
     global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
     now = int(time.time())
 
-    if not force and _cache_is_fresh(now):
-        return _SNAPSHOT_CACHE or {}
+    snap = _SNAPSHOT_CACHE
+    snap_at = _SNAPSHOT_CACHE_AT
+    if not force and snap is not None and (now - snap_at) <= SNAPSHOT_TTL_SECONDS:
+        return snap
 
     # Lazy-load persisted snapshot from disk so fresh process starts
     # don't have to wait for a scan to serve cached data.
-    if _SNAPSHOT_CACHE is None:
+    if snap is None:
         persisted = load_snapshot()
         if isinstance(persisted, dict):
             generated_at = int(persisted.get("generated_at") or 0)
             _SNAPSHOT_CACHE = persisted
             _SNAPSHOT_CACHE_AT = generated_at or now
+            snap = persisted
+            snap_at = _SNAPSHOT_CACHE_AT
 
     if force:
         # Manual /rescan — block the caller, synchronous scan path.
         # No partial publishing: the caller is waiting for the final result.
         _run_scan_and_update_cache(publish_partial_snapshots=False)
-        if _SNAPSHOT_CACHE is not None:
-            return _SNAPSHOT_CACHE
+        snap = _SNAPSHOT_CACHE
+        if snap is not None:
+            return snap
         # Scan failed with no prior cache — surface empty payload.
         return _build_pending_snapshot(now)
 
     # Non-force path: serve whatever we have and refresh in background.
-    if _SNAPSHOT_CACHE is not None:
-        if not _cache_is_fresh(now):
+    if snap is not None:
+        if (now - snap_at) > SNAPSHOT_TTL_SECONDS:
             _start_background_scan()
-        return _SNAPSHOT_CACHE
+        return snap
 
     # First-ever run on this machine — no snapshot yet. Kick off a scan
     # and return a pending placeholder. The UI polls /scan-status and
@@ -997,7 +1033,7 @@ def evaluate_all(force: bool = False) -> Dict[str, Any]:
 
 
 @router.get("/achievements")
-async def achievements():
+def achievements():
     data = evaluate_all()
     payload = {k: data[k] for k in ["achievements", "unlocked_count", "discovered_count", "secret_count", "total_count", "error", "generated_at"] if k in data}
     payload["is_stale"] = _is_snapshot_stale(data)
@@ -1014,13 +1050,13 @@ async def scan_status():
 
 
 @router.get("/recent-unlocks")
-async def recent_unlocks():
+def recent_unlocks():
     data = evaluate_all()
     return sorted([a for a in data["achievements"] if a["unlocked"]], key=lambda a: a.get("unlocked_at") or 0, reverse=True)[:20]
 
 
 @router.get("/sessions/{session_id}/badges")
-async def session_badges(session_id: str):
+def session_badges(session_id: str):
     data = evaluate_all()
     session = next((s for s in data["sessions"] if s["session_id"] == session_id), None)
     if not session:
@@ -1035,27 +1071,28 @@ async def session_badges(session_id: str):
 
 
 @router.post("/rescan")
-async def rescan():
+def rescan():
     return {"ok": True, **evaluate_all(force=True)}
 
 
 @router.post("/reset-state")
-async def reset_state():
+def reset_state():
     global _SNAPSHOT_CACHE, _SNAPSHOT_CACHE_AT
-    save_state({"unlocks": {}})
-    _SNAPSHOT_CACHE = None
-    _SNAPSHOT_CACHE_AT = 0
-    _SCAN_STATUS["state"] = "idle"
-    _SCAN_STATUS["started_at"] = None
-    _SCAN_STATUS["finished_at"] = None
-    _SCAN_STATUS["last_error"] = None
-    _SCAN_STATUS["last_duration_ms"] = None
-    try:
-        snapshot_path().unlink(missing_ok=True)
-    except Exception:
-        pass
-    try:
-        checkpoint_path().unlink(missing_ok=True)
-    except Exception:
-        pass
+    with _SCAN_LOCK:
+        save_state({"unlocks": {}})
+        _SNAPSHOT_CACHE = None
+        _SNAPSHOT_CACHE_AT = 0
+        _SCAN_STATUS["state"] = "idle"
+        _SCAN_STATUS["started_at"] = None
+        _SCAN_STATUS["finished_at"] = None
+        _SCAN_STATUS["last_error"] = None
+        _SCAN_STATUS["last_duration_ms"] = None
+        try:
+            snapshot_path().unlink(missing_ok=True)
+        except Exception:
+            pass
+        try:
+            checkpoint_path().unlink(missing_ok=True)
+        except Exception:
+            pass
     return {"ok": True}

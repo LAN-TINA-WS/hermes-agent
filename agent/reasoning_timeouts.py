@@ -123,6 +123,18 @@ _REASONING_STALE_TIMEOUT_FLOORS: tuple[tuple[str, int], ...] = (
     ("grok-4.20-reasoning", 300),
     ("grok-4.5", 300),
     ("grok-4-fast-non-reasoning", 180),
+    # Google Gemini reasoning / thinking models (Vertex AI & AI Studio).
+    # Gemini 4.x and 3.x Pro/Flash emit extended thoughts on long contexts
+    # (350k+ tokens at reasoning_effort=max) and routinely exceed the generic
+    # 180-240s floor before the first visible chunk arrives.
+    ("gemini-4", 600),
+    ("gemini-3.1-pro", 600),
+    ("gemini-3-pro", 600),
+    ("gemini-2.5-pro", 480),
+    ("gemini-3.8", 300),
+    ("gemini-3.6", 300),
+    ("gemini-3.5", 300),
+    ("gemini-3", 300),
 )
 
 

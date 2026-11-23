@@ -270,15 +270,47 @@ class TestPluginDiscovery:
         config = {"plugins": {"enabled": ["security-guidance"]}}
         (_isolate_env / "config.yaml").write_text(yaml.safe_dump(config))
 
-        # Wipe any cached plugin state from earlier tests in this worker.
-        for k in list(sys.modules):
-            if k.startswith(("hermes_plugins", "hermes_cli.plugins")):
-                del sys.modules[k]
+        # Wipe any cached plugin state from earlier tests in this worker,
+        # without stranding module-level `from hermes_cli.plugins import ...`
+        # bindings held by other test modules in the same pytest session.
+        saved_hermes_plugins = {
+            k: sys.modules.pop(k)
+            for k in list(sys.modules)
+            if k.startswith("hermes_plugins")
+        }
+        try:
+            import hermes_cli.plugins as _plugins_mod
+            prev_mgr = _plugins_mod._plugin_manager
+            _plugins_mod._plugin_manager = None
+            try:
+                mgr = _plugins_mod._ensure_plugins_discovered(force=True)
+                loaded = set()
+                if hasattr(mgr, "_plugins"):
+                    loaded = set(mgr._plugins.keys())
+                assert "security-guidance" in loaded
+            finally:
+                _plugins_mod._plugin_manager = prev_mgr
+        finally:
+            for k in list(sys.modules):
+                if k.startswith("hermes_plugins"):
+                    sys.modules.pop(k, None)
+            sys.modules.update(saved_hermes_plugins)
 
-        from hermes_cli.plugins import _ensure_plugins_discovered
 
-        mgr = _ensure_plugins_discovered(force=True)
-        loaded = set()
-        if hasattr(mgr, "_plugins"):
-            loaded = set(mgr._plugins.keys())
-        assert "security-guidance" in loaded
+def test_github_workflow_path_check_matches_windows_backslashes(monkeypatch):
+    p = _load_patterns()
+    gh_rule = next(r for r in p.SECURITY_PATTERNS if r["ruleName"] == "github_actions_workflow")
+    win_path = r"C:\repo\.github\workflows\ci.yml"
+    assert gh_rule["path_check"](win_path) is True
+    assert gh_rule["path_check"](r"C:\repo\.github\workflows\deploy.yaml") is True
+    assert gh_rule["path_check"](r"C:\repo\src\app.yml") is False
+
+    mod = _load_plugin_init()
+    findings = mod._scan_content(win_path, "name: CI\non: push\n")
+    assert "github_actions_workflow" in [name for name, _ in findings]
+
+    monkeypatch.setenv("SECURITY_GUIDANCE_BLOCK", "1")
+    out = mod._on_pre_tool_call(tool_name="write_file", args={"path": win_path, "content": "name: CI\n"})
+    assert isinstance(out, dict)
+    assert out["action"] == "block"
+    assert "github_actions_workflow" in out["message"]

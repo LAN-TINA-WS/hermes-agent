@@ -225,10 +225,12 @@ function fakeChild({ code = 0, stdout = '', stderr = '', errorEvent = null, hang
 // the args it was called with.
 function scriptedSpawn(scripts) {
   const calls: any[] = []
+  const spawnOptions: any[] = []
   let i = 0
 
-  const fn: any = (_cmd, args) => {
+  const fn: any = (_cmd, args, options) => {
     calls.push(args)
+    spawnOptions.push(options)
     const script = typeof scripts === 'function' ? scripts(args, i) : scripts[Math.min(i, scripts.length - 1)]
     i += 1
 
@@ -236,6 +238,7 @@ function scriptedSpawn(scripts) {
   }
 
   fn.calls = calls
+  fn.spawnOptions = spawnOptions
 
   return fn
 }
@@ -863,4 +866,16 @@ test('stopTunnelChild waits for process exit', async () => {
   assert.equal(stopped, false)
   await stopping
   assert.equal(stopped, true)
+})
+
+test('runSsh passes windowsHide on Windows when spawning ssh', async () => {
+  const okSpawn = scriptedSpawn([{ code: 0, stdout: 'Linux\n' }])
+  const conn = new SshConnection({ host: 'box', user: 'me' }, { spawnFn: okSpawn, controlDir: '/tmp/d' })
+  await conn.exec('uname -s')
+
+  if (process.platform === 'win32') {
+    assert.equal(okSpawn.spawnOptions[0]?.windowsHide, true)
+  } else {
+    assert.equal(okSpawn.spawnOptions[0]?.windowsHide, undefined)
+  }
 })

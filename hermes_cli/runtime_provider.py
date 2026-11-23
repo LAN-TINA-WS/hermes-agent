@@ -1757,10 +1757,13 @@ def resolve_runtime_provider(
     # the project ID + region. The token is re-minted per call (5-min refresh
     # margin) by get_vertex_config(); mid-session expiry is additionally
     # recovered on 401 by run_agent._try_refresh_vertex_client_credentials().
-    if requested_provider in ("vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai"):
-        from agent.vertex_adapter import get_vertex_config
+    if requested_provider in ("vertex", "google-vertex", "vertex-ai", "gcp-vertex", "vertexai",
+                               "custom:vertex", "custom:google-vertex", "custom:vertex-ai",
+                               "custom:gcp-vertex", "custom:vertexai"):
+        from agent.vertex_adapter import get_vertex_config, vertex_base_url_for_model
 
         token, base_url = get_vertex_config()
+        base_url = vertex_base_url_for_model(base_url, target_model)
         if not token or not base_url:
             raise AuthError(
                 "Vertex AI credentials could not be resolved. Vertex uses "

@@ -1,4 +1,8 @@
+import { motion } from 'motion/react'
+import { useId } from 'react'
+
 import type { IconComponent } from '@/lib/icons'
+import { getMotionScale, MOTION_SPRING_SNAPPY } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 export interface SegmentedControlOption<T extends string> {
@@ -28,6 +32,9 @@ export function SegmentedControl<T extends string>({
   options,
   value
 }: SegmentedControlProps<T>) {
+  const pillId = useId()
+  const animatePill = getMotionScale() > 0
+
   return (
     <div
       className={cn(
@@ -35,6 +42,7 @@ export function SegmentedControl<T extends string>({
         disabled && 'opacity-50',
         className
       )}
+      data-native-motion="segmented"
     >
       {options.map(({ id, label, icon: Icon }) => {
         const active = value === id
@@ -43,16 +51,31 @@ export function SegmentedControl<T extends string>({
           <button
             aria-pressed={active}
             className={cn(
-              'flex items-center justify-center gap-1 rounded-[3px] px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-default',
-              active ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+              'relative flex items-center justify-center gap-1 rounded-[3px] px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-default',
+              active
+                ? animatePill
+                  ? 'text-foreground'
+                  : 'bg-background text-foreground shadow-sm'
+                : 'text-muted-foreground hover:text-foreground'
             )}
             disabled={disabled}
             key={id}
             onClick={() => onChange(id)}
             type="button"
           >
-            {Icon && <Icon className="size-3" />}
-            {label}
+            {active && animatePill && (
+              <motion.span
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 rounded-[3px] bg-background shadow-sm"
+                data-slot="segmented-pill"
+                layoutId={pillId}
+                transition={MOTION_SPRING_SNAPPY}
+              />
+            )}
+            <span className="relative z-10 flex items-center justify-center gap-1">
+              {Icon && <Icon className="size-3" />}
+              {label}
+            </span>
           </button>
         )
       })}

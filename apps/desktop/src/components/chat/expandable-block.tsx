@@ -13,21 +13,24 @@ interface ExpandableBlockProps {
 
 export function ExpandableBlock({ children, className }: ExpandableBlockProps) {
   const innerRef = useRef<HTMLDivElement>(null)
+  const contentRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const [overflowing, setOverflowing] = useState(false)
 
   // Measure inside ResizeObserver timing only (layout is clean there). A
   // synchronous mount-time scrollHeight read forces a reflow per instance,
   // and a tool-heavy transcript mounts dozens of these on a session switch.
+  // Observe the unclamped inner content wrapper so streaming/async-hydrated
+  // growth still fires after the outer scroller hits `max-h-[7.5rem]`.
   const measure = useCallback(() => {
     const el = innerRef.current
 
     if (el) {
-      setOverflowing(el.scrollHeight > 121)
+      setOverflowing(el.scrollHeight > el.clientHeight + 1)
     }
   }, [])
 
-  useResizeObserver(measure, innerRef)
+  useResizeObserver(measure, contentRef)
 
   return (
     <div className="relative">
@@ -41,7 +44,7 @@ export function ExpandableBlock({ children, className }: ExpandableBlockProps) {
         )}
         ref={innerRef}
       >
-        {children}
+        <div ref={contentRef}>{children}</div>
       </div>
       {overflowing && (
         // The fade is a pure overflow cue and must not intercept pointer events:

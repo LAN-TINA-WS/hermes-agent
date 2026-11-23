@@ -154,7 +154,7 @@ export function useStatusbarItems({
 
   // EMPTY_USAGE (module constant) keeps the fallback referentially stable —
   // a fresh `{...}` each render would bust the usage-label memos below.
-  const currentUsage = primaryFocused ? primaryUsage : (focusedUsage ?? EMPTY_USAGE)
+  const currentUsage: UsageStats = primaryFocused ? primaryUsage : (focusedUsage ?? EMPTY_USAGE)
 
   const turnStartedAt = primaryFocused ? primaryTurnStartedAt : focusedTurnStartedAt
 
@@ -225,6 +225,23 @@ export function useStatusbarItems({
 
   const contextUsage = useMemo(() => usageContextLabel(currentUsage), [currentUsage])
   const contextBar = useMemo(() => contextBarLabel(currentUsage), [currentUsage])
+  const contextDetail = useMemo(() => {
+    const parts: string[] = []
+
+    if (contextBar) {
+      parts.push(contextBar)
+    }
+
+    if (typeof currentUsage.cache_hit_percent === 'number') {
+      parts.push(`cache ${Math.max(0, Math.min(100, Math.round(currentUsage.cache_hit_percent)))}%`)
+    }
+
+    if (typeof currentUsage.last_tps === 'number' && currentUsage.last_tps > 0) {
+      parts.push(`${currentUsage.last_tps.toFixed(1)} tok/s`)
+    }
+
+    return parts.length ? parts.join(' · ') : undefined
+  }, [contextBar, currentUsage.cache_hit_percent, currentUsage.last_tps])
 
   const publishContextUsage = useCallback(
     (snapshot: Pick<UsageStats, 'context_max' | 'context_percent' | 'context_used'>) => {
@@ -525,7 +542,7 @@ export function useStatusbarItems({
         variant: 'text'
       },
       {
-        detail: contextBar || undefined,
+        detail: contextDetail,
         hidden: !contextUsage,
         id: 'context-usage',
         label: contextUsage,
@@ -576,7 +593,7 @@ export function useStatusbarItems({
       busy,
       chatOpen,
       clientVersionItem,
-      contextBar,
+      contextDetail,
       contextUsage,
       copy,
       currentUsage,

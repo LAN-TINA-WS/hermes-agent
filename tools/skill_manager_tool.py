@@ -157,7 +157,7 @@ SKILLS_DIR = HERMES_HOME / "skills"
 _SKILLS_DIR_AT_IMPORT = SKILLS_DIR
 
 
-def _skills_dir() -> Path:
+def get_skills_dir() -> Path:
     """Return the active profile's skills directory at call time.
 
     Long-lived multi-profile runtimes (Dashboard/TUI/Desktop backend, cron,
@@ -170,6 +170,10 @@ def _skills_dir() -> Path:
     if configured != _SKILLS_DIR_AT_IMPORT:
         return configured
     return get_hermes_home() / "skills"
+
+
+def _skills_dir() -> Path:
+    return get_skills_dir()
 
 MAX_NAME_LENGTH = 64
 MAX_DESCRIPTION_LENGTH = 1024

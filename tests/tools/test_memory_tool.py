@@ -1,6 +1,8 @@
 """Tests for tools/memory_tool.py — MemoryStore, security scanning, and tool dispatcher."""
 
 import json
+import multiprocessing as mp
+import os
 import pytest
 from pathlib import Path
 
@@ -9,6 +11,23 @@ from tools.memory_tool import (
     memory_tool,
     _scan_memory_content,
 )
+
+
+def _cold_start_memory_add_worker(
+    base_dir: str, worker_id: int, trials: int, barrier, out_queue
+) -> None:
+    """Spawned worker: race MemoryStore.add() across fresh HERMES_HOME dirs."""
+    try:
+        for trial in range(trials):
+            trial_home = Path(base_dir) / f"trial_{trial}"
+            os.environ["HERMES_HOME"] = str(trial_home)
+            store = MemoryStore(memory_char_limit=20000, user_char_limit=20000)
+            store.load_from_disk()
+            barrier.wait()
+            res = store.add("memory", f"cold-entry-t{trial}-w{worker_id}")
+            out_queue.put((trial, worker_id, res))
+    except BaseException as exc:  # pragma: no cover - surfaced via assertion
+        out_queue.put((-1, worker_id, {"success": False, "error": repr(exc)}))
 
 
 def _blocked(content, pattern_id=None):
@@ -627,3 +646,214 @@ class TestLoadTimeSnapshotSanitization:
         # Block marker appears exactly once, not nested
         assert snapshot.count("[BLOCKED:") == 1
         assert "Clean fact" in snapshot
+
+
+# =========================================================================
+# T2-P1-6: Delimiter guard, add() drift check, and Windows lock hardening
+# =========================================================================
+
+class TestDelimiterInjectionAndLockHardening:
+    @pytest.mark.parametrize(
+        "bad_content",
+        [
+            "Note A\n§\n\nNote B",
+            "Note A\r\n§\r\nNote B",
+            "§",
+            "\n§\nNote B",
+            "Note A\n§\n",
+            "Note A\n  §  \nNote B",
+        ],
+    )
+    def test_add_rejects_standalone_section_sign_lines(self, store, bad_content):
+        store.add("memory", "Initial clean entry.")
+        path = store._path_for("memory")
+        before = path.read_text(encoding="utf-8")
+
+        result = store.add("memory", bad_content)
+        assert result["success"] is False
+        assert "§" in result["error"]
+        assert path.read_text(encoding="utf-8") == before
+
+        # Store remains healthy for subsequent mutations
+        ok = store.replace("memory", "Initial clean", "Updated clean entry.")
+        assert ok["success"] is True
+
+    def test_replace_and_apply_batch_reject_standalone_section_sign(self, store):
+        store.add("memory", "Entry one.")
+        store.add("memory", "Entry two.")
+        path = store._path_for("memory")
+        before = path.read_text(encoding="utf-8")
+
+        r1 = store.replace("memory", "Entry one", "Part A\n§\nPart B")
+        assert r1["success"] is False
+        assert path.read_text(encoding="utf-8") == before
+
+        r2 = store.apply_batch(
+            "memory",
+            [
+                {"action": "remove", "old_text": "Entry two"},
+                {"action": "add", "content": "Bad\r\n§\r\nEntry"},
+            ],
+        )
+        assert r2["success"] is False
+        assert path.read_text(encoding="utf-8") == before
+
+    def test_inline_section_sign_is_accepted_and_roundtrips(self, store):
+        r1 = store.add("memory", "See §4.2 of the RFC for details.")
+        assert r1["success"] is True
+        r2 = store.replace("memory", "See §4.2", "See §4.2 and §5.1 of the RFC.")
+        assert r2["success"] is True
+        r3 = store.apply_batch(
+            "memory",
+            [{"action": "add", "content": "Another §99 inline reference."}],
+        )
+        assert r3["success"] is True
+
+        reloaded = MemoryStore(memory_char_limit=500, user_char_limit=500)
+        reloaded.load_from_disk()
+        assert reloaded.memory_entries == [
+            "See §4.2 and §5.1 of the RFC.",
+            "Another §99 inline reference.",
+        ]
+
+    def test_add_refuses_on_external_drift_and_preserves_file(self, store):
+        store.add("memory", "Original entry.")
+        path = store._path_for("memory")
+        drifted = "Entry A\n§\n\nEntry B"
+        path.write_text(drifted, encoding="utf-8")
+
+        result = store.add("memory", "New fact.")
+        assert result["success"] is False
+        assert "drift_backup" in result
+        assert Path(result["drift_backup"]).read_text(encoding="utf-8") == drifted
+        assert path.read_text(encoding="utf-8") == drifted
+
+    def test_windows_lock_failure_does_not_unlock_and_returns_structured_error(
+        self, store, monkeypatch
+    ):
+        import errno
+        import tools.memory_tool as mem_mod
+
+        store.add("memory", "Keep me safe.")
+        calls = []
+
+        class FakeMsvcrt:
+            LK_LOCK = 1
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd, mode, nbytes):
+                calls.append((fd, mode, nbytes))
+                raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+        monkeypatch.setattr(mem_mod, "fcntl", None)
+        monkeypatch.setattr(mem_mod, "msvcrt", FakeMsvcrt)
+
+        for res in (
+            store.add("memory", "Should fail cleanly"),
+            store.replace("memory", "Keep me", "Replaced"),
+            store.remove("memory", "Keep me"),
+            store.apply_batch("memory", [{"action": "add", "content": "Batch item"}]),
+        ):
+            assert res["success"] is False
+            assert "lock or write" in res["error"]
+
+        raw_json = memory_tool(action="add", target="memory", content="Tool call", store=store)
+        parsed = json.loads(raw_json)
+        assert parsed["success"] is False
+        assert "lock or write" in parsed["error"]
+
+        # LK_UNLCK must never be called when locking failed
+        assert calls
+        assert all(mode != FakeMsvcrt.LK_UNLCK for _, mode, _ in calls)
+
+    def test_save_to_disk_error_returns_structured_error_without_mutating_state(
+        self, store, monkeypatch
+    ):
+        store.add("memory", "Baseline entry.")
+        monkeypatch.setattr(
+            store,
+            "save_to_disk",
+            lambda _target: (_ for _ in ()).throw(RuntimeError("disk write denied")),
+        )
+
+        res = store.add("memory", "Will fail write")
+        assert res["success"] is False
+        assert "disk write denied" in res["error"]
+        assert store.memory_entries == ["Baseline entry."]
+
+        parsed = json.loads(
+            memory_tool(action="add", target="memory", content="Another", store=store)
+        )
+        assert parsed["success"] is False
+        assert "disk write denied" in parsed["error"]
+
+    def test_file_lock_seeds_zero_byte_lockfile_only_after_acquiring_lock(
+        self, tmp_path, monkeypatch
+    ):
+        import tools.memory_tool as mem_mod
+
+        target_path = tmp_path / "MEMORY.md"
+        lock_path = target_path.with_suffix(".md.lock")
+        observed_sizes_at_lock = []
+        observed_modes = []
+
+        class InspectingMsvcrt:
+            LK_LOCK = 1
+            LK_NBLCK = 2
+            LK_UNLCK = 0
+
+            @staticmethod
+            def locking(fd_no, mode, nbytes):
+                observed_modes.append(mode)
+                if mode == InspectingMsvcrt.LK_NBLCK:
+                    observed_sizes_at_lock.append(lock_path.stat().st_size)
+
+        monkeypatch.setattr(mem_mod, "fcntl", None)
+        monkeypatch.setattr(mem_mod, "msvcrt", InspectingMsvcrt)
+
+        with MemoryStore._file_lock(target_path):
+            # After acquiring the lock on a fresh file, the 1-byte seed is present.
+            assert lock_path.stat().st_size == 1
+            assert lock_path.read_bytes() == b" "
+
+        assert observed_sizes_at_lock == [0]
+        assert observed_modes == [InspectingMsvcrt.LK_NBLCK, InspectingMsvcrt.LK_UNLCK]
+
+    def test_multiprocess_cold_start_barrier_add_persists_all_entries(self, tmp_path):
+        worker_count = 8
+        trials = 5
+        ctx = mp.get_context("spawn")
+        barrier = ctx.Barrier(worker_count, timeout=20)
+        out_queue = ctx.Queue()
+
+        procs = [
+            ctx.Process(
+                target=_cold_start_memory_add_worker,
+                args=(str(tmp_path), wid, trials, barrier, out_queue),
+            )
+            for wid in range(worker_count)
+        ]
+        for proc in procs:
+            proc.start()
+
+        results = []
+        expected_results = worker_count * trials
+        for _ in range(expected_results):
+            trial, wid, res = out_queue.get(timeout=30)
+            results.append((trial, wid, res))
+
+        for proc in procs:
+            proc.join(timeout=20)
+            assert proc.exitcode == 0
+
+        failures = [item for item in results if not item[2].get("success")]
+        assert failures == [], f"Unexpected cold-start failures: {failures}"
+        assert len(results) == expected_results
+
+        for trial in range(trials):
+            mem_file = tmp_path / f"trial_{trial}" / "memories" / "MEMORY.md"
+            text = mem_file.read_text(encoding="utf-8")
+            for wid in range(worker_count):
+                assert f"cold-entry-t{trial}-w{wid}" in text

@@ -34,6 +34,11 @@ _PREVIEW_SCAFFOLD_WINDOW = 400
 _PREVIEW_MAX_CHARS = 60
 
 
+# Display-only transcript rows persisted for UI replay (error cards,
+# interrupted notices) that must NEVER be replayed into any LLM API request.
+NON_MODEL_DISPLAY_KINDS: frozenset[str] = frozenset({"turn_error", "turn_interrupted"})
+
+
 def escape_like(text: str) -> str:
     """Escape SQL LIKE wildcards so operator/session-derived text matches
     literally.  Pair with ``ESCAPE '\\'`` in the clause.
@@ -95,6 +100,9 @@ _COMPRESSION_CHILD_SQL = (
     "EXISTS (SELECT 1 FROM sessions p"
     "        WHERE p.id = {a}.parent_session_id"
     "        AND p.end_reason = 'compression')"
+    " AND json_extract(COALESCE({a}.model_config, '{{}}'), '$._branched_from') IS NULL"
+    " AND json_extract(COALESCE({a}.model_config, '{{}}'), '$._delegate_from') IS NULL"
+    " AND COALESCE({a}.source, '') != 'tool'"
 )
 
 
@@ -192,6 +200,19 @@ _FTS_TRIGGERS = (
     "messages_fts_trigram_delete",
     "messages_fts_trigram_update",
 )
+_FTS_BASE_TRIGGERS = _FTS_TRIGGERS[:3]
+
+
+def _hydrate_reasoning_fields(msg: dict[str, Any]) -> None:
+    """Apply read-time reasoning/reasoning_content fallback on assistant dicts."""
+    if msg.get("role") != "assistant":
+        return
+    r_val = msg.get("reasoning")
+    rc_val = msg.get("reasoning_content")
+    if not r_val and isinstance(rc_val, str) and rc_val.strip():
+        msg["reasoning"] = rc_val
+    if rc_val is None and r_val:
+        msg["reasoning_content"] = r_val
 
 
 SCHEMA_SQL = """
@@ -412,12 +433,44 @@ CREATE INDEX IF NOT EXISTS idx_sessions_system_prompt_hash
 # predicate into a tautology (id > -1 OR id <= -1), i.e. normal operation.
 # The two state_meta PK probes per write are negligible next to the FTS
 # insert itself.
-FTS_SQL = """
+def _fts_indexable_content_sql(col: str = "content") -> str:
+    """Pure-SQLite expression stripping raw base64 media payloads from
+    ``\\x00json:`` multimodal messages before FTS5 tokenization.
+
+    Hermes encodes multimodal messages (user image uploads, ``vision_analyze``
+    screenshots) as ``\\x00json:[...]`` with embedded 1-4 MB ``data:...;base64,``
+    URIs. SQLite string helpers stop at byte 0 (NUL), whereas FTS5 tokenizes
+    the full byte length, inflating index tables by gigabytes and stalling
+    writes. Slicing via ``CAST(... AS BLOB)`` inspects only the first 8 KB in
+    O(1), preserving searchable text before ``"data:`` while dropping base64
+    blobs. Normal non-NUL text rows pass through untouched.
+    """
+    head = f"CAST(substr(CAST({col} AS BLOB), 7, 8192) AS TEXT)"
+    return (
+        f"(CASE WHEN substr(CAST({col} AS BLOB), 1, 6) = X'006A736F6E3A' THEN "
+        f"(CASE WHEN instr({head}, ';base64,') > 0 THEN "
+        f"substr({head}, 1, MAX(0, COALESCE(NULLIF(instr({head}, '\"data:'), 0), instr({head}, ';base64,')) - 1)) "
+        f"WHEN length(CAST({col} AS BLOB)) > 65536 THEN {head} "
+        f"ELSE CAST(substr(CAST({col} AS BLOB), 7) AS TEXT) END) "
+        f"ELSE {col} END)"
+    )
+
+
+_FTS_CONTENT_EXPR = _fts_indexable_content_sql("content")
+_FTS_NEW_CONTENT_EXPR = _fts_indexable_content_sql("new.content")
+_FTS_OLD_CONTENT_EXPR = _fts_indexable_content_sql("old.content")
+
+
+FTS_SQL = f"""
+CREATE VIEW IF NOT EXISTS messages_fts_src AS
+    SELECT id, {_FTS_CONTENT_EXPR} AS content, tool_name, tool_calls
+    FROM messages;
+
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     content,
     tool_name,
     tool_calls,
-    content='messages',
+    content='messages_fts_src',
     content_rowid='id'
 );
 
@@ -428,7 +481,7 @@ WHEN (new.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                           WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
-    VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+    VALUES (new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_delete AFTER DELETE ON messages
@@ -438,7 +491,7 @@ WHEN (old.id > COALESCE((SELECT CAST(value AS INTEGER) FROM state_meta
                           WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
-    VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+    VALUES ('delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls);
 END;
 
 -- UPDATE OF skips the trigger entirely for non-content column writes
@@ -455,9 +508,9 @@ WHEN (old.content IS NOT new.content
                             WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts(messages_fts, rowid, content, tool_name, tool_calls)
-    VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+    VALUES ('delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls);
     INSERT INTO messages_fts(rowid, content, tool_name, tool_calls)
-    VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+    VALUES (new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls);
 END;
 """
 
@@ -476,9 +529,9 @@ END;
 # ``messages_fts`` index; they just don't get trigram (CJK substring)
 # treatment.  ``search_messages`` routes CJK queries that filter on
 # ``role='tool'`` to the LIKE fallback for the same reason.
-FTS_TRIGRAM_SQL = """
+FTS_TRIGRAM_SQL = f"""
 CREATE VIEW IF NOT EXISTS messages_fts_trigram_src AS
-    SELECT id, role, content, tool_name, tool_calls
+    SELECT id, role, {_FTS_CONTENT_EXPR} AS content, tool_name, tool_calls
     FROM messages
     WHERE role <> 'tool';
 
@@ -499,7 +552,7 @@ WHEN new.role <> 'tool'
                             WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
-    VALUES (new.id, new.content, new.tool_name, new.tool_calls);
+    VALUES (new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_delete AFTER DELETE ON messages
@@ -510,7 +563,7 @@ WHEN old.role <> 'tool'
                             WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name, tool_calls)
-    VALUES ('delete', old.id, old.content, old.tool_name, old.tool_calls);
+    VALUES ('delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_fts_trigram_update
@@ -525,10 +578,10 @@ WHEN (old.content IS NOT new.content
                             WHERE key = 'fts_rebuild_progress'), -1))
 BEGIN
     INSERT INTO messages_fts_trigram(messages_fts_trigram, rowid, content, tool_name, tool_calls)
-    SELECT 'delete', old.id, old.content, old.tool_name, old.tool_calls
+    SELECT 'delete', old.id, {_FTS_OLD_CONTENT_EXPR}, old.tool_name, old.tool_calls
     WHERE old.role <> 'tool';
     INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls)
-    SELECT new.id, new.content, new.tool_name, new.tool_calls
+    SELECT new.id, {_FTS_NEW_CONTENT_EXPR}, new.tool_name, new.tool_calls
     WHERE new.role <> 'tool';
 END;
 """

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { decideBootstrapRepair } from './bootstrap-repair-guard'
+import { decideBootstrapRepair, executeBootstrapRepair } from './bootstrap-repair-guard'
 
 test('first soft attempt with alive backend returns soft restart', () => {
   const decision = decideBootstrapRepair({
@@ -106,4 +106,44 @@ test('alive=false on a high attempt number still escalates (defense in depth)', 
   })
 
   assert.equal(decision.hardReinstall, true)
+})
+
+test('executeBootstrapRepair probes primary process first and awaits primary + pool teardown before clearing failures', async () => {
+  const order: string[] = []
+  let primaryAlive = true
+  let attempt = 0
+
+  const result = await executeBootstrapRepair({
+    clearFailures: () => order.push('clearFailures'),
+    getPrimaryProcess: () => {
+      order.push('getPrimaryProcess')
+
+      return primaryAlive ? { exitCode: null, signalCode: null } : null
+    },
+    incrementAttempt: () => {
+      attempt += 1
+      order.push(`attempt:${attempt}`)
+
+      return attempt
+    },
+    log: () => {},
+    maxSoftAttempts: 3,
+    resetGate: () => order.push('resetGate'),
+    setRepairRequested: hard => order.push(`setRepair:${hard}`),
+    teardownAllPool: async () => {
+      await Promise.resolve()
+      order.push('teardownAllPool:done')
+    },
+    teardownPrimary: async () => {
+      await Promise.resolve()
+      primaryAlive = false
+      order.push('teardownPrimary:done')
+    }
+  })
+
+  assert.deepEqual(result, { ok: true })
+  assert.equal(order.indexOf('getPrimaryProcess') < order.indexOf('teardownPrimary:done'), true)
+  assert.equal(order.indexOf('teardownPrimary:done') < order.indexOf('clearFailures'), true)
+  assert.equal(order.indexOf('teardownAllPool:done') < order.indexOf('clearFailures'), true)
+  assert.equal(order.indexOf('clearFailures') < order.indexOf('resetGate'), true)
 })

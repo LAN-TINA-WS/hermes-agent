@@ -3,11 +3,27 @@ import { useEffect, useRef, useState } from 'react'
 // Module-level registry so timers survive component unmount/remount (e.g.
 // when a tool row scrolls out and back). Keyed by caller-supplied timerKey;
 // anonymous timers (no key) start fresh each mount.
+const MAX_TIMER_ENTRIES = 500
 const startedAtByKey = new Map<string, number>()
 
 // Durations of things that have already finished, kept beside the origins that
 // measured them. See `useMeasuredDuration`.
 const durationByKey = new Map<string, number>()
+
+function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+
+  while (map.size > MAX_TIMER_ENTRIES) {
+    const oldest = map.keys().next().value
+
+    if (oldest === undefined) {
+      break
+    }
+
+    map.delete(oldest)
+  }
+}
 
 function startedAt(key?: string): number {
   if (!key) {
@@ -21,7 +37,7 @@ function startedAt(key?: string): number {
   }
 
   const now = Date.now()
-  startedAtByKey.set(key, now)
+  setBounded(startedAtByKey, key, now)
 
   return now
 }
@@ -44,12 +60,14 @@ export function formatElapsed(seconds: number): string {
  * which is only the same number by accident.
  */
 export function useElapsedSeconds(active = true, timerKey?: string, since?: number): number {
-  const start = useRef(since ?? startedAt(timerKey))
+  const initialStart = since ?? (active ? startedAt(timerKey) : (timerKey ? startedAtByKey.get(timerKey) : undefined) ?? Date.now())
+  const start = useRef(initialStart)
   const lastKey = useRef(timerKey)
   const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - start.current) / 1000)))
 
   if (lastKey.current !== timerKey) {
-    start.current = since ?? startedAt(timerKey)
+    start.current =
+      since ?? (active ? startedAt(timerKey) : (timerKey ? startedAtByKey.get(timerKey) : undefined) ?? Date.now())
     lastKey.current = timerKey
   }
 
@@ -101,7 +119,7 @@ export function useMeasuredDuration(active: boolean, timerKey: string): null | n
       setWatching(true)
     } else if (watching) {
       setWatching(false)
-      durationByKey.set(timerKey, elapsed)
+      setBounded(durationByKey, timerKey, elapsed)
       setMeasured(elapsed)
     }
   }, [active, elapsed, timerKey, watching])

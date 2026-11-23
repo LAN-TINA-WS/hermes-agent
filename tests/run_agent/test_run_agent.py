@@ -3840,6 +3840,195 @@ class TestRunConversation:
         assert result["final_response"] == "Part 1 Part 2"
         assert requested_caps == [65536, 65536]
 
+    def test_retry_max_output_tokens_avoids_8192_downshift_and_scales_past_32k(self, agent):
+        from agent.conversation_loop import _MAX_LENGTH_CONTINUATIONS, _next_retry_max_output_tokens
+
+        assert _MAX_LENGTH_CONTINUATIONS == 16
+
+        # 1) Native Gemini retry: never downshift from 65536 to 8192.
+        agent.base_url = "https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google"
+        agent.model = "google/gemini-4-hydrogen"
+        agent.max_tokens = None
+        gemini_kwargs = {"model": "google/gemini-4-hydrogen"}
+        r1 = _next_retry_max_output_tokens(agent, gemini_kwargs, 1)
+        r2 = _next_retry_max_output_tokens(agent, gemini_kwargs, 2)
+        assert r1 >= 65536
+        assert r2 == 131072
+
+        # 2) Unrestricted OpenAI-compat endpoint stays unrestricted (None) when no cap exists.
+        agent.base_url = "https://api.example.com/v1"
+        agent.model = "gpt-5"
+        agent.max_tokens = None
+        assert _next_retry_max_output_tokens(agent, {"model": "gpt-5"}, 1) is None
+
+        # 3) Explicit small cap scales past the old 32768 cap up to 131072.
+        assert _next_retry_max_output_tokens(agent, {"max_tokens": 8192}, 1) == 16384
+        assert _next_retry_max_output_tokens(agent, {"max_tokens": 32768}, 1) == 65536
+        assert _next_retry_max_output_tokens(agent, {"max_tokens": 65536}, 1) == 65536
+        assert _next_retry_max_output_tokens(agent, {"max_tokens": 65536}, 2) == 131072
+
+    def test_vertex_429_never_announces_fallback_and_uses_dsq_backoff(self, agent):
+        import agent.conversation_loop as cl
+        import agent.retry_utils as ru
+        from agent.gemini_native_adapter import GeminiAPIError
+
+        self._setup_agent(agent)
+        agent.provider = "vertex"
+        agent.base_url = "https://aiplatform.eu.rep.googleapis.com/v1beta1/projects/p/locations/eu/publishers/google"
+        agent.model = "google/gemini-4-hydrogen"
+        agent._fallback_chain = [{"provider": "deepseek", "model": "deepseek-flash"}]
+        agent._fallback_index = 0
+        agent._api_max_retries = 3
+
+        err = GeminiAPIError(
+            "Gemini HTTP 429 (RESOURCE_EXHAUSTED): Resource exhausted. [Vertex regions tried: eu -> us -> global]",
+            code="gemini_rate_limited",
+            status_code=429,
+        )
+        agent.client.chat.completions.create.side_effect = [err, err, err]
+
+        statuses = []
+        orig_buffer = agent._buffer_status
+        orig_emit = agent._emit_status
+
+        def _capture_buffer(msg):
+            statuses.append(msg)
+            orig_buffer(msg)
+
+        def _capture_emit(msg):
+            statuses.append(msg)
+            orig_emit(msg)
+
+        # Avoid real sleeps by advancing monotonic wall time via sleep side effect.
+        fake_now = [1000.0]
+
+        def _fast_sleep(dt):
+            fake_now[0] += float(dt)
+
+        with (
+            patch.object(agent, "_create_request_openai_client", return_value=agent.client),
+            patch.object(agent, "_try_recover_primary_transport", return_value=False),
+            patch.object(agent, "_try_activate_fallback", wraps=agent._try_activate_fallback) as fallback_spy,
+            patch.object(agent, "_buffer_status", side_effect=_capture_buffer),
+            patch.object(agent, "_emit_status", side_effect=_capture_emit),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_dump_api_request_debug"),
+            patch.object(ru, "jittered_backoff", side_effect=lambda *a, **kw: kw["base_delay"]),
+            patch.object(cl.time, "time", side_effect=lambda: fake_now[0]),
+            patch.object(cl.time, "sleep", side_effect=_fast_sleep),
+        ):
+            result = agent.run_conversation("汇报情况和进度")
+
+        assert result["failed"] is True
+        assert agent.provider == "vertex"
+        assert agent.model == "google/gemini-4-hydrogen"
+        assert agent._has_pending_fallback() is False
+        assert not any("switching to fallback" in s.lower() or "trying fallback" in s.lower() for s in statuses)
+        assert any("Waiting 8.0s" in s and "Vertex DSQ adaptive backoff" in s for s in statuses)
+        assert any("Waiting 20.0s" in s and "Vertex DSQ adaptive backoff" in s for s in statuses)
+        assert "[Vertex regions tried: eu -> us -> global]" in result["final_response"]
+        assert "Google AI Studio" in result["final_response"]
+
+    def test_auto_model_fallback_disabled_locks_gemini_model_on_ssl_eof(self, agent):
+        import agent.conversation_loop as cl
+        import agent.retry_utils as ru
+        from agent.gemini_native_adapter import GeminiAPIError
+
+        self._setup_agent(agent)
+        agent.provider = "gemini"
+        agent.base_url = "https://generativelanguage.googleapis.com/v1beta"
+        agent.model = "gemini-4-hydrogen"
+        agent._auto_model_fallback = False
+        agent._fallback_chain = [{"provider": "deepseek", "model": "deepseek-flash"}]
+        agent._fallback_index = 0
+        agent._api_max_retries = 3
+
+        err = GeminiAPIError(
+            "Gemini streaming request failed: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol (_ssl.c:1016)",
+            code="gemini_stream_error",
+        )
+        agent.client.chat.completions.create.side_effect = [err, err, err]
+
+        statuses = []
+        orig_buffer = agent._buffer_status
+        orig_emit = agent._emit_status
+
+        def _capture_buffer(msg):
+            statuses.append(msg)
+            orig_buffer(msg)
+
+        def _capture_emit(msg):
+            statuses.append(msg)
+            orig_emit(msg)
+
+        fake_now = [1000.0]
+
+        def _fast_sleep(dt):
+            fake_now[0] += float(dt)
+
+        with (
+            patch.object(agent, "_create_request_openai_client", return_value=agent.client),
+            patch.object(agent, "_try_recover_primary_transport", return_value=False),
+            patch.object(agent, "_try_activate_fallback", wraps=agent._try_activate_fallback) as fallback_spy,
+            patch.object(agent, "_buffer_status", side_effect=_capture_buffer),
+            patch.object(agent, "_emit_status", side_effect=_capture_emit),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_dump_api_request_debug"),
+            patch.object(ru, "jittered_backoff", side_effect=lambda *a, **kw: kw["base_delay"]),
+            patch.object(cl.time, "time", side_effect=lambda: fake_now[0]),
+            patch.object(cl.time, "sleep", side_effect=_fast_sleep),
+        ):
+            result = agent.run_conversation("继续监控训练")
+
+        assert result["failed"] is True
+        assert agent.provider == "gemini"
+        assert agent.model == "gemini-4-hydrogen"
+        assert agent._has_pending_fallback() is False
+        assert fallback_spy.called is False or agent.model == "gemini-4-hydrogen"
+        assert not any("switching to fallback" in s.lower() or "trying fallback" in s.lower() for s in statuses)
+
+    def test_malformed_function_call_nudges_immediately_without_empty_backoff(self, agent):
+        import agent.conversation_loop as cl
+
+        self._setup_agent(agent)
+        agent.provider = "gemini"
+        agent.base_url = "https://generativelanguage.googleapis.com/v1beta"
+        agent.model = "gemini-4-hydrogen"
+
+        malformed = _mock_response(content=None, finish_reason="stop")
+        malformed.choices[0].provider_finish_reason = "MALFORMED_FUNCTION_CALL"
+        malformed.choices[0].provider_finish_message = "Invalid JSON in args"
+        malformed.choices[0].message.provider_finish_reason = "MALFORMED_FUNCTION_CALL"
+        malformed.choices[0].message.provider_finish_message = "Invalid JSON in args"
+        recovered = _mock_response(content="Recovered answer", finish_reason="stop")
+
+        agent.client.chat.completions.create.side_effect = [malformed, recovered]
+        statuses = []
+        sleep_calls = []
+
+        with (
+            patch.object(agent, "_create_request_openai_client", return_value=agent.client),
+            patch.object(agent, "_emit_status", side_effect=statuses.append),
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+            patch.object(agent, "_dump_api_request_debug"),
+            patch.object(cl.time, "sleep", side_effect=lambda s: sleep_calls.append(s)),
+        ):
+            result = agent.run_conversation("继续监控")
+
+        assert result["completed"] is True
+        assert result["final_response"] == "Recovered answer"
+        assert agent.client.chat.completions.create.call_count == 2
+        assert sleep_calls == []
+        assert any("MALFORMED_FUNCTION_CALL" in s for s in statuses)
+        second_msgs = agent.client.chat.completions.create.call_args_list[1].kwargs["messages"]
+        assert any("MALFORMED_FUNCTION_CALL" in str(m.get("content", "")) for m in second_msgs)
+
     def test_ollama_glm_stop_after_tools_without_terminal_boundary_requests_continuation(self, agent):
         """Ollama-hosted GLM responses can misreport truncated output as stop."""
         self._setup_agent(agent)
@@ -4565,6 +4754,57 @@ class TestRetryExhaustion:
         assert "I won't help with that." in (result.get("final_response") or "")
         # Crucial regression guard: a deterministic refusal is NOT retried —
         # exactly one API call, no empty-response retry loop.
+        assert agent.client.chat.completions.create.call_count == 1
+
+    def test_streaming_partial_text_then_prohibited_content_surfaces_refusal(self, agent):
+        """A mid-stream PROHIBITED_CONTENT block after a 1-token prefix (e.g. '五')
+        must map to content_filter and surface Google's finishMessage instead of
+        silently completing with finish_reason='stop' and saving '五'."""
+        from agent.gemini_native_adapter import translate_stream_event
+
+        self._setup_agent(agent)
+        agent.fallback_model = None
+        agent._fallback_chain = []
+        agent.stream_delta_callback = lambda _delta: None
+
+        events = [
+            {
+                "candidates": [{"content": {"parts": [{"text": "五"}]}}],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 1, "totalTokenCount": 51},
+            },
+            {
+                "candidates": [
+                    {
+                        "content": {"parts": []},
+                        "finishReason": "PROHIBITED_CONTENT",
+                        "finishMessage": "The model output could not be generated. Policy block.",
+                    }
+                ],
+                "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 1, "totalTokenCount": 51},
+            },
+        ]
+        tool_call_indices = {}
+        chunks = []
+        for ev in events:
+            chunks.extend(
+                translate_stream_event(ev, model="gemini-4-carbon", tool_call_indices=tool_call_indices)
+            )
+        agent.client.chat.completions.create.return_value = iter(chunks)
+
+        with (
+            patch.object(agent, "_persist_session"),
+            patch.object(agent, "_save_trajectory"),
+            patch.object(agent, "_cleanup_task_resources"),
+        ):
+            result = agent.run_conversation("继续执行")
+
+        assert result.get("completed") is False
+        assert result.get("failed") is True
+        assert "content_policy_blocked" in result.get("error", "")
+        final = result.get("final_response") or ""
+        assert "PROHIBITED_CONTENT" in final
+        assert "Policy block." in final
+        assert "五" in final
         assert agent.client.chat.completions.create.call_count == 1
 
 

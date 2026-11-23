@@ -4,12 +4,13 @@ import { useEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getSession } from '@/hermes'
-import { textPart } from '@/lib/chat-messages'
+import { chatMessageText, textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $composerAttachments, $composerDraft, type ComposerAttachment, setComposerDraft } from '@/store/composer'
 import { $queuedPromptsBySession, getQueuedPrompts } from '@/store/composer-queue'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import {
+  $activeSessionId,
   $busy,
   $connection,
   $currentCwd,
@@ -17,11 +18,15 @@ import {
   $messages,
   $sessions,
   $turnStartedAt,
+  setActiveSessionId,
+  setAwaitingResponse,
+  setBusy,
   setCurrentUsage,
   setMessages,
   setSessions
 } from '@/store/session'
-import { dropSessionState, publishSessionState } from '@/store/session-states'
+import { $sessionStates, clearAllSessionStates, dropSessionState, publishSessionState } from '@/store/session-states'
+import { sessionWaitStatus, setSessionWaitStatus } from '@/store/wait-status'
 import { $wakeWord, resetWakeWordState } from '@/store/wake-word'
 import type { SessionInfo } from '@/types/hermes'
 
@@ -4445,5 +4450,351 @@ describe('usePromptActions stale-closure session routing', () => {
         expect(params.session_id).toBe(RUNTIME_SESSION_B)
       }
     }
+  })
+})
+
+describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', () => {
+  afterEach(() => {
+    cleanup()
+    $turnStartedAt.set(null)
+    setActiveSessionId(null)
+    setBusy(false)
+    setAwaitingResponse(false)
+    setMessages([])
+    clearAllSessionStates()
+    vi.restoreAllMocks()
+  })
+
+  it('T5-P0-3: restoreToMessage and editMessage pass interruptFirst=false (no session.interrupt) when idle', async () => {
+    const requestGateway = vi.fn(async (_method: string) => ({}) as never)
+    const busyRef = { current: false }
+    setBusy(false)
+    setMessages([
+      { id: 'u1', parts: [textPart('first prompt')], role: 'user', timestamp: 0 },
+      { id: 'a1', parts: [textPart('first reply')], role: 'assistant', timestamp: 1 }
+    ])
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        busyRef={busyRef}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+
+    await handle!.restoreToMessage('u1')
+    expect(requestGateway.mock.calls.map(([m]) => m)).toEqual(['prompt.submit'])
+
+    requestGateway.mockClear()
+    busyRef.current = false
+    setBusy(false)
+    setMessages([
+      { id: 'u1', parts: [textPart('first prompt')], role: 'user', timestamp: 0 },
+      { id: 'a1', parts: [textPart('first reply')], role: 'assistant', timestamp: 1 }
+    ])
+
+    await handle!.editMessage({
+      content: [{ text: 'edited prompt', type: 'text' }],
+      parentId: null,
+      role: 'user',
+      sourceId: 'u1'
+    } as never)
+    expect(requestGateway.mock.calls.map(([m]) => m)).toEqual(['prompt.submit'])
+  })
+
+  it('T5-P0-4: stale-runtime recovery migrates state, evicts old runtime, and updates $activeSessionId', async () => {
+    const evictSessionRuntime = vi.fn((oldId: string) => dropSessionState(oldId))
+    publishSessionState(RUNTIME_SESSION_ID, {
+      ...createClientSessionState('stored-p04', [{ id: 'old-u', parts: [textPart('prior')], role: 'user' }]),
+      cwd: '/repo/p04'
+    })
+
+    let submitCount = 0
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'prompt.submit') {
+        submitCount += 1
+
+        if (submitCount === 1) {
+          throw new Error('session not found')
+        }
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: 'rt-recovered-p04' } as never
+      }
+
+      return {} as never
+    })
+
+    const activeSessionIdRef = { current: RUNTIME_SESSION_ID as string | null }
+    const selectedStoredSessionIdRef = { current: 'stored-p04' as string | null }
+    const busyRef = { current: false }
+    let submitFn!: ReturnType<typeof usePromptActions>['submitText']
+
+    function P04Harness() {
+      const actions = usePromptActions({
+        activeSessionId: RUNTIME_SESSION_ID,
+        activeSessionIdRef,
+        branchCurrentSession: async () => true,
+        busyRef,
+        createBackendSessionForSend: async () => RUNTIME_SESSION_ID,
+        evictSessionRuntime,
+        getRoutedStoredSessionId: () => 'stored-p04',
+        getRuntimeIdForStoredSession: () => RUNTIME_SESSION_ID,
+        getRouteToken: () => 'token',
+        handleSkinCommand: () => '',
+        openMemoryGraph: () => undefined,
+        refreshSessions: async () => undefined,
+        requestGateway,
+        resumeStoredSession: () => undefined,
+        selectedStoredSessionIdRef,
+        startFreshSessionDraft: () => undefined,
+        sttEnabled: false,
+        updateSessionState: (sid, updater, storedId) => {
+          const prev = $sessionStates.get()[sid] ?? createClientSessionState(storedId ?? null)
+          const next = updater(prev)
+          publishSessionState(sid, next)
+
+          return next
+        }
+      })
+      submitFn = actions.submitText
+
+      return null
+    }
+
+    await actRender(<P04Harness />)
+    const ok = await act(async () => submitFn('hello p04'))
+
+    expect(ok).toBe(true)
+    expect($activeSessionId.get()).toBe('rt-recovered-p04')
+    expect(activeSessionIdRef.current).toBe('rt-recovered-p04')
+    expect(evictSessionRuntime).toHaveBeenCalledWith(RUNTIME_SESSION_ID)
+    expect($sessionStates.get()[RUNTIME_SESSION_ID]).toBeUndefined()
+    expect($sessionStates.get()['rt-recovered-p04']?.messages.map(m => chatMessageText(m))).toEqual([
+      'prior',
+      'hello p04'
+    ])
+  })
+
+  it('T5-P1-1: fromQueue 4009 session busy drops optimistic bubble without clearing live busy state', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const requestGateway = vi.fn(async () => {
+        throw new Error('4009: session busy')
+      })
+
+      let latestState: Record<string, unknown> | undefined
+      let handle: HarnessHandle | null = null
+      const busyRef = { current: true }
+
+      await actRender(
+        <Harness
+          busyRef={busyRef}
+          onReady={h => (handle = h)}
+          onUpdateState={(_sid, _stored, next) => (latestState = next)}
+          refreshSessions={async () => undefined}
+          requestGateway={requestGateway}
+        />
+      )
+
+      let accepted = true
+      const submitPromise = handle!.submitTextRaw('queued prompt', { fromQueue: true })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+        accepted = await submitPromise
+      })
+
+      expect(accepted).toBe(false)
+      expect(busyRef.current).toBe(true)
+      expect(latestState?.busy).toBe(true)
+      expect((latestState?.messages as unknown[]) ?? []).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('T5-P1-2: reloadFromMessage rolls back hidden flag, truncated tail, and pendingBranchGroup on failure', async () => {
+    const requestGateway = vi.fn(async () => {
+      throw new Error('network down')
+    })
+
+    const initialMessages = [
+      { id: 'u1', parts: [textPart('first')], role: 'user' as const, timestamp: 0 },
+      { id: 'a1', parts: [textPart('reply 1')], role: 'assistant' as const, timestamp: 1 },
+      { id: 'u2', parts: [textPart('second')], role: 'user' as const, timestamp: 2 },
+      { id: 'a2', parts: [textPart('reply 2')], role: 'assistant' as const, timestamp: 3 }
+    ]
+    setMessages(initialMessages)
+
+    let latestState: Record<string, unknown> | undefined
+    let handle: HarnessHandle | null = null
+
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onUpdateState={(_sid, _stored, next) => (latestState = next)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={initialMessages}
+      />
+    )
+
+    await handle!.reloadFromMessage('a1')
+
+    expect(latestState?.busy).toBe(false)
+    expect(latestState?.pendingBranchGroup).toBeNull()
+    expect(latestState?.messages).toEqual(initialMessages)
+  })
+
+  it('T5-P1-3: cancelRun and redirectPrompt snapshot targetStoredId and ignore stale resume after switch', async () => {
+    let resolveResume!: (val: { session_id: string }) => void
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.interrupt' || method === 'session.redirect') {
+        throw new Error('session not found')
+      }
+
+      if (method === 'session.resume') {
+        return new Promise(resolve => {
+          resolveResume = resolve
+        }) as never
+      }
+
+      return {} as never
+    })
+
+    const activeSessionIdRef = { current: 'rt-A' as string | null }
+    const selectedStoredSessionIdRef = { current: 'stored-A' as string | null }
+    const busyRef = { current: true }
+    let cancelFn!: () => Promise<void>
+    let redirectFn!: (text: string) => Promise<boolean>
+
+    function SwitchHarness() {
+      const actions = usePromptActions({
+        activeSessionId: 'rt-A',
+        activeSessionIdRef,
+        branchCurrentSession: async () => true,
+        busyRef,
+        createBackendSessionForSend: async () => 'rt-A',
+        getRoutedStoredSessionId: () => 'stored-A',
+        getRuntimeIdForStoredSession: () => 'rt-A',
+        getRouteToken: () => 'token',
+        handleSkinCommand: () => '',
+        openMemoryGraph: () => undefined,
+        refreshSessions: async () => undefined,
+        requestGateway,
+        resumeStoredSession: () => undefined,
+        selectedStoredSessionIdRef,
+        startFreshSessionDraft: () => undefined,
+        sttEnabled: false,
+        updateSessionState: (_sid, updater) => updater(createClientSessionState('stored-A'))
+      })
+      cancelFn = actions.cancelRun
+      redirectFn = actions.redirectPrompt
+
+      return null
+    }
+
+    await actRender(<SwitchHarness />)
+
+    const redirectPromise = redirectFn('steer A')
+    await waitFor(() => expect(resolveResume).toBeTypeOf('function'))
+
+    // User switches to session B while A's recovery resume is in flight.
+    selectedStoredSessionIdRef.current = 'stored-B'
+    activeSessionIdRef.current = 'rt-B'
+    setBusy(true)
+
+    let redirected = true
+    await act(async () => {
+      resolveResume({ session_id: 'rt-A-recovered' })
+      redirected = await redirectPromise
+    })
+
+    expect(redirected).toBe(false)
+    expect(activeSessionIdRef.current).toBe('rt-B')
+    // Must have attempted to resume stored-A (the snapshot), NEVER stored-B.
+    expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: 'stored-A' }))
+    expect(requestGateway).not.toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: 'stored-B' }))
+
+    // Also test cancelRun does not clear B's busy state on failure after switch.
+    const cancelPromise = cancelFn()
+    await waitFor(() => expect(resolveResume).toBeTypeOf('function'))
+    selectedStoredSessionIdRef.current = 'stored-C'
+    activeSessionIdRef.current = 'rt-C'
+    busyRef.current = true
+    setBusy(true)
+
+    await act(async () => {
+      resolveResume({ session_id: 'rt-B-recovered' })
+      await cancelPromise
+    })
+
+    expect(busyRef.current).toBe(true)
+    expect($busy.get()).toBe(true)
+  })
+
+  it('cancelRun clears waitStatus and records an interrupted marker when stopping leaves a trailing unanswered user message', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    const capturedStates: Record<string, unknown>[] = []
+    setSessionWaitStatus(RUNTIME_SESSION_ID, 'Rate limited — retrying in 5s')
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => capturedStates.push(state)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={[{ id: 'user-retry-wait', role: 'user', parts: [textPart('进度如何？')] }]}
+      />
+    )
+
+    await handle!.cancelRun()
+
+    expect(sessionWaitStatus(RUNTIME_SESSION_ID).get()).toBeNull()
+    const messages = capturedStates.at(-1)?.messages as { role: string; parts: { text?: string }[] }[]
+    expect(messages).toHaveLength(2)
+    expect(messages[0]?.role).toBe('user')
+    expect(messages[1]).toMatchObject({
+      role: 'system',
+      parts: [{ type: 'text', text: 'Interrupted by user.' }]
+    })
+  })
+
+  it('redirectPrompt appends steering message after an active reply that already produced text or completed tool results', async () => {
+    const requestGateway = vi.fn(async () => ({ status: 'redirected' }) as never)
+    const capturedStates: Record<string, unknown>[] = []
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => capturedStates.push(state)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={[
+          { id: 'u1', role: 'user', parts: [textPart('start work')] },
+          {
+            id: 'a-live',
+            role: 'assistant',
+            pending: true,
+            parts: [
+              { type: 'tool-call', toolCallId: 'tc-1', toolName: 'terminal', args: {} as never, argsText: '{}', result: 'ok' },
+              textPart('already ran step 1')
+            ]
+          }
+        ]}
+      />
+    )
+
+    await handle!.redirectPrompt('change direction')
+
+    const messages = capturedStates.at(-1)?.messages as { id: string; role: string }[]
+    expect(messages.map(m => m.role)).toEqual(['user', 'assistant', 'user'])
+    expect(messages[1]?.id).toBe('a-live')
   })
 })

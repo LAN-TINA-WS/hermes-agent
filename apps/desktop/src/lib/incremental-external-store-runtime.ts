@@ -13,7 +13,7 @@ import {
   type ThreadMessage,
   useRuntimeAdapters
 } from '@assistant-ui/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
 
 const EMPTY_ARRAY = Object.freeze([])
 
@@ -78,19 +78,23 @@ function applyChangedMessages(
 
 export function syncRepositoryIncrementally(
   runtime: ExternalStoreThreadRuntimeCore,
-  messageRepository: NonNullable<ExternalStoreAdapter['messageRepository']>
+  messageRepository: NonNullable<ExternalStoreAdapter['messageRepository']>,
+  forceReset = false
 ): readonly ThreadMessage[] {
   const repository = (runtime as unknown as { repository: ExternalStoreThreadRuntimeCore['repository'] }).repository
   const incoming = messageRepository.messages
   const existing = repository.export().messages
   const headId = messageRepository.headId ?? incoming.at(-1)?.message.id ?? null
 
-  // A thread switch swaps in a fully-DISJOINT transcript (no id carries over).
+  // A thread switch swaps in a fully-DISJOINT transcript (no id carries over)
+  // — OR explicitly signals `forceReset` via sessionKey change (e.g. switching
+  // between parent and branched child sessions that might share ids).
   // Reconciling two unrelated trees in place — grafting the new chain onto the
   // old one, then pruning — can strand a stale head/branch, so there's nothing
   // to preserve: clear the tree first (leaves→root), then rebuild clean.
   const incomingIds = new Set(incoming.map(({ message }) => message.id))
-  const disjoint = existing.length > 0 && !existing.some(({ message }) => incomingIds.has(message.id))
+  const disjoint =
+    existing.length > 0 && (forceReset || !existing.some(({ message }) => incomingIds.has(message.id)))
 
   // Steady-state streaming: same message set, one item changed. Skip the
   // whole-transcript rewrite, the prune scan, and the second export. resetHead
@@ -113,7 +117,7 @@ export function syncRepositoryIncrementally(
     repository.addOrUpdateMessage(parentId, message)
   }
 
-  for (const { message } of repository.export().messages) {
+  for (const { message } of [...repository.export().messages].reverse()) {
     if (!incomingIds.has(message.id)) {
       repository.deleteMessage(message.id)
     }
@@ -191,7 +195,11 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
       self._assistantOptimisticId = null
     }
 
-    const messages = syncRepositoryIncrementally(this, store.messageRepository)
+    const oldSessionKey = (oldStore?.extras as { sessionKey?: unknown } | undefined)?.sessionKey
+    const nextSessionKey = (store.extras as { sessionKey?: unknown } | undefined)?.sessionKey
+    const sessionKeyChanged = oldSessionKey !== nextSessionKey
+
+    const messages = syncRepositoryIncrementally(this, store.messageRepository, sessionKeyChanged)
 
     if (messages.length > 0) {
       this.ensureInitialized()
@@ -243,11 +251,11 @@ export function useIncrementalExternalStoreRuntime<T extends ThreadMessage>(
 ): AssistantRuntime {
   const [runtime] = useState(() => new IncrementalExternalStoreRuntimeCore(store as ExternalStoreAdapter))
 
-  // Re-sync the adapter only when it actually changes — a dep-less effect ran
-  // on EVERY render of the chat surface. `__internal_setAdapter` early-exits
-  // when the store is unchanged, so gating on [runtime, store] is behavior-
-  // preserving while skipping the per-render call entirely.
-  useEffect(() => {
+  // Sync in useLayoutEffect (not passive useEffect) so MessageRepository and
+  // `extras.sessionKey` commit BEFORE paint and before child passive effects
+  // run — preventing a 1-frame session-switch desync where ThreadMessageList
+  // arms its settle loop and backfill anchor against the OUTGOING transcript.
+  useLayoutEffect(() => {
     runtime.setAdapter(store as ExternalStoreAdapter)
   }, [runtime, store])
 

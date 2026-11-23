@@ -127,4 +127,65 @@ describe('useComposerQueue park integration', () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
     expect(onSubmit.mock.calls[0]?.[0]).toBe('send me now')
   })
+
+  it('T5-P1-1: retries failed foreground drain with bounded backoff timer up to MAX_AUTO_DRAIN_ATTEMPTS', async () => {
+    vi.useFakeTimers()
+
+    try {
+      enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'retry me' })
+      const onSubmit = vi.fn<ChatBarProps['onSubmit']>(async () => false)
+      const queueEditRef: { current: QueueEditState | null } = { current: null }
+
+      renderHook(() =>
+        useComposerQueue({
+          activeQueueSessionKey: SESSION_KEY,
+          attachments: [],
+          busy: false,
+          clearDraft: () => undefined,
+          draftRef: { current: '' },
+          focusInput: () => undefined,
+          loadIntoComposer: () => undefined,
+          onCancel: () => undefined,
+          onSubmit,
+          queueEditRef,
+          queueSessionKey: SESSION_KEY,
+          sessionId: 'rt-session-queue-hook'
+        })
+      )
+
+      // Attempt 1 fires immediately on mount, fails -> schedules 750ms retry.
+      await act(async () => {
+        await Promise.resolve()
+      })
+      expect(onSubmit).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(750)
+        await Promise.resolve()
+      })
+      expect(onSubmit).toHaveBeenCalledTimes(2)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1500)
+        await Promise.resolve()
+      })
+      expect(onSubmit).toHaveBeenCalledTimes(3)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2250)
+        await Promise.resolve()
+      })
+      expect(onSubmit).toHaveBeenCalledTimes(4)
+
+      // Bounded: no 5th attempt.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10_000)
+        await Promise.resolve()
+      })
+      expect(onSubmit).toHaveBeenCalledTimes(4)
+      expect(getQueuedPrompts(SESSION_KEY)).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })

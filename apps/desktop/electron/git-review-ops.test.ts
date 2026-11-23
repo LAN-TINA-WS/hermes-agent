@@ -6,7 +6,7 @@ import path from 'node:path'
 
 import { afterEach, test } from 'vitest'
 
-import { gitFor, repoStatus, resolveRenamePath, REVIEW_FILE_CAP, reviewList } from './git-review-ops'
+import { gitFor, repoStatus, resolveRenamePath, REVIEW_FILE_CAP, reviewDiff, reviewList } from './git-review-ops'
 
 const tempDirs: string[] = []
 
@@ -116,4 +116,16 @@ test('reviewList caps the file payload returned to the renderer', async () => {
   const result = await reviewList(dir, 'uncommitted', null, 'git')
 
   assert.equal(result.files.length, REVIEW_FILE_CAP)
+})
+
+test('reviewList and reviewDiff reject flag-injecting baseRef values', async () => {
+  const dir = makeRepo()
+
+  const listResult = await reviewList(dir, 'lastTurn', '--output=C:/evil.txt', 'git')
+  assert.deepEqual(listResult, { files: [], base: null })
+
+  await assert.rejects(
+    reviewDiff(dir, 'tracked.txt', 'lastTurn', '--output=C:/evil.txt', false, 'git'),
+    /must not start with "-"/
+  )
 })

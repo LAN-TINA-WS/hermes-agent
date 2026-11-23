@@ -1,6 +1,7 @@
 import DOMPurify from 'dompurify'
 
 import { isDesktopFsRemoteMode, readDesktopFileDataUrl, readDesktopFileText } from '@/lib/desktop-fs'
+import { fileUrlToPath, isAbsoluteFilePath, pathToFileUrl } from '@/lib/path-url'
 import type { PreviewTarget } from '@/store/preview'
 
 const HTML_EXTENSIONS = new Set(['.htm', '.html'])
@@ -61,23 +62,10 @@ function joinPath(base: string, rel: string) {
     return rel
   }
 
-  return `${base.replace(/\/+$/, '')}/${rel.replace(/^\.?\//, '')}`
-}
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/'
+  const cleanRel = rel.replace(/^\.?[\\/]+/, '')
 
-function pathToFileUrl(path: string) {
-  const isWindowsUnc = path.startsWith('\\\\')
-  const normalized = isWindowsUnc || /^[a-z]:[\\/]/i.test(path) ? path.replace(/\\/g, '/') : path
-
-  const encoded = normalized
-    .split('/')
-    .map(part => encodeURIComponent(part))
-    .join('/')
-
-  if (isWindowsUnc) {
-    return `file://${encoded.slice(2)}`
-  }
-
-  return `file://${encoded.startsWith('/') ? encoded : `/${encoded}`}`
+  return `${base.replace(/[\\/]+$/, '')}${sep}${cleanRel}`
 }
 
 export function validatedRemoteHtmlDataUrl(value: string): string | null {
@@ -192,12 +180,8 @@ export function localPreviewTarget(rawTarget: string, cwd?: string | null): Prev
   let path = raw
 
   if (/^file:\/\//i.test(raw)) {
-    try {
-      path = decodeURIComponent(new URL(raw).pathname)
-    } catch {
-      path = raw.replace(/^file:\/\//i, '')
-    }
-  } else if (!raw.startsWith('/') && cwd) {
+    path = fileUrlToPath(raw)
+  } else if (!isAbsoluteFilePath(raw) && cwd) {
     path = joinPath(cwd, raw)
   }
 

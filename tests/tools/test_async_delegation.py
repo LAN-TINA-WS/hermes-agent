@@ -761,3 +761,400 @@ def test_gateway_cli_origin_event_left_unrouted():
     runner._enrich_async_delegation_routing(evt)
     assert "platform" not in evt
 
+
+# ---------------------------------------------------------------------------
+# T3-P1-3 & T3-P1-4 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_prune_completed_preserves_stalling_and_finalizing():
+    with ad._records_lock:
+        for i in range(ad._MAX_RETAINED_COMPLETED + 5):
+            rid = f"deleg_done_{i}"
+            ad._records[rid] = {
+                "delegation_id": rid,
+                "status": "completed",
+                "dispatched_at": 2000.0 + i,
+                "completed_at": 2000.0 + i,
+            }
+        # Older dispatched_at and completed_at=None would sort first if not protected.
+        ad._records["deleg_stalling"] = {
+            "delegation_id": "deleg_stalling",
+            "status": "stalling",
+            "dispatched_at": 100.0,
+            "completed_at": None,
+        }
+        ad._records["deleg_finalizing"] = {
+            "delegation_id": "deleg_finalizing",
+            "status": "finalizing",
+            "dispatched_at": 150.0,
+            "completed_at": 160.0,
+        }
+        ad._prune_completed_locked()
+
+        assert "deleg_stalling" in ad._records
+        assert "deleg_finalizing" in ad._records
+        completed_remaining = [
+            r for r in ad._records.values() if r.get("status") == "completed"
+        ]
+        assert len(completed_remaining) == ad._MAX_RETAINED_COMPLETED
+
+
+def test_dispatch_rollback_on_persist_and_executor_errors(monkeypatch, tmp_path):
+    import sqlite3
+
+    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
+
+    # (a) _persist_dispatch failure rolls back _records for single + batch
+    def _boom_persist(record):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ad, "_persist_dispatch", _boom_persist)
+
+    r_single = ad.dispatch_async_delegation(
+        goal="single-db-fail",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="s1",
+        runner=lambda: {"status": "completed"},
+    )
+    assert r_single["status"] == "rejected"
+    assert ad.active_count() == 0
+    assert ad.has_live_for_session(session_key="s1") is False
+
+    r_batch = ad.dispatch_async_delegation_batch(
+        goals=["b1", "b2"],
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="s2",
+        runner=lambda: {"results": []},
+    )
+    assert r_batch["status"] == "rejected"
+    assert ad.active_count() == 0
+    assert ad.has_live_for_session(session_key="s2") is False
+
+    # (b) _get_executor failure after _persist_dispatch cleans up both _records and SQLite row
+    monkeypatch.undo()
+    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "state.db")
+
+    def _boom_executor(_max_workers):
+        raise RuntimeError("pool failed")
+
+    monkeypatch.setattr(ad, "_get_executor", _boom_executor)
+
+    r_exec_single = ad.dispatch_async_delegation(
+        goal="single-exec-fail",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="s3",
+        runner=lambda: {"status": "completed"},
+    )
+    assert r_exec_single["status"] == "rejected"
+    assert ad.active_count() == 0
+    with ad._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM async_delegations").fetchone()[0] == 0
+
+    r_exec_batch = ad.dispatch_async_delegation_batch(
+        goals=["b3"],
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="s4",
+        runner=lambda: {"results": []},
+    )
+    assert r_exec_batch["status"] == "rejected"
+    assert ad.active_count() == 0
+    with ad._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM async_delegations").fetchone()[0] == 0
+
+
+def test_stale_monitor_exit_race_keeps_new_dispatch_monitored(monkeypatch):
+    _fast_stale_monitor(monkeypatch, idle=0.1, in_tool=0.2, grace=0.1)
+
+    monitor_exiting = threading.Event()
+    dispatch_done = threading.Event()
+    real_lock = ad._monitor_lock
+
+    class _RaceHookLock:
+        def __enter__(self):
+            if threading.current_thread().name == "async-delegate-stale-monitor":
+                monitor_exiting.set()
+                dispatch_done.wait(timeout=3.0)
+            return real_lock.__enter__()
+
+        def __exit__(self, exc_type, exc, tb):
+            return real_lock.__exit__(exc_type, exc, tb)
+
+        def acquire(self, *args, **kwargs):
+            return real_lock.acquire(*args, **kwargs)
+
+        def release(self):
+            return real_lock.release()
+
+    # Start monitor with a fast-completing monitored delegation so the monitor
+    # enters an empty sweep and tries to exit via _monitor_lock.
+    monkeypatch.setattr(ad, "_monitor_lock", _RaceHookLock())
+    r1 = ad.dispatch_async_delegation(
+        goal="quick",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="",
+        runner=lambda: {"status": "completed", "summary": "ok"},
+        progress_fn=lambda: ((1, None), False),
+    )
+    assert r1["status"] == "dispatched"
+    evt1 = _drain_for(r1["delegation_id"], timeout=3.0)
+    assert evt1 is not None
+
+    # Wait until monitor thread hits the exit check right before acquiring _monitor_lock.
+    assert monitor_exiting.wait(timeout=3.0)
+
+    gate = threading.Event()
+    interrupted = threading.Event()
+
+    r2 = ad.dispatch_async_delegation(
+        goal="stalled-after-race",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="",
+        runner=lambda: (gate.wait(timeout=10.0), {"status": "completed"})[1],
+        interrupt_fn=interrupted.set,
+        max_async_children=2,
+        progress_fn=lambda: ((0, None), False),
+    )
+    assert r2["status"] == "dispatched"
+    dispatch_done.set()
+
+    try:
+        evt2 = _drain_for(r2["delegation_id"], timeout=3.0)
+        assert interrupted.is_set()
+        assert evt2 is not None
+        assert evt2["status"] == "stalled"
+    finally:
+        gate.set()
+
+
+def test_stale_monitor_invokes_progress_fn_outside_records_lock(monkeypatch):
+    _fast_stale_monitor(monkeypatch, idle=5.0, in_tool=5.0, grace=5.0)
+    in_progress_fn = threading.Event()
+    release_progress_fn = threading.Event()
+    lock_free_inside_sampler = {"ok": False}
+
+    def _sampling_probe():
+        acquired = ad._records_lock.acquire(blocking=False)
+        if acquired:
+            ad._records_lock.release()
+        lock_free_inside_sampler["ok"] = acquired
+        in_progress_fn.set()
+        release_progress_fn.wait(timeout=3.0)
+        return (1, None), False
+
+    gate = threading.Event()
+    res = ad.dispatch_async_delegation(
+        goal="probe-lock",
+        context=None,
+        toolsets=None,
+        role="leaf",
+        model="m",
+        session_key="",
+        runner=lambda: (gate.wait(timeout=5.0), {"status": "completed"})[1],
+        progress_fn=_sampling_probe,
+    )
+    assert res["status"] == "dispatched"
+    try:
+        assert in_progress_fn.wait(timeout=3.0)
+        # Other callers must be able to call active_count() without blocking on progress_fn.
+        assert ad.active_count() == 1
+        assert lock_free_inside_sampler["ok"] is True
+    finally:
+        release_progress_fn.set()
+        gate.set()
+
+
+def test_multi_profile_completion_claim_and_release_from_foreign_thread(tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    profile_a = tmp_path / "profile_a"
+    profile_b = tmp_path / "profile_b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    # Dispatch both single and batch under profile_b context.
+    tok_b = set_hermes_home_override(profile_b)
+    try:
+        r_single = ad.dispatch_async_delegation(
+            goal="p-single",
+            context=None,
+            toolsets=None,
+            role="leaf",
+            model="m",
+            session_key="sess-b",
+            runner=lambda: {"status": "completed", "summary": "done-b"},
+            max_async_children=4,
+        )
+        r_batch = ad.dispatch_async_delegation_batch(
+            goals=["p-b1", "p-b2"],
+            context=None,
+            toolsets=None,
+            role="leaf",
+            model="m",
+            session_key="sess-b",
+            runner=lambda: {
+                "results": [{"task_index": 0, "status": "completed", "summary": "ok"}],
+                "total_duration_seconds": 0.1,
+            },
+            max_async_children=4,
+        )
+    finally:
+        reset_hermes_home_override(tok_b)
+
+    assert r_single["status"] == "dispatched"
+    assert r_batch["status"] == "dispatched"
+
+    # Switch to profile_a (simulating _notification_poller_loop on launch profile).
+    tok_a = set_hermes_home_override(profile_a)
+    try:
+        evt_s = _drain_for(r_single["delegation_id"], timeout=5.0)
+        evt_b = _drain_for(r_batch["delegation_id"], timeout=5.0)
+        assert evt_s is not None and evt_b is not None
+        assert evt_s["profile_home"] == str(profile_b)
+        assert evt_b["profile_home"] == str(profile_b)
+
+        row_b = ad.get_durable_delegation(r_single["delegation_id"], profile_home=profile_b)
+        assert row_b is not None
+        assert row_b["delivery_state"] == "pending"
+
+        # Claim -> release -> claim -> complete from profile_a thread/context.
+        claim1 = ad.claim_event_delivery(evt_s, "tui-poller")
+        assert claim1
+        ad.release_event_delivery(evt_s, claim1)
+        claim2 = ad.claim_event_delivery(evt_s, "tui-poller")
+        assert claim2
+        ad.complete_event_delivery(evt_s, claim2)
+
+        assert not (profile_a / "state.db").exists()
+        row_after = ad.get_durable_delegation(r_single["delegation_id"], profile_home=profile_b)
+        assert row_after is not None
+        assert row_after["delivery_state"] == "delivered"
+        assert row_after["delivery_attempts"] == 2
+        assert ad.get_durable_delegation(r_single["delegation_id"], profile_home=profile_a) is None
+    finally:
+        reset_hermes_home_override(tok_a)
+
+
+def test_multi_profile_stalled_finalization_updates_origin_profile_db(monkeypatch, tmp_path):
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    _fast_stale_monitor(monkeypatch, idle=0.1, in_tool=0.2, grace=0.1)
+    profile_a = tmp_path / "profile_a"
+    profile_b = tmp_path / "profile_b"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    # Start the shared _stale_monitor_loop under profile_a so its ContextVar is profile_a.
+    tok_a = set_hermes_home_override(profile_a)
+    try:
+        warmup = ad.dispatch_async_delegation(
+            goal="warmup",
+            context=None,
+            toolsets=None,
+            role="leaf",
+            model="m",
+            session_key="sess-a",
+            runner=lambda: {"status": "completed", "summary": "warm"},
+            progress_fn=lambda: ((1, None), False),
+            max_async_children=3,
+        )
+        assert warmup["status"] == "dispatched"
+        assert _drain_for(warmup["delegation_id"], timeout=3.0) is not None
+    finally:
+        reset_hermes_home_override(tok_a)
+
+    # Dispatch a stalling delegation under profile_b while monitor thread is running under profile_a.
+    gate = threading.Event()
+    tok_b = set_hermes_home_override(profile_b)
+    try:
+        stalling = ad.dispatch_async_delegation(
+            goal="stalled-b",
+            context=None,
+            toolsets=None,
+            role="leaf",
+            model="m",
+            session_key="sess-b",
+            runner=lambda: (gate.wait(timeout=10.0), {"status": "completed"})[1],
+            interrupt_fn=lambda: None,
+            progress_fn=lambda: ((0, None), False),
+            max_async_children=3,
+        )
+    finally:
+        reset_hermes_home_override(tok_b)
+
+    assert stalling["status"] == "dispatched"
+    try:
+        evt = _drain_for(stalling["delegation_id"], timeout=3.0)
+        assert evt is not None
+        assert evt["status"] == "stalled"
+        assert evt["profile_home"] == str(profile_b)
+        row_b = ad.get_durable_delegation(stalling["delegation_id"], profile_home=profile_b)
+        assert row_b is not None
+        assert row_b["state"] == "stalled"
+    finally:
+        gate.set()
+
+
+def test_delivery_helpers_support_explicit_profile_home_and_default_fallback(
+    monkeypatch, tmp_path
+):
+    profile_b = tmp_path / "profile_b"
+    profile_b.mkdir()
+    db_b = profile_b / "state.db"
+
+    record = {
+        "delegation_id": "deleg_explicit_b",
+        "session_key": "sess-b",
+        "origin_ui_session_id": "",
+        "parent_session_id": "p-b",
+        "profile_home": str(profile_b),
+        "_db_path": str(db_b),
+        "dispatched_at": 100.0,
+    }
+    ad._persist_dispatch(record)
+    evt_without_profile = {
+        "type": "async_delegation",
+        "delegation_id": "deleg_explicit_b",
+        "status": "completed",
+        "completed_at": 101.0,
+    }
+    ad._persist_completion(evt_without_profile, {"summary": "ok"}, profile_home=profile_b)
+
+    claim = ad.claim_event_delivery(evt_without_profile, "tui-poller", profile_home=profile_b)
+    assert claim
+    ad.complete_event_delivery(evt_without_profile, claim, profile_home=profile_b)
+    row_b = ad.get_durable_delegation("deleg_explicit_b", profile_home=profile_b)
+    assert row_b is not None
+    assert row_b["delivery_state"] == "delivered"
+
+    # Default fallback + 2-arg monkeypatched complete_completion_delivery compatibility
+    calls = []
+    monkeypatch.setattr(ad, "_db_path", lambda: tmp_path / "fallback.db")
+    monkeypatch.setattr(
+        ad,
+        "complete_completion_delivery",
+        lambda delegation_id, claim_id: calls.append((delegation_id, claim_id)) or True,
+    )
+    evt_default = {"type": "async_delegation", "delegation_id": "deleg_fb"}
+    ad.complete_event_delivery(evt_default, "claim-xyz")
+    assert calls == [("deleg_fb", "claim-xyz")]
+
+

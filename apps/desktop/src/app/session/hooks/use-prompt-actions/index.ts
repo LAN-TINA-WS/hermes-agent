@@ -27,6 +27,7 @@ import {
   $connection,
   $currentCwd,
   $messages,
+  setActiveSessionId,
   setAwaitingResponse,
   setBusy,
   setMessages,
@@ -35,6 +36,7 @@ import {
 import { clearSessionSubagents } from '@/store/subagents'
 import { clearSessionTodos } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
+import { setSessionWaitStatus } from '@/store/wait-status'
 
 import type {
   ClientSessionState,
@@ -48,6 +50,7 @@ import type {
 import { resolveSessionProfile } from '../use-session-actions/utils'
 
 import {
+  activeReplyInsertionIndex,
   applyBranchVisibility,
   applyReloadOptimistic,
   applyRewindOptimistic,
@@ -56,7 +59,8 @@ import {
   planReload,
   planRestore,
   runRewindSubmit,
-  truncateSubmitParams
+  truncateSubmitParams,
+  withInterruptedNoticeIfTrailingUser
 } from './rewind'
 import { useSlashCommand } from './slash'
 import { useSubmitPrompt } from './submit'
@@ -186,13 +190,15 @@ interface PromptActionsOptions {
   activeSessionId: string | null
   activeSessionIdRef: MutableRefObject<string | null>
   busyRef: MutableRefObject<boolean>
-  branchCurrentSession: () => Promise<boolean>
+  branchCurrentSession: (messageId?: string, targetRuntimeId?: string | null) => Promise<boolean>
   createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
+  evictSessionRuntime?: (runtimeId: string) => void
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
   handleSkinCommand: (arg: string) => string
   openMemoryGraph: () => void
+  openNewSessionTile?: (options?: { cwd?: null | string; listed?: boolean }) => Promise<void>
   refreshSessions: () => Promise<void>
   requestGateway: <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
@@ -219,11 +225,13 @@ export function usePromptActions({
   busyRef,
   branchCurrentSession,
   createBackendSessionForSend,
+  evictSessionRuntime,
   getRoutedStoredSessionId,
   getRuntimeIdForStoredSession,
   getRouteToken,
   handleSkinCommand,
   openMemoryGraph,
+  openNewSessionTile,
   refreshSessions,
   requestGateway,
   resumeStoredSession,
@@ -264,16 +272,9 @@ export function usePromptActions({
             parts: [textPart(body)]
           }
 
-          const streamIndex =
-            options.insertBeforeActiveReply && state.streamId
-              ? state.messages.findIndex(candidate => candidate.id === state.streamId)
-              : -1
-
-          const lastAssistantIndex = options.insertBeforeActiveReply
-            ? state.messages.map(candidate => candidate.role).lastIndexOf('assistant')
+          const insertionIndex = options.insertBeforeActiveReply
+            ? activeReplyInsertionIndex(state.messages, state.streamId)
             : -1
-
-          const insertionIndex = streamIndex >= 0 ? streamIndex : lastAssistantIndex
 
           const messages =
             insertionIndex >= 0
@@ -425,6 +426,7 @@ export function usePromptActions({
     busyRef,
     copy,
     createBackendSessionForSend,
+    evictSessionRuntime,
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
@@ -529,6 +531,7 @@ export function usePromptActions({
     handleSkinCommand,
     handoffSession,
     openMemoryGraph,
+    openNewSessionTile,
     refreshSessions,
     requestGateway,
     resumeStoredSession,
@@ -582,10 +585,14 @@ export function usePromptActions({
     // The ref is updated via useEffect on every activeSessionId change, so it
     // always reflects the current session — same pattern submitText uses.
     const sessionId = activeSessionIdRef.current
+    const targetStoredId = selectedStoredSessionIdRef.current
+    let expectedForegroundSessionId = sessionId
 
     const releaseBusy = () => {
-      setMutableRef(busyRef, false)
-      setBusy(false)
+      if (!expectedForegroundSessionId || activeSessionIdRef.current === expectedForegroundSessionId) {
+        setMutableRef(busyRef, false)
+        setBusy(false)
+      }
     }
 
     setAwaitingResponse(false)
@@ -593,14 +600,14 @@ export function usePromptActions({
 
     if (!sessionId) {
       releaseBusy()
-      setMessages(finalizeInterruptedMessages($messages.get()))
+      setMessages(withInterruptedNoticeIfTrailingUser(finalizeInterruptedMessages($messages.get())))
 
       return
     }
 
     updateSessionState(sessionId, state => {
       const streamId = state.streamId
-      const messages = finalizeInterruptedMessages(state.messages, streamId)
+      const messages = withInterruptedNoticeIfTrailingUser(finalizeInterruptedMessages(state.messages, streamId))
 
       return {
         ...state,
@@ -619,6 +626,7 @@ export function usePromptActions({
     clearSessionSubagents(sessionId)
     resetSessionBackground(sessionId)
     setSessionDraftingTool(sessionId, '')
+    setSessionWaitStatus(sessionId, null)
     // Stop ends the turn, so the gateway is no longer blocked on any prompt it
     // raised. Drop this session's pending clarify / approval / sudo / secret so
     // a dead panel (and the sidebar "needs input" dot) can't linger and accept
@@ -632,12 +640,18 @@ export function usePromptActions({
     } catch (err) {
       let stopError = err
 
-      if (isSessionNotFoundError(err) && selectedStoredSessionIdRef.current) {
+      if (isSessionNotFoundError(err) && targetStoredId && selectedStoredSessionIdRef.current === targetStoredId) {
         try {
-          const resumeProfile = await resolveSessionProfile(selectedStoredSessionIdRef.current)
+          const resumeProfile = await resolveSessionProfile(targetStoredId)
+
+          if (selectedStoredSessionIdRef.current !== targetStoredId) {
+            releaseBusy()
+
+            return
+          }
 
           const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-            session_id: selectedStoredSessionIdRef.current,
+            session_id: targetStoredId,
             source: 'desktop',
             omit_messages: true,
             ...(resumeProfile ? { profile: resumeProfile } : {})
@@ -645,8 +659,10 @@ export function usePromptActions({
 
           const recoveredId = resumed?.session_id
 
-          if (recoveredId) {
+          if (recoveredId && selectedStoredSessionIdRef.current === targetStoredId) {
+            expectedForegroundSessionId = recoveredId
             activeSessionIdRef.current = recoveredId
+            setActiveSessionId(recoveredId)
             await requestGateway('session.interrupt', { session_id: recoveredId })
             releaseBusy()
 
@@ -673,6 +689,7 @@ export function usePromptActions({
       // reaches the live model mid-turn, so a stale target delivers the user's
       // correction into a conversation they are no longer looking at.
       const sessionId = activeSessionIdRef.current
+      const targetStoredId = selectedStoredSessionIdRef.current
 
       if (!text || !sessionId) {
         return false
@@ -688,7 +705,9 @@ export function usePromptActions({
         // its RPC response. Insert before the live reply *before* awaiting the
         // gateway; appending after the response leaves the correction below a
         // reply that the redirect has already replaced.
-        const messageId = appendSessionTextMessage(id, 'user', text, undefined, { insertBeforeActiveReply: true })
+        const messageId = appendSessionTextMessage(id, 'user', text, targetStoredId, {
+          insertBeforeActiveReply: true
+        })
 
         const discardOptimisticMessage = () =>
           updateSessionState(id, state => ({
@@ -738,12 +757,16 @@ export function usePromptActions({
         // A stale runtime id after reconnect 404s ("session not found"): resume
         // the stored session and retry once, mirroring stopPrompt so a
         // correction right after a reconnect isn't lost to the race.
-        if (isSessionNotFoundError(err) && selectedStoredSessionIdRef.current) {
+        if (isSessionNotFoundError(err) && targetStoredId && selectedStoredSessionIdRef.current === targetStoredId) {
           try {
-            const resumeProfile = await resolveSessionProfile(selectedStoredSessionIdRef.current)
+            const resumeProfile = await resolveSessionProfile(targetStoredId)
+
+            if (selectedStoredSessionIdRef.current !== targetStoredId) {
+              return false
+            }
 
             const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-              session_id: selectedStoredSessionIdRef.current,
+              session_id: targetStoredId,
               source: 'desktop',
               omit_messages: true,
               ...(resumeProfile ? { profile: resumeProfile } : {})
@@ -751,8 +774,9 @@ export function usePromptActions({
 
             const recoveredId = resumed?.session_id
 
-            if (recoveredId) {
+            if (recoveredId && selectedStoredSessionIdRef.current === targetStoredId) {
               activeSessionIdRef.current = recoveredId
+              setActiveSessionId(recoveredId)
 
               return await send(recoveredId)
             }
@@ -778,14 +802,21 @@ export function usePromptActions({
         return
       }
 
-      const plan = planReload($messages.get(), parentId)
+      const previousMessages = $messages.get()
+      const plan = planReload(previousMessages, parentId)
 
       if (!plan) {
         return
       }
 
+      let previousState: ClientSessionState | undefined
+
       clearNotifications()
-      updateSessionState(sessionId, state => applyReloadOptimistic(state, plan))
+      updateSessionState(sessionId, state => {
+        previousState = state
+
+        return applyReloadOptimistic(state, plan)
+      })
 
       try {
         await requestGateway(
@@ -801,7 +832,11 @@ export function usePromptActions({
         updateSessionState(sessionId, state => ({
           ...state,
           busy: false,
-          awaitingResponse: false
+          awaitingResponse: false,
+          interrupted: previousState?.interrupted ?? state.interrupted,
+          messages: previousState?.messages ?? previousMessages,
+          pendingBranchGroup: previousState?.pendingBranchGroup ?? null,
+          sawAssistantPayload: previousState?.sawAssistantPayload ?? false
         }))
         notifyError(err, copy.regenerateFailed)
       }
@@ -845,21 +880,24 @@ export function usePromptActions({
       clearPreviewArtifacts(sessionId)
 
       clearNotifications()
+      const wasBusy = busyRef.current || $busy.get()
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
       updateSessionState(sessionId, state => applyRewindOptimistic(state, plan.sourceIndex))
 
       try {
-        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, busyRef.current || $busy.get())
+        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, wasBusy)
       } catch (err) {
         // The rewind never landed (e.g. the gateway stayed busy past the retry
         // deadline). Roll the optimistic truncation back to the full original
         // history so the UI doesn't desync from what's persisted — leaving it
         // truncated is what made subsequent sends look duplicative.
-        setMutableRef(busyRef, false)
-        setBusy(false)
-        setAwaitingResponse(false)
+        if (activeSessionIdRef.current === sessionId) {
+          setMutableRef(busyRef, false)
+          setBusy(false)
+          setAwaitingResponse(false)
+        }
         updateSessionState(sessionId, state => ({
           ...state,
           busy: false,
@@ -893,6 +931,7 @@ export function usePromptActions({
       clearPreviewArtifacts(sessionId)
 
       clearNotifications()
+      const wasBusy = busyRef.current || $busy.get()
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
@@ -902,7 +941,7 @@ export function usePromptActions({
         /no longer in session history|not in session history/i.test(err instanceof Error ? err.message : String(err))
 
       try {
-        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, busyRef.current || $busy.get())
+        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, wasBusy)
       } catch (err) {
         let surfaced = err
 
@@ -920,9 +959,11 @@ export function usePromptActions({
         // Roll the optimistic edit/truncation back to the original history so the
         // UI stays in sync with what's persisted instead of stranding a partial
         // timeline.
-        setMutableRef(busyRef, false)
-        setBusy(false)
-        setAwaitingResponse(false)
+        if (activeSessionIdRef.current === sessionId) {
+          setMutableRef(busyRef, false)
+          setBusy(false)
+          setAwaitingResponse(false)
+        }
         updateSessionState(sessionId, state => ({ ...state, busy: false, awaitingResponse: false, messages }))
         notifyError(surfaced, copy.editFailed)
       }

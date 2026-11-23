@@ -936,9 +936,10 @@ def _spawn_detached(script_path: Path | None = None) -> int:
     log_dir = Path(get_hermes_home()) / "logs"
     log_dir.mkdir(parents=True, exist_ok=True)
     stray_log = log_dir / "gateway-stdio.log"
+    _rotate_log_file(stray_log)
 
     try:
-        with open(stray_log, "ab", buffering=0) as log_fh:
+        with _open_share_delete_append_binary(stray_log) as log_fh:
             proc = subprocess.Popen(
                 argv,
                 cwd=working_dir,
@@ -956,7 +957,7 @@ def _spawn_detached(script_path: Path | None = None) -> int:
         # setups the hidden-console CREATE_NO_WINDOW spawn is enough on
         # its own.
         flags_no_breakaway = windows_detach_flags_without_breakaway()
-        with open(stray_log, "ab", buffering=0) as log_fh:
+        with _open_share_delete_append_binary(stray_log) as log_fh:
             proc = subprocess.Popen(
                 argv,
                 cwd=working_dir,
@@ -968,6 +969,110 @@ def _spawn_detached(script_path: Path | None = None) -> int:
                 stderr=log_fh,
             )
     return proc.pid
+
+
+_GATEWAY_STDIO_MAX_BYTES = 5 * 1024 * 1024
+_GATEWAY_STDIO_BACKUP_COUNT = 3
+
+
+def _rotate_log_file(
+    log_path: Path,
+    max_bytes: int | None = None,
+    backup_count: int | None = None,
+) -> None:
+    """Size-rotate ``log_path`` (.1 .. .backup_count), tolerating Windows locks."""
+    if max_bytes is None:
+        max_bytes = _GATEWAY_STDIO_MAX_BYTES
+    if backup_count is None:
+        backup_count = _GATEWAY_STDIO_BACKUP_COUNT
+    try:
+        if not log_path.exists():
+            return
+        if log_path.stat().st_size < max_bytes:
+            return
+        if backup_count <= 0:
+            return
+        for idx in range(backup_count - 1, 0, -1):
+            src = Path(f"{log_path}.{idx}")
+            dst = Path(f"{log_path}.{idx + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(log_path, Path(f"{log_path}.1"))
+    except OSError:
+        pass
+
+
+def _open_share_delete_append_binary(log_path: Path):
+    """Open ``log_path`` for binary append with FILE_SHARE_DELETE on Windows.
+
+    Falls back to standard ``open(..., "ab", buffering=0)`` if the Win32
+    CreateFileW path is unavailable or fails.
+    """
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+            from ctypes import wintypes
+
+            class _SECURITY_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [
+                    ("nLength", wintypes.DWORD),
+                    ("lpSecurityDescriptor", wintypes.LPVOID),
+                    ("bInheritHandle", wintypes.BOOL),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.POINTER(_SECURITY_ATTRIBUTES),
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            FILE_APPEND_DATA = 0x0004
+            SYNCHRONIZE = 0x00100000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
+            OPEN_ALWAYS = 4
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            sa = _SECURITY_ATTRIBUTES(
+                nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+                lpSecurityDescriptor=None,
+                bInheritHandle=True,
+            )
+            handle = kernel32.CreateFileW(
+                str(log_path),
+                FILE_APPEND_DATA | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ctypes.byref(sa),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle is not None and handle != INVALID_HANDLE_VALUE:
+                fd = -1
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_APPEND | getattr(os, "O_BINARY", 0))
+                    return os.fdopen(fd, "ab", buffering=0)
+                except Exception:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    else:
+                        kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    return open(log_path, "ab", buffering=0)
 
 
 def _install_choice_from_env(name: str) -> bool | None:

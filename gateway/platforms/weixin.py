@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import quote, urlparse
+from urllib.request import url2pathname
 
 logger = logging.getLogger(__name__)
 
@@ -1295,6 +1296,22 @@ class WeixinAdapter(BasePlatformAdapter):
             return [str(item).strip() for item in value if str(item).strip()]
         return [str(value).strip()] if str(value).strip() else []
 
+    async def _close_sessions_and_poll_task(self) -> None:
+        if self._poll_task and not self._poll_task.done():
+            if self._poll_task is not asyncio.current_task():
+                self._poll_task.cancel()
+                try:
+                    await self._poll_task
+                except asyncio.CancelledError:
+                    pass
+        self._poll_task = None
+        if self._poll_session and not self._poll_session.closed:
+            await self._poll_session.close()
+        self._poll_session = None
+        if self._send_session and not self._send_session.closed:
+            await self._send_session.close()
+        self._send_session = None
+
     async def connect(self, *, is_reconnect: bool = False) -> bool:
         if not check_weixin_requirements():
             message = "Weixin startup failed: aiohttp and cryptography are required"
@@ -1318,16 +1335,24 @@ class WeixinAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[%s] Token lock unavailable (non-fatal): %s", self.name, exc)
 
+        self._running = False
+        await self._close_sessions_and_poll_task()
         self._poll_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
         # Disable aiohttp's built-in ClientTimeout (total=None) to prevent
         # "Timeout context manager should be used inside a task" errors when
         # send() is invoked via asyncio.run_coroutine_threadsafe() from cron.
         # Timeout is managed externally via asyncio.wait_for() in _api_post/_api_get.
         _no_aiohttp_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
-        self._send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector(), timeout=_no_aiohttp_timeout)
+        try:
+            self._send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector(), timeout=_no_aiohttp_timeout)
+        except Exception:
+            if self._poll_session and not self._poll_session.closed:
+                await self._poll_session.close()
+            self._poll_session = None
+            raise
         self._token_store.restore(self._account_id)
-        self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
         self._mark_connected()
+        self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
         _LIVE_ADAPTERS[self._token] = self
         logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
         if self._group_policy != "disabled":
@@ -1351,19 +1376,7 @@ class WeixinAdapter(BasePlatformAdapter):
                 task.cancel()
         self._pending_text_batches.clear()
         self._pending_text_batch_tasks.clear()
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
-            try:
-                await self._poll_task
-            except asyncio.CancelledError:
-                pass
-        self._poll_task = None
-        if self._poll_session and not self._poll_session.closed:
-            await self._poll_session.close()
-        self._poll_session = None
-        if self._send_session and not self._send_session.closed:
-            await self._send_session.close()
-        self._send_session = None
+        await self._close_sessions_and_poll_task()
         self._release_platform_lock()
         self._mark_disconnected()
         logger.info("[%s] Disconnected", self.name)
@@ -1597,7 +1610,13 @@ class WeixinAdapter(BasePlatformAdapter):
             event = self._pending_text_batches.pop(key, None)
             if not event:
                 return
-            await self.handle_message(event)
+            try:
+                await self.handle_message(event)
+            except Exception as exc:
+                logger.error(
+                    "[%s] failed to dispatch batched text for %s: %s",
+                    self.name, key, exc, exc_info=True,
+                )
         finally:
             if self._pending_text_batch_tasks.get(key) is current_task:
                 self._pending_text_batch_tasks.pop(key, None)
@@ -1814,7 +1833,7 @@ class WeixinAdapter(BasePlatformAdapter):
                             or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
                         )
-                        # Session expired — strip token and retry once
+                        # Session expired — strip token and retry once within the same attempt
                         if is_session_expired and not retried_without_token and context_token:
                             retried_without_token = True
                             context_token = None
@@ -1825,36 +1844,57 @@ class WeixinAdapter(BasePlatformAdapter):
                                 "[%s] session expired for %s; retrying without context_token",
                                 self.name, _safe_id(chat_id),
                             )
-                            continue
-                        # Rate limit (-2) — backoff and retry
-                        is_rate_limited = (
-                            ret == RATE_LIMIT_ERRCODE
-                            or errcode == RATE_LIMIT_ERRCODE
-                        )
-                        if is_rate_limited:
-                            errmsg = resp.get("errmsg") or resp.get("msg") or "rate limited"
-                            # Record the error so we raise a descriptive
-                            # RuntimeError (instead of AssertionError) if the
-                            # loop exhausts with the server still rate-limiting.
-                            last_error = RuntimeError(
-                                f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg}"
+                            resp = await _send_message(
+                                self._send_session,
+                                base_url=self._base_url,
+                                token=self._token,
+                                to=chat_id,
+                                text=chunk,
+                                context_token=None,
+                                client_id=client_id,
                             )
-                            if self._record_rate_limit_event():
-                                last_error = self._rate_limit_error()
-                                break
-                            if attempt >= self._send_chunk_retries:
-                                break
-                            wait = self._send_chunk_retry_delay_seconds * 3  # 3x backoff for rate limit
-                            logger.warning(
-                                "[%s] rate limited for %s; backing off %.1fs before retry",
-                                self.name, _safe_id(chat_id), wait,
+                            if resp and isinstance(resp, dict):
+                                ret = resp.get("ret")
+                                errcode = resp.get("errcode")
+                                is_session_expired = (
+                                    ret == SESSION_EXPIRED_ERRCODE
+                                    or errcode == SESSION_EXPIRED_ERRCODE
+                                    or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
+                                )
+                            else:
+                                ret = None
+                                errcode = None
+                                is_session_expired = False
+                        if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
+                            # Rate limit (-2) — backoff and retry (never treat stale-session -2 as rate limit)
+                            is_rate_limited = (not is_session_expired) and (
+                                ret == RATE_LIMIT_ERRCODE
+                                or errcode == RATE_LIMIT_ERRCODE
                             )
-                            await asyncio.sleep(wait)
-                            continue
-                        errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
-                        raise RuntimeError(
-                            f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
-                        )
+                            if is_rate_limited:
+                                errmsg = resp.get("errmsg") or resp.get("msg") or "rate limited"
+                                # Record the error so we raise a descriptive
+                                # RuntimeError (instead of AssertionError) if the
+                                # loop exhausts with the server still rate-limiting.
+                                last_error = RuntimeError(
+                                    f"iLink sendmessage rate limited: ret={ret} errcode={errcode} errmsg={errmsg}"
+                                )
+                                if self._record_rate_limit_event():
+                                    last_error = self._rate_limit_error()
+                                    break
+                                if attempt >= self._send_chunk_retries:
+                                    break
+                                wait = self._send_chunk_retry_delay_seconds * 3  # 3x backoff for rate limit
+                                logger.warning(
+                                    "[%s] rate limited for %s; backing off %.1fs before retry",
+                                    self.name, _safe_id(chat_id), wait,
+                                )
+                                await asyncio.sleep(wait)
+                                continue
+                            errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
+                            raise RuntimeError(
+                                f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
+                            )
                 self._reset_rate_limit_circuit()
                 return
             except Exception as exc:
@@ -1873,8 +1913,9 @@ class WeixinAdapter(BasePlatformAdapter):
                 )
                 if wait > 0:
                     await asyncio.sleep(wait)
-        assert last_error is not None
-        raise last_error
+        if last_error is not None:
+            raise last_error
+        raise RuntimeError("iLink sendmessage failed without an explicit error")
 
     async def send(
         self,
@@ -1899,31 +1940,46 @@ class WeixinAdapter(BasePlatformAdapter):
         _VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".3gp"}
         _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
-        async def _deliver_media(path: str, is_voice: bool = False) -> None:
+        async def _deliver_media(path: str, is_voice: bool = False) -> SendResult:
             ext = Path(path).suffix.lower()
             if is_voice or ext in _AUDIO_EXTS:
-                await self.send_voice(chat_id=chat_id, audio_path=path, metadata=metadata)
+                return await self.send_voice(chat_id=chat_id, audio_path=path, metadata=metadata)
             elif ext in _VIDEO_EXTS:
-                await self.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
+                return await self.send_video(chat_id=chat_id, video_path=path, metadata=metadata)
             elif ext in _IMAGE_EXTS:
-                await self.send_image_file(chat_id=chat_id, image_path=path, metadata=metadata)
+                return await self.send_image_file(chat_id=chat_id, image_path=path, metadata=metadata)
             else:
-                await self.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
+                return await self.send_document(chat_id=chat_id, file_path=path, metadata=metadata)
 
+        media_errors: List[str] = []
         try:
             # Deliver extracted MEDIA: attachments first.
             for media_path, is_voice in media_files:
                 try:
-                    await _deliver_media(media_path, is_voice)
+                    res = await _deliver_media(media_path, is_voice)
+                    if res is not None and not res.success:
+                        err = res.error or f"media delivery failed for {media_path}"
+                        logger.warning("[%s] media delivery failed for %s: %s", self.name, media_path, err)
+                        media_errors.append(err)
+                    elif res is not None and getattr(res, "message_id", None):
+                        last_message_id = res.message_id
                 except Exception as exc:
                     logger.warning("[%s] media delivery failed for %s: %s", self.name, media_path, exc)
+                    media_errors.append(str(exc))
 
             # Deliver bare local file paths.
             for file_path in local_files:
                 try:
-                    await _deliver_media(file_path, is_voice=False)
+                    res = await _deliver_media(file_path, is_voice=False)
+                    if res is not None and not res.success:
+                        err = res.error or f"local file delivery failed for {file_path}"
+                        logger.warning("[%s] local file delivery failed for %s: %s", self.name, file_path, err)
+                        media_errors.append(err)
+                    elif res is not None and getattr(res, "message_id", None):
+                        last_message_id = res.message_id
                 except Exception as exc:
                     logger.warning("[%s] local file delivery failed for %s: %s", self.name, file_path, exc)
+                    media_errors.append(str(exc))
 
             # Deliver text content.
             chunks = [c for c in self._split_text(self.format_message(final_content)) if c and c.strip()]
@@ -1938,6 +1994,12 @@ class WeixinAdapter(BasePlatformAdapter):
                 last_message_id = client_id
                 if idx < len(chunks) - 1 and self._send_chunk_delay_seconds > 0:
                     await asyncio.sleep(self._send_chunk_delay_seconds)
+            if media_errors:
+                return SendResult(
+                    success=False,
+                    message_id=last_message_id,
+                    error="; ".join(media_errors),
+                )
             return SendResult(success=True, message_id=last_message_id)
         except Exception as exc:
             logger.error("[%s] send failed to=%s: %s", self.name, _safe_id(chat_id), exc)
@@ -2016,6 +2078,25 @@ class WeixinAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[%s] typing stop failed for %s: %s", self.name, _safe_id(chat_id), exc)
 
+    @staticmethod
+    def _file_uri_to_path(raw: str) -> str:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() != "file":
+            return raw
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            fixed_netloc = re.sub(
+                r"^([A-Za-z])%3[Aa](?:%5[Cc]|/)?",
+                r"\1:/",
+                parsed.netloc,
+            )
+            if len(fixed_netloc) >= 2 and fixed_netloc[0].isalpha() and fixed_netloc[1] == ":":
+                joined = fixed_netloc.replace("\\", "/")
+                if parsed.path:
+                    joined = joined.rstrip("/") + parsed.path
+                return url2pathname("/" + joined)
+            return url2pathname(f"//{parsed.netloc}{parsed.path}")
+        return url2pathname(parsed.path)
+
     async def send_image(
         self,
         chat_id: str,
@@ -2024,11 +2105,12 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
-        if image_url.startswith(("http://", "https://")):
+        scheme = urlparse(image_url).scheme.lower()
+        if scheme in {"http", "https"}:
             file_path = await self._download_remote_media(image_url)
             cleanup = True
         else:
-            file_path = image_url.replace("file://", "")
+            file_path = self._file_uri_to_path(image_url)
             if not os.path.isabs(file_path):
                 file_path = os.path.abspath(file_path)
             cleanup = False
@@ -2106,16 +2188,18 @@ class WeixinAdapter(BasePlatformAdapter):
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
 
-        # Native outbound Weixin voice bubbles are not proven-working in the
-        # upstream reference implementation. Prefer a reliable file attachment
-        # fallback so users at least receive playable audio, even for .silk.
-        fallback_caption = caption or "[voice message as attachment]"
+        # .silk files go out as native voice bubbles — the outbound media
+        # builder already implements the full VOICE item path (encode_type=6,
+        # 24000Hz, 16bit). Anything else falls back to a reliable file
+        # attachment so users at least receive playable audio.
+        is_silk = Path(audio_path).suffix.lower() == ".silk"
+        fallback_caption = caption or ("" if is_silk else "[voice message as attachment]")
         try:
             message_id = await self._send_file(
                 chat_id,
                 audio_path,
                 fallback_caption,
-                force_file_attachment=True,
+                force_file_attachment=not is_silk,
             )
             return SendResult(success=True, message_id=message_id)
         except Exception as exc:
@@ -2199,16 +2283,19 @@ class WeixinAdapter(BasePlatformAdapter):
             "filename": Path(path).name,
             "rawfilemd5": rawfilemd5,
         }
-        if media_type == MEDIA_VOICE and path.endswith(".silk"):
+        if media_type == MEDIA_VOICE and path.lower().endswith(".silk"):
             item_kwargs["encode_type"] = 6
             item_kwargs["sample_rate"] = 24000
             item_kwargs["bits_per_sample"] = 16
+            # WeChat rejects/does not render voice bubbles with playtime=0.
+            # Estimate duration from SILK payload size (~2.7 KB/s at 24 kHz).
+            item_kwargs["playtime"] = max(1, int(rawsize / 2700 * 1000))
         media_item = item_builder(**item_kwargs)
 
         last_message_id = None
         if caption:
             last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-            await _send_message(
+            caption_resp = await _send_message(
                 self._send_session,
                 base_url=self._base_url,
                 token=self._token,
@@ -2217,9 +2304,25 @@ class WeixinAdapter(BasePlatformAdapter):
                 context_token=context_token,
                 client_id=last_message_id,
             )
+            if isinstance(caption_resp, dict):
+                cap_ret = caption_resp.get("ret")
+                cap_errcode = caption_resp.get("errcode")
+                if (cap_ret is not None and cap_ret not in {0,}) or (cap_errcode is not None and cap_errcode not in {0,}):
+                    cap_errmsg = caption_resp.get("errmsg") or caption_resp.get("msg") or "unknown error"
+                    if (
+                        cap_ret == SESSION_EXPIRED_ERRCODE
+                        or cap_errcode == SESSION_EXPIRED_ERRCODE
+                        or _is_stale_session_ret(cap_ret, cap_errcode, cap_errmsg)
+                    ):
+                        self._token_store._cache.pop(
+                            self._token_store._key(self._account_id, chat_id), None
+                        )
+                    raise RuntimeError(
+                        f"iLink caption send error: ret={cap_ret} errcode={cap_errcode} errmsg={cap_errmsg}"
+                    )
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-        await _api_post(
+        resp = await _api_post(
             self._send_session,
             base_url=self._base_url,
             endpoint=EP_SEND_MESSAGE,
@@ -2237,6 +2340,26 @@ class WeixinAdapter(BasePlatformAdapter):
             token=self._token,
             timeout_ms=API_TIMEOUT_MS,
         )
+        logger.info(
+            "[%s] media send result to=%s type=%s: %s",
+            self.name, _safe_id(chat_id), media_type, resp,
+        )
+        if isinstance(resp, dict):
+            ret = resp.get("ret")
+            errcode = resp.get("errcode")
+            if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
+                errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
+                if (
+                    ret == SESSION_EXPIRED_ERRCODE
+                    or errcode == SESSION_EXPIRED_ERRCODE
+                    or _is_stale_session_ret(ret, errcode, errmsg)
+                ):
+                    self._token_store._cache.pop(
+                        self._token_store._key(self._account_id, chat_id), None
+                    )
+                raise RuntimeError(
+                    f"iLink media send error: ret={ret} errcode={errcode} errmsg={errmsg}"
+                )
         return last_message_id
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):
@@ -2267,7 +2390,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     "video_md5": kw.get("rawfilemd5", ""),
                 },
             }
-        if path.endswith(".silk") and not force_file_attachment:
+        if path.lower().endswith(".silk") and not force_file_attachment:
             return MEDIA_VOICE, lambda **kw: {
                 "type": ITEM_VOICE,
                 "voice_item": {

@@ -176,15 +176,34 @@ export function stashSessionDraft(scope: string | null | undefined, text: string
 
   if (text.trim() || attachments.length > 0) {
     draftsBySession.set(key, cloneDraft({ attachments, text }))
+
+    while (draftsBySession.size > MAX_PERSISTED_DRAFTS) {
+      const oldest = draftsBySession.keys().next().value
+
+      if (oldest === undefined) {
+        break
+      }
+
+      draftsBySession.delete(oldest)
+    }
   }
 
   persistDraftTexts()
 }
 
 export function takeSessionDraft(scope: string | null | undefined): SessionDraft {
-  const stashed = draftsBySession.get(draftKey(scope))
+  const key = draftKey(scope)
+  const stashed = draftsBySession.get(key)
 
-  return stashed ? cloneDraft(stashed) : EMPTY_SESSION_DRAFT
+  if (!stashed) {
+    return EMPTY_SESSION_DRAFT
+  }
+
+  // Refresh MRU order on read so actively revisited drafts are not evicted.
+  draftsBySession.delete(key)
+  draftsBySession.set(key, stashed)
+
+  return cloneDraft(stashed)
 }
 
 export const clearSessionDraft = (scope: string | null | undefined) => stashSessionDraft(scope, '', [])

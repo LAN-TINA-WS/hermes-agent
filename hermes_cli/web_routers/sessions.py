@@ -96,7 +96,7 @@ def get_sessions(
         # Auto-archive is the only configured write on this GET path. Run it
         # through a dedicated maintenance connection, close that writer, then
         # open the listing connection read-only.
-        _maybe_auto_archive_for_profile(profile)
+        _maybe_auto_archive_for_profile(profile_name or profile)
         db = _open_session_db_for_profile(profile, read_only=True)
         try:
             min_message_count = max(0, min_messages)
@@ -184,7 +184,8 @@ async def search_sessions(
     """
     if not q or not q.strip():
         return {"results": []}
-    try:
+
+    def _search():
         db = _open_session_db_for_profile(profile, read_only=True)
         try:
             safe_limit = max(1, min(int(limit or 20), 100))
@@ -382,6 +383,9 @@ async def search_sessions(
             return {"results": list(seen.values())}
         finally:
             db.close()
+
+    try:
+        return await asyncio.to_thread(_search)
     except HTTPException:
         raise
     except Exception:
@@ -524,52 +528,61 @@ async def get_session_stats(profile: Optional[str] = None):
     Registered before ``/api/sessions/{session_id}`` so the literal ``stats``
     path isn't captured as a session id by the parameterized route.
     """
-    db = _open_session_db_for_profile(profile, read_only=True)
-    try:
-        total = db.session_count(include_archived=True)
-        active_store = db.session_count(include_archived=False)
-        archived = db.session_count(archived_only=True)
-        messages = db.message_count()
-        by_source: Dict[str, int] = {}
+    def _stats():
+        db = _open_session_db_for_profile(profile, read_only=True)
         try:
-            by_source = db.session_count_by_source(
-                include_archived=True,
-                exclude_children=True,
-            )
-        except Exception:
-            pass
-        return {
-            "total": total,
-            "active_store": active_store,
-            "archived": archived,
-            "messages": messages,
-            "by_source": by_source,
-        }
-    finally:
-        db.close()
+            total = db.session_count(include_archived=True)
+            active_store = db.session_count(include_archived=False)
+            archived = db.session_count(archived_only=True)
+            messages = db.message_count()
+            by_source: Dict[str, int] = {}
+            try:
+                by_source = db.session_count_by_source(
+                    include_archived=True,
+                    exclude_children=True,
+                )
+            except Exception:
+                pass
+            return {
+                "total": total,
+                "active_store": active_store,
+                "archived": archived,
+                "messages": messages,
+                "by_source": by_source,
+            }
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_stats)
 
 
 @manage_router.get("/api/sessions/{session_id}")
 async def get_session_detail(session_id: str, profile: Optional[str] = None):
-    db = _open_session_db_for_profile(profile, read_only=True)
-    try:
-        sid = db.resolve_session_id(session_id)
-        session = db.get_session(sid) if sid else None
-        if not session:
-            raise HTTPException(status_code=404, detail="Session not found")
-        # Always stamp the owning profile — the serving profile is known even
-        # when the request carries no ``?profile=`` (it's this process's own
-        # profile). Stamping only on explicit ``?profile=`` left rows for the
-        # default/primary profile systematically unowned, so multi-profile
-        # clients resolved them to whichever gateway happened to be active
-        # (cross-profile open asymmetry, #67603 family).
-        session["profile"] = (
-            _cron_profile_home(profile)[0] if profile else _cron_default_profile()
-        )
-        session["is_default_profile"] = session["profile"] == "default"
-        return session
-    finally:
-        db.close()
+    def _detail():
+        db = _open_session_db_for_profile(profile, read_only=True)
+        try:
+            sid = db.resolve_session_id(session_id)
+            session = db.get_session(sid) if sid else None
+            if not session:
+                return None
+            # Always stamp the owning profile — the serving profile is known even
+            # when the request carries no ``?profile=`` (it's this process's own
+            # profile). Stamping only on explicit ``?profile=`` left rows for the
+            # default/primary profile systematically unowned, so multi-profile
+            # clients resolved them to whichever gateway happened to be active
+            # (cross-profile open asymmetry, #67603 family).
+            session["profile"] = (
+                _cron_profile_home(profile)[0] if profile else _cron_default_profile()
+            )
+            session["is_default_profile"] = session["profile"] == "default"
+            return session
+        finally:
+            db.close()
+
+    session = await asyncio.to_thread(_detail)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    return session
 
 
 @manage_router.get("/api/sessions/{session_id}/latest-descendant")
@@ -611,7 +624,17 @@ async def get_session_messages(
             sid = db.resolve_resume_session_id(sid)
             # Clamp limit to prevent abuse (max 500 per page)
             _limit = min(limit, 500) if limit is not None else None
-            return sid, _limit, db.get_messages(sid, limit=_limit, offset=offset)
+            try:
+                messages = db.get_messages(
+                    sid,
+                    limit=_limit,
+                    offset=offset,
+                    include_ancestors=True,
+                    sanitize_display=True,
+                )
+            except TypeError:
+                messages = db.get_messages(sid, limit=_limit, offset=offset)
+            return sid, _limit, messages
         finally:
             db.close()
 
@@ -667,34 +690,37 @@ async def rename_session_endpoint(session_id: str, body: SessionRename):
     session from the auto-archive sweep). Any field may be omitted. ``profile``
     targets another profile's session.
     """
-    db = _open_session_db_for_profile(body.profile, read_only=False)
-    try:
-        sid = db.resolve_session_id(session_id)
-        if not sid:
-            raise HTTPException(status_code=404, detail="Session not found")
-        if body.title is None and body.archived is None and body.pinned is None:
-            raise HTTPException(
-                status_code=400,
-                detail="Nothing to update; provide 'title', 'archived', and/or 'pinned'.",
-            )
-        if body.title is not None:
-            try:
-                db.set_session_title(sid, body.title or "")
-            except ValueError as e:
-                # Title too long, invalid characters, or already in use.
-                raise HTTPException(status_code=400, detail=str(e))
-        if body.archived is not None:
-            db.set_session_archived(sid, body.archived)
-        if body.pinned is not None:
-            db.set_session_pinned(sid, body.pinned)
-        result = {"ok": True, "title": db.get_session_title(sid) or ""}
-        if body.archived is not None:
-            result["archived"] = bool(body.archived)
-        if body.pinned is not None:
-            result["pinned"] = bool(body.pinned)
-        return result
-    finally:
-        db.close()
+    def _rename():
+        db = _open_session_db_for_profile(body.profile, read_only=False)
+        try:
+            sid = db.resolve_session_id(session_id)
+            if not sid:
+                raise HTTPException(status_code=404, detail="Session not found")
+            if body.title is None and body.archived is None and body.pinned is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Nothing to update; provide 'title', 'archived', and/or 'pinned'.",
+                )
+            if body.title is not None:
+                try:
+                    db.set_session_title(sid, body.title or "")
+                except ValueError as e:
+                    # Title too long, invalid characters, or already in use.
+                    raise HTTPException(status_code=400, detail=str(e))
+            if body.archived is not None:
+                db.set_session_archived(sid, body.archived)
+            if body.pinned is not None:
+                db.set_session_pinned(sid, body.pinned)
+            result = {"ok": True, "title": db.get_session_title(sid) or ""}
+            if body.archived is not None:
+                result["archived"] = bool(body.archived)
+            if body.pinned is not None:
+                result["pinned"] = bool(body.pinned)
+            return result
+        finally:
+            db.close()
+
+    return await asyncio.to_thread(_rename)
 
 
 @manage_router.get("/api/sessions/{session_id}/export")

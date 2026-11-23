@@ -7,6 +7,7 @@ import { TreeSkeleton } from '@/components/chat/skeletons'
 import { Codicon } from '@/components/ui/codicon'
 import { markRightPanePerf } from '@/debug/right-pane-events'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
+import { normalizePathKey } from '@/lib/path-url'
 import { cn } from '@/lib/utils'
 import { type RepoChangeKind, repoChangeKindForPath } from '@/store/coding-status'
 import { $renamingPath, beginInlineRename } from '@/store/file-actions'
@@ -105,30 +106,77 @@ export function ProjectTree({
   // pane is opened by the caller; this drives the tree to the file.
   const revealNode = useCallback(
     async (absPath: string) => {
+      const findTreeNode = (candidate: string): NodeApi<TreeNode> | null => {
+        const tree = treeRef.current
+
+        if (!tree) {
+          return null
+        }
+
+        const direct = tree.get(candidate)
+
+        if (direct) {
+          return direct
+        }
+
+        const targetKey = normalizePathKey(candidate)
+        const walk = (nodes: NodeApi<TreeNode>[] | null | undefined): NodeApi<TreeNode> | null => {
+          if (!nodes) {
+            return null
+          }
+
+          for (const node of nodes) {
+            if (normalizePathKey(node.id) === targetKey) {
+              return node
+            }
+
+            const nested = walk(node.children)
+
+            if (nested) {
+              return nested
+            }
+          }
+
+          return null
+        }
+
+        return walk(tree.root.children)
+      }
+
       const root = cwd.replace(/[\\/]+$/, '')
       const target = absPath.replace(/[\\/]+$/, '')
-      const rel = target.startsWith(root) ? target.slice(root.length).replace(/^[\\/]+/, '') : ''
+      const rootKey = normalizePathKey(root)
+      const targetKey = normalizePathKey(target)
+
+      if (targetKey !== rootKey && !targetKey.startsWith(`${rootKey}/`)) {
+        return
+      }
+
+      const rel = targetKey === rootKey ? '' : target.slice(root.length).replace(/^[\\/]+/, '')
       const segments = rel.split(/[\\/]/).filter(Boolean)
+      const sep = root.includes('\\') && !root.includes('/') ? '\\' : '/'
 
       let acc = root
 
       for (let i = 0; i < segments.length - 1; i += 1) {
-        acc = `${acc}/${segments[i]}`
-        const node = treeRef.current?.get(acc)
+        acc = `${acc}${sep}${segments[i]}`
+        const node = findTreeNode(acc)
+        const nodeId = node?.id ?? acc
 
         if (node?.data?.isDirectory && node.data.children === undefined) {
-          await onLoadChildren(acc)
+          await onLoadChildren(nodeId)
         }
 
-        onNodeOpenChange(acc, true)
-        treeRef.current?.open(acc)
+        onNodeOpenChange(nodeId, true)
+        treeRef.current?.open(nodeId)
         await new Promise(resolve => requestAnimationFrame(() => resolve(undefined)))
       }
 
-      treeRef.current?.select(target)
+      const leafId = findTreeNode(target)?.id ?? target
+      treeRef.current?.select(leafId)
       // 'start' lands the file at/near the top (instant — arborist sets scrollTop
       // directly, no smooth scroll).
-      treeRef.current?.scrollTo(target, 'start')
+      treeRef.current?.scrollTo(leafId, 'start')
     },
     [cwd, onLoadChildren, onNodeOpenChange]
   )

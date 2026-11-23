@@ -7038,6 +7038,27 @@ def _terminate_reclaimed_worker(
         return info
     info["host_local"] = True
 
+    if signal_fn is None and sys.platform == "win32":
+        from gateway.status import terminate_pid
+
+        info["termination_attempted"] = True
+        try:
+            terminate_pid(int(pid), force=True)
+            info["sigkill"] = True
+        except OSError:
+            if not _pid_alive(pid):
+                info["terminated"] = True
+            return info
+
+        for _ in range(10):
+            if not _pid_alive(pid):
+                info["terminated"] = True
+                return info
+            time.sleep(0.5)
+
+        info["terminated"] = not _pid_alive(pid)
+        return info
+
     kill = signal_fn if signal_fn is not None else (
         os.kill if hasattr(os, "kill") else None
     )
@@ -7233,27 +7254,40 @@ def enforce_max_runtime(
         # want a cleaner shutdown can install their own SIGTERM handler
         # before the grace expires.
         killed = False
-        kill = signal_fn if signal_fn is not None else (
-            os.kill if hasattr(os, "kill") else None
-        )
-        if kill is not None:
+        if signal_fn is None and sys.platform == "win32":
+            from gateway.status import terminate_pid
+
             try:
-                kill(pid, signal.SIGTERM)
-            except (ProcessLookupError, OSError):
+                terminate_pid(pid, force=True)
+                killed = True
+            except OSError:
                 pass
-            # Short polling wait — no time.sleep on the write txn.
             for _ in range(10):
                 if not _pid_alive(pid):
                     break
                 time.sleep(0.5)
-            if _pid_alive(pid):
+        else:
+            kill = signal_fn if signal_fn is not None else (
+                os.kill if hasattr(os, "kill") else None
+            )
+            if kill is not None:
                 try:
-                    # signal.SIGKILL doesn't exist on Windows.
-                    _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-                    kill(pid, _sigkill)
-                    killed = True
+                    kill(pid, signal.SIGTERM)
                 except (ProcessLookupError, OSError):
                     pass
+                # Short polling wait — no time.sleep on the write txn.
+                for _ in range(10):
+                    if not _pid_alive(pid):
+                        break
+                    time.sleep(0.5)
+                if _pid_alive(pid):
+                    try:
+                        # signal.SIGKILL doesn't exist on Windows.
+                        _sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+                        kill(pid, _sigkill)
+                        killed = True
+                    except (ProcessLookupError, OSError):
+                        pass
 
         with write_txn(conn):
             cur = conn.execute(

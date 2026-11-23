@@ -45,6 +45,7 @@ MUTATOR_ROUTE_TABLE: dict[str, str] = {
 }
 
 _REGISTRY_NAME = "dashboard-compute-host.json"
+_IS_WINDOWS = sys.platform == "win32"
 _RESPAWN_WINDOW_SECS = 300.0
 _SHUTDOWN_TIMEOUT_SECS = 10.0
 
@@ -88,6 +89,10 @@ def _default_registry_path() -> Path:
 def _pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
+    if _IS_WINDOWS:
+        # ``os.kill(pid, 0)`` is NOT a liveness probe on Windows: CPython maps
+        # sig 0 onto CTRL_C_EVENT and signals the target's console group.
+        return _windows_pid_alive(pid)
     try:
         os.kill(pid, 0)
         return True
@@ -99,9 +104,41 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 
+def _windows_pid_alive(pid: int) -> bool:
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.GetLastError.restype = ctypes.c_uint
+        SYNCHRONIZE = 0x00100000
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        WAIT_TIMEOUT = 0x00000102
+        ERROR_ACCESS_DENIED = 5
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+        if not handle:
+            # Exists but owned by someone else -> alive; anything else -> gone.
+            return kernel32.GetLastError() == ERROR_ACCESS_DENIED
+        try:
+            return kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _windows_hidden_flags() -> int:
+    return int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if _IS_WINDOWS else 0
+
+
 def _pid_command(pid: int) -> str:
     if pid <= 0:
         return ""
+    if _IS_WINDOWS:
+        return _windows_pid_command(pid)
     # Linux fast path.
     proc_cmdline = Path("/proc") / str(pid) / "cmdline"
     try:
@@ -118,6 +155,35 @@ def _pid_command(pid: int) -> str:
             errors="replace",
             stderr=subprocess.DEVNULL,
             timeout=2,
+        ).strip()
+    except Exception:
+        return ""
+
+
+def _windows_pid_command(pid: int) -> str:
+    """Best-effort command line of ``pid`` on Windows ("" when unknown)."""
+    try:
+        import psutil  # type: ignore
+
+        return " ".join(psutil.Process(int(pid)).cmdline())
+    except Exception:
+        pass
+    try:
+        return subprocess.check_output(
+            [
+                "powershell",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+            ],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            stdin=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=8,
+            creationflags=_windows_hidden_flags(),
         ).strip()
     except Exception:
         return ""
@@ -347,11 +413,31 @@ class HostSupervisor:
         self._stderr_thread.start()
         self._wait_thread.start()
         if not self._hello_event.wait(timeout=10.0):
-            self._terminate_process(proc)
+            self._reject_spawned_proc(proc)
             raise RuntimeError(f"compute host did not send hello; stderr={self._stderr_tail[-5:]}")
-        self._validate_hello()
+        try:
+            self._validate_hello()
+        except Exception:
+            # A rejected child (HERMES_HOME / build_sha mismatch) must not
+            # linger bound to ``self._proc`` — it would keep running, look
+            # like a healthy host to ``is_running()`` and never be reaped.
+            self._reject_spawned_proc(proc)
+            raise
         self._persist_registry()
         logger.info("compute host started pid=%s reason=%s", proc.pid, reason)
+
+    def _reject_spawned_proc(self, proc: subprocess.Popen[str]) -> None:
+        """Terminate a child that failed startup validation and unbind it.
+
+        ``self._proc`` is cleared *before* terminating so ``_wait_for_exit``
+        sees ``self._proc is not proc`` and neither reports a crash nor
+        schedules a respawn of a host we deliberately rejected.
+        """
+        with self._lock:
+            if self._proc is proc:
+                self._proc = None
+        self._terminate_process(proc)
+        self._remove_registry()
 
     def _validate_hello(self) -> None:
         hello = self._hello
@@ -466,6 +552,10 @@ class HostSupervisor:
     def _wait_for_exit(self, proc: subprocess.Popen[str]) -> None:
         code = proc.wait()
         if self._closing:
+            with self._lock:
+                owned = self._proc is proc
+            if owned:
+                self._fail_pending_controls(reason="shutdown", message=f"compute host exited with code {code}")
             return
         with self._lock:
             if self._proc is not proc:
@@ -473,7 +563,27 @@ class HostSupervisor:
             self._proc = None
         self._remove_registry()
         self._fail_pending_turns(reason="crash", message=f"compute host exited with code {code}")
+        self._fail_pending_controls(reason="crash", message=f"compute host exited with code {code}")
         self._maybe_respawn_after_crash()
+
+    def _fail_pending_controls(self, *, reason: str, message: str) -> None:
+        """Wake every ``control(wait=True)`` caller instead of letting it sit
+        out its full timeout on a host that is gone."""
+        with self._lock:
+            pending = list(self._pending_controls.items())
+        for request_id, q in pending:
+            frame = {
+                "type": "control.error",
+                "request_id": request_id,
+                "reason": reason,
+                "message": message,
+            }
+            try:
+                q.put_nowait(frame)
+            except queue.Full:
+                pass
+            except Exception:
+                logger.debug("failed to notify pending control %s", request_id, exc_info=True)
 
     def _fail_pending_turns(self, *, reason: str, message: str) -> None:
         with self._lock:
@@ -531,6 +641,17 @@ class HostSupervisor:
         return is_compute_host_identity(pid)
 
     def _terminate_pid(self, pid: int, *, timeout: float = _SHUTDOWN_TIMEOUT_SECS) -> None:
+        if _IS_WINDOWS:
+            # No SIGKILL on Windows and os.kill(pid, SIGTERM) is a bare
+            # TerminateProcess that strands the host's MCP/worker children.
+            # ``taskkill /T /F`` takes the whole tree down.
+            self._taskkill_tree(pid)
+            deadline = time.monotonic() + min(timeout, 5.0)
+            while time.monotonic() < deadline:
+                if not _pid_alive(pid):
+                    return
+                time.sleep(0.05)
+            return
         try:
             os.kill(pid, signal.SIGTERM)
         except ProcessLookupError:
@@ -544,11 +665,70 @@ class HostSupervisor:
                 return
             time.sleep(0.05)
         try:
-            os.kill(pid, signal.SIGKILL)
+            os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
         except ProcessLookupError:
             return
         except Exception:
             logger.debug("failed to SIGKILL compute host pid=%s", pid, exc_info=True)
+
+    @staticmethod
+    def _taskkill_tree(pid: int) -> None:
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(int(pid)), "/T", "/F"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=_windows_hidden_flags(),
+            )
+        except Exception:
+            logger.debug("taskkill failed for compute host pid=%s", pid, exc_info=True)
+
+    def forward_respond(self, method: str, params: dict) -> bool:
+        """Forward a ``*.respond`` / ``approval.respond`` RPC to the child.
+
+        Interactive prompts (clarify, sudo, secret, terminal/preview read,
+        approval) block inside the compute-host process while the client's
+        answer arrives at the parent.  Returns True only when the frame was
+        written to a live child that currently owns a turn (so it can plausibly
+        own the prompt); False otherwise so the caller falls back to resolving
+        locally.  Never spawns a child and never waits more than ~1s for the
+        supervisor lock.
+        """
+        if not isinstance(method, str) or not method or not isinstance(params, dict):
+            return False
+        if not self._lock.acquire(timeout=1.0):
+            return False
+        try:
+            proc = self._proc
+            if proc is None or self._closing or self._stopped_respawning:
+                return False
+            try:
+                if proc.poll() is not None or proc.stdin is None:
+                    return False
+            except Exception:
+                return False
+            if not self._pending_turns:
+                return False
+            sid = str(params.get("session_id") or "")
+            if sid and not any(pending_sid == sid for pending_sid, _cb in self._pending_turns.values()):
+                return False
+            frame = {
+                "type": "respond",
+                "method": method,
+                "params": dict(params),
+                "request_id": uuid.uuid4().hex,
+            }
+            try:
+                proc.stdin.write(json.dumps(frame, separators=(",", ":"), ensure_ascii=False) + "\n")
+                proc.stdin.flush()
+            except Exception:
+                logger.debug("failed to forward %s to compute host", method, exc_info=True)
+                return False
+            return True
+        finally:
+            self._lock.release()
 
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:
         if proc.poll() is not None:

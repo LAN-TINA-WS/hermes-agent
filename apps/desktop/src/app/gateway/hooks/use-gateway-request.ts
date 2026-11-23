@@ -5,10 +5,32 @@ import { useCallback, useEffect, useRef } from 'react'
 import type { HermesGateway } from '@/hermes'
 import { $gateway, ensureActiveGatewayOpen, isActivePrimary } from '@/store/gateway'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $gatewayState, setConnection } from '@/store/session'
+import { setConnection } from '@/store/session'
+
+async function waitForConnectingToSettle(gateway: HermesGateway): Promise<void> {
+  if ((gateway.connectionState as string) !== 'connecting' || typeof gateway.onState !== 'function') {
+    return
+  }
+
+  await new Promise<void>(resolve => {
+    let settled = false
+    const off = gateway.onState(next => {
+      if (next !== 'connecting' && !settled) {
+        settled = true
+        off()
+        resolve()
+      }
+    })
+
+    if ((gateway.connectionState as string) !== 'connecting' && !settled) {
+      settled = true
+      off()
+      resolve()
+    }
+  })
+}
 
 export function useGatewayRequest() {
-  const gatewayState = useStore($gatewayState)
   // Reactive companion to `gatewayRef`. The ref exists so `requestGateway`
   // keeps a stable identity and always reaches the live socket, but it is only
   // populated by the subscription effect below — i.e. AFTER the first render.
@@ -23,17 +45,11 @@ export function useGatewayRequest() {
     null
   )
 
-  const gatewayStateRef = useRef(gatewayState)
   const reconnectingRef = useRef<Promise<HermesGateway | null> | null>(null)
   // Holds the reauth error from the most recent failed reconnect so
   // requestGateway can surface the gateway's "session expired, sign in again"
   // message instead of the opaque "connection closed" that triggered the retry.
   const reauthErrorRef = useRef<unknown>(null)
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    gatewayStateRef.current = gatewayState
-  }, [gatewayState])
 
   // Track the active gateway (primary or a background profile's socket) so
   // outbound requests and overlay props always target the focused profile.
@@ -46,13 +62,13 @@ export function useGatewayRequest() {
   )
 
   const ensureGatewayOpen = useCallback(async () => {
-    const existing = gatewayRef.current
+    const existing = gatewayRef.current ?? ($gateway.get() as HermesGateway | null)
 
     if (!existing) {
       return null
     }
 
-    if (gatewayStateRef.current === 'open') {
+    if (existing.connectionState === 'open') {
       return existing
     }
 
@@ -70,6 +86,14 @@ export function useGatewayRequest() {
       reauthErrorRef.current = null
 
       try {
+        if ((existing.connectionState as string) === 'connecting') {
+          await waitForConnectingToSettle(existing)
+
+          if ((existing.connectionState as string) === 'open') {
+            return existing
+          }
+        }
+
         // Reconnect to whichever profile the gateway is currently routed to (not
         // always the primary), so a sleep/wake reconnect keeps the user on the
         // profile they were chatting in.
@@ -85,7 +109,11 @@ export function useGatewayRequest() {
         const wsUrl = await resolveGatewayWsUrl(desktop, conn)
         await existing.connect(wsUrl)
 
-        return existing
+        if ((existing.connectionState as string) === 'connecting') {
+          await waitForConnectingToSettle(existing)
+        }
+
+        return (existing.connectionState as string) === 'open' ? existing : null
       } catch (error) {
         if (isGatewayReauthRequired(error)) {
           reauthErrorRef.current = error
@@ -105,7 +133,7 @@ export function useGatewayRequest() {
 
   const requestGateway = useCallback(
     async <T>(method: string, params: Record<string, unknown> = {}, timeoutMs?: number, signal?: AbortSignal) => {
-      const gateway = gatewayRef.current
+      const gateway = gatewayRef.current ?? ($gateway.get() as HermesGateway | null)
 
       if (!gateway) {
         throw new Error('Hermes gateway unavailable')

@@ -9,6 +9,8 @@ import {
   buildPinArgs,
   buildPosixPinArgs,
   cachedScriptPath,
+  closeStreamAndRemove,
+  closeStreamAndRename,
   hasExistingGitCheckout,
   installedAgentInstallScript,
   installRefForStamp,
@@ -67,6 +69,30 @@ test('installedAgentInstallScript resolves the installer in the agent checkout',
   }
 })
 
+test('closeStreamAndRename waits for stream close before renaming on Windows', async () => {
+  const dir = mkTmpHome()
+  const tmpPath = path.join(dir, 'install.tmp')
+  const destPath = path.join(dir, 'install.ps1')
+
+  try {
+    const stream = fs.createWriteStream(tmpPath)
+    stream.write('echo ok\n')
+    await new Promise<void>(resolve => stream.end(() => resolve()))
+    await closeStreamAndRename(stream, tmpPath, destPath)
+    assert.equal(fs.existsSync(tmpPath), false)
+    assert.equal(fs.readFileSync(destPath, 'utf8'), 'echo ok\n')
+
+    const tmp2 = path.join(dir, 'install2.tmp')
+    const stream2 = fs.createWriteStream(tmp2)
+    stream2.write('drop')
+    await new Promise<void>(resolve => stream2.end(() => resolve()))
+    await closeStreamAndRemove(stream2, tmp2)
+    assert.equal(fs.existsSync(tmp2), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('existing checkout detection requires git metadata', () => {
   const home = mkTmpHome()
 
@@ -78,6 +104,30 @@ test('existing checkout detection requires git metadata', () => {
     assert.equal(hasExistingGitCheckout(activeRoot), true)
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('closeStreamAndRename waits for stream close before renaming on Windows', async () => {
+  const dir = mkTmpHome()
+  const tmpPath = path.join(dir, 'install.tmp')
+  const destPath = path.join(dir, 'install.ps1')
+
+  try {
+    const stream = fs.createWriteStream(tmpPath)
+    stream.write('echo ok\n')
+    await new Promise<void>(resolve => stream.end(() => resolve()))
+    await closeStreamAndRename(stream, tmpPath, destPath)
+    assert.equal(fs.existsSync(tmpPath), false)
+    assert.equal(fs.readFileSync(destPath, 'utf8'), 'echo ok\n')
+
+    const tmp2 = path.join(dir, 'install2.tmp')
+    const stream2 = fs.createWriteStream(tmp2)
+    stream2.write('drop')
+    await new Promise<void>(resolve => stream2.end(() => resolve()))
+    await closeStreamAndRemove(stream2, tmp2)
+    assert.equal(fs.existsSync(tmp2), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })
 
@@ -270,5 +320,29 @@ test('resolveInstallScript rethrows when the 404 fallback is unavailable', async
     )
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('closeStreamAndRename waits for stream close before renaming on Windows', async () => {
+  const dir = mkTmpHome()
+  const tmpPath = path.join(dir, 'install.tmp')
+  const destPath = path.join(dir, 'install.ps1')
+
+  try {
+    const stream = fs.createWriteStream(tmpPath)
+    stream.write('echo ok\n')
+    await new Promise<void>(resolve => stream.end(() => resolve()))
+    await closeStreamAndRename(stream, tmpPath, destPath)
+    assert.equal(fs.existsSync(tmpPath), false)
+    assert.equal(fs.readFileSync(destPath, 'utf8'), 'echo ok\n')
+
+    const tmp2 = path.join(dir, 'install2.tmp')
+    const stream2 = fs.createWriteStream(tmp2)
+    stream2.write('drop')
+    await new Promise<void>(resolve => stream2.end(() => resolve()))
+    await closeStreamAndRemove(stream2, tmp2)
+    assert.equal(fs.existsSync(tmp2), false)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
   }
 })

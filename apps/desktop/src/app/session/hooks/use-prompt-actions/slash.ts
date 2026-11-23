@@ -124,7 +124,7 @@ interface SlashCommandDeps {
     text: string,
     storedSessionId?: string | null
   ) => void
-  branchCurrentSession: () => Promise<boolean>
+  branchCurrentSession: (messageId?: string, targetRuntimeId?: string | null) => Promise<boolean>
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
   createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
@@ -136,6 +136,7 @@ interface SlashCommandDeps {
     options?: { onProgress?: (state: string) => void; sessionId?: string }
   ) => Promise<{ ok: boolean; error?: string }>
   openMemoryGraph: () => void
+  openNewSessionTile?: (options?: { cwd?: null | string; listed?: boolean }) => Promise<void>
   refreshSessions: () => Promise<void>
   requestGateway: GatewayRequest
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
@@ -163,6 +164,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
     handleSkinCommand,
     handoffSession,
     openMemoryGraph,
+    openNewSessionTile,
     refreshSessions,
     requestGateway,
     resumeStoredSession,
@@ -472,11 +474,17 @@ export function useSlashCommand(deps: SlashCommandDeps) {
       // registry row in desktop-slash-commands.ts plus an entry here — never a
       // new branch in a dispatch ladder.
       const actionHandlers: Record<DesktopActionId, (ctx: SlashActionCtx) => Promise<void>> = {
-        new: async () => {
+        new: async ctx => {
+          if (ctx.sessionHint && ctx.sessionHint !== activeSessionIdRef.current && openNewSessionTile) {
+            await openNewSessionTile({ cwd: $sessionStates.get()[ctx.sessionHint]?.cwd ?? null, listed: false })
+
+            return
+          }
+
           startFreshSessionDraft()
         },
-        branch: async () => {
-          await branchCurrentSession()
+        branch: async ctx => {
+          await branchCurrentSession(undefined, ctx.sessionHint)
         },
         // /compress (alias /compact) runs the gateway's dedicated
         // session.compress RPC — the TUI's path

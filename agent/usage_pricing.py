@@ -511,16 +511,72 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         pricing_version="deepseek-pricing-2026-07",
     ),
     # Google Gemini
+    # Gemini 4 family (introductory pricing; Vertex AI & Google AI Studio)
+    (
+        "google",
+        "gemini-4-argon",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("2.00"),
+        output_cost_per_million=Decimal("10.00"),
+        cache_read_cost_per_million=Decimal("0.10"),
+        source="official_docs_snapshot",
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="google-pricing-2026-11",
+    ),
+    (
+        "google",
+        "gemini-4-carbon",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("2.00"),
+        output_cost_per_million=Decimal("10.00"),
+        cache_read_cost_per_million=Decimal("0.10"),
+        source="official_docs_snapshot",
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="google-pricing-2026-11",
+    ),
+    (
+        "google",
+        "gemini-4-hydrogen",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("2.00"),
+        output_cost_per_million=Decimal("10.00"),
+        cache_read_cost_per_million=Decimal("0.10"),
+        source="official_docs_snapshot",
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="google-pricing-2026-11",
+    ),
+    (
+        "google",
+        "gemini-4-neon",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("2.00"),
+        output_cost_per_million=Decimal("10.00"),
+        cache_read_cost_per_million=Decimal("0.10"),
+        source="official_docs_snapshot",
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="google-pricing-2026-11",
+    ),
+    (
+        "google",
+        "gemini-3.8-flash",
+    ): PricingEntry(
+        input_cost_per_million=Decimal("0.75"),
+        output_cost_per_million=Decimal("3.75"),
+        cache_read_cost_per_million=Decimal("0.075"),
+        source="official_docs_snapshot",
+        source_url="https://ai.google.dev/gemini-api/docs/pricing",
+        pricing_version="google-pricing-2026-11",
+    ),
     (
         "google",
         "gemini-3.6-flash",
     ): PricingEntry(
-        input_cost_per_million=Decimal("1.50"),
-        output_cost_per_million=Decimal("7.50"),
-        cache_read_cost_per_million=Decimal("0.15"),
+        input_cost_per_million=Decimal("0.75"),
+        output_cost_per_million=Decimal("3.75"),
+        cache_read_cost_per_million=Decimal("0.075"),
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
-        pricing_version="google-pricing-2026-07-28",
+        pricing_version="google-pricing-2026-11",
     ),
     (
         "google",
@@ -1023,8 +1079,13 @@ def resolve_billing_route(
     # provider name/host onto it. Strip the "google/" vendor prefix the
     # Vertex OpenAI-compat endpoint requires so the pricing key matches.
     if (
-        provider_name in {"google", "gemini", "vertex", "google-gemini", "google-ai-studio", "google-vertex", "vertex-ai"}
+        provider_name in {
+            "google", "gemini", "vertex", "custom:vertex",
+            "google-gemini", "google-ai-studio", "google-vertex",
+            "vertex-ai", "gcp-vertex", "vertexai",
+        }
         or base_url_host_matches(base_url or "", "aiplatform.googleapis.com")
+        or ".rep.googleapis.com" in (base_url or "").lower()
         or base_url_host_matches(base_url or "", "generativelanguage.googleapis.com")
     ):
         return BillingRoute(provider="google", model=model.split("/")[-1], base_url=base_url or "", billing_mode="official_docs_snapshot")
@@ -1190,7 +1251,7 @@ def get_pricing_entry(
         )
     if route.provider == "openrouter":
         return _openrouter_pricing_entry(route)
-    if route.base_url:
+    if route.base_url and route.provider != "google":
         entry = _pricing_entry_from_metadata(
             fetch_endpoint_model_metadata(route.base_url, api_key=api_key or ""),
             route.model,

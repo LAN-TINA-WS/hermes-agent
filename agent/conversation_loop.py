@@ -81,8 +81,10 @@ from agent.prompt_caching import (
 )
 from agent.retry_utils import (
     adaptive_rate_limit_backoff,
+    is_vertex_rate_limit_error,
     is_zai_coding_overload_error,
     jittered_backoff,
+    vertex_dsq_429_retry_ceiling,
     zai_coding_overload_retry_ceiling,
 )
 from agent.trajectory import has_incomplete_scratchpad
@@ -93,6 +95,44 @@ from tools.skill_provenance import set_current_write_origin
 from utils import base_url_host_matches, env_var_enabled
 
 logger = logging.getLogger(__name__)
+
+
+def _update_last_completed_turn_metrics(
+    agent: Any,
+    *,
+    prompt_tokens: int,
+    cache_read_tokens: int,
+    cache_write_tokens: int,
+    turn_output_tokens: int,
+    turn_api_duration_s: float,
+    turn_api_calls: int,
+) -> None:
+    """Persist the latest turn's cache-hit and API-throughput telemetry on ``agent``.
+
+    Unlike ``agent._last_turn_usage`` (which is intentionally reset to ``None`` at
+    turn start for context-engine hooks), this snapshot survives across turn starts
+    and failed/rate-limited attempts so the UI keeps displaying the previous
+    completed turn's cache hit rate (including explicit ``0%`` misses) and TPS.
+    """
+    prev = getattr(agent, "_last_completed_turn_metrics", None)
+    metrics: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {}
+    if prompt_tokens > 0:
+        safe_cache_read = max(0, int(cache_read_tokens))
+        metrics["prompt_tokens"] = int(prompt_tokens)
+        metrics["cache_read_tokens"] = safe_cache_read
+        metrics["cache_write_tokens"] = max(0, int(cache_write_tokens))
+        metrics["cache_hit_percent"] = max(
+            0,
+            min(100, round(safe_cache_read / prompt_tokens * 100)),
+        )
+    if turn_output_tokens > 0 and turn_api_duration_s > 0:
+        duration_clamped = max(0.01, float(turn_api_duration_s))
+        metrics["output_tokens"] = int(turn_output_tokens)
+        metrics["latency_s"] = round(float(turn_api_duration_s), 2)
+        metrics["tps"] = round(turn_output_tokens / duration_clamped, 1)
+        metrics["api_calls"] = max(1, int(turn_api_calls))
+    if metrics:
+        agent._last_completed_turn_metrics = metrics
 
 # Stable prefix of the local interrupt status string emitted when a turn is
 # cancelled while waiting on the provider. Surfaces (ACP, TUI) match on this
@@ -717,6 +757,89 @@ def _get_continuation_prompt(is_partial_stub: bool, dropped_tools: Optional[List
         )
 
 
+_MAX_LENGTH_CONTINUATIONS = 16
+
+
+def _agent_has_pending_fallback(agent: Any) -> bool:
+    """Safely inspect whether the agent can switch to a fallback backend."""
+    fn = getattr(agent, "_has_pending_fallback", None)
+    if callable(fn):
+        return bool(fn())
+    chain = getattr(agent, "_fallback_chain", None) or []
+    index = getattr(agent, "_fallback_index", 0)
+    return index < len(chain)
+
+
+def _next_retry_max_output_tokens(
+    agent: Any, api_kwargs: Any, retry_attempt: int
+) -> Optional[int]:
+    """Compute the ephemeral output cap on length/truncation retries.
+
+    Preserves higher provider defaults (including native Gemini's 65,536
+    floor injected inside GeminiNativeClient), avoids forcing an 8,192 cap
+    when the request omitted max_tokens altogether, and lifts the legacy
+    32,768 retry ceiling up to the model's full capacity.
+    """
+    requested_cap = agent._requested_output_cap_from_api_kwargs(api_kwargs)
+    user_cap = getattr(agent, "max_tokens", None)
+    if isinstance(user_cap, bool) or not isinstance(user_cap, int) or user_cap <= 0:
+        user_cap = None
+
+    is_gemini_native = False
+    gemini_floor = 65536
+    try:
+        from agent.gemini_native_adapter import (
+            GEMINI_DEFAULT_MAX_OUTPUT_TOKENS,
+            is_native_gemini_base_url,
+        )
+        gemini_floor = GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
+        if is_native_gemini_base_url(getattr(agent, "base_url", "") or ""):
+            is_gemini_native = True
+            if requested_cap is None:
+                requested_cap = gemini_floor
+    except Exception:
+        pass
+
+    if user_cap is None and requested_cap is None:
+        return None
+
+    model_max_out: Optional[int] = None
+    try:
+        from agent.models_dev import get_model_capabilities
+        caps = get_model_capabilities(
+            getattr(agent, "provider", "") or "",
+            getattr(agent, "model", "") or "",
+        )
+        raw_out = getattr(caps, "max_output_tokens", None) if caps else None
+        if isinstance(raw_out, int) and not isinstance(raw_out, bool) and raw_out > 0:
+            model_max_out = raw_out
+    except Exception:
+        pass
+
+    boost_base = user_cap if user_cap is not None else 4096
+    boost = boost_base * (2 ** max(int(retry_attempt), 1))
+    if is_gemini_native:
+        # Synchronous Gemini :generateContent / :streamGenerateContent hard-caps
+        # maxOutputTokens at 65,536 (or the model's lower published cap such as
+        # 32,768 on AI Studio). Never double past that cap into HTTP 400.
+        ceiling = min(model_max_out, gemini_floor) if model_max_out else gemini_floor
+        if requested_cap is not None:
+            boost = max(boost, requested_cap)
+        next_cap = min(max(boost, min(gemini_floor, ceiling)), ceiling)
+    else:
+        ceiling = max(131072, requested_cap or 0, model_max_out or 0)
+        if requested_cap is not None:
+            boost = max(boost, requested_cap)
+            if user_cap is None and (retry_attempt >= 2 or requested_cap < gemini_floor):
+                boost = max(boost, requested_cap * 2)
+        next_cap = min(boost, ceiling)
+
+    ctx_len = getattr(getattr(agent, "context_compressor", None), "context_length", None)
+    if isinstance(ctx_len, int) and not isinstance(ctx_len, bool) and ctx_len > 1:
+        next_cap = min(next_cap, ctx_len - 1)
+    return next_cap
+
+
 # Continuation nudge for Codex/Responses turns that came back with only
 # internal reasoning (no visible content, no tool calls).  When the interim
 # assistant message also carries no encrypted reasoning items and no
@@ -863,6 +986,8 @@ def _content_policy_blocked_result(
     *,
     final_response: str,
     error_detail: str,
+    partial_output: str = "",
+    refusal_reason: str = "",
 ) -> Dict[str, Any]:
     """Build the terminal turn result for a content-policy block.
 
@@ -872,7 +997,7 @@ def _content_policy_blocked_result(
     turn carrying the user-facing message and a ``content_policy_blocked:``
     prefixed error — so they funnel through this one builder.
     """
-    return {
+    out: Dict[str, Any] = {
         "final_response": final_response,
         "messages": messages,
         "api_calls": api_call_count,
@@ -880,6 +1005,12 @@ def _content_policy_blocked_result(
         "failed": True,
         "error": f"content_policy_blocked: {error_detail}",
     }
+    if partial_output:
+        out["partial_output"] = partial_output
+        out["partial"] = True
+    if refusal_reason:
+        out["refusal_reason"] = refusal_reason
+    return out
 
 
 def _compression_deferred_result(
@@ -991,6 +1122,43 @@ def _sync_failover_system_message(agent, api_messages, active_system_prompt):
         if not _rewrite_system_content_blocks(api_messages[0], effective):
             api_messages[0]["content"] = effective
     return sp
+
+
+_PROVIDER_SCOPED_RETRY_LATCHES = (
+    "codex_auth_retry_attempted",
+    "anthropic_auth_retry_attempted",
+    "nous_auth_retry_attempted",
+    "nous_paid_entitlement_refresh_attempted",
+    "copilot_auth_retry_attempted",
+    "copilot_stale_cred_retry_attempted",
+    "vertex_auth_retry_attempted",
+    "thinking_sig_retry_attempted",
+    "invalid_encrypted_content_retry_attempted",
+    "image_shrink_retry_attempted",
+    "multimodal_tool_content_retry_attempted",
+    "oauth_1m_beta_retry_attempted",
+    "llama_cpp_grammar_retry_attempted",
+    "primary_recovery_attempted",
+    "has_retried_429",
+)
+
+
+def _reset_retry_state_for_fallback(retry_state, agent) -> int:
+    """Clear provider-scoped one-shot recovery latches after fallback activation.
+
+    When failing over from a primary provider to a fallback provider, latches
+    tripped by the primary (thinking-signature strip, image shrink, OAuth
+    refresh, multimodal tool strip, 1M beta fallback, bumped ``max_retries``,
+    or ``_vision_supported = False``) must not poison the fresh fallback
+    provider. Returns the baseline ``agent.max_retries`` for the caller to
+    restore its local ``max_retries``.
+    """
+    if retry_state is not None:
+        for attr in _PROVIDER_SCOPED_RETRY_LATCHES:
+            if hasattr(retry_state, attr):
+                setattr(retry_state, attr, False)
+    agent._vision_supported = True
+    return agent.max_retries
 
 
 def _ensure_cached_system_prompt_static(agent, system_message=None) -> None:
@@ -1397,6 +1565,12 @@ def run_conversation(
     # (early failure / interrupt) so the hook receives None rather than a
     # stale prior turn's usage.
     agent._last_turn_usage = None
+    # Per-turn API output/duration accumulators (excludes local tool execution
+    # wall time) used to compute the turn's effective TPS for the UI statusbar
+    # and context-usage popover without clearing the prior turn's snapshot.
+    _turn_api_output_tokens = 0
+    _turn_api_duration_s = 0.0
+    _turn_api_calls = 0
 
     # Optional opt-in runtime: if api_mode == codex_app_server, hand the
     # turn to the codex app-server subprocess (terminal/file ops/patching
@@ -1500,6 +1674,10 @@ def run_conversation(
             _injected = False
             for _si in range(len(messages) - 1, -1, -1):
                 _sm = messages[_si]
+                if isinstance(_sm, dict) and _sm.get("role") == "user":
+                    # Stop at the current turn's user message so /steer never
+                    # mutates an earlier turn's tool result and busts prefix cache.
+                    break
                 if isinstance(_sm, dict) and _sm.get("role") == "tool":
                     from agent.prompt_builder import format_steer_marker
                     marker = format_steer_marker(_pre_api_steer)
@@ -1583,6 +1761,14 @@ def run_conversation(
                 repaired_seq,
                 agent.session_id or "-",
             )
+            # Repairing consecutive user messages compacts `messages` in place;
+            # re-anchor current_turn_user_idx so live context injection doesn't
+            # index out of bounds on the shortened list.
+            for _re_idx in range(len(messages) - 1, -1, -1):
+                if messages[_re_idx].get("role") == "user":
+                    current_turn_user_idx = _re_idx
+                    agent._persist_user_message_idx = _re_idx
+                    break
 
         api_messages = []
         for idx, msg in enumerate(messages):
@@ -2053,6 +2239,7 @@ def run_conversation(
                 # counters from the pre-compaction history.
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0
+                agent._malformed_tool_retries = 0
                 agent._last_content_with_tools = None
                 agent._last_content_tools_all_housekeeping = False
                 agent._mute_post_response = False
@@ -2068,6 +2255,10 @@ def run_conversation(
                 conversation_history = conversation_history_after_compression(
                     agent, messages, conversation_history
                 )
+                current_turn_user_idx = reanchor_current_turn_user_idx(
+                    messages, user_message
+                )
+                agent._persist_user_message_idx = current_turn_user_idx
                 api_call_count -= 1
                 agent._api_call_count = api_call_count
                 agent.iteration_budget.refund()
@@ -2165,7 +2356,7 @@ def run_conversation(
                                 agent, api_messages, active_system_prompt)
                             retry_count = 0
                             compression_attempts = 0
-                            _retry.primary_recovery_attempted = False
+                            max_retries = _reset_retry_state_for_fallback(_retry, agent)
                             continue
                         # No fallback available — surface buffered context
                         # so user sees the rate-limit message that led here.
@@ -2600,14 +2791,14 @@ def run_conversation(
                     # Eager fallback: empty/malformed responses are a common
                     # rate-limit symptom.  Switch to fallback immediately
                     # rather than retrying with extended backoff.
-                    if agent._fallback_index < len(agent._fallback_chain):
+                    if _agent_has_pending_fallback(agent):
                         agent._buffer_status("⚠️ Empty/malformed response — switching to fallback...")
                     if agent._try_activate_fallback():
                         active_system_prompt = _sync_failover_system_message(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
                         compression_attempts = 0
-                        _retry.primary_recovery_attempted = False
+                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
                         continue
 
                     # Check for error field in response (some providers include this)
@@ -2680,7 +2871,7 @@ def run_conversation(
                                 agent, api_messages, active_system_prompt)
                             retry_count = 0
                             compression_attempts = 0
-                            _retry.primary_recovery_attempted = False
+                            max_retries = _reset_retry_state_for_fallback(_retry, agent)
                             continue
                         # Terminal — flush buffered retry trace so user sees what happened.
                         agent._flush_status_buffer()
@@ -2809,7 +3000,103 @@ def run_conversation(
                 # refusal. Surface it clearly and stop. Mirrors the
                 # exception-based ``content_policy_blocked`` recovery: try a
                 # configured fallback once, otherwise return the refusal.
+                _early_usage_recorded = False
+
+                def _record_early_response_usage() -> None:
+                    nonlocal _early_usage_recorded, _turn_api_output_tokens, _turn_api_duration_s, _turn_api_calls
+                    if _early_usage_recorded or not (hasattr(response, "usage") and response.usage):
+                        return
+                    _early_usage = normalize_usage(
+                        response.usage,
+                        provider=agent.provider,
+                        api_mode=agent.api_mode,
+                    )
+                    _ep = _early_usage.prompt_tokens
+                    _ec = _early_usage.output_tokens
+                    _et = _early_usage.total_tokens
+                    if not (_ep > 0 or _ec > 0 or _et > 0):
+                        return
+                    _early_usage_recorded = True
+                    _early_dict = {
+                        "prompt_tokens": _ep,
+                        "completion_tokens": _ec,
+                        "total_tokens": _et,
+                        "input_tokens": _early_usage.input_tokens,
+                        "output_tokens": _early_usage.output_tokens,
+                        "cache_read_tokens": _early_usage.cache_read_tokens,
+                        "cache_write_tokens": _early_usage.cache_write_tokens,
+                        "reasoning_tokens": _early_usage.reasoning_tokens,
+                    }
+                    if _ep > 0:
+                        agent.context_compressor.update_from_response(_early_dict)
+                    agent._last_turn_usage = dict(_early_dict)
+                    _early_duration = max(0.0, float(api_duration or 0.0))
+                    if _ec > 0 and _early_duration > 0:
+                        _turn_api_output_tokens += _ec
+                        _turn_api_duration_s += _early_duration
+                    _turn_api_calls += 1
+                    _update_last_completed_turn_metrics(
+                        agent,
+                        prompt_tokens=_ep,
+                        cache_read_tokens=_early_usage.cache_read_tokens,
+                        cache_write_tokens=_early_usage.cache_write_tokens,
+                        turn_output_tokens=_turn_api_output_tokens,
+                        turn_api_duration_s=_turn_api_duration_s,
+                        turn_api_calls=_turn_api_calls,
+                    )
+                    agent.session_prompt_tokens += _ep
+                    agent.session_completion_tokens += _ec
+                    agent.session_total_tokens += _et
+                    agent.session_api_calls += 1
+                    agent.session_input_tokens += _early_usage.input_tokens
+                    agent.session_output_tokens += _early_usage.output_tokens
+                    agent.session_cache_read_tokens += _early_usage.cache_read_tokens
+                    agent.session_cache_write_tokens += _early_usage.cache_write_tokens
+                    agent.session_reasoning_tokens += _early_usage.reasoning_tokens
+                    _early_cost = estimate_usage_cost(
+                        agent.model,
+                        _early_usage,
+                        provider=agent.provider,
+                        base_url=agent.base_url,
+                        api_key=getattr(agent, "api_key", ""),
+                    )
+                    if _early_cost.amount_usd is not None:
+                        agent.session_estimated_cost_usd += float(_early_cost.amount_usd)
+                    agent.session_cost_status = _early_cost.status
+                    agent.session_cost_source = _early_cost.source
+                    if agent._session_db and agent.session_id:
+                        try:
+                            if not agent._session_db_created:
+                                agent._ensure_db_session()
+                            agent._session_db.queue_token_counts(
+                                agent.session_id,
+                                input_tokens=_early_usage.input_tokens,
+                                output_tokens=_early_usage.output_tokens,
+                                cache_read_tokens=_early_usage.cache_read_tokens,
+                                cache_write_tokens=_early_usage.cache_write_tokens,
+                                reasoning_tokens=_early_usage.reasoning_tokens,
+                                estimated_cost_usd=(
+                                    float(_early_cost.amount_usd)
+                                    if _early_cost.amount_usd is not None
+                                    else None
+                                ),
+                                cost_status=_early_cost.status,
+                                cost_source=_early_cost.source,
+                                billing_provider=agent.provider,
+                                billing_base_url=agent.base_url,
+                                billing_mode="subscription_included"
+                                if _early_cost.status == "included" else None,
+                                model=agent.model,
+                                api_call_count=1,
+                            )
+                        except Exception as _early_db_exc:
+                            logger.debug(
+                                "Early token persistence failed (session=%s, tokens=%d): %s",
+                                agent.session_id, _et, _early_db_exc,
+                            )
+
                 if finish_reason == "content_filter":
+                    _record_early_response_usage()
                     _refusal_transport = agent._get_transport()
                     if agent.api_mode == "anthropic_messages":
                         _refusal_result = _refusal_transport.normalize_response(
@@ -2817,7 +3104,23 @@ def run_conversation(
                         )
                     else:
                         _refusal_result = _refusal_transport.normalize_response(response)
-                    _refusal_text = (getattr(_refusal_result, "content", None) or "").strip()
+                    _refusal_pdata = getattr(_refusal_result, "provider_data", None)
+                    _provider_refusal = (
+                        str(_refusal_pdata.get("refusal") or "").strip()
+                        if isinstance(_refusal_pdata, dict)
+                        else ""
+                    )
+                    _content_refusal = (getattr(_refusal_result, "content", None) or "").strip()
+                    if _provider_refusal:
+                        if _content_refusal and _content_refusal != _provider_refusal:
+                            _refusal_text = (
+                                f"{_provider_refusal}\n\n"
+                                f"Partial output before filter: {_content_refusal}"
+                            )
+                        else:
+                            _refusal_text = _provider_refusal
+                    else:
+                        _refusal_text = _content_refusal
                     # Some refusals carry the explanation only in the reasoning
                     # channel; fall back to it so the user sees *something*.
                     if not _refusal_text:
@@ -2857,7 +3160,7 @@ def run_conversation(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
                         compression_attempts = 0
-                        _retry.primary_recovery_attempted = False
+                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
                         continue
 
                     agent._flush_status_buffer()
@@ -2888,16 +3191,47 @@ def run_conversation(
                         f"{_CONTENT_POLICY_RECOVERY_HINT}"
                     )
 
+                    _has_partial_prose = bool(
+                        _content_refusal
+                        and _content_refusal != _provider_refusal
+                    )
+                    _concise_refusal_reason = (
+                        _provider_refusal
+                        or (_refusal_text if not _has_partial_prose else "")
+                        or "model declined to respond (content_filter)"
+                    )
+                    # When substantive partial prose already streamed before a
+                    # mid-stream content_filter cutoff, persist it as an assistant
+                    # row (finish_reason="content_filter") so the streamed content
+                    # is not lost and does not leave a dangling user tail in DB.
+                    if _has_partial_prose and len(_content_refusal) >= 20:
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": _content_refusal,
+                                "finish_reason": "content_filter",
+                            }
+                        )
+
                     agent._cleanup_task_resources(effective_task_id)
                     agent._persist_session(messages, conversation_history)
                     return _content_policy_blocked_result(
                         messages,
                         api_call_count,
                         final_response=_refusal_response,
-                        error_detail=_refusal_text or "model declined (content_filter)",
+                        error_detail=_concise_refusal_reason,
+                        partial_output=_content_refusal if (_has_partial_prose and len(_content_refusal) >= 20) else "",
+                        refusal_reason=(
+                            "⚠️ The model stopped mid-response (safety filter).\n"
+                            f"{_concise_refusal_reason}\n\n"
+                            f"{_CONTENT_POLICY_RECOVERY_HINT}"
+                            if _has_partial_prose and len(_content_refusal) >= 20
+                            else _refusal_response
+                        ),
                     )
 
                 if finish_reason == "length":
+                    _record_early_response_usage()
                     if getattr(response, "id", "") == PARTIAL_STREAM_STUB_ID:
                         agent._vprint(
                             f"{agent.log_prefix}⚠️  Stream interrupted by network error "
@@ -2950,12 +3284,39 @@ def run_conversation(
                             re.IGNORECASE,
                         )
                     )
+                    _trunc_reasoning_tokens = getattr(
+                        getattr(getattr(response, "usage", None), "completion_tokens_details", None),
+                        "reasoning_tokens",
+                        0,
+                    ) or 0
+                    _has_structured_reasoning = bool(
+                        getattr(_trunc_msg, "reasoning", None)
+                        or getattr(_trunc_msg, "reasoning_content", None)
+                        or _trunc_reasoning_tokens > 0
+                    )
+                    _no_visible_trunc_text = not (_trunc_content or "").strip()
+                    # Mid-stream drops (PARTIAL_STREAM_STUB_ID / dropped tool
+                    # calls / content-filter termination) synthesize
+                    # finish_reason="length" so continuation or fallback runs.
+                    # They are NOT thinking-budget exhaustion — treating them as
+                    # such aborts immediately without retry/fallback.
+                    _is_partial_stream_drop = (
+                        getattr(response, "id", "") == PARTIAL_STREAM_STUB_ID
+                        or bool(getattr(response, "_dropped_tool_names", None))
+                        or bool(getattr(response, "_content_filter_terminated", False))
+                    )
                     _thinking_exhausted = (
                         not _trunc_has_tool_calls
-                        and _has_think_tags
+                        and not _is_partial_stream_drop
                         and (
-                            (_trunc_content is not None and not agent._has_content_after_think_block(_trunc_content))
-                            or _trunc_content is None
+                            (
+                                _has_think_tags
+                                and (
+                                    (_trunc_content is not None and not agent._has_content_after_think_block(_trunc_content))
+                                    or _trunc_content is None
+                                )
+                            )
+                            or (_has_structured_reasoning and _no_visible_trunc_text)
                         )
                     )
 
@@ -2981,6 +3342,7 @@ def run_conversation(
                             "→ Lower reasoning effort: `/thinkon low` or `/thinkon minimal`\n"
                             "→ Or switch to a larger/non-reasoning model with `/model`"
                         )
+                        close_interrupted_tool_sequence(messages, _exhaust_response)
                         agent._cleanup_task_resources(effective_task_id)
                         agent._persist_session(messages, conversation_history)
                         return {
@@ -3011,7 +3373,7 @@ def run_conversation(
                         )
                         if (
                             _cf_terminated
-                            and agent._fallback_index < len(agent._fallback_chain)
+                            and _agent_has_pending_fallback(agent)
                         ):
                             agent._vprint(
                                 f"{agent.log_prefix}🛡️  Content filter terminated "
@@ -3033,7 +3395,7 @@ def run_conversation(
                                 truncated_response_parts = []
                                 retry_count = 0
                                 compression_attempts = 0
-                                _retry.primary_recovery_attempted = False
+                                max_retries = _reset_retry_state_for_fallback(_retry, agent)
                                 _retry.restart_with_rebuilt_messages = True
                                 break
                             # No fallback available — fall through to normal
@@ -3068,7 +3430,7 @@ def run_conversation(
                                 if assistant_message.content:
                                     truncated_response_parts.append(assistant_message.content)
 
-                            if length_continue_retries < 4:
+                            if length_continue_retries < _MAX_LENGTH_CONTINUATIONS:
                                 _is_partial_stream_stub = (
                                     getattr(response, "id", "") == PARTIAL_STREAM_STUB_ID
                                 )
@@ -3082,18 +3444,18 @@ def run_conversation(
                                         f"{agent.log_prefix}↻ Stream interrupted mid "
                                         f"tool-call ({_tool_list}) — requesting "
                                         f"chunked retry "
-                                        f"({length_continue_retries}/4)..."
+                                        f"({length_continue_retries}/{_MAX_LENGTH_CONTINUATIONS})..."
                                     )
                                 elif _is_partial_stream_stub:
                                     agent._vprint(
                                         f"{agent.log_prefix}↻ Stream interrupted — "
                                         f"requesting continuation "
-                                        f"({length_continue_retries}/4)..."
+                                        f"({length_continue_retries}/{_MAX_LENGTH_CONTINUATIONS})..."
                                     )
                                 else:
                                     agent._vprint(
                                         f"{agent.log_prefix}↻ Requesting continuation "
-                                        f"({length_continue_retries}/4)..."
+                                        f"({length_continue_retries}/{_MAX_LENGTH_CONTINUATIONS})..."
                                     )
 
                                 _continue_content = _get_continuation_prompt(
@@ -3117,7 +3479,7 @@ def run_conversation(
                                 "api_calls": api_call_count,
                                 "completed": False,
                                 "partial": True,
-                                "error": "Response remained truncated after 4 continuation attempts",
+                                "error": f"Response remained truncated after {_MAX_LENGTH_CONTINUATIONS} continuation attempts",
                             }
 
                     if agent.api_mode in {"chat_completions", "bedrock_converse", "anthropic_messages"}:
@@ -3142,18 +3504,12 @@ def run_conversation(
                                         f"retrying API call "
                                         f"({truncated_tool_call_retries}/4)..."
                                     )
-                                # Boost max_tokens on each retry so the model has
-                                # more room to complete the tool-call JSON. A
-                                # network stall doesn't need a bigger budget, but
-                                # a genuine output-cap truncation does, and the
-                                # boost is harmless for the stall case.
-                                _tc_boost_base = agent.max_tokens if agent.max_tokens else 4096
-                                _tc_boost = _tc_boost_base * (2 ** truncated_tool_call_retries)
-                                _tc_requested_cap = agent._requested_output_cap_from_api_kwargs(api_kwargs)
-                                if _tc_requested_cap is not None:
-                                    _tc_boost = max(_tc_boost, _tc_requested_cap)
-                                _tc_boost_cap = max(32768, _tc_requested_cap or 0)
-                                agent._ephemeral_max_output_tokens = min(_tc_boost, _tc_boost_cap)
+                                # Boost max_tokens on retry so the model has
+                                # full room to complete the tool-call JSON
+                                # without downshifting high/unlimited budgets.
+                                agent._ephemeral_max_output_tokens = _next_retry_max_output_tokens(
+                                    agent, api_kwargs, truncated_tool_call_retries
+                                )
                                 # Don't append the broken response to messages;
                                 # just re-run the same API call from the current
                                 # message state, giving the model another chance.
@@ -3196,7 +3552,7 @@ def run_conversation(
                         rolled_back_messages = agent._get_messages_up_to_last_assistant(messages)
 
                         agent._cleanup_task_resources(effective_task_id)
-                        agent._persist_session(messages, conversation_history)
+                        agent._persist_session(rolled_back_messages, conversation_history)
 
                         return {
                             "final_response": "Response truncated due to output length limit",
@@ -3221,7 +3577,7 @@ def run_conversation(
                         }
                 
                 # Track actual token usage from response for context management
-                if hasattr(response, 'usage') and response.usage:
+                if not _early_usage_recorded and hasattr(response, 'usage') and response.usage:
                     canonical_usage = normalize_usage(
                         response.usage,
                         provider=agent.provider,
@@ -3291,6 +3647,20 @@ def run_conversation(
                     # of interest is the cost/size of the latest assembled
                     # request, so we keep the most recent call's usage.
                     agent._last_turn_usage = dict(usage_dict)
+                    _call_duration = max(0.0, float(api_duration or 0.0))
+                    if completion_tokens > 0 and _call_duration > 0:
+                        _turn_api_output_tokens += completion_tokens
+                        _turn_api_duration_s += _call_duration
+                    _turn_api_calls += 1
+                    _update_last_completed_turn_metrics(
+                        agent,
+                        prompt_tokens=prompt_tokens,
+                        cache_read_tokens=canonical_usage.cache_read_tokens,
+                        cache_write_tokens=canonical_usage.cache_write_tokens,
+                        turn_output_tokens=_turn_api_output_tokens,
+                        turn_api_duration_s=_turn_api_duration_s,
+                        turn_api_calls=_turn_api_calls,
+                    )
                 elif getattr(
                     agent.context_compressor,
                     "awaiting_real_usage_after_compression",
@@ -3303,7 +3673,7 @@ def run_conversation(
                     # does not remain latched indefinitely.
                     agent.context_compressor.update_from_response({})
 
-                if hasattr(response, 'usage') and response.usage:
+                if not _early_usage_recorded and hasattr(response, 'usage') and response.usage:
                     # Cache discovered context length after successful call.
                     # Only persist limits confirmed by the provider (parsed
                     # from the error message), not guessed probe tiers.
@@ -3963,12 +4333,12 @@ def run_conversation(
                         continue
                 if (
                     agent.api_mode == "chat_completions"
-                    and agent.provider == "vertex"
+                    and agent.provider in {"vertex", "custom:vertex"}
                     and status_code == 401
                     and not _retry.vertex_auth_retry_attempted
                 ):
                     _retry.vertex_auth_retry_attempted = True
-                    if agent._try_refresh_vertex_client_credentials():
+                    if agent._try_refresh_vertex_client_credentials(force=True):
                         agent._buffer_vprint("🔐 Vertex AI token refreshed after 401. Retrying request...")
                         continue
                 if (
@@ -4085,17 +4455,21 @@ def run_conversation(
                     _retry.thinking_sig_retry_attempted = True
                     _api_stripped = 0
                     for _m in api_messages:
-                        if isinstance(_m, dict) and "reasoning_details" in _m:
+                        if isinstance(_m, dict) and (
+                            "reasoning_details" in _m
+                            or "anthropic_content_blocks" in _m
+                        ):
                             _m.pop("reasoning_details", None)
+                            _m.pop("anthropic_content_blocks", None)
                             _api_stripped += 1
                     agent._vprint(
                         f"{agent.log_prefix}⚠️  Thinking block signature invalid, "
-                        f"stripped reasoning_details from api_messages for retry...",
+                        f"stripped reasoning_details/anthropic_content_blocks from api_messages for retry...",
                         force=True,
                     )
                     logger.warning(
                         "%sThinking block signature recovery: stripped "
-                        "reasoning_details from %d api_messages "
+                        "reasoning_details/anthropic_content_blocks from %d api_messages "
                         "(canonical messages unchanged)",
                         agent.log_prefix, _api_stripped,
                     )
@@ -4444,11 +4818,15 @@ def run_conversation(
                 )
                 if _is_zai_coding_overload:
                     max_retries = max(max_retries, zai_coding_overload_retry_ceiling())
+                elif is_rate_limited and is_vertex_rate_limit_error(
+                    base_url=str(_base), provider=_provider, error=api_error
+                ):
+                    max_retries = max(max_retries, vertex_dsq_429_retry_ceiling())
                 _should_fallback = (
                     is_rate_limited
                     or (_is_transport_failure and retry_count >= 2)
                 )
-                if _should_fallback and agent._fallback_index < len(agent._fallback_chain):
+                if _should_fallback and _agent_has_pending_fallback(agent):
                     # Don't eagerly fallback if credential pool rotation may
                     # still recover.  See _pool_may_recover_from_rate_limit
                     # for the single-credential-pool exception.  Fixes #11314.
@@ -4488,7 +4866,7 @@ def run_conversation(
                                 agent, api_messages, active_system_prompt)
                             retry_count = 0
                             compression_attempts = 0
-                            _retry.primary_recovery_attempted = False
+                            max_retries = _reset_retry_state_for_fallback(_retry, agent)
                             continue
 
                 # ── Auth-failure provider failover ───────────────────────
@@ -4509,7 +4887,7 @@ def run_conversation(
                 if (
                     classified.is_auth
                     and not _retry.auth_failover_attempted
-                    and agent._fallback_index < len(agent._fallback_chain)
+                    and _agent_has_pending_fallback(agent)
                 ):
                     _retry.auth_failover_attempted = True
                     agent._buffer_status(
@@ -4521,7 +4899,7 @@ def run_conversation(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
                         compression_attempts = 0
-                        _retry.primary_recovery_attempted = False
+                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
                         continue
 
                 # ── Nous Portal: record rate limit & skip retries ─────
@@ -5128,7 +5506,7 @@ def run_conversation(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
                         compression_attempts = 0
-                        _retry.primary_recovery_attempted = False
+                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
                         continue
                     if api_kwargs is not None:
                         agent._dump_api_request_debug(
@@ -5351,7 +5729,7 @@ def run_conversation(
                             agent, api_messages, active_system_prompt)
                         retry_count = 0
                         compression_attempts = 0
-                        _retry.primary_recovery_attempted = False
+                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
                         continue
                     # Terminal — flush buffered retry/fallback trace.
                     agent._flush_status_buffer()
@@ -5486,6 +5864,34 @@ def run_conversation(
                         _billing_block = _billing_block_dict(_provider, _base, _model, _billing_guidance)
                     else:
                         _final_response = f"API call failed after {max_retries} retries: {_final_summary}"
+                        if is_rate_limited and is_vertex_rate_limit_error(
+                            base_url=str(_base), provider=_provider, error=api_error
+                        ):
+                            _tried_regions = getattr(getattr(api_error, "details", None), "get", lambda *_: None)("tried_regions")
+                            if isinstance(_tried_regions, list) and len(_tried_regions) > 1:
+                                _vertex_scope = "across all candidate regions for this model"
+                            else:
+                                from agent.vertex_adapter import (
+                                    extract_vertex_region,
+                                    is_vertex_region_failover_enabled,
+                                )
+
+                                _pinned_reg = extract_vertex_region(str(_base or "")) or "configured"
+                                if not is_vertex_region_failover_enabled():
+                                    _vertex_scope = (
+                                        f"on pinned region '{_pinned_reg}' "
+                                        "(cross-region failover is disabled to preserve prompt cache)"
+                                    )
+                                else:
+                                    _vertex_scope = f"on region '{_pinned_reg}'"
+                            _final_response += (
+                                f"\n\nVertex AI returned HTTP 429 (RESOURCE_EXHAUSTED) {_vertex_scope}. "
+                                "Preview models (e.g. gemini-4-hydrogen / gemini-4-neon) share upstream "
+                                "Vertex Dynamic Shared Quota (DSQ) capacity and only serve eu/us/global — "
+                                "please retry shortly, switch to another Vertex model (e.g. "
+                                "google/gemini-4-argon or google/gemini-4-carbon), or switch to "
+                                "Google AI Studio (gemini)."
+                            )
                     if _is_thinking_timeout:
                         # Thinking-timeout guidance overrides the generic
                         # stream-drop guidance — the latter is wrong for
@@ -5544,6 +5950,10 @@ def run_conversation(
                                 _retry_after = min(float(_ra_raw), 600)
                             except (TypeError, ValueError):
                                 pass
+                    if _retry_after is None:
+                        _err_retry_after = getattr(api_error, "retry_after", None)
+                        if isinstance(_err_retry_after, (int, float)) and _err_retry_after > 0:
+                            _retry_after = min(float(_err_retry_after), 600.0)
                 wait_time = _retry_after if _retry_after else jittered_backoff(retry_count, base_delay=2.0, max_delay=60.0)
                 _backoff_policy = None
                 if (is_rate_limited or _is_zai_coding_overload) and not _retry_after:
@@ -5553,6 +5963,7 @@ def run_conversation(
                         model=_model,
                         error=api_error,
                         default_wait=wait_time,
+                        provider=_provider,
                     )
                 if is_rate_limited or _is_zai_coding_overload:
                     _policy_note = ""
@@ -5560,15 +5971,19 @@ def run_conversation(
                         _policy_note = " (Z.AI Coding overload adaptive long backoff)"
                     elif _backoff_policy == "zai_coding_overload_short":
                         _policy_note = " (Z.AI Coding overload short retry)"
+                    elif _backoff_policy == "vertex_dsq_429":
+                        _policy_note = " (Vertex DSQ adaptive backoff)"
                     _wait_reason = "Provider overloaded" if _is_zai_coding_overload and not is_rate_limited else "Rate limited"
                     _rate_limit_status = f"⏱️ {_wait_reason}. Waiting {wait_time:.1f}s (attempt {retry_count + 1}/{max_retries}){_policy_note}..."
                     # Normal retries are buffered to avoid noisy transient chatter. Long
-                    # Z.AI Coding waits are different: they can last minutes, so surface
-                    # progress immediately instead of making the TUI look frozen.
-                    if _backoff_policy == "zai_coding_overload_long":
+                    # waits (Z.AI long tier or >=10s Vertex DSQ waits) surface progress
+                    # immediately instead of making the TUI look frozen.
+                    if _backoff_policy in {"zai_coding_overload_long", "vertex_dsq_429"}:
                         agent._emit_status(_rate_limit_status)
                     else:
                         agent._buffer_status(_rate_limit_status)
+                    if wait_time >= 5.0:
+                        agent._emit_wait_notice(_rate_limit_status)
                 else:
                     agent._buffer_status(f"⏳ Retrying in {wait_time:.1f}s (attempt {retry_count}/{max_retries})...")
                 logger.warning(
@@ -5665,20 +6080,11 @@ def run_conversation(
             continue
 
         if _retry.restart_with_length_continuation:
-            # Progressively boost the output token budget on each retry.
-            # Retry 1 → 2× base, retry 2 → 4× base, retry 3 → 8× base,
-            # retry 4 → 16× base, then cap at 32 768.
-            # Applies to all providers via _ephemeral_max_output_tokens.
-            # If the original request already used a larger provider/model
-            # default budget, keep that floor so continuation retries do
-            # not accidentally downshift to a much smaller cap.
-            _boost_base = agent.max_tokens if agent.max_tokens else 4096
-            _boost = _boost_base * (2 ** length_continue_retries)
-            _requested_cap = agent._requested_output_cap_from_api_kwargs(api_kwargs)
-            if _requested_cap is not None:
-                _boost = max(_boost, _requested_cap)
-            _boost_cap = max(32768, _requested_cap or 0)
-            agent._ephemeral_max_output_tokens = min(_boost, _boost_cap)
+            # Progressively boost the output token budget on retry without
+            # shrinking higher provider defaults or imposing low ceilings.
+            agent._ephemeral_max_output_tokens = _next_retry_max_output_tokens(
+                agent, api_kwargs, length_continue_retries
+            )
             continue
 
         # Guard: if all retries exhausted without a successful response
@@ -5810,7 +6216,7 @@ def run_conversation(
                     
                     rolled_back_messages = agent._get_messages_up_to_last_assistant(messages)
                     agent._cleanup_task_resources(effective_task_id)
-                    agent._persist_session(messages, conversation_history)
+                    agent._persist_session(rolled_back_messages, conversation_history)
                     
                     return {
                         "final_response": "Incomplete REASONING_SCRATCHPAD after 2 retries",
@@ -6279,6 +6685,7 @@ def run_conversation(
                 # was recovered — refresh that budget too so it guards each
                 # stall independently rather than capping the whole run.
                 agent._dropped_toolcall_retries = 0
+                agent._malformed_tool_retries = 0
 
                 previous_msg = messages[-1] if messages else None
                 current_interim_visible = agent._interim_assistant_visible_text(assistant_msg)
@@ -6492,6 +6899,10 @@ def run_conversation(
                         conversation_history = conversation_history_after_compression(
                             agent, messages, conversation_history
                         )
+                        current_turn_user_idx = reanchor_current_turn_user_idx(
+                            messages, user_message
+                        )
+                        agent._persist_user_message_idx = current_turn_user_idx
                 elif agent.compression_enabled:
                     # Over threshold but compression is blocked (summary-LLM
                     # cooldown or anti-thrashing). Surface a deduped warning so
@@ -6583,7 +6994,63 @@ def run_conversation(
                 # prior housekeeping tool turn and should not silence the
                 # final response path.
                 agent._mute_post_response = False
-                
+
+                # ── Abnormal tool finish recovery (Gemini MALFORMED_FUNCTION_CALL etc.) ──
+                # Checked BEFORE the empty-content gate so preamble text emitted
+                # right before a malformed tool call doesn't silently drop the action.
+                _provider_finish_reason = (
+                    getattr(assistant_message, "provider_finish_reason", None)
+                    or getattr(response.choices[0], "provider_finish_reason", None)
+                    if response and getattr(response, "choices", None)
+                    else getattr(assistant_message, "provider_finish_reason", None)
+                )
+                _provider_finish_msg = str(
+                    getattr(assistant_message, "provider_finish_message", None)
+                    or (
+                        getattr(response.choices[0], "provider_finish_message", None)
+                        if response and getattr(response, "choices", None)
+                        else ""
+                    )
+                    or ""
+                ).strip()
+                if (
+                    _provider_finish_reason in {
+                        "MALFORMED_FUNCTION_CALL",
+                        "UNEXPECTED_TOOL_CALL",
+                        "TOO_MANY_TOOL_CALLS",
+                        "MISSING_THOUGHT_SIGNATURE",
+                    }
+                    and getattr(agent, "_malformed_tool_retries", 0) < 2
+                ):
+                    agent._malformed_tool_retries = getattr(agent, "_malformed_tool_retries", 0) + 1
+                    logger.warning(
+                        "Abnormal provider finish (%s) — nudging model to repair immediately (%d/2): %s",
+                        _provider_finish_reason,
+                        agent._malformed_tool_retries,
+                        _provider_finish_msg,
+                    )
+                    agent._emit_status(
+                        f"⚠️ Gemini 工具调用格式异常 ({_provider_finish_reason}) — "
+                        f"正在自动纠正并立即重发 ({agent._malformed_tool_retries}/2)..."
+                    )
+                    _malformed_msg = agent._build_assistant_message(assistant_message, finish_reason)
+                    if not (_malformed_msg.get("content") or "").strip():
+                        _malformed_msg["content"] = "(empty)"
+                    _malformed_msg["_empty_recovery_synthetic"] = True
+                    messages.append(_malformed_msg)
+                    _hint_detail = f" Detail: {_provider_finish_msg}" if _provider_finish_msg else ""
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"Your previous response stopped with {_provider_finish_reason} "
+                            f"because a tool call was invalid or malformed.{_hint_detail} "
+                            "Please re-emit clean, schema-valid JSON arguments for one tool call at a time, "
+                            "or reply concisely in plain text without broken tool formatting."
+                        ),
+                        "_empty_recovery_synthetic": True,
+                    })
+                    continue
+
                 # Check if response only has think block with no actual content after it
                 if not agent._has_content_after_think_block(final_response):
                     # ── Partial stream recovery ─────────────────────
@@ -6733,11 +7200,32 @@ def run_conversation(
                             f"↻ Thinking-only response — prefilling to continue "
                             f"({agent._thinking_prefill_retries}/2)"
                         )
+                        _is_gemini_native_prefill = False
+                        try:
+                            from agent.gemini_native_adapter import is_native_gemini_base_url
+                            _is_gemini_native_prefill = is_native_gemini_base_url(
+                                getattr(agent, "base_url", "") or ""
+                            )
+                        except Exception:
+                            pass
                         interim_msg = agent._build_assistant_message(
                             assistant_message, "incomplete"
                         )
-                        interim_msg["_thinking_prefill"] = True
-                        messages.append(interim_msg)
+                        if _is_gemini_native_prefill:
+                            # Gemini native ignores reasoning_content on replay and
+                            # strips empty-content assistant turns, so a bare prefill
+                            # sends byte-identical paid requests. Nudge cleanly instead.
+                            interim_msg["content"] = "(empty)"
+                            interim_msg["_empty_recovery_synthetic"] = True
+                            messages.append(interim_msg)
+                            messages.append({
+                                "role": "user",
+                                "content": _CODEX_INCOMPLETE_NUDGE,
+                                "_empty_recovery_synthetic": True,
+                            })
+                        else:
+                            interim_msg["_thinking_prefill"] = True
+                            messages.append(interim_msg)
                         agent._session_messages = messages
                         continue
 
@@ -6778,6 +7266,21 @@ def run_conversation(
                         _backoff_touch_counter = 0
                         while time.time() < sleep_end:
                             if agent._interrupt_requested:
+                                _has_redirect_fn = getattr(agent, "_has_pending_redirect", None)
+                                _has_redirect = (
+                                    _has_redirect_fn()
+                                    if callable(_has_redirect_fn)
+                                    else bool(getattr(agent, "_pending_redirect", None))
+                                )
+                                if _has_redirect and agent.clear_interrupt(preserve_redirect=True):
+                                    # Mid-stream redirect arrived during empty-response
+                                    # backoff — leave the sleep and continue the outer
+                                    # loop so the redirect drain applies the user's
+                                    # correction instead of aborting the turn.
+                                    api_call_count -= 1
+                                    agent.iteration_budget.refund()
+                                    agent._empty_content_retries = 0
+                                    break
                                 agent._vprint(f"{agent.log_prefix}⚡ Interrupt detected during empty-response retry wait, aborting.", force=True)
                                 _interrupt_text = (
                                     f"Operation interrupted: retrying empty response from model "
@@ -6823,6 +7326,7 @@ def run_conversation(
                             active_system_prompt = _sync_failover_system_message(
                                 agent, api_messages, active_system_prompt)
                             agent._empty_content_retries = 0
+                            _reset_retry_state_for_fallback(_retry, agent)
                             agent._buffer_status(
                                 f"↻ Switched to fallback: {agent.model} "
                                 f"({agent.provider})"
@@ -6905,6 +7409,7 @@ def run_conversation(
                 # Reset retry counter/signature on successful content
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0
+                agent._malformed_tool_retries = 0
                 # Successful content reached — surface the one-shot fallback
                 # switch notice (if a fallback activated this turn) before
                 # dropping the noisy retry buffer, so a provider/model switch

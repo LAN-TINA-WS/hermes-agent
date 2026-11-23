@@ -75,6 +75,7 @@ class AnthropicTransport(ProviderTransport):
             base_url=params.get("base_url"),
             fast_mode=params.get("fast_mode", False),
             drop_context_1m_beta=params.get("drop_context_1m_beta", False),
+            clamp_max_tokens=params.get("clamp_max_tokens", False),
         )
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
@@ -216,6 +217,8 @@ class AnthropicTransport(ProviderTransport):
         if not isinstance(content_blocks, list):
             return False
         if not content_blocks:
+            if getattr(response, "id", None) == "partial-stream-stub":
+                return True
             return getattr(response, "stop_reason", None) in {"end_turn", "refusal"}
         return True
 

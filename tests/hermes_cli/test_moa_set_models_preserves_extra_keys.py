@@ -68,7 +68,7 @@ class TestSetMoaModelsPreservesUndeclaredKeys:
         with (
             patch("hermes_cli.web_server.load_config", side_effect=fake_load_config),
             patch("hermes_cli.web_server.save_config", side_effect=fake_save_config),
-            patch("hermes_cli.web_server._profile_scope"),
+            patch("hermes_cli.web_server._config_profile_scope"),
         ):
             set_moa_models(payload)
 

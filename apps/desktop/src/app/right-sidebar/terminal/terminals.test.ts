@@ -31,13 +31,15 @@ describe('terminal store persistence', () => {
       })
     )
 
-    const { $activeTerminalId, $terminals } = await loadTerminalStore()
+    const { $activeTerminalId, $terminals, getTerminalReviveBuffer } = await loadTerminalStore()
 
     expect($activeTerminalId.get()).toBe('term-two')
     expect($terminals.get()).toEqual([
-      { auto: false, cwd: '/repo/one', id: 'term-one', kind: 'user', reviveBuffer: 'last output', title: 'zsh' },
+      { auto: false, cwd: '/repo/one', id: 'term-one', kind: 'user', title: 'zsh' },
       { auto: true, cwd: '/repo/two', id: 'term-two', kind: 'user', title: 'Terminal' }
     ])
+    expect(getTerminalReviveBuffer('term-one')).toBe('last output')
+    expect(getTerminalReviveBuffer('term-two')).toBeUndefined()
   })
 
   it('persists user tabs and history synchronously, skipping agent mirrors', async () => {
@@ -59,25 +61,33 @@ describe('terminal store persistence', () => {
   })
 
   it('never attaches a revive buffer to an agent tab', async () => {
-    const { $terminals, ensureAgentTerminal, updateTerminalReviveBuffer } = await loadTerminalStore()
+    const { ensureAgentTerminal, getTerminalReviveBuffer, updateTerminalReviveBuffer } = await loadTerminalStore()
 
     const agentId = ensureAgentTerminal('proc-1', 'background task')!
     updateTerminalReviveBuffer(agentId, 'should be ignored')
 
-    expect($terminals.get().find(term => term.id === agentId)?.reviveBuffer).toBeUndefined()
+    expect(getTerminalReviveBuffer(agentId)).toBeUndefined()
     expect(window.localStorage.getItem(STORAGE_KEY)).toBeNull()
   })
 
   it('tail-trims an oversized revive buffer to stay under the storage budget', async () => {
-    const { $terminals, createTerminal, updateTerminalReviveBuffer } = await loadTerminalStore()
+    const { $terminals, createTerminal, getTerminalReviveBuffer, updateTerminalReviveBuffer } = await loadTerminalStore()
 
     const userId = createTerminal('/repo')
+    let terminalEvents = 0
+    const unsub = $terminals.listen(() => {
+      terminalEvents += 1
+    })
+
     const huge = 'x'.repeat(60_000)
     updateTerminalReviveBuffer(userId, huge)
+    updateTerminalReviveBuffer(userId, huge)
+    unsub()
 
-    const stored = $terminals.get().find(term => term.id === userId)?.reviveBuffer ?? ''
+    const stored = getTerminalReviveBuffer(userId) ?? ''
     expect(stored.length).toBe(48_000)
     expect(stored).toBe(huge.slice(-48_000))
+    expect(terminalEvents).toBe(0)
   })
 
   it('clears remembered tabs when all terminals close', async () => {

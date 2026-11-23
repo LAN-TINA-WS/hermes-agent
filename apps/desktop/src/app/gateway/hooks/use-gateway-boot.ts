@@ -18,6 +18,7 @@ import {
   closeSecondaryGateways,
   configureGatewayRegistry,
   ensureGatewayForProfile,
+  isActivePrimary,
   pruneSecondaryGateways,
   reconnectSecondaryGateways,
   reportPrimaryGatewayState,
@@ -33,12 +34,13 @@ import {
   $currentCwd,
   $sessions,
   ensureDefaultWorkspaceCwd,
+  sessionMatchesStoredId,
   setConnection,
   setCurrentBranch,
   setCurrentCwd,
   setSessionsLoading
 } from '@/store/session'
-import { $attentionSessionIds, $workingSessionIds, resetTileRuntimeBindings } from '@/store/session-states'
+import { $liveSessionProfiles, $sessionStates, resetTileRuntimeBindings } from '@/store/session-states'
 import type { RpcEvent } from '@/types/hermes'
 
 import { stashGatewaySurvivor, survivorIsStale, takeGatewaySurvivor } from './gateway-hmr-survivor'
@@ -61,6 +63,7 @@ interface GatewayBootOptions {
     connection: Awaited<ReturnType<NonNullable<typeof window.hermesDesktop>['getConnection']>> | null
   ) => void
   onGatewayReady: (gateway: HermesGateway | null) => void
+  onReconnect?: () => void
   refreshHermesConfig: () => Promise<void>
   refreshSessions: () => Promise<void>
 }
@@ -70,6 +73,7 @@ export function useGatewayBoot({
   handleGatewayEvent,
   onConnectionReady,
   onGatewayReady,
+  onReconnect,
   refreshHermesConfig,
   refreshSessions
 }: GatewayBootOptions) {
@@ -78,6 +82,7 @@ export function useGatewayBoot({
     handleGatewayEvent,
     onConnectionReady,
     onGatewayReady,
+    onReconnect,
     refreshHermesConfig,
     refreshSessions
   })
@@ -87,9 +92,12 @@ export function useGatewayBoot({
     handleGatewayEvent,
     onConnectionReady,
     onGatewayReady,
+    onReconnect,
     refreshHermesConfig,
     refreshSessions
   }
+
+  const primaryProfileRef = useRef<string>(normalizeProfileKey($activeGatewayProfile.get()))
 
   useEffect(() => {
     let cancelled = false
@@ -160,13 +168,17 @@ export function useGatewayBoot({
         // "Starting Hermes…". The probe is a no-op for a healthy or local backend.
         await desktop.revalidateConnection?.().catch(() => undefined)
 
-        const conn = await desktop.getConnection($activeGatewayProfile.get())
+        const conn = await desktop.getConnection(primaryProfileRef.current)
 
         if (cancelled) {
           return
         }
 
-        publish(conn)
+        if (isActivePrimary()) {
+          publish(conn)
+        } else {
+          callbacksRef.current.onConnectionReady(conn)
+        }
         // Re-mint the WS URL before reconnecting. OAuth tickets are single-use
         // with a short TTL, so the ticket baked into the cached conn.wsUrl is
         // dead on every reconnect after the initial boot — reusing it surfaces
@@ -187,6 +199,7 @@ export function useGatewayBoot({
         // A respawned backend re-mints (recycles) runtime ids, so any tile's
         // bound runtime id is now stale — drop them so each tile re-resumes.
         resetTileRuntimeBindings()
+        callbacksRef.current.onReconnect?.()
         // Resync state that may have moved on the backend while we were asleep.
         await callbacksRef.current.refreshHermesConfig().catch(() => undefined)
         await callbacksRef.current.refreshSessions().catch(() => undefined)
@@ -254,16 +267,20 @@ export function useGatewayBoot({
     // resumes are no-op swaps and reconnects target the right backend.
     // Best-effort: a missing preference means "default". Shared by boot + soft
     // switch.
-    async function adoptPrimaryProfile() {
+    async function adoptPrimaryProfile(prefetched?: { profile?: string | null } | null) {
+      let profileKey = 'default'
+
       try {
-        const pref = await desktop.profile?.get?.()
-        const profileKey = (pref?.profile ?? '').trim() || 'default'
-        $activeGatewayProfile.set(profileKey)
-        setPrimaryGateway(gateway, profileKey)
-        void ensureGatewayForProfile(profileKey)
+        const pref = prefetched !== undefined ? prefetched : await desktop.profile?.get?.()
+        profileKey = normalizeProfileKey(pref?.profile)
       } catch {
-        $activeGatewayProfile.set('default')
+        profileKey = 'default'
       }
+
+      primaryProfileRef.current = profileKey
+      $activeGatewayProfile.set(profileKey)
+      setPrimaryGateway(gateway, profileKey)
+      void ensureGatewayForProfile(profileKey)
     }
 
     // Seed the working dir from the backend default on a fresh view (nothing
@@ -293,6 +310,7 @@ export function useGatewayBoot({
       reauthNotified = false
       callbacksRef.current.beforeConnectionSwitch()
       wipeSessionListsForGatewaySwitch()
+      resetTileRuntimeBindings()
 
       try {
         gateway.close()
@@ -305,7 +323,19 @@ export function useGatewayBoot({
         }
 
         publish(conn)
-        const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+        const [wsUrl, pref] = await Promise.all([
+          resolveGatewayWsUrl(desktop, conn),
+          desktop.profile?.get?.().catch(() => null) ?? Promise.resolve(null)
+        ])
+
+        if (cancelled) {
+          return
+        }
+
+        if (pref?.profile || conn?.profile) {
+          primaryProfileRef.current = normalizeProfileKey(pref?.profile ?? conn?.profile)
+        }
+
         await gateway.connect(wsUrl)
 
         if (cancelled) {
@@ -314,7 +344,7 @@ export function useGatewayBoot({
 
         // Same shape as boot(): profile first (session scope depends on it),
         // then the independent fetches concurrently.
-        await adoptPrimaryProfile()
+        await adoptPrimaryProfile(pref)
         await Promise.all([
           seedDefaultCwd(),
           callbacksRef.current.refreshHermesConfig().catch(() => undefined),
@@ -379,8 +409,11 @@ export function useGatewayBoot({
 
     const gateway = adoptedFromHmr ? survivor!.gateway : new HermesGateway()
 
+    primaryProfileRef.current = adoptedFromHmr
+      ? normalizeProfileKey(survivor!.profile)
+      : normalizeProfileKey($activeGatewayProfile.get())
     callbacksRef.current.onGatewayReady(gateway)
-    setPrimaryGateway(gateway, survivor?.profile ?? normalizeProfileKey($activeGatewayProfile.get()))
+    setPrimaryGateway(gateway, primaryProfileRef.current)
     // Secondary (background-profile) sockets funnel into the same handler.
     configureGatewayRegistry({ onEvent: event => callbacksRef.current.handleGatewayEvent(event) })
 
@@ -411,10 +444,8 @@ export function useGatewayBoot({
       }
     })
 
-    const sourceProfile = normalizeProfileKey($activeGatewayProfile.get())
-
     const offEvent = gateway.onEvent(event =>
-      callbacksRef.current.handleGatewayEvent({ ...event, profile: sourceProfile })
+      callbacksRef.current.handleGatewayEvent({ ...event, profile: primaryProfileRef.current })
     )
 
     // Wake signals: power resume (macOS/Windows), network coming back, and the
@@ -445,20 +476,23 @@ export function useGatewayBoot({
     // Once that profile goes idle its socket is dropped and its backend is free
     // to idle-reap. The active profile is always spared.
     const recomputeKeptGateways = () => {
-      const live = new Set([...$workingSessionIds.get(), ...$attentionSessionIds.get()])
-      const keep = new Set<string>()
+      const keep = new Set<string>($liveSessionProfiles.get())
+      const states = $sessionStates.get()
 
-      for (const session of $sessions.get()) {
-        if (live.has(session.id)) {
-          keep.add(normalizeProfileKey(session.profile))
+      for (const state of Object.values(states)) {
+        if ((state.busy || state.needsInput) && !state.profile && state.storedSessionId) {
+          const match = $sessions.get().find(session => sessionMatchesStoredId(session, state.storedSessionId!))
+
+          if (match?.profile) {
+            keep.add(normalizeProfileKey(match.profile))
+          }
         }
       }
 
       pruneSecondaryGateways(keep)
     }
 
-    const offWorking = $workingSessionIds.subscribe(() => recomputeKeptGateways())
-    const offAttention = $attentionSessionIds.subscribe(() => recomputeKeptGateways())
+    const offLiveProfiles = $liveSessionProfiles.subscribe(() => recomputeKeptGateways())
     const offActiveProfile = $activeGatewayProfile.subscribe(() => recomputeKeptGateways())
 
     const offWindowState = desktop.onWindowStateChanged?.(payload => {
@@ -505,7 +539,19 @@ export function useGatewayBoot({
         // conn.wsUrl is stale; resolveGatewayWsUrl() re-mints it rather than
         // connecting with a dead ticket. Auth rejection asks for sign-in;
         // connectivity failures remain retryable.
-        const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+        const [wsUrl, pref] = await Promise.all([
+          resolveGatewayWsUrl(desktop, conn),
+          desktop.profile?.get?.().catch(() => null) ?? Promise.resolve(null)
+        ])
+
+        if (cancelled) {
+          return
+        }
+
+        if (pref?.profile || conn?.profile) {
+          primaryProfileRef.current = normalizeProfileKey(pref?.profile ?? conn?.profile)
+        }
+
         await gateway.connect(wsUrl)
 
         if (cancelled) {
@@ -517,7 +563,7 @@ export function useGatewayBoot({
         // (cwd seed, config, sessions) are independent REST calls — running
         // them serially added their sum to time-to-populated-sidebar when only
         // the max is needed.
-        await adoptPrimaryProfile()
+        await adoptPrimaryProfile(pref)
 
         setDesktopBootStep({
           phase: 'renderer.config',
@@ -569,8 +615,10 @@ export function useGatewayBoot({
         publish(survivor.connection)
       }
 
-      const profile = survivor?.profile ?? $activeGatewayProfile.get()
+      const profile = normalizeProfileKey(survivor?.profile ?? $activeGatewayProfile.get())
+      primaryProfileRef.current = profile
       $activeGatewayProfile.set(profile)
+      setPrimaryGateway(gateway, profile)
       void ensureGatewayForProfile(profile)
 
       // Mirror the current (already-open) socket state into the composer so the
@@ -597,8 +645,7 @@ export function useGatewayBoot({
       $gatewaySwitching.set(false)
       clearReconnectTimer()
       clearInterval(keepaliveTimer)
-      offWorking()
-      offAttention()
+      offLiveProfiles()
       offActiveProfile()
       window.removeEventListener('online', onOnline)
       document.removeEventListener('visibilitychange', onVisible)
@@ -620,7 +667,7 @@ export function useGatewayBoot({
       if (import.meta.hot && gateway.connectionState === 'open') {
         stashGatewaySurvivor({
           gateway,
-          profile: survivor?.profile ?? $activeGatewayProfile.get(),
+          profile: primaryProfileRef.current,
           connection: $connection.get()
         })
 

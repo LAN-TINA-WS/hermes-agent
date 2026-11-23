@@ -1,7 +1,7 @@
 'use client'
 
 import mermaid from 'mermaid'
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Zoomable } from '@/components/ui/zoomable'
 import { copySvgAsPng } from '@/lib/svg-image'
@@ -11,6 +11,41 @@ import type { RichFenceProps } from './types'
 import { useIsDark } from './use-is-dark'
 
 let lastTheme: 'dark' | 'default' | null = null
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function scopeSvgIds(svg: string, suffix: string): string {
+  if (!svg) {
+    return svg
+  }
+
+  const ids = new Set<string>()
+  const idAttrRe = /\bid="([^"]+)"/g
+
+  for (const match of svg.matchAll(idAttrRe)) {
+    if (match[1]) {
+      ids.add(match[1])
+    }
+  }
+
+  if (ids.size === 0) {
+    return svg
+  }
+
+  let scoped = svg
+
+  for (const origId of ids) {
+    const nextId = `${origId}${suffix}`
+    const escaped = escapeRegExp(origId)
+
+    scoped = scoped.replace(new RegExp(`\\bid="${escaped}"`, 'g'), `id="${nextId}"`)
+    scoped = scoped.replace(new RegExp(`#${escaped}(?![A-Za-z0-9_-])`, 'g'), `#${nextId}`)
+  }
+
+  return scoped
+}
 
 // Re-initialise only on first use / theme flip. `securityLevel: 'strict'` makes
 // mermaid sanitise label HTML and drop click handlers, so the rendered SVG is
@@ -46,6 +81,7 @@ export default function MermaidRenderer({ code, streaming }: RichFenceProps) {
   const isDark = useIsDark()
   const [svg, setSvg] = useState('')
   const [failed, setFailed] = useState(false)
+  const overlaySvg = useMemo(() => scopeSvgIds(svg, '-overlay'), [svg])
 
   useEffect(() => {
     if (streaming) {
@@ -55,17 +91,24 @@ export default function MermaidRenderer({ code, streaming }: RichFenceProps) {
     let cancelled = false
 
     setFailed(false)
+    // Clear any prior diagram immediately so a reused renderer never flashes
+    // the previous session's SVG while the new diagram renders asynchronously.
+    setSvg('')
+
+    const id = `mmd-${Math.random().toString(36).slice(2)}`
 
     void (async () => {
       try {
         ensureInit(isDark)
-        const id = `mmd-${Math.random().toString(36).slice(2)}`
         const result = await mermaid.render(id, code)
 
         if (!cancelled) {
           setSvg(result.svg)
         }
       } catch {
+        document.getElementById(`d${id}`)?.remove()
+        document.getElementById(id)?.remove()
+
         if (!cancelled) {
           setFailed(true)
           setSvg('')
@@ -100,7 +143,7 @@ export default function MermaidRenderer({ code, streaming }: RichFenceProps) {
       overlay={
         <div
           className="[&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-h-[80vh] [&_svg]:max-w-[85vw]"
-          dangerouslySetInnerHTML={{ __html: svg }}
+          dangerouslySetInnerHTML={{ __html: overlaySvg }}
         />
       }
     >

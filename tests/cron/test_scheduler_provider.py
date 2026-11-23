@@ -414,3 +414,125 @@ def test_multiplex_ticker_ticks_each_profile_once(tmp_path, monkeypatch):
         f"Expected >= {len(profile_homes)} tick calls, got {len(tick_count)}"
 
 
+def test_multiplex_isolates_per_profile_tick_and_recovery_errors(tmp_path):
+    """T2-P2-1: a failure in profile #1 must not abort or mis-stamp profile #2."""
+    import cron.jobs as jobs
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    p1 = tmp_path / "p1"
+    p2 = tmp_path / "p2"
+    for d in (p1, p2):
+        (d / "cron").mkdir(parents=True)
+
+    profile_homes = [("p1", p1), ("p2", p2)]
+    stop = threading.Event()
+    prov = InProcessCronScheduler()
+
+    ticked_homes = []
+
+    def fake_recover():
+        cur = jobs._current_cron_store().cron_dir.parent
+        if cur == p1.resolve():
+            raise RuntimeError("corrupt executions.db in p1")
+        return 0
+
+    def fake_tick(*args, **kwargs):
+        cur = jobs._current_cron_store().cron_dir.parent
+        ticked_homes.append(cur)
+        if cur == p1.resolve():
+            raise RuntimeError("p1 tick exploded")
+        stop.set()
+        return 0
+
+    with patch.object(prov, "recover_interrupted", side_effect=fake_recover), \
+         patch("cron.scheduler.tick", side_effect=fake_tick):
+        prov.start(stop, interval=0, profile_homes=profile_homes)
+
+    assert p1.resolve() in ticked_homes
+    assert p2.resolve() in ticked_homes
+
+    with jobs.use_cron_store(p1):
+        assert "p1 tick exploded" in (jobs.get_ticker_last_error() or "")
+    with jobs.use_cron_store(p2):
+        assert jobs.get_ticker_last_error() is None
+        assert jobs.get_ticker_success_age() is not None
+
+
+def test_inprocess_provider_yields_to_live_gateway_and_resumes(tmp_path, monkeypatch):
+    """T2-P0-5: yield_to_live_gateway=True skips tick & heartbeat while gateway is live."""
+    import cron.jobs as jobs
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    home = tmp_path / "home"
+    (home / "cron").mkdir(parents=True)
+    monkeypatch.setenv("HERMES_HOME", str(home))
+
+    prov = InProcessCronScheduler()
+    monkeypatch.setattr(prov, "recover_interrupted", lambda: 0)
+
+    tick_calls = []
+    hb_calls = []
+    gateway_alive = [True]
+    stop = threading.Event()
+
+    def fake_tick(*args, **kwargs):
+        tick_calls.append(kwargs)
+        stop.set()
+        return 0
+
+    def fake_wait(timeout=None):
+        if len(hb_calls) == 0 and gateway_alive[0]:
+            # After first yielded loop iteration, simulate gateway stopping.
+            gateway_alive[0] = False
+            return False
+        return stop.is_set()
+
+    stop.wait = fake_wait
+
+    with patch("cron.scheduler._is_live_gateway_active_for_home", side_effect=lambda _h: gateway_alive[0]), \
+         patch("cron.scheduler.tick", side_effect=fake_tick), \
+         patch("cron.jobs.record_ticker_heartbeat", side_effect=lambda **kw: hb_calls.append(kw)):
+        prov.start(stop, interval=0, yield_to_live_gateway=True)
+
+    # First iteration yielded (no tick, no heartbeat); second resumed and ticked.
+    assert len(tick_calls) == 1
+    assert tick_calls[0].get("yield_to_live_gateway") is True
+    assert len(hb_calls) == 1
+    assert hb_calls[0] == {"success": True}
+
+
+def test_multiplex_yields_only_profiles_with_live_gateway(tmp_path):
+    """T2-P0-5: in _start_multiplex(yield_to_live_gateway=True), only active-gateway profiles yield."""
+    import cron.jobs as jobs
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    p1 = tmp_path / "p1"
+    p2 = tmp_path / "p2"
+    for d in (p1, p2):
+        (d / "cron").mkdir(parents=True)
+
+    prov = InProcessCronScheduler()
+    stop = threading.Event()
+    ticked = []
+    heartbeats = []
+
+    def fake_tick(*args, **kwargs):
+        cur = jobs._current_cron_store().cron_dir.parent
+        ticked.append(cur)
+        stop.set()
+        return 0
+
+    def fake_hb(**kw):
+        cur = jobs._current_cron_store().cron_dir.parent
+        heartbeats.append((cur, kw))
+
+    with patch.object(prov, "recover_interrupted", return_value=0), \
+         patch("cron.scheduler._is_live_gateway_active_for_home", side_effect=lambda h: h.resolve() == p1.resolve()), \
+         patch("cron.scheduler.tick", side_effect=fake_tick), \
+         patch("cron.jobs.record_ticker_heartbeat", side_effect=fake_hb):
+        prov.start(stop, interval=0, profile_homes=[("p1", p1), ("p2", p2)], yield_to_live_gateway=True)
+
+    assert ticked == [p2.resolve()]
+    assert all(h == p2.resolve() for h, _ in heartbeats)
+
+

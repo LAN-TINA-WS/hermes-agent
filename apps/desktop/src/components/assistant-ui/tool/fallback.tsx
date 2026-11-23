@@ -623,7 +623,12 @@ function ToolEntry({ part }: ToolEntryProps) {
             </div>
           )}
           {view.inlineDiff && (
-            <FileDiffPanel className="-mt-1.5" diff={view.inlineDiff} path={isFileEdit ? view.subtitle : undefined} />
+            <FileDiffPanel
+              className="-mt-1.5"
+              diff={view.inlineDiff}
+              path={isFileEdit ? view.subtitle : undefined}
+              virtualized={view.inlineDiff.length > 8_000 || view.inlineDiff.split('\n').length > 120}
+            />
           )}
           {showDetail &&
             toolViewMode !== 'technical' &&

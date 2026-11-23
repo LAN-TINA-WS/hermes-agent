@@ -302,3 +302,80 @@ def test_credential_dir_trees_blocked_on_subdir_descent(forced_files_client):
     assert [e["name"] for e in mcp_listing.json()["entries"]] == []
 
 
+def test_sensitive_paths_blocked_on_upload_mkdir_and_delete(forced_files_client):
+    """T3-P0-1: upload, upload-stream, mkdir, and delete must reject sensitive paths."""
+    import base64
+
+    client, root = forced_files_client
+    root.mkdir(parents=True, exist_ok=True)
+    env_file = root / ".env"
+    env_file.write_text("KEEP=1", encoding="utf-8")
+    cfg_file = root / "config.yaml"
+    cfg_file.write_text("model: keep\n", encoding="utf-8")
+    mcp_dir = root / "mcp-tokens"
+    mcp_dir.mkdir(exist_ok=True)
+    tok_file = mcp_dir / "github.json"
+    tok_file.write_text('{"tok": 1}', encoding="utf-8")
+
+    b64_payload = "data:text/plain;base64," + base64.b64encode(b"PWN=1").decode("ascii")
+
+    for target in (env_file, cfg_file, root / "auth.json", tok_file, root / "pairing" / "dev"):
+        up = client.post(
+            "/api/files/upload",
+            json={"path": str(target), "data_url": b64_payload, "overwrite": True},
+        )
+        assert up.status_code == 403, f"upload should block {target}"
+
+        stream = client.post(
+            "/api/files/upload-stream",
+            data={"path": str(target), "overwrite": "true"},
+            files={"file": ("payload.txt", b"PWN=1", "text/plain")},
+        )
+        assert stream.status_code == 403, f"upload-stream should block {target}"
+
+        mk = client.post("/api/files/mkdir", json={"path": str(target)})
+        assert mk.status_code == 403, f"mkdir should block {target}"
+
+        if target.exists():
+            dele = client.request("DELETE", "/api/files", json={"path": str(target), "recursive": True})
+            assert dele.status_code == 403, f"delete should block {target}"
+
+    assert env_file.read_text(encoding="utf-8") == "KEEP=1"
+    assert cfg_file.read_text(encoding="utf-8") == "model: keep\n"
+    assert tok_file.read_text(encoding="utf-8") == '{"tok": 1}'
+
+
+def test_resolve_managed_path_rejects_dangling_symlink_escape(forced_files_client, monkeypatch):
+    """T3-P0-1: _resolve_managed_path must resolve dangling symlinks on for_write=True."""
+    from pathlib import Path
+
+    _client, root = forced_files_client
+    outside_target = root.parent / "escaped_dangling.txt"
+    dangling = root / "dangling_write.txt"
+
+    orig_exists = Path.exists
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+
+    monkeypatch.setattr(
+        Path,
+        "exists",
+        lambda self: False if self == dangling else orig_exists(self),
+    )
+    monkeypatch.setattr(
+        Path,
+        "is_symlink",
+        lambda self: True if self == dangling else orig_is_symlink(self),
+    )
+    monkeypatch.setattr(
+        Path,
+        "resolve",
+        lambda self, strict=False: outside_target if self == dangling else orig_resolve(self, strict=strict),
+    )
+
+    with pytest.raises(web_server.HTTPException) as exc_info:
+        web_server._resolve_managed_path(str(dangling), SimpleNamespace(), for_write=True)
+    assert exc_info.value.status_code == 403
+
+
+

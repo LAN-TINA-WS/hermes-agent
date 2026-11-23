@@ -15,7 +15,7 @@ import {
   setSessions,
   setSessionsLoading
 } from '@/store/session'
-import { $stalledSessionIds } from '@/store/session-states'
+import { $sessionTiles, $stalledSessionIds } from '@/store/session-states'
 
 import { $gatewaySwitching, wipeSessionListsForGatewaySwitch } from './gateway-switch'
 
@@ -31,6 +31,7 @@ describe('wipeSessionListsForGatewaySwitch', () => {
     setCronSessions([{ id: 'c1', title: 'cron', profile: 'default' } as never])
     setMessagingSessions([{ id: 'm1', title: 'tg', profile: 'default' } as never])
     $stalledSessionIds.set(['s1'])
+    $sessionTiles.set([{ storedSessionId: 's1', runtimeId: 'rt-1', error: 'old' }])
     setSessionsLoading(false)
     setFreshDraftReady(false)
     $sessionsLimit.set(SIDEBAR_SESSIONS_PAGE_SIZE * 3)
@@ -42,6 +43,7 @@ describe('wipeSessionListsForGatewaySwitch', () => {
     setCronSessions([])
     setMessagingSessions([])
     $stalledSessionIds.set([])
+    $sessionTiles.set([])
     setSessionsLoading(true)
     $gatewaySwitching.set(false)
   })
@@ -57,5 +59,6 @@ describe('wipeSessionListsForGatewaySwitch', () => {
     expect($sessionsLoading.get()).toBe(true)
     expect($sessionsLimit.get()).toBe(SIDEBAR_SESSIONS_PAGE_SIZE)
     expect($freshDraftReady.get()).toBe(true)
+    expect($sessionTiles.get()).toEqual([{ storedSessionId: 's1' }])
   })
 })

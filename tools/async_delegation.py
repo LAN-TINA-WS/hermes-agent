@@ -44,6 +44,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 
 from hermes_constants import get_hermes_home
@@ -83,6 +84,7 @@ _MAX_DURABLE_PENDING = 1000
 # attempts so an unroutable row converges to a terminal 'dropped' state
 # instead of replaying on every restart forever.
 _MAX_DELIVERY_ATTEMPTS = 8
+_LIVE_STATUSES = frozenset({"running", "stalling", "finalizing"})
 _DB_LOCK = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -120,8 +122,56 @@ def _db_path():
     return get_hermes_home() / "state.db"
 
 
-def _connect() -> sqlite3.Connection:
-    path = _db_path()
+def _resolve_db_path(
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+    *,
+    event: Optional[Dict[str, Any]] = None,
+    record: Optional[Dict[str, Any]] = None,
+    delegation_id: str = "",
+) -> Path:
+    """Resolve the state.db path for a delegation operation.
+
+    Resolution order preserves both per-profile ContextVar routing and
+    existing ``monkeypatch.setattr(ad, "_db_path", ...)`` test overrides:
+    1. Explicit ``db_path`` argument
+    2. Explicit ``profile_home`` argument -> ``Path(profile_home) / "state.db"``
+    3. ``record`` then ``event`` ``_db_path`` / ``db_path`` -> ``Path(...)``
+    4. ``record`` then ``event`` ``profile_home`` -> ``Path(...) / "state.db"``
+    5. In-memory ``_records.get(delegation_id)`` (under ``_records_lock``)
+    6. Module fallback ``_db_path()``
+    """
+    if db_path:
+        return Path(db_path)
+    if profile_home:
+        return Path(profile_home) / "state.db"
+    for container in (record, event):
+        if not isinstance(container, dict):
+            continue
+        raw_db = container.get("_db_path") or container.get("db_path")
+        if raw_db:
+            return Path(raw_db)
+        raw_home = container.get("profile_home")
+        if raw_home:
+            return Path(raw_home) / "state.db"
+    if delegation_id:
+        with _records_lock:
+            rec = _records.get(delegation_id)
+            if isinstance(rec, dict):
+                raw_db = rec.get("_db_path") or rec.get("db_path")
+                if raw_db:
+                    return Path(raw_db)
+                raw_home = rec.get("profile_home")
+                if raw_home:
+                    return Path(raw_home) / "state.db"
+    return Path(_db_path())
+
+
+def _connect(
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> sqlite3.Connection:
+    path = _resolve_db_path(db_path, profile_home)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path, timeout=10)
     try:
@@ -179,7 +229,10 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
 
 
 @contextmanager
-def _transaction() -> Iterator[sqlite3.Connection]:
+def _transaction(
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> Iterator[sqlite3.Connection]:
     """Open a connection, commit/rollback on exit, and ALWAYS close it.
 
     ``sqlite3.Connection.__enter__``/``__exit__`` only commit or roll back the
@@ -189,7 +242,7 @@ def _transaction() -> Iterator[sqlite3.Connection]:
     to the garbage collector. On a long-running gateway that exhausts
     ``RLIMIT_NOFILE`` (the cron-ledger sibling of this bug was #69567 / PR #69594).
     """
-    conn = _connect()
+    conn = _connect(db_path=db_path, profile_home=profile_home)
     try:
         with conn:
             yield conn
@@ -206,10 +259,14 @@ def _persist_dispatch(record: Dict[str, Any]) -> None:
         owner_started_at = None
     task_payload = {
         key: record.get(key)
-        for key in ("goal", "goals", "context", "toolsets", "role", "model", "is_batch")
+        for key in (
+            "goal", "goals", "context", "toolsets", "role", "model",
+            "is_batch", "profile_home",
+        )
         if key in record
     }
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(record=record)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         conn.execute(
             """INSERT OR REPLACE INTO async_delegations
                (delegation_id, origin_session, origin_ui_session_id,
@@ -223,19 +280,30 @@ def _persist_dispatch(record: Dict[str, Any]) -> None:
              owner_started_at, json.dumps(task_payload),
              record.get("origin_session_id", "")),
         )
-    _prune_durable_records()
+    _prune_durable_records(db_path=target_db)
 
 
-def _delete_durable_delegation(delegation_id: str) -> None:
-    with _DB_LOCK, _transaction() as conn:
+def _delete_durable_delegation(
+    delegation_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         conn.execute("DELETE FROM async_delegations WHERE delegation_id=?", (delegation_id,))
 
 
-def _prune_durable_records() -> None:
+def _prune_durable_records(
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
     """Bound terminal history, preferring delivered records for deletion."""
     now = time.time()
     cutoff = now - _DURABLE_RETENTION_SECONDS
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         conn.execute(
             "DELETE FROM async_delegations WHERE delivery_state='delivered' AND updated_at < ?",
             (cutoff,),
@@ -270,9 +338,21 @@ def _prune_durable_records() -> None:
             )
 
 
-def _persist_completion(event: Dict[str, Any], result: Dict[str, Any]) -> None:
+def _persist_completion(
+    event: Dict[str, Any],
+    result: Dict[str, Any],
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(
+        db_path,
+        profile_home,
+        event=event,
+        delegation_id=str(event.get("delegation_id") or ""),
+    )
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         conn.execute(
             """UPDATE async_delegations SET state=?, completed_at=?, updated_at=?,
                event_json=?, result_json=?, delivery_state='pending'
@@ -282,15 +362,25 @@ def _persist_completion(event: Dict[str, Any], result: Dict[str, Any]) -> None:
         )
 
 
-def _note_delivery_attempt(delegation_id: str) -> None:
-    with _DB_LOCK, _transaction() as conn:
+def _note_delivery_attempt(
+    delegation_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         conn.execute(
             "UPDATE async_delegations SET delivery_attempts=delivery_attempts+1, updated_at=? WHERE delegation_id=?",
             (time.time(), delegation_id),
         )
 
 
-def recover_abandoned_delegations() -> int:
+def recover_abandoned_delegations(
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> int:
     """Classify records whose owning process disappeared as outcome unknown."""
     try:
         from gateway.status import _pid_exists, get_process_start_time
@@ -298,7 +388,8 @@ def recover_abandoned_delegations() -> int:
         return 0
     now = time.time()
     recovered = 0
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         rows = conn.execute(
             """SELECT delegation_id, origin_session, origin_ui_session_id,
                       parent_session_id, dispatched_at, owner_pid,
@@ -326,6 +417,8 @@ def recover_abandoned_delegations() -> int:
                 "goals": task.get("goals"), "context": task.get("context"),
                 "toolsets": task.get("toolsets"), "role": task.get("role"),
                 "model": task.get("model"), "is_batch": bool(task.get("is_batch")),
+                "profile_home": task.get("profile_home") or str(target_db.parent),
+                "db_path": str(target_db),
                 "status": "unknown", "summary": None,
                 "error": "Delegation owner exited before recording a terminal result; outcome unknown.",
                 "dispatched_at": dispatched_at, "completed_at": now,
@@ -341,7 +434,12 @@ def recover_abandoned_delegations() -> int:
     return recovered
 
 
-def restore_undelivered_completions(target_queue) -> int:
+def restore_undelivered_completions(
+    target_queue,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> int:
     """Enqueue durable pending completions as fresh turns after process start.
 
     Every restored event is stamped ``restored=True`` (in-memory only — the
@@ -353,8 +451,9 @@ def restore_undelivered_completions(target_queue) -> int:
     otherwise a brand-new session adopts a dead session's delegation
     results seconds after boot (#64484).
     """
-    recover_abandoned_delegations()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home)
+    recover_abandoned_delegations(db_path=target_db)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         rows = conn.execute(
             """SELECT delegation_id, event_json FROM async_delegations
                WHERE state != 'running' AND delivery_state='pending' AND event_json IS NOT NULL
@@ -364,14 +463,25 @@ def restore_undelivered_completions(target_queue) -> int:
             evt = json.loads(payload)
             if isinstance(evt, dict):
                 evt["restored"] = True
+                evt.setdefault(
+                    "profile_home",
+                    str(profile_home) if profile_home else str(target_db.parent),
+                )
+                evt.setdefault("db_path", str(target_db))
             target_queue.put(evt)
     return len(rows)
 
 
-def mark_completion_delivered(delegation_id: str) -> bool:
+def mark_completion_delivered(
+    delegation_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> bool:
     """Atomically acknowledge successful injection of a durable completion."""
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET delivery_state='delivered', delivered_at=?, updated_at=?
                WHERE delegation_id=? AND delivery_state!='delivered'""",
@@ -380,10 +490,17 @@ def mark_completion_delivered(delegation_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+def claim_completion_delivery(
+    delegation_id: str,
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> bool:
     """Claim one pending completion across competing consumers/processes."""
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         row = conn.execute(
             "SELECT delivery_state FROM async_delegations WHERE delegation_id=?",
             (delegation_id,),
@@ -400,7 +517,33 @@ def claim_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def claim_event_delivery(evt: Dict[str, Any], consumer: str) -> Optional[str]:
+def _explicit_event_db_path(
+    evt: Dict[str, Any],
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> Optional[Path]:
+    """Return an explicit DB path if caller or event specifies one, else None."""
+    if db_path:
+        return Path(db_path)
+    if profile_home:
+        return Path(profile_home) / "state.db"
+    if isinstance(evt, dict):
+        raw_db = evt.get("_db_path") or evt.get("db_path")
+        if raw_db:
+            return Path(raw_db)
+        raw_home = evt.get("profile_home")
+        if raw_home:
+            return Path(raw_home) / "state.db"
+    return None
+
+
+def claim_event_delivery(
+    evt: Dict[str, Any],
+    consumer: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> Optional[str]:
     """Claim a durable delegation event; non-durable events need no token."""
     if evt.get("type") != "async_delegation":
         return ""
@@ -408,10 +551,22 @@ def claim_event_delivery(evt: Dict[str, Any], consumer: str) -> Optional[str]:
     if not delegation_id:
         return ""
     claim_id = f"{consumer}:{__import__('os').getpid()}:{uuid.uuid4().hex}"
-    return claim_id if claim_completion_delivery(delegation_id, claim_id) else None
+    target_db = _explicit_event_db_path(evt, db_path=db_path, profile_home=profile_home)
+    ok = (
+        claim_completion_delivery(delegation_id, claim_id, db_path=target_db)
+        if target_db is not None
+        else claim_completion_delivery(delegation_id, claim_id)
+    )
+    return claim_id if ok else None
 
 
-def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+def release_completion_delivery(
+    delegation_id: str,
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> bool:
     """Release a failed delivery claim so another consumer may retry.
 
     Attempts are counted at claim time, so a row that keeps being claimed and
@@ -422,7 +577,8 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     pending rows).
     """
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         capped = conn.execute(
             """UPDATE async_delegations SET delivery_state='dropped',
                       delivery_claim=NULL, delivery_claimed_at=NULL, updated_at=?
@@ -447,7 +603,13 @@ def release_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+def drop_completion_delivery(
+    delegation_id: str,
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> bool:
     """Terminally drop a claimed completion that can never be delivered.
 
     Used when the delivery target is permanently gone — the spawning session
@@ -457,7 +619,8 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
     completion that will be fail-closed dropped again every time.
     """
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET delivery_state='dropped',
                       updated_at=?, delivery_claim=NULL,
@@ -469,10 +632,17 @@ def drop_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
+def complete_completion_delivery(
+    delegation_id: str,
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> bool:
     """Acknowledge acceptance for the consumer holding this claim."""
     now = time.time()
-    with _DB_LOCK, _transaction() as conn:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         cur = conn.execute(
             """UPDATE async_delegations SET delivery_state='delivered',
                       delivered_at=?, updated_at=?, delivery_claim=NULL,
@@ -484,18 +654,46 @@ def complete_completion_delivery(delegation_id: str, claim_id: str) -> bool:
         return cur.rowcount == 1
 
 
-def complete_event_delivery(evt: Dict[str, Any], claim_id: str) -> None:
+def complete_event_delivery(
+    evt: Dict[str, Any],
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
     if claim_id and evt.get("type") == "async_delegation":
-        complete_completion_delivery(str(evt.get("delegation_id") or ""), claim_id)
+        delegation_id = str(evt.get("delegation_id") or "")
+        target_db = _explicit_event_db_path(evt, db_path=db_path, profile_home=profile_home)
+        if target_db is not None:
+            complete_completion_delivery(delegation_id, claim_id, db_path=target_db)
+        else:
+            complete_completion_delivery(delegation_id, claim_id)
 
 
-def release_event_delivery(evt: Dict[str, Any], claim_id: str) -> None:
+def release_event_delivery(
+    evt: Dict[str, Any],
+    claim_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> None:
     if claim_id and evt.get("type") == "async_delegation":
-        release_completion_delivery(str(evt.get("delegation_id") or ""), claim_id)
+        delegation_id = str(evt.get("delegation_id") or "")
+        target_db = _explicit_event_db_path(evt, db_path=db_path, profile_home=profile_home)
+        if target_db is not None:
+            release_completion_delivery(delegation_id, claim_id, db_path=target_db)
+        else:
+            release_completion_delivery(delegation_id, claim_id)
 
 
-def get_durable_delegation(delegation_id: str) -> Optional[Dict[str, Any]]:
-    with _DB_LOCK, _transaction() as conn:
+def get_durable_delegation(
+    delegation_id: str,
+    *,
+    db_path: Optional[str | Path] = None,
+    profile_home: Optional[str | Path] = None,
+) -> Optional[Dict[str, Any]]:
+    target_db = _resolve_db_path(db_path, profile_home, delegation_id=delegation_id)
+    with _DB_LOCK, _transaction(db_path=target_db) as conn:
         row = conn.execute(
             """SELECT origin_session, state, dispatched_at, completed_at,
                       result_json, delivery_state, delivery_attempts,
@@ -544,7 +742,7 @@ def active_count() -> int:
     with _records_lock:
         return sum(
             1 for r in _records.values()
-            if r.get("status") in {"running", "stalling", "finalizing"}
+            if r.get("status") in _LIVE_STATUSES
         )
 
 
@@ -556,7 +754,7 @@ def active_for_session(origin_ui_session_id: str) -> int:
         return sum(
             1
             for r in _records.values()
-            if r.get("status") in {"running", "stalling", "finalizing"}
+            if r.get("status") in _LIVE_STATUSES
             and str(r.get("origin_ui_session_id") or "")
             == origin_ui_session_id
         )
@@ -575,7 +773,7 @@ def active_task_count() -> int:
     with _records_lock:
         total = 0
         for r in _records.values():
-            if r.get("status") not in {"running", "finalizing"}:
+            if r.get("status") not in _LIVE_STATUSES:
                 continue
             if r.get("is_batch"):
                 goals = r.get("goals")
@@ -613,7 +811,7 @@ def has_live_for_session(
         return False
     with _records_lock:
         return any(
-            r.get("status") in {"running", "stalling", "finalizing"}
+            r.get("status") in _LIVE_STATUSES
             and _matches_session_selectors(
                 r,
                 session_key=session_key,
@@ -636,7 +834,7 @@ def _prune_completed_locked() -> None:
     completed = [
         (rid, r)
         for rid, r in _records.items()
-        if r.get("status") != "running"
+        if r.get("status") not in _LIVE_STATUSES
     ]
     if len(completed) <= _MAX_RETAINED_COMPLETED:
         return
@@ -689,6 +887,8 @@ def dispatch_async_delegation(
     interrupt_fn: Optional[Callable[[], None]] = None,
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
     progress_fn: Optional[Callable[[], tuple]] = None,
+    profile_home: Optional[str | Path] = None,
+    db_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Spawn ``runner`` on the daemon executor and return a handle immediately.
 
@@ -734,6 +934,18 @@ def dispatch_async_delegation(
     """
     delegation_id = _new_delegation_id()
     dispatched_at = time.time()
+    resolved_profile_home = (
+        str(profile_home) if profile_home else str(get_hermes_home())
+    )
+    resolved_db_path = (
+        str(db_path)
+        if db_path
+        else (
+            str(Path(profile_home) / "state.db")
+            if profile_home
+            else str(_db_path())
+        )
+    )
     record: Dict[str, Any] = {
         "delegation_id": delegation_id,
         "goal": goal,
@@ -745,6 +957,8 @@ def dispatch_async_delegation(
         "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id,
         "parent_session_id": parent_session_id,
+        "profile_home": resolved_profile_home,
+        "_db_path": resolved_db_path,
         "status": "running",
         "dispatched_at": dispatched_at,
         "completed_at": None,
@@ -776,9 +990,6 @@ def dispatch_async_delegation(
             }
         _records[delegation_id] = record
 
-    _persist_dispatch(record)
-    executor = _get_executor(max_async_children)
-
     def _worker() -> None:
         result: Dict[str, Any] = {}
         status = "error"
@@ -799,13 +1010,26 @@ def dispatch_async_delegation(
             _finalize(delegation_id, result, status)
 
     try:
+        _persist_dispatch(record)
+        executor = _get_executor(max_async_children)
         # Propagate the dispatching profile so the detached child resolves
         # get_hermes_home() under the right profile.
         executor.submit(propagate_context_to_thread(_worker))
-    except Exception as exc:  # pragma: no cover — pool submit failure is rare
+    except Exception as exc:
         with _records_lock:
             _records.pop(delegation_id, None)
-        _delete_durable_delegation(delegation_id)
+        try:
+            _delete_durable_delegation(
+                delegation_id,
+                db_path=resolved_db_path,
+                profile_home=resolved_profile_home,
+            )
+        except Exception:
+            logger.debug(
+                "Rollback cleanup of durable delegation %s failed",
+                delegation_id,
+                exc_info=True,
+            )
         return {
             "status": "rejected",
             "error": f"Failed to schedule async delegation: {exc}",
@@ -918,7 +1142,17 @@ def _push_completion_event(
     ):
         if _k in result:
             evt[_k] = result[_k]
-    _persist_completion(evt, result)
+    if record.get("profile_home"):
+        evt["profile_home"] = record["profile_home"]
+    _rec_db = record.get("_db_path") or record.get("db_path")
+    if _rec_db:
+        evt["db_path"] = _rec_db
+    _persist_completion(
+        evt,
+        result,
+        db_path=_rec_db,
+        profile_home=record.get("profile_home"),
+    )
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
@@ -945,6 +1179,8 @@ def dispatch_async_delegation_batch(
     max_async_children: int = _DEFAULT_MAX_ASYNC_CHILDREN,
     delegation_id: Optional[str] = None,
     progress_fn: Optional[Callable[[], tuple]] = None,
+    profile_home: Optional[str | Path] = None,
+    db_path: Optional[str | Path] = None,
 ) -> Dict[str, Any]:
     """Dispatch a WHOLE fan-out batch as ONE background unit.
 
@@ -968,6 +1204,18 @@ def dispatch_async_delegation_batch(
     """
     delegation_id = delegation_id or _new_delegation_id()
     dispatched_at = time.time()
+    resolved_profile_home = (
+        str(profile_home) if profile_home else str(get_hermes_home())
+    )
+    resolved_db_path = (
+        str(db_path)
+        if db_path
+        else (
+            str(Path(profile_home) / "state.db")
+            if profile_home
+            else str(_db_path())
+        )
+    )
     n = len(goals)
     # A combined goal label for status listings / the completion header.
     combined_goal = (
@@ -985,6 +1233,8 @@ def dispatch_async_delegation_batch(
         "origin_ui_session_id": origin_ui_session_id,
         "origin_session_id": origin_session_id,
         "parent_session_id": parent_session_id,
+        "profile_home": resolved_profile_home,
+        "_db_path": resolved_db_path,
         "status": "running",
         "dispatched_at": dispatched_at,
         "completed_at": None,
@@ -1012,9 +1262,6 @@ def dispatch_async_delegation_batch(
             }
         _records[delegation_id] = record
 
-    _persist_dispatch(record)
-    executor = _get_executor(max_async_children)
-
     def _worker() -> None:
         combined: Dict[str, Any] = {}
         status = "error"
@@ -1041,12 +1288,25 @@ def dispatch_async_delegation_batch(
             _finalize_batch(delegation_id, combined, status)
 
     try:
+        _persist_dispatch(record)
+        executor = _get_executor(max_async_children)
         # Propagate the dispatching profile to the detached batch children.
         executor.submit(propagate_context_to_thread(_worker))
-    except Exception as exc:  # pragma: no cover
+    except Exception as exc:
         with _records_lock:
             _records.pop(delegation_id, None)
-        _delete_durable_delegation(delegation_id)
+        try:
+            _delete_durable_delegation(
+                delegation_id,
+                db_path=resolved_db_path,
+                profile_home=resolved_profile_home,
+            )
+        except Exception:
+            logger.debug(
+                "Rollback cleanup of durable batch delegation %s failed",
+                delegation_id,
+                exc_info=True,
+            )
         return {
             "status": "rejected",
             "error": f"Failed to schedule async delegation batch: {exc}",
@@ -1127,7 +1387,17 @@ def _push_batch_completion_event(
     ):
         if _k in combined:
             evt[_k] = combined[_k]
-    _persist_completion(evt, combined)
+    if event_record.get("profile_home"):
+        evt["profile_home"] = event_record["profile_home"]
+    _rec_db = event_record.get("_db_path") or event_record.get("db_path")
+    if _rec_db:
+        evt["db_path"] = _rec_db
+    _persist_completion(
+        evt,
+        combined,
+        db_path=_rec_db,
+        profile_home=event_record.get("profile_home"),
+    )
     try:
         process_registry.completion_queue.put(evt)
     except Exception as exc:  # pragma: no cover
@@ -1163,9 +1433,10 @@ def _stale_monitor_loop() -> None:
 
     Per sweep, for every running record with a ``progress_fn``:
 
-    - Sample ``(token, in_tool)``. A changed token refreshes the record's
-      progress timestamp — a child that keeps advancing is never touched, no
-      matter how long it runs.
+    - Sample ``(token, in_tool)`` OUTSIDE ``_records_lock`` so a slow sampler
+      never blocks dispatches or finalizations. A changed token refreshes the
+      record's progress timestamp — a child that keeps advancing is never
+      touched, no matter how long it runs.
     - A frozen token past the idle/in-tool threshold marks the record
       ``stalling``: we call ``interrupt_fn`` so a responsive-but-slow child
       can unwind and deliver its (partial) result through the normal
@@ -1175,16 +1446,18 @@ def _stale_monitor_loop() -> None:
       the owning session hears an outcome and the async slot frees. A late
       runner return after that is ignored by ``_begin_finalization``.
     """
+    global _monitor_thread
     while not _monitor_stop.wait(_STALE_CHECK_INTERVAL):
         now = time.time()
         stalled: List[tuple] = []  # (delegation_id, is_batch, quiet_for, in_tool)
         expired: List[str] = []  # stalling past grace → force-finalize
-        any_monitorable = False
+        samplers: List[tuple[str, Callable]] = []
+
+        # Phase 1: snapshot monitorable records under _records_lock.
         with _records_lock:
             for record in _records.values():
                 status = record.get("status")
                 if status == "stalling":
-                    any_monitorable = True
                     interrupted_at = record.get("_interrupted_at") or now
                     if now - interrupted_at >= _STALL_GRACE_SECONDS:
                         expired.append(record["delegation_id"])
@@ -1192,26 +1465,43 @@ def _stale_monitor_loop() -> None:
                 if status != "running":
                     continue
                 progress_fn = record.get("progress_fn")
-                if progress_fn is None:
+                if callable(progress_fn):
+                    samplers.append((record["delegation_id"], progress_fn))
+
+        # Phase 2: invoke progress_fn() OUTSIDE _records_lock.
+        sampled: List[tuple[str, bool, Any, bool]] = []
+        for delegation_id, progress_fn in samplers:
+            try:
+                token, in_tool = progress_fn()
+                sampled.append((delegation_id, True, token, bool(in_tool)))
+            except Exception:
+                # An unreadable child must not look permanently healthy —
+                # keep the last timestamp running instead of refreshing it.
+                sampled.append((delegation_id, False, None, False))
+
+        # Phase 3: apply sampled progress/stall transitions under _records_lock.
+        apply_now = time.time()
+        with _records_lock:
+            for delegation_id, ok, token, in_tool in sampled:
+                record = _records.get(delegation_id)
+                if record is None or record.get("status") != "running":
                     continue
-                any_monitorable = True
-                try:
-                    token, in_tool = progress_fn()
-                except Exception:
-                    # An unreadable child must not look permanently healthy —
-                    # keep the last timestamp running instead of refreshing it.
-                    token, in_tool = record.get("_progress_token"), False
+                if record.get("progress_fn") is None:
+                    continue
+                if not ok:
+                    token = record.get("_progress_token")
+                    in_tool = False
                 if token != record.get("_progress_token"):
                     record["_progress_token"] = token
-                    record["_progress_ts"] = now
+                    record["_progress_ts"] = apply_now
                     continue
-                quiet_for = now - (record.get("_progress_ts") or now)
+                quiet_for = apply_now - (record.get("_progress_ts") or apply_now)
                 limit = (
                     _STALE_IN_TOOL_SECONDS if in_tool else _STALE_IDLE_SECONDS
                 )
                 if quiet_for >= limit:
                     record["status"] = "stalling"
-                    record["_interrupted_at"] = now
+                    record["_interrupted_at"] = apply_now
                     # Structured stall context for the terminal event and
                     # status listings (#51690): how long progress was frozen,
                     # which threshold applied, and whether the child was
@@ -1227,6 +1517,16 @@ def _stale_monitor_loop() -> None:
                             in_tool,
                         )
                     )
+            any_monitorable = any(
+                r.get("status") == "stalling"
+                or (
+                    r.get("status") == "running"
+                    and r.get("progress_fn") is not None
+                )
+                for r in _records.values()
+            )
+
+        # Phase 4: invoke side effects outside _records_lock.
         for delegation_id, _is_batch, quiet_for, in_tool in stalled:
             logger.warning(
                 "Async delegation %s made no progress for %.0fs "
@@ -1246,8 +1546,26 @@ def _stale_monitor_loop() -> None:
                     )
         for delegation_id in expired:
             _finalize_stalled(delegation_id)
+
         if not any_monitorable:
-            return
+            # Close the exit race with _ensure_stale_monitor() by re-checking
+            # under _monitor_lock -> _records_lock before clearing _monitor_thread.
+            with _monitor_lock:
+                if _monitor_stop.is_set():
+                    return
+                with _records_lock:
+                    still_monitorable = any(
+                        r.get("status") == "stalling"
+                        or (
+                            r.get("status") == "running"
+                            and r.get("progress_fn") is not None
+                        )
+                        for r in _records.values()
+                    )
+                if not still_monitorable:
+                    if _monitor_thread is threading.current_thread():
+                        _monitor_thread = None
+                    return
 
 
 def _finalize_stalled(delegation_id: str) -> None:

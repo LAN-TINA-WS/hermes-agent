@@ -33,6 +33,9 @@ export type ChatMessage = {
 
 export type GatewayEventPayload = {
   text?: string
+  user?: string
+  display_kind?: string
+  reasoning?: string
   rendered?: string
   status?: string
   message?: string
@@ -225,42 +228,15 @@ export function collectUnspokenTurnSpeech(
   return { id, pending, text: parts.join('\n\n') }
 }
 
-const normalizeWs = (value: string) => value.replace(/\s+/g, ' ').trim()
-
 /**
  * Merge the final assistant text into a message's parts.
  *
- * - Removes all existing `text` parts (they were streamed deltas, now superseded
- *   by the authoritative final response).
- * - Keeps `reasoning` parts, but drops one that the final text fully covers
- *   (reasoning ⊆ final) — the final restates it. A short final ("Done.") must
- *   NOT swallow a longer reasoning block that merely starts with it (#61447).
+ * - Replaces streamed `text` parts with the authoritative final response.
+ * - Keeps independent reasoning even when the final text shares its prefix.
  * - Keeps all other part types (tool-call, image, etc.).
- * - Appends the final text as a new text part.
  */
 export function mergeFinalAssistantText(parts: ChatMessagePart[], finalText: string): ChatMessagePart[] {
-  const dedupeReference = normalizeWs(finalText)
-
-  const kept = parts.filter(part => {
-    if (part.type === 'text') {
-      // Sealed text parts were already finalized into their own bubbles —
-      // this filter only runs on the LAST streaming bubble, so there are no
-      // sealed parts here. All text parts are streamed deltas that get
-      // replaced by the authoritative final text.
-      return false
-    }
-
-    if (part.type !== 'reasoning' || !dedupeReference) {
-      return true
-    }
-
-    // Reasoning is a restatement only when the final FULLY covers it.
-    // The reverse direction is not considered — a short final must not
-    // swallow a longer reasoning block (#61447).
-    const r = normalizeWs(part.text)
-
-    return !(r && dedupeReference.startsWith(r))
-  })
+  const kept = parts.filter(part => part.type !== 'text')
 
   return finalText ? [...kept, assistantTextPart(finalText)] : kept
 }
@@ -384,6 +360,10 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
 
   if (message.display_kind === 'auto_continue') {
     return 'resumed interrupted turn'
+  }
+
+  if (message.display_kind === 'turn_interrupted') {
+    return content.trim() || 'Interrupted by user.'
   }
 
   if (message.display_kind === 'async_delegation_complete') {
@@ -984,12 +964,41 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       timelineDisplayContent(message, displayContentForMessage(message.role, content))
     )
 
+    if (message.display_kind === 'turn_error') {
+      flushPendingTools(index)
+      activeAssistantIndex = null
+      const metadataError = parseDisplayMetadata(message.display_metadata)?.error
+      const errorText =
+        (typeof metadataError === 'string' && metadataError.trim()) ||
+        rawDisplayContent?.trim() ||
+        'Hermes reported an error'
+      const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
+
+      result.push({
+        id: rowId !== undefined ? `row-${rowId}-assistant` : `${message.timestamp || Date.now()}-${index}-assistant-error`,
+        role: 'assistant',
+        parts: [],
+        error: errorText,
+        pending: false,
+        timestamp: message.timestamp,
+        ...(rowId !== undefined ? { rowId } : {})
+      })
+
+      return
+    }
+
     const displayRole =
       message.display_kind === 'model_switch' ||
       message.display_kind === 'async_delegation_complete' ||
-      message.display_kind === 'auto_continue'
+      message.display_kind === 'auto_continue' ||
+      message.display_kind === 'turn_interrupted'
         ? 'system'
         : message.role
+
+    if (displayRole !== 'assistant') {
+      flushPendingTools(index)
+      activeAssistantIndex = null
+    }
 
     // Persisted user turns carry `@image:<path>` directive lines inline in
     // the text (see tui_gateway/server.py's persist-time rewrite). The
@@ -1040,7 +1049,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       return
     }
 
-    if (message.role === 'assistant') {
+    if (displayRole === 'assistant') {
       if (pendingToolParts.length) {
         if (!appendPartsToActiveAssistant(pendingToolParts, message.timestamp ?? pendingToolTimestamp)) {
           parts.unshift(...pendingToolParts)
@@ -1060,6 +1069,17 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       if (activeAssistant && (currentHasToolCall || activeHasToolCall)) {
         activeAssistant.parts = [...activeAssistant.parts, ...parts]
         activeAssistant.timestamp = message.timestamp ?? activeAssistant.timestamp
+        const mergedReactions = messageReactions(message.display_metadata)
+
+        if (mergedReactions.length) {
+          activeAssistant.reactions = mergedReactions
+        }
+
+        const mergedRowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
+
+        if (activeAssistant.rowId === undefined && mergedRowId !== undefined) {
+          activeAssistant.rowId = mergedRowId
+        }
 
         return
       }
@@ -1070,11 +1090,13 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const reactions = messageReactions(message.display_metadata)
     // Gateway resume names the durable row id `row_id`; the REST transcript
     // prefetch ships the same messages.id as a numeric `id`. Either one lets
-    // reactions address this exact row later.
+    // reactions address this exact row later — and gives persisted messages a
+    // globally unique, stable id that never collides across branches or shifts
+    // when hidden rows are filtered.
     const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
 
     result.push({
-      id: `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+      id: rowId !== undefined ? `row-${rowId}-${displayRole}` : `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
       parts,
       timestamp: message.timestamp,
@@ -1083,7 +1105,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       ...(extractedAttachmentRefs ? { attachmentRefs: extractedAttachmentRefs } : {})
     })
 
-    activeAssistantIndex = message.role === 'assistant' ? result.length - 1 : null
+    activeAssistantIndex = displayRole === 'assistant' ? result.length - 1 : null
   })
   flushPendingTools(messages.length)
 
@@ -1093,7 +1115,11 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
 
   return withUniqueToolCallIds(
     withoutGeneratedImageEchoes.filter(
-      m => chatMessageText(m).trim() || m.parts.some(part => part.type !== 'text') || m.attachmentRefs?.length
+      m =>
+        Boolean(m.error) ||
+        chatMessageText(m).trim() ||
+        m.parts.some(part => part.type !== 'text') ||
+        m.attachmentRefs?.length
     )
   )
 }
@@ -1122,51 +1148,271 @@ export function preserveLocalAssistantErrors(
     }
   })
 
-  const existingIds = new Set(mergedNextMessages.map(message => message.id))
-  const preserveIds = new Set<string>()
   const normalize = (value: string) => value.replace(/\s+/g, ' ').trim()
-  const tailUserInNext = [...mergedNextMessages].reverse().find(message => message.role === 'user' && !message.hidden)
-  const tailUserText = tailUserInNext ? normalize(chatMessageText(tailUserInNext)) : ''
-  const tailUserRefs = tailUserInNext ? (tailUserInNext.attachmentRefs ?? []).join('\n') : ''
+  const normalizeAttachmentRef = (ref: string) => {
+    const trimmed = ref.trim()
 
-  const matchesTailUserInNext = (candidate: ChatMessage) =>
-    Boolean(tailUserInNext) &&
-    normalize(chatMessageText(candidate)) === tailUserText &&
-    (candidate.attachmentRefs ?? []).join('\n') === tailUserRefs
+    // Optimistic image attachments carry inline `data:image/...` preview URLs
+    // while persisted DB rows carry `@image:/path/...` refs. Normalize both to
+    // a shared image-slot token so failed image turns still anchor in place
+    // instead of duplicating at the bottom of the transcript on switch.
+    if (trimmed.startsWith('data:image/') || trimmed.startsWith('@image:')) {
+      return '@image-slot'
+    }
+
+    return trimmed
+  }
+  const userSignature = (message: ChatMessage) =>
+    `${normalize(chatMessageText(message))}\u0000${(message.attachmentRefs ?? []).map(normalizeAttachmentRef).join('\n')}`
+
+  const existingIds = new Set(mergedNextMessages.map(message => message.id))
+
+  // Unanswered visible user messages across the ENTIRE transcript — not only
+  // the trailing run after the last assistant. When Turn 1 fails locally
+  // `(U1, E1)` and Turn 2 later succeeds `(U2, A2)`, `U1` is still followed
+  // directly by `U2` (no assistant reply in between); indexing all unanswered
+  // users anchors `E1` right after `U1` instead of cloning `(U1, E1)` to the
+  // very bottom after `A2`.
+  // Also index users whose turn ALREADY carries a persisted/projected error
+  // (`erroredUsersBySig`) so a local error on that turn does not steal a later
+  // unanswered duplicate prompt from `unansweredUsersBySig`.
+  const unansweredUsersBySig = new Map<string, number[]>()
+  const erroredUsersBySig = new Map<string, Array<{ errorNorm: string; index: number }>>()
+  const nextIndexByRowId = new Map<number, number>()
+
+  for (let index = 0; index < mergedNextMessages.length; index += 1) {
+    const candidate = mergedNextMessages[index]
+
+    if (candidate.rowId !== undefined && candidate.role === 'user' && !candidate.hidden) {
+      nextIndexByRowId.set(candidate.rowId, index)
+    }
+
+    if (candidate.role !== 'user' || candidate.hidden) {
+      continue
+    }
+
+    let nextVisibleRole: ChatMessage['role'] | null = null
+    let nextVisibleErrorNorm = ''
+
+    for (let probe = index + 1; probe < mergedNextMessages.length; probe += 1) {
+      const nextCandidate = mergedNextMessages[probe]
+
+      if (nextCandidate.hidden || nextCandidate.role === 'system') {
+        continue
+      }
+
+      nextVisibleRole = nextCandidate.role
+      nextVisibleErrorNorm = nextCandidate.role === 'assistant' && nextCandidate.error ? normalize(nextCandidate.error) : ''
+      break
+    }
+
+    const sig = userSignature(candidate)
+
+    if (nextVisibleRole !== 'assistant') {
+      const list = unansweredUsersBySig.get(sig) ?? []
+      list.push(index)
+      unansweredUsersBySig.set(sig, list)
+    } else if (nextVisibleErrorNorm) {
+      const list = erroredUsersBySig.get(sig) ?? []
+      list.push({ errorNorm: nextVisibleErrorNorm, index })
+      erroredUsersBySig.set(sig, list)
+    }
+  }
+
+  const nextIndexById = new Map(mergedNextMessages.map((message, index) => [message.id, index]))
+  const splicesAfterIndex = new Map<number, ChatMessage[]>()
+  const tailPreserved: ChatMessage[] = []
+  const handledErrorIds = new Set<string>()
+  const handledTailUserIds = new Set<string>()
+
+  const turnAfterAnchorHasError = (anchorIndex: number, errorNorm: string): boolean => {
+    for (let probe = anchorIndex + 1; probe < mergedNextMessages.length; probe += 1) {
+      const candidate = mergedNextMessages[probe]
+
+      if (candidate.hidden || candidate.role === 'system') {
+        continue
+      }
+
+      if (candidate.role === 'user') {
+        break
+      }
+
+      if (candidate.role === 'assistant' && candidate.error && (!errorNorm || normalize(candidate.error) === errorNorm)) {
+        return true
+      }
+    }
+
+    return (splicesAfterIndex.get(anchorIndex) ?? []).some(
+      candidate => candidate.role === 'assistant' && Boolean(candidate.error) && (!errorNorm || normalize(candidate.error ?? '') === errorNorm)
+    )
+  }
+
+  const leadingNextHasError = (errorNorm: string): boolean => {
+    for (const candidate of mergedNextMessages) {
+      if (candidate.hidden || candidate.role === 'system') {
+        continue
+      }
+
+      if (candidate.role === 'user') {
+        break
+      }
+
+      if (candidate.role === 'assistant' && candidate.error && (!errorNorm || normalize(candidate.error) === errorNorm)) {
+        return true
+      }
+    }
+
+    return false
+  }
 
   for (let index = 0; index < currentMessages.length; index += 1) {
     const message = currentMessages[index]
 
-    if (message.role !== 'assistant' || !message.error || message.hidden || existingIds.has(message.id)) {
+    if (
+      message.role !== 'assistant' ||
+      !message.error ||
+      message.hidden ||
+      existingIds.has(message.id) ||
+      handledErrorIds.has(message.id)
+    ) {
       continue
     }
 
-    preserveIds.add(message.id)
+    const normalizedErr = normalize(message.error)
+
+    handledErrorIds.add(message.id)
+
+    let ownerUser: ChatMessage | null = null
 
     for (let probe = index - 1; probe >= 0; probe -= 1) {
       const candidate = currentMessages[probe]
 
-      if (candidate.hidden) {
+      if (candidate.hidden || candidate.role === 'system') {
         continue
       }
 
-      if (candidate.role === 'user' && !existingIds.has(candidate.id) && !matchesTailUserInNext(candidate)) {
-        preserveIds.add(candidate.id)
+      if (candidate.role === 'user') {
+        ownerUser = candidate
       }
 
       break
     }
+
+    const settledError: ChatMessage = { ...message, pending: false }
+
+    if (ownerUser) {
+      const sig = userSignature(ownerUser)
+      const directAnchorIndex =
+        nextIndexById.get(ownerUser.id) ??
+        (ownerUser.rowId !== undefined ? nextIndexByRowId.get(ownerUser.rowId) : undefined)
+      const matchedUnansweredIndices = unansweredUsersBySig.get(sig)
+
+      if (directAnchorIndex === undefined) {
+        const matchedErrored = erroredUsersBySig.get(sig)
+        const nextUnansweredIndex = matchedUnansweredIndices?.[0]
+
+        if (
+          matchedErrored &&
+          matchedErrored.length > 0 &&
+          matchedErrored[0].errorNorm === normalizedErr &&
+          (nextUnansweredIndex === undefined || matchedErrored[0].index < nextUnansweredIndex)
+        ) {
+          matchedErrored.shift()
+          continue
+        }
+      }
+
+      const anchorIndex =
+        directAnchorIndex !== undefined
+          ? directAnchorIndex
+          : matchedUnansweredIndices && matchedUnansweredIndices.length > 0
+            ? matchedUnansweredIndices.shift()
+            : undefined
+
+      if (anchorIndex !== undefined) {
+        if (turnAfterAnchorHasError(anchorIndex, normalizedErr)) {
+          continue
+        }
+
+        // Owner user message already exists in `mergedNextMessages`: never
+        // duplicate the user bubble. If the very next message is an assistant
+        // reply with matching partial text and no error, attach the error in
+        // place; otherwise splice the error immediately after its owner user
+        // so chronological order is preserved even when newer user turns follow.
+        const nextRow = mergedNextMessages[anchorIndex + 1]
+
+        if (
+          nextRow &&
+          nextRow.role === 'assistant' &&
+          !nextRow.hidden &&
+          !nextRow.error &&
+          normalize(chatMessageText(settledError)) &&
+          normalize(chatMessageText(nextRow)) === normalize(chatMessageText(settledError))
+        ) {
+          mergedNextMessages[anchorIndex + 1] = {
+            ...nextRow,
+            error: settledError.error,
+            pending: false
+          }
+          continue
+        }
+
+        const bucket = splicesAfterIndex.get(anchorIndex) ?? []
+        bucket.push(settledError)
+        splicesAfterIndex.set(anchorIndex, bucket)
+        continue
+      }
+
+      const tailOwnerIdx = !existingIds.has(ownerUser.id)
+        ? tailPreserved.findIndex(candidate => candidate.id === ownerUser.id)
+        : -1
+
+      if (tailOwnerIdx >= 0) {
+        const tailAlreadyHasError = tailPreserved
+          .slice(tailOwnerIdx + 1)
+          .some(
+            candidate =>
+              candidate.role === 'assistant' &&
+              Boolean(candidate.error) &&
+              (!normalizedErr || normalize(candidate.error ?? '') === normalizedErr)
+          )
+
+        if (tailAlreadyHasError) {
+          continue
+        }
+      }
+
+      if (!existingIds.has(ownerUser.id) && !handledTailUserIds.has(ownerUser.id)) {
+        handledTailUserIds.add(ownerUser.id)
+        tailPreserved.push({ ...ownerUser, pending: false })
+      }
+    } else if (leadingNextHasError(normalizedErr)) {
+      continue
+    }
+
+    tailPreserved.push(settledError)
   }
 
-  if (preserveIds.size === 0) {
+  if (splicesAfterIndex.size === 0 && tailPreserved.length === 0) {
     return mergedNextMessages
   }
 
-  const preserved = currentMessages
-    .filter(message => preserveIds.has(message.id))
-    .map(message => ({ ...message, pending: false }))
+  const result: ChatMessage[] = []
 
-  return [...mergedNextMessages, ...preserved]
+  for (let index = 0; index < mergedNextMessages.length; index += 1) {
+    result.push(mergedNextMessages[index])
+    const spliced = splicesAfterIndex.get(index)
+
+    if (spliced) {
+      result.push(...spliced)
+    }
+  }
+
+  if (tailPreserved.length > 0) {
+    result.push(...tailPreserved)
+  }
+
+  return result
 }
 
 export function branchGroupForUser(userMessage: ChatMessage): string {

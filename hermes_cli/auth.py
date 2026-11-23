@@ -1805,13 +1805,31 @@ def is_provider_explicitly_configured(provider_id: str) -> bool:
         pass
 
     # 2. Check config.yaml model.provider and other explicit provider slots.
+    explicit_disabled = False
     try:
-        from hermes_cli.config import load_config
+        from hermes_cli.config import is_provider_enabled, load_config
         cfg = load_config()
         model_cfg = cfg.get("model")
         if isinstance(model_cfg, dict):
             cfg_provider = (model_cfg.get("provider") or "").strip().lower()
             if cfg_provider == normalized:
+                return True
+
+        providers_cfg = cfg.get("providers")
+        if isinstance(providers_cfg, dict):
+            for pname, pcfg in providers_cfg.items():
+                if str(pname or "").strip().lower() == normalized and isinstance(pcfg, dict):
+                    if is_provider_enabled(pcfg):
+                        return True
+                    explicit_disabled = True
+
+        # Vertex AI stores project/region routing under top-level ``vertex:`` in
+        # config.yaml (with project_id="" in DEFAULT_CONFIG). A non-empty
+        # project_id means the user explicitly configured Vertex in Hermes, even
+        # when model.provider currently points elsewhere.
+        if normalized == "vertex" and not explicit_disabled:
+            vertex_cfg = cfg.get("vertex")
+            if isinstance(vertex_cfg, dict) and str(vertex_cfg.get("project_id") or "").strip():
                 return True
 
         # MoA presets are explicit model selections too.  A user who configured
@@ -1863,6 +1881,15 @@ def is_provider_explicitly_configured(provider_id: str) -> bool:
             if env_var in _IMPLICIT_ENV_VARS:
                 continue
             if has_usable_secret(os.getenv(env_var, "")):
+                return True
+    elif (normalized == "vertex" or (pconfig and getattr(pconfig, "auth_type", "") == "vertex")) and not explicit_disabled:
+        for env_var in (
+            "VERTEX_CREDENTIALS_PATH",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "VERTEX_PROJECT_ID",
+        ):
+            val = (os.getenv(env_var) or "").strip()
+            if val and val.lower() not in _PLACEHOLDER_SECRET_VALUES:
                 return True
 
     # 4. Check persisted credential-pool entries that came from EXPLICIT flows

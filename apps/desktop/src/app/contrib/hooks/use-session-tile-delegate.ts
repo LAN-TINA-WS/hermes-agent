@@ -2,11 +2,12 @@ import { useEffect } from 'react'
 
 import { getSessionMessages, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { toChatMessages } from '@/lib/chat-messages'
+import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { publishSessionState, setSessionTileDelegate } from '@/store/session-states'
 import type { SessionResumeResponse } from '@/types/hermes'
 
 import type { usePromptActions } from '../../session/hooks/use-prompt-actions'
-import { resolveSessionProfile } from '../../session/hooks/use-session-actions/utils'
+import { appendLiveSessionProjection, resolveSessionProfile } from '../../session/hooks/use-session-actions/utils'
 import type { useSessionStateCache } from '../../session/hooks/use-session-state-cache'
 import type { GatewayRequester } from '../types'
 
@@ -15,6 +16,7 @@ type SessionStateCache = ReturnType<typeof useSessionStateCache>
 interface SessionTileDelegateParams {
   archiveSession: (storedSessionId: string) => Promise<unknown>
   branchStoredSession: (storedSessionId: string) => Promise<unknown>
+  evictSessionRuntime?: SessionStateCache['evictSessionRuntime']
   executeSlashCommand: ReturnType<typeof usePromptActions>['executeSlashCommand']
   removeSession: (storedSessionId: string) => Promise<unknown>
   requestGateway: GatewayRequester
@@ -33,6 +35,7 @@ interface SessionTileDelegateParams {
 export function useSessionTileDelegate({
   archiveSession,
   branchStoredSession,
+  evictSessionRuntime,
   executeSlashCommand,
   removeSession,
   requestGateway,
@@ -50,6 +53,9 @@ export function useSessionTileDelegate({
       },
       deleteSession: async storedSessionId => {
         await removeSession(storedSessionId)
+      },
+      evictRuntime: runtimeId => {
+        evictSessionRuntime?.(runtimeId)
       },
       executeSlash: async (rawCommand, sessionId) => {
         await executeSlashCommand(rawCommand, { sessionId })
@@ -73,6 +79,7 @@ export function useSessionTileDelegate({
         // launch-profile DB and fork the conversation into the wrong profile —
         // the same cross-profile bleed the recovery resumes had (#67603).
         const profile = await resolveSessionProfile(storedSessionId)
+        const resolvedProfile = normalizeProfileKey(profile ?? $activeGatewayProfile.get())
 
         const [prefetch, resumed] = await Promise.all([
           getSessionMessages(storedSessionId, profile).catch(() => null),
@@ -90,15 +97,38 @@ export function useSessionTileDelegate({
           throw new Error('resume returned no session id')
         }
 
+        let effectiveMessages = prefetch?.messages ?? resumed?.messages ?? []
+
+        if (!prefetch && resumed?.messages_omitted && effectiveMessages.length === 0) {
+          try {
+            const full = await requestGateway<SessionResumeResponse>('session.activate', {
+              session_id: runtimeId,
+              cols: 96,
+              omit_messages: false
+            })
+
+            if (full?.messages?.length) {
+              effectiveMessages = full.messages
+            }
+          } catch {
+            // Keep fallback empty list if WS full fetch also fails.
+          }
+        }
+
+        const hydratedBase = toChatMessages(effectiveMessages)
+        const hydratedMessages =
+          resumed?.inflight || resumed?.queued ? appendLiveSessionProjection(hydratedBase, resumed) : hydratedBase
+
         updateSessionState(
           runtimeId,
           state => ({
             ...state,
-            busy: Boolean(resumed?.info?.running),
-            messages:
-              state.messages.length > 0 ? state.messages : toChatMessages(prefetch?.messages ?? resumed?.messages ?? [])
+            busy: Boolean(resumed?.running ?? resumed?.info?.running),
+            messages: state.messages.length > 0 ? state.messages : hydratedMessages,
+            profile: resolvedProfile
           }),
-          storedSessionId
+          resumed?.session_key || resumed?.resumed || storedSessionId,
+          resolvedProfile
         )
 
         return runtimeId
@@ -111,6 +141,7 @@ export function useSessionTileDelegate({
   }, [
     archiveSession,
     branchStoredSession,
+    evictSessionRuntime,
     executeSlashCommand,
     removeSession,
     requestGateway,

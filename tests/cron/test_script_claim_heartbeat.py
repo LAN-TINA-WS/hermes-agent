@@ -163,3 +163,47 @@ def test_script_heartbeat_uses_captured_claim_owner(tmp_path, monkeypatch):
             "at": replacement_timestamp,
             "by": "replacement-owner",
         }
+
+
+def test_long_running_recurring_script_also_refreshes_owned_claim(tmp_path, monkeypatch):
+    """T2-P0-5: recurring jobs with a run_claim heartbeat just like one-shots."""
+    import cron.jobs as jobs
+    import cron.scheduler as scheduler
+
+    profile_home = tmp_path / "profile"
+    profile_home.mkdir()
+    original_timestamp = "2026-07-12T12:00:00+00:00"
+    refreshed_timestamp = "2026-07-12T12:05:00+00:00"
+    monkeypatch.setattr(jobs, "_hermes_now", lambda: datetime.fromisoformat(refreshed_timestamp))
+    monkeypatch.setattr(scheduler, "_RUN_CLAIM_HEARTBEAT_SECONDS", 0.01)
+
+    job = {
+        "id": "recurring-script",
+        "script": "watchdog.py",
+        "schedule": {"kind": "interval", "minutes": 5},
+        "run_claim": {"at": original_timestamp, "by": "recurring-owner"},
+    }
+    with jobs.use_cron_store(profile_home):
+        jobs.save_jobs([job])
+
+    heartbeat_seen = threading.Event()
+    real_heartbeat = jobs.heartbeat_run_claim
+
+    def _observed_heartbeat(job_id: str, *, expected_owner: str) -> bool:
+        updated = real_heartbeat(job_id, expected_owner=expected_owner)
+        heartbeat_seen.set()
+        return updated
+
+    def _blocking_script(_script_path: str, **kwargs) -> tuple[bool, str]:
+        assert heartbeat_seen.wait(timeout=2)
+        return True, "ok"
+
+    monkeypatch.setattr(scheduler, "heartbeat_run_claim", _observed_heartbeat)
+    monkeypatch.setattr(scheduler, "_run_job_script", _blocking_script)
+
+    with jobs.use_cron_store(profile_home):
+        assert scheduler._run_job_script_with_claim_heartbeat(job, "watchdog.py") == (True, "ok")
+        assert jobs.get_job("recurring-script")["run_claim"] == {
+            "at": refreshed_timestamp,
+            "by": "recurring-owner",
+        }

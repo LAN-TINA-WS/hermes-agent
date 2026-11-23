@@ -7,12 +7,14 @@
  */
 
 import { useStore } from '@nanostores/react'
+import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { ContribBoundary } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { Contribution } from '@/contrib/types'
 import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
+import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 import { PANE_TOGGLE_REVEAL_EVENT } from '../..'
@@ -107,6 +109,10 @@ export function NarrowOverlays() {
   const sideOf = (c: Contribution) => (paneChrome(c).placement === 'left' ? 'left' : 'right')
   const revealed = reveal ? collapsibles.find(p => p.id === reveal.id) : undefined
   const sides = [...new Set(collapsibles.map(sideOf))]
+  const enterSec = motionSec(0.21)
+  const exitSec = motionSec(0.15)
+  const revealedSide = revealed ? sideOf(revealed) : 'right'
+  const slideOffset = revealedSide === 'left' ? '-100%' : '100%'
 
   return (
     <>
@@ -125,22 +131,30 @@ export function NarrowOverlays() {
         />
       ))}
 
-      {revealed && (
-        <div
-          className={cn(
-            'absolute inset-y-0 z-40 flex flex-col overflow-hidden bg-(--ui-sidebar-surface-background) shadow-2xl',
-            sideOf(revealed) === 'left'
-              ? 'left-0 border-r border-(--ui-stroke-secondary)'
-              : 'right-0 border-l border-(--ui-stroke-secondary)'
-          )}
-          onMouseLeave={() => setReveal(current => (current?.pinned ? current : null))}
-          // Match the pane's docked width (sessions ~237px, files its rail
-          // width) instead of a fat fixed 20rem — capped for tiny screens.
-          style={{ width: `min(${(revealed.data as { width?: string } | undefined)?.width ?? '18rem'}, 85vw)` }}
-        >
-          <ContribBoundary id={revealed.id}>{revealed.render?.()}</ContribBoundary>
-        </div>
-      )}
+      <AnimatePresence>
+        {revealed && (
+          <motion.div
+            animate={{ opacity: 1, x: 0 }}
+            className={cn(
+              'absolute inset-y-0 z-40 flex flex-col overflow-hidden bg-(--ui-sidebar-surface-background) shadow-2xl',
+              revealedSide === 'left'
+                ? 'left-0 border-r border-(--ui-stroke-secondary)'
+                : 'right-0 border-l border-(--ui-stroke-secondary)'
+            )}
+            data-native-motion="narrow-drawer"
+            exit={{ opacity: 0.45, transition: { duration: exitSec, ease: MOTION_EASE_IN }, x: slideOffset }}
+            initial={{ opacity: 0.65, x: slideOffset }}
+            key={revealed.id}
+            onMouseLeave={() => setReveal(current => (current?.pinned ? current : null))}
+            // Match the pane's docked width (sessions ~237px, files its rail
+            // width) instead of a fat fixed 20rem — capped for tiny screens.
+            style={{ width: `min(${(revealed.data as { width?: string } | undefined)?.width ?? '18rem'}, 85vw)` }}
+            transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
+          >
+            <ContribBoundary id={revealed.id}>{revealed.render?.()}</ContribBoundary>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </>
   )
 }

@@ -301,3 +301,113 @@ def test_partial_snapshots_do_not_persist_unlock_timestamps(plugin_api):
         "partial scans must not record unlock timestamps — a later session "
         "could change whether the badge deserves to be unlocked yet"
     )
+
+
+def test_file_re_matches_windows_paths_and_ignores_urls(plugin_api):
+    import json
+
+    messages = [
+        {
+            "role": "assistant",
+            "content": (
+                r"Edited C:\Users\alice\app.py, D:/repo/main.ts, "
+                r"~\.hermes\config.yaml, .\src\app.tsx, "
+                "and checked https://example.com/foo.js and file:///C:/a/b.py"
+            ),
+            "tool_calls": [
+                {"function": {"name": "write_file", "arguments": r"C:\repo\nested\data.json"}}
+            ],
+        }
+    ]
+    blob = messages[0]["content"] + " " + json.dumps(messages[0]["tool_calls"])
+    touched = set(plugin_api.FILE_RE.findall(blob))
+    assert r"C:\Users\alice\app.py" in touched
+    assert "D:/repo/main.ts" in touched
+    assert r"~\.hermes\config.yaml" in touched
+    assert r".\src\app.tsx" in touched
+    assert "C:/a/b.py" in touched
+    assert any(p.endswith(r"nested\\data.json") or p.endswith(r"nested\data.json") for p in touched)
+    assert not any("example.com" in p or p.startswith("s://") or p.startswith("e:///") for p in touched)
+
+    analyzed = plugin_api.analyze_messages("s1", "title", messages)
+    assert analyzed["files_touched_count"] == 6
+
+    url_only = plugin_api.analyze_messages(
+        "s2",
+        "urls",
+        [{"role": "assistant", "content": "see https://example.com/foo.js and http://localhost/a.py"}],
+    )
+    assert url_only["files_touched_count"] == 0
+
+
+def test_reset_state_serialized_with_scan_lock(plugin_api):
+    fake_db = _FakeSessionDB(session_count=5)
+    _install_fake_session_db(plugin_api, fake_db)
+
+    scan_entered = threading.Event()
+    allow_scan_finish = threading.Event()
+    orig_compute = plugin_api.compute_all
+
+    def slow_compute(*args, **kwargs):
+        scan_entered.set()
+        allow_scan_finish.wait(timeout=5)
+        return orig_compute(*args, **kwargs)
+
+    plugin_api.compute_all = slow_compute
+    plugin_api.save_state({"unlocks": {"old_badge": {"tier": "Copper", "unlocked_at": 123}}})
+
+    scan_thread = threading.Thread(target=plugin_api._run_scan_and_update_cache, kwargs={"publish_partial_snapshots": False})
+    scan_thread.start()
+    assert scan_entered.wait(timeout=3)
+
+    reset_done = threading.Event()
+
+    def do_reset():
+        plugin_api.reset_state()
+        reset_done.set()
+
+    reset_thread = threading.Thread(target=do_reset)
+    reset_thread.start()
+    time.sleep(0.05)
+    assert not reset_done.is_set(), "reset_state must wait for _SCAN_LOCK"
+
+    allow_scan_finish.set()
+    scan_thread.join(timeout=5)
+    reset_thread.join(timeout=5)
+    assert reset_done.is_set()
+    assert plugin_api._SNAPSHOT_CACHE is None
+    assert plugin_api.load_state() == {"unlocks": {}}
+    assert not plugin_api.snapshot_path().exists()
+    assert not plugin_api.checkpoint_path().exists()
+
+
+def test_rescan_and_reset_state_are_nonblocking_sync_routes_and_atomic_saves(plugin_api, monkeypatch):
+    import inspect
+    import os
+
+    assert not inspect.iscoroutinefunction(plugin_api.rescan)
+    assert not inspect.iscoroutinefunction(plugin_api.reset_state)
+    assert not inspect.iscoroutinefunction(plugin_api.achievements)
+    assert not inspect.iscoroutinefunction(plugin_api.recent_unlocks)
+    assert not inspect.iscoroutinefunction(plugin_api.session_badges)
+
+    plugin_api.save_state({"unlocks": {"k": {"tier": "Copper"}}})
+    plugin_api.save_snapshot({"generated_at": 1, "achievements": [], "sessions": []})
+    plugin_api.save_checkpoint({"schema_version": 1, "generated_at": 1, "sessions": {}})
+
+    def failing_replace(src, dst):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+    for fn, arg in (
+        (plugin_api.save_state, {"unlocks": {"bad": True}}),
+        (plugin_api.save_snapshot, {"generated_at": 999}),
+        (plugin_api.save_checkpoint, {"schema_version": 1, "generated_at": 999, "sessions": {}}),
+    ):
+        with pytest.raises(OSError):
+            fn(arg)
+
+    assert plugin_api.load_state() == {"unlocks": {"k": {"tier": "Copper"}}}
+    assert plugin_api.load_snapshot()["generated_at"] == 1
+    assert plugin_api.load_checkpoint()["generated_at"] == 1
+    assert list(plugin_api.state_path().parent.glob("*.tmp")) == []

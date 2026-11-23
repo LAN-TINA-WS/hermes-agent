@@ -604,7 +604,14 @@ function ResumeHarness({
     sessionStateByRuntimeIdRef: sessionStateByRuntimeIdRef ?? ref(new Map<string, ClientSessionState>()),
     syncSessionStateToView: vi.fn(),
     updateSessionState: (sessionId, updater) => {
-      const next = updater({} as ClientSessionState)
+      const prev =
+        sessionStateByRuntimeIdRef?.current.get(sessionId) ?? ({ messages: [] } as unknown as ClientSessionState)
+      const next = updater(prev)
+
+      if (next !== prev) {
+        sessionStateByRuntimeIdRef?.current.set(sessionId, next)
+      }
+
       onStateUpdate?.(sessionId, next)
 
       return next

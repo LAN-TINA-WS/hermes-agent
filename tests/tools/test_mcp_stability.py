@@ -153,8 +153,9 @@ class TestStdioPidTracking:
         with _lock:
             assert fake_pid not in _orphan_stdio_pids
 
-    def test_kill_orphaned_can_filter_by_server_name(self):
+    def test_kill_orphaned_can_filter_by_server_name(self, monkeypatch):
         """Reconnect cleanup reaps only the orphan owned by that MCP server."""
+        import tools.mcp_tool as mcp_tool
         from tools.mcp_tool import (
             _kill_orphaned_mcp_children,
             _orphan_stdio_pid_servers,
@@ -171,6 +172,7 @@ class TestStdioPidTracking:
             _orphan_stdio_pid_servers[target_pid] = "feishu"
             _orphan_stdio_pid_servers[other_pid] = "mimir"
 
+        monkeypatch.setattr(mcp_tool.os, "name", "posix")
         with patch("tools.mcp_tool.os.kill") as mock_kill, \
              patch("gateway.status._pid_exists", return_value=False), \
              patch("tools.mcp_tool.time.sleep") as mock_sleep:
@@ -178,6 +180,40 @@ class TestStdioPidTracking:
 
         mock_kill.assert_called_once_with(target_pid, signal.SIGTERM)
         mock_sleep.assert_called_once_with(2)
+        with _lock:
+            assert target_pid not in _orphan_stdio_pids
+            assert target_pid not in _orphan_stdio_pid_servers
+            assert other_pid in _orphan_stdio_pids
+            assert _orphan_stdio_pid_servers[other_pid] == "mimir"
+
+    def test_windows_kill_orphaned_filters_by_server_uses_terminate_pid_no_sleep(self, monkeypatch):
+        """On Windows, orphan reap filters by server, uses terminate_pid(force=True), and skips 2s sleep."""
+        import tools.mcp_tool as mcp_tool
+        from tools.mcp_tool import (
+            _kill_orphaned_mcp_children,
+            _orphan_stdio_pid_servers,
+            _orphan_stdio_pids,
+            _lock,
+        )
+
+        target_pid = 474747
+        other_pid = 484848
+        with _lock:
+            _orphan_stdio_pids.clear()
+            _orphan_stdio_pid_servers.clear()
+            _orphan_stdio_pids.update({target_pid, other_pid})
+            _orphan_stdio_pid_servers[target_pid] = "feishu"
+            _orphan_stdio_pid_servers[other_pid] = "mimir"
+
+        monkeypatch.setattr(mcp_tool.os, "name", "nt")
+        with patch("gateway.status._pid_exists", return_value=True) as mock_exists, \
+             patch("gateway.status.terminate_pid") as mock_term, \
+             patch("tools.mcp_tool.time.sleep") as mock_sleep:
+            _kill_orphaned_mcp_children(server_name="feishu")
+
+        mock_exists.assert_called_once_with(target_pid)
+        mock_term.assert_called_once_with(target_pid, force=True)
+        mock_sleep.assert_not_called()
         with _lock:
             assert target_pid not in _orphan_stdio_pids
             assert target_pid not in _orphan_stdio_pid_servers
@@ -304,7 +340,8 @@ class TestStdioPgroupReaping:
 
 
     def test_no_pgid_uses_per_pid_kill(self, monkeypatch):
-        """When no pgid is recorded (e.g. Windows), fall back to os.kill."""
+        """When no pgid is recorded on POSIX, fall back to os.kill."""
+        import tools.mcp_tool as mcp_tool
         from tools.mcp_tool import (
             _kill_orphaned_mcp_children,
             _orphan_stdio_pids,
@@ -318,6 +355,7 @@ class TestStdioPgroupReaping:
             _orphan_stdio_pids.add(fake_pid)
             # No entry in _stdio_pgids.
 
+        monkeypatch.setattr(mcp_tool.os, "name", "posix")
         with patch("tools.mcp_tool.os.kill") as mock_kill, \
              patch("gateway.status._pid_exists", return_value=False), \
              patch("time.sleep"):

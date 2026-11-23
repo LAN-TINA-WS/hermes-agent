@@ -137,3 +137,56 @@ class TestWebSocketHostOriginGuard:
             },
         ):
             pass
+
+
+class TestMiddlewareOrdering:
+    """T3-P0-7: Verify Starlette LIFO stack executes health -> host -> CORS -> auth -> plugin gate."""
+
+    def test_host_header_checked_before_auth_and_plugin_gate(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        import hermes_cli.web_server as ws
+
+        monkeypatch.setattr(ws.app.state, "bound_host", "127.0.0.1", raising=False)
+        client = TestClient(ws.app)
+
+        for auth_required in (False, True):
+            monkeypatch.setattr(ws.app.state, "auth_required", auth_required, raising=False)
+            for path in ("/api/sessions", "/api/plugins/_nonexistent_/overview"):
+                resp = client.get(path, headers={"Host": "evil.example"})
+                assert resp.status_code == 400, (auth_required, path, resp.status_code)
+                assert "Invalid Host header" in resp.json()["detail"]
+
+    def test_cors_preflight_succeeds_before_auth(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        import hermes_cli.web_server as ws
+
+        monkeypatch.setattr(ws.app.state, "bound_host", "127.0.0.1", raising=False)
+        client = TestClient(ws.app)
+
+        for auth_required in (False, True):
+            monkeypatch.setattr(ws.app.state, "auth_required", auth_required, raising=False)
+            resp = client.options(
+                "/api/sessions",
+                headers={
+                    "Host": "localhost:9119",
+                    "Origin": "http://localhost:5173",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert resp.status_code == 200, (auth_required, resp.status_code)
+            assert resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    def test_auth_runs_before_plugin_runtime_gate(self, monkeypatch):
+        from fastapi.testclient import TestClient
+        import hermes_cli.web_server as ws
+
+        monkeypatch.setattr(ws.app.state, "bound_host", "127.0.0.1", raising=False)
+        monkeypatch.setattr(ws.app.state, "auth_required", False, raising=False)
+        client = TestClient(ws.app)
+
+        resp = client.get(
+            "/api/plugins/_nonexistent_/overview",
+            headers={"Host": "localhost:9119"},
+        )
+        assert resp.status_code == 401
+

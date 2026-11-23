@@ -35,6 +35,7 @@ interface Secondary {
   reconnectTimer: ReturnType<typeof setTimeout> | null
   reconnectAttempt: number
   reconnecting: boolean
+  connectPromise: Promise<void> | null
   // While true the entry auto-reconnects on drop; pruning flips it off so a
   // deliberate close doesn't trigger the backoff loop.
   wantOpen: boolean
@@ -167,17 +168,48 @@ function clearTimer(entry: Secondary): void {
   }
 }
 
-async function openSecondary(entry: Secondary): Promise<void> {
-  const desktop = window.hermesDesktop
-
-  if (!desktop) {
-    return
+function openSecondary(entry: Secondary): Promise<void> {
+  if (entry.connectPromise) {
+    return entry.connectPromise
   }
 
-  const conn = await desktop.getConnection(entry.profile)
-  const wsUrl = await resolveGatewayWsUrl(desktop, conn)
-  await entry.gateway.connect(wsUrl)
-  void desktop.touchBackend?.(entry.profile).catch(() => undefined)
+  const promise = (async () => {
+    const desktop = window.hermesDesktop
+
+    if (!desktop) {
+      return
+    }
+
+    const conn = await desktop.getConnection(entry.profile)
+
+    if (g.secondaries.get(entry.profile) !== entry) {
+      return
+    }
+
+    const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+
+    if (g.secondaries.get(entry.profile) !== entry) {
+      return
+    }
+
+    await entry.gateway.connect(wsUrl)
+
+    if (g.secondaries.get(entry.profile) !== entry) {
+      entry.gateway.close()
+
+      return
+    }
+
+    void desktop.touchBackend?.(entry.profile).catch(() => undefined)
+  })().finally(() => {
+    if (entry.connectPromise === promise) {
+      entry.connectPromise = null
+    }
+  })
+
+  entry.connectPromise = promise
+
+  return promise
 }
 
 function scheduleReconnect(entry: Secondary): void {
@@ -216,7 +248,7 @@ async function reconnectSecondary(entry: Secondary): Promise<void> {
   }
 }
 
-function createSecondary(profile: string): Secondary {
+function createSecondary(profile: string, wantOpen = true): Secondary {
   const gateway = new HermesGateway()
 
   const entry: Secondary = {
@@ -227,7 +259,8 @@ function createSecondary(profile: string): Secondary {
     reconnectTimer: null,
     reconnectAttempt: 0,
     reconnecting: false,
-    wantOpen: true
+    connectPromise: null,
+    wantOpen
   }
 
   entry.offEvent = gateway.onEvent(event => g.config?.onEvent({ ...event, profile }))
@@ -260,11 +293,19 @@ export async function openGatewayForProfile(profile: string): Promise<void> {
     return
   }
 
-  const entry = g.secondaries.get(key) ?? createSecondary(key)
-  entry.wantOpen = true
+  const entry = g.secondaries.get(key) ?? createSecondary(key, false)
 
   if (!isOpen(entry.gateway)) {
-    await openSecondary(entry)
+    try {
+      await openSecondary(entry)
+    } catch (error) {
+      if (!entry.wantOpen && !isOpen(entry.gateway) && g.secondaries.get(key) === entry) {
+        disposeSecondary(entry)
+        g.secondaries.delete(key)
+      }
+
+      throw error
+    }
   }
 }
 
@@ -282,7 +323,7 @@ export async function ensureGatewayForProfile(profile: string): Promise<void> {
   let entry = g.secondaries.get(key)
 
   if (!entry) {
-    entry = createSecondary(key)
+    entry = createSecondary(key, true)
   }
 
   entry.wantOpen = true
@@ -357,10 +398,11 @@ function disposeSecondary(entry: Secondary): void {
 }
 
 // Close + evict secondaries whose profile is neither active nor in `keep`
-// (profiles with a running / needs-input session). Bounds cost to live work.
+// (profiles with a running / needs-input session) nor actively connecting. Bounds
+// cost to live work.
 export function pruneSecondaryGateways(keep: Set<string>): void {
   for (const [key, entry] of [...g.secondaries]) {
-    if (key === g.activeKey || keep.has(key)) {
+    if (key === g.activeKey || keep.has(key) || (entry.wantOpen && entry.connectPromise != null)) {
       continue
     }
 

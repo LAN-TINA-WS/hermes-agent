@@ -129,7 +129,7 @@ const workspaceTabDrag = (event: ReactPointerEvent<HTMLElement>, onTap: () => vo
     return false
   }
 
-  startSessionDrag(payload, event, { double, onTap })
+  startSessionDrag(payload, event, { double, onTap, sourcePaneId: 'workspace' })
 
   return true
 }

@@ -42,6 +42,47 @@ import time
 import uuid
 
 _IS_WINDOWS = platform.system() == "Windows"
+_WIN_ERROR_INVALID_FUNCTION = 1
+_WIN_ERROR_INVALID_HANDLE = 6
+_WIN_ERROR_BROKEN_PIPE = 109
+_WIN_ERROR_PIPE_NOT_CONNECTED = 233
+_WIN_KERNEL32 = None
+
+
+def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
+    """Non-blocking check for available bytes on a Win32 pipe handle.
+
+    Returns ``(ok, bytes_available, last_error)``.
+    """
+    global _WIN_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.PeekNamedPipe.restype = wintypes.BOOL
+        _WIN_KERNEL32 = k32
+
+    avail = wintypes.DWORD(0)
+    ctypes.set_last_error(0)
+    ok = _WIN_KERNEL32.PeekNamedPipe(
+        wintypes.HANDLE(handle),
+        None,
+        0,
+        None,
+        ctypes.byref(avail),
+        None,
+    )
+    err = 0 if ok else int(ctypes.get_last_error())
+    return bool(ok), int(avail.value), err
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
@@ -982,6 +1023,9 @@ class ProcessRegistry:
             self._check_watch_patterns(session, chunk)
             self._emit_output(session, chunk)
 
+        closed_orphan_pipe = False
+        stdout = None
+        fd = None
         try:
             proc = session.process
             if proc is None or proc.stdout is None:
@@ -990,11 +1034,10 @@ class ProcessRegistry:
 
             raw_read = getattr(getattr(stdout, "buffer", None), "read1", None)
 
-            # Resolve a real OS fd for the select() path. Mocked streams
-            # (unit tests, adapters) may lack fileno() — fall back to the
-            # historical blocking loop for those.
-            fd = None
-            if raw_read is not None and not _IS_WINDOWS:
+            # Resolve a real OS fd for the non-blocking pipe/select path.
+            # Mocked streams (unit tests, adapters) may lack fileno() — fall
+            # back to the historical blocking loop for those.
+            if raw_read is not None:
                 fileno = getattr(stdout, "fileno", None)
                 try:
                     candidate = fileno() if callable(fileno) else None
@@ -1003,7 +1046,7 @@ class ProcessRegistry:
                 if isinstance(candidate, int) and candidate >= 0:
                     fd = candidate
 
-            if fd is not None:
+            if fd is not None and not _IS_WINDOWS:
                 import select as _select
 
                 idle_after_exit = 0
@@ -1028,7 +1071,61 @@ class ProcessRegistry:
                         # grandchild (issue #68915).
                         idle_after_exit += 1
                         if idle_after_exit >= 3:
+                            closed_orphan_pipe = True
                             break
+            elif fd is not None and _IS_WINDOWS:
+                import msvcrt
+
+                pipe_handle = None
+                try:
+                    candidate_handle = msvcrt.get_osfhandle(fd)
+                    ok, avail, err = _windows_peek_named_pipe(candidate_handle)
+                    if ok or err not in (
+                        _WIN_ERROR_INVALID_FUNCTION,
+                        _WIN_ERROR_INVALID_HANDLE,
+                    ):
+                        pipe_handle = candidate_handle
+                except (OSError, ValueError):
+                    pipe_handle = None
+
+                if pipe_handle is not None:
+                    idle_after_exit = 0
+                    poll_sleep = 0.01
+                    while True:
+                        ok, avail, err = _windows_peek_named_pipe(pipe_handle)
+                        if ok and avail > 0:
+                            raw = raw_read(min(4096, avail))
+                            if not raw:
+                                break
+                            chunk = decoder.decode(raw)
+                            if chunk:
+                                _append_chunk(chunk)
+                            idle_after_exit = 0
+                            poll_sleep = 0.01
+                            continue
+                        if not ok:
+                            # ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233)
+                            # after all buffered bytes have been drained.
+                            break
+                        if proc.poll() is not None:
+                            idle_after_exit += 1
+                            if idle_after_exit >= 3:
+                                closed_orphan_pipe = True
+                                break
+                            time.sleep(0.15)
+                        else:
+                            idle_after_exit = 0
+                            time.sleep(poll_sleep)
+                            poll_sleep = min(poll_sleep * 1.5, 0.05)
+                else:
+                    # Non-pipe regular file or fallback stream on Windows.
+                    while True:
+                        raw = raw_read(4096)
+                        if not raw:
+                            break
+                        chunk = decoder.decode(raw)
+                        if chunk:
+                            _append_chunk(chunk)
             else:
                 while True:
                     if raw_read is not None:
@@ -1058,15 +1155,21 @@ class ProcessRegistry:
                     _append_chunk(tail)
             except Exception:
                 pass
+            if closed_orphan_pipe and stdout is not None:
+                try:
+                    stdout.close()
+                except Exception:
+                    pass
             # Always reap the child to prevent zombie processes.
             try:
                 session.process.wait(timeout=5)
             except Exception as e:
                 logger.debug("Process wait timed out or failed: %s", e)
-            session.exited = True
-            if session.completion_reason != "killed":
-                session.exit_code = session.process.returncode
-                session.completion_reason = "exited"
+            with session._lock:
+                session.exited = True
+                if session.completion_reason != "killed":
+                    session.exit_code = session.process.returncode
+                    session.completion_reason = "exited"
             self._move_to_finished(session)
 
     def _env_poller_loop(
@@ -1109,21 +1212,25 @@ class ProcessRegistry:
                     )
                     exit_str = exit_result.get("output", "").strip()
                     try:
-                        session.exit_code = int(exit_str.splitlines()[-1].strip())
+                        parsed_exit = int(exit_str.splitlines()[-1].strip())
                     except (ValueError, IndexError):
-                        session.exit_code = -1
-                    session.exited = True
-                    if session.completion_reason != "killed":
-                        session.completion_reason = "exited"
+                        parsed_exit = -1
+                    with session._lock:
+                        session.exited = True
+                        if session.completion_reason != "killed":
+                            session.exit_code = parsed_exit
+                            session.completion_reason = "exited"
                     self._move_to_finished(session)
                     return
 
             except Exception:
                 # Environment might be gone (sandbox reaped, etc.)
-                session.exited = True
-                session.exit_code = -1
-                session.completion_reason = "lost"
-                session.termination_source = "backend_lost"
+                with session._lock:
+                    session.exited = True
+                    if session.completion_reason != "killed":
+                        session.exit_code = -1
+                        session.completion_reason = "lost"
+                        session.termination_source = "backend_lost"
                 self._move_to_finished(session)
                 return
 
@@ -1143,40 +1250,89 @@ class ProcessRegistry:
             self._check_watch_patterns(session, text)
             self._emit_output(session, text)
 
+        fd = None
+        fileno = getattr(pty, "fileno", None)
         try:
-            while pty.isalive():
-                try:
-                    chunk = pty.read(4096)
-                    if chunk:
-                        # ptyprocess returns bytes; pywinpty returns str
-                        text = chunk if isinstance(chunk, str) else decoder.decode(chunk)
-                        if text:
-                            _append_text(text)
-                except EOFError:
-                    break
-                except Exception:
-                    break
+            candidate = fileno() if callable(fileno) else None
+        except Exception:
+            candidate = None
+        if isinstance(candidate, int) and candidate >= 0:
+            fd = candidate
+
+        try:
+            if fd is not None:
+                import select as _select
+
+                idle_after_exit = 0
+                while True:
+                    try:
+                        ready, _, _ = _select.select([fd], [], [], 0.2)
+                    except (ValueError, OSError):
+                        break
+                    if ready:
+                        try:
+                            chunk = pty.read(4096)
+                        except EOFError:
+                            break
+                        except Exception:
+                            break
+                        if chunk:
+                            text = chunk if isinstance(chunk, str) else decoder.decode(chunk)
+                            if text:
+                                _append_text(text)
+                            idle_after_exit = 0
+                        else:
+                            if not pty.isalive():
+                                idle_after_exit += 1
+                                if idle_after_exit >= 3:
+                                    break
+                                time.sleep(0.05)
+                    elif not pty.isalive():
+                        idle_after_exit += 1
+                        if idle_after_exit >= 3:
+                            break
+                    else:
+                        idle_after_exit = 0
+            else:
+                while pty.isalive():
+                    try:
+                        chunk = pty.read(4096)
+                        if chunk:
+                            # ptyprocess returns bytes; pywinpty returns str
+                            text = chunk if isinstance(chunk, str) else decoder.decode(chunk)
+                            if text:
+                                _append_text(text)
+                    except EOFError:
+                        break
+                    except Exception:
+                        break
         except Exception as e:
             logger.debug("PTY stdout reader ended: %s", e)
+        finally:
+            # Flush any partial multibyte sequence held by the decoder.
+            try:
+                tail = decoder.decode(b"", final=True)
+                if tail:
+                    _append_text(tail)
+            except Exception:
+                pass
 
-        # Flush any partial multibyte sequence held by the decoder.
-        try:
-            tail = decoder.decode(b"", final=True)
-            if tail:
-                _append_text(tail)
-        except Exception:
-            pass
-
-        # Process exited
-        try:
-            pty.wait()
-        except Exception as e:
-            logger.debug("PTY wait timed out or failed: %s", e)
-        session.exited = True
-        if session.completion_reason != "killed":
-            session.exit_code = pty.exitstatus if hasattr(pty, 'exitstatus') else -1
-            session.completion_reason = "exited"
-        self._move_to_finished(session)
+            # Process exited
+            try:
+                pty.wait()
+            except Exception as e:
+                logger.debug("PTY wait timed out or failed: %s", e)
+            if fd is not None and callable(getattr(pty, "close", None)):
+                try:
+                    pty.close(force=False)
+                except Exception:
+                    pass
+            with session._lock:
+                session.exited = True
+                if session.completion_reason != "killed":
+                    session.exit_code = pty.exitstatus if hasattr(pty, 'exitstatus') else -1
+                    session.completion_reason = "exited"
+            self._move_to_finished(session)
 
     def _move_to_finished(self, session: ProcessSession):
         """Move a session from running to finished.
@@ -1191,20 +1347,25 @@ class ProcessRegistry:
         session._completion_event.set()
         self._write_checkpoint()
 
-        # Only enqueue completion notification on the FIRST move.  Without
-        # this guard, kill_process() and the reader thread can both call
-        # _move_to_finished(), producing duplicate [IMPORTANT: ...] messages.
-        if was_running and session.notify_on_complete:
+        # Only enqueue completion notification on the FIRST move, and skip if
+        # an explicit kill/wait already claimed consumption. Snapshot mutable
+        # completion metadata under session._lock so concurrent kill_process
+        # pre-marking never races with payload assembly.
+        if was_running and session.notify_on_complete and not self.is_completion_consumed(session.id):
             from tools.ansi_strip import strip_ansi
-            output_tail = strip_ansi(session.output_buffer[-2000:]) if session.output_buffer else ""
+            with session._lock:
+                output_tail = strip_ansi(session.output_buffer[-2000:]) if session.output_buffer else ""
+                exit_code = session.exit_code
+                completion_reason = session.completion_reason
+                termination_source = session.termination_source
             self.completion_queue.put({
                 "type": "completion",
                 "session_id": session.id,
                 "session_key": session.session_key,
                 "command": session.command,
-                "exit_code": session.exit_code,
-                "completion_reason": session.completion_reason,
-                "termination_source": session.termination_source,
+                "exit_code": exit_code,
+                "completion_reason": completion_reason,
+                "termination_source": termination_source,
                 "output": output_tail,
                 # Stable producer identity across checkpoint recovery; unlike
                 # a consumer-observed completion timestamp, this does not vary
@@ -1421,6 +1582,20 @@ class ProcessRegistry:
                         pass
             except Exception as e:
                 logger.debug("Non-blocking drain failed for %s: %s", session.id, e)
+        elif stdout is not None and _IS_WINDOWS:
+            try:
+                import msvcrt
+
+                raw_read = getattr(getattr(stdout, "buffer", None), "read1", None)
+                if callable(raw_read):
+                    handle = msvcrt.get_osfhandle(stdout.fileno())
+                    ok, avail, _err = _windows_peek_named_pipe(handle)
+                    if ok and avail > 0:
+                        chunk = raw_read(min(65536, avail))
+                        if chunk:
+                            drained = chunk.decode("utf-8", errors="replace")
+            except Exception as e:
+                logger.debug("Windows non-blocking drain failed for %s: %s", session.id, e)
 
         with session._lock:
             if drained:
@@ -1649,8 +1824,8 @@ class ProcessRegistry:
         if session is None:
             return {"status": "not_found", "error": f"No process with ID {session_id}"}
 
-        if session.exited:
-            with session._lock:
+        with session._lock:
+            if session.exited:
                 result = {
                     "status": "already_exited",
                     "command": session.command,
@@ -1659,21 +1834,102 @@ class ProcessRegistry:
                     "termination_source": session.termination_source,
                     "output": strip_ansi(session.output_buffer[-2000:]),
                 }
-            # Only suppress the autonomous turn after its output is present in
-            # the explicit kill result, matching wait/log consumption.
-            if consume_output:
+                # Only suppress the autonomous turn after its output is present
+                # in the explicit kill result, matching wait/log consumption.
+                if consume_output:
+                    self._completion_consumed.add(session_id)
+                return result
+
+            has_pty = bool(session._pty)
+            has_process = bool(session.process)
+            has_env = bool(session.env_ref and session.pid)
+            is_detached_host = bool(
+                not has_pty
+                and not has_process
+                and not has_env
+                and session.detached
+                and session.pid_scope == "host"
+                and session.pid
+            )
+            if not (has_pty or has_process or has_env or is_detached_host):
+                return {
+                    "status": "error",
+                    "error": (
+                        "Recovered process cannot be killed after restart because "
+                        "its original runtime handle is no longer available"
+                    ),
+                }
+
+        # Detached host identity check before marking killed: if PID is gone or
+        # recycled onto an unrelated process, treat as already_exited and never
+        # tree-kill the stranger.
+        if is_detached_host and not self._host_pid_is_ours(
+            session.pid, session.host_start_time
+        ):
+            with session._lock:
+                session.exited = True
+                session.exit_code = None
+                output = strip_ansi(session.output_buffer[-2000:])
+                if consume_output:
+                    self._completion_consumed.add(session_id)
+            self._move_to_finished(session)
+            return {
+                "status": "already_exited",
+                "exit_code": session.exit_code,
+                "output": output,
+            }
+
+        # Pre-mark killed state and consumption under session._lock BEFORE
+        # running potentially blocking tree termination so a concurrent reader/
+        # poller EOF cannot observe "exited" or enqueue an unconsumed event.
+        added_consumed = False
+        with session._lock:
+            if session.exited:
+                result = {
+                    "status": "already_exited",
+                    "command": session.command,
+                    "exit_code": session.exit_code,
+                    "completion_reason": session.completion_reason,
+                    "termination_source": session.termination_source,
+                    "output": strip_ansi(session.output_buffer[-2000:]),
+                }
+                if consume_output:
+                    self._completion_consumed.add(session_id)
+                return result
+            prev_reason = session.completion_reason
+            prev_source = session.termination_source
+            prev_exit_code = session.exit_code
+            session.completion_reason = "killed"
+            session.termination_source = source
+            session.exit_code = -15  # SIGTERM
+            if consume_output and session_id not in self._completion_consumed:
                 self._completion_consumed.add(session_id)
-            return result
+                added_consumed = True
 
         # Kill via PTY, Popen (local), or env execute (non-local)
         try:
             if session._pty:
-                # PTY process -- terminate via ptyprocess
-                try:
-                    session._pty.terminate(force=True)
-                except Exception:
-                    if session.pid:
-                        os.kill(session.pid, signal.SIGTERM)
+                pty_pid = session.pid or getattr(session._pty, "pid", None)
+                if _IS_WINDOWS and pty_pid:
+                    # winpty's PtyProcess.terminate() only signals the root PID;
+                    # use _terminate_host_pid (taskkill /T /F) to reap the tree,
+                    # then close the ConPTY socket so _pty_reader_loop unblocks.
+                    self._terminate_host_pid(pty_pid, session.host_start_time)
+                    reader_thread = getattr(session, "_reader_thread", None)
+                    if reader_thread is not None and reader_thread.is_alive():
+                        reader_thread.join(timeout=0.5)
+                    if callable(getattr(session._pty, "close", None)):
+                        try:
+                            session._pty.close(force=False)
+                        except Exception:
+                            pass
+                else:
+                    # POSIX ptyprocess (or test fake without pid)
+                    try:
+                        session._pty.terminate(force=True)
+                    except Exception:
+                        if pty_pid:
+                            self._terminate_host_pid(pty_pid, session.host_start_time)
             elif session.process:
                 # Local process -- kill the process tree. On Windows this
                 # must be taskkill /T /F; Popen.terminate() only kills the
@@ -1682,39 +1938,11 @@ class ProcessRegistry:
             elif session.env_ref and session.pid:
                 # Non-local -- kill inside sandbox
                 session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
-            elif session.detached and session.pid_scope == "host" and session.pid:
-                # Identity check, not bare liveness: if the PID is gone OR was
-                # recycled onto an unrelated process, treat our process as
-                # exited and never tree-kill the stranger.
-                if not self._host_pid_is_ours(session.pid, session.host_start_time):
-                    with session._lock:
-                        session.exited = True
-                        session.exit_code = None
-                        output = strip_ansi(session.output_buffer[-2000:])
-                    if consume_output:
-                        self._completion_consumed.add(session_id)
-                    self._move_to_finished(session)
-                    return {
-                        "status": "already_exited",
-                        "exit_code": session.exit_code,
-                        "output": output,
-                    }
+            elif is_detached_host:
                 self._terminate_host_pid(session.pid, session.host_start_time)
-            else:
-                return {
-                    "status": "error",
-                    "error": (
-                        "Recovered process cannot be killed after restart because "
-                        "its original runtime handle is no longer available"
-                    ),
-                }
-            # Capture output before marking consumed, then mark consumed before
-            # exposing ``exited`` to watcher tasks. This closes the delayed
-            # notification race without discarding the terminal transcript.
+
             with session._lock:
                 output = strip_ansi(session.output_buffer[-2000:])
-                if consume_output:
-                    self._completion_consumed.add(session_id)
                 session.exited = True
                 session.exit_code = -15  # SIGTERM
                 session.completion_reason = "killed"
@@ -1729,6 +1957,13 @@ class ProcessRegistry:
                 "output": output,
             }
         except Exception as e:
+            with session._lock:
+                if not session.exited:
+                    session.completion_reason = prev_reason
+                    session.termination_source = prev_source
+                    session.exit_code = prev_exit_code
+                    if added_consumed:
+                        self._completion_consumed.discard(session_id)
             return {"status": "error", "error": str(e)}
 
     def write_stdin(self, session_id: str, data: str) -> dict:

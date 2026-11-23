@@ -79,8 +79,40 @@ def _safe_result_filename(tool_use_id: str) -> str:
     return f"{safe_stem}.txt"
 
 
+def _content_text(content) -> str:
+    """Flatten tool-message content to its text for measuring/previewing.
+
+    ``content`` is normally a string, but multimodal tool results (Gemini
+    native / Anthropic ``role="tool"`` image payloads, lifted media
+    follow-ups) carry an OpenAI-style parts list. Only text parts count;
+    media parts cannot be spilled to a text file.
+    """
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks = []
+        for part in content:
+            if isinstance(part, str):
+                chunks.append(part)
+            elif isinstance(part, dict) and part.get("type") == "text":
+                text = part.get("text")
+                if isinstance(text, str):
+                    chunks.append(text)
+        return "\n".join(chunks)
+    return str(content)
+
+
+def _content_size(content) -> int:
+    """Character size of tool-message content (text parts only for lists)."""
+    return len(_content_text(content))
+
+
 def generate_preview(content: str, max_chars: int = DEFAULT_PREVIEW_SIZE_CHARS) -> tuple[str, bool]:
     """Truncate at last newline within max_chars. Returns (preview, has_more)."""
+    if not isinstance(content, str):
+        content = _content_text(content)
     if len(content) <= max_chars:
         return content, False
     truncated = content[:max_chars]
@@ -166,6 +198,11 @@ def maybe_persist_tool_result(
     Returns:
         Original content if small, or <persisted-output> replacement.
     """
+    if not isinstance(content, str):
+        # Multimodal parts lists can't be written to a text file and
+        # replaced by a preview without destroying the media; leave them.
+        return content
+
     effective_threshold = threshold if threshold is not None else config.resolve_threshold(tool_name)
 
     if effective_threshold == float("inf"):
@@ -216,10 +253,19 @@ def enforce_turn_budget(
     candidates = []
     total_size = 0
     for i, msg in enumerate(tool_messages):
+        if not isinstance(msg, dict):
+            continue
+        role = msg.get("role")
+        if role is not None and role != "tool":
+            # Defensive: only tool results are budgeted/spilled (never a
+            # user media follow-up or assistant message in the slice).
+            continue
         content = msg.get("content", "")
-        size = len(content)
+        size = _content_size(content)
         total_size += size
-        if PERSISTED_OUTPUT_TAG not in content:
+        # Only plain-string results can be spilled; list (multimodal)
+        # content counts toward the budget but is never rewritten.
+        if isinstance(content, str) and PERSISTED_OUTPUT_TAG not in content:
             candidates.append((i, size))
 
     if total_size <= config.turn_budget:

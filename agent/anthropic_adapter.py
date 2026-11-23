@@ -68,6 +68,9 @@ def _get_anthropic_sdk():
 logger = logging.getLogger(__name__)
 
 THINKING_BUDGET = {"xhigh": 32000, "high": 16000, "medium": 8000, "low": 4000}
+_MIN_THINKING_BUDGET = 1024
+_PREFERRED_THINKING_HEADROOM = 4096
+_MIN_THINKING_HEADROOM = 1024
 # Hermes effort → Anthropic adaptive-thinking effort (output_config.effort).
 # Anthropic exposes 5 levels on 4.7+: low, medium, high, xhigh, max.
 # Opus/Sonnet 4.6 only expose 4 levels: low, medium, high, max — no xhigh.
@@ -139,7 +142,8 @@ _FAST_MODE_SUPPORTED_SUBSTRINGS = ("opus-4-6", "opus-4.6")
 _ANTHROPIC_OUTPUT_LIMITS = {
     # Mythos-class named models (claude-fable-5, …) — 1M context, reasoning
     "claude-fable":      128_000,
-    # Claude Sonnet 5
+    # Claude Opus 5 / Sonnet 5
+    "claude-opus-5":     128_000,
     "claude-sonnet-5":   128_000,
     # Claude 4.8
     "claude-opus-4-8":   128_000,
@@ -1837,7 +1841,21 @@ def _convert_content_part_to_anthropic(part: Any) -> Optional[Dict[str, Any]]:
     elif ptype in {"image_url", "input_image"}:
         image_value = part.get("image_url", {})
         url = image_value.get("url", "") if isinstance(image_value, dict) else str(image_value or "")
-        block = {"type": "image", "source": _image_source_from_openai_url(url)}
+        url_stripped = str(url or "").strip()
+        if url_stripped.lower().startswith("data:"):
+            mime_part = url_stripped[len("data:"):].split(",", 1)[0].split(";", 1)[0].strip().lower()
+            if mime_part.startswith("audio/"):
+                block = {"type": "text", "text": "[Audio attachment unsupported on Anthropic Messages API]"}
+            elif mime_part.startswith("video/"):
+                block = {"type": "text", "text": "[Video attachment unsupported on Anthropic Messages API]"}
+            else:
+                block = {"type": "image", "source": _image_source_from_openai_url(url)}
+        else:
+            block = {"type": "image", "source": _image_source_from_openai_url(url)}
+    elif ptype in {"audio_url", "input_audio", "audio"}:
+        block = {"type": "text", "text": "[Audio attachment unsupported on Anthropic Messages API]"}
+    elif ptype in {"video_url", "input_video", "video"}:
+        block = {"type": "text", "text": "[Video attachment unsupported on Anthropic Messages API]"}
     else:
         block = dict(part)
 
@@ -2062,7 +2080,45 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     # (the reason this channel exists); only forbidden sibling fields are
     # dropped, leaving thinking signatures and tool_use id/name/input intact.
     ordered_blocks = m.get("anthropic_content_blocks")
-    if isinstance(ordered_blocks, list) and ordered_blocks:
+    _stale_sig = bool(m.get("_thinking_signature_invalidated"))
+    _use_ordered_blocks = (
+        isinstance(ordered_blocks, list)
+        and bool(ordered_blocks)
+        and not m.get("_compressed_summary")
+    )
+    redacted_input_by_id: Dict[str, Any] = {}
+    if _use_ordered_blocks:
+        for tc in m.get("tool_calls", []) or []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function", {}) or {}
+            raw_args = fn.get("arguments", "{}")
+            try:
+                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            except (json.JSONDecodeError, ValueError):
+                parsed_args = {}
+            redacted_input_by_id[_sanitize_tool_id(tc.get("id", ""))] = parsed_args
+        if "tool_calls" in m and isinstance(m.get("tool_calls"), list):
+            ordered_tool_use_ids = {
+                _sanitize_tool_id(b.get("id", ""))
+                for b in ordered_blocks
+                if isinstance(b, dict) and b.get("type") == "tool_use"
+            }
+            if ordered_tool_use_ids != set(redacted_input_by_id.keys()):
+                _use_ordered_blocks = False
+                if any(
+                    isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"}
+                    for b in ordered_blocks
+                ):
+                    _stale_sig = True
+    elif isinstance(ordered_blocks, list) and ordered_blocks and m.get("_compressed_summary"):
+        if any(
+            isinstance(b, dict) and b.get("type") in {"thinking", "redacted_thinking"}
+            for b in ordered_blocks
+        ):
+            _stale_sig = True
+
+    if _use_ordered_blocks:
         # Re-source each tool_use input from the stored tool_calls map rather
         # than the captured block. The ordered-blocks list captures tool_use
         # input from the RAW API response (normalize_response), which is NOT
@@ -2074,17 +2130,6 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
         # in history. Keying by sanitized tool id preserves interleave order
         # (the reason this channel exists) while swapping in the redacted
         # input. Adapted from #36071 (replay-time tool-input re-sourcing).
-        redacted_input_by_id: Dict[str, Any] = {}
-        for tc in m.get("tool_calls", []) or []:
-            if not isinstance(tc, dict):
-                continue
-            fn = tc.get("function", {}) or {}
-            raw_args = fn.get("arguments", "{}")
-            try:
-                parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-            except (json.JSONDecodeError, ValueError):
-                parsed_args = {}
-            redacted_input_by_id[_sanitize_tool_id(tc.get("id", ""))] = parsed_args
         replayed: List[Dict[str, Any]] = []
         _relocated_replay_cache_control = None
         _dropped_blank_text = False
@@ -2149,7 +2194,10 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
                 _apply_assistant_cache_control_to_last_cacheable_block(
                     replayed, _inline_cc
                 )
-            return {"role": "assistant", "content": replayed}
+            out_msg: Dict[str, Any] = {"role": "assistant", "content": replayed}
+            if _stale_sig:
+                out_msg["_thinking_signature_invalidated"] = True
+            return out_msg
 
     blocks = _extract_preserved_thinking_blocks(m)
     # Cache markers dropped along with a blank block are relocated onto the
@@ -2250,7 +2298,10 @@ def _convert_assistant_message(m: Dict[str, Any]) -> Dict[str, Any]:
     _apply_assistant_cache_control_to_last_cacheable_block(
         effective, m.get("cache_control")
     )
-    return {"role": "assistant", "content": effective}
+    out_msg = {"role": "assistant", "content": effective}
+    if _stale_sig:
+        out_msg["_thinking_signature_invalidated"] = True
+    return out_msg
 
 
 def _convert_tool_message_to_result(
@@ -2275,7 +2326,19 @@ def _convert_tool_message_to_result(
             ]
     elif isinstance(content, list):
         converted = _content_parts_to_anthropic_blocks(content)
-        if any(b.get("type") == "image" for b in converted):
+        # Use the converted blocks when the list carries images OR any
+        # non-text media part (audio/video/file).  Falling through to the
+        # ``json.dumps(content)`` branch below would serialize raw base64
+        # audio/video payloads verbatim into the tool_result text (easily
+        # megabytes -> context overflow / HTTP 413); the converter already
+        # swapped those parts for short text placeholders.
+        has_non_text_part = any(
+            isinstance(p, dict) and p.get("type") not in (None, "text", "input_text")
+            for p in content
+        )
+        if converted and (
+            has_non_text_part or any(b.get("type") == "image" for b in converted)
+        ):
             multimodal_blocks = converted
     # Back-compat: some callers stash blocks under a private key.
     if multimodal_blocks is None:
@@ -2437,10 +2500,10 @@ def _merge_consecutive_roles(result: List[Dict[str, Any]]) -> List[Dict[str, Any
                     fixed[-1]["content"] = prev_content + curr_content
             else:
                 # Consecutive assistant messages — merge text content.
-                # Propagate the orphan-strip signature-invalidation flag onto the
-                # surviving (prev) dict so _manage_thinking_signatures still sees it.
-                if m.get("_thinking_signature_invalidated"):
-                    fixed[-1]["_thinking_signature_invalidated"] = True
+                # Merging alters the turn's block list, which invalidates any
+                # Anthropic thinking signature on the first message (as well as
+                # propagating any prior invalidation flag).
+                fixed[-1]["_thinking_signature_invalidated"] = True
                 # Drop thinking blocks from the *second* message: their
                 # signature was computed against a different turn boundary
                 # and becomes invalid once merged.
@@ -2509,6 +2572,8 @@ def _manage_thinking_signatures(
 
     for idx, m in enumerate(result):
         if m.get("role") != "assistant" or not isinstance(m.get("content"), list):
+            if isinstance(m, dict):
+                m.pop("_thinking_signature_invalidated", None)
             continue
 
         if _is_kimi_family_endpoint(base_url, model):
@@ -2586,6 +2651,10 @@ def _evict_old_screenshots(result: List[Dict[str, Any]]) -> None:
 
     Base64 images cost ~1,465 tokens each and accumulate across tool calls.
     Walk backward, keep the most recent N, replace older ones with a placeholder.
+    Handles both ``tool_result`` inner images and tool-originated ``role="user"``
+    ``[Framework Attachment: ...]`` image blocks (which ``_merge_consecutive_roles``
+    may also merge onto a preceding ``tool_result`` user message), while leaving
+    genuine human-uploaded user images untouched.
 
     Mutates ``result`` in place.
     """
@@ -2595,8 +2664,38 @@ def _evict_old_screenshots(result: List[Dict[str, Any]]) -> None:
         content = msg.get("content")
         if not isinstance(content, list):
             continue
-        for block in content:
-            if not isinstance(block, dict) or block.get("type") != "tool_result":
+        tool_user_image_indices: set[int] = set()
+        if msg.get("role") == "user":
+            in_framework_attachment = False
+            for idx, b in enumerate(content):
+                if not isinstance(b, dict):
+                    continue
+                btype = b.get("type")
+                if btype == "text":
+                    in_framework_attachment = str(b.get("text") or "").startswith(
+                        "[Framework Attachment:"
+                    )
+                elif btype == "tool_result":
+                    in_framework_attachment = False
+                elif btype == "image" and in_framework_attachment:
+                    tool_user_image_indices.add(idx)
+
+        for idx in range(len(content) - 1, -1, -1):
+            block = content[idx]
+            if not isinstance(block, dict):
+                continue
+            if idx in tool_user_image_indices:
+                _image_count += 1
+                if _image_count > _MAX_KEEP_IMAGES:
+                    replacement: Dict[str, Any] = {
+                        "type": "text",
+                        "text": "[screenshot removed to save context]",
+                    }
+                    if isinstance(block.get("cache_control"), dict):
+                        replacement["cache_control"] = dict(block["cache_control"])
+                    content[idx] = replacement
+                continue
+            if block.get("type") != "tool_result":
                 continue
             inner = block.get("content")
             if not isinstance(inner, list):
@@ -2739,6 +2838,44 @@ def _scrub_blank_text_blocks(result: List[Dict[str, Any]]) -> None:
         msg["content"] = new_content
 
 
+def _accumulate_system_prompt(existing: Optional[Any], content: Any) -> Optional[Any]:
+    """Accumulate multiple ``role="system"`` messages without overwriting earlier ones."""
+    if isinstance(content, list):
+        dict_parts = [dict(p) for p in content if isinstance(p, dict)]
+        has_cache = any(p.get("cache_control") for p in dict_parts)
+        if has_cache:
+            if not dict_parts:
+                return existing
+            if existing is None:
+                return dict_parts
+            if isinstance(existing, list):
+                return list(existing) + dict_parts
+            if isinstance(existing, str):
+                blocks: List[Dict[str, Any]] = []
+                if existing:
+                    blocks.append({"type": "text", "text": existing})
+                blocks.extend(dict_parts)
+                return blocks
+            return dict_parts
+        text_val = "\n".join(
+            str(p.get("text") or "")
+            for p in dict_parts
+            if p.get("type") == "text"
+        )
+    else:
+        text_val = "" if content is None else str(content)
+
+    if not text_val:
+        return existing
+    if existing is None:
+        return text_val
+    if isinstance(existing, list):
+        return list(existing) + [{"type": "text", "text": text_val}]
+    if isinstance(existing, str):
+        return f"{existing}\n\n{text_val}" if existing else text_val
+    return text_val
+
+
 def convert_messages_to_anthropic(
     messages: List[Dict],
     base_url: str | None = None,
@@ -2769,19 +2906,7 @@ def convert_messages_to_anthropic(
         content = m.get("content", "")
 
         if role == "system":
-            if isinstance(content, list):
-                # Preserve cache_control markers on content blocks
-                has_cache = any(
-                    p.get("cache_control") for p in content if isinstance(p, dict)
-                )
-                if has_cache:
-                    system = [p for p in content if isinstance(p, dict)]
-                else:
-                    system = "\n".join(
-                        p["text"] for p in content if p.get("type") == "text"
-                    )
-            else:
-                system = content
+            system = _accumulate_system_prompt(system, content)
             continue
 
         if role == "assistant":
@@ -2805,19 +2930,30 @@ def convert_messages_to_anthropic(
     return system, result
 
 
+def _to_oauth_wire_name(name: str) -> str:
+    """Normalize a tool name onto the OAuth ``mcp__`` wire namespace."""
+    if name.startswith("mcp__"):
+        return name  # already correct, don't double-prefix
+    if name.startswith("mcp_"):
+        # single-underscore native MCP tool -> promote to double
+        return "mcp__" + name[len("mcp_"):]
+    return _MCP_TOOL_PREFIX + name  # bare name -> mcp__<name>
+
+
 def build_anthropic_kwargs(
     model: str,
     messages: List[Dict],
     tools: Optional[List[Dict]],
     max_tokens: Optional[int],
     reasoning_config: Optional[Dict[str, Any]],
-    tool_choice: Optional[str] = None,
+    tool_choice: Optional[Any] = None,
     is_oauth: bool = False,
     preserve_dots: bool = False,
     context_length: Optional[int] = None,
     base_url: str | None = None,
     fast_mode: bool = False,
     drop_context_1m_beta: bool = False,
+    clamp_max_tokens: bool = False,
 ) -> Dict[str, Any]:
     """Build kwargs for anthropic.messages.create().
 
@@ -2881,7 +3017,10 @@ def build_anthropic_kwargs(
     # output ceiling.  For standard Anthropic models context_length (e.g.
     # 200K) is always larger than the output ceiling (e.g. 128K), so this
     # branch is not taken.
-    if context_length and effective_max_tokens > context_length:
+    clamped_to_ctx = bool(
+        context_length and context_length > 0 and effective_max_tokens > context_length
+    )
+    if clamped_to_ctx:
         effective_max_tokens = max(context_length - 1, 1)
 
     # ── OAuth: Claude Code identity ──────────────────────────────────
@@ -2924,14 +3063,6 @@ def build_anthropic_kwargs(
         #    so any session with an MCP server configured still tripped the
         #    classifier. normalize_response reverses both forms via registry
         #    lookup so the dispatcher still sees the original name. GH-25255.
-        def _to_oauth_wire_name(name: str) -> str:
-            if name.startswith("mcp__"):
-                return name  # already correct, don't double-prefix
-            if name.startswith("mcp_"):
-                # single-underscore native MCP tool -> promote to double
-                return "mcp__" + name[len("mcp_"):]
-            return _MCP_TOOL_PREFIX + name  # bare name -> mcp__<name>
-
         if anthropic_tools:
             for tool in anthropic_tools:
                 if "name" in tool:
@@ -2968,9 +3099,28 @@ def build_anthropic_kwargs(
         elif tool_choice == "none":
             # Anthropic has no tool_choice "none" — omit tools entirely to prevent use
             kwargs.pop("tools", None)
-        elif isinstance(tool_choice, str):
+        elif isinstance(tool_choice, str) and tool_choice:
             # Specific tool name
-            kwargs["tool_choice"] = {"type": "tool", "name": tool_choice}
+            wire_name = _to_oauth_wire_name(tool_choice) if is_oauth else tool_choice
+            kwargs["tool_choice"] = {"type": "tool", "name": wire_name}
+        elif isinstance(tool_choice, dict):
+            tc_type = tool_choice.get("type")
+            if tc_type == "tool" and isinstance(tool_choice.get("name"), str) and tool_choice["name"]:
+                mapped_tc = dict(tool_choice)
+                if is_oauth:
+                    mapped_tc["name"] = _to_oauth_wire_name(tool_choice["name"])
+                kwargs["tool_choice"] = mapped_tc
+            elif tc_type == "function" and isinstance(tool_choice.get("function"), dict):
+                fn_name = tool_choice["function"].get("name")
+                if isinstance(fn_name, str) and fn_name:
+                    wire_name = _to_oauth_wire_name(fn_name) if is_oauth else fn_name
+                    kwargs["tool_choice"] = {"type": "tool", "name": wire_name}
+            elif tc_type == "required":
+                kwargs["tool_choice"] = {"type": "any"}
+            elif tc_type == "none":
+                kwargs.pop("tools", None)
+            elif tc_type in {"auto", "any"}:
+                kwargs["tool_choice"] = dict(tool_choice)
 
     # Map reasoning_config to Anthropic's thinking parameter.
     # Claude 4.6+ models use adaptive thinking + output_config.effort.
@@ -3008,10 +3158,28 @@ def build_anthropic_kwargs(
                     "effort": adaptive_effort,
                 }
             else:
-                kwargs["thinking"] = {"type": "enabled", "budget_tokens": budget}
-                # Anthropic requires temperature=1 when thinking is enabled on older models
-                kwargs["temperature"] = 1
-                kwargs["max_tokens"] = max(effective_max_tokens, budget + 4096)
+                if clamp_max_tokens or clamped_to_ctx:
+                    target_max = effective_max_tokens
+                elif context_length and context_length > 0:
+                    target_max = min(
+                        max(effective_max_tokens, budget + _PREFERRED_THINKING_HEADROOM),
+                        max(context_length - 1, 1),
+                    )
+                else:
+                    target_max = max(effective_max_tokens, budget + _PREFERRED_THINKING_HEADROOM)
+
+                if target_max >= _MIN_THINKING_BUDGET + _PREFERRED_THINKING_HEADROOM:
+                    effective_budget = min(budget, target_max - _PREFERRED_THINKING_HEADROOM)
+                elif target_max >= _MIN_THINKING_BUDGET + _MIN_THINKING_HEADROOM:
+                    effective_budget = min(budget, target_max - _MIN_THINKING_HEADROOM)
+                else:
+                    effective_budget = None
+
+                if effective_budget is not None:
+                    kwargs["thinking"] = {"type": "enabled", "budget_tokens": effective_budget}
+                    # Anthropic requires temperature=1 when thinking is enabled on older models
+                    kwargs["temperature"] = 1
+                kwargs["max_tokens"] = target_max
 
     # ── Strip sampling params on 4.7+ ─────────────────────────────────
     # Opus 4.7 rejects any non-default temperature/top_p/top_k with a 400.

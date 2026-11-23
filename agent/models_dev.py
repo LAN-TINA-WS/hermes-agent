@@ -176,6 +176,7 @@ PROVIDER_TO_MODELS_DEV: Dict[str, str] = {
     "huggingface": "huggingface",
     "gemini": "google",
     "google": "google",
+    "vertex": "google-vertex",
     "xai": "xai",
     # xAI OAuth is an authentication/transport path for the same xAI model
     # catalog, so model metadata should resolve through the xAI provider.
@@ -192,6 +193,33 @@ PROVIDER_TO_MODELS_DEV: Dict[str, str] = {
 
 # Reverse mapping: models.dev → Hermes (built lazily)
 _MODELS_DEV_TO_PROVIDER: Optional[Dict[str, str]] = None
+
+_VERTEX_PROVIDER_ALIASES = frozenset({
+    "vertex",
+    "google-vertex",
+    "vertex-ai",
+    "gcp-vertex",
+    "vertexai",
+    "custom:vertex",
+})
+
+
+def _resolve_mdev_provider_id(provider: str) -> Optional[str]:
+    """Resolve a Hermes provider name or alias to its models.dev provider ID."""
+    norm = (provider or "").strip().lower()
+    if norm in _VERTEX_PROVIDER_ALIASES:
+        return "google-vertex"
+    return PROVIDER_TO_MODELS_DEV.get(provider) or PROVIDER_TO_MODELS_DEV.get(norm)
+
+
+def _model_lookup_candidates(model: str) -> List[str]:
+    """Return exact model ID followed by provider-prefix-stripped fallbacks."""
+    candidates = [model]
+    model_lower = model.lower()
+    for prefix in ("google/", "gemini/"):
+        if model_lower.startswith(prefix) and len(model) > len(prefix):
+            candidates.append(model[len(prefix):])
+    return candidates
 
 
 
@@ -493,7 +521,7 @@ def lookup_models_dev_context(provider: str, model: str) -> Optional[int]:
     Returns the context window in tokens, or None if not found.
     Handles case-insensitive matching and filters out context=0 entries.
     """
-    mdev_provider_id = PROVIDER_TO_MODELS_DEV.get(provider)
+    mdev_provider_id = _resolve_mdev_provider_id(provider)
     if not mdev_provider_id:
         return None
 
@@ -506,20 +534,23 @@ def lookup_models_dev_context(provider: str, model: str) -> Optional[int]:
     if not isinstance(models, dict):
         return None
 
-    # Exact match
-    entry = models.get(model)
-    if entry:
-        ctx = _extract_context(entry)
-        if ctx:
-            return ctx
-
-    # Case-insensitive match
-    model_lower = model.lower()
-    for mid, mdata in models.items():
-        if mid.lower() == model_lower:
-            ctx = _extract_context(mdata)
+    for cand in _model_lookup_candidates(model):
+        # Exact match
+        entry = models.get(cand)
+        if entry:
+            ctx = _extract_context(entry)
             if ctx:
                 return ctx
+
+        # Case-insensitive match
+        cand_lower = cand.lower()
+        for mid, mdata in models.items():
+            if mid.lower() == cand_lower:
+                ctx = _extract_context(mdata)
+                if ctx:
+                    return ctx
+
+    model_lower = model.lower()
 
     # Suffix-aware fallback: some providers (e.g. ollama-cloud) store
     # model IDs with :cloud / -cloud suffixes in models.dev while the
@@ -584,7 +615,7 @@ def _get_provider_models(provider: str) -> Optional[Dict[str, Any]]:
 
     Returns the models dict or None if the provider is unknown or has no data.
     """
-    mdev_provider_id = PROVIDER_TO_MODELS_DEV.get(provider)
+    mdev_provider_id = _resolve_mdev_provider_id(provider)
     if not mdev_provider_id:
         return None
 
@@ -601,17 +632,18 @@ def _get_provider_models(provider: str) -> Optional[Dict[str, Any]]:
 
 
 def _find_model_entry(models: Dict[str, Any], model: str) -> Optional[Dict[str, Any]]:
-    """Find a model entry by exact match, then case-insensitive fallback."""
-    # Exact match
-    entry = models.get(model)
-    if isinstance(entry, dict):
-        return entry
+    """Find a model entry by exact match, case-insensitive, then prefix-stripped fallback."""
+    for cand in _model_lookup_candidates(model):
+        # Exact match
+        entry = models.get(cand)
+        if isinstance(entry, dict):
+            return entry
 
-    # Case-insensitive match
-    model_lower = model.lower()
-    for mid, mdata in models.items():
-        if mid.lower() == model_lower and isinstance(mdata, dict):
-            return mdata
+        # Case-insensitive match
+        cand_lower = cand.lower()
+        for mid, mdata in models.items():
+            if mid.lower() == cand_lower and isinstance(mdata, dict):
+                return mdata
 
     return None
 
@@ -849,7 +881,7 @@ def get_provider_info(
     ID (e.g. "kilo").  Returns None if the provider is not in the catalog.
     """
     # Resolve Hermes ID → models.dev ID
-    mdev_id = PROVIDER_TO_MODELS_DEV.get(provider_id, provider_id)
+    mdev_id = _resolve_mdev_provider_id(provider_id) or provider_id
 
     # NOTE: keep the zero-argument call on the default path. Dozens of test
     # sites monkeypatch fetch_models_dev with zero-arg lambdas; passing the
@@ -878,7 +910,7 @@ def get_model_info(
     Accepts Hermes or models.dev provider ID.  Tries exact match then
     case-insensitive fallback.  Returns None if not found.
     """
-    mdev_id = PROVIDER_TO_MODELS_DEV.get(provider_id, provider_id)
+    mdev_id = _resolve_mdev_provider_id(provider_id) or provider_id
 
     data = fetch_models_dev()
     pdata = data.get(mdev_id)
@@ -889,15 +921,16 @@ def get_model_info(
     if not isinstance(models, dict):
         return None
 
-    # Exact match
-    raw = models.get(model_id)
-    if isinstance(raw, dict):
-        return _parse_model_info(model_id, raw, mdev_id)
+    for cand in _model_lookup_candidates(model_id):
+        # Exact match
+        raw = models.get(cand)
+        if isinstance(raw, dict):
+            return _parse_model_info(cand, raw, mdev_id)
 
-    # Case-insensitive fallback
-    model_lower = model_id.lower()
-    for mid, mdata in models.items():
-        if mid.lower() == model_lower and isinstance(mdata, dict):
-            return _parse_model_info(mid, mdata, mdev_id)
+        # Case-insensitive fallback
+        cand_lower = cand.lower()
+        for mid, mdata in models.items():
+            if mid.lower() == cand_lower and isinstance(mdata, dict):
+                return _parse_model_info(mid, mdata, mdev_id)
 
     return None

@@ -10,7 +10,7 @@ import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { migrateSessionDraft } from '@/store/composer'
-import { clearQueuedPrompts, migrateQueuedPrompts } from '@/store/composer-queue'
+import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { $activeGatewayProfile, $newChatProfile, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
@@ -57,8 +57,10 @@ import {
   setYoloActive
 } from '@/store/session'
 import {
+  $sessionStates,
   $sessionTiles,
   closeSessionTile,
+  discardSessionTile,
   dropSessionState,
   openSessionTile,
   patchSessionTile,
@@ -71,6 +73,7 @@ import type { SessionCreateResponse, SessionMessage, SessionResumeResponse, Usag
 
 import { navigateToWorkspacePage, NEW_CHAT_ROUTE, sessionRoute, SETTINGS_ROUTE } from '../../../routes'
 import type { ClientSessionState, SidebarNavItem } from '../../../types'
+import { cleanupSessionResources } from '../../cleanup-session-resources'
 import { sessionContextDrift } from '../session-context-drift'
 
 import {
@@ -96,9 +99,13 @@ interface SessionActionsOptions {
   activeSessionIdRef: MutableRefObject<string | null>
   busyRef: MutableRefObject<boolean>
   creatingSessionRef: MutableRefObject<boolean>
-  ensureSessionState: (sessionId: string, storedSessionId?: string | null) => ClientSessionState
+  ensureSessionState: (sessionId: string, storedSessionId?: string | null, profile?: string | null) => ClientSessionState
+  flushQueuedDeltas?: (sessionId?: string) => void
   getRouteToken: () => string
   getRoutedStoredSessionId: () => null | string
+  messagingTranscriptSignatures?: Map<string, string>
+  messagesOwnerStoredIdRef?: MutableRefObject<string | null>
+  nativeSubagentSessions?: Set<string>
   navigate: NavigateFunction
   onFreshDraftRouteIntent?: () => void
   requestGateway: <T>(method: string, params?: Record<string, unknown>) => Promise<T>
@@ -107,11 +114,12 @@ interface SessionActionsOptions {
   selectedStoredSessionId: string | null
   selectedStoredSessionIdRef: MutableRefObject<string | null>
   sessionStateByRuntimeIdRef: MutableRefObject<Map<string, ClientSessionState>>
-  syncSessionStateToView: (sessionId: string, state: ClientSessionState) => void
+  syncSessionStateToView: (sessionId: string, state: ClientSessionState, immediate?: boolean) => void
   updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
+    storedSessionId?: string | null,
+    profile?: string | null
   ) => ClientSessionState
 }
 
@@ -201,8 +209,12 @@ export function useSessionActions({
   busyRef,
   creatingSessionRef,
   ensureSessionState,
+  flushQueuedDeltas,
   getRouteToken,
   getRoutedStoredSessionId,
+  messagingTranscriptSignatures,
+  messagesOwnerStoredIdRef,
+  nativeSubagentSessions,
   navigate,
   onFreshDraftRouteIntent,
   requestGateway,
@@ -368,6 +380,9 @@ export function useSessionActions({
               : $currentCwd.get().trim() || resolveNewSessionCwd()
 
         const params = await desktopSessionCreateParams(cwd)
+        const createProfile = normalizeProfileKey(
+          typeof params.profile === 'string' ? params.profile : $activeGatewayProfile.get()
+        )
         const created = await requestGateway<SessionCreateResponse>('session.create', params)
         const stored = created.stored_session_id ?? null
 
@@ -397,7 +412,7 @@ export function useSessionActions({
         resetViewSync()
         activeSessionIdRef.current = created.session_id
         selectedStoredSessionIdRef.current = stored
-        ensureSessionState(created.session_id, stored)
+        ensureSessionState(created.session_id, stored, createProfile)
 
         if (stored) {
           createdThisRun.add(stored)
@@ -421,7 +436,7 @@ export function useSessionActions({
         const runtimeInfo = applyRuntimeInfo(created.info)
 
         if (runtimeInfo) {
-          updateSessionState(created.session_id, state => ({ ...state, ...runtimeInfo }), stored)
+          updateSessionState(created.session_id, state => ({ ...state, ...runtimeInfo }), stored, createProfile)
         }
 
         // User may have armed YOLO on the new-chat draft before the runtime
@@ -484,6 +499,9 @@ export function useSessionActions({
         // "+" on a project/worktree lane), else the resolved new-session cwd
         // (focused session's project → project scope → default).
         const params = await desktopSessionCreateParams((options?.cwd || resolveNewSessionCwd()).trim())
+        const createProfile = normalizeProfileKey(
+          typeof params.profile === 'string' ? params.profile : $activeGatewayProfile.get()
+        )
         const created = await requestGateway<SessionCreateResponse>('session.create', params)
         const stored = created.stored_session_id
 
@@ -507,7 +525,16 @@ export function useSessionActions({
         // A tile lives in its OWN worktree — it must not publish its cwd/branch
         // into the composer atoms the main pane renders from.
         const runtimeInfo = applyRuntimeInfo(created.info, { foreground: false })
-        updateSessionState(created.session_id, state => (runtimeInfo ? { ...state, ...runtimeInfo } : state), stored)
+        updateSessionState(
+          created.session_id,
+          state => ({
+            ...state,
+            ...(runtimeInfo ?? {}),
+            profile: createProfile
+          }),
+          stored,
+          createProfile
+        )
 
         openSessionTile(stored, dir)
         patchSessionTile(stored, { runtimeId: created.session_id })
@@ -541,7 +568,17 @@ export function useSessionActions({
     async (storedSessionId: string, replaceRoute = false) => {
       const requestId = resumeRequestRef.current + 1
       resumeRequestRef.current = requestId
-      const resumedSameSelectedSession = selectedStoredSessionIdRef.current === storedSessionId
+      // Verify that `$messages.get()` actually belongs to `storedSessionId`,
+      // NOT just that `selectedStoredSessionIdRef` already flipped before an
+      // async await (which otherwise causes re-entered `resumeSession(B)` to
+      // treat Session A's `$messages` as Session B's baseline!).
+      const activeRuntimeStoredId = activeSessionIdRef.current
+        ? (sessionStateByRuntimeIdRef.current.get(activeSessionIdRef.current)?.storedSessionId ?? null)
+        : null
+      const currentMessagesOwner = messagesOwnerStoredIdRef?.current ?? activeRuntimeStoredId
+      const resumedSameSelectedSession =
+        selectedStoredSessionIdRef.current === storedSessionId &&
+        (currentMessagesOwner === null || currentMessagesOwner === storedSessionId)
       const resumeStartMessages = resumedSameSelectedSession ? $messages.get() : []
 
       const isCurrentResume = () =>
@@ -612,11 +649,36 @@ export function useSessionActions({
         return { runtimeId, state }
       }
 
-      if (!takeWarmCache()) {
+      const entryWarmHit = takeWarmCache()
+
+      if (!entryWarmHit) {
         setActiveSessionId(null)
         activeSessionIdRef.current = null
 
         if (!resumedSameSelectedSession) {
+          setMessages([])
+        }
+      } else {
+        // Never leave `$activeSessionId` pointing at the OUTGOING session's
+        // runtime while `$selectedStoredSessionId` is already the target: if
+        // the cached target is on the already-active profile, bind it right
+        // away so `threadKey` and `$primaryMessages` flip in the SAME commit;
+        // otherwise detach until the profile swap finishes.
+        const cachedStoredMeta = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
+        const targetProfileKey = cachedStoredMeta?.profile?.trim()
+          ? normalizeProfileKey(cachedStoredMeta.profile)
+          : null
+        const activeProfileKey = normalizeProfileKey($activeGatewayProfile.get())
+        const sameProfileReady = !targetProfileKey || targetProfileKey === activeProfileKey
+
+        if (sameProfileReady) {
+          flushQueuedDeltas?.(entryWarmHit.runtimeId)
+          setActiveSessionId(entryWarmHit.runtimeId)
+          activeSessionIdRef.current = entryWarmHit.runtimeId
+          syncSessionStateToView(entryWarmHit.runtimeId, entryWarmHit.state, true)
+        } else {
+          setActiveSessionId(null)
+          activeSessionIdRef.current = null
           setMessages([])
         }
       }
@@ -633,6 +695,7 @@ export function useSessionActions({
       }
 
       await ensureGatewayProfile(sessionProfile)
+      const resolvedProfile = normalizeProfileKey(sessionProfile ?? $activeGatewayProfile.get())
 
       // Re-check after the profile-resolve / gateway-swap awaits above: the
       // cache may have changed, and takeWarmCache re-validates belongs-to and
@@ -641,7 +704,8 @@ export function useSessionActions({
 
       if (warmHit) {
         const cachedRuntimeId = warmHit.runtimeId
-        const cachedState = warmHit.state
+        flushQueuedDeltas?.(cachedRuntimeId)
+        const cachedState = sessionStateByRuntimeIdRef.current.get(cachedRuntimeId) ?? warmHit.state
 
         const stored =
           $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ?? storedForProfile
@@ -653,6 +717,10 @@ export function useSessionActions({
                 model: stored.model || ''
               }
             : cachedState
+
+        if (cachedViewState.profile !== resolvedProfile) {
+          cachedViewState = { ...cachedViewState, profile: resolvedProfile }
+        }
 
         if (resumedSameSelectedSession) {
           const messages = preserveLocalPendingTurnMessages(cachedViewState.messages, resumeStartMessages)
@@ -689,7 +757,7 @@ export function useSessionActions({
           selectedStoredSessionIdRef.current = storedSessionId
           setActiveSessionId(cachedRuntimeId)
           activeSessionIdRef.current = cachedRuntimeId
-          syncSessionStateToView(cachedRuntimeId, cachedViewState)
+          syncSessionStateToView(cachedRuntimeId, cachedViewState, true)
           setCurrentCwd(cachedViewState.cwd)
           setCurrentBranch(cachedViewState.branch)
           setSessionStartedAt(Date.now())
@@ -734,20 +802,57 @@ export function useSessionActions({
               dropSessionState(cachedRuntimeId)
             } else {
               const runtimeInfo = applyRuntimeInfo(activated.info)
-
-              let activatedMessages =
-                activated.messages.length || activated.inflight || activated.queued
-                  ? reconcileAuthoritativeMessages(activated.messages, cachedViewState.messages, activated)
-                  : cachedViewState.messages
-
+              const activatedOmitted = Boolean(activated.messages_omitted) || activated.messages.length === 0
               const running = Boolean(activated.running ?? cachedViewState.busy)
+
+              // Flush any stream deltas that landed while `session.activate`
+              // was in flight, then reconcile against the LIVE `state.messages`
+              // (never the pre-await `cachedViewState.messages` snapshot!).
+              flushQueuedDeltas?.(cachedRuntimeId)
+
+              const postActivateState = updateSessionState(
+                cachedRuntimeId,
+                state => {
+                  const liveMessages = state.messages ?? cachedViewState.messages
+                  // If the user submitted a new prompt while `session.activate`
+                  // was in flight on an idle session, never clobber live state.
+                  const userStartedNewTurn = !running && (state.busy || state.awaitingResponse || state.streamId !== null)
+
+                  if (userStartedNewTurn) {
+                    return runtimeInfo ? { ...state, ...runtimeInfo } : state
+                  }
+
+                  const nextMessages = !activatedOmitted
+                    ? reconcileAuthoritativeMessages(activated.messages, liveMessages, activated)
+                    : activated.inflight || activated.queued
+                      ? preserveLocalAssistantErrors(
+                          appendLiveSessionProjection(liveMessages, activated),
+                          liveMessages
+                        )
+                      : liveMessages
+
+                  return {
+                    ...state,
+                    ...(runtimeInfo ?? {}),
+                    messages: nextMessages,
+                    busy: running,
+                    awaitingResponse: running
+                  }
+                },
+                storedSessionId,
+                resolvedProfile
+              )
+
+              const messagesAfterActivate = postActivateState.messages
 
               // While idle, the persisted REST transcript is the display
               // authority: session.activate returns the runtime's compressed
               // context projection, not necessarily the complete conversation.
               // During a live turn, keep the runtime/cache projection so an
               // accepted but not-yet-persisted prompt or stream is never lost.
-              if (!running && persistedTranscriptPromise) {
+              let finalState = postActivateState
+
+              if (!running && !postActivateState.busy && persistedTranscriptPromise) {
                 const persisted = await persistedTranscriptPromise
 
                 if (!isCurrentResume()) {
@@ -762,26 +867,42 @@ export function useSessionActions({
                   persisted.session_id === activatedStoredSessionId
 
                 if (persisted && persistedMatchesActivatedSession) {
-                  activatedMessages = reconcileAuthoritativeMessages(persisted.messages, activatedMessages)
+                  flushQueuedDeltas?.(cachedRuntimeId)
+
+                  finalState = updateSessionState(
+                    cachedRuntimeId,
+                    state => {
+                      // Skip stale REST overwrite if a new turn started or live
+                      // messages advanced while `getSessionMessages` was in flight.
+                      if (
+                        state.busy ||
+                        state.awaitingResponse ||
+                        state.streamId !== null ||
+                        state.messages !== messagesAfterActivate
+                      ) {
+                        return state
+                      }
+
+                      const reconciled = reconcileAuthoritativeMessages(
+                        persisted.messages,
+                        state.messages,
+                        activated.inflight || activated.queued ? activated : undefined
+                      )
+
+                      return chatMessageArraysEquivalent(state.messages, reconciled)
+                        ? state
+                        : { ...state, messages: reconciled }
+                    },
+                    storedSessionId,
+                    resolvedProfile
+                  )
                 }
               }
 
-              const activatedState = updateSessionState(
-                cachedRuntimeId,
-                state => ({
-                  ...state,
-                  ...(runtimeInfo ?? {}),
-                  messages: activatedMessages,
-                  busy: running,
-                  awaitingResponse: running
-                }),
-                storedSessionId
-              )
-
-              busyRef.current = running
-              setBusy(running)
-              setAwaitingResponse(running)
-              syncSessionStateToView(cachedRuntimeId, activatedState)
+              busyRef.current = finalState.busy
+              setBusy(finalState.busy)
+              setAwaitingResponse(finalState.awaitingResponse)
+              syncSessionStateToView(cachedRuntimeId, finalState)
 
               return
             }
@@ -851,7 +972,7 @@ export function useSessionActions({
 
         let localSnapshot = resumedSameSelectedSession
           ? preserveLocalPendingTurnMessages($messages.get(), resumeStartMessages)
-          : $messages.get()
+          : []
 
         let prefetchApplied = false
         let prefetchedStoredSessionId: string | null = null
@@ -895,23 +1016,51 @@ export function useSessionActions({
           // Non-fatal: gateway resume below can still hydrate the session.
         }
 
-        const resumed = await resumePromise
+        let resumed = await resumePromise
 
         if (!isCurrentResume()) {
           return
         }
 
+        // If REST prefetch failed AND WS `session.resume` omitted messages,
+        // do NOT accept `resumed.messages = []` (which would wipe history when
+        // `resumed.inflight` is present). Re-fetch full messages once via WS.
+        if (
+          !watchWindow &&
+          !prefetchedResult &&
+          (Boolean(resumed.messages_omitted) || resumed.messages.length === 0) &&
+          resumed.session_id
+        ) {
+          try {
+            const fullActivated = await requestGateway<SessionResumeResponse>('session.activate', {
+              session_id: resumed.session_id,
+              cols: 96,
+              omit_messages: false
+            })
+
+            if (!isCurrentResume()) {
+              return
+            }
+
+            if (fullActivated?.messages?.length) {
+              resumed = { ...resumed, ...fullActivated, messages_omitted: false }
+            }
+          } catch {
+            // Fall through to empty-transcript guard below.
+          }
+        }
+
         if (prefetchedResult) {
           const previousMessages = resumedSameSelectedSession
             ? preserveLocalPendingTurnMessages($messages.get(), resumeStartMessages)
-            : $messages.get()
+            : []
 
           localSnapshot = reconcileAuthoritativeMessages(prefetchedResult.messages, previousMessages)
           prefetchApplied = true
           prefetchedStoredSessionId = prefetchedResult.session_id || storedSessionId
         }
 
-        const currentMessages = $messages.get()
+        const currentMessages = resumedSameSelectedSession ? $messages.get() : []
 
         // Keep the local snapshot when resume would only reshuffle runtime
         // projection. When the REST prefetch already hydrated the transcript,
@@ -919,11 +1068,13 @@ export function useSessionActions({
         // 1000+-message session that second conversion plus the deep
         // equivalence compare costs over a second of main-thread time.
         const resumedStoredSessionId = resumed.session_key || resumed.resumed
+        const effectiveStoredSessionId = resumedStoredSessionId || storedSessionId
 
         const prefetchMatchesResumedSession =
           !prefetchedStoredSessionId || !resumedStoredSessionId || prefetchedStoredSessionId === resumedStoredSessionId
 
         const hasLiveProjection = Boolean(resumed.inflight || resumed.queued)
+        const resumedMessagesOmitted = Boolean(resumed.messages_omitted) || resumed.messages.length === 0
 
         const preferredMessages =
           prefetchApplied && prefetchMatchesResumedSession && !hasLiveProjection
@@ -931,9 +1082,17 @@ export function useSessionActions({
             : (() => {
                 const previousMessages = resumedSameSelectedSession
                   ? preserveLocalPendingTurnMessages(currentMessages, resumeStartMessages)
-                  : currentMessages
+                  : []
 
-                const resumedMessages = reconcileAuthoritativeMessages(resumed.messages, previousMessages, resumed)
+                // When `omit_messages: true` made `resumed.messages` empty while
+                // `inflight`/`queued` is present, project the live state onto the
+                // REST-prefetched transcript instead of wiping history to `[]`.
+                const authoritativeSource =
+                  resumedMessagesOmitted && prefetchApplied && prefetchMatchesResumedSession && prefetchedResult
+                    ? prefetchedResult.messages
+                    : resumed.messages
+
+                const resumedMessages = reconcileAuthoritativeMessages(authoritativeSource, previousMessages, resumed)
 
                 return chatMessageArraysEquivalent(currentMessages, resumedMessages) ? currentMessages : resumedMessages
               })()
@@ -949,7 +1108,7 @@ export function useSessionActions({
         // rows — that the backend's text-only snapshot cannot carry. A no-op
         // returns `preferredMessages` by reference, keeping the fast path
         // below intact.
-        const inFlightRecovery = recoverInFlightTurnJournal(storedSessionId, preferredMessages, {
+        const inFlightRecovery = recoverInFlightTurnJournal(effectiveStoredSessionId, preferredMessages, {
           keepPending: resumedRunning
         })
 
@@ -967,7 +1126,10 @@ export function useSessionActions({
         // must not mask a lost transcript (a retry that reloads real history
         // is safer than surfacing the in-flight turn alone). Recovery only
         // ever appends, so this matches the final transcript's emptiness.
-        if (sessionShouldHaveTranscript(stored) && preferredMessages.length === 0) {
+        if (
+          sessionShouldHaveTranscript(stored) &&
+          (preferredMessages.length === 0 || (!watchWindow && !prefetchedResult && resumedMessagesOmitted))
+        ) {
           setActiveSessionId(null)
           activeSessionIdRef.current = null
           setResumeFailedSessionId(storedSessionId)
@@ -980,7 +1142,7 @@ export function useSessionActions({
         activeSessionIdRef.current = resumed.session_id
         const runtimeInfo = applyRuntimeInfo(resumed.info)
 
-        patchSessionWorkspace(storedSessionId, runtimeInfo?.cwd)
+        patchSessionWorkspace(effectiveStoredSessionId, runtimeInfo?.cwd)
 
         updateSessionState(
           resumed.session_id,
@@ -1002,7 +1164,8 @@ export function useSessionActions({
                 }
               : {})
           }),
-          storedSessionId
+          effectiveStoredSessionId,
+          resolvedProfile
         )
 
         // updateSessionState stages its view sync through requestAnimationFrame.
@@ -1036,7 +1199,7 @@ export function useSessionActions({
 
           const previousMessages = resumedSameSelectedSession
             ? preserveLocalPendingTurnMessages($messages.get(), resumeStartMessages)
-            : $messages.get()
+            : []
 
           // Resume failed, so there is no live projection — the journal is the
           // only carrier of a crashed turn's progress on this path.
@@ -1105,6 +1268,8 @@ export function useSessionActions({
       activeSessionIdRef,
       busyRef,
       copy,
+      flushQueuedDeltas,
+      messagesOwnerStoredIdRef,
       requestGateway,
       resetViewSync,
       runtimeIdByStoredSessionIdRef,
@@ -1138,6 +1303,7 @@ export function useSessionActions({
         // jumps between profiles after branching" bug. The swap also makes
         // upsertOptimisticSession's $activeGatewayProfile stamp correct.
         await ensureGatewayProfile(profile)
+        const branchProfile = normalizeProfileKey(profile ?? $activeGatewayProfile.get())
 
         // No title: the backend auto-names the branch from its parent's lineage.
         const branched = sourceSessionId
@@ -1175,7 +1341,7 @@ export function useSessionActions({
           parentStoredId,
           parent ? parent.last_active || parent.started_at : undefined
         )
-        ensureSessionState(branched.session_id, routedSessionId)
+        ensureSessionState(branched.session_id, routedSessionId, branchProfile)
         updateSessionState(
           branched.session_id,
           state => ({
@@ -1184,7 +1350,8 @@ export function useSessionActions({
             busy: false,
             awaitingResponse: false
           }),
-          routedSessionId
+          routedSessionId,
+          branchProfile
         )
 
         // The branch opens as its own tile in the parent's worktree, not as the
@@ -1193,7 +1360,7 @@ export function useSessionActions({
         patchSessionWorkspace(routedSessionId, runtimeInfo?.cwd)
 
         if (runtimeInfo) {
-          updateSessionState(branched.session_id, state => ({ ...state, ...runtimeInfo }), routedSessionId)
+          updateSessionState(branched.session_id, state => ({ ...state, ...runtimeInfo }), routedSessionId, branchProfile)
         }
 
         // Open the branch as its own tab and switch to it, leaving the parent
@@ -1219,22 +1386,28 @@ export function useSessionActions({
     [copy, creatingSessionRef, ensureSessionState, requestGateway, updateSessionState]
   )
 
-  // Branch the open chat — optionally from a specific message — off its live transcript.
+  // Branch the open chat (or a targeted tiled chat) — optionally from a specific message — off its live transcript.
   const branchCurrentSession = useCallback(
-    async (messageId?: string): Promise<boolean> => {
-      if (!activeSessionIdRef.current) {
+    async (messageId?: string, targetRuntimeId?: string | null): Promise<boolean> => {
+      const runtimeId = targetRuntimeId ?? activeSessionIdRef.current
+
+      if (!runtimeId) {
         notify({ kind: 'warning', title: copy.nothingToBranch, message: copy.branchNeedsChat })
 
         return false
       }
 
-      if (busyRef.current) {
+      const isPrimary = runtimeId === activeSessionIdRef.current
+      const targetState = isPrimary ? undefined : $sessionStates.get()[runtimeId]
+      const targetBusy = isPrimary ? busyRef.current : Boolean(targetState?.busy)
+
+      if (targetBusy) {
         notify({ kind: 'warning', title: copy.sessionBusy, message: copy.branchStopCurrent })
 
         return false
       }
 
-      const messages = $messages.get()
+      const messages = isPrimary ? $messages.get() : (targetState?.messages ?? [])
 
       const at = messageId
         ? messages.findIndex(message => message.id === messageId)
@@ -1252,18 +1425,14 @@ export function useSessionActions({
 
       clearNotifications()
 
+      const storedId = isPrimary ? selectedStoredSessionIdRef.current : (targetState?.storedSessionId ?? null)
+      const cwd = (isPrimary ? $currentCwd.get() : (targetState?.cwd ?? '')).trim()
       // The open chat's owning profile, NOT the picker's / launch profile —
       // /profile only retargets new chats, so a branch of an existing thread
       // must stay on that thread's backend (cache hit for an open session).
-      const profile = await resolveSessionProfile(selectedStoredSessionIdRef.current)
+      const profile = targetState?.profile ?? (await resolveSessionProfile(storedId))
 
-      return forkBranch(
-        branchMessages,
-        activeSessionIdRef.current,
-        selectedStoredSessionIdRef.current,
-        $currentCwd.get().trim(),
-        profile
-      )
+      return forkBranch(branchMessages, runtimeId, storedId, cwd, profile)
     },
     [activeSessionIdRef, busyRef, copy, forkBranch, selectedStoredSessionIdRef]
   )
@@ -1312,6 +1481,10 @@ export function useSessionActions({
       const removed = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
       const wasSelected = selectedStoredSessionId === storedSessionId
       const closingRuntimeId = wasSelected ? activeSessionId : null
+      const tiledRuntimeId =
+        runtimeIdByStoredSessionIdRef.current.get(storedSessionId) ??
+        $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.runtimeId ??
+        null
       const previousMessages = $messages.get()
       const previousPinned = $pinnedSessionIds.get()
       // Pins are keyed on the durable lineage-root id; the stored id may be the
@@ -1339,24 +1512,30 @@ export function useSessionActions({
           await requestGateway('session.close', { session_id: closingRuntimeId }).catch(() => undefined)
         }
 
-        await deleteSession(storedSessionId, removed?.profile)
-        clearQueuedPrompts(storedSessionId)
-
-        if (closingRuntimeId) {
-          clearQueuedPrompts(closingRuntimeId)
+        if (tiledRuntimeId && tiledRuntimeId !== closingRuntimeId) {
+          await requestGateway('session.close', { session_id: tiledRuntimeId }).catch(() => undefined)
         }
 
-        // A tiled copy of this session must not outlive it: collapse the pane
-        // and evict its mirrored runtime state so nothing submits to (or renders)
-        // a deleted session.
-        const tiledRuntimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
-        closeSessionTile(storedSessionId)
+        await deleteSession(storedSessionId, removed?.profile)
+
+        // A tiled copy of this session must not outlive it: discard the pane
+        // (no ⌘⇧T resurrection of a deleted session) and evict all associated
+        // runtime state, queues, drafts (incl. lineage root), and stores.
+        discardSessionTile(storedSessionId)
 
         if (tiledRuntimeId) {
           runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
           sessionStateByRuntimeIdRef.current.delete(tiledRuntimeId)
           dropSessionState(tiledRuntimeId)
         }
+
+        cleanupSessionResources({
+          clearQueuesAndDrafts: true,
+          messagingTranscriptSignatures,
+          nativeSubagentSessions,
+          runtimeIds: [closingRuntimeId, tiledRuntimeId],
+          storedIds: [...removedIds, removedPinId]
+        })
       } catch (err) {
         if (removed) {
           setSessions(prev => [removed, ...prev])
@@ -1365,7 +1544,7 @@ export function useSessionActions({
         untombstoneSessions(removedIds)
         $pinnedSessionIds.set(previousPinned)
 
-        if (wasSelected) {
+        if (wasSelected && selectedStoredSessionIdRef.current === null && activeSessionIdRef.current === null) {
           setFreshDraftReady(false)
           setSelectedStoredSessionId(storedSessionId)
           selectedStoredSessionIdRef.current = storedSessionId
@@ -1396,6 +1575,8 @@ export function useSessionActions({
       activeSessionId,
       activeSessionIdRef,
       copy,
+      messagingTranscriptSignatures,
+      nativeSubagentSessions,
       navigate,
       requestGateway,
       runtimeIdByStoredSessionIdRef,
@@ -1412,6 +1593,11 @@ export function useSessionActions({
 
       const archived = $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId))
       const wasSelected = selectedStoredSessionId === storedSessionId
+      const closingRuntimeId = wasSelected ? activeSessionId : null
+      const tiledRuntimeId =
+        runtimeIdByStoredSessionIdRef.current.get(storedSessionId) ??
+        $sessionTiles.get().find(tile => tile.storedSessionId === storedSessionId)?.runtimeId ??
+        null
       const previousPinned = $pinnedSessionIds.get()
       // Pins are keyed on the durable lineage-root id; the stored id may be the
       // live tip after compression. Drop both so the pin can't linger.
@@ -1430,15 +1616,32 @@ export function useSessionActions({
 
       try {
         await setSessionArchived(storedSessionId, true, archived?.profile)
-        // An archived session is hidden from the sidebar; its tile must go too.
-        const tiledRuntimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
-        closeSessionTile(storedSessionId)
+
+        if (closingRuntimeId) {
+          await requestGateway('session.close', { session_id: closingRuntimeId }).catch(() => undefined)
+        }
+
+        if (tiledRuntimeId && tiledRuntimeId !== closingRuntimeId) {
+          await requestGateway('session.close', { session_id: tiledRuntimeId }).catch(() => undefined)
+        }
+
+        // An archived session is hidden from the sidebar; discard its tile (no
+        // ⌘⇧T resurrection) and clear all associated runtime/stored resources.
+        discardSessionTile(storedSessionId)
 
         if (tiledRuntimeId) {
           runtimeIdByStoredSessionIdRef.current.delete(storedSessionId)
           sessionStateByRuntimeIdRef.current.delete(tiledRuntimeId)
           dropSessionState(tiledRuntimeId)
         }
+
+        cleanupSessionResources({
+          clearQueuesAndDrafts: true,
+          messagingTranscriptSignatures,
+          nativeSubagentSessions,
+          runtimeIds: [closingRuntimeId, tiledRuntimeId],
+          storedIds: [...archivedIds, archivedPinId]
+        })
 
         notify({ durationMs: 2_000, kind: 'success', message: copy.archived })
       } catch (err) {
@@ -1453,7 +1656,17 @@ export function useSessionActions({
         endSessionMutation(archivedIds)
       }
     },
-    [copy, runtimeIdByStoredSessionIdRef, selectedStoredSessionId, sessionStateByRuntimeIdRef, startFreshSessionDraft]
+    [
+      activeSessionId,
+      copy,
+      messagingTranscriptSignatures,
+      nativeSubagentSessions,
+      requestGateway,
+      runtimeIdByStoredSessionIdRef,
+      selectedStoredSessionId,
+      sessionStateByRuntimeIdRef,
+      startFreshSessionDraft
+    ]
   )
 
   return {

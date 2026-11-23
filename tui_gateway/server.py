@@ -37,11 +37,13 @@ from tools.environments.local import hermes_subprocess_env
 from agent.replay_cleanup import sanitize_replay_history
 from agent.skill_commands import describe_skill_invocation
 from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
+from hermes_state_common import NON_MODEL_DISPLAY_KINDS
 from tui_gateway import git_probe
 from tui_gateway.turn_marker import (
     clear_turn_marker,
     read_turn_marker,
     record_turn_start,
+    rekey_turn_marker,
 )
 from tui_gateway.transport import (
     StdioTransport,
@@ -209,6 +211,7 @@ _LONG_HANDLERS = frozenset(
         "billing.step_up",
         "browser.manage",
         "cli.exec",
+        "command.dispatch",
         # Completion RPCs run inline on the reader thread by default, but both
         # can block it for seconds: complete.path spawns `git ls-files` and
         # fuzzy-ranks the whole repo (slow on large repos / WSL2 mounts), and
@@ -219,6 +222,8 @@ _LONG_HANDLERS = frozenset(
         # responsive; completion is read-only and write_json is lock-guarded.
         "complete.path",
         "complete.slash",
+        "cron.manage",
+        "insights.get",
         "llm.oneshot",
         # model.options builds the full picker payload — per-provider credential
         # pool checks, pricing fetch, Nous tier check, optional custom-provider
@@ -226,6 +231,7 @@ _LONG_HANDLERS = frozenset(
         # prompt.submit / session.interrupt sit unread (same class as #21123),
         # and the Desktop model pill / picker block on it every open.
         "model.options",
+        "pdf.attach",
         # Pet RPCs hit the network (manifest fetch / spritesheet download) or do
         # per-frame PNG decode/encode (pet.cells): inline they serialize on the
         # reader thread, so picker previews trickle in one at a time and the
@@ -248,7 +254,11 @@ _LONG_HANDLERS = frozenset(
         # dead after a few skin switches. The handler serializes concurrent
         # reloads via _mcp_reload_lock.
         "reload.mcp",
+        "process.kill",
         "process.list",
+        "rollback.diff",
+        "rollback.list",
+        "rollback.restore",
         "projects.discover_repos",
         "projects.record_repos",
         "projects.for_cwd",
@@ -836,28 +846,69 @@ def _teardown_session(session: dict | None, *, end_reason: str = "tui_close") ->
 
     Shared by ``session.close`` and the orphaned-WS-session reaper. The
     slash-worker subprocess is closed inside ``_finalize_session`` (the single
-    finalize chokepoint); this still unregisters the approval notifier and
-    closes the in-process agent. Idempotent: the ``_finalized`` guard in
-    ``_finalize_session`` and the ``poll()`` guard in ``_SlashWorker.close``
-    make repeat calls harmless.
+    finalize chokepoint); this still unregisters the approval notifier,
+    unblocks any interactive prompt wait, interrupts a running agent, closes
+    the in-process agent, and closes any session-owned profile DB handle.
+    Idempotent: the ``_finalized`` guard in ``_finalize_session`` and the
+    ``poll()`` guard in ``_SlashWorker.close`` make repeat calls harmless.
     """
     if not session:
         return
     _finalize_session(session, end_reason=end_reason)
     _announce_session_reclaimed(session, end_reason)
+    own_sid = str(session.get("_sid") or "")
+    if not own_sid:
+        try:
+            with _sessions_lock:
+                for cand_sid, cand in _sessions.items():
+                    if cand is session:
+                        own_sid = cand_sid
+                        break
+        except Exception:
+            own_sid = ""
+    lock = session.get("history_lock")
+    if lock is not None:
+        with lock:
+            was_running = bool(session.get("running"))
+            session["_turn_cancel_requested"] = True
+    else:
+        was_running = bool(session.get("running"))
+        session["_turn_cancel_requested"] = True
+    agent = session.get("agent")
+    if was_running and agent is not None:
+        try:
+            from agent.interrupt_compat import request_hard_interrupt
+
+            request_hard_interrupt(agent)
+        except Exception:
+            pass
+    if own_sid:
+        try:
+            _clear_pending(own_sid)
+        except Exception:
+            pass
     try:
-        from tools.approval import unregister_gateway_notify
+        from tools.approval import resolve_gateway_approval, unregister_gateway_notify
 
         if key := session.get("session_key"):
+            try:
+                resolve_gateway_approval(key, "deny", resolve_all=True)
+            except Exception:
+                pass
             unregister_gateway_notify(key)
     except Exception:
         pass
     try:
-        agent = session.get("agent")
         if agent is not None and hasattr(agent, "close"):
             agent.close()
     except Exception:
         pass
+    owned_db = session.pop("_owned_session_db", None)
+    if owned_db is not None and owned_db is not _db and hasattr(owned_db, "close"):
+        try:
+            owned_db.close()
+        except Exception:
+            pass
     # NOTE: the slash-worker is closed inside _finalize_session (the single
     # _finalized-guarded chokepoint that main folded it into), exactly once.
     # We deliberately do NOT re-close it here — _teardown_session's job beyond
@@ -1049,12 +1100,16 @@ def _schedule_ws_orphan_reap(sid: str) -> None:
         session = None
         with _session_resume_lock:
             current = _sessions.get(sid)
-            if not _ws_session_is_orphaned(current):
+            if current is None or current.get("_finalized"):
                 return
-            if _session_has_active_delegations(sid, current):
+            if current.get("transport") is not _detached_ws_transport:
+                return
+            if current.get("running") or _session_has_active_delegations(sid, current):
                 reschedule = True
-            else:
+            elif _ws_session_is_orphaned(current):
                 session = _pop_session_by_id(sid)
+            else:
+                return
         if reschedule:
             _schedule_ws_orphan_reap(sid)
             return
@@ -1789,13 +1844,8 @@ def _send_compute_host_control(
     )
 
 
-def _emit_approval_request(sid: str, data: dict | None) -> None:
-    """Emit an ``approval.request`` event to the TUI client with the command
-    redacted. The approval payload is built from the RAW command string, so a
-    credential-shaped value Tirith flagged would otherwise be echoed verbatim
-    to the TUI client (#48456 — third egress transport alongside the chat
-    platforms and the SSE/API stream fixed in #50767). Reuse the shared gateway
-    seam so all approval transports redact consistently."""
+def _format_approval_payload(data: dict | None) -> dict:
+    """Build a redacted ``approval.request`` payload from raw approval data."""
     payload = dict(data or {})
     if "choices" not in payload:
         if payload.get("smart_denied"):
@@ -1808,7 +1858,17 @@ def _emit_approval_request(sid: str, data: dict | None) -> None:
         from gateway.run import _redact_approval_command
 
         payload["command"] = _redact_approval_command(payload.get("command"))
-    _emit("approval.request", sid, payload)
+    return payload
+
+
+def _emit_approval_request(sid: str, data: dict | None) -> None:
+    """Emit an ``approval.request`` event to the TUI client with the command
+    redacted. The approval payload is built from the RAW command string, so a
+    credential-shaped value Tirith flagged would otherwise be echoed verbatim
+    to the TUI client (#48456 — third egress transport alongside the chat
+    platforms and the SSE/API stream fixed in #50767). Reuse the shared gateway
+    seam so all approval transports redact consistently."""
+    _emit("approval.request", sid, _format_approval_payload(data))
 
 
 def _status_update(sid: str, kind: str, text: str | None = None):
@@ -2108,13 +2168,15 @@ def _start_agent_build(sid: str, session: dict) -> None:
         notify_registered = False
         home_token = None
         secret_token = None
+        agent = None
+        session_db = None
+        ownership_transferred = False
         profile_home = current.get("profile_home")
         try:
             tokens = _set_session_context(key)
             # Build against the session's profile (global-remote): bind its
             # HERMES_HOME so config/skills/model resolve to it, and hand the
             # agent that profile's db so turns persist to the right state.db.
-            session_db = None
             if profile_home:
                 home_token = set_hermes_home_override(profile_home)
                 try:
@@ -2169,10 +2231,16 @@ def _start_agent_build(sid: str, session: dict) -> None:
 
             # Session DB row deferred to first run_conversation() call.
             # pending_title applied post-first-message (see cli.exec handler).
-            current["agent"] = agent
-            # Baseline for the per-turn config sync; the profile home
-            # override is still active here.
-            current["config_model_seen"] = _config_model_target()
+            with _sessions_lock:
+                if _sessions.get(sid) is not current:
+                    return
+                current["agent"] = agent
+                if session_db is not None and session_db is not _db:
+                    current["_owned_session_db"] = session_db
+                ownership_transferred = True
+                # Baseline for the per-turn config sync; the profile home
+                # override is still active here.
+                current["config_model_seen"] = _config_model_target()
 
             # No eager slash-worker pre-warm: slash.exec spawns one on demand
             # (its error path already relies on that respawn to recover from a
@@ -2198,7 +2266,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
             except Exception:
                 pass
 
-            _wire_callbacks(sid)
+            _wire_callbacks(sid, wire_secret=False)
             # Surface the self-improvement review's "💾 …" summary as an event
             # the TUI/desktop render in-transcript, honoring
             # display.memory_notifications. _init_session wires this for the
@@ -2222,8 +2290,8 @@ def _start_agent_build(sid: str, session: dict) -> None:
             except Exception:
                 pass
             with _sessions_lock:
-                if sid in _sessions:
-                    _sessions[sid]["_notif_stop"] = _start_notification_poller(sid, _sessions[sid])
+                if _sessions.get(sid) is current:
+                    current["_notif_stop"] = _start_notification_poller(sid, current)
             _notify_session_boundary("on_session_reset", key, _session_source(current))
 
             info = _session_info(agent, current)
@@ -2238,8 +2306,11 @@ def _start_agent_build(sid: str, session: dict) -> None:
             # _schedule_mcp_late_refresh. Cache-safe (pre-first-turn only).
             _schedule_mcp_late_refresh(sid, agent)
         except Exception as e:
-            current["agent_error"] = str(e)
-            _emit("error", sid, {"message": f"agent init failed: {e}"})
+            with _sessions_lock:
+                still_live = _sessions.get(sid) is current
+            if still_live:
+                current["agent_error"] = str(e)
+                _emit("error", sid, {"message": f"agent init failed: {e}"})
         finally:
             if home_token is not None:
                 reset_hermes_home_override(home_token)
@@ -2251,8 +2322,9 @@ def _start_agent_build(sid: str, session: dict) -> None:
                 except Exception:
                     pass
             # _attach_worker already closed the worker if this session was
-            # reaped mid-build; only the late notify registration can still
-            # leak (session.close unregistered before _build registered it).
+            # reaped mid-build; also reap any late notify registration,
+            # mid-build AIAgent, or profile SessionDB handle if the session was
+            # closed/replaced before ownership completed.
             with _sessions_lock:
                 replaced = _sessions.get(sid) is not current
             if replaced and notify_registered:
@@ -2262,6 +2334,17 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     unregister_gateway_notify(key)
                 except Exception:
                     pass
+            if replaced or not ownership_transferred:
+                if agent is not None and hasattr(agent, "close"):
+                    try:
+                        agent.close()
+                    except Exception:
+                        pass
+                if session_db is not None and session_db is not _db and hasattr(session_db, "close"):
+                    try:
+                        session_db.close()
+                    except Exception:
+                        pass
             ready.set()
 
     build_thread = threading.Thread(target=_build, daemon=True)
@@ -3209,17 +3292,55 @@ def resolve_skin() -> dict:
 _last_skin_sig: tuple[str, float | None] | None = None
 
 
-def _skin_sig() -> tuple[str, float | None]:
-    """(active skin name, its user-file mtime). Built-ins have no file, so only
-    their name moves; a user skin's mtime lets an in-place color edit repaint too."""
-    name = str((_load_cfg().get("display") or {}).get("skin") or "default")
-    override = get_hermes_home_override()
-    home = override if isinstance(override, str) and override else _hermes_home
+def _active_watcher_homes() -> list[Path]:
+    """Return the launch home plus every active non-default session profile home."""
+    primary = _watcher_home()
+    homes: list[Path] = [primary]
+    seen = {os.path.normcase(os.path.abspath(str(primary)))}
     try:
-        mtime: float | None = (Path(home) / "skins" / f"{name}.yaml").stat().st_mtime
+        with _sessions_lock:
+            sessions = list(_sessions.values())
+    except Exception:
+        sessions = []
+    for sess in sessions:
+        if not isinstance(sess, dict) or sess.get("_finalized"):
+            continue
+        ph = sess.get("profile_home")
+        if not ph:
+            continue
+        p = Path(str(ph))
+        norm = os.path.normcase(os.path.abspath(str(p)))
+        if norm not in seen:
+            seen.add(norm)
+            homes.append(p)
+    return homes
+
+
+def _skin_sig_for_home(home: Path, *, is_primary: bool) -> tuple[str, float | None]:
+    if is_primary:
+        name = str((_load_cfg().get("display") or {}).get("skin") or "default")
+    else:
+        token = set_hermes_home_override(str(home))
+        try:
+            name = str((_load_cfg().get("display") or {}).get("skin") or "default")
+        finally:
+            reset_hermes_home_override(token)
+    try:
+        mtime: float | None = (home / "skins" / f"{name}.yaml").stat().st_mtime
     except OSError:
         mtime = None
     return name, mtime
+
+
+def _skin_sig():
+    """(active skin name, its user-file mtime) across active profile homes."""
+    homes = _active_watcher_homes()
+    if len(homes) == 1:
+        return _skin_sig_for_home(homes[0], is_primary=True)
+    return tuple(
+        (str(h), _skin_sig_for_home(h, is_primary=(idx == 0)))
+        for idx, h in enumerate(homes)
+    )
 
 
 def _note_skin_broadcast() -> None:
@@ -3261,23 +3382,38 @@ def _watcher_home() -> Path:
     return Path(override if isinstance(override, str) and override else _hermes_home)
 
 
-def _pet_sig() -> tuple:
-    """(slug, spritesheet revision, scale) of the active pet — ("off",) when none.
-
-    Cheap by construction: config comes from the mtime-cached ``_load_cfg`` and
-    the sheet revision is one stat. Moves when ``/pet`` (de)activates a pet, the
-    hatch flow rebuilds a sheet, or the scale changes."""
-    display = _load_cfg().get("display") or {}
-    pet_cfg = display.get("pet") if isinstance(display.get("pet"), dict) else {}
-    if not pet_cfg or not pet_cfg.get("enabled"):
-        return ("off",)
-    try:
-        enabled, pet, scale = _pet_active_selection()
-        if not enabled or pet is None or not pet.exists:
+def _pet_sig_for_home(home: Path, *, is_primary: bool) -> tuple:
+    def _probe() -> tuple:
+        display = _load_cfg().get("display") or {}
+        pet_cfg = display.get("pet") if isinstance(display.get("pet"), dict) else {}
+        if not pet_cfg or not pet_cfg.get("enabled"):
             return ("off",)
-        return (pet.slug, _pet_sheet_revision(pet.spritesheet), scale)
-    except Exception:  # noqa: BLE001 - cosmetic, never break the watcher
-        return ("off",)
+        try:
+            enabled, pet, scale = _pet_active_selection()
+            if not enabled or pet is None or not pet.exists:
+                return ("off",)
+            return (pet.slug, _pet_sheet_revision(pet.spritesheet), scale)
+        except Exception:  # noqa: BLE001 - cosmetic, never break the watcher
+            return ("off",)
+
+    if is_primary:
+        return _probe()
+    token = set_hermes_home_override(str(home))
+    try:
+        return _probe()
+    finally:
+        reset_hermes_home_override(token)
+
+
+def _pet_sig() -> tuple:
+    """(slug, spritesheet revision, scale) of the active pet — ("off",) when none."""
+    homes = _active_watcher_homes()
+    if len(homes) == 1:
+        return _pet_sig_for_home(homes[0], is_primary=True)
+    return tuple(
+        (str(h), _pet_sig_for_home(h, is_primary=(idx == 0)))
+        for idx, h in enumerate(homes)
+    )
 
 
 def _pet_changed_payload() -> dict:
@@ -3299,38 +3435,42 @@ def _pet_changed_payload() -> dict:
 
 
 def _cron_sig():
-    """mtime of the profile's cron/jobs.json — moves on create/edit/pause/
-    remove AND on scheduler tick bookkeeping (last_run/next_run)."""
-    try:
-        return (_watcher_home() / "cron" / "jobs.json").stat().st_mtime_ns
-    except OSError:
-        return None
+    """mtime of active profiles' cron/jobs.json."""
+    sigs = []
+    for home in _active_watcher_homes():
+        try:
+            mtime = (home / "cron" / "jobs.json").stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        sigs.append((str(home), mtime))
+    return sigs[0][1] if len(sigs) == 1 else tuple(sigs)
 
 
 def _sessions_sig():
-    """Newest mtime across state.db and its WAL — the cross-process change
-    signal. Messaging-gateway turns and cron runs are written by OTHER
-    processes that never touch this gateway's transports; the shared SQLite
-    file is the one thing they all move (#58671)."""
-    home = _watcher_home()
-    sig = None
-    for name in ("state.db", "state.db-wal"):
-        try:
-            mtime = (home / name).stat().st_mtime_ns
-        except OSError:
-            continue
-        sig = mtime if sig is None else max(sig, mtime)
-    return sig
+    """Newest mtime across state.db and its WAL for active profile homes."""
+    sigs = []
+    for home in _active_watcher_homes():
+        sig = None
+        for name in ("state.db", "state.db-wal"):
+            try:
+                mtime = (home / name).stat().st_mtime_ns
+            except OSError:
+                continue
+            sig = mtime if sig is None else max(sig, mtime)
+        sigs.append((str(home), sig))
+    return sigs[0][1] if len(sigs) == 1 else tuple(sigs)
 
 
 def _platforms_sig():
-    """mtime of gateway_state.json — the messaging gateway process persists
-    platform connect/disconnect/health there, so its movement is the
-    "connection status changed" signal for the Messaging page."""
-    try:
-        return (_watcher_home() / "gateway_state.json").stat().st_mtime_ns
-    except OSError:
-        return None
+    """mtime of gateway_state.json across active profile homes."""
+    sigs = []
+    for home in _active_watcher_homes():
+        try:
+            mtime = (home / "gateway_state.json").stat().st_mtime_ns
+        except OSError:
+            mtime = None
+        sigs.append((str(home), mtime))
+    return sigs[0][1] if len(sigs) == 1 else tuple(sigs)
 
 
 def _pairing_sig():
@@ -3866,23 +4006,39 @@ def _append_model_switch_marker(session: dict | None, *, model: str, provider: s
         agent = session.get("agent")
         db = getattr(agent, "_session_db", None) if agent is not None else None
         if db is not None:
-            db.append_message(
+            marker_row_id = db.append_message(
                 session_id=session_key,
                 role="user",
                 content=marker,
                 display_kind="model_switch",
             )
+            if marker_row_id is not None:
+                if lock is not None:
+                    with lock:
+                        entry["_row_id"] = marker_row_id
+                        entry["_db_persisted"] = True
+                else:
+                    entry["_row_id"] = marker_row_id
+                    entry["_db_persisted"] = True
             return
 
         _ensure_session_db_row(session)
         with _session_db(session) as scoped_db:
             if scoped_db is not None:
-                scoped_db.append_message(
+                marker_row_id = scoped_db.append_message(
                     session_id=session_key,
                     role="user",
                     content=marker,
                     display_kind="model_switch",
                 )
+                if marker_row_id is not None:
+                    if lock is not None:
+                        with lock:
+                            entry["_row_id"] = marker_row_id
+                            entry["_db_persisted"] = True
+                    else:
+                        entry["_row_id"] = marker_row_id
+                        entry["_db_persisted"] = True
     except Exception:
         logger.debug("failed to persist model switch marker", exc_info=True)
 
@@ -4509,11 +4665,16 @@ def _apply_model_switch(
     # agent in place; the override dict makes that choice survive a rebuild
     # without touching shared process state.
     if pin_session_override and isinstance(session, dict) and not one_turn:
+        _tp_norm = str(result.target_provider or "").strip().lower()
+        _is_vertex_tp = _tp_norm in {
+            "vertex", "custom:vertex", "google-vertex",
+            "vertex-ai", "gcp-vertex", "vertexai",
+        }
         session["model_override"] = {
             "model": result.new_model,
-            "provider": result.target_provider,
-            "base_url": result.base_url,
-            "api_key": result.api_key,
+            "provider": "vertex" if _is_vertex_tp else result.target_provider,
+            "base_url": "" if _is_vertex_tp else result.base_url,
+            "api_key": "" if _is_vertex_tp else result.api_key,
             "api_mode": result.api_mode,
         }
     if persist_global:
@@ -4826,6 +4987,7 @@ def _sync_session_key_after_compress(
         # session_key on the new continuation id so downstream lookups
         # don't keep targeting the ended row.
         session["session_key"] = new_session_id
+    rekey_turn_marker(_session_home(session), old_key, new_session_id)
 
     if clear_pending_title:
         session["pending_title"] = None
@@ -4876,6 +5038,63 @@ def _get_usage(agent) -> dict:
             usage["context_max"] = ctx_max
             usage["context_percent"] = max(0, min(100, round(last_prompt / ctx_max * 100)))
         usage["compressions"] = getattr(comp, "compression_count", 0) or 0
+    cache_read = g("session_cache_read_tokens")
+    cache_write = g("session_cache_write_tokens")
+    if cache_read:
+        usage["cache_read"] = cache_read
+    if cache_write:
+        usage["cache_write"] = cache_write
+    _last_metrics = getattr(agent, "_last_completed_turn_metrics", None)
+    _last_usage = getattr(agent, "_last_turn_usage", None)
+    _last_source = (
+        _last_metrics
+        if isinstance(_last_metrics, dict) and _last_metrics
+        else (_last_usage if isinstance(_last_usage, dict) else None)
+    )
+    _last_cache_read = (
+        int(_last_source.get("cache_read_tokens", 0) or 0)
+        if isinstance(_last_source, dict)
+        else 0
+    )
+    _last_prompt_usage = (
+        int(_last_source.get("prompt_tokens", 0) or 0)
+        if isinstance(_last_source, dict)
+        else 0
+    )
+    if _last_prompt_usage > 0:
+        usage["last_prompt_tokens"] = _last_prompt_usage
+        usage["last_cache_read"] = max(0, _last_cache_read)
+        usage["cache_hit_percent"] = max(
+            0, min(100, round(max(0, _last_cache_read) / _last_prompt_usage * 100))
+        )
+    elif cache_read > 0 and usage["prompt"] > 0:
+        usage["cache_hit_percent"] = max(
+            0, min(100, round(cache_read / usage["prompt"] * 100))
+        )
+    elif usage["calls"] > 0 and usage["prompt"] > 0:
+        usage["cache_hit_percent"] = 0
+
+    if isinstance(_last_metrics, dict):
+        _last_tps = _last_metrics.get("tps")
+        if isinstance(_last_tps, (int, float)) and _last_tps > 0:
+            usage["last_tps"] = round(float(_last_tps), 1)
+        _last_out = int(_last_metrics.get("output_tokens", 0) or 0)
+        if _last_out > 0:
+            usage["last_output_tokens"] = _last_out
+        _last_lat = _last_metrics.get("latency_s")
+        if isinstance(_last_lat, (int, float)) and _last_lat > 0:
+            usage["last_latency_s"] = round(float(_last_lat), 2)
+    try:
+        from agent.vertex_adapter import (
+            extract_vertex_region,
+            is_vertex_region_failover_enabled,
+        )
+        _v_region = extract_vertex_region(getattr(agent, "base_url", "") or "")
+        if _v_region:
+            usage["vertex_region"] = _v_region
+            usage["vertex_region_failover"] = bool(is_vertex_region_failover_enabled())
+    except Exception:
+        pass
     # Live count of background/async subagents still running (delegate_task
     # batches + background single delegations). Mirrors the classic CLI status
     # bar's ⛓ indicator; sourced from the same async_delegation registry.
@@ -4965,13 +5184,61 @@ def _current_profile_name() -> str:
 DESKTOP_BACKEND_CONTRACT = 5
 
 
+def _estimate_cold_resume_context_tokens(session: dict, ctx_max: int) -> int:
+    """Estimate current-window tokens for a cold-resumed session before its first live API call."""
+    if ctx_max <= 0:
+        return 0
+    hist_ver = int(session.get("history_version", 0) or 0)
+    cached = session.get("_cold_resume_ctx_estimate")
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 3
+        and cached[0] == hist_ver
+        and cached[1] == ctx_max
+    ):
+        return int(cached[2])
+    history_lock = session.get("history_lock")
+    if history_lock is not None:
+        with history_lock:
+            history = list(session.get("history") or [])
+    else:
+        history = list(session.get("history") or [])
+    if not history:
+        return 0
+    try:
+        from agent.model_metadata import estimate_messages_tokens_rough
+
+        estimated = int(estimate_messages_tokens_rough(history) or 0)
+    except Exception:
+        estimated = 0
+    if estimated > 0:
+        session["_cold_resume_ctx_estimate"] = (hist_ver, ctx_max, estimated)
+    return estimated
+
+
 def _session_usage_snapshot(session: dict | None) -> dict:
     agent = (session or {}).get("agent")
     mirror_usage = _metadata_mirror(session).get("usage")
     if (session or {}).get("_compute_host_active") and isinstance(mirror_usage, dict):
         return dict(mirror_usage)
     if agent is not None:
-        return _get_usage(agent)
+        usage = _get_usage(agent)
+        if (
+            isinstance(session, dict)
+            and "context_used" not in usage
+            and (getattr(agent, "session_api_calls", 0) or 0) == 0
+        ):
+            comp = getattr(agent, "context_compressor", None)
+            last_prompt = getattr(comp, "last_prompt_tokens", 0) if comp is not None else 0
+            ctx_max = int(getattr(comp, "context_length", 0) or 0) if comp is not None else 0
+            if comp is not None and (last_prompt is None or last_prompt == 0) and ctx_max > 0:
+                est_used = _estimate_cold_resume_context_tokens(session, ctx_max)
+                if est_used > 0:
+                    usage = dict(usage)
+                    usage["context_used"] = est_used
+                    usage["context_max"] = ctx_max
+                    usage["context_percent"] = max(0, min(100, round(est_used / ctx_max * 100)))
+        return usage
     return dict(mirror_usage) if isinstance(mirror_usage, dict) else {}
 
 
@@ -5092,6 +5359,17 @@ def _session_info(agent, session: dict | None = None) -> dict:
 
         info["version"] = __version__
         info["release_date"] = __release_date__
+    except Exception:
+        pass
+    try:
+        from agent.vertex_adapter import (
+            extract_vertex_region,
+            is_vertex_region_failover_enabled,
+        )
+        _info_v_region = extract_vertex_region(getattr(agent, "base_url", "") or "")
+        if _info_v_region:
+            info["vertex_region"] = _info_v_region
+            info["vertex_region_failover"] = bool(is_vertex_region_failover_enabled())
     except Exception:
         pass
     if agent is not None and not (session or {}).get("_compute_host_active"):
@@ -5296,6 +5574,17 @@ def _tool_summary(name: str, result: str, duration_s: float | None) -> str | Non
 def _on_tool_start(sid: str, tool_call_id: str, name: str, args: dict):
     session = _sessions.get(sid)
     if session is not None:
+        # Tool boundary resets the per-iteration inflight text buffer: any text
+        # streamed prior to this tool call belongs to the pre-tool assistant
+        # step (already emitted via message.interim / flushed to state.db), so
+        # keeping it in inflight_turn["assistant"] would concatenate multiple
+        # iterations together and duplicate persisted steps on session switch.
+        lock = session.get("history_lock")
+        if lock is not None:
+            with lock:
+                _reset_inflight_assistant(session)
+        else:
+            _reset_inflight_assistant(session)
         try:
             from agent.display import capture_local_edit_snapshot
 
@@ -5765,13 +6054,24 @@ def _apply_project_workspace(task_id: str, path: str, _name: str = "") -> None:
         logger.debug("failed to emit session.info after project workspace move", exc_info=True)
 
 
-def _wire_callbacks(sid: str):
+def _wire_callbacks(sid: str, *, wire_secret: bool = True):
+    """Wire per-session interactive callbacks for the CURRENT thread/context.
+
+    The sudo callback is thread-local and the secret-capture callback is a
+    ``contextvars.ContextVar`` (see ``tools.skills_tool``), so neither leaks
+    across sessions.  Returns the secret-capture ContextVar token (or ``None``)
+    so the turn thread can reset it when the turn ends.  Build/init paths pass
+    ``wire_secret=False``: their (pool/daemon) thread is not the one that runs
+    tools, and binding there would only pollute a reused thread's context.
+    """
     from tools.terminal_tool import set_sudo_password_callback
     from tools.skills_tool import set_secret_capture_callback
     from tools.project_tools import set_project_workspace_callback
 
     set_sudo_password_callback(lambda: _block("sudo.request", sid, {}, timeout=120))
     set_project_workspace_callback(_apply_project_workspace)
+    if not wire_secret:
+        return None
 
     def secret_cb(env_var, prompt, metadata=None):
         pl = {"prompt": prompt, "env_var": env_var}
@@ -5794,7 +6094,7 @@ def _wire_callbacks(sid: str):
             "message": "ok",
         }
 
-    set_secret_capture_callback(secret_cb)
+    return set_secret_capture_callback(secret_cb)
 
 
 def _render_personality_prompt(value) -> str:
@@ -6406,9 +6706,12 @@ def _make_agent(
             # The switch already resolved concrete credentials/endpoint; honor
             # persisted overrides only while using that original runtime. They
             # must not leak into a different fallback provider/model pair.
-            if override_base_url:
+            _is_vertex_rt = str(runtime.get("provider") or "").strip().lower() in {
+                "vertex", "custom:vertex",
+            }
+            if override_base_url and not _is_vertex_rt:
                 runtime["base_url"] = override_base_url
-            if override_api_key:
+            if override_api_key and not _is_vertex_rt:
                 runtime["api_key"] = override_api_key
             if override_api_mode:
                 runtime["api_mode"] = override_api_mode
@@ -6514,6 +6817,11 @@ def _init_session(
             # launch profile. SessionBranch copies the parent's value so the
             # child stays on the same state.db.
             "profile_home": profile_home,
+            "_owned_session_db": (
+                session_db
+                if (session_db is not None and session_db is not _db)
+                else None
+            ),
             # Per-session model override set by an in-session /model switch.
             # Honored on rebuild (/new, resume) so a switch in THIS session
             # never leaks into siblings via process-global env vars.
@@ -6588,7 +6896,7 @@ def _init_session(
         # Bare AIAgents that don't expose the attribute (unlikely, but keep
         # session startup resilient).
         pass
-    _wire_callbacks(sid)
+    _wire_callbacks(sid, wire_secret=False)
     with _sessions_lock:
         if sid in _sessions:
             _sessions[sid]["_notif_stop"] = _start_notification_poller(sid, _sessions[sid])
@@ -6789,7 +7097,13 @@ def _coerce_message_text(content: Any) -> str:
                 elif isinstance(image_url, str):
                     url = image_url
                 if url:
-                    chunks.append(f"\n{url}")
+                    url_lower = url.lower()
+                    if url_lower.startswith("data:video/"):
+                        chunks.append("\n[video]")
+                    elif url_lower.startswith("data:audio/"):
+                        chunks.append("\n[audio]")
+                    else:
+                        chunks.append(f"\n{url}")
                 else:
                     chunks.append("\n[image]")
                 continue
@@ -6812,7 +7126,14 @@ def _coerce_message_text(content: Any) -> str:
                     url = candidate
             elif isinstance(image_url, str):
                 url = image_url
-            return url or "[image]"
+            if url:
+                url_lower = url.lower()
+                if url_lower.startswith("data:video/"):
+                    return "[video]"
+                if url_lower.startswith("data:audio/"):
+                    return "[audio]"
+                return url
+            return "[image]"
         if kind in {"input_audio", "audio"}:
             return "[audio]"
         if kind:
@@ -6956,6 +7277,15 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         content_text = _coerce_message_text(m.get("content"))
         if _is_display_hidden_marker(role, content_text):
             continue
+        reasoning_keys = (
+            "reasoning",
+            "reasoning_content",
+            "reasoning_details",
+            "codex_reasoning_items",
+        )
+        has_reasoning = role == "assistant" and any(
+            m.get(key) for key in reasoning_keys
+        )
         if role == "assistant" and m.get("tool_calls"):
             for tc in m["tool_calls"]:
                 fn = tc.get("function", {})
@@ -6966,16 +7296,25 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
                     except (json.JSONDecodeError, TypeError):
                         args = {}
                     tool_call_args[tc_id] = (fn["name"], args)
-            if not content_text.strip():
+            if (
+                not content_text.strip()
+                and not has_reasoning
+                and m.get("display_kind") not in NON_MODEL_DISPLAY_KINDS
+            ):
                 continue
         if role == "tool":
             tc_id = m.get("tool_call_id", "")
             tc_info = tool_call_args.get(tc_id) if tc_id else None
             name = (tc_info[0] if tc_info else None) or m.get("tool_name") or "tool"
             args = (tc_info[1] if tc_info else None) or {}
-            messages.append(
-                {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
-            )
+            tool_msg = {"role": "tool", "name": name, "context": _tool_ctx(name, args)}
+            if tc_id:
+                tool_msg["tool_call_id"] = tc_id
+            if m.get("_row_id") is not None:
+                tool_msg["row_id"] = m["_row_id"]
+            if m.get("timestamp") is not None:
+                tool_msg["timestamp"] = m["timestamp"]
+            messages.append(tool_msg)
             continue
         # An assistant turn may carry only reasoning/thinking content with no
         # visible text (extended-thinking turns, thinking-only recovery
@@ -6984,18 +7323,15 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         # it vanish from the resumed/reloaded session view while the desktop's
         # reasoning disclosure has nothing to render. Keep it when it carries
         # reasoning so the "Thinking…" block still shows. (#44022)
-        reasoning_keys = (
-            "reasoning",
-            "reasoning_content",
-            "reasoning_details",
-            "codex_reasoning_items",
-        )
-        has_reasoning = role == "assistant" and any(
-            m.get(key) for key in reasoning_keys
-        )
-        if not content_text.strip() and not has_reasoning:
+        if (
+            not content_text.strip()
+            and not has_reasoning
+            and m.get("display_kind") not in NON_MODEL_DISPLAY_KINDS
+        ):
             continue
         msg = {"role": role, "text": content_text}
+        if m.get("timestamp") is not None:
+            msg["timestamp"] = m["timestamp"]
         # Durable row identity, stamped by _rows_to_conversation. The renderer's
         # own message ids are ephemeral (timestamp+index derived, and a
         # different shape for live vs rehydrated vs optimistic rows), so
@@ -7110,6 +7446,21 @@ def _append_inflight_delta(session: dict, delta: Any) -> None:
     session["inflight_turn"] = turn
 
 
+def _reset_inflight_assistant(session: dict) -> None:
+    """Clear the per-iteration streamed assistant buffer at an interim/tool seam.
+
+    Each tool-loop iteration's interim prose is already emitted via
+    ``message.interim`` and flushed to ``state.db`` by ``run_conversation``.
+    Clearing ``inflight_turn["assistant"]`` prevents multi-step turns from
+    concatenating every iteration's prose into one flat tail that duplicates
+    persisted interims on session switch. Caller must hold ``history_lock``.
+    """
+    turn = session.get("inflight_turn")
+    if isinstance(turn, dict) and turn.get("streaming") and turn.get("assistant"):
+        turn["assistant"] = ""
+        turn["updated_at"] = time.time()
+
+
 def _record_inflight_correction(session: dict, text: Any) -> None:
     """Record an accepted mid-turn correction on the live turn.
 
@@ -7137,7 +7488,13 @@ def _clear_inflight_turn(session: dict) -> None:
     session["inflight_turn"] = None
 
 
-def _fail_inflight_turn(session: dict, error: Any) -> None:
+def _fail_inflight_turn(
+    session: dict,
+    error: Any,
+    *,
+    assistant_override: str | None = None,
+    error_row_id: int | None = None,
+) -> None:
     """Mark the in-flight turn terminal-error but keep it replayable.
 
     Normal completion clears ``inflight_turn`` because the response is now in
@@ -7156,14 +7513,72 @@ def _fail_inflight_turn(session: dict, error: Any) -> None:
     turn = session.get("inflight_turn")
     if not isinstance(turn, dict):
         turn = {"assistant": "", "user": "", "started_at": now}
-    turn["assistant"] = str(turn.get("assistant") or "")
+    turn["assistant"] = (
+        str(assistant_override)
+        if assistant_override is not None
+        else str(turn.get("assistant") or "")
+    )
     turn["user"] = str(turn.get("user") or "")
     turn["error"] = message or "turn failed"
     turn["status"] = "error"
     turn["recoverable"] = True
     turn["streaming"] = False
     turn["updated_at"] = now
+    if error_row_id is not None:
+        turn["error_row_id"] = int(error_row_id)
+    else:
+        turn.pop("error_row_id", None)
     session["inflight_turn"] = turn
+
+
+def _persist_turn_status_row(
+    session: dict,
+    agent: Any,
+    *,
+    content: str,
+    display_kind: str,
+    display_metadata: dict,
+) -> int | None:
+    """Persist a model-invisible terminal status row (turn_error/turn_interrupted).
+
+    Never mutates ``session["history"]``; only writes to ``state.db`` so failed
+    or interrupted turns survive subsequent prompts, session switches, and cold
+    resumes without entering LLM replay context.
+    """
+    if agent is not None and getattr(agent, "_persist_disabled", False):
+        return None
+    persisted_sid = (
+        getattr(agent, "session_id", None) if agent is not None else None
+    ) or session.get("session_key")
+    if not persisted_sid:
+        return None
+    agent_db = getattr(agent, "_session_db", None) if agent is not None else None
+    try:
+        if agent_db is not None:
+            if hasattr(agent, "_ensure_db_session"):
+                try:
+                    agent._ensure_db_session()
+                except Exception:
+                    pass
+            return agent_db.append_message(
+                persisted_sid,
+                role="assistant",
+                content=content,
+                display_kind=display_kind,
+                display_metadata=display_metadata,
+            )
+        with _session_db(session) as db:
+            if db is not None and db.get_session(persisted_sid):
+                return db.append_message(
+                    persisted_sid,
+                    role="assistant",
+                    content=content,
+                    display_kind=display_kind,
+                    display_metadata=display_metadata,
+                )
+    except Exception:
+        logger.debug("failed to persist %s row", display_kind, exc_info=True)
+    return None
 
 
 # ── Auto-continue: resume a turn killed by a process/machine death ────
@@ -7238,6 +7653,36 @@ def _auto_continue_note(prompt: str) -> str:
     )
 
 
+def _find_turn_marker_with_ancestors(
+    home: Path, session: dict, session_key: str
+) -> tuple[str, dict[str, Any] | None]:
+    """Read a turn marker for ``session_key``, walking compression ancestors if rotated."""
+    marker = read_turn_marker(home, session_key)
+    if marker is not None or not session_key:
+        return session_key, marker
+    try:
+        with _session_db(session) as db:
+            if db is None or not hasattr(db, "get_session"):
+                return session_key, None
+            cur = session_key
+            seen = {cur}
+            for _ in range(16):
+                row = db.get_session(cur)
+                if not isinstance(row, dict):
+                    break
+                parent_id = str(row.get("parent_session_id") or "").strip()
+                if not parent_id or parent_id in seen:
+                    break
+                seen.add(parent_id)
+                anc_marker = read_turn_marker(home, parent_id)
+                if anc_marker is not None:
+                    return parent_id, anc_marker
+                cur = parent_id
+    except Exception:
+        logger.debug("ancestor turn-marker lookup failed for %s", session_key, exc_info=True)
+    return session_key, None
+
+
 def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> dict | None:
     """Kick off a continuation turn for a crash-interrupted session.
 
@@ -7249,7 +7694,7 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
     the client that just resumed streams it live.
     """
     home = _session_home(session)
-    marker = read_turn_marker(home, session_key)
+    marker_key, marker = _find_turn_marker_with_ancestors(home, session, session_key)
     if marker is None:
         return None
     enabled, freshness_secs, max_attempts = _auto_continue_config()
@@ -7257,13 +7702,22 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
     if not enabled or age > freshness_secs or marker["attempts"] >= max_attempts:
         # Stale, disabled, or crash-looping: stop trying. The journal/partial
         # transcript still shows what happened; a manual message continues it.
-        clear_turn_marker(home, session_key)
+        clear_turn_marker(home, marker_key)
+        if marker_key != session_key:
+            clear_turn_marker(home, session_key)
         return None
     if session.get("_auto_continue_scheduled"):
         return None
     session["_auto_continue_scheduled"] = True
     attempt = marker["attempts"] + 1
     text = _auto_continue_note(marker["prompt"])
+    # Persist the incremented attempt count BEFORE building/starting so a
+    # failed _start_agent_build or mid-build crash cannot retry infinitely at
+    # attempt=0 (bounded by max_attempts).
+    if not session.get("running"):
+        record_turn_start(home, session_key, marker["prompt"], attempts=attempt)
+        if marker_key != session_key:
+            clear_turn_marker(home, marker_key)
 
     def kickoff() -> None:
         rid = f"__auto_continue__{int(time.time() * 1000)}"
@@ -7274,7 +7728,9 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
             logger.warning("auto-continue agent build failed for %s", sid, exc_info=True)
             err = {"error": {"message": "agent build failed"}}
         if err:
-            # Leave the marker: the next resume retries (bounded by attempts).
+            # Ensure the incremented attempt count is durable so repeated
+            # failed builds converge on max_attempts rather than looping forever.
+            record_turn_start(home, session_key, marker["prompt"], attempts=attempt)
             session["_auto_continue_scheduled"] = False
             return
         with session["history_lock"]:
@@ -7282,6 +7738,11 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
                 # A real user prompt beat us to it — their turn wins, and its
                 # own conclusion clears the marker.
                 session["_auto_continue_scheduled"] = False
+                if (
+                    not session.get("running")
+                    and (session.get("_turn_cancel_requested") or session.get("_finalized"))
+                ):
+                    clear_turn_marker(home, session_key)
                 return
             session["running"] = True
             session["last_active"] = time.time()
@@ -7299,8 +7760,14 @@ def _maybe_schedule_auto_continue(sid: str, session: dict, session_key: str) -> 
                 sid,
                 {"kind": "process", "text": "Resuming interrupted turn…"},
             )
-            _emit("message.start", sid)
-            _run_prompt_submit(rid, sid, session, text, display_kind="auto_continue")
+            _run_prompt_submit(
+                rid,
+                sid,
+                session,
+                text,
+                display_kind="auto_continue",
+                emit_user_bubble=True,
+            )
         except Exception as exc:
             print(
                 f"[tui_gateway] auto-continue dispatch failed: "
@@ -7435,6 +7902,7 @@ def _handle_busy_submit(
         try:
             if agent.steer(plain_text):
                 with session["history_lock"]:
+                    _record_inflight_correction(session, plain_text)
                     session["last_active"] = time.time()
                 return _ok(rid, {"status": "steered"})
         except Exception:
@@ -7499,7 +7967,10 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
     with session["history_lock"]:
         if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
             session["running"] = False
+            _clear_inflight_turn(session)
             return True
+        if use_compute_host:
+            _start_inflight_turn(session, queued["text"])
     dispatch_failed = False
     try:
         if use_compute_host:
@@ -7549,6 +8020,7 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         )
         with session["history_lock"]:
             session["running"] = False
+            _clear_inflight_turn(session)
         dispatch_failed = True
     if dispatch_failed:
         with session["history_lock"]:
@@ -7587,6 +8059,8 @@ def _inflight_snapshot(session: dict) -> dict | None:
         snapshot["error"] = error
         snapshot["status"] = str(turn.get("status") or "error")
         snapshot["recoverable"] = bool(turn.get("recoverable"))
+        if turn.get("error_row_id") is not None:
+            snapshot["error_row_id"] = int(turn["error_row_id"])
     return snapshot
 
 
@@ -7599,14 +8073,23 @@ def _emit_terminal_turn_error(sid: str, session: dict, error: Any) -> None:
     client that missed this frame (disconnect window) can recover it from
     ``session.resume``'s ``inflight`` payload.
     """
+    err_message = str(error) if not isinstance(error, BaseException) else (str(error) or type(error).__name__)
+    err_message = err_message or "turn failed"
+    agent = session.get("agent")
+    error_row_id = _persist_turn_status_row(
+        session,
+        agent,
+        content=err_message,
+        display_kind="turn_error",
+        display_metadata={"error": err_message},
+    )
     with session["history_lock"]:
-        _fail_inflight_turn(session, error)
+        _fail_inflight_turn(session, err_message, error_row_id=error_row_id)
         turn = session.get("inflight_turn") or {}
         message = str(turn.get("error") or "turn failed")
         partial = str(turn.get("assistant") or "")
         cols = int(session.get("cols", 80))
     text = partial or f"Error: {message}"
-    agent = session.get("agent")
     payload = {
         "text": text,
         "usage": _get_usage(agent) if agent is not None else {},
@@ -7614,6 +8097,8 @@ def _emit_terminal_turn_error(sid: str, session: dict, error: Any) -> None:
         "error": message,
         "recoverable": True,
     }
+    if error_row_id is not None:
+        payload["error_row_id"] = error_row_id
     if partial:
         payload["partial"] = True
     try:
@@ -7756,17 +8241,56 @@ def _schedule_agent_build(sid: str, delay: float = 0.05) -> None:
 
 
 def _session_pending_kind(sid: str) -> str:
-    for rid, (owner_sid, _ev) in list(_pending.items()):
-        if owner_sid != sid:
-            continue
-        event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
-        return str(event).removesuffix(".request")
+    with _prompt_lock:
+        for rid, (owner_sid, _ev) in list(_pending.items()):
+            if owner_sid != sid:
+                continue
+            event, _payload = _pending_prompt_payloads.get(rid, ("input.request", {}))
+            return str(event).removesuffix(".request")
     return ""
+
+
+def _pending_prompts_snapshot(sid: str, session_key: str = "") -> list[dict]:
+    """Snapshot all live blocking prompt/approval payloads owned by ``sid``."""
+    items: list[dict] = []
+    with _prompt_lock:
+        for rid, (owner_sid, _ev) in list(_pending.items()):
+            if owner_sid != sid:
+                continue
+            event, payload = _pending_prompt_payloads.get(rid, (None, None))
+            if event and isinstance(payload, dict):
+                items.append({"event": str(event), "payload": dict(payload)})
+    if session_key:
+        try:
+            from tools import approval as _approval_mod
+
+            with _approval_mod._lock:
+                entries = list(_approval_mod._gateway_queues.get(session_key, ()))
+            for entry in entries:
+                data = getattr(entry, "data", None)
+                items.append(
+                    {
+                        "event": "approval.request",
+                        "payload": _format_approval_payload(data if isinstance(data, dict) else {}),
+                    }
+                )
+        except Exception:
+            pass
+    return items
 
 
 def _session_live_status(sid: str, session: dict) -> str:
     if _session_pending_kind(sid):
         return "waiting"
+    session_key = _session_lookup_key(session)
+    if session_key:
+        try:
+            from tools.approval import has_blocking_approval
+
+            if has_blocking_approval(session_key):
+                return "waiting"
+        except Exception:
+            pass
     ready = session.get("agent_ready")
     # Unset + build never started = a lazy watch session sitting idle, not a
     # session stuck mid-construction.
@@ -7847,16 +8371,32 @@ def _find_live_session_by_key(session_key: str) -> tuple[str, dict] | None:
 def _fallback_session_info(session: dict) -> dict:
     agent = session.get("agent")
     if agent is not None:
-        return _session_info(agent)
-    cwd = _default_session_cwd()
-    return {
+        return _session_info(agent, session)
+    cwd = session.get("cwd") or _default_session_cwd()
+    model_override = session.get("model_override") or {}
+    overrides = session.get("resume_runtime_overrides") or {}
+    model = (
+        (model_override.get("model") if isinstance(model_override, dict) else "")
+        or _resolve_model()
+    )
+    provider = (
+        overrides.get("provider_override") if isinstance(overrides, dict) else ""
+    ) or ""
+    info = {
         "cwd": cwd,
         "project": _project_info_for_cwd(cwd),
         "lazy": True,
-        "model": _resolve_model(),
+        "model": model,
         "skills": {},
         "tools": {},
     }
+    if provider:
+        info["provider"] = provider
+    if session.get("session_key"):
+        info["stored_session_id"] = session["session_key"]
+    if session.get("profile"):
+        info["profile"] = session["profile"]
+    return info
 
 
 def _reconcile_display_with_live(
@@ -7891,6 +8431,100 @@ def _reconcile_display_with_live(
     def _key(msg: dict) -> tuple:
         return (msg.get("role"), _coerce_message_text(msg.get("content")))
 
+    def _is_synthetic_orphan_tool(msg: Any) -> bool:
+        return (
+            isinstance(msg, dict)
+            and msg.get("role") == "tool"
+            and _coerce_message_text(msg.get("content")).lstrip().startswith("[Orphan recovery:")
+        )
+
+    # 1. Durable _row_id reconciliation when both sides carry DB row IDs.
+    #    This is immune to content collisions (e.g. a historical "继续" matching
+    #    a new stacked "继续" after repair_message_sequence merged in_memory[-1]).
+    db_row_ids = {
+        m.get("_row_id")
+        for m in db_display
+        if isinstance(m, dict) and m.get("_row_id") is not None
+    }
+    db_tail_row_id = db_display[-1].get("_row_id") if isinstance(db_display[-1], dict) else None
+    mem_has_row_ids = any(
+        isinstance(m, dict) and m.get("_row_id") is not None for m in in_memory
+    )
+
+    def _is_unpersisted_live_row(msg: Any) -> bool:
+        if not isinstance(msg, dict):
+            return False
+        if _is_synthetic_orphan_tool(msg):
+            return False
+        if msg.get("_row_id") in db_row_ids:
+            return False
+        if msg.get("_db_persisted"):
+            return False
+        return True
+
+    if db_tail_row_id is not None and mem_has_row_ids:
+        for idx in range(len(in_memory) - 1, -1, -1):
+            m = in_memory[idx]
+            if isinstance(m, dict) and m.get("_row_id") == db_tail_row_id:
+                tail = [x for x in in_memory[idx + 1 :] if _is_unpersisted_live_row(x)]
+                return list(db_display) + tail
+        # DB tail row wasn't present by exact _row_id (e.g., repair_message_sequence
+        # merged stacked user rows in memory, or DB is ahead). Only consider
+        # trailing in-memory messages AFTER the last message whose _row_id is
+        # already persisted in db_display — never re-emit historical or
+        # already-flushed rows.
+        last_known_idx = -1
+        for idx in range(len(in_memory) - 1, -1, -1):
+            m = in_memory[idx]
+            if isinstance(m, dict) and m.get("_row_id") in db_row_ids:
+                last_known_idx = idx
+                break
+        if last_known_idx >= 0:
+            candidate_tail = [
+                x for x in in_memory[last_known_idx + 1 :] if _is_unpersisted_live_row(x)
+            ]
+            # Strip any leading prefix of candidate_tail that already matches
+            # the end of db_display by (role, content) (defense-in-depth for
+            # un-stamped flushed rows).
+            if candidate_tail:
+                max_overlap = min(len(db_display), len(candidate_tail))
+                for overlap in range(max_overlap, 0, -1):
+                    if all(
+                        _key(db_display[-overlap + i]) == _key(candidate_tail[i])
+                        for i in range(overlap)
+                    ):
+                        candidate_tail = candidate_tail[overlap:]
+                        break
+            # If repair_message_sequence merged db_display's trailing user rows
+            # into a single in-memory user bubble, db_display already covers it.
+            if (
+                len(candidate_tail) == 1
+                and isinstance(candidate_tail[0], dict)
+                and candidate_tail[0].get("role") == "user"
+                and db_display[-1].get("role") == "user"
+            ):
+                tail_text = _coerce_message_text(candidate_tail[0].get("content"))
+                db_last_text = _coerce_message_text(db_display[-1].get("content"))
+                if db_last_text and (tail_text == db_last_text or tail_text.endswith(f"\n\n{db_last_text}")):
+                    return list(db_display)
+            return list(db_display) + candidate_tail
+        return list(db_display)
+
+    # 2. Content-key fallback (for synthetic/no-_row_id histories).
+    #    Guard against merged consecutive user tails: if in_memory[-1] already
+    #    contains db_display[-1] via repair_message_sequence's "\n\n" merge,
+    #    db_display is authoritative — don't scan back into older history.
+    if (
+        isinstance(db_display[-1], dict)
+        and isinstance(in_memory[-1], dict)
+        and db_display[-1].get("role") == "user"
+        and in_memory[-1].get("role") == "user"
+    ):
+        mem_last_text = _coerce_message_text(in_memory[-1].get("content"))
+        db_last_text = _coerce_message_text(db_display[-1].get("content"))
+        if db_last_text and mem_last_text != db_last_text and mem_last_text.endswith(f"\n\n{db_last_text}"):
+            return list(db_display)
+
     anchor = _key(db_display[-1])
     last_shared = -1
     for idx, msg in enumerate(in_memory):
@@ -7900,7 +8534,22 @@ def _reconcile_display_with_live(
         # The DB tail isn't present in memory (DB is ahead, or the histories
         # diverged) — trust the persisted display rather than risk duplicating.
         return db_display
-    return list(db_display) + list(in_memory[last_shared + 1 :])
+
+    # Stale historical anchor guard: if the message right after `last_shared`
+    # in memory already appears immediately after an identical anchor earlier in
+    # db_display, we matched an older duplicate (e.g. an earlier "继续"), NOT
+    # the live tail! Trust db_display instead of re-appending historical turns.
+    if last_shared + 1 < len(in_memory):
+        next_key = _key(in_memory[last_shared + 1])
+        for db_idx in range(len(db_display) - 2):
+            if _key(db_display[db_idx]) == anchor and _key(db_display[db_idx + 1]) == next_key:
+                return list(db_display)
+
+    fallback_tail = [
+        x for x in in_memory[last_shared + 1 :]
+        if not _is_synthetic_orphan_tool(x) and not (isinstance(x, dict) and x.get("_db_persisted"))
+    ]
+    return list(db_display) + fallback_tail
 
 
 def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> list[dict]:
@@ -7920,7 +8569,7 @@ def _live_visible_history(session: dict, db, in_memory_fallback: list[dict]) -> 
     the in-memory history when the DB/session_key is unavailable or the DB read
     fails.
     """
-    key = session.get("session_key")
+    key = _session_lookup_key(session)
     if db is not None and key:
         try:
             display = db.get_messages_as_conversation(key, include_ancestors=True, include_row_ids=True)
@@ -7955,19 +8604,23 @@ def _live_session_payload(
     # Prefer the persisted display lineage (candidate-inclusive) so this payload
     # matches the eager session.resume + REST transcript; the DB has its own
     # lock, so read it outside the session history lock.
-    history = (
-        in_memory_history
-        if omit_messages
-        else _live_visible_history(session, _get_db(), in_memory_history)
-    )
+    if omit_messages:
+        history = in_memory_history
+        messages = []
+    else:
+        with _session_db(session) as db:
+            history = _live_visible_history(session, db, in_memory_history)
+        messages = _history_to_messages(history)
+    session_key = _session_lookup_key(session, fallback=sid)
+    pending_prompts = _pending_prompts_snapshot(sid, session_key)
     payload = {
         "info": _fallback_session_info(session),
-        "message_count": len(history),
-        "messages": [] if omit_messages else _history_to_messages(history),
+        "message_count": len(history) if omit_messages else len(messages),
+        "messages": messages,
         "messages_omitted": omit_messages,
         "running": running,
         "session_id": sid,
-        "session_key": _session_lookup_key(session, fallback=sid),
+        "session_key": session_key,
         "started_at": float(session.get("created_at") or time.time()),
         "status": _session_live_status(sid, session),
     }
@@ -7975,6 +8628,14 @@ def _live_session_payload(
         payload["inflight"] = inflight
     if queued:
         payload["queued"] = queued
+    if pending_prompts:
+        payload["pending_prompts"] = pending_prompts
+        if transport is not None and transport is not _detached_ws_transport:
+            for item in pending_prompts:
+                try:
+                    _emit(item["event"], sid, dict(item["payload"]))
+                except Exception:
+                    logger.debug("pending prompt replay failed", exc_info=True)
     return payload
 
 
@@ -9049,8 +9710,9 @@ def _notification_poller_loop(
                 if _batch:
                     rid = f"__notif__{int(time.time() * 1000)}"
                     try:
-                        _emit("message.start", sid)
-                        _run_prompt_submit(rid, sid, session, "\n".join(_batch))
+                        _run_prompt_submit(
+                            rid, sid, session, "\n".join(_batch), emit_user_bubble=True
+                        )
                     except Exception as exc:
                         print(
                             f"[tui_gateway] kanban notification dispatch failed: "
@@ -9133,9 +9795,10 @@ def _notification_poller_loop(
         )
         _claim = claim_event_delivery(evt, "tui-poller")
         if _claim is None:
+            with session["history_lock"]:
+                session["running"] = False
             continue
         try:
-            _emit("message.start", sid)
             if evt.get("type") == "async_delegation":
                 _run_prompt_submit(
                     rid,
@@ -9144,9 +9807,10 @@ def _notification_poller_loop(
                     text,
                     display_kind="async_delegation_complete",
                     display_metadata=_async_delegation_display_metadata(evt),
+                    emit_user_bubble=True,
                 )
             else:
-                _run_prompt_submit(rid, sid, session, text)
+                _run_prompt_submit(rid, sid, session, text, emit_user_bubble=True)
             complete_event_delivery(evt, _claim)
         except Exception as exc:
             release_event_delivery(evt, _claim)
@@ -9211,9 +9875,10 @@ def _notification_poller_loop(
         )
         _claim = claim_event_delivery(evt, "tui-poller")
         if _claim is None:
+            with session["history_lock"]:
+                session["running"] = False
             continue
         try:
-            _emit("message.start", sid)
             if evt.get("type") == "async_delegation":
                 _run_prompt_submit(
                     rid,
@@ -9222,9 +9887,10 @@ def _notification_poller_loop(
                     text,
                     display_kind="async_delegation_complete",
                     display_metadata=_async_delegation_display_metadata(evt),
+                    emit_user_bubble=True,
                 )
             else:
-                _run_prompt_submit(rid, sid, session, text)
+                _run_prompt_submit(rid, sid, session, text, emit_user_bubble=True)
             complete_event_delivery(evt, _claim)
         except Exception as exc:
             release_event_delivery(evt, _claim)
@@ -9359,6 +10025,7 @@ def _run_prompt_submit(
     display_metadata: dict | None = None,
     image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
+    emit_user_bubble: bool = False,
 ) -> None:
     with session["history_lock"]:
         if (
@@ -9383,13 +10050,24 @@ def _run_prompt_submit(
                 agent.clear_interrupt()
             except Exception:
                 pass
-    _emit("message.start", sid)
+    if emit_user_bubble:
+        _user_text = _inflight_text(text)
+        if _user_text:
+            _start_payload: dict[str, Any] = {"user": _user_text}
+            if display_kind:
+                _start_payload["display_kind"] = display_kind
+            _emit("message.start", sid, _start_payload)
+        else:
+            _emit("message.start", sid)
+    else:
+        _emit("message.start", sid)
 
     def run():
         approval_token = None
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
         secret_token = None
+        secret_cb_token = None  # ContextVar token for the per-turn secret-capture callback
         goal_followup = None  # set by the post-turn goal hook below
         result = None  # turn outcome; read after the finally for leftover /steer
         tts_queue = None  # streaming-TTS feed for this turn (voice mode)
@@ -9429,9 +10107,12 @@ def _run_prompt_submit(
             # _callback_tls), so wiring it on the build thread doesn't reach this
             # turn thread — terminal sudo prompts would fall through to /dev/tty
             # and hang the headless gateway. Re-wire here so the prompt routes to
-            # the sudo.request overlay. (secret capture is a module global, so
-            # re-running is a harmless no-op.)
-            _wire_callbacks(sid)
+            # the sudo.request overlay. Secret capture is a per-context
+            # ContextVar (propagated to tool worker threads by
+            # propagate_context_to_thread) bound ONLY on this turn thread and
+            # reset in the finally, so concurrent sessions never see each
+            # other's callback.
+            secret_cb_token = _wire_callbacks(sid)
             # Skip the config-model sync while a /model --once override is
             # active: the once-model is intentionally not pinned as a session
             # model_override (it must not persist), so without this guard the
@@ -9628,6 +10309,8 @@ def _run_prompt_submit(
             # Gated on display.interim_assistant_messages (default true).
             if _load_interim_assistant_messages():
                 def _interim_assistant_cb(text: str, *, already_streamed: bool = False) -> None:
+                    with session["history_lock"]:
+                        _reset_inflight_assistant(session)
                     _emit("message.interim", sid, {
                         "text": text,
                         "already_streamed": already_streamed,
@@ -9831,6 +10514,19 @@ def _run_prompt_submit(
                 raw = str(result)
                 status = "complete"
 
+            _partial_output = (
+                str(result.get("partial_output") or "").strip()
+                if isinstance(result, dict)
+                else ""
+            )
+            _refusal_reason = (
+                str(result.get("refusal_reason") or "").strip()
+                if isinstance(result, dict)
+                else ""
+            )
+            if _partial_output:
+                raw = _partial_output
+
             payload = {"text": raw, "usage": _get_usage(agent), "status": status}
             if last_reasoning:
                 payload["reasoning"] = last_reasoning
@@ -9838,6 +10534,8 @@ def _run_prompt_submit(
                 payload["warning"] = status_note
             if result.get("response_previewed"):
                 payload["response_previewed"] = True
+            if isinstance(result, dict) and (result.get("partial") or _partial_output):
+                payload["partial"] = True
             # Forward the structured billing-wall descriptor (provider,
             # billing_url, is_nous, message) so the TUI/desktop render a
             # billing-specific recovery surface instead of re-parsing text.
@@ -9848,24 +10546,99 @@ def _run_prompt_submit(
             rendered = render_message(raw, cols)
             if rendered:
                 payload["rendered"] = rendered
+            _err_display = ""
+            if status == "error":
+                _raw_err = str(
+                    (result.get("error") if isinstance(result, dict) else "") or ""
+                ).strip()
+                _orig_final = str(
+                    (result.get("final_response") if isinstance(result, dict) else raw)
+                    or ""
+                ).strip()
+                _is_partial = bool(
+                    isinstance(result, dict) and (result.get("partial") or _partial_output)
+                )
+                if _partial_output and _refusal_reason:
+                    _err_display = _refusal_reason
+                elif (
+                    _orig_final
+                    and not _is_partial
+                    and (
+                        not _raw_err
+                        or _raw_err in _orig_final
+                        or len(_orig_final) > len(_raw_err) + 24
+                    )
+                ):
+                    _err_display = _orig_final
+                else:
+                    _err_display = _raw_err or _orig_final or str(raw or "").strip()
+            _partial_already_persisted = False
+            _res_msgs = result.get("messages") if isinstance(result, dict) else None
+            if status == "error" and _partial_output and isinstance(_res_msgs, list) and _res_msgs:
+                _last_res_msg = _res_msgs[-1]
+                if (
+                    isinstance(_last_res_msg, dict)
+                    and _last_res_msg.get("role") == "assistant"
+                    and _coerce_message_text(_last_res_msg.get("content")).strip()
+                    == _partial_output
+                ):
+                    _partial_already_persisted = True
+            _error_row_id: int | None = None
+            if status == "error" and _err_display:
+                _error_row_id = _persist_turn_status_row(
+                    session,
+                    agent,
+                    content=_err_display,
+                    display_kind="turn_error",
+                    display_metadata={"error": _err_display},
+                )
+            elif status == "interrupted" and not _partial_already_persisted:
+                _tail_msg = _res_msgs[-1] if isinstance(_res_msgs, list) and _res_msgs else None
+                _tail_unanswered = (
+                    _tail_msg is None
+                    or (
+                        isinstance(_tail_msg, dict)
+                        and (
+                            _tail_msg.get("role") == "user"
+                            or (
+                                _tail_msg.get("role") == "assistant"
+                                and _tail_msg.get("display_kind") == "hidden"
+                            )
+                        )
+                    )
+                )
+                if _tail_unanswered:
+                    _persist_turn_status_row(
+                        session,
+                        agent,
+                        content="Interrupted by user.",
+                        display_kind="turn_interrupted",
+                        display_metadata={"interrupted": True},
+                    )
             with session["history_lock"]:
                 if status == "error":
                     # Returned-error result (provider 4xx, budget, etc.): retain
                     # the failed turn for resume replay instead of clearing it.
                     # If this terminal frame is lost to a disconnect, resume's
                     # inflight payload is the only carrier of the failure.
+                    # When partial output was already persisted to state.db as a
+                    # durable assistant row, clear inflight["assistant"] so
+                    # switching sessions attaches only the error without
+                    # duplicating the persisted partial text underneath itself.
                     _fail_inflight_turn(
                         session,
-                        result.get("error") if isinstance(result, dict) else raw,
+                        _err_display,
+                        assistant_override="" if _partial_already_persisted else None,
+                        error_row_id=_error_row_id,
                     )
                     turn_error_retained = True
                 else:
                     _clear_inflight_turn(session)
             if status == "error":
-                payload["error"] = str(
-                    (result.get("error") if isinstance(result, dict) else "") or raw
-                )
+                payload["error"] = _err_display
                 payload["recoverable"] = True
+                if _error_row_id is not None:
+                    payload["error_row_id"] = _error_row_id
             _retire_turn_marker(session, marker_key)
             _emit("message.complete", sid, payload)
 
@@ -10088,6 +10861,13 @@ def _run_prompt_submit(
                 reset_hermes_home_override(home_token)
             if secret_token is not None:
                 reset_secret_scope(secret_token)
+            if secret_cb_token is not None:
+                try:
+                    from tools.skills_tool import reset_secret_capture_callback
+
+                    reset_secret_capture_callback(secret_cb_token)
+                except Exception:
+                    logger.debug("secret-capture callback reset failed", exc_info=True)
             _clear_session_context(session_tokens)
             # Clear the per-turn interim callback so a stale closure from
             # this turn can't fire during a later turn on the same agent.
@@ -10133,8 +10913,9 @@ def _run_prompt_submit(
                     return
                 session["running"] = True
             try:
-                _emit("message.start", sid)
-                _run_prompt_submit(rid, sid, session, goal_followup)
+                _run_prompt_submit(
+                    rid, sid, session, goal_followup, emit_user_bubble=True
+                )
             except Exception as _cont_exc:
                 print(
                     f"[tui_gateway] goal continuation dispatch failed: "
@@ -10177,10 +10958,11 @@ def _run_prompt_submit(
                 )
                 _claim = claim_event_delivery(_evt, "tui-post-turn")
                 if _claim is None:
+                    with session["history_lock"]:
+                        session["running"] = False
                     continue
                 try:
-                    _emit("message.start", sid)
-                    _run_prompt_submit(rid, sid, session, synth)
+                    _run_prompt_submit(rid, sid, session, synth, emit_user_bubble=True)
                     complete_event_delivery(_evt, _claim)
                 except Exception as _n_exc:
                     release_event_delivery(_evt, _claim)
@@ -10199,7 +10981,8 @@ def _run_prompt_submit(
             )
 
     run_thread = threading.Thread(target=run, daemon=True)
-    session["_run_thread"] = run_thread
+    with session["history_lock"]:
+        session["_run_thread"] = run_thread
     run_thread.start()
 
 
@@ -10459,18 +11242,44 @@ def _stage_session_file_attachment(
 # ── Methods: respond ─────────────────────────────────────────────────
 
 
-def _respond(rid, params, key, *, allow_expired=False):
+def _forward_respond_to_compute_host(method: str | None, params: dict) -> bool:
+    """Forward a ``*.respond`` / ``approval.respond`` frame to the compute-host
+    child when the blocked prompt lives there (turn isolation).
+
+    Never *creates* the supervisor: if none exists nothing can be blocked in a
+    child.  Returns True only when a live child accepted the frame.
+    """
+    sup = _compute_host_supervisor
+    if sup is None or not method:
+        return False
+    fwd = getattr(sup, "forward_respond", None)
+    if not callable(fwd):
+        return False
+    try:
+        return bool(fwd(method, dict(params or {})))
+    except Exception:
+        logger.debug("compute-host respond forward failed", exc_info=True)
+        return False
+
+
+def _respond(rid, params, key, *, allow_expired=False, method: str | None = None):
     r = params.get("request_id", "")
     with _prompt_lock:
         entry = _pending.get(r)
-        if not entry:
-            if allow_expired and r:
-                return _ok(rid, {"status": "expired"})
-            return _err(rid, 4009, f"no pending {key} request")
-        _, ev = entry
-        _answers[r] = params.get(key, "")
-        ev.set()
-    return _ok(rid, {"status": "ok"})
+        if entry:
+            _, ev = entry
+            _answers[r] = params.get(key, "")
+            ev.set()
+            return _ok(rid, {"status": "ok"})
+    # Under turn isolation the blocking _block() lives in the compute-host
+    # child, so the parent never sees the request id. Hand the answer to the
+    # child (outside _prompt_lock: it writes to a pipe) instead of reporting a
+    # bogus "expired"/4009.
+    if r and _forward_respond_to_compute_host(method, params):
+        return _ok(rid, {"status": "ok", "forwarded": True})
+    if allow_expired and r:
+        return _ok(rid, {"status": "expired"})
+    return _err(rid, 4009, f"no pending {key} request")
 
 
 # ── Methods: config ──────────────────────────────────────────────────
@@ -10776,6 +11585,117 @@ def _(rid, params: dict) -> dict:
             if agent is not None:
                 _emit("session.info", sid, _session_info(agent, sess))
         return _ok(rid, {"key": "approvals.mode", "value": raw})
+
+    if key == "vertex.region":
+        import re as _re
+
+        raw_region = str(value or "").strip().lower()
+        if not raw_region or not _re.fullmatch(r"[a-z0-9-]+", raw_region):
+            return _err(rid, 4002, f"invalid vertex region: {value!r}")
+        try:
+            from agent.vertex_adapter import (
+                _VERTEX_NATIVE_BASE_RE,
+                build_vertex_base_url,
+                clear_vertex_region_throttles,
+                extract_vertex_region,
+                is_vertex_region_failover_enabled,
+                vertex_base_url_for_model,
+            )
+
+            _write_config_key("vertex.region", raw_region)
+            if os.environ.get("VERTEX_REGION"):
+                os.environ["VERTEX_REGION"] = raw_region
+            clear_vertex_region_throttles()
+
+            applied_region = raw_region
+            target_sid = params.get("session_id", "")
+            for sid, sess in list(_sessions.items()):
+                agent = sess.get("agent")
+                if agent is None:
+                    continue
+                cur_base = str(getattr(agent, "base_url", "") or "").strip().rstrip("/")
+                norm_base = (
+                    cur_base[: -len("/endpoints/openapi")] + "/publishers/google"
+                    if cur_base.endswith("/endpoints/openapi")
+                    else cur_base
+                )
+                match = _VERTEX_NATIVE_BASE_RE.match(norm_base)
+                if not match:
+                    continue
+                project_id = match.group(1)
+                new_base = vertex_base_url_for_model(
+                    build_vertex_base_url(project_id, raw_region),
+                    getattr(agent, "model", None),
+                )
+                agent.base_url = new_base
+                client = getattr(agent, "client", None)
+                if client is not None and hasattr(client, "base_url"):
+                    try:
+                        client.base_url = new_base.rstrip("/")
+                    except Exception:
+                        pass
+                eff = extract_vertex_region(new_base) or raw_region
+                if sid == target_sid:
+                    applied_region = eff
+                _emit("session.info", sid, _session_info(agent, sess))
+
+            return _ok(
+                rid,
+                {
+                    "key": "vertex.region",
+                    "region": applied_region,
+                    "configured_region": raw_region,
+                    "failover": bool(is_vertex_region_failover_enabled()),
+                },
+            )
+        except Exception as e:
+            return _err(rid, 5001, str(e))
+
+    if key == "vertex.auto_region_failover":
+        try:
+            from agent.vertex_adapter import (
+                extract_vertex_region,
+                is_vertex_region_failover_enabled,
+            )
+
+            if isinstance(value, bool):
+                enabled = value
+            else:
+                raw_toggle = str(value or "").strip().lower()
+                if raw_toggle in {"1", "on", "true", "yes"}:
+                    enabled = True
+                elif raw_toggle in {"0", "off", "false", "no"}:
+                    enabled = False
+                else:
+                    enabled = not bool(is_vertex_region_failover_enabled())
+
+            _write_config_key("vertex.auto_region_failover", enabled)
+            if "VERTEX_AUTO_REGION_FAILOVER" in os.environ:
+                os.environ["VERTEX_AUTO_REGION_FAILOVER"] = "1" if enabled else "0"
+
+            for sid, sess in list(_sessions.items()):
+                agent = sess.get("agent")
+                if agent is None:
+                    continue
+                client = getattr(agent, "client", None)
+                if client is not None and hasattr(client, "_auto_region_failover"):
+                    try:
+                        client._auto_region_failover = enabled
+                    except Exception:
+                        pass
+                if extract_vertex_region(getattr(agent, "base_url", "") or ""):
+                    _emit("session.info", sid, _session_info(agent, sess))
+
+            return _ok(
+                rid,
+                {
+                    "key": "vertex.auto_region_failover",
+                    "value": enabled,
+                    "failover": enabled,
+                },
+            )
+        except Exception as e:
+            return _err(rid, 5001, str(e))
 
     if key == "yolo":
         # Approval bypass. Two scopes:

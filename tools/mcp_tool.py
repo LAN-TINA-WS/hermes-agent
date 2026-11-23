@@ -125,6 +125,23 @@ logger = logging.getLogger(__name__)
 # handshake defeats the inner timeout (the #29184 failure mode).
 _OSV_MALWARE_CHECK_TIMEOUT_S = 12.0
 
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    """Return True when *url* points to a local loopback host.
+
+    Local MCP servers (e.g. http://127.0.0.1:3000/mcp) must bypass system
+    HTTP_PROXY / HTTPS_PROXY env vars (``trust_env=False``) so local desktop
+    proxies such as Clash/FlClash do not intercept loopback traffic with 502s.
+    """
+    try:
+        parsed = urlparse(str(url or "").strip())
+        host = (parsed.hostname or "").strip().lower()
+        return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+    except Exception:
+        return False
+
 
 # ---------------------------------------------------------------------------
 # Stdio subprocess stderr redirection
@@ -143,8 +160,125 @@ _OSV_MALWARE_CHECK_TIMEOUT_S = 12.0
 #
 # Fallback is os.devnull if opening the log file fails for any reason.
 
+_MCP_STDERR_MAX_BYTES = 5 * 1024 * 1024
+_MCP_STDERR_BACKUP_COUNT = 3
+
 _mcp_stderr_log_fh: Optional[Any] = None
+_mcp_stderr_log_path: Optional[Any] = None
 _mcp_stderr_log_lock = threading.Lock()
+
+
+def _rotate_mcp_stderr_log_file(
+    log_path: Any,
+    max_bytes: Optional[int] = None,
+    backup_count: Optional[int] = None,
+) -> None:
+    """Size-rotate ``mcp-stderr.log`` (.1 .. .backup_count), tolerating Windows locks."""
+    if max_bytes is None:
+        max_bytes = _MCP_STDERR_MAX_BYTES
+    if backup_count is None:
+        backup_count = _MCP_STDERR_BACKUP_COUNT
+    try:
+        if not log_path.exists():
+            return
+        if log_path.stat().st_size < max_bytes:
+            return
+        if backup_count <= 0:
+            return
+        for idx in range(backup_count - 1, 0, -1):
+            src = log_path.with_name(f"{log_path.name}.{idx}")
+            dst = log_path.with_name(f"{log_path.name}.{idx + 1}")
+            if src.exists():
+                os.replace(src, dst)
+        os.replace(log_path, log_path.with_name(f"{log_path.name}.1"))
+    except OSError as exc:
+        logger.debug("MCP stderr log rotation skipped: %s", exc)
+
+
+def _open_mcp_stderr_append(log_path: Any) -> Any:
+    """Open ``mcp-stderr.log`` for append with FILE_SHARE_DELETE on Windows."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import msvcrt
+
+            class _SECURITY_ATTRIBUTES(ctypes.Structure):
+                _fields_ = [
+                    ("nLength", wintypes.DWORD),
+                    ("lpSecurityDescriptor", wintypes.LPVOID),
+                    ("bInheritHandle", wintypes.BOOL),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.POINTER(_SECURITY_ATTRIBUTES),
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            kernel32.CreateFileW.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+
+            FILE_APPEND_DATA = 0x0004
+            SYNCHRONIZE = 0x00100000
+            FILE_SHARE_READ = 0x00000001
+            FILE_SHARE_WRITE = 0x00000002
+            FILE_SHARE_DELETE = 0x00000004
+            OPEN_ALWAYS = 4
+            FILE_ATTRIBUTE_NORMAL = 0x00000080
+            INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+            sa = _SECURITY_ATTRIBUTES(
+                nLength=ctypes.sizeof(_SECURITY_ATTRIBUTES),
+                lpSecurityDescriptor=None,
+                bInheritHandle=True,
+            )
+            handle = kernel32.CreateFileW(
+                str(log_path),
+                FILE_APPEND_DATA | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ctypes.byref(sa),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                None,
+            )
+            if handle is not None and handle != INVALID_HANDLE_VALUE:
+                fd = -1
+                try:
+                    fd = msvcrt.open_osfhandle(handle, os.O_APPEND)
+                    return os.fdopen(
+                        fd, "a", encoding="utf-8", errors="replace", buffering=1
+                    )
+                except Exception:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    else:
+                        kernel32.CloseHandle(handle)
+        except Exception:
+            pass
+    return open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+
+
+def _close_mcp_stderr_log() -> None:
+    """Close the cached MCP stderr log handle so rotations/restarts start clean."""
+    global _mcp_stderr_log_fh, _mcp_stderr_log_path
+    with _mcp_stderr_log_lock:
+        fh = _mcp_stderr_log_fh
+        _mcp_stderr_log_fh = None
+        _mcp_stderr_log_path = None
+        if fh is not None and fh is not sys.stderr:
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def _get_mcp_stderr_log() -> Any:
@@ -155,23 +289,36 @@ def _get_mcp_stderr_log() -> Any:
     machinery wires the child's stderr directly to that fd.  Falls back to
     ``/dev/null`` if opening the log file fails.
     """
-    global _mcp_stderr_log_fh
+    global _mcp_stderr_log_fh, _mcp_stderr_log_path
     with _mcp_stderr_log_lock:
-        if _mcp_stderr_log_fh is not None:
-            return _mcp_stderr_log_fh
         try:
             from hermes_constants import get_hermes_home
             log_dir = get_hermes_home() / "logs"
             log_dir.mkdir(parents=True, exist_ok=True)
             log_path = log_dir / "mcp-stderr.log"
+            if _mcp_stderr_log_fh is not None:
+                if _mcp_stderr_log_path == log_path:
+                    return _mcp_stderr_log_fh
+                old_fh = _mcp_stderr_log_fh
+                _mcp_stderr_log_fh = None
+                _mcp_stderr_log_path = None
+                if old_fh is not sys.stderr:
+                    try:
+                        old_fh.close()
+                    except Exception:
+                        pass
+            _rotate_mcp_stderr_log_file(log_path)
             # Line-buffered so server output lands on disk promptly; errors=
             # "replace" tolerates garbled binary output from misbehaving
             # servers.
-            fh = open(log_path, "a", encoding="utf-8", errors="replace", buffering=1)
+            fh = _open_mcp_stderr_append(log_path)
             # Sanity-check: confirm a real fd is available before we commit.
             fh.fileno()
             _mcp_stderr_log_fh = fh
+            _mcp_stderr_log_path = log_path
         except Exception as exc:  # pragma: no cover — best-effort fallback
+            if _mcp_stderr_log_fh is not None:
+                return _mcp_stderr_log_fh
             logger.debug("Failed to open MCP stderr log, using devnull: %s", exc)
             try:
                 _mcp_stderr_log_fh = open(os.devnull, "w", encoding="utf-8")
@@ -179,6 +326,7 @@ def _get_mcp_stderr_log() -> Any:
                 # Last resort: the real stderr.  Not ideal for TUI users but
                 # it matches pre-fix behavior.
                 _mcp_stderr_log_fh = sys.stderr
+            _mcp_stderr_log_path = None
         return _mcp_stderr_log_fh
 
 
@@ -189,6 +337,24 @@ def _write_stderr_log_header(server_name: str) -> None:
     ``mcp-stderr.log`` file without needing per-line prefixes (which would
     require a pipe + reader thread and complicate shutdown).
     """
+    global _mcp_stderr_log_fh, _mcp_stderr_log_path
+    with _lock:
+        has_live_children = bool(_stdio_pids)
+    if not has_live_children:
+        with _mcp_stderr_log_lock:
+            if _mcp_stderr_log_fh is not None and _mcp_stderr_log_path is not None:
+                try:
+                    if _mcp_stderr_log_path.stat().st_size >= _MCP_STDERR_MAX_BYTES:
+                        old_fh = _mcp_stderr_log_fh
+                        _mcp_stderr_log_fh = None
+                        _mcp_stderr_log_path = None
+                        if old_fh is not sys.stderr:
+                            try:
+                                old_fh.close()
+                            except Exception:
+                                pass
+                except OSError:
+                    pass
     fh = _get_mcp_stderr_log()
     try:
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -340,6 +506,7 @@ _MAX_BACKOFF_SECONDS = 60
 # server is unrevivable: its tools are out of the registry, so no tool call
 # can ever reach the circuit-breaker half-open probe or _signal_reconnect.
 _PARKED_RETRY_INTERVAL = 300     # seconds between parked self-probes
+_MAX_PARKED_RETRY_INTERVAL = 3600 # max exponential backoff seconds while parked
 _RECYCLED_RECONNECT_TIMEOUT = 15.0
 # Jitter applied to reconnect backoff sleeps. Without it, every server that
 # lost the same backend retries in lockstep (thundering herd) and log lines
@@ -2101,8 +2268,11 @@ class MCPServerTask:
 
             # 1. Fetch current tool list from server (follow nextCursor)
             async with self._rpc_lock:
+                session = self.session
+                if session is None:
+                    return
                 new_mcp_tools = await _paginate_full_list(
-                    self.session.list_tools, "tools", self.name
+                    session.list_tools, "tools", self.name
                 )
 
             # 2. Re-register with fresh tool list. Avoid nuke-and-repave for
@@ -2331,6 +2501,37 @@ class MCPServerTask:
         self._reconnect_event.clear()
         return "reconnect"
 
+    async def _wait_for_reconnect_or_shutdown_ex(
+        self, timeout: Optional[float] = None
+    ) -> str:
+        """Block until reconnect, shutdown, or self-probe timeout while parked.
+
+        Returns ``"shutdown"``, ``"reconnect"``, or ``"timeout"``.
+        """
+        shutdown_task = asyncio.ensure_future(self._shutdown_event.wait())
+        reconnect_task = asyncio.ensure_future(self._reconnect_event.wait())
+        done: set = set()
+        try:
+            done, _pending = await asyncio.wait(
+                {shutdown_task, reconnect_task},
+                return_when=asyncio.FIRST_COMPLETED,
+                timeout=timeout,
+            )
+        finally:
+            for t in (shutdown_task, reconnect_task):
+                if not t.done():
+                    t.cancel()
+                    try:
+                        await t
+                    except (asyncio.CancelledError, Exception):
+                        pass
+        if self._shutdown_event.is_set():
+            return "shutdown"
+        if reconnect_task in done or self._reconnect_event.is_set():
+            self._reconnect_event.clear()
+            return "reconnect"
+        return "timeout"
+
     async def _wait_for_reconnect_or_shutdown(
         self, timeout: Optional[float] = None
     ) -> str:
@@ -2353,26 +2554,8 @@ class MCPServerTask:
             before returning so the next park cycle starts from a fresh
             signal. Shutdown takes precedence.
         """
-        shutdown_task = asyncio.ensure_future(self._shutdown_event.wait())
-        reconnect_task = asyncio.ensure_future(self._reconnect_event.wait())
-        try:
-            await asyncio.wait(
-                {shutdown_task, reconnect_task},
-                return_when=asyncio.FIRST_COMPLETED,
-                timeout=timeout,
-            )
-        finally:
-            for t in (shutdown_task, reconnect_task):
-                if not t.done():
-                    t.cancel()
-                    try:
-                        await t
-                    except (asyncio.CancelledError, Exception):
-                        pass
-        if self._shutdown_event.is_set():
-            return "shutdown"
-        self._reconnect_event.clear()
-        return "reconnect"
+        result = await self._wait_for_reconnect_or_shutdown_ex(timeout=timeout)
+        return "shutdown" if result == "shutdown" else "reconnect"
 
     async def _run_stdio(self, config: dict):
         """Run the server using stdio transport."""
@@ -2493,6 +2676,7 @@ class MCPServerTask:
                     # sweep needs the pgid to reach any reparented descendants
                     # (e.g. ``claude mcp serve`` spawned by a stdio wrapper).
                     new_pgids: Dict[int, int] = {}
+                    new_job_handles: Dict[int, int] = {}
                     for _pid in new_pids:
                         try:
                             new_pgids[_pid] = os.getpgid(_pid)
@@ -2500,10 +2684,15 @@ class MCPServerTask:
                             # AttributeError: Windows (os.getpgid is POSIX-only)
                             # ProcessLookupError: child raced and already exited
                             pass
+                        if sys.platform == "win32":
+                            job_handle = _assign_pid_to_job_object(_pid)
+                            if job_handle is not None:
+                                new_job_handles[_pid] = job_handle
                     with _lock:
                         for _pid in new_pids:
                             _stdio_pids[_pid] = self.name
                         _stdio_pgids.update(new_pgids)
+                        _stdio_job_handles.update(new_job_handles)
                 async with ClientSession(
                     read_stream, write_stream, **sampling_kwargs
                 ) as session:
@@ -2551,6 +2740,7 @@ class MCPServerTask:
             if new_pids:
                 from gateway.status import _pid_exists
                 _killpg = getattr(os, "killpg", None)
+                handles_to_close: List[int] = []
                 with _lock:
                     for _pid in new_pids:
                         _stdio_pids.pop(_pid, None)
@@ -2577,6 +2767,11 @@ class MCPServerTask:
                             # Nothing left to reap — drop the pgid entry so
                             # PID-reuse can't surface stale pgroup state later.
                             _stdio_pgids.pop(pid, None)
+                            jh = _stdio_job_handles.pop(pid, None)
+                            if jh is not None:
+                                handles_to_close.append(jh)
+                for jh in handles_to_close:
+                    _close_job_handle(jh)
 
     # Content types a real MCP Streamable-HTTP endpoint may return on the
     # initial POST/GET. Anything else on a 2xx response means the URL is not
@@ -2630,6 +2825,8 @@ class MCPServerTask:
             "follow_redirects": True,
             "timeout": _httpx.Timeout(timeout),
         }
+        if _is_loopback_http_url(url):
+            client_kwargs["trust_env"] = False
         if client_cert is not None:
             client_kwargs["cert"] = client_cert
 
@@ -2824,12 +3021,13 @@ class MCPServerTask:
                 # behind OAuth 2.1 PKCE work. Previously built but never
                 # forwarded — SSE OAuth would silently fail with 401s.
                 _sse_kwargs["auth"] = _oauth_auth
-            if client_cert is not None or ssl_verify is not True:
-                # SSE transport doesn't expose verify/cert as kwargs, so route
+            _loopback_bypass_env = _is_loopback_http_url(url)
+            if client_cert is not None or ssl_verify is not True or _loopback_bypass_env:
+                # SSE transport doesn't expose verify/cert/trust_env as kwargs, so route
                 # them through an httpx_client_factory that wraps the SDK's
-                # defaults (follow_redirects=True) and adds our TLS settings.
+                # defaults (follow_redirects=True) and adds our TLS/loopback settings.
                 # The SDK calls the factory with (headers, auth, timeout); we
-                # forward all of those and layer verify/cert on top.
+                # forward all of those and layer verify/cert/trust_env on top.
                 import httpx as _httpx_mod
 
                 _cert_for_factory = client_cert
@@ -2842,6 +3040,8 @@ class MCPServerTask:
                         "follow_redirects": True,
                         "verify": _verify_for_factory,
                     }
+                    if _loopback_bypass_env:
+                        kwargs["trust_env"] = False
                     if timeout is not None:
                         kwargs["timeout"] = timeout
                     else:
@@ -2911,6 +3111,8 @@ class MCPServerTask:
                 "verify": ssl_verify,
                 "event_hooks": {"response": [_strip_auth_on_cross_origin_redirect]},
             }
+            if _is_loopback_http_url(url):
+                client_kwargs["trust_env"] = False
             if headers:
                 client_kwargs["headers"] = headers
             if _oauth_auth is not None:
@@ -3014,9 +3216,16 @@ class MCPServerTask:
             self._tools = []
             self._register_discovered_tools_if_needed()
             return
+        connect_timeout = float(
+            (self._config or {}).get("connect_timeout") or _DEFAULT_CONNECT_TIMEOUT
+        )
         async with self._rpc_lock:
-            self._tools = await _paginate_full_list(
-                self.session.list_tools, "tools", self.name
+            session = self.session
+            if session is None:
+                return
+            self._tools = await asyncio.wait_for(
+                _paginate_full_list(session.list_tools, "tools", self.name),
+                timeout=connect_timeout,
             )
         self._register_discovered_tools_if_needed()
 
@@ -3131,6 +3340,13 @@ class MCPServerTask:
         self._reconnect_retries = 0
         initial_retries = 0
         backoff = 1.0
+        parked_failures = 0
+
+        def _next_park_wait(failures: int) -> Tuple[float, float]:
+            base = float(_PARKED_RETRY_INTERVAL)
+            cap = max(base, float(_MAX_PARKED_RETRY_INTERVAL))
+            raw_delay = min(base * (2 ** min(failures, 20)), cap)
+            return raw_delay, _jittered(raw_delay)
 
         while True:
             try:
@@ -3177,27 +3393,42 @@ class MCPServerTask:
                 if self._session_proven:
                     self._reconnect_retries = 0
                     backoff = 1.0
+                    parked_failures = 0
                 else:
                     # Unproven session: charge the rapid-drop budget so a
                     # flapping transport still reaches the park.
                     self._reconnect_retries += 1
                     if self._reconnect_retries > _MAX_RECONNECT_RETRIES:
-                        logger.warning(
-                            "MCP server '%s': %d consecutive reconnects "
-                            "without a healthy session (rapid-drop budget "
-                            "exhausted), parking; will self-probe every %ds "
-                            "until it recovers (state: degraded → parked)",
-                            self.name, _MAX_RECONNECT_RETRIES,
-                            _PARKED_RETRY_INTERVAL,
-                        )
+                        if not self._was_parked:
+                            parked_failures = 0
+                        raw_delay, park_timeout = _next_park_wait(parked_failures)
+                        if not self._was_parked:
+                            logger.warning(
+                                "MCP server '%s': %d consecutive reconnects "
+                                "without a healthy session (rapid-drop budget "
+                                "exhausted), parking; will self-probe in ~%.0fs "
+                                "until it recovers (state: degraded → parked)",
+                                self.name, _MAX_RECONNECT_RETRIES,
+                                raw_delay,
+                            )
+                        else:
+                            logger.debug(
+                                "MCP server '%s': still parked after rapid-drop "
+                                "probe; next self-probe in ~%.0fs",
+                                self.name, raw_delay,
+                            )
                         self._was_parked = True
                         self._deregister_tools()
                         self._reconnect_event.clear()
-                        parked = await self._wait_for_reconnect_or_shutdown(
-                            timeout=_PARKED_RETRY_INTERVAL
+                        parked = await self._wait_for_reconnect_or_shutdown_ex(
+                            timeout=park_timeout
                         )
                         if parked == "shutdown":
                             break
+                        if parked == "reconnect":
+                            parked_failures = 0
+                        else:
+                            parked_failures += 1
                         logger.debug(
                             "MCP server '%s': attempting revival from parked "
                             "state (self-probe or explicit reconnect request); "
@@ -3265,30 +3496,44 @@ class MCPServerTask:
                         # 401/403): every retry hits the same wall. Park
                         # immediately instead of burning the retry ladder
                         # and spamming N identical warnings (#65673).
-                        logger.warning(
-                            "MCP server '%s' failed initial connection with a "
-                            "permanent error, parking without retries "
-                            "(state: connecting → parked): %s: %s",
-                            self.name, type(root).__name__, root,
-                        )
+                        if not self._was_parked:
+                            parked_failures = 0
+                        raw_delay, park_timeout = _next_park_wait(parked_failures)
+                        if not self._was_parked:
+                            logger.warning(
+                                "MCP server '%s' failed initial connection with a "
+                                "permanent error, parking without retries "
+                                "(state: connecting → parked): %s: %s",
+                                self.name, type(root).__name__, root,
+                            )
+                        else:
+                            logger.debug(
+                                "MCP server '%s' still parked after permanent "
+                                "initial error; next self-probe in ~%.0fs: %s: %s",
+                                self.name, raw_delay, type(root).__name__, root,
+                            )
                         self._error = exc
                         self._ready.set()
                         self._was_parked = True
                         self._deregister_tools()
                         self._reconnect_event.clear()
-                        parked = await self._wait_for_reconnect_or_shutdown(
-                            timeout=_PARKED_RETRY_INTERVAL
+                        parked = await self._wait_for_reconnect_or_shutdown_ex(
+                            timeout=park_timeout
                         )
                         if parked == "shutdown":
                             return
+                        if parked == "reconnect":
+                            parked_failures = 0
+                        else:
+                            parked_failures += 1
                         logger.debug(
                             "MCP server '%s': attempting revival after "
                             "permanent initial failure (self-probe or explicit "
                             "reconnect request); rebuilding transport.",
                             self.name,
                         )
-                        initial_retries = 0
-                        self._reconnect_retries = 0
+                        initial_retries = _MAX_INITIAL_CONNECT_RETRIES
+                        self._reconnect_retries = _MAX_RECONNECT_RETRIES
                         backoff = 1.0
                         self._error = None
                         self._ready.clear()
@@ -3296,31 +3541,45 @@ class MCPServerTask:
 
                     initial_retries += 1
                     if initial_retries > _MAX_INITIAL_CONNECT_RETRIES:
-                        logger.warning(
-                            "MCP server '%s' failed initial connection after "
-                            "%d attempts, parking until a reconnect is "
-                            "requested (state: connecting → parked): %s: %s",
-                            self.name, _MAX_INITIAL_CONNECT_RETRIES,
-                            type(root).__name__, root,
-                        )
+                        if not self._was_parked:
+                            parked_failures = 0
+                        raw_delay, park_timeout = _next_park_wait(parked_failures)
+                        if not self._was_parked:
+                            logger.warning(
+                                "MCP server '%s' failed initial connection after "
+                                "%d attempts, parking until a reconnect is "
+                                "requested (state: connecting → parked): %s: %s",
+                                self.name, _MAX_INITIAL_CONNECT_RETRIES,
+                                type(root).__name__, root,
+                            )
+                        else:
+                            logger.debug(
+                                "MCP server '%s' still parked after initial "
+                                "connection probe; next self-probe in ~%.0fs: %s: %s",
+                                self.name, raw_delay, type(root).__name__, root,
+                            )
                         self._error = exc
                         self._ready.set()
                         self._was_parked = True
                         self._deregister_tools()
                         self._reconnect_event.clear()
-                        parked = await self._wait_for_reconnect_or_shutdown(
-                            timeout=_PARKED_RETRY_INTERVAL
+                        parked = await self._wait_for_reconnect_or_shutdown_ex(
+                            timeout=park_timeout
                         )
                         if parked == "shutdown":
                             return
+                        if parked == "reconnect":
+                            parked_failures = 0
+                        else:
+                            parked_failures += 1
                         logger.debug(
                             "MCP server '%s': attempting revival after initial "
                             "connection failures (self-probe or explicit "
                             "reconnect request); rebuilding transport.",
                             self.name,
                         )
-                        initial_retries = 0
-                        self._reconnect_retries = 0
+                        initial_retries = _MAX_INITIAL_CONNECT_RETRIES
+                        self._reconnect_retries = _MAX_RECONNECT_RETRIES
                         backoff = 1.0
                         self._error = None
                         self._ready.clear()
@@ -3356,21 +3615,35 @@ class MCPServerTask:
                     # (revoked credentials, URL now serving a web page, stdio
                     # binary uninstalled). Retrying can't help — park
                     # immediately without burning the retry ladder.
-                    logger.warning(
-                        "MCP server '%s' hit a permanent error, parking "
-                        "without retries; will self-probe every %ds "
-                        "(state: connected → parked): %s: %s",
-                        self.name, _PARKED_RETRY_INTERVAL,
-                        type(root).__name__, root,
-                    )
+                    if not self._was_parked:
+                        parked_failures = 0
+                    raw_delay, park_timeout = _next_park_wait(parked_failures)
+                    if not self._was_parked:
+                        logger.warning(
+                            "MCP server '%s' hit a permanent error, parking "
+                            "without retries; will self-probe in ~%.0fs "
+                            "(state: connected → parked): %s: %s",
+                            self.name, raw_delay,
+                            type(root).__name__, root,
+                        )
+                    else:
+                        logger.debug(
+                            "MCP server '%s' still parked after permanent "
+                            "error; next self-probe in ~%.0fs: %s: %s",
+                            self.name, raw_delay, type(root).__name__, root,
+                        )
                     self._was_parked = True
                     self._deregister_tools()
                     self._reconnect_event.clear()
-                    parked = await self._wait_for_reconnect_or_shutdown(
-                        timeout=_PARKED_RETRY_INTERVAL
+                    parked = await self._wait_for_reconnect_or_shutdown_ex(
+                        timeout=park_timeout
                     )
                     if parked == "shutdown":
                         return
+                    if parked == "reconnect":
+                        parked_failures = 0
+                    else:
+                        parked_failures += 1
                     logger.debug(
                         "MCP server '%s': attempting revival from parked state "
                         "(permanent error; self-probe or explicit reconnect "
@@ -3383,14 +3656,24 @@ class MCPServerTask:
 
                 self._reconnect_retries += 1
                 if self._reconnect_retries > _MAX_RECONNECT_RETRIES:
-                    logger.warning(
-                        "MCP server '%s' failed after %d reconnection attempts, "
-                        "parking; will self-probe every %ds until it recovers "
-                        "(state: degraded → parked): %s: %s",
-                        self.name, _MAX_RECONNECT_RETRIES,
-                        _PARKED_RETRY_INTERVAL,
-                        type(root).__name__, root,
-                    )
+                    if not self._was_parked:
+                        parked_failures = 0
+                    raw_delay, park_timeout = _next_park_wait(parked_failures)
+                    if not self._was_parked:
+                        logger.warning(
+                            "MCP server '%s' failed after %d reconnection attempts, "
+                            "parking; will self-probe in ~%.0fs until it recovers "
+                            "(state: degraded → parked): %s: %s",
+                            self.name, _MAX_RECONNECT_RETRIES,
+                            raw_delay,
+                            type(root).__name__, root,
+                        )
+                    else:
+                        logger.debug(
+                            "MCP server '%s' still parked after reconnect "
+                            "probe; next self-probe in ~%.0fs: %s: %s",
+                            self.name, raw_delay, type(root).__name__, root,
+                        )
                     # Do NOT return — exiting the task orphans the server:
                     # nothing would ever listen for _reconnect_event again
                     # and the server would be permanently wedged for the
@@ -3405,11 +3688,15 @@ class MCPServerTask:
                     self._was_parked = True
                     self._deregister_tools()
                     self._reconnect_event.clear()
-                    parked = await self._wait_for_reconnect_or_shutdown(
-                        timeout=_PARKED_RETRY_INTERVAL
+                    parked = await self._wait_for_reconnect_or_shutdown_ex(
+                        timeout=park_timeout
                     )
                     if parked == "shutdown":
                         return
+                    if parked == "reconnect":
+                        parked_failures = 0
+                    else:
+                        parked_failures += 1
                     logger.debug(
                         "MCP server '%s': attempting revival from parked state "
                         "(self-probe or explicit reconnect request); "
@@ -3471,7 +3758,7 @@ class MCPServerTask:
         self._reconnect_event.set()
         if self._task and not self._task.done():
             try:
-                await asyncio.wait_for(self._task, timeout=10)
+                await asyncio.wait_for(asyncio.shield(self._task), timeout=10)
             except asyncio.TimeoutError:
                 logger.warning(
                     "MCP server '%s' shutdown timed out, cancelling task",
@@ -3479,9 +3766,18 @@ class MCPServerTask:
                 )
                 self._task.cancel()
                 try:
-                    await self._task
-                except asyncio.CancelledError:
-                    pass
+                    await asyncio.wait_for(asyncio.shield(self._task), timeout=3.0)
+                except (asyncio.CancelledError, asyncio.TimeoutError):
+                    if not self._task.done():
+                        logger.warning(
+                            "MCP server '%s' task did not exit within 3.0s after cancel; detaching",
+                            self.name,
+                        )
+                        try:
+                            from agent.async_utils import consume_detached_task_result
+                            self._task.add_done_callback(consume_detached_task_result)
+                        except Exception:
+                            pass
         if self._pending_refresh_tasks:
             for task in list(self._pending_refresh_tasks):
                 task.cancel()
@@ -4288,6 +4584,147 @@ _orphan_stdio_pid_servers: Dict[int, str] = {}
 # exited and been removed from the active map.  Empty on Windows
 # (``os.getpgid`` is POSIX-only).
 _stdio_pgids: Dict[int, int] = {}  # pid -> pgid
+_stdio_job_handles: Dict[int, int] = {}  # Windows Job Object handles per pid
+
+
+def _assign_pid_to_job_object(pid: int) -> Optional[int]:
+    """Assign *pid* to a new Win32 Job Object with KILL_ON_JOB_CLOSE.
+
+    Returns the kernel Job handle on success, or None if creation/assignment
+    fails (non-fatal, e.g. process exited or restricted nested jobs).
+    """
+    if sys.platform != "win32":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _IO_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                ("IoInfo", _IO_COUNTERS),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS = 9
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        PROCESS_SET_QUOTA = 0x0100
+        PROCESS_TERMINATE = 0x0001
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+
+        info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            kernel32.CloseHandle(job)
+            return None
+
+        proc = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
+        if not proc:
+            kernel32.CloseHandle(job)
+            return None
+        try:
+            if not kernel32.AssignProcessToJobObject(job, proc):
+                err = ctypes.get_last_error()
+                logger.debug(
+                    "AssignProcessToJobObject(pid=%d) failed (winerror=%d)", pid, err
+                )
+                kernel32.CloseHandle(job)
+                return None
+        finally:
+            kernel32.CloseHandle(proc)
+        return int(job)
+    except Exception as exc:
+        logger.debug("Windows Job Object setup failed for pid %d: %s", pid, exc)
+        return None
+
+
+def _close_job_handle(job_handle: int) -> None:
+    """Close a Win32 Job Object handle (best-effort)."""
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+
+
+def _terminate_and_close_job_handle(job_handle: int) -> None:
+    """Terminate all processes in a Win32 Job Object and close its handle."""
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel32.TerminateJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = wintypes.HANDLE(job_handle)
+        try:
+            kernel32.TerminateJobObject(handle, 1)
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        pass
 
 
 def _snapshot_child_pids() -> set:
@@ -4387,14 +4824,40 @@ def _ensure_mcp_loop():
     with _lock:
         if _mcp_loop is not None and _mcp_loop.is_running():
             return
-        _mcp_loop = asyncio.new_event_loop()
-        _mcp_loop.set_exception_handler(_mcp_loop_exception_handler)
-        _mcp_thread = threading.Thread(
-            target=_mcp_loop.run_forever,
+        loop = asyncio.new_event_loop()
+        loop.set_exception_handler(_mcp_loop_exception_handler)
+        started = threading.Event()
+        loop.call_soon(started.set)
+        thread = threading.Thread(
+            target=loop.run_forever,
             name="mcp-event-loop",
             daemon=True,
         )
-        _mcp_thread.start()
+        try:
+            thread.start()
+        except BaseException:
+            try:
+                loop.close()
+            except Exception:
+                pass
+            raise
+        if not started.wait(timeout=5.0):
+            if loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(loop.stop)
+                except Exception:
+                    pass
+                thread.join(timeout=1.0)
+            if not loop.is_running() and not loop.is_closed():
+                try:
+                    loop.close()
+                except Exception:
+                    pass
+            _mcp_loop = None
+            _mcp_thread = None
+            raise RuntimeError("MCP event loop thread failed to start within 5.0s")
+        _mcp_loop = loop
+        _mcp_thread = thread
 
 
 def _wrap_with_home_override(coro: "Coroutine") -> "Coroutine":
@@ -4945,13 +5408,18 @@ def _make_tool_handler(server_name: str, tool_name: str, tool_timeout: float):
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
+                session = server.session
+                if session is None:
+                    raise ConnectionError(
+                        f"MCP server '{server_name}' connection closed (session is None)"
+                    )
                 # Snapshot the agent's context so an elicitation callback
                 # triggered during this call (fired on the MCP recv loop
                 # task, which doesn't inherit our contextvars) can replay
                 # it and detect the gateway platform / session for routing.
                 server._pending_call_context = contextvars.copy_context()
                 try:
-                    result = await server.session.call_tool(tool_name, arguments=args)
+                    result = await session.call_tool(tool_name, arguments=args)
                 finally:
                     server._pending_call_context = None
             # The RPC round-trip completed — the session is demonstrably
@@ -5101,8 +5569,13 @@ def _make_list_resources_handler(server_name: str, tool_timeout: float):
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
+                session = server.session
+                if session is None:
+                    raise ConnectionError(
+                        f"MCP server '{server_name}' connection closed (session is None)"
+                    )
                 all_resources = await _paginate_full_list(
-                    server.session.list_resources, "resources", server_name
+                    session.list_resources, "resources", server_name
                 )
             resources = []
             for r in all_resources:
@@ -5161,7 +5634,12 @@ def _make_read_resource_handler(server_name: str, tool_timeout: float):
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
-                result = await server.session.read_resource(uri)
+                session = server.session
+                if session is None:
+                    raise ConnectionError(
+                        f"MCP server '{server_name}' connection closed (session is None)"
+                    )
+                result = await session.read_resource(uri)
             # read_resource returns ReadResourceResult with .contents list
             parts: List[str] = []
             contents = result.contents if hasattr(result, "contents") else []
@@ -5218,8 +5696,13 @@ def _make_list_prompts_handler(server_name: str, tool_timeout: float):
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
+                session = server.session
+                if session is None:
+                    raise ConnectionError(
+                        f"MCP server '{server_name}' connection closed (session is None)"
+                    )
                 all_prompts = await _paginate_full_list(
-                    server.session.list_prompts, "prompts", server_name
+                    session.list_prompts, "prompts", server_name
                 )
             prompts = []
             for p in all_prompts:
@@ -5284,7 +5767,12 @@ def _make_get_prompt_handler(server_name: str, tool_timeout: float):
         async def _call():
             _mark_server_call_started(server)
             async with server._rpc_lock:
-                result = await server.session.get_prompt(name, arguments=arguments)
+                session = server.session
+                if session is None:
+                    raise ConnectionError(
+                        f"MCP server '{server_name}' connection closed (session is None)"
+                    )
+                result = await session.get_prompt(name, arguments=arguments)
             # GetPromptResult has .messages list
             messages = []
             for msg in (result.messages if hasattr(result, "messages") else []):
@@ -5450,7 +5938,27 @@ def _normalize_mcp_input_schema(schema: dict | None) -> dict:
         if not isinstance(node, dict):
             return node
 
-        repaired = {k: _repair_object_shape(v) for k, v in node.items()}
+        repaired = {}
+        for k, v in node.items():
+            if (
+                k in ("properties", "patternProperties", "$defs", "dependentSchemas")
+                and isinstance(v, dict)
+            ):
+                repaired[k] = {
+                    entry_k: _repair_object_shape(entry_v)
+                    for entry_k, entry_v in v.items()
+                }
+            elif k in (
+                "enum",
+                "examples",
+                "default",
+                "const",
+                "dependentRequired",
+                "required",
+            ):
+                repaired[k] = v
+            else:
+                repaired[k] = _repair_object_shape(v)
 
         # Coerce missing / null type when the shape is clearly an object
         # (has properties or required but no type).
@@ -5787,7 +6295,15 @@ def _select_utility_schemas(server_name: str, server: MCPServerTask, config: dic
 def _existing_tool_names() -> List[str]:
     """Return tool names for all currently connected servers."""
     names: List[str] = []
-    for _sname, server in _servers.items():
+    with _lock:
+        servers_snapshot = list(_servers.values())
+        lazy_names = [
+            n
+            for sname, tool_names in _lazy_server_tool_names.items()
+            if sname not in _servers
+            for n in tool_names
+        ]
+    for server in servers_snapshot:
         if hasattr(server, "_registered_tool_names"):
             names.extend(server._registered_tool_names)
             continue
@@ -5796,13 +6312,6 @@ def _existing_tool_names() -> List[str]:
             names.append(schema["name"])
     # Lazy servers registered from the schema cache have no MCPServerTask
     # yet — their tools live in the registry only (#56832).
-    with _lock:
-        lazy_names = [
-            n
-            for sname, tool_names in _lazy_server_tool_names.items()
-            if sname not in _servers
-            for n in tool_names
-        ]
     names.extend(lazy_names)
     return names
 
@@ -6908,6 +7417,40 @@ def _reinject_post_build_tools(agent, tools_list: list, name_set: set) -> set:
     return staged_engine_names
 
 
+def _clear_mcp_shutdown_state(servers_snapshot: List["MCPServerTask"]) -> None:
+    """Clear all MCP server, lazy, and cooldown state and deregister leftover tools."""
+    with _lock:
+        _servers.clear()
+        _server_connecting.clear()
+        _server_connect_errors.clear()
+        _server_connect_retry_after.clear()
+        _server_connect_failures.clear()
+        lazy_tool_names = [
+            n
+            for names in _lazy_server_tool_names.values()
+            for n in names
+        ]
+        _lazy_server_configs.clear()
+        _lazy_server_fingerprints.clear()
+        _lazy_server_tool_names.clear()
+
+    if lazy_tool_names:
+        from tools.registry import registry
+        for tool_name in lazy_tool_names:
+            registry.deregister(tool_name)
+            _forget_mcp_tool_server(tool_name)
+
+    for server in servers_snapshot:
+        if getattr(server, "_registered_tool_names", None):
+            try:
+                server._deregister_tools()
+            except Exception as exc:
+                logger.debug(
+                    "Error deregistering tools for MCP server '%s': %s",
+                    getattr(server, "name", "?"), exc,
+                )
+
+
 def shutdown_mcp_servers():
     """Close all MCP server connections and stop the background loop.
 
@@ -6918,17 +7461,13 @@ def shutdown_mcp_servers():
     with _lock:
         servers_snapshot = list(_servers.values())
 
-    # Fast path: nothing to shut down. The connect-cooldown maps can still
-    # be populated here — a server that failed to connect is never recorded
-    # in ``_servers`` (that is the very premise of the #50394 cooldown), so
-    # "no live servers" is the MOST likely state in which stale backoff
-    # entries exist. Clear them so a post-shutdown restart re-attempts every
-    # configured server immediately.
+    # Fast path: nothing to shut down. The connect-cooldown or lazy-server
+    # maps can still be populated here — clear them so a post-shutdown
+    # restart re-attempts every configured server cleanly.
     if not servers_snapshot:
-        with _lock:
-            _server_connect_retry_after.clear()
-            _server_connect_failures.clear()
+        _clear_mcp_shutdown_state([])
         _stop_mcp_loop()
+        _close_mcp_stderr_log()
         return
 
     async def _shutdown():
@@ -6941,13 +7480,6 @@ def shutdown_mcp_servers():
                 logger.debug(
                     "Error closing MCP server '%s': %s", server.name, result,
                 )
-        with _lock:
-            _servers.clear()
-            # Drop connect-retry cooldowns too: a full shutdown/restart
-            # should re-attempt every server immediately, not honour a
-            # stale per-server backoff from before the restart (#50394).
-            _server_connect_retry_after.clear()
-            _server_connect_failures.clear()
 
     with _lock:
         loop = _mcp_loop
@@ -6966,13 +7498,11 @@ def shutdown_mcp_servers():
 
     # Unconditional final sweep: whether the async ``_shutdown`` ran,
     # timed out, or was never scheduled (loop already stopped), a full
-    # shutdown must leave no stale connect-cooldown state behind — the
-    # next start should re-attempt every server immediately (#50394).
-    with _lock:
-        _server_connect_retry_after.clear()
-        _server_connect_failures.clear()
+    # shutdown must leave no stale server, lazy, or connect-cooldown state behind.
+    _clear_mcp_shutdown_state(servers_snapshot)
 
     _stop_mcp_loop()
+    _close_mcp_stderr_log()
 
 
 def _kill_orphaned_mcp_children(
@@ -6987,15 +7517,12 @@ def _kill_orphaned_mcp_children(
     ``_orphan_stdio_pids`` are reaped so concurrent cron jobs and live user
     sessions are not disrupted.
 
-    Sends SIGTERM, waits 2 seconds, then escalates to SIGKILL for any
-    survivors, avoiding shared-resource collisions when multiple hermes
-    processes run on the same host (each has its own ``_stdio_pids`` dict).
+    On Windows, terminates any tracked Job Objects and reaps surviving process
+    trees via ``gateway.status.terminate_pid(pid, force=True)`` without a 2s
+    POSIX SIGTERM grace sleep.
 
-    On POSIX, signals are sent via ``os.killpg`` to the spawn-time pgid when
-    one is tracked, so reparented grandchildren in the same process group
-    (e.g. ``claude mcp serve`` spawned by a stdio MCP wrapper that exited
-    first) are reaped alongside the direct child.  Falls back to ``os.kill``
-    on Windows and when no pgid is recorded.
+    On POSIX, sends SIGTERM, waits 2 seconds, then escalates to SIGKILL for any
+    survivors via ``os.killpg`` when a spawn-time pgid is tracked.
 
     When ``server_name`` is set, only orphaned PIDs known to belong to that
     MCP server are reaped. This lets stdio reconnects clean up their previous
@@ -7028,15 +7555,46 @@ def _kill_orphaned_mcp_children(
             pids.update(active)
             for pid in active:
                 _stdio_pids.pop(pid, None)
-        # Snapshot pgids for the pids we're about to kill, then drop the
-        # entries so a future spawn can't collide with stale state.
+        # Snapshot pgids and Windows Job handles for the pids we're about to kill.
         pgids: Dict[int, int] = {pid: _stdio_pgids[pid] for pid in pids if pid in _stdio_pgids}
         for pid in pgids:
             _stdio_pgids.pop(pid, None)
+        job_handles: Dict[int, int] = {
+            pid: _stdio_job_handles.pop(pid)
+            for pid in list(pids)
+            if pid in _stdio_job_handles
+        }
 
     # Fast path: no tracked stdio PIDs to reap. Skip the SIGTERM/sleep/SIGKILL
     # dance entirely — otherwise every MCP-free shutdown pays a 2s sleep tax.
     if not pids:
+        return
+
+    if os.name == "nt":
+        import subprocess as _subprocess
+        from gateway.status import _pid_exists, terminate_pid
+
+        for pid, sname in pids.items():
+            jh = job_handles.get(pid)
+            if jh is not None:
+                _terminate_and_close_job_handle(jh)
+            if not _pid_exists(pid):
+                continue
+            try:
+                terminate_pid(pid, force=True)
+                logger.debug(
+                    "Terminated orphaned MCP process tree %d (%s)", pid, sname
+                )
+            except (
+                ProcessLookupError,
+                PermissionError,
+                OSError,
+                _subprocess.TimeoutExpired,
+            ) as exc:
+                logger.debug(
+                    "terminate_pid(%d, force=True) failed for MCP server '%s': %s",
+                    pid, sname, exc,
+                )
         return
 
     # Pre-compute the gateway's own pgid so _send_signal can avoid killing it.
@@ -7199,11 +7757,17 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
                 try:
                     future.result(timeout=_MCP_LOOP_DRAIN_TIMEOUT + 1)
                 except TimeoutError:
+                    # Keep stop_owned_by_loop = True so an unblocked loop still
+                    # runs _drain_and_stop_mcp_loop() (which stops the loop from
+                    # its owning thread after the drain). If the loop stays
+                    # wedged, the post-join fallback below queues loop.stop
+                    # unconditionally, so the loop/thread are never leaked.
                     logger.warning(
                         "Timed out waiting for MCP loop drain after %.1fs",
                         _MCP_LOOP_DRAIN_TIMEOUT + 1,
                     )
                 except BaseException as exc:
+                    stop_owned_by_loop = False
                     logger.warning("Error draining MCP loop tasks: %s", exc)
         elif not loop.is_closed():
             try:
@@ -7219,6 +7783,12 @@ def _stop_mcp_loop(*, only_if_idle: bool = False) -> bool:
             thread.join(timeout=5)
             if thread.is_alive():
                 logger.warning("MCP event loop thread did not stop within 5.0s")
+                if loop.is_running():
+                    try:
+                        loop.call_soon_threadsafe(loop.stop)
+                    except Exception:
+                        pass
+                    thread.join(timeout=1.0)
         try:
             loop.close()
         except Exception as exc:

@@ -23,8 +23,11 @@ Design:
 - Frozen snapshot pattern: system prompt is stable, tool responses show live state
 """
 
+import errno
 import json
 import logging
+import os
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -86,6 +89,44 @@ from tools.threat_patterns import first_threat_message as _first_threat_message
 def _scan_memory_content(content: str) -> Optional[str]:
     """Scan memory content for injection/exfil patterns. Returns error string if blocked."""
     return _first_threat_message(content, scope="strict")
+
+
+def _validate_entry_content(content: str) -> Optional[str]:
+    """Reject entry content containing a standalone '§' delimiter line."""
+    if any(line.strip() == "§" for line in content.splitlines()):
+        return (
+            "Memory entry cannot contain a standalone '§' line "
+            "(reserved as the entry delimiter). Split into separate "
+            "entries (or use an 'operations' batch) or keep '§' inline "
+            "within a sentence."
+        )
+    return None
+
+
+_FILE_LOCKS_GUARD = threading.Lock()
+_FILE_LOCKS: Dict[str, threading.Lock] = {}
+_FILE_LOCK_TIMEOUT_SECONDS = 10.0
+_FILE_LOCK_RETRY_INTERVAL = 0.005
+
+
+def _get_thread_lock(lock_path: Path) -> threading.Lock:
+    key = str(lock_path.resolve())
+    with _FILE_LOCKS_GUARD:
+        lock = _FILE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _FILE_LOCKS[key] = lock
+        return lock
+
+
+def _is_msvcrt_contention_error(exc: OSError) -> bool:
+    if isinstance(exc, (BlockingIOError, PermissionError)):
+        return True
+    if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):
+        return True
+    if getattr(exc, "winerror", None) in (32, 33):
+        return True
+    return False
 
 
 def _drift_error(path: "Path", bak_path: str) -> Dict[str, Any]:
@@ -281,36 +322,79 @@ class MemoryStore:
         """Acquire an exclusive file lock for read-modify-write safety.
 
         Uses a separate .lock file so the memory file itself can still be
-        atomically replaced via os.replace().
+        atomically replaced via atomic_write_text().
         """
         lock_path = path.with_suffix(path.suffix + ".lock")
         lock_path.parent.mkdir(parents=True, exist_ok=True)
 
-        if fcntl is None and msvcrt is None:
-            yield
-            return
+        with _get_thread_lock(lock_path):
+            if fcntl is None and msvcrt is None:
+                yield
+                return
 
-        fd = open(lock_path, "a+", encoding="utf-8")
-        try:
-            if fcntl:
-                fcntl.flock(fd, fcntl.LOCK_EX)
-            else:
-                fd.seek(0)
-                msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
-            yield
-        finally:
-            if fcntl:
+            flags = os.O_CREAT | os.O_RDWR
+            if hasattr(os, "O_BINARY"):
+                flags |= os.O_BINARY
+            raw_fd = os.open(str(lock_path), flags, 0o600)
+            try:
+                fd = os.fdopen(raw_fd, "r+b" if msvcrt else "a+b")
+            except BaseException:
+                os.close(raw_fd)
+                raise
+
+            locked = False
+            try:
+                if fcntl:
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    locked = True
+                else:
+                    lock_mode = getattr(msvcrt, "LK_NBLCK", None)
+                    if lock_mode is None:
+                        fd.seek(0)
+                        msvcrt.locking(fd.fileno(), msvcrt.LK_LOCK, 1)
+                        locked = True
+                    else:
+                        deadline = time.monotonic() + _FILE_LOCK_TIMEOUT_SECONDS
+                        while True:
+                            try:
+                                fd.seek(0)
+                                msvcrt.locking(fd.fileno(), lock_mode, 1)
+                                locked = True
+                                break
+                            except OSError as exc:
+                                if not _is_msvcrt_contention_error(exc):
+                                    raise
+                                if time.monotonic() >= deadline:
+                                    raise TimeoutError(
+                                        f"Timed out waiting for lock on {path.name}: {exc}"
+                                    ) from exc
+                                time.sleep(_FILE_LOCK_RETRY_INTERVAL)
+                    # Seed 1-byte lockfile AFTER acquiring the byte-range lock so
+                    # concurrent processes observing st_size == 0 cannot race
+                    # WriteFile against another holder's active lock.
+                    if os.fstat(fd.fileno()).st_size == 0:
+                        fd.seek(0)
+                        fd.write(b" ")
+                        fd.flush()
+                        fd.seek(0)
+                yield
+            finally:
+                if locked:
+                    if fcntl:
+                        try:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        except (OSError, IOError):
+                            pass
+                    elif msvcrt:
+                        try:
+                            fd.seek(0)
+                            msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
+                        except (OSError, IOError):
+                            pass
                 try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except (OSError, IOError):
+                    fd.close()
+                except OSError:
                     pass
-            elif msvcrt:
-                try:
-                    fd.seek(0)
-                    msvcrt.locking(fd.fileno(), msvcrt.LK_UNLCK, 1)
-                except (OSError, IOError):
-                    pass
-            fd.close()
 
     @staticmethod
     def _path_for(target: str) -> Path:
@@ -332,15 +416,12 @@ class MemoryStore:
 
         Returns the ``_READ_FAILED`` sentinel when the file EXISTS but could not
         be read. The caller MUST abort: the on-disk entries are unknown, so
-        overwriting from an assumed-empty view would wipe them. This is the real
-        exposure behind ``add`` — it skips the drift guard because appending is
-        safe, but that reasoning only holds when the reload actually saw the
-        file. A failed read reported as ``[]`` turned ``add`` into a full-file
-        rewrite down to a single entry.
+        overwriting from an assumed-empty view would wipe them.
 
         When *skip_drift* is True the round-trip / entry-size check is
-        bypassed.  Used by the ``add`` action which appends without
-        rewriting, so existing content is never clobbered.
+        bypassed.  By default (*skip_drift=False*), all mutating actions
+        (``add``, ``replace``, ``remove``, ``apply_batch``) run the drift
+        check because ``save_to_disk`` rewrites the whole file.
         """
         path = self._path_for(target)
         raw, read_ok = self._read_raw_checked(path)
@@ -393,56 +474,65 @@ class MemoryStore:
         if not content:
             return {"success": False, "error": "Content cannot be empty."}
 
-        # Scan for injection/exfiltration before accepting
+        # Scan for injection/exfiltration and delimiter safety before accepting
         scan_error = _scan_memory_content(content)
         if scan_error:
             return {"success": False, "error": scan_error}
+        delim_error = _validate_entry_content(content)
+        if delim_error:
+            return {"success": False, "error": delim_error}
 
-        with self._file_lock(self._path_for(target)):
-            # Re-read from disk under lock to pick up writes from other sessions.
-            # For add (append-only), we skip the drift guard — appending never
-            # clobbers existing content, so round-trip mismatches from prior
-            # tool-written entries in the same session are harmless.  The drift
-            # guard remains active for replace/remove where full-file rewrite
-            # would discard un-roundtrippable content (issue #26045).
-            #
-            # But "append never clobbers" only holds when the reload actually
-            # read the file. add rewrites the WHOLE file from the parsed
-            # entries, so a file that exists but read as empty (transient lock,
-            # permission blip, I/O error) would be rewritten down to just the
-            # new entry — wiping every prior memory. Refuse instead.
-            if self._reload_target(target, skip_drift=True) is _READ_FAILED:
-                return _read_failed_error(self._path_for(target))
+        path = self._path_for(target)
+        try:
+            with self._file_lock(path):
+                # Re-read from disk under lock to pick up writes from other sessions,
+                # and verify external drift just like replace/remove/apply_batch
+                # because save_to_disk rewrites the whole file.
+                bak = self._reload_target(target)
+                if bak is _READ_FAILED:
+                    return _read_failed_error(path)
+                if bak:
+                    return _drift_error(path, bak)
 
-            entries = self._entries_for(target)
-            limit = self._char_limit(target)
+                entries = self._entries_for(target)
+                limit = self._char_limit(target)
 
-            # Reject exact duplicates
-            if content in entries:
-                return self._success_response(target, "Entry already exists (no duplicate added).")
+                # Reject exact duplicates
+                if content in entries:
+                    return self._success_response(target, "Entry already exists (no duplicate added).")
 
-            # Calculate what the new total would be
-            new_entries = entries + [content]
-            new_total = len(ENTRY_DELIMITER.join(new_entries))
+                # Calculate what the new total would be
+                new_entries = entries + [content]
+                new_total = len(ENTRY_DELIMITER.join(new_entries))
 
-            if new_total > limit:
-                current = self._char_count(target)
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": (
-                        f"Memory at {current:,}/{limit:,} chars. "
-                        f"Adding this entry ({len(content)} chars) would exceed the limit. "
-                        f"Consolidate now: use 'replace' to merge overlapping entries into "
-                        f"shorter ones or 'remove' stale or less important entries (see "
-                        f"current_entries below), then retry this add — all in this turn."
-                    ),
-                    "current_entries": entries,
-                    "usage": f"{current:,}/{limit:,}",
-                })
+                if new_total > limit:
+                    current = self._char_count(target)
+                    return self._consolidation_failure({
+                        "success": False,
+                        "error": (
+                            f"Memory at {current:,}/{limit:,} chars. "
+                            f"Adding this entry ({len(content)} chars) would exceed the limit. "
+                            f"Consolidate now: use 'replace' to merge overlapping entries into "
+                            f"shorter ones or 'remove' stale or less important entries (see "
+                            f"current_entries below), then retry this add — all in this turn."
+                        ),
+                        "current_entries": entries,
+                        "usage": f"{current:,}/{limit:,}",
+                    })
 
-            entries.append(content)
-            self._set_entries(target, entries)
-            self.save_to_disk(target)
+                prev_entries = list(entries)
+                entries.append(content)
+                self._set_entries(target, entries)
+                try:
+                    self.save_to_disk(target)
+                except BaseException:
+                    self._set_entries(target, prev_entries)
+                    raise
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            return {
+                "success": False,
+                "error": f"Failed to lock or write {path.name}: {exc}. Retry in a moment.",
+            }
 
         return self._success_response(target, "Entry added.")
 
@@ -455,65 +545,80 @@ class MemoryStore:
         if not new_content:
             return {"success": False, "error": "new_content cannot be empty. Use 'remove' to delete entries."}
 
-        # Scan replacement content for injection/exfiltration
+        # Scan replacement content for injection/exfiltration and delimiter safety
         scan_error = _scan_memory_content(new_content)
         if scan_error:
             return {"success": False, "error": scan_error}
+        delim_error = _validate_entry_content(new_content)
+        if delim_error:
+            return {"success": False, "error": delim_error}
 
-        with self._file_lock(self._path_for(target)):
-            bak = self._reload_target(target)
-            if bak is _READ_FAILED:
-                return _read_failed_error(self._path_for(target))
-            if bak:
-                return _drift_error(self._path_for(target), bak)
+        path = self._path_for(target)
+        try:
+            with self._file_lock(path):
+                bak = self._reload_target(target)
+                if bak is _READ_FAILED:
+                    return _read_failed_error(path)
+                if bak:
+                    return _drift_error(path, bak)
 
-            entries = self._entries_for(target)
-            matches = [(i, e) for i, e in enumerate(entries) if old_text in e]
+                entries = self._entries_for(target)
+                matches = [(i, e) for i, e in enumerate(entries) if old_text in e]
 
-            if not matches:
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to replace.",
-                    "current_entries": entries,
-                })
-
-            if len(matches) > 1:
-                # If all matches are identical (exact duplicates), operate on the first one
-                unique_texts = {e for _, e in matches}
-                if len(unique_texts) > 1:
-                    previews = self._previews([e for _, e in matches])
-                    return {
+                if not matches:
+                    return self._consolidation_failure({
                         "success": False,
-                        "error": f"Multiple entries matched '{old_text}'. Be more specific.",
-                        "matches": previews,
-                    }
-                # All identical -- safe to replace just the first
+                        "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to replace.",
+                        "current_entries": entries,
+                    })
 
-            idx = matches[0][0]
-            limit = self._char_limit(target)
+                if len(matches) > 1:
+                    # If all matches are identical (exact duplicates), operate on the first one
+                    unique_texts = {e for _, e in matches}
+                    if len(unique_texts) > 1:
+                        previews = self._previews([e for _, e in matches])
+                        return {
+                            "success": False,
+                            "error": f"Multiple entries matched '{old_text}'. Be more specific.",
+                            "matches": previews,
+                        }
+                    # All identical -- safe to replace just the first
 
-            # Check that replacement doesn't blow the budget
-            test_entries = entries.copy()
-            test_entries[idx] = new_content
-            new_total = len(ENTRY_DELIMITER.join(test_entries))
+                idx = matches[0][0]
+                limit = self._char_limit(target)
 
-            if new_total > limit:
-                current = self._char_count(target)
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": (
-                        f"Replacement would put memory at {new_total:,}/{limit:,} chars. "
-                        f"Shorten the new content, or 'remove' other stale or less important "
-                        f"entries to make room (see current_entries below), then retry — all "
-                        f"in this turn."
-                    ),
-                    "current_entries": entries,
-                    "usage": f"{current:,}/{limit:,}",
-                })
+                # Check that replacement doesn't blow the budget
+                test_entries = entries.copy()
+                test_entries[idx] = new_content
+                new_total = len(ENTRY_DELIMITER.join(test_entries))
 
-            entries[idx] = new_content
-            self._set_entries(target, entries)
-            self.save_to_disk(target)
+                if new_total > limit:
+                    current = self._char_count(target)
+                    return self._consolidation_failure({
+                        "success": False,
+                        "error": (
+                            f"Replacement would put memory at {new_total:,}/{limit:,} chars. "
+                            f"Shorten the new content, or 'remove' other stale or less important "
+                            f"entries to make room (see current_entries below), then retry — all "
+                            f"in this turn."
+                        ),
+                        "current_entries": entries,
+                        "usage": f"{current:,}/{limit:,}",
+                    })
+
+                prev_entries = list(entries)
+                entries[idx] = new_content
+                self._set_entries(target, entries)
+                try:
+                    self.save_to_disk(target)
+                except BaseException:
+                    self._set_entries(target, prev_entries)
+                    raise
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            return {
+                "success": False,
+                "error": f"Failed to lock or write {path.name}: {exc}. Retry in a moment.",
+            }
 
         return self._success_response(target, "Entry replaced.")
 
@@ -523,39 +628,51 @@ class MemoryStore:
         if not old_text:
             return {"success": False, "error": "old_text cannot be empty."}
 
-        with self._file_lock(self._path_for(target)):
-            bak = self._reload_target(target)
-            if bak is _READ_FAILED:
-                return _read_failed_error(self._path_for(target))
-            if bak:
-                return _drift_error(self._path_for(target), bak)
+        path = self._path_for(target)
+        try:
+            with self._file_lock(path):
+                bak = self._reload_target(target)
+                if bak is _READ_FAILED:
+                    return _read_failed_error(path)
+                if bak:
+                    return _drift_error(path, bak)
 
-            entries = self._entries_for(target)
-            matches = [(i, e) for i, e in enumerate(entries) if old_text in e]
+                entries = self._entries_for(target)
+                matches = [(i, e) for i, e in enumerate(entries) if old_text in e]
 
-            if not matches:
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to remove.",
-                    "current_entries": entries,
-                })
-
-            if len(matches) > 1:
-                # If all matches are identical (exact duplicates), remove the first one
-                unique_texts = {e for _, e in matches}
-                if len(unique_texts) > 1:
-                    previews = self._previews([e for _, e in matches])
-                    return {
+                if not matches:
+                    return self._consolidation_failure({
                         "success": False,
-                        "error": f"Multiple entries matched '{old_text}'. Be more specific.",
-                        "matches": previews,
-                    }
-                # All identical -- safe to remove just the first
+                        "error": f"No entry matched '{old_text}'. Check current_entries below and retry with the exact text of the entry you want to remove.",
+                        "current_entries": entries,
+                    })
 
-            idx = matches[0][0]
-            entries.pop(idx)
-            self._set_entries(target, entries)
-            self.save_to_disk(target)
+                if len(matches) > 1:
+                    # If all matches are identical (exact duplicates), remove the first one
+                    unique_texts = {e for _, e in matches}
+                    if len(unique_texts) > 1:
+                        previews = self._previews([e for _, e in matches])
+                        return {
+                            "success": False,
+                            "error": f"Multiple entries matched '{old_text}'. Be more specific.",
+                            "matches": previews,
+                        }
+                    # All identical -- safe to remove just the first
+
+                idx = matches[0][0]
+                prev_entries = list(entries)
+                entries.pop(idx)
+                self._set_entries(target, entries)
+                try:
+                    self.save_to_disk(target)
+                except BaseException:
+                    self._set_entries(target, prev_entries)
+                    raise
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            return {
+                "success": False,
+                "error": f"Failed to lock or write {path.name}: {exc}. Retry in a moment.",
+            }
 
         return self._success_response(target, "Entry removed.")
 
@@ -575,96 +692,112 @@ class MemoryStore:
         if not operations:
             return {"success": False, "error": "operations list is empty."}
 
-        # Scan every add/replace content for injection/exfil BEFORE touching
-        # disk -- a single poisoned op rejects the whole batch.
+        # Scan every add/replace content for injection/exfil and delimiter
+        # safety BEFORE touching disk -- a single invalid op rejects the whole batch.
         for i, op in enumerate(operations):
             act = (op or {}).get("action")
-            new_content = (op or {}).get("content")
+            raw_content = (op or {}).get("content")
+            new_content = raw_content.strip() if isinstance(raw_content, str) else raw_content
             if act in {"add", "replace"} and new_content:
                 scan_error = _scan_memory_content(new_content)
                 if scan_error:
                     return {"success": False, "error": f"Operation {i + 1}: {scan_error}"}
+                delim_error = _validate_entry_content(new_content)
+                if delim_error:
+                    return {"success": False, "error": f"Operation {i + 1}: {delim_error}"}
 
-        with self._file_lock(self._path_for(target)):
-            bak = self._reload_target(target)
-            if bak is _READ_FAILED:
-                return _read_failed_error(self._path_for(target))
-            if bak:
-                return _drift_error(self._path_for(target), bak)
+        path = self._path_for(target)
+        try:
+            with self._file_lock(path):
+                bak = self._reload_target(target)
+                if bak is _READ_FAILED:
+                    return _read_failed_error(path)
+                if bak:
+                    return _drift_error(path, bak)
 
-            # Work on a copy; only commit if the whole batch validates.
-            working: List[str] = list(self._entries_for(target))
-            limit = self._char_limit(target)
+                # Work on a copy; only commit if the whole batch validates.
+                working: List[str] = list(self._entries_for(target))
+                limit = self._char_limit(target)
 
-            for i, op in enumerate(operations):
-                op = op or {}
-                act = op.get("action")
-                content = (op.get("content") or "").strip()
-                old_text = (op.get("old_text") or "").strip()
-                pos = f"Operation {i + 1} ({act or 'unknown'})"
+                for i, op in enumerate(operations):
+                    op = op or {}
+                    act = op.get("action")
+                    content = (op.get("content") or "").strip()
+                    old_text = (op.get("old_text") or "").strip()
+                    pos = f"Operation {i + 1} ({act or 'unknown'})"
 
-                if act == "add":
-                    if not content:
-                        return self._batch_error(target, f"{pos}: content is required.")
-                    if content in working:
-                        continue  # idempotent -- skip duplicate, don't fail the batch
-                    working.append(content)
+                    if act == "add":
+                        if not content:
+                            return self._batch_error(target, f"{pos}: content is required.")
+                        if content in working:
+                            continue  # idempotent -- skip duplicate, don't fail the batch
+                        working.append(content)
 
-                elif act == "replace":
-                    if not old_text:
-                        return self._batch_error(target, f"{pos}: old_text is required.")
-                    if not content:
+                    elif act == "replace":
+                        if not old_text:
+                            return self._batch_error(target, f"{pos}: old_text is required.")
+                        if not content:
+                            return self._batch_error(
+                                target,
+                                f"{pos}: content is required (use action='remove' to delete).",
+                            )
+                        matches = [j for j, e in enumerate(working) if old_text in e]
+                        if not matches:
+                            return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")
+                        if len({working[j] for j in matches}) > 1:
+                            return self._batch_error(
+                                target,
+                                f"{pos}: '{old_text}' matched multiple distinct entries -- be more specific.",
+                            )
+                        working[matches[0]] = content
+
+                    elif act == "remove":
+                        if not old_text:
+                            return self._batch_error(target, f"{pos}: old_text is required.")
+                        matches = [j for j, e in enumerate(working) if old_text in e]
+                        if not matches:
+                            return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")
+                        if len({working[j] for j in matches}) > 1:
+                            return self._batch_error(
+                                target,
+                                f"{pos}: '{old_text}' matched multiple distinct entries -- be more specific.",
+                            )
+                        working.pop(matches[0])
+
+                    else:
                         return self._batch_error(
                             target,
-                            f"{pos}: content is required (use action='remove' to delete).",
+                            f"{pos}: unknown action. Use add, replace, or remove.",
                         )
-                    matches = [j for j, e in enumerate(working) if old_text in e]
-                    if not matches:
-                        return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")
-                    if len({working[j] for j in matches}) > 1:
-                        return self._batch_error(
-                            target,
-                            f"{pos}: '{old_text}' matched multiple distinct entries -- be more specific.",
-                        )
-                    working[matches[0]] = content
 
-                elif act == "remove":
-                    if not old_text:
-                        return self._batch_error(target, f"{pos}: old_text is required.")
-                    matches = [j for j, e in enumerate(working) if old_text in e]
-                    if not matches:
-                        return self._batch_error(target, f"{pos}: no entry matched '{old_text}'.")
-                    if len({working[j] for j in matches}) > 1:
-                        return self._batch_error(
-                            target,
-                            f"{pos}: '{old_text}' matched multiple distinct entries -- be more specific.",
-                        )
-                    working.pop(matches[0])
+                # Budget check against the FINAL state only.
+                new_total = len(ENTRY_DELIMITER.join(working)) if working else 0
+                if new_total > limit:
+                    current = self._char_count(target)
+                    return self._consolidation_failure({
+                        "success": False,
+                        "error": (
+                            f"After applying all {len(operations)} operations, memory would be at "
+                            f"{new_total:,}/{limit:,} chars -- over the limit. Remove or shorten more "
+                            f"entries in the same batch (see current_entries below), then retry."
+                        ),
+                        "current_entries": self._entries_for(target),
+                        "usage": f"{current:,}/{limit:,}",
+                    })
 
-                else:
-                    return self._batch_error(
-                        target,
-                        f"{pos}: unknown action. Use add, replace, or remove.",
-                    )
-
-            # Budget check against the FINAL state only.
-            new_total = len(ENTRY_DELIMITER.join(working)) if working else 0
-            if new_total > limit:
-                current = self._char_count(target)
-                return self._consolidation_failure({
-                    "success": False,
-                    "error": (
-                        f"After applying all {len(operations)} operations, memory would be at "
-                        f"{new_total:,}/{limit:,} chars -- over the limit. Remove or shorten more "
-                        f"entries in the same batch (see current_entries below), then retry."
-                    ),
-                    "current_entries": self._entries_for(target),
-                    "usage": f"{current:,}/{limit:,}",
-                })
-
-            # Commit.
-            self._set_entries(target, working)
-            self.save_to_disk(target)
+                # Commit.
+                prev_entries = list(self._entries_for(target))
+                self._set_entries(target, working)
+                try:
+                    self.save_to_disk(target)
+                except BaseException:
+                    self._set_entries(target, prev_entries)
+                    raise
+        except (OSError, TimeoutError, RuntimeError) as exc:
+            return {
+                "success": False,
+                "error": f"Failed to lock or write {path.name}: {exc}. Retry in a moment.",
+            }
 
         return self._success_response(target, f"Applied {len(operations)} operation(s).")
 
@@ -1074,52 +1207,56 @@ def memory_tool(
     if target not in {"memory", "user"}:
         return tool_error(f"Invalid target '{target}'. Use 'memory' or 'user'.", success=False)
 
-    # --- Batch path -------------------------------------------------------
-    if operations:
-        if not isinstance(operations, list):
-            return tool_error("operations must be a list of {action, content?, old_text?} objects.", success=False)
-        gate_result = _apply_batch_write_gate(target, operations)
+    try:
+        # --- Batch path -------------------------------------------------------
+        if operations:
+            if not isinstance(operations, list):
+                return tool_error("operations must be a list of {action, content?, old_text?} objects.", success=False)
+            gate_result = _apply_batch_write_gate(target, operations)
+            if gate_result is not None:
+                return gate_result
+            result = store.apply_batch(target, operations)
+            return json.dumps(result, ensure_ascii=False)
+
+        # --- Single-op path ---------------------------------------------------
+        # Validate required params BEFORE the gate so an invalid write is rejected
+        # immediately instead of being staged and only failing at approve time.
+        if action == "add" and not content:
+            return tool_error("Content is required for 'add' action.", success=False)
+        if action == "replace" and (not old_text or not content):
+            missing = "old_text" if not old_text else "content"
+            if not old_text:
+                # The client/model omitted old_text. Replace is inherently targeted
+                # -- we can't guess which entry. Return the current inventory plus a
+                # retry instruction so the model can reissue with old_text set,
+                # instead of hitting a dead-end error. (issues #43412, #49466)
+                return _missing_old_text_error(store, target, "replace")
+            return tool_error(f"{missing} is required for 'replace' action.", success=False)
+        if action == "remove" and not old_text:
+            return _missing_old_text_error(store, target, "remove")
+
+        # Approval gate: when on, stages the write (background/gateway) or prompts
+        # inline (interactive CLI); when off (default) passes straight through.
+        gate_result = _apply_write_gate(action, target, content, old_text)
         if gate_result is not None:
             return gate_result
-        result = store.apply_batch(target, operations)
+
+        if action == "add":
+            result = store.add(target, content)
+
+        elif action == "replace":
+            result = store.replace(target, old_text, content)
+
+        elif action == "remove":
+            result = store.remove(target, old_text)
+
+        else:
+            return tool_error(f"Unknown action '{action}'. Use: add, replace, remove", success=False)
+
         return json.dumps(result, ensure_ascii=False)
-
-    # --- Single-op path ---------------------------------------------------
-    # Validate required params BEFORE the gate so an invalid write is rejected
-    # immediately instead of being staged and only failing at approve time.
-    if action == "add" and not content:
-        return tool_error("Content is required for 'add' action.", success=False)
-    if action == "replace" and (not old_text or not content):
-        missing = "old_text" if not old_text else "content"
-        if not old_text:
-            # The client/model omitted old_text. Replace is inherently targeted
-            # -- we can't guess which entry. Return the current inventory plus a
-            # retry instruction so the model can reissue with old_text set,
-            # instead of hitting a dead-end error. (issues #43412, #49466)
-            return _missing_old_text_error(store, target, "replace")
-        return tool_error(f"{missing} is required for 'replace' action.", success=False)
-    if action == "remove" and not old_text:
-        return _missing_old_text_error(store, target, "remove")
-
-    # Approval gate: when on, stages the write (background/gateway) or prompts
-    # inline (interactive CLI); when off (default) passes straight through.
-    gate_result = _apply_write_gate(action, target, content, old_text)
-    if gate_result is not None:
-        return gate_result
-
-    if action == "add":
-        result = store.add(target, content)
-
-    elif action == "replace":
-        result = store.replace(target, old_text, content)
-
-    elif action == "remove":
-        result = store.remove(target, old_text)
-
-    else:
-        return tool_error(f"Unknown action '{action}'. Use: add, replace, remove", success=False)
-
-    return json.dumps(result, ensure_ascii=False)
+    except Exception as exc:
+        logger.debug("memory_tool failed unexpectedly: %s", exc, exc_info=True)
+        return tool_error(f"Memory operation failed: {exc}", success=False)
 
 
 def check_memory_requirements() -> bool:

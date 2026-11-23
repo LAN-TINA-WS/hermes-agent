@@ -26,6 +26,8 @@ import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { useComposerScope } from '../scope'
 import type { ChatBarProps } from '../types'
 
+const AUTO_DRAIN_RETRY_BASE_MS = 750
+
 interface UseComposerQueueArgs {
   activeQueueSessionKey: string | null
   attachments: ComposerAttachment[]
@@ -94,6 +96,17 @@ export function useComposerQueue({
   const prevQueueKeyRef = useRef(activeQueueSessionKey)
   const drainingQueueRef = useRef(false)
   const drainFailuresRef = useRef(new Map<string, number>())
+  const retryTimerRef = useRef<number | null>(null)
+  const [retryTick, setRetryTick] = useState(0)
+
+  const clearRetryTimer = useCallback(() => {
+    if (retryTimerRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(retryTimerRef.current)
+      retryTimerRef.current = null
+    }
+  }, [])
+
+  useEffect(() => () => clearRetryTimer(), [clearRetryTimer])
 
   const beginQueuedEdit = (entry: QueuedPromptEntry) => {
     if (!activeQueueSessionKey || queueEdit) {
@@ -277,10 +290,11 @@ export function useComposerQueue({
       // A manual send clears the auto-drain backoff so a stuck entry the user
       // taps gets a fresh attempt (and re-enables auto-retry on success).
       drainFailuresRef.current.delete(id)
+      clearRetryTimer()
 
       return runDrain(entries => entries.find(e => e.id === id))
     },
-    [activeQueueSessionKey, busy, onCancel, queueEdit, runDrain]
+    [activeQueueSessionKey, busy, clearRetryTimer, onCancel, queueEdit, runDrain]
   )
 
   // Edge-independent auto-drain: send the head whenever the session is idle and
@@ -288,7 +302,7 @@ export function useComposerQueue({
   // a stale-session 404) can't strand the entry permanently nor spin-loop. The
   // drain lock serializes sends; a remount/reconnect resets the failure counts.
   const autoDrainNext = useCallback(() => {
-    if (busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey) {
+    if (busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey || retryTimerRef.current !== null) {
       return
     }
 
@@ -309,6 +323,16 @@ export function useComposerQueue({
           title: t.composer.queueStuckTitle,
           message: t.composer.queueStuckBody
         })
+
+        return
+      }
+
+      if (typeof window !== 'undefined') {
+        clearRetryTimer()
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null
+          setRetryTick(tick => tick + 1)
+        }, AUTO_DRAIN_RETRY_BASE_MS * fails)
       }
     }
 
@@ -319,7 +343,7 @@ export function useComposerQueue({
         }
       })
       .catch(onFail)
-  }, [activeQueueSessionKey, busy, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
+  }, [activeQueueSessionKey, busy, clearRetryTimer, pickDrainHead, queueParked, queuedPrompts, runDrain, t])
 
   // Re-key on a runtime session-id change. A stable stored id (queueSessionKey)
   // never churns, so a change there is a real session switch and must NOT
@@ -344,8 +368,10 @@ export function useComposerQueue({
   useEffect(() => {
     if (shouldAutoDrain({ isBusy: busy, parked: queueParked, queueLength: queuedPrompts.length })) {
       autoDrainNext()
+    } else {
+      clearRetryTimer()
     }
-  }, [autoDrainNext, busy, queueParked, queuedPrompts.length])
+  }, [autoDrainNext, busy, clearRetryTimer, queueParked, queuedPrompts.length, retryTick])
 
   // Queue-edit cleanup: on session swap the scope effect already stashed the
   // edit snapshot; only restore into the composer when still on the same scope.

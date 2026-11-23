@@ -108,12 +108,16 @@ def _build_gemini_thinking_config(model: str, reasoning_config: dict | None) -> 
         return None
 
     if reasoning_config.get("enabled") is False:
-        # Gemini can hide thought parts even when internal thinking still
-        # happens; omit thinkingLevel to avoid model-specific validation quirks.
+        # Gemini 2.5 Flash supports explicit thinkingBudget=0 to disable thinking.
+        # Newer Gemini 3/4 models reject thinkingBudget=0; omit thinkingLevel there.
+        if normalized_model.startswith("gemini-2.5-flash"):
+            return {"includeThoughts": False, "thinkingBudget": 0}
         return {"includeThoughts": False}
 
     effort = str(reasoning_config.get("effort", "medium") or "medium").strip().lower()
     if effort == "none":
+        if normalized_model.startswith("gemini-2.5-flash"):
+            return {"includeThoughts": False, "thinkingBudget": 0}
         return {"includeThoughts": False}
 
     thinking_config: Dict[str, Any] = {"includeThoughts": True}
@@ -127,21 +131,43 @@ def _build_gemini_thinking_config(model: str, reasoning_config: dict | None) -> 
     if effort not in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
         effort = "medium"
 
+    # Gemini 4 (Argon / Carbon / Hydrogen / Neon) supports low/medium/high
+    # thinking levels; clamping Hermes' wider effort set ensures High/Max
+    # requests actually surface native thought parts instead of omitting
+    # thinkingLevel.
+    if normalized_model.startswith("gemini-4"):
+        if effort in {"minimal", "low"}:
+            thinking_config["thinkingLevel"] = "low"
+        elif effort in {"high", "xhigh", "max", "ultra"}:
+            thinking_config["thinkingLevel"] = "high"
+        else:
+            thinking_config["thinkingLevel"] = "medium"
+
     # Gemini 3 Flash documents low/medium/high thinking levels; Gemini 3 Pro
     # is stricter (low/high). Clamp Hermes' wider effort set to what each
     # family accepts so we never forward an undocumented level verbatim.
-    if normalized_model.startswith(("gemini-3", "gemini-3.1")):
+    elif normalized_model.startswith(("gemini-3", "gemini-3.1")):
         if "flash" in normalized_model:
-            if effort in {"minimal", "low"}:
+            if effort == "minimal" and not normalized_model.startswith("gemini-3.8"):
+                thinking_config["thinkingLevel"] = "minimal"
+            elif effort in {"minimal", "low"}:
                 thinking_config["thinkingLevel"] = "low"
             elif effort in {"high", "xhigh", "max", "ultra"}:
                 thinking_config["thinkingLevel"] = "high"
             else:
                 thinking_config["thinkingLevel"] = "medium"
         elif "pro" in normalized_model:
-            thinking_config["thinkingLevel"] = (
-                "high" if effort in {"high", "xhigh", "max", "ultra"} else "low"
-            )
+            if normalized_model.startswith("gemini-3.1-pro"):
+                if effort in {"high", "xhigh", "max", "ultra"}:
+                    thinking_config["thinkingLevel"] = "high"
+                elif effort in {"minimal", "low"}:
+                    thinking_config["thinkingLevel"] = "low"
+                else:
+                    thinking_config["thinkingLevel"] = "medium"
+            else:
+                thinking_config["thinkingLevel"] = (
+                    "high" if effort in {"high", "xhigh", "max", "ultra"} else "low"
+                )
 
     return thinking_config
 
@@ -645,24 +671,29 @@ class ChatCompletionsTransport(ProviderTransport):
                 tools = sanitize_moonshot_tools(tools)
             api_kwargs["tools"] = tools
 
-        # max_tokens resolution — priority: ephemeral > user > profile default
+        # max_tokens resolution — priority: ephemeral > user > larger-of(profile, anthropic)
         max_tokens_fn = params.get("max_tokens_param_fn")
         ephemeral = params.get("ephemeral_max_output_tokens")
         user_max = params.get("max_tokens")
         anthropic_max = params.get("anthropic_max_output")
         # Per-model default cap — profiles override get_max_tokens() when
         # they front several backends with different completion-token limits
-        # (e.g. opencode-go: mimo-v2.5-pro = 131072).
+        # (e.g. opencode-go: mimo-v2.5-pro = 131072). For Claude models routed
+        # through custom proxies, allow _ANTHROPIC_OUTPUT_LIMITS (e.g. 128000)
+        # to lift CustomProfile's 65536 local-Ollama floor.
         profile_max = profile.get_max_tokens(model)
 
         if ephemeral is not None and max_tokens_fn:
             api_kwargs.update(max_tokens_fn(ephemeral))
         elif user_max is not None and max_tokens_fn:
             api_kwargs.update(max_tokens_fn(user_max))
+        elif anthropic_max is not None and (not profile_max or anthropic_max > profile_max):
+            if max_tokens_fn and profile.name == "custom":
+                api_kwargs.update(max_tokens_fn(anthropic_max))
+            else:
+                api_kwargs["max_tokens"] = anthropic_max
         elif profile_max and max_tokens_fn:
             api_kwargs.update(max_tokens_fn(profile_max))
-        elif anthropic_max is not None:
-            api_kwargs["max_tokens"] = anthropic_max
 
         # Provider-specific api_kwargs extras (reasoning_effort, metadata, etc.)
         reasoning_config = _reasoning_config_for_model(model, params.get("reasoning_config"))
@@ -757,6 +788,20 @@ class ChatCompletionsTransport(ProviderTransport):
         """
         choice = response.choices[0]
         msg = choice.message
+        # Google thought-marked content must be split before final/interim
+        # consumers see the normalized response, including non-stream mode.
+        from agent.vertex_thinking import google_thought, split_vertex_message
+        _google_model = str(getattr(response, "model", "") or "").lower()
+        _already_structured_reasoning = bool(
+            getattr(msg, "reasoning_content", None) or getattr(msg, "reasoning", None)
+        )
+        if not _already_structured_reasoning and (
+            _google_model.startswith(("google/gemini", "gemini")) or google_thought(msg) is not None
+        ):
+            _body, _thought = split_vertex_message(msg)
+            if _thought:
+                msg.content = _body
+                msg.reasoning_content = _thought
         # Poolside returns integer finish_reason (e.g. 24) instead of string
         _fr = choice.finish_reason
         if isinstance(_fr, int):

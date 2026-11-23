@@ -397,3 +397,125 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     listed = jobs.list_jobs(include_disabled=True)
     assert listed[0]["latest_execution"]["id"] == record["id"]
     assert listed[0]["latest_execution"]["status"] == "running"
+
+
+def test_create_execution_failure_releases_running_guard_and_skips_finish(monkeypatch):
+    """T2-P0-6: create_execution() raising inside _submit_with_guard discards job_id."""
+    import cron.scheduler as scheduler
+
+    finished = []
+    submitted = []
+
+    class FakePool:
+        def submit(self, fn):
+            submitted.append(fn)
+            from concurrent.futures import Future
+            f = Future()
+            f.set_result(True)
+            return f
+
+    calls = [0]
+
+    def flaky_create(job_id, *, source):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return {"id": "exec-ok"}
+
+    monkeypatch.setattr(scheduler, "create_execution", flaky_create)
+    monkeypatch.setattr(
+        scheduler,
+        "finish_execution",
+        lambda execution_id, **kwargs: finished.append((execution_id, kwargs)),
+    )
+    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [{"id": "wedge-job"}])
+    monkeypatch.setattr(scheduler, "advance_next_runs", lambda _ids: 0)
+    monkeypatch.setattr(scheduler, "_get_parallel_pool", lambda _workers: FakePool())
+
+    try:
+        assert scheduler.tick(verbose=False, sync=False) == 0
+        assert finished == [], "finish_execution must not be called when create_execution failed"
+        assert "wedge-job" not in scheduler.get_running_job_ids()
+
+        # Subsequent tick dispatches cleanly instead of being wedged.
+        assert scheduler.tick(verbose=False, sync=False) == 1
+        assert len(submitted) == 1
+    finally:
+        scheduler._running_job_ids.discard("wedge-job")
+
+
+def test_dynamic_executions_file_resolution(monkeypatch, tmp_path):
+    """T2-P2-1: _get_executions_file honors use_cron_store, HERMES_HOME, and EXECUTIONS_FILE."""
+    import cron.executions as executions
+    import cron.jobs as jobs
+
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", executions._IMPORT_EXECUTIONS_FILE)
+
+    # 1) Dynamic HERMES_HOME env var
+    env_home = tmp_path / "env_home"
+    monkeypatch.setenv("HERMES_HOME", str(env_home))
+    assert executions._get_executions_file() == env_home.resolve() / "cron" / "executions.db"
+
+    # 2) ContextVar use_cron_store override wins over env and EXECUTIONS_FILE
+    store_home = tmp_path / "store_home"
+    with jobs.use_cron_store(store_home):
+        assert executions._get_executions_file() == store_home.resolve() / "cron" / "executions.db"
+
+    # 3) Explicit monkeypatch of EXECUTIONS_FILE still honored
+    explicit = tmp_path / "custom" / "executions.db"
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", explicit)
+    assert executions._get_executions_file() == explicit
+
+
+def test_schema_init_cache_skips_redundant_ddl_and_reinitializes_on_recreate(monkeypatch, tmp_path):
+    """T2-P0-6: schema DDL runs once per DB file and re-runs if recreated."""
+    executions = _point_ledger(monkeypatch, tmp_path)
+    init_calls = []
+    real_init = executions._initialize_schema
+
+    def spy_init(conn):
+        init_calls.append(True)
+        return real_init(conn)
+
+    monkeypatch.setattr(executions, "_initialize_schema", spy_init)
+
+    r1 = executions.create_execution("cache-job", source="builtin")
+    executions.mark_execution_running(r1["id"])
+    executions.finish_execution(r1["id"], success=True)
+    executions.list_executions(job_id="cache-job")
+    assert len(init_calls) == 1
+
+    # Verify per-connection settings (row_factory, busy_timeout, synchronous=FULL) still apply.
+    with executions._transaction() as conn:
+        assert conn.row_factory is sqlite3.Row
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
+
+    # Deleting and recreating the DB file invalidates the cache entry.
+    executions.EXECUTIONS_FILE.unlink()
+    executions.create_execution("cache-job-2", source="builtin")
+    assert len(init_calls) == 2
+
+
+def test_owner_is_live_handles_none_started_at_and_access_denied(monkeypatch):
+    """T2-P2-1: _owner_is_live fails safe when started_at is None or start time is AccessDenied."""
+    import cron.executions as executions
+    import gateway.status as status_mod
+
+    # Live sibling PID with started_at=None -> True (do not rewrite to 'unknown')
+    monkeypatch.setattr(status_mod, "_pid_exists", lambda pid: True)
+    assert executions._owner_is_live(999999, None) is True
+
+    # Live sibling PID with started_at set, but _process_start_time returns None (AccessDenied)
+    monkeypatch.setattr(executions, "_process_start_time", lambda pid: None)
+    assert executions._owner_is_live(999999, 123456) is True
+
+    # If process exited right before/during re-check, _pid_exists returns False -> False
+    calls = [0]
+
+    def exiting_pid_exists(pid):
+        calls[0] += 1
+        return calls[0] == 1
+
+    monkeypatch.setattr(status_mod, "_pid_exists", exiting_pid_exists)
+    assert executions._owner_is_live(999999, 123456) is False

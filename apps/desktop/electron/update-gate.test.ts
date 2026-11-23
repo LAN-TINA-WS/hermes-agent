@@ -142,3 +142,41 @@ test('returns timeout when the gate never opens', async () => {
 
   assert.equal(outcome, 'timeout')
 })
+
+test('uninstallInFlight closes the gate with uninstall-in-flight and unparks cleanly on rollback', async () => {
+  let uninstalling = true
+  let ticks = 0
+
+  assert.equal(
+    updateGateReason({
+      hasLiveMarker: () => false,
+      isUninstallInFlight: () => uninstalling,
+      isUpdateInFlight: () => false
+    }),
+    'uninstall-in-flight'
+  )
+
+  const outcome = await waitForUpdateClearance(
+    {
+      hasLiveMarker: () => false,
+      isUninstallInFlight: () => uninstalling,
+      isUpdateInFlight: () => false
+    },
+    {
+      onWaitTick: reason => {
+        ticks += 1
+        assert.equal(reason, 'uninstall-in-flight')
+
+        if (ticks >= 2) {
+          uninstalling = false
+        }
+      },
+      pollMs: 1,
+      sleep: async () => {},
+      timeoutMs: 10_000
+    }
+  )
+
+  assert.equal(outcome, 'finished')
+  assert.equal(ticks, 2)
+})

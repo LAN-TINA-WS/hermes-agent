@@ -45,6 +45,7 @@ import {
   type DropHint,
   isMainStripPane,
   isSessionStripPane,
+  moveTreePane,
   revealTreePane,
   SESSION_TILE_DRAG
 } from '@/components/pane-shell/tree/store'
@@ -103,7 +104,7 @@ function tileZoneHost(groupId: string): { chat: boolean; pane: string } | null {
 export function startSessionDrag(
   payload: SessionDragPayload,
   e: ReactPointerEvent<HTMLElement>,
-  opts?: { double?: DoubleTapContext; onTap?: () => void }
+  opts?: { double?: DoubleTapContext; onTap?: () => void; sourcePaneId?: string }
 ) {
   let zones: EngineZone[] = []
   let strips: StripSnapshot[] = []
@@ -113,8 +114,9 @@ export function startSessionDrag(
 
   // Commit intent, updated per resolved move (the machinery flushes the final
   // move before commit, so these always match the released-at position).
-  let split: { anchor: string; before?: null | string; pos: TileDock } | null = null
+  let split: { anchor: string; before?: null | string; groupId: string; pos: TileDock } | null = null
   let link: null | string = null
+  const dragPaneId = opts?.sourcePaneId ?? `session-tile:${payload.id}`
 
   // The drag SOURCE (sidebar row or tile tab). Captured synchronously — React
   // clears `currentTarget` after the pointerdown handler returns, but this runs
@@ -163,8 +165,8 @@ export function startSessionDrag(
       if (strip) {
         // Exclude the tile's OWN tab from the slots so re-dropping it in its
         // home strip reorders cleanly (a no-op for a sidebar-row drag).
-        const stack = slotBefore(strip.slots, x, `session-tile:${payload.id}`)
-        split = { anchor: host.pane, before: stack.before, pos: 'center' }
+        const stack = slotBefore(strip.slots, x, dragPaneId)
+        split = { anchor: host.pane, before: stack.before, groupId: zone.id, pos: 'center' }
         link = null
 
         return { kind: 'group', groupId: zone.id, groupIds: [zone.id], pos: 'center', stack }
@@ -181,10 +183,10 @@ export function startSessionDrag(
       } else if (pos === 'center') {
         // A preview/page zone has no composer to link to — its center stacks
         // the session as a tab, same as dropping on the strip's tail.
-        split = { anchor: host.pane, pos: 'center' }
+        split = { anchor: host.pane, groupId: zone.id, pos: 'center' }
         link = null
       } else {
-        split = { anchor: surface?.anchor ?? host.pane, pos }
+        split = { anchor: surface?.anchor ?? host.pane, groupId: zone.id, pos }
         link = null
       }
 
@@ -193,11 +195,16 @@ export function startSessionDrag(
 
     onCommit() {
       if (split) {
-        openSessionTile(payload.id, split.pos, split.anchor, split.before)
-        // A tile for this session may already exist (openSessionTile is
-        // idempotent — e.g. persisted from an earlier run): a drop must never
-        // feel dead, so front/unhide/un-dismiss it either way.
-        revealTreePane(`session-tile:${payload.id}`)
+        if (opts?.sourcePaneId) {
+          moveTreePane(opts.sourcePaneId, { before: split.before ?? null, groupId: split.groupId, pos: split.pos })
+          revealTreePane(opts.sourcePaneId)
+        } else {
+          openSessionTile(payload.id, split.pos, split.anchor, split.before)
+          // A tile for this session may already exist (openSessionTile is
+          // idempotent — e.g. persisted from an earlier run): a drop must never
+          // feel dead, so front/unhide/un-dismiss it either way.
+          revealTreePane(`session-tile:${payload.id}`)
+        }
       } else if (link) {
         // The "link to chat" drop: an @session chip in that surface's composer.
         requestComposerInsertRefs([sessionInlineRef(payload)], { target: link })

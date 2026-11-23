@@ -445,3 +445,14 @@ export function resetSessionBackground(sid: string) {
   dismissedBySession.set(sid, dismissed)
   writeBackground(sid, [])
 }
+
+/** Full session-eviction/delete cleanup: stops live processes, clears rows,
+ *  and drops the dismissed-id set so evicted sessions leave no map entries. */
+export function clearSessionBackground(sid: string) {
+  if (!sid) {
+    return
+  }
+
+  resetSessionBackground(sid)
+  dismissedBySession.delete(sid)
+}

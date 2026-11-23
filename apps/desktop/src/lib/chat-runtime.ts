@@ -34,10 +34,14 @@ const EMPTY_THINKING_PLACEHOLDER_RE =
 
 export function createClientSessionState(
   storedSessionId: string | null = null,
-  messages: ChatMessage[] = []
+  messages: ChatMessage[] = [],
+  profile?: string
 ): ClientSessionState {
+  const normalizedProfile = (profile ?? '').trim() || undefined
+
   return {
     storedSessionId,
+    ...(normalizedProfile ? { profile: normalizedProfile } : {}),
     messages,
     branch: '',
     cwd: '',

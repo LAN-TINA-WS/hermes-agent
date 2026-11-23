@@ -68,7 +68,7 @@ const SYSTEM_PANEL_ROUTE = '/command-center?section=system'
 
 const $readiness = atom<null | RuntimeReadinessResult>(null)
 
-function startReadinessPoll() {
+function startReadinessPoll(): () => void {
   let timer: null | number = null
 
   const stop = () => {
@@ -99,7 +99,12 @@ function startReadinessPoll() {
   }
 
   sync(host.state.gateway.get())
-  host.state.gateway.listen(sync)
+  const unlisten = host.state.gateway.listen(sync)
+
+  return () => {
+    unlisten()
+    stop()
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -350,8 +355,9 @@ function PillLabel() {
 const plugin: HermesPlugin = {
   id: 'gateway-pill',
   name: 'Gateway Pill',
+  defaultEnabled: false,
   register(ctx) {
-    startReadinessPoll()
+    ctx.onDispose(startReadinessPoll())
 
     // Declarative menu item — the app's own trigger/popover chrome renders it
     // (portal, w-72, side=top), the plugin supplies live innards + the panel.

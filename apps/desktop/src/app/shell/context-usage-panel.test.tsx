@@ -90,4 +90,64 @@ describe('ContextUsagePanel', () => {
 
     await waitFor(() => expect(secondGateway).toHaveBeenCalledTimes(1))
   })
+
+  it('always shows cache hit rate and last-turn TPS telemetry (pending, live hit, and explicit 0% miss)', async () => {
+    const requestGateway = vi.fn().mockResolvedValue(breakdown)
+
+    const { container, rerender } = render(
+      <ContextUsagePanel currentUsage={initialUsage} requestGateway={requestGateway} sessionId="runtime-1" />
+    )
+
+    await waitFor(() => expect(requestGateway).toHaveBeenCalledTimes(1))
+
+    // Cold-resumed / before first live turn: telemetry footer still renders with pending hint.
+    const telemetry = container.querySelector('[data-slot="context-usage-telemetry"]')
+    expect(telemetry).not.toBeNull()
+    expect(telemetry?.textContent).toContain('Prompt cache')
+    expect(telemetry?.textContent).toContain('Last turn TPS')
+    expect(telemetry?.textContent).toContain('After next turn')
+
+    // After a live turn with cache hit + TPS.
+    rerender(
+      <ContextUsagePanel
+        currentUsage={{
+          ...initialUsage,
+          cache_hit_percent: 94,
+          last_cache_read: 410_000,
+          last_latency_s: 24.9,
+          last_output_tokens: 1_200,
+          last_prompt_tokens: 436_000,
+          last_tps: 48.2
+        }}
+        requestGateway={requestGateway}
+        sessionId="runtime-1"
+      />
+    )
+    expect(telemetry?.textContent).toContain('94% (410k / 436k)')
+    expect(telemetry?.textContent).toContain('48.2 tok/s (1.2k / 24.9s)')
+
+    // Explicit 0% cache miss stays visible instead of vanishing, and Vertex region
+    // is kept out of the popover (switched via Ctrl+K instead).
+    rerender(
+      <ContextUsagePanel
+        currentUsage={{
+          ...initialUsage,
+          cache_hit_percent: 0,
+          last_cache_read: 0,
+          last_latency_s: 10,
+          last_output_tokens: 500,
+          last_prompt_tokens: 200_000,
+          last_tps: 50,
+          vertex_region: 'us',
+          vertex_region_failover: false
+        }}
+        requestGateway={requestGateway}
+        sessionId="runtime-1"
+      />
+    )
+    expect(telemetry?.textContent).toContain('0% (0 / 200k)')
+    expect(telemetry?.textContent).toContain('50.0 tok/s (500 / 10.0s)')
+    expect(telemetry?.textContent).not.toContain('Vertex region')
+    expect(telemetry?.textContent).not.toContain('us (pinned)')
+  })
 })

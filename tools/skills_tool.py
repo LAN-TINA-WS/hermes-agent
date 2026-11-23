@@ -70,6 +70,7 @@ import json
 import logging
 import time
 import threading
+from contextvars import ContextVar, Token
 
 from hermes_constants import get_hermes_home, display_hermes_home
 import os
@@ -98,7 +99,8 @@ logger = logging.getLogger(__name__)
 #   - a short TTL bounds staleness from in-place SKILL.md edits, which
 #     bump only the file's mtime, invisible to any directory signature.
 # skip_disabled True/False are cached separately.
-_SKILLS_CACHE: dict = {}          # {cache_key: (signature, timestamp, skills_list)}
+_SKILLS_CACHE: dict = {}          # {(base_key, skills_dir): (signature, timestamp, skills_list)}
+_SKILLS_CACHE_LOCK = threading.Lock()
 _SKILLS_CACHE_TTL_SECONDS = 30.0
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
 _SKILLS_CACHE_KEY_FILTERED = "filtered"
@@ -145,7 +147,7 @@ SKILLS_DIR = HERMES_HOME / "skills"
 _SKILLS_DIR_AT_IMPORT = SKILLS_DIR
 
 
-def _skills_dir() -> Path:
+def get_skills_dir() -> Path:
     """Return the active profile's skills directory at call time.
 
     Some long-lived runtimes import this module before the active profile has
@@ -157,6 +159,10 @@ def _skills_dir() -> Path:
     if configured != _SKILLS_DIR_AT_IMPORT:
         return configured
     return get_hermes_home() / "skills"
+
+
+def _skills_dir() -> Path:
+    return get_skills_dir()
 
 
 # Anthropic-recommended limits for progressive disclosure efficiency
@@ -174,7 +180,9 @@ _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _REMOTE_ENV_BACKENDS = frozenset(
     {"docker", "singularity", "modal", "ssh", "daytona", "vercel_sandbox"}
 )
-_secret_capture_callback = None
+_secret_capture_callback_var: ContextVar[Any] = ContextVar(
+    "_secret_capture_callback", default=None
+)
 
 
 def _skill_lookup_path_error(name: str) -> Optional[str]:
@@ -242,9 +250,29 @@ _INJECTION_PATTERNS: list = [
 ]
 
 
-def set_secret_capture_callback(callback) -> None:
-    global _secret_capture_callback
-    _secret_capture_callback = callback
+def get_secret_capture_callback():
+    """Return the active secret-capture callback for the current context."""
+    if "_secret_capture_callback" in globals():
+        return globals()["_secret_capture_callback"]
+    return _secret_capture_callback_var.get()
+
+
+def set_secret_capture_callback(callback) -> Token:
+    """Bind the secret-capture callback in the current contextvars.Context."""
+    globals().pop("_secret_capture_callback", None)
+    return _secret_capture_callback_var.set(callback)
+
+
+def reset_secret_capture_callback(token: Token) -> None:
+    """Restore the secret-capture callback from a previous ContextVar token."""
+    globals().pop("_secret_capture_callback", None)
+    _secret_capture_callback_var.reset(token)
+
+
+def __getattr__(name: str):
+    if name == "_secret_capture_callback":
+        return get_secret_capture_callback()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def skill_matches_platform(frontmatter: Dict[str, Any]) -> bool:
@@ -428,7 +456,8 @@ def _capture_required_environment_variables(
             "gateway_setup_hint": _gateway_setup_hint(),
         }
 
-    if _secret_capture_callback is None:
+    secret_cb = get_secret_capture_callback()
+    if secret_cb is None:
         return {
             "missing_names": missing_names,
             "setup_skipped": False,
@@ -446,7 +475,7 @@ def _capture_required_environment_variables(
             metadata["required_for"] = entry["required_for"]
 
         try:
-            callback_result = _secret_capture_callback(
+            callback_result = secret_cb(
                 entry["name"],
                 entry["prompt"],
                 metadata,
@@ -684,7 +713,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     """
     from agent.skill_utils import get_external_skills_dirs, iter_skill_index_files
 
-    cache_key = _SKILLS_CACHE_KEY_DISABLED if skip_disabled else _SKILLS_CACHE_KEY_FILTERED
+    base_key = _SKILLS_CACHE_KEY_DISABLED if skip_disabled else _SKILLS_CACHE_KEY_FILTERED
 
     # Load disabled set once (not per-skill). Part of the cache signature:
     # disabling a skill is a config change with no filesystem mtime bump.
@@ -699,10 +728,12 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
         dirs_to_scan.append(active_skills_dir)
     dirs_to_scan.extend(get_external_skills_dirs())
 
+    cache_key = (base_key, str(active_skills_dir))
     signature = _skills_scan_signature(dirs_to_scan, disabled)
     now = time.monotonic()
 
-    cached = _SKILLS_CACHE.get(cache_key)
+    with _SKILLS_CACHE_LOCK:
+        cached = _SKILLS_CACHE.get(cache_key)
     if (
         cached is not None
         and cached[0] == signature
@@ -774,7 +805,8 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     # (a write racing the scan changes the signature, so the next call
     # re-scans rather than serving the torn result past the TTL). Same
     # shallow-copy contract as the hit path — the caller may mutate.
-    _SKILLS_CACHE[cache_key] = (signature, now, skills)
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 
 

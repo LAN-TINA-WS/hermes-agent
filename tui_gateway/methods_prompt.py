@@ -328,7 +328,8 @@ def _(rid, params: dict) -> dict:
     run_thread = threading.Thread(target=run_after_agent_ready, daemon=True)
     # Keep a handle so session.interrupt can tell a live turn from a stuck
     # `running` flag (a turn that died without clearing it) and recover the latter.
-    session["_run_thread"] = run_thread
+    with session["history_lock"]:
+        session["_run_thread"] = run_thread
     run_thread.start()
     return _ok(rid, {"status": "streaming"})
 
@@ -882,7 +883,7 @@ def _(rid, params: dict) -> dict:
     # from _pending) while the card is still visible — common when a WebSocket
     # reconnect during the wait drops tool.complete. A late answer must resolve
     # gracefully instead of hitting the raw 4009 "no pending answer request".
-    return _respond(rid, params, "answer", allow_expired=True)
+    return _respond(rid, params, "answer", allow_expired=True, method="clarify.respond")
 
 
 @method("terminal.read.respond")
@@ -891,7 +892,9 @@ def _(rid, params: dict) -> dict:
     # allow_expired=True: the read_terminal tool's _block() uses a short 30s
     # timeout, so a slow renderer losing the race is the common case — a late
     # response must not error after the tool already returned empty.
-    return _respond(rid, params, "text", allow_expired=True)
+    return _respond(
+        rid, params, "text", allow_expired=True, method="terminal.read.respond"
+    )
 
 
 @method("preview.read.respond")
@@ -899,37 +902,52 @@ def _(rid, params: dict) -> dict:
     # `text` is a JSON string of the active preview tab's serialized contents.
     # allow_expired=True for the same reason as terminal.read: the tool's
     # bounded wait can expire while a slow page extraction is still running.
-    return _respond(rid, params, "text", allow_expired=True)
+    return _respond(
+        rid, params, "text", allow_expired=True, method="preview.read.respond"
+    )
 
 
 @method("sudo.respond")
 def _(rid, params: dict) -> dict:
-    return _respond(rid, params, "password", allow_expired=True)
+    return _respond(
+        rid, params, "password", allow_expired=True, method="sudo.respond"
+    )
 
 
 @method("secret.respond")
 def _(rid, params: dict) -> dict:
-    return _respond(rid, params, "value", allow_expired=True)
+    return _respond(
+        rid, params, "value", allow_expired=True, method="secret.respond"
+    )
 
 
 @method("approval.respond")
 def _(rid, params: dict) -> dict:
-    session, err = _sess(params, rid)
+    # _sess_nowait: an approval can only be pending on a session that already
+    # exists; _sess() would block up to 30s (and, under turn isolation, build an
+    # agent in the PARENT process) just to resolve a prompt.
+    session, err = _sess_nowait(params, rid)
     if err:
         return err
     try:
         from tools.approval import resolve_gateway_approval
 
-        return _ok(
-            rid,
-            {
-                "resolved": resolve_gateway_approval(
-                    session["session_key"],
-                    params.get("choice", "deny"),
-                    resolve_all=params.get("all", False),
-                )
-            },
+        resolved = resolve_gateway_approval(
+            session["session_key"],
+            params.get("choice", "deny"),
+            resolve_all=params.get("all", False),
         )
+        forwarded = False
+        if not resolved:
+            # Turn isolation: the approval is blocked inside the compute-host
+            # child's own tools.approval queue, not this process's.
+            forwarded = _forward_respond_to_compute_host(
+                "approval.respond", params
+            )
+        out = {"resolved": resolved}
+        if forwarded:
+            out["forwarded"] = True
+        return _ok(rid, out)
     except Exception as e:
         return _err(rid, 5004, str(e))
 

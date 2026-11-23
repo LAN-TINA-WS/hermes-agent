@@ -31,7 +31,7 @@ try:
     import msvcrt
 except ImportError:  # pragma: no cover - non-Windows
     msvcrt = None
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from hermes_constants import get_hermes_home
 from typing import Optional, Dict, List, Any, Set, Tuple, Union
@@ -348,6 +348,12 @@ def _jobs_lock():
                 # in-process-only protection (still held via _jobs_file_lock).
                 logger.warning("jobs.json cross-process lock unavailable (%s); "
                                "proceeding with in-process lock only", e)
+                if lock_fd is not None:
+                    try:
+                        lock_fd.close()
+                    except OSError:
+                        pass
+                    lock_fd = None
             try:
                 yield
             finally:
@@ -356,6 +362,7 @@ def _jobs_lock():
                         if fcntl is not None:
                             fcntl.flock(lock_fd, fcntl.LOCK_UN)
                         elif msvcrt is not None:
+                            lock_fd.seek(0)
                             getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_UNLCK"), 1)
                     except (OSError, IOError):
                         pass
@@ -643,7 +650,7 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
     # Duration like "30m", "2h", "1d" → one-shot from now
     try:
         minutes = parse_duration(schedule)
-        run_at = _hermes_now() + timedelta(minutes=minutes)
+        run_at = _add_elapsed(_hermes_now(), timedelta(minutes=minutes))
         return {
             "kind": "once",
             "run_at": run_at.isoformat(),
@@ -678,6 +685,19 @@ def _ensure_aware(dt: datetime) -> datetime:
         local_tz = datetime.now().astimezone().tzinfo
         return dt.replace(tzinfo=local_tz).astimezone(target_tz)
     return dt.astimezone(target_tz)
+
+
+def _add_elapsed(dt: datetime, delta: timedelta) -> datetime:
+    """Add an elapsed duration in UTC, then convert back to *dt*'s timezone.
+
+    Python ``ZoneInfo`` arithmetic adds wall-clock deltas rather than elapsed
+    instants across DST transitions (producing nonexistent times on spring-forward
+    or 2x durations on fall-back). Stepping through UTC guarantees exact elapsed
+    intervals.
+    """
+    aware = _ensure_aware(dt)
+    target_tz = aware.tzinfo
+    return (aware.astimezone(timezone.utc) + delta).astimezone(target_tz)
 
 
 def _timezone_offset_mismatch(stored: datetime, current: datetime) -> bool:
@@ -790,15 +810,16 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
         minutes = schedule.get("minutes")
         if minutes is None:
             return None
+        delta = timedelta(minutes=minutes)
         if last_run_at:
             try:
                 last = _ensure_aware(datetime.fromisoformat(last_run_at))
-                next_run = last + timedelta(minutes=minutes)
+                next_run = _add_elapsed(last, delta)
             except Exception:
-                next_run = now + timedelta(minutes=minutes)
+                next_run = _add_elapsed(now, delta)
         else:
             # First run is now + interval
-            next_run = now + timedelta(minutes=minutes)
+            next_run = _add_elapsed(now, delta)
         return next_run.isoformat()
 
     elif kind == "cron":
@@ -1919,7 +1940,7 @@ def claim_dispatch(job_id: str) -> bool:
 
 
 def heartbeat_run_claim(job_id: str, *, expected_owner: str) -> bool:
-    """Refresh a one-shot's ``run_claim`` timestamp while its run is alive.
+    """Refresh a job's ``run_claim`` timestamp while its run is alive.
 
     Called periodically from the scheduler's run monitor (#62002) so a
     legitimately long run keeps its claim fresh: an expired claim then really
@@ -1931,7 +1952,7 @@ def heartbeat_run_claim(job_id: str, *, expected_owner: str) -> bool:
     compare-and-refresh prevents a stale runner that resumes after a long sleep
     from extending a claim another scheduler process has since taken over.
 
-    Returns True if this owner's one-shot claim was refreshed; False when the
+    Returns True if this owner's claim was refreshed; False when the
     job, claim, or ownership no longer matches.
     """
     with _jobs_lock():
@@ -1939,7 +1960,7 @@ def heartbeat_run_claim(job_id: str, *, expected_owner: str) -> bool:
         for job in jobs:
             if job.get("id") != job_id:
                 continue
-            if job.get("schedule", {}).get("kind") != "once":
+            if job.get("schedule", {}).get("kind") not in {"once", "cron", "interval"}:
                 return False
             claim = job.get("run_claim")
             if not isinstance(claim, dict) or claim.get("by") != expected_owner:
@@ -1948,6 +1969,75 @@ def heartbeat_run_claim(job_id: str, *, expected_owner: str) -> bool:
             save_jobs(jobs)
             return True
     return False
+
+
+def release_run_claims(job_ids, *, expected_owner: Optional[str] = None) -> int:
+    """Clear ``run_claim`` for *job_ids* when dispatch is aborted before execution.
+
+    When *expected_owner* is provided, only clears claims whose ``by`` field
+    matches *expected_owner* so a slow/aborted tick never wipes a claim
+    acquired by another process or a subsequent run.
+    """
+    ids = set(job_ids)
+    if not ids:
+        return 0
+    with _jobs_lock():
+        jobs = load_jobs()
+        released = 0
+        for job in jobs:
+            if job.get("id") not in ids:
+                continue
+            claim = job.get("run_claim")
+            if claim is None:
+                continue
+            if expected_owner is not None:
+                if not isinstance(claim, dict) or claim.get("by") != expected_owner:
+                    continue
+            job["run_claim"] = None
+            released += 1
+        if released:
+            save_jobs(jobs)
+        return released
+
+
+def rollback_dispatches(
+    previous_next_runs: Dict[str, Optional[str]],
+    *,
+    expected_owner: Optional[str] = None,
+) -> int:
+    """Restore pre-dispatch ``next_run_at`` and release ``run_claim`` on abort.
+
+    Called by ``tick()`` when dispatch fails (interpreter shutdown,
+    ``create_execution()`` failure, or ``pool.submit()`` failure) after
+    ``get_due_jobs()`` / ``advance_next_runs()`` already mutated the store.
+
+    When *expected_owner* is given, only jobs whose current ``run_claim`` is
+    still owned by *expected_owner* are rolled back.
+    """
+    if not previous_next_runs:
+        return 0
+    with _jobs_lock():
+        jobs = load_jobs()
+        rolled_back = 0
+        for job in jobs:
+            job_id = job.get("id")
+            if job_id not in previous_next_runs:
+                continue
+            claim = job.get("run_claim")
+            if expected_owner is not None:
+                if not isinstance(claim, dict) or claim.get("by") != expected_owner:
+                    continue
+            prev_next = previous_next_runs[job_id]
+            if prev_next is None:
+                job.pop("next_run_at", None)
+            else:
+                job["next_run_at"] = prev_next
+            if claim is not None:
+                job["run_claim"] = None
+            rolled_back += 1
+        if rolled_back:
+            save_jobs(jobs)
+        return rolled_back
 
 
 def advance_next_runs(job_ids) -> int:
@@ -2292,14 +2382,14 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                 continue
 
             # Cross-process running-claim guard (#59229): if another scheduler
-            # process already claimed this one-shot and its run is still in flight
+            # process already claimed this job and its run is still in flight
             # (claim younger than the TTL), skip it — do NOT re-dispatch. The
             # claim is stamped just before we return the job as due (below) and
             # cleared by mark_job_run() on completion. A claim older than the TTL
             # is treated as stale (the claiming tick died mid-run) and allowed
             # through so the job is recovered rather than wedged forever.
             existing_claim = job.get("run_claim")
-            if existing_claim and job.get("schedule", {}).get("kind") == "once":
+            if existing_claim and job.get("schedule", {}).get("kind") in {"once", "cron", "interval"}:
                 try:
                     claimed_at = _ensure_aware(
                         datetime.fromisoformat(existing_claim["at"])
@@ -2482,23 +2572,16 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             _write_wedged_oneshot_diagnostic(job)
                             continue
 
-                # Durably claim a one-shot for the DURATION of its run before
+                # Durably claim the job for the DURATION of its run before
                 # returning it as due, so a second scheduler process (gateway +
                 # desktop both run in-process 60s tickers on one HERMES_HOME)
                 # cannot re-dispatch it while the first run is still in flight
-                # (#59229). A plain one-shot's due-state is not resolved until
-                # mark_job_run() completes it minutes later, so advancing
-                # next_run_at by a fixed window is not enough — a job that outlives
-                # one tick (e.g. a 2.5-min research prompt) would simply re-fire on
-                # the next tick after the window. Instead we stamp a run_claim under
-                # the same lock get_due_jobs already holds; the other process reads
-                # a fresh claim on its next tick and skips (handled at the top of
-                # this loop). mark_job_run() clears the claim on completion. The TTL
+                # (#59229). mark_job_run() clears the claim on completion. The TTL
                 # is only a safety valve: a claiming tick that DIES mid-run leaves a
                 # stale claim that expires after the resolved run-claim TTL
                 # (_oneshot_run_claim_ttl_seconds, derived from HERMES_CRON_TIMEOUT),
                 # so the job is re-dispatched rather than wedged forever.
-                if kind == "once":
+                if kind in {"once", "cron", "interval"}:
                     claim = {"at": now.isoformat(), "by": _machine_id()}
                     job["run_claim"] = claim
                     for rj in raw_jobs:

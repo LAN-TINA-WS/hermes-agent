@@ -348,6 +348,13 @@ class PluginContext:
         # Lazy-built host-owned LLM facade — see ctx.llm property below.
         self._llm: Any = None
         self._subagent_lifecycle: Any = None
+        self._staged_external: Optional[List[Callable[[], None]]] = None
+
+    def _commit_or_stage(self, fn: Callable[[], None]) -> None:
+        if self._staged_external is not None:
+            self._staged_external.append(fn)
+        else:
+            fn()
 
     # -- host-owned LLM access ----------------------------------------------
 
@@ -686,11 +693,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        register_provider(provider)
-        logger.info(
-            "Plugin '%s' registered image_gen provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            register_provider(provider)
+            logger.info(
+                "Plugin '%s' registered image_gen provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- dashboard auth provider registration --------------------------------
 
@@ -718,19 +729,23 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        try:
-            register_provider(provider)
-        except (TypeError, ValueError) as e:
-            logger.warning(
-                "Plugin '%s' failed to register dashboard-auth provider "
-                "%r: %s",
-                self.manifest.name, getattr(provider, "name", "?"), e,
+
+        def _commit() -> None:
+            try:
+                register_provider(provider)
+            except (TypeError, ValueError) as e:
+                logger.warning(
+                    "Plugin '%s' failed to register dashboard-auth provider "
+                    "%r: %s",
+                    self.manifest.name, getattr(provider, "name", "?"), e,
+                )
+                return
+            logger.info(
+                "Plugin '%s' registered dashboard-auth provider: %s (%s)",
+                self.manifest.name, provider.name, provider.display_name,
             )
-            return
-        logger.info(
-            "Plugin '%s' registered dashboard-auth provider: %s (%s)",
-            self.manifest.name, provider.name, provider.display_name,
-        )
+
+        self._commit_or_stage(_commit)
 
     # -- video gen provider registration -------------------------------------
 
@@ -753,11 +768,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        _register_video_provider(provider)
-        logger.info(
-            "Plugin '%s' registered video_gen provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            _register_video_provider(provider)
+            logger.info(
+                "Plugin '%s' registered video_gen provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- web search/extract provider registration ----------------------------
 
@@ -781,11 +800,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        _register_web_provider(provider)
-        logger.info(
-            "Plugin '%s' registered web provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            _register_web_provider(provider)
+            logger.info(
+                "Plugin '%s' registered web provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- browser provider registration ---------------------------------------
 
@@ -813,11 +836,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        _register_browser_provider(provider)
-        logger.info(
-            "Plugin '%s' registered browser provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            _register_browser_provider(provider)
+            logger.info(
+                "Plugin '%s' registered browser provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- secret source registration -------------------------------------------
 
@@ -860,11 +887,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        if register_source(source):
-            logger.info(
-                "Plugin '%s' registered secret source: %s",
-                self.manifest.name, source.name,
-            )
+
+        def _commit() -> None:
+            if register_source(source):
+                logger.info(
+                    "Plugin '%s' registered secret source: %s",
+                    self.manifest.name, source.name,
+                )
+
+        self._commit_or_stage(_commit)
 
     # -- TTS provider registration -------------------------------------------
 
@@ -898,11 +929,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        _register_tts_provider(provider)
-        logger.info(
-            "Plugin '%s' registered TTS provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            _register_tts_provider(provider)
+            logger.info(
+                "Plugin '%s' registered TTS provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- transcription (STT) provider registration ---------------------------
 
@@ -942,11 +977,15 @@ class PluginContext:
                 self.manifest.name,
             )
             return
-        _register_stt_provider(provider)
-        logger.info(
-            "Plugin '%s' registered transcription provider: %s",
-            self.manifest.name, provider.name,
-        )
+
+        def _commit() -> None:
+            _register_stt_provider(provider)
+            logger.info(
+                "Plugin '%s' registered transcription provider: %s",
+                self.manifest.name, provider.name,
+            )
+
+        self._commit_or_stage(_commit)
 
     # -- platform adapter registration ---------------------------------------
 
@@ -1797,6 +1836,28 @@ class PluginManager:
                 logger.warning("Plugin '%s' has no register() function", manifest.name)
             else:
                 ctx = PluginContext(manifest, self)
+                ctx._staged_external = []
+                # Snapshot manager + global registries so a failing register(ctx)
+                # leaves zero partial hooks, middleware, tools, commands, skills,
+                # platforms, or external providers behind.
+                _hooks_snap = {k: list(v) for k, v in self._hooks.items()}
+                _mw_snap = {k: list(v) for k, v in self._middleware.items()}
+                _tool_names_snap = set(self._plugin_tool_names)
+                _platform_names_snap = set(self._plugin_platform_names)
+                _cli_cmds_snap = dict(self._cli_commands)
+                _plugin_cmds_snap = dict(self._plugin_commands)
+                _ctx_engine_snap = self._context_engine
+                _skills_snap = dict(self._plugin_skills)
+                _aux_tasks_snap = dict(self._aux_tasks)
+                _slack_handlers_snap = list(self._slack_action_handlers)
+                with _registry._lock:
+                    _reg_tools_snap = dict(_registry._tools)
+                    _reg_checks_snap = dict(_registry._toolset_checks)
+                    _reg_gen_snap = _registry._generation
+                from gateway.platform_registry import platform_registry as _plat_reg
+                _plat_entries_snap = dict(_plat_reg._entries)
+                _plat_deferred_snap = dict(_plat_reg._deferred)
+
                 # Snapshot registry state BEFORE register() so each registry's
                 # attribution counts only what THIS plugin actually added.
                 # The previous approach diffed names against all already-loaded
@@ -1811,7 +1872,39 @@ class PluginManager:
                 _mw_counts_before = {
                     kind: len(cbs) for kind, cbs in self._middleware.items()
                 }
-                register_fn(ctx)
+                try:
+                    register_fn(ctx)
+                    for _commit in ctx._staged_external:
+                        _commit()
+                except Exception:
+                    self._hooks = _hooks_snap
+                    self._middleware = _mw_snap
+                    self._plugin_tool_names = _tool_names_snap
+                    self._plugin_platform_names = _platform_names_snap
+                    self._cli_commands = _cli_cmds_snap
+                    self._plugin_commands = _plugin_cmds_snap
+                    self._context_engine = _ctx_engine_snap
+                    self._plugin_skills = _skills_snap
+                    self._aux_tasks = _aux_tasks_snap
+                    self._slack_action_handlers = _slack_handlers_snap
+                    with _registry._lock:
+                        _registry._tools.clear()
+                        _registry._tools.update(_reg_tools_snap)
+                        _registry._toolset_checks.clear()
+                        _registry._toolset_checks.update(_reg_checks_snap)
+                        _registry._generation = _reg_gen_snap + 1
+                    _plat_reg._entries.clear()
+                    _plat_reg._entries.update(_plat_entries_snap)
+                    _plat_reg._deferred.clear()
+                    _plat_reg._deferred.update(_plat_deferred_snap)
+                    ctx._staged_external.clear()
+                    if manifest.source in {"user", "project", "bundled"}:
+                        _mod_prefix = f"{_NS_PARENT}.{_slug}."
+                        for _k in list(sys.modules):
+                            if _k == f"{_NS_PARENT}.{_slug}" or _k.startswith(_mod_prefix):
+                                sys.modules.pop(_k, None)
+                        loaded.module = None
+                    raise
                 loaded.tools_registered = [
                     t for t in self._plugin_tool_names
                     if t not in _tools_before
@@ -1882,11 +1975,23 @@ class PluginManager:
         if spec is None or spec.loader is None:
             raise ImportError(f"Cannot create module spec for {init_file}")
 
+        sub_prefix = f"{module_name}."
+        pre_existing = {
+            k for k in sys.modules
+            if k == module_name or k.startswith(sub_prefix)
+        }
         module = importlib.util.module_from_spec(spec)
         module.__package__ = module_name
         module.__path__ = [str(plugin_dir)]  # type: ignore[attr-defined]
         sys.modules[module_name] = module
-        spec.loader.exec_module(module)
+        try:
+            spec.loader.exec_module(module)
+        except BaseException:
+            for k in list(sys.modules):
+                if (k == module_name or k.startswith(sub_prefix)) and k not in pre_existing:
+                    sys.modules.pop(k, None)
+            sys.modules.pop(module_name, None)
+            raise
         return module
 
     def _load_entrypoint_module(self, manifest: PluginManifest) -> types.ModuleType:

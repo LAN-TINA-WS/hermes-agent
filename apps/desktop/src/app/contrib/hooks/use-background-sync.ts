@@ -4,7 +4,7 @@ import { useEffect } from 'react'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $changeEventsAvailable, $cronChangeTick, $sessionsChangeTick } from '@/store/live-sync'
 import { $onBattery, batteryPollInterval } from '@/store/power'
-import { refreshActiveProfile } from '@/store/profile'
+import { normalizeProfileKey, refreshActiveProfile } from '@/store/profile'
 import { $activeSessionId, $currentCwd, setCurrentCwd } from '@/store/session'
 import {
   $sessionStates,
@@ -12,6 +12,7 @@ import {
   SESSION_WATCHDOG_TIMEOUT_MS,
   setSessionStalled
 } from '@/store/session-states'
+import { setSessionWaitStatus } from '@/store/wait-status'
 
 import type { GatewayRequester } from '../types'
 
@@ -76,6 +77,7 @@ export function rehydrateLiveSessionStatuses(
   nowMs = Date.now(),
   profileKey = 'default'
 ): void {
+  const normalizedProfile = normalizeProfileKey(profileKey)
   const seen = new Set<string>()
 
   for (const session of response.sessions ?? []) {
@@ -92,6 +94,10 @@ export function rehydrateLiveSessionStatuses(
 
     const existing = $sessionStates.get()[runtimeSessionId]
 
+    const hasStaleIdleTurn =
+      !working &&
+      Boolean(existing && (existing.awaitingResponse || existing.streamId !== null || existing.turnStartedAt !== null))
+
     // Avoid re-arming the watchdog on every poll. Publish only when the
     // authoritative live snapshot differs from the renderer mirror; normal
     // gateway events continue to own subsequent transitions.
@@ -99,18 +105,29 @@ export function rehydrateLiveSessionStatuses(
       !existing ||
       existing.storedSessionId !== storedSessionId ||
       existing.busy !== working ||
-      existing.needsInput !== needsInput
+      existing.needsInput !== needsInput ||
+      existing.profile !== normalizedProfile ||
+      hasStaleIdleTurn
     ) {
       publishSessionState(runtimeSessionId, {
-        ...(existing ?? createClientSessionState(storedSessionId)),
+        ...(existing ?? createClientSessionState(storedSessionId, [], normalizedProfile)),
         busy: working,
         needsInput,
-        storedSessionId
+        profile: normalizedProfile,
+        storedSessionId,
+        ...(!working
+          ? {
+              awaitingResponse: false,
+              streamId: null,
+              turnStartedAt: null
+            }
+          : {})
       })
     }
 
     if (!working) {
       setSessionStalled(storedSessionId, false)
+      setSessionWaitStatus(runtimeSessionId, null)
 
       continue
     }
@@ -151,6 +168,7 @@ export function rehydrateLiveSessionStatuses(
           streamId: null,
           turnStartedAt: null
         })
+        setSessionWaitStatus(runtimeSessionId, null)
       }
     }
   }
@@ -230,7 +248,6 @@ export function useBackgroundSync({
 }: BackgroundSyncParams): void {
   const changeEventsAvailable = useStore($changeEventsAvailable)
   const cronChangeTick = useStore($cronChangeTick)
-  const sessionsChangeTick = useStore($sessionsChangeTick)
 
   useEffect(() => {
     if (gatewayState !== 'open') {
@@ -270,20 +287,26 @@ export function useBackgroundSync({
 
     let cancelled = false
     let inFlight = false
+    let pending = false
 
     const refreshLiveStatuses = async () => {
       if (inFlight) {
+        pending = true
+
         return
       }
 
       inFlight = true
 
       try {
-        const response = await requestGateway<LiveSessionStatusResponse>('session.active_list', {})
+        do {
+          pending = false
+          const response = await requestGateway<LiveSessionStatusResponse>('session.active_list', {})
 
-        if (!cancelled) {
-          rehydrateLiveSessionStatuses(response, Date.now(), activeGatewayProfile)
-        }
+          if (!cancelled) {
+            rehydrateLiveSessionStatuses(response, Date.now(), activeGatewayProfile)
+          }
+        } while (!cancelled && pending)
       } catch {
         // Older gateways may not expose session.active_list. Live stream events
         // still work as before; leave the current sidebar state untouched.
@@ -297,15 +320,16 @@ export function useBackgroundSync({
       () => void refreshLiveStatuses()
     )
 
+    const unsubscribeTick = $sessionsChangeTick.listen(() => void refreshLiveStatuses())
+
     void refreshLiveStatuses()
 
     return () => {
       cancelled = true
+      unsubscribeTick()
       dispose()
     }
-    // sessionsChangeTick: each sessions.changed broadcast re-seeds immediately
-    // via the effect re-run (already coalesced to 2s server-side).
-  }, [activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway, sessionsChangeTick])
+  }, [activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway])
 
   // sessions.changed also means the *stored* list may have new rows (a cron
   // run's session, an inbound messaging turn creating a thread). The full list
@@ -367,8 +391,8 @@ export function useBackgroundSync({
   }, [changeEventsAvailable, cronChangeTick, gatewayState, refreshCronJobs])
 
   // Only the open messaging transcript needs its own cadence — local chats are
-  // live over the websocket already. sessions.changed re-pulls it via the tick
-  // dep; the visible poll is the backstop.
+  // live over the websocket already. sessions.changed re-pulls it via an
+  // independent atom listener; the visible poll is the backstop.
   useEffect(() => {
     if (gatewayState !== 'open' || !activeIsMessaging) {
       return
@@ -379,11 +403,15 @@ export function useBackgroundSync({
       () => void refreshActiveMessagingTranscript()
     )
 
+    const unsubscribeTick = $sessionsChangeTick.listen(() => void refreshActiveMessagingTranscript())
+
     void refreshActiveMessagingTranscript()
 
-    return dispose
-    // sessionsChangeTick: an inbound turn re-pulls the open transcript.
-  }, [activeIsMessaging, changeEventsAvailable, gatewayState, refreshActiveMessagingTranscript, sessionsChangeTick])
+    return () => {
+      unsubscribeTick()
+      dispose()
+    }
+  }, [activeIsMessaging, changeEventsAvailable, gatewayState, refreshActiveMessagingTranscript])
 
   // Messaging session lists against an older backend: no sessions.changed, so
   // keep the legacy visible poll. (Event-capable backends fold this into the

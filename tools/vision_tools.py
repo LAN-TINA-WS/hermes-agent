@@ -38,7 +38,8 @@ import os
 import uuid
 from pathlib import Path
 from typing import Any, Awaitable, Dict, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
+from urllib.request import url2pathname
 import httpx
 
 # ``agent.auxiliary_client`` pulls credential_pool → hermes_cli.auth → httpx
@@ -698,72 +699,75 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     out_mime = "image/png" if pil_format == "PNG" else "image/jpeg"
 
     try:
-        img = Image.open(image_path)
+        src_img = Image.open(image_path)
     except Exception as exc:
         logger.info("Pillow cannot open image for resizing: %s", exc)
         if data_url is None:
             data_url = _image_to_base64_data_url(image_path, mime_type=mime_type)
         return data_url  # fall through to size-check in caller
-    # Convert RGBA to RGB for JPEG output
-    if pil_format == "JPEG" and img.mode in {"RGBA", "P"}:
-        img = img.convert("RGB")
 
-    # Strategy: halve dimensions until both base64 fits AND pixel dimensions
-    # are within limits, up to 4 rounds.
-    # For JPEG, also try reducing quality at each size step.
-    # For PNG, quality is irrelevant — only dimension reduction helps.
-    quality_steps = (85, 70, 50) if pil_format == "JPEG" else (None,)
-    prev_dims = (img.width, img.height)
-    candidate = None  # will be set on first loop iteration
+    with src_img:
+        img = src_img
+        # Convert RGBA to RGB for JPEG output
+        if pil_format == "JPEG" and img.mode in {"RGBA", "P"}:
+            img = img.convert("RGB")
 
-    def _dims_ok(w: int, h: int) -> bool:
-        """True if both pixel dimensions are within the limit."""
-        if max_dimension is None:
-            return True
-        return max(w, h) <= max_dimension
+        # Strategy: halve dimensions until both base64 fits AND pixel dimensions
+        # are within limits, up to 4 rounds.
+        # For JPEG, also try reducing quality at each size step.
+        # For PNG, quality is irrelevant — only dimension reduction helps.
+        quality_steps = (85, 70, 50) if pil_format == "JPEG" else (None,)
+        prev_dims = (img.width, img.height)
+        candidate = None  # will be set on first loop iteration
 
-    for attempt in range(5):
-        if attempt > 0:
-            # Proportional scaling: halve the longer side and scale the
-            # shorter side to preserve aspect ratio (min dimension 64).
-            scale = 0.5
-            new_w = max(int(img.width * scale), 64)
-            new_h = max(int(img.height * scale), 64)
-            # Re-derive the scale from whichever dimension hit the floor
-            # so both axes shrink by the same factor.
-            if new_w == 64 and img.width > 0:
-                effective_scale = 64 / img.width
-                new_h = max(int(img.height * effective_scale), 64)
-            elif new_h == 64 and img.height > 0:
-                effective_scale = 64 / img.height
-                new_w = max(int(img.width * effective_scale), 64)
-            # Stop if dimensions can't shrink further
-            if (new_w, new_h) == prev_dims:
-                break
-            img = img.resize((new_w, new_h), Image.LANCZOS)
-            prev_dims = (new_w, new_h)
-            logger.info("Resized to %dx%d (attempt %d)", new_w, new_h, attempt)
+        def _dims_ok(w: int, h: int) -> bool:
+            """True if both pixel dimensions are within the limit."""
+            if max_dimension is None:
+                return True
+            return max(w, h) <= max_dimension
 
-        for q in quality_steps:
-            buf = _io.BytesIO()
-            save_kwargs = {"format": pil_format}
-            if q is not None:
-                save_kwargs["quality"] = q
-            img.save(buf, **save_kwargs)
-            encoded = base64.b64encode(buf.getvalue()).decode("ascii")
-            candidate = f"data:{out_mime};base64,{encoded}"
-            if len(candidate) <= max_base64_bytes and _dims_ok(img.width, img.height):
-                logger.info("Auto-resized image fits: %.1f MB (quality=%s, %dx%d)",
-                            len(candidate) / (1024 * 1024), q,
-                            img.width, img.height)
-                return candidate
+        for attempt in range(5):
+            if attempt > 0:
+                # Proportional scaling: halve the longer side and scale the
+                # shorter side to preserve aspect ratio (min dimension 64).
+                scale = 0.5
+                new_w = max(int(img.width * scale), 64)
+                new_h = max(int(img.height * scale), 64)
+                # Re-derive the scale from whichever dimension hit the floor
+                # so both axes shrink by the same factor.
+                if new_w == 64 and img.width > 0:
+                    effective_scale = 64 / img.width
+                    new_h = max(int(img.height * effective_scale), 64)
+                elif new_h == 64 and img.height > 0:
+                    effective_scale = 64 / img.height
+                    new_w = max(int(img.width * effective_scale), 64)
+                # Stop if dimensions can't shrink further
+                if (new_w, new_h) == prev_dims:
+                    break
+                img = img.resize((new_w, new_h), Image.LANCZOS)
+                prev_dims = (new_w, new_h)
+                logger.info("Resized to %dx%d (attempt %d)", new_w, new_h, attempt)
 
-    # If we still can't get it small enough, return the best attempt
-    # and let the caller decide
-    if candidate is not None:
-        logger.warning("Auto-resize could not fit image under %.1f MB (best: %.1f MB)",
-                       max_base64_bytes / (1024 * 1024), len(candidate) / (1024 * 1024))
-        return candidate
+            for q in quality_steps:
+                buf = _io.BytesIO()
+                save_kwargs = {"format": pil_format}
+                if q is not None:
+                    save_kwargs["quality"] = q
+                img.save(buf, **save_kwargs)
+                encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+                candidate = f"data:{out_mime};base64,{encoded}"
+                if len(candidate) <= max_base64_bytes and _dims_ok(img.width, img.height):
+                    logger.info("Auto-resized image fits: %.1f MB (quality=%s, %dx%d)",
+                                len(candidate) / (1024 * 1024), q,
+                                img.width, img.height)
+                    return candidate
+
+        # If we still can't get it small enough, return the best attempt
+        # and let the caller decide
+        if candidate is not None:
+            logger.warning("Auto-resize could not fit image under %.1f MB (best: %.1f MB)",
+                           max_base64_bytes / (1024 * 1024), len(candidate) / (1024 * 1024))
+            return candidate
 
     # Shouldn't reach here, but fall back to full encode
     return data_url or _image_to_base64_data_url(image_path, mime_type=mime_type)
@@ -1654,6 +1658,22 @@ async def _download_video(video_url: str, destination: Path, max_retries: int = 
     raise last_error
 
 
+def _parse_local_file_uri(raw: str) -> str:
+    """Resolve a file:// URI into a local filesystem path string."""
+    parsed = urlparse(raw)
+    if (parsed.scheme or "").lower() != "file":
+        return raw
+    netloc = unquote(parsed.netloc or "")
+    if netloc in ("", "localhost"):
+        return url2pathname(parsed.path)
+    if len(netloc) >= 2 and netloc[0].isalpha() and netloc[1] == ":":
+        tail = url2pathname(parsed.path) if parsed.path else ""
+        if len(netloc) == 2 and tail and not tail.startswith(("/", "\\")):
+            tail = os.sep + tail
+        return netloc + tail
+    return url2pathname(f"//{netloc}{parsed.path}")
+
+
 async def video_analyze_tool(
     video_url: str,
     user_prompt: str,
@@ -1688,13 +1708,17 @@ async def video_analyze_tool(
 
         # Resolve local path vs remote URL
         resolved_url = video_url
-        if resolved_url.startswith("file://"):
-            resolved_url = resolved_url[len("file://"):]
+        if resolved_url.strip().lower().startswith("file:"):
+            resolved_url = _parse_local_file_uri(resolved_url.strip())
         local_path = Path(os.path.expanduser(resolved_url))
 
         if local_path.is_file():
             from agent.file_safety import raise_if_read_blocked
-            raise_if_read_blocked(str(local_path))
+            try:
+                resolved_local = str(local_path.resolve())
+            except OSError:
+                resolved_local = str(local_path)
+            raise_if_read_blocked(resolved_local)
             logger.info("Using local video file: %s", video_url)
             temp_video_path = local_path
             should_cleanup = False
@@ -1724,6 +1748,15 @@ async def video_analyze_tool(
 
         if video_size_bytes > _VIDEO_SIZE_WARN_BYTES:
             logger.warning("Video is %.1f MB — may be slow or rejected", video_size_mb)
+
+        estimated_b64_bytes = video_size_bytes * 4 // 3
+        if estimated_b64_bytes > _MAX_VIDEO_BASE64_BYTES:
+            est_mb = estimated_b64_bytes / (1024 * 1024)
+            raise ValueError(
+                f"Video too large for API: base64 payload is {est_mb:.1f} MB "
+                f"(limit {_MAX_VIDEO_BASE64_BYTES / (1024 * 1024):.0f} MB). "
+                f"Compress or trim the video and retry."
+            )
 
         video_data_url = _video_to_base64_data_url(temp_video_path, mime_type=detected_mime)
         data_size_mb = len(video_data_url) / (1024 * 1024)

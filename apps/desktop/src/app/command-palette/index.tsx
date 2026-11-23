@@ -13,6 +13,7 @@ import {
   HUD_SURFACE,
   HUD_TEXT
 } from '@/app/floating-hud'
+import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
 import { codiconIcon } from '@/components/ui/codicon'
 import { Command, CommandGroup, CommandInput, CommandItem, CommandList } from '@/components/ui/command'
 import { HighlightMatches } from '@/components/ui/highlight-matches'
@@ -69,7 +70,7 @@ import { $bindings, bindingsFor } from '@/store/keybinds'
 import { $dismissedAutoProjectIds, filterVisibleProjects } from '@/store/layout'
 import { openPetGenerate } from '@/store/pet-generate'
 import { $projectTree, goToProject, openFolderAsProject, requestStartWorkSession } from '@/store/projects'
-import { $connection } from '@/store/session'
+import { $activeSessionId, $connection, $currentUsage, setCurrentUsage } from '@/store/session'
 import { runGatewayRestart } from '@/store/system-actions'
 import {
   $backendUpdateApply,
@@ -440,6 +441,8 @@ const THEME_MODES: ReadonlyArray<{ icon: IconComponent; mode: ThemeMode }> = [
   { icon: Monitor, mode: 'system' }
 ]
 
+const DEFAULT_VERTEX_REGIONS = ['us', 'eu', 'asia-southeast1', 'global', 'europe-west2'] as const
+
 // Which Light/Dark groups a theme belongs in. Built-ins render in both modes
 // (the engine synthesises the missing side). Imported VS Code themes only carry
 // the variant(s) the extension shipped — a single dark theme like Dracula lives
@@ -538,11 +541,115 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
   // rewrites these stores on every progress line, and only a changed string
   // should rebuild the palette's groups.
   const connection = useStore($connection)
+  const activeSessionId = useStore($activeSessionId)
+  const currentUsage = useStore($currentUsage)
+  const { requestGateway } = useGatewayRequest()
   const desktopVersion = useStore($desktopVersion)
   const clientStatus = useStore($updateStatus)
   const clientApply = useStore($updateApply)
   const backendStatus = useStore($backendUpdateStatus)
   const backendApply = useStore($backendUpdateApply)
+
+  const [vertexInfo, setVertexInfo] = useState<{
+    failover: boolean
+    region: string
+    regions: string[]
+  }>(() => ({
+    failover: currentUsage.vertex_region_failover !== false,
+    region: currentUsage.vertex_region || '',
+    regions: [...DEFAULT_VERTEX_REGIONS]
+  }))
+
+  useEffect(() => {
+    let cancelled = false
+
+    void requestGateway<{
+      failover?: boolean
+      region?: string
+      regions?: string[]
+    }>('config.get', { key: 'vertex.region', session_id: activeSessionId ?? '' })
+      .then(result => {
+        if (cancelled || !result) {
+          return
+        }
+
+        const nextRegions =
+          Array.isArray(result.regions) && result.regions.length > 0 ? result.regions : [...DEFAULT_VERTEX_REGIONS]
+
+        setVertexInfo(prev => ({
+          failover: typeof result.failover === 'boolean' ? result.failover : prev.failover,
+          region: typeof result.region === 'string' && result.region ? result.region : prev.region,
+          regions: nextRegions
+        }))
+      })
+      .catch(() => {})
+
+    return () => {
+      cancelled = true
+    }
+  }, [activeSessionId, requestGateway])
+
+  const selectVertexRegion = useCallback(
+    (nextRegion: string) => {
+      setVertexInfo(prev => ({ ...prev, region: nextRegion }))
+      setCurrentUsage(current => ({ ...current, vertex_region: nextRegion }))
+
+      void requestGateway<{ failover?: boolean; region?: string }>('config.set', {
+        key: 'vertex.region',
+        session_id: activeSessionId ?? '',
+        value: nextRegion
+      })
+        .then(result => {
+          if (!result) {
+            return
+          }
+
+          const appliedRegion = typeof result.region === 'string' && result.region ? result.region : nextRegion
+          setVertexInfo(prev => ({
+            ...prev,
+            failover: typeof result.failover === 'boolean' ? result.failover : prev.failover,
+            region: appliedRegion
+          }))
+          setCurrentUsage(current => ({
+            ...current,
+            vertex_region: appliedRegion,
+            ...(typeof result.failover === 'boolean' ? { vertex_region_failover: result.failover } : {})
+          }))
+        })
+        .catch(() => {})
+    },
+    [activeSessionId, requestGateway]
+  )
+
+  const toggleVertexFailover = useCallback(() => {
+    const nextFailover = !vertexInfo.failover
+    setVertexInfo(prev => ({ ...prev, failover: nextFailover }))
+    setCurrentUsage(current => ({ ...current, vertex_region_failover: nextFailover }))
+
+    void requestGateway<{ failover?: boolean }>('config.set', {
+      key: 'vertex.auto_region_failover',
+      session_id: activeSessionId ?? '',
+      value: nextFailover
+    })
+      .then(result => {
+        const applied = typeof result?.failover === 'boolean' ? result.failover : nextFailover
+        setVertexInfo(prev => ({ ...prev, failover: applied }))
+        setCurrentUsage(current => ({ ...current, vertex_region_failover: applied }))
+      })
+      .catch(() => {})
+  }, [activeSessionId, requestGateway, vertexInfo.failover])
+
+  const vertexDetail = useMemo(() => {
+    if (!vertexInfo.region) {
+      return undefined
+    }
+
+    const modeTag = vertexInfo.failover
+      ? t.commandCenter.vertexRegion.failoverOn
+      : t.commandCenter.vertexRegion.pinnedShort
+
+    return `${vertexInfo.region} · ${modeTag}`
+  }, [t.commandCenter.vertexRegion.failoverOn, t.commandCenter.vertexRegion.pinnedShort, vertexInfo.failover, vertexInfo.region])
 
   const updateVersionLabel = useMemo(() => {
     const backend = connection?.mode === 'remote'
@@ -865,6 +972,31 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
             run: go(`${COMMAND_CENTER_ROUTE}?section=usage`)
           },
           {
+            detail: vertexDetail,
+            detailVariant: 'state' as const,
+            icon: Globe,
+            id: 'cc-vertex-region',
+            keywords: [
+              'vertex',
+              'region',
+              'gcp',
+              'google',
+              'failover',
+              'pinned',
+              'us',
+              'eu',
+              'global',
+              'asia',
+              '区域',
+              '节点',
+              '容灾',
+              '切换',
+              ...vertexInfo.regions
+            ],
+            label: cc.vertexRegion.title,
+            to: 'vertex-region'
+          },
+          {
             icon: RefreshCw,
             id: 'cc-restart-gateway',
             keywords: ['gateway', 'restart', 'messaging', 'reconnect', 'system'],
@@ -949,7 +1081,9 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
     selectTick,
     settingsSectionLabel,
     t,
-    updateVersionLabel
+    updateVersionLabel,
+    vertexDetail,
+    vertexInfo.regions
   ])
 
   // The long, granular lists (settings fields, API keys, MCP servers, archived
@@ -1066,6 +1200,51 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
       }))
     })
 
+    // Switch Vertex AI region or toggle cross-region failover directly from
+    // root search (e.g. typing "vertex", "vertex eu", "区域", "容灾").
+    result.push({
+      heading: t.commandCenter.vertexRegion.title,
+      items: [
+        ...vertexInfo.regions.map(region => {
+          const regionLabel = t.commandCenter.vertexRegion.regionLabels[region]
+
+          return {
+            active: vertexInfo.region === region,
+            detail: regionLabel,
+            icon: Globe,
+            id: `search-vertex-region-${region}`,
+            keepOpen: true,
+            keywords: [
+              'vertex',
+              'region',
+              'gcp',
+              'google',
+              '区域',
+              '节点',
+              '切换',
+              region,
+              ...(regionLabel ? [regionLabel] : [])
+            ],
+            label: `${t.commandCenter.vertexRegion.title}: ${region}`,
+            run: () => selectVertexRegion(region)
+          }
+        }),
+        {
+          active: vertexInfo.failover,
+          detail: vertexInfo.failover
+            ? t.commandCenter.vertexRegion.failoverOn
+            : t.commandCenter.vertexRegion.failoverPinned,
+          detailVariant: 'state' as const,
+          icon: RefreshCw,
+          id: 'search-vertex-failover',
+          keepOpen: true,
+          keywords: ['vertex', 'region', 'failover', 'pinned', 'auto', '区域', '容灾', '锁定', '自动'],
+          label: `${t.commandCenter.vertexRegion.title}: ${t.commandCenter.vertexRegion.autoFailover}`,
+          run: () => toggleVertexFailover()
+        }
+      ]
+    })
+
     if (sessions.length > 0) {
       result.push({
         heading: t.commandCenter.sections.sessions,
@@ -1139,12 +1318,15 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
     mode,
     resolvedMode,
     search,
+    selectVertexRegion,
     sessions,
     setMode,
     setTheme,
     settingsSectionLabel,
     t,
-    themeName
+    themeName,
+    toggleVertexFailover,
+    vertexInfo
   ])
 
   // Branch rows rank below BOTH the fixed groups and the typed-only lists: they
@@ -1216,6 +1398,47 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
           }
         ]
       },
+      'vertex-region': {
+        title: t.commandCenter.vertexRegion.title,
+        placeholder: t.commandCenter.vertexRegion.placeholder,
+        groups: [
+          {
+            heading: t.commandCenter.vertexRegion.regionsHeading,
+            items: vertexInfo.regions.map(region => {
+              const regionLabel = t.commandCenter.vertexRegion.regionLabels[region]
+
+              return {
+                active: vertexInfo.region === region,
+                detail: regionLabel,
+                icon: Globe,
+                id: `vertex-region-${region}`,
+                keepOpen: true,
+                keywords: ['vertex', 'region', '区域', '节点', region, ...(regionLabel ? [regionLabel] : [])],
+                label: region,
+                run: () => selectVertexRegion(region)
+              }
+            })
+          },
+          {
+            heading: t.commandCenter.vertexRegion.failoverHeading,
+            items: [
+              {
+                active: vertexInfo.failover,
+                detail: vertexInfo.failover
+                  ? t.commandCenter.vertexRegion.failoverOn
+                  : t.commandCenter.vertexRegion.failoverPinned,
+                detailVariant: 'state' as const,
+                icon: RefreshCw,
+                id: 'vertex-region-failover',
+                keepOpen: true,
+                keywords: ['vertex', 'failover', 'pinned', 'auto', '容灾', '锁定', '自动'],
+                label: t.commandCenter.vertexRegion.autoFailover,
+                run: () => toggleVertexFailover()
+              }
+            ]
+          }
+        ]
+      },
       // Server-driven page: browse petdex gallery, adopt/switch, toggle off.
       pets: {
         title: t.commandCenter.pets.title,
@@ -1230,7 +1453,7 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
         groups: []
       }
     }),
-    [availableThemes, mode, resolvedMode, setMode, setTheme, t, themeName]
+    [availableThemes, mode, resolvedMode, selectVertexRegion, setMode, setTheme, t, themeName, toggleVertexFailover, vertexInfo]
   )
 
   const activePage = page ? subPages[page] : null

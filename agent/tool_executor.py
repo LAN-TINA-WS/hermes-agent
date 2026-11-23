@@ -18,6 +18,7 @@ from pathlib import Path
 import logging
 import os
 import random
+import re
 import threading
 import time
 from dataclasses import dataclass
@@ -53,15 +54,60 @@ from tools.budget_config import BudgetConfig, DEFAULT_BUDGET, budget_for_context
 logger = logging.getLogger(__name__)
 
 
+_V4A_PATCH_TARGET_RE = re.compile(
+    r"^[ \t]*\*\*\*[ \t]*(?:Update[ \t]+File|Add[ \t]+File|Delete[ \t]+File|Move[ \t]+to)[ \t]*:[ \t]*(.+?)[ \t]*$",
+    re.MULTILINE,
+)
+# tools/patch_parser.py move syntax: ``*** Move File: src -> dst`` (both
+# endpoints are mutated, so checkpoint both).
+_V4A_PATCH_MOVE_RE = re.compile(
+    r"^[ \t]*\*\*\*[ \t]*Move[ \t]+File[ \t]*:[ \t]*(.+?)[ \t]*->[ \t]*(.+?)[ \t]*$",
+    re.MULTILINE,
+)
+
+
+def _file_checkpoint_target_paths(function_name: str, function_args: dict) -> list[str]:
+    """Return the workspace paths a file-mutating tool call will touch.
+
+    ``write_file`` / ``patch(mode="replace")`` carry a single ``path``.
+    V4A ``patch(mode="patch")`` calls embed every target in the patch body
+    (``*** Update File: X``, ``*** Add File: X``, ``*** Delete File: X``,
+    ``*** Move File: X -> Y`` / ``*** Move to: Y``), so parse those when no
+    explicit ``path`` exists.
+    """
+    if not isinstance(function_args, dict):
+        return []
+    file_path = function_args.get("path", "")
+    if isinstance(file_path, str) and file_path.strip():
+        return [file_path]
+    if function_name != "patch":
+        return []
+    patch_body = function_args.get("patch", "")
+    if not isinstance(patch_body, str) or not patch_body:
+        return []
+    found: list[tuple[int, str]] = []
+    for match in _V4A_PATCH_TARGET_RE.finditer(patch_body):
+        found.append((match.start(), match.group(1)))
+    for match in _V4A_PATCH_MOVE_RE.finditer(patch_body):
+        found.append((match.start(1), match.group(1)))
+        found.append((match.start(2), match.group(2)))
+    paths: list[str] = []
+    for _pos, raw in sorted(found):
+        candidate = raw.strip()
+        if candidate and candidate not in paths:
+            paths.append(candidate)
+    return paths
+
+
 def _ensure_file_checkpoint(
     agent,
     function_name: str,
     function_args: dict,
     effective_task_id: str,
 ) -> None:
-    """Checkpoint the same workspace path that the file tool will mutate."""
-    file_path = function_args.get("path", "")
-    if not file_path:
+    """Checkpoint the same workspace path(s) that the file tool will mutate."""
+    target_paths = _file_checkpoint_target_paths(function_name, function_args)
+    if not target_paths:
         return
 
     # File tools resolve relative paths against the task's live/session cwd,
@@ -70,9 +116,15 @@ def _ensure_file_checkpoint(
     # discover the project root.
     from tools.file_tools import _resolve_path_for_task
 
-    resolved_path = _resolve_path_for_task(file_path, effective_task_id or "default")
-    work_dir = agent._checkpoint_mgr.get_working_dir_for_path(str(resolved_path))
-    agent._checkpoint_mgr.ensure_checkpoint(work_dir, f"before {function_name}")
+    seen_work_dirs = set()
+    for file_path in target_paths:
+        resolved_path = _resolve_path_for_task(file_path, effective_task_id or "default")
+        work_dir = agent._checkpoint_mgr.get_working_dir_for_path(str(resolved_path))
+        work_dir_key = str(work_dir)
+        if work_dir_key in seen_work_dirs:
+            continue
+        seen_work_dirs.add(work_dir_key)
+        agent._checkpoint_mgr.ensure_checkpoint(work_dir, f"before {function_name}")
 
 
 def _budget_for_agent(agent) -> BudgetConfig:
@@ -683,7 +735,71 @@ def _begin_tool_execution(
             pass
 
 
-def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def _split_multimodal_for_tool_message(
+    name: str,
+    tool_content: Any,
+    tool_call_id: str,
+) -> Any:
+    """Split a multimodal tool result into (tool-text, media follow-up).
+
+    The OpenAI wire schema types ``role="tool"`` content as text only:
+    ``ChatCompletionToolMessageParam.content`` accepts a string or an array of
+    *text* parts — ``image_url`` / ``input_audio`` parts are not in that
+    schema. OpenAI-compatible relays (tokenshop, LiteLLM, OneAPI, vLLM) react
+    by returning 400, silently stripping the non-text parts, or stringifying
+    the whole array. The model then never sees the media and hallucinates an
+    answer from the tool's text alone.
+
+    The interoperable pattern is to keep the ``role="tool"`` message
+    text-only and deliver the media in an immediately following
+    ``role="user"`` message, framed as a framework attachment rather than
+    human speech. This is what LangChain, AutoGen and CrewAI do.
+
+    Returns ``(new_tool_content, media_message_or_None)``. When the result has
+    no non-text parts, the original content is returned untouched.
+    """
+    if not isinstance(tool_content, list):
+        return tool_content, None
+
+    text_chunks: List[str] = []
+    media_parts: List[Dict[str, Any]] = []
+    for part in tool_content:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "text":
+            chunk = part.get("text")
+            if isinstance(chunk, str) and chunk:
+                text_chunks.append(chunk)
+        else:
+            media_parts.append(part)
+
+    if not media_parts:
+        return tool_content, None
+
+    body = "\n".join(text_chunks).strip()
+    pointer = (
+        f'[media attached in the immediately following user message, '
+        f'ref_id="{tool_call_id}"]'
+    )
+    tool_text = f"{body}\n\n{pointer}" if body else pointer
+
+    media_message = {
+        "role": "user",
+        "content": [
+            {
+                "type": "text",
+                "text": (
+                    f'[Framework Attachment: ref_id="{tool_call_id}" '
+                    f'from tool "{name}"]'
+                ),
+            },
+            *media_parts,
+        ],
+    }
+    return tool_text, media_message
+
+
+def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True, _media_sink: Optional[list] = None) -> Optional[list]:
     """Execute multiple tool calls concurrently using a thread pool.
 
     Results are collected in the original tool-call order and appended to
@@ -691,7 +807,10 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
     ``finalize=False`` skips the end-of-batch aggregate budget enforcement
     and /steer injection — used when this call is one segment of a larger
-    mixed batch and the segmented dispatcher owns the turn-end work.
+    mixed batch and the segmented dispatcher owns the turn-end work. In that
+    mode multimodal follow-up user messages are NOT appended; they are
+    collected into ``_media_sink`` (when given) and returned so the
+    dispatcher can append them once after every segment.
     """
     tool_calls = assistant_message.tool_calls
     num_tools = len(tool_calls)
@@ -699,6 +818,15 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     # Resolve the context-scaled tool-output budget once per turn (cheap, but
     # avoids rebuilding it per result inside the loop below).
     _tool_budget = _budget_for_agent(agent)
+
+    # Media parts stripped out of role="tool" messages (see
+    # _split_multimodal_for_tool_message). Appended as one role="user"
+    # message AFTER the whole batch, so the strict "tool messages must
+    # immediately follow the assistant tool_calls message" ordering still
+    # holds and messages[-num_tools:] budget enforcement stays correct.
+    _pending_media_followups: List[Dict[str, Any]] = (
+        _media_sink if _media_sink is not None else []
+    )
 
     # ── Pre-flight: interrupt check ──────────────────────────────────
     if agent._interrupt_requested:
@@ -1421,6 +1549,17 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         # image tool result never poisons canonical session history.
         # String results pass through unchanged.
         _tool_content = agent._tool_result_content_for_active_model(name, function_result)
+        # Keep role="tool" text-only; media rides a follow-up user message.
+        # See _split_multimodal_for_tool_message for why.
+        from agent.gemini_native_adapter import is_native_gemini_base_url
+        if is_native_gemini_base_url(str(getattr(agent, "base_url", ""))):
+            _media_followup = None  # 原生 functionResponse.parts 保留媒体及工具归属
+        else:
+            _tool_content, _media_followup = _split_multimodal_for_tool_message(
+                name, _tool_content, tc.id,
+            )
+        if _media_followup is not None:
+            _pending_media_followups.append(_media_followup)
         tool_message = make_tool_result_message(
             name,
             _tool_content,
@@ -1506,6 +1645,33 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     if finalize and num_tools > 0:
         agent._apply_pending_steer_to_tool_results(messages, num_tools)
 
+    # ── Multimodal follow-ups ─────────────────────────────────────────
+    # Media that had to be lifted out of role="tool" messages rides here,
+    # after every tool result for the batch is in place. One role="user"
+    # message bundles all of them, each labelled with its originating
+    # tool_call_id so the model can attribute the payload.
+    #
+    # finalize=False (one segment of a mixed batch): never append here —
+    # a user message between segment k's and segment k+1's tool results
+    # would break tool-result adjacency. Bubble them to the segmented
+    # dispatcher, which appends them once after the whole batch.
+    if not finalize:
+        return _pending_media_followups
+    _append_media_followups(agent, messages, _pending_media_followups)
+    return None
+
+
+def _append_media_followups(agent, messages: list, followups) -> None:
+    """Append lifted multimodal follow-ups after a fully-closed tool batch."""
+    if not followups:
+        return
+    messages.extend(followups)
+    _flush_session_db_after_tool_progress(
+        agent,
+        messages,
+        stage="multimodal tool follow-ups",
+    )
+
 
 
 def _append_cancelled_tool_results(messages: list, tool_calls, *, reason: str) -> None:
@@ -1528,15 +1694,22 @@ def _append_cancelled_tool_results(messages: list, tool_calls, *, reason: str) -
         ))
 
 
-def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True) -> None:
+def execute_tool_calls_sequential(agent, assistant_message, messages: list, effective_task_id: str, api_call_count: int = 0, *, finalize: bool = True, _media_sink: Optional[list] = None) -> Optional[list]:
     """Execute tool calls sequentially (original behavior). Used for single calls or interactive tools.
 
     ``finalize=False`` skips the end-of-batch aggregate budget enforcement
     and /steer injection — used when this call is one segment of a larger
-    mixed batch and the segmented dispatcher owns the turn-end work.
+    mixed batch and the segmented dispatcher owns the turn-end work. In that
+    mode multimodal follow-ups are collected into ``_media_sink`` / returned
+    instead of being appended (see ``execute_tool_calls_concurrent``).
     """
     # Resolve the context-scaled tool-output budget once per turn.
     _tool_budget = _budget_for_agent(agent)
+    # Media lifted out of role="tool" messages; appended after the batch.
+    # See _split_multimodal_for_tool_message.
+    _pending_media_followups: List[Dict[str, Any]] = (
+        _media_sink if _media_sink is not None else []
+    )
     for i, tool_call in enumerate(assistant_message.tool_calls, 1):
         if getattr(agent, "_incremental_persistence_failed", False):
             return
@@ -2172,6 +2345,16 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
         # Unwrap _multimodal dicts to an OpenAI-style content list
         # (see parallel path for rationale). String results pass through.
         _tool_content = agent._tool_result_content_for_active_model(function_name, function_result)
+        # Keep role="tool" text-only; media rides a follow-up user message.
+        from agent.gemini_native_adapter import is_native_gemini_base_url
+        if is_native_gemini_base_url(str(getattr(agent, "base_url", ""))):
+            _media_followup = None
+        else:
+            _tool_content, _media_followup = _split_multimodal_for_tool_message(
+                function_name, _tool_content, tool_call.id,
+            )
+        if _media_followup is not None:
+            _pending_media_followups.append(_media_followup)
         tool_message = make_tool_result_message(function_name, _tool_content, tool_call.id)
         messages.append(tool_message)
         risk_metadata = tool_message.get("_tool_output_risk")
@@ -2268,6 +2451,15 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     if finalize and num_tools_seq > 0:
         agent._apply_pending_steer_to_tool_results(messages, num_tools_seq)
 
+    # ── Multimodal follow-ups ─────────────────────────────────────────
+    # Same contract as the concurrent path: media stripped from
+    # role="tool" messages lands here, after the whole batch — or is
+    # bubbled to the segmented dispatcher when finalize=False.
+    if not finalize:
+        return _pending_media_followups
+    _append_media_followups(agent, messages, _pending_media_followups)
+    return None
+
 
 
 
@@ -2292,7 +2484,14 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
     ``agent._interrupt_requested`` up front and appends a cancelled/skipped
     result per call, so an interrupt during segment *k* drains segments
     *k+1..n* without executing them while preserving one result per
-    tool_call_id.
+    tool_call_id. A hard ``KeyboardInterrupt`` raised out of segment *k*
+    (which closes its own calls) additionally gets cancelled results for
+    every still-unanswered call in segments *k+1..n* before re-raising.
+
+    Multimodal follow-up user messages lifted out of ``role="tool"``
+    results are collected across segments and appended ONCE, after every
+    tool result plus budget/steer, so tool results stay contiguous after
+    the assistant ``tool_calls`` message.
     """
     from types import SimpleNamespace
 
@@ -2301,34 +2500,68 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
         _exec_cwd = Path(_active_env.cwd) if _active_env is not None and _active_env.cwd else None
         segments = _plan_tool_batch_segments(assistant_message.tool_calls, execution_cwd=_exec_cwd)
 
-    for kind, calls in segments:
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
-        segment_message = SimpleNamespace(tool_calls=list(calls))
-        if kind == "parallel":
-            execute_tool_calls_concurrent(
-                agent, segment_message, messages, effective_task_id, api_call_count,
-                finalize=False,
-            )
-        else:
-            execute_tool_calls_sequential(
-                agent, segment_message, messages, effective_task_id, api_call_count,
-                finalize=False,
-            )
+    batch_start = len(messages)
+    media_followups: List[Dict[str, Any]] = []
 
-        if getattr(agent, "_incremental_persistence_failed", False):
-            return
+    try:
+        for kind, calls in segments:
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+            segment_message = SimpleNamespace(tool_calls=list(calls))
+            if kind == "parallel":
+                execute_tool_calls_concurrent(
+                    agent, segment_message, messages, effective_task_id, api_call_count,
+                    finalize=False,
+                    _media_sink=media_followups,
+                )
+            else:
+                execute_tool_calls_sequential(
+                    agent, segment_message, messages, effective_task_id, api_call_count,
+                    finalize=False,
+                    _media_sink=media_followups,
+                )
+
+            if getattr(agent, "_incremental_persistence_failed", False):
+                return
+    except KeyboardInterrupt:
+        answered = {
+            m.get("tool_call_id")
+            for m in messages[batch_start:]
+            if isinstance(m, dict) and m.get("role") == "tool"
+        }
+        unanswered = [
+            tc for tc in (assistant_message.tool_calls or [])
+            if (getattr(tc, "id", "") or "") not in answered
+        ]
+        if unanswered:
+            _append_cancelled_tool_results(
+                messages, unanswered, reason="keyboard interrupt",
+            )
+        if media_followups:
+            messages.extend(media_followups)
+        raise
 
     # ── Whole-turn finalize (budget + /steer) ─────────────────────────
-    total_tools = len(assistant_message.tool_calls)
-    if total_tools > 0:
+    # Only this batch's role="tool" messages: never a naive
+    # messages[-total_tools:] slice, which could reach back past the batch
+    # or pick up non-tool messages.
+    batch_tool_msgs = [
+        m for m in messages[batch_start:]
+        if isinstance(m, dict) and m.get("role") == "tool"
+    ]
+    if batch_tool_msgs:
         _tool_budget = _budget_for_agent(agent)
         enforce_turn_budget(
-            messages[-total_tools:],
+            batch_tool_msgs,
             env=get_active_env(effective_task_id),
             config=_tool_budget,
         )
-        agent._apply_pending_steer_to_tool_results(messages, total_tools)
+        agent._apply_pending_steer_to_tool_results(
+            messages, max(len(messages) - batch_start, 0),
+        )
+
+    # ── Multimodal follow-ups (once, after the whole batch) ──────────
+    _append_media_followups(agent, messages, media_followups)
 
 
 __all__ = [

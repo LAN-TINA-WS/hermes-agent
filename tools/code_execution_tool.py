@@ -1373,6 +1373,7 @@ def execute_code(
     tool_call_counter = [0]  # mutable so the RPC thread can increment
     exec_start = time.monotonic()
     server_sock = None
+    proc = None
     stop_event = threading.Event()
 
     try:
@@ -1709,6 +1710,21 @@ def execute_code(
         }, ensure_ascii=False)
 
     finally:
+        # Ensure child process is reaped and pipes are closed before removing tmpdir
+        # (on Windows, open handles or active child CWDs lock tmpdir).
+        if proc is not None:
+            if proc.poll() is None:
+                _kill_process_group(proc, escalate=True)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+            for _stream in (proc.stdout, proc.stderr):
+                if _stream is not None:
+                    try:
+                        _stream.close()
+                    except OSError:
+                        pass
         # Cleanup temp dir and socket
         if server_sock is not None:
             try:
@@ -1729,51 +1745,110 @@ def execute_code(
 def _kill_process_group(proc, escalate: bool = False):
     """Kill the child and its entire process tree (cross-platform via psutil)."""
     import psutil
+    from hermes_cli._subprocess_compat import windows_hide_flags
+
+    def _taskkill_windows_tree() -> None:
+        subprocess.run(
+            ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+            creationflags=windows_hide_flags(),
+        )
+
+    psutil_failed = False
     try:
         parent = psutil.Process(proc.pid)
-        children = parent.children(recursive=True)
+        try:
+            children = parent.children(recursive=True)
+        except psutil.NoSuchProcess:
+            children = []
+        except (psutil.AccessDenied, PermissionError, OSError) as e:
+            logger.debug("Could not enumerate child processes: %s", e, exc_info=True)
+            children = []
+            psutil_failed = True
         for child in children:
             try:
                 child.terminate()
             except psutil.NoSuchProcess:
                 pass
+            except (psutil.AccessDenied, PermissionError, OSError):
+                psutil_failed = True
         try:
             parent.terminate()
         except psutil.NoSuchProcess:
             pass
+        except (psutil.AccessDenied, PermissionError, OSError) as e:
+            logger.debug("Could not terminate parent process: %s", e, exc_info=True)
+            psutil_failed = True
     except psutil.NoSuchProcess:
         pass
-    except (PermissionError, OSError) as e:
+    except (psutil.AccessDenied, PermissionError, OSError) as e:
         logger.debug("Could not terminate process tree: %s", e, exc_info=True)
+        psutil_failed = True
+
+    if psutil_failed:
+        if _IS_WINDOWS:
+            try:
+                _taskkill_windows_tree()
+            except Exception as e:
+                logger.debug("taskkill fallback failed: %s", e, exc_info=True)
         try:
             proc.kill()
         except Exception as e2:
             logger.debug("Could not kill process: %s", e2, exc_info=True)
 
     if escalate:
-        # Give the process 5s to exit after SIGTERM, then SIGKILL
+        # Give the process 5s to exit after SIGTERM, then SIGKILL / taskkill
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
+            escalate_failed = False
             try:
                 parent = psutil.Process(proc.pid)
-                for child in parent.children(recursive=True):
+                try:
+                    children = parent.children(recursive=True)
+                except psutil.NoSuchProcess:
+                    children = []
+                except (psutil.AccessDenied, PermissionError, OSError):
+                    children = []
+                    escalate_failed = True
+                for child in children:
                     try:
                         child.kill()
                     except psutil.NoSuchProcess:
                         pass
+                    except (psutil.AccessDenied, PermissionError, OSError):
+                        escalate_failed = True
                 try:
                     parent.kill()
                 except psutil.NoSuchProcess:
                     pass
+                except (psutil.AccessDenied, PermissionError, OSError):
+                    escalate_failed = True
             except psutil.NoSuchProcess:
                 pass
-            except (PermissionError, OSError) as e:
+            except (psutil.AccessDenied, PermissionError, OSError) as e:
                 logger.debug("Could not kill process tree: %s", e, exc_info=True)
+                escalate_failed = True
+
+            if _IS_WINDOWS and (escalate_failed or proc.poll() is None):
+                try:
+                    _taskkill_windows_tree()
+                except Exception as e:
+                    logger.debug("taskkill escalation failed: %s", e, exc_info=True)
+            if escalate_failed:
                 try:
                     proc.kill()
                 except Exception as e2:
                     logger.debug("Could not kill process: %s", e2, exc_info=True)
+
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _load_config() -> dict:

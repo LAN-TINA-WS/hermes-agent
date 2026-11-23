@@ -77,6 +77,18 @@ def _entry_identity(entry: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def is_auto_model_fallback_enabled(config: dict[str, Any] | None) -> bool:
+    """Return False when automatic fallback switching is explicitly disabled."""
+    cfg = config if isinstance(config, dict) else {}
+    agent_cfg = cfg.get("agent")
+    if isinstance(agent_cfg, dict) and "auto_model_fallback" in agent_cfg:
+        val = agent_cfg.get("auto_model_fallback")
+        if isinstance(val, str):
+            return val.strip().lower() not in {"false", "0", "no", "off"}
+        return bool(val)
+    return True
+
+
 def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Return the effective fallback chain merged across old and new config keys.
 
@@ -87,6 +99,8 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """
 
     config = config or {}
+    if not is_auto_model_fallback_enabled(config):
+        return []
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 

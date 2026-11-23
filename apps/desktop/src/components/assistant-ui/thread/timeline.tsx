@@ -76,6 +76,11 @@ const hoverProps = (index: number, paint: (index: number, on: boolean) => void) 
 // thread crawls for seconds. A fixed ~260ms feels instant near or far. A
 // shared rAF handle cancels a prior jump so rapid tick clicks don't fight.
 let jumpRaf = 0
+let revealRaf = 0
+
+export function messageLayoutElement(node: HTMLElement | null): HTMLElement | null {
+  return node?.closest<HTMLElement>('[data-slot="aui_turn-pair"]') ?? node
+}
 
 function jumpScroll(viewport: HTMLElement, top: number, duration = 170): void {
   cancelAnimationFrame(jumpRaf)
@@ -110,18 +115,77 @@ function jumpScroll(viewport: HTMLElement, top: number, duration = 170): void {
 export const ownViewport = (root: HTMLElement | null): HTMLElement | null =>
   (root?.closest('[data-session-anchor]') ?? document).querySelector<HTMLElement>(VIEWPORT)
 
-function scrollToPrompt(root: HTMLElement | null, id: string) {
-  const viewport = ownViewport(root)
-  const node = viewport?.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(id)}"]`)
-
-  if (!viewport || !node) {
-    return
-  }
-
-  const top = viewport.scrollTop + (node.getBoundingClientRect().top - viewport.getBoundingClientRect().top) - 8
+function scrollToTargetNode(viewport: HTMLElement, node: HTMLElement) {
+  const target = messageLayoutElement(node) ?? node
+  const top = viewport.scrollTop + (target.getBoundingClientRect().top - viewport.getBoundingClientRect().top) - 8
 
   triggerHaptic('selection')
   jumpScroll(viewport, Math.max(0, top))
+}
+
+function scrollToPrompt(root: HTMLElement | null, id: string) {
+  cancelAnimationFrame(revealRaf)
+  const viewport = ownViewport(root)
+
+  if (!viewport) {
+    return
+  }
+
+  const selector = `[data-message-id="${CSS.escape(id)}"]`
+  const node = viewport.querySelector<HTMLElement>(selector)
+
+  if (node) {
+    scrollToTargetNode(viewport, node)
+
+    return
+  }
+
+  // Turn is windowed behind "Show earlier": expand the budget and jump once
+  // the turn mounts, falling back to the top of the viewport if unavailable.
+  const showEarlier = () =>
+    viewport.querySelector<HTMLButtonElement>('[data-slot="aui_thread-content"] > button[type="button"]')
+  const btn = showEarlier()
+
+  if (!btn) {
+    triggerHaptic('selection')
+    jumpScroll(viewport, 0)
+
+    return
+  }
+
+  btn.click()
+  let attempts = 0
+
+  const retry = () => {
+    revealRaf = 0
+    const liveViewport = ownViewport(root)
+
+    if (!liveViewport) {
+      return
+    }
+
+    const found = liveViewport.querySelector<HTMLElement>(selector)
+
+    if (found) {
+      scrollToTargetNode(liveViewport, found)
+
+      return
+    }
+
+    attempts += 1
+
+    if (attempts >= 8) {
+      triggerHaptic('selection')
+      jumpScroll(liveViewport, 0)
+
+      return
+    }
+
+    showEarlier()?.click()
+    revealRaf = requestAnimationFrame(retry)
+  }
+
+  revealRaf = requestAnimationFrame(retry)
 }
 
 /**
@@ -143,14 +207,26 @@ function scrollToPrompt(root: HTMLElement | null, id: string) {
  *     answered from data instead of a rect walk (see compute() below).
  */
 export const ThreadTimeline: FC = () => {
+  const paneVisible = usePaneVisible()
+
   // Cheapest possible gate, and it must come first: an inactive tab returns
-  // before any of the work below is even declared.
-  return usePaneVisible() ? <ActiveThreadTimeline /> : null
+  // before any of the work below (including assistant-ui selectors) is even declared.
+  return paneVisible ? <VisibleThreadTimeline /> : null
+}
+
+/** Subscribes to the active session key only once the pane is visible, then
+ *  keys ActiveThreadTimeline on `sessionKey` so draft -> stored remounts cleanly. */
+const VisibleThreadTimeline: FC = () => {
+  const sessionKey = useAuiState(
+    s => (s.thread.extras as { sessionKey?: string | null } | undefined)?.sessionKey ?? null
+  )
+
+  return <ActiveThreadTimeline key={sessionKey ?? 'default'} sessionKey={sessionKey} />
 }
 
 /** Derived prompt rail for a VISIBLE surface. Split out so the hook body — and
  *  the transcript subscription it opens — never runs for a background tab. */
-const ActiveThreadTimeline: FC = () => {
+const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey }) => {
   // Cheap in the selector, expensive only when it changes: the ids alone tell
   // us whether the RAIL changed. Prompt text is immutable once sent, and an
   // edit rewinds the transcript (dropping every id after it) and re-appends a
@@ -282,8 +358,9 @@ const ActiveThreadTimeline: FC = () => {
 
       const offsets = entries.map(entry => {
         const node = viewport.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(entry.id)}"]`)
+        const target = messageLayoutElement(node)
 
-        return node ? node.getBoundingClientRect().top - top : null
+        return target ? target.getBoundingClientRect().top - top : null
       })
 
       const next = activeTimelineIndex(offsets)
@@ -312,8 +389,13 @@ const ActiveThreadTimeline: FC = () => {
       if (raf) {
         cancelAnimationFrame(raf)
       }
+
+      if (revealRaf) {
+        cancelAnimationFrame(revealRaf)
+        revealRaf = 0
+      }
     }
-  }, [entries])
+  }, [entries, sessionKey])
 
   if (entries.length < MIN_ENTRIES) {
     return null

@@ -58,10 +58,39 @@ if str(PROJECT_ROOT) not in sys.path:
 # would silently stop protecting the operator's actual ~/.hermes (#69385).
 _PRE_SANDBOX_KANBAN_OVERRIDE = os.environ.get("HERMES_KANBAN_HOME", "").strip()
 _PRE_SANDBOX_HERMES_HOME = os.environ.get("HERMES_HOME", "")
-if not os.environ.get("HERMES_HOME"):
-    _SESSION_HERMES_HOME = tempfile.mkdtemp(prefix="hermes-test-home-")
-    os.environ["HERMES_HOME"] = _SESSION_HERMES_HOME
-    atexit.register(shutil.rmtree, _SESSION_HERMES_HOME, True)
+
+
+def _capture_real_kanban_root() -> Path:
+    """Resolve the REAL kanban root from the pre-test environment.
+
+    Uses the pre-sandbox environment snapshot taken at the very top of this
+    file (before the session HERMES_HOME sandbox rewired the env), so the
+    deny-list keeps pointing at the operator's actual root. Mirrors
+    ``kanban_db.kanban_home()`` resolution order:
+    1. ``HERMES_KANBAN_HOME`` env var when set and non-empty
+    2. the real (pre-sandbox) Hermes root otherwise
+    """
+    if _PRE_SANDBOX_KANBAN_OVERRIDE:
+        return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
+    if _PRE_SANDBOX_HERMES_HOME:
+        # HERMES_HOME was genuinely set before the sandbox — honor it via the
+        # normal resolver (it may be a profile dir whose root matters).
+        from hermes_constants import get_default_hermes_root
+        return get_default_hermes_root().resolve()
+    # No pre-existing HERMES_HOME: the real root is the platform default,
+    # NOT the sandbox tempdir now sitting in the env.
+    return (Path.home() / ".hermes").resolve()
+
+
+# Capture BEFORE unconditionally overwriting os.environ["HERMES_HOME"] below.
+_REAL_KANBAN_ROOT = _capture_real_kanban_root()
+
+# Unconditionally isolate HERMES_HOME for the pytest session even when the
+# parent OS environment already sets HERMES_HOME (e.g. Windows desktop setups).
+_SESSION_HERMES_HOME = tempfile.mkdtemp(prefix="hermes-test-home-")
+Path(_SESSION_HERMES_HOME, "logs").mkdir(exist_ok=True)
+os.environ["HERMES_HOME"] = _SESSION_HERMES_HOME
+atexit.register(shutil.rmtree, _SESSION_HERMES_HOME, True)
 
 #: HERMES_HOME as it stood when conftest was imported - i.e. before any test
 #: module could import code that configures logging. Recorded so the guard in
@@ -438,6 +467,7 @@ def _hermetic_environment(tmp_path, monkeypatch):
     (fake_hermes_home / "cron").mkdir()
     (fake_hermes_home / "memories").mkdir()
     (fake_hermes_home / "skills").mkdir()
+    (fake_hermes_home / "logs").mkdir()
     monkeypatch.setenv("HERMES_HOME", str(fake_hermes_home))
 
     # 3b. hermes_state computes ``DEFAULT_DB_PATH = get_hermes_home() / "state.db"``
@@ -453,6 +483,14 @@ def _hermetic_environment(tmp_path, monkeypatch):
         monkeypatch.setattr(
             hermes_state_mod, "DEFAULT_DB_PATH", fake_hermes_home / "state.db"
         )
+
+    # 3c. Pin tui_gateway crash log paths when already imported so exception
+    #     paths in tests never append to the live operator's crash log.
+    fake_crash_log = str(fake_hermes_home / "logs" / "tui_gateway_crash.log")
+    for _tui_mod_name in ("tui_gateway.server", "tui_gateway.entry"):
+        _tui_mod = sys.modules.get(_tui_mod_name)
+        if _tui_mod is not None and hasattr(_tui_mod, "_CRASH_LOG"):
+            monkeypatch.setattr(_tui_mod, "_CRASH_LOG", fake_crash_log)
 
     # 4. Deterministic locale / timezone / hashseed. CI runs in UTC with
     #    C.UTF-8 locale; local dev often doesn't. Pin everything.
@@ -564,31 +602,8 @@ def _neutralize_macos_keychain_creds(request, monkeypatch):
 # allow-list because test-level fixtures legitimately move HERMES_HOME to
 # sibling directories — an allow-list captured at setup time would see the
 # stale autouse-set value and falsely reject hermetic tests (#69385 review).
-
-
-def _capture_real_kanban_root() -> Path:
-    """Resolve the REAL kanban root from the pre-test environment.
-
-    Uses the pre-sandbox environment snapshot taken at the very top of this
-    file (before the session HERMES_HOME sandbox rewired the env), so the
-    deny-list keeps pointing at the operator's actual root. Mirrors
-    ``kanban_db.kanban_home()`` resolution order:
-    1. ``HERMES_KANBAN_HOME`` env var when set and non-empty
-    2. the real (pre-sandbox) Hermes root otherwise
-    """
-    if _PRE_SANDBOX_KANBAN_OVERRIDE:
-        return Path(_PRE_SANDBOX_KANBAN_OVERRIDE).expanduser().resolve()
-    if _PRE_SANDBOX_HERMES_HOME:
-        # HERMES_HOME was genuinely set before the sandbox — honor it via the
-        # normal resolver (it may be a profile dir whose root matters).
-        from hermes_constants import get_default_hermes_root
-        return get_default_hermes_root().resolve()
-    # No pre-existing HERMES_HOME: the real root is the platform default,
-    # NOT the sandbox tempdir now sitting in the env.
-    return (Path.home() / ".hermes").resolve()
-
-
-_REAL_KANBAN_ROOT = _capture_real_kanban_root()
+# (_capture_real_kanban_root and _REAL_KANBAN_ROOT are defined at module top
+# before HERMES_HOME is sandboxed.)
 
 
 @pytest.fixture(autouse=True)
@@ -985,6 +1000,14 @@ def pytest_configure(config):  # noqa: D401 — pytest hook
     # suite runs natively there (POSIX keeps the more reliable signal method).
     if sys.platform == "win32" and getattr(config.option, "timeout_method", None) == "signal":
         config.option.timeout_method = "thread"
+
+    # Defensive fallback: if tui_gateway modules were imported prior to pytest
+    # configuration, pin _CRASH_LOG to the session-isolated HERMES_HOME.
+    session_crash_log = str(Path(_SESSION_HERMES_HOME) / "logs" / "tui_gateway_crash.log")
+    for _tui_mod_name in ("tui_gateway.server", "tui_gateway.entry"):
+        _tui_mod = sys.modules.get(_tui_mod_name)
+        if _tui_mod is not None and hasattr(_tui_mod, "_CRASH_LOG"):
+            _tui_mod._CRASH_LOG = session_crash_log
 
 
 def pytest_collection_modifyitems(config, items):  # noqa: D401 — pytest hook

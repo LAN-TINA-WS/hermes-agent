@@ -96,7 +96,20 @@ def estimate_request_context_tokens(api_payload: Any) -> int:
         if value is None:
             return 0
         if isinstance(value, str):
+            # Inline base64 media payloads (images/video/audio/PDF) should not
+            # be counted at 1 token per 4 base64 chars — a few screenshots
+            # otherwise inflate a 350k session into ~6M+ phantom tokens.
+            if value.startswith("data:") and ";base64," in value[:96]:
+                return 4096
             return len(value)
+        if isinstance(value, dict):
+            if "mimeType" in value or "media_type" in value:
+                raw_data = value.get("data")
+                if isinstance(raw_data, str) and len(raw_data) > 4096:
+                    return 4096 + sum(_chars(v) for k, v in value.items() if k != "data")
+            return sum(_chars(v) for v in value.values())
+        if isinstance(value, (list, tuple)):
+            return sum(_chars(item) for item in value)
         return len(str(value))
 
     def _message_chars(messages: Any) -> int:
@@ -1179,6 +1192,7 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
             base_url=getattr(agent, "_anthropic_base_url", None),
             fast_mode=(agent.request_overrides or {}).get("speed") == "fast",
             drop_context_1m_beta=bool(getattr(agent, "_oauth_1m_beta_disabled", False)),
+            clamp_max_tokens=(ephemeral_out is not None),
         )
         # Nous Portal reads ``tags`` and ``session_id`` as top-level body fields
         # on its Messages route the same way it does on /chat/completions, but
@@ -1429,8 +1443,19 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     Handles reasoning extraction, reasoning_details, and optional tool_calls
     so both the tool-call path and the final-response path share one builder.
     """
+    from agent.vertex_thinking import is_vertex_route, split_vertex_message
+    from agent.gemini_native_adapter import is_native_gemini_base_url
+    vertex_content = None
+    vertex_reasoning = ""
+    _base_url = getattr(agent, "base_url", "") or ""
+    vertex_response = (
+        is_vertex_route(getattr(agent, "provider", ""), _base_url)
+        and not is_native_gemini_base_url(_base_url)
+    )
+    if vertex_response:
+        vertex_content, vertex_reasoning = split_vertex_message(assistant_message)
     assistant_tool_calls = getattr(assistant_message, "tool_calls", None)
-    reasoning_text = agent._extract_reasoning(assistant_message)
+    reasoning_text = agent._extract_reasoning(assistant_message) or vertex_reasoning or None
     _from_structured = bool(reasoning_text)
 
     # Fallback: extract inline <think> blocks from content when no structured
@@ -1455,7 +1480,7 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
         # (gateway, batch, quiet) still get reasoning.
         # Any reasoning that wasn't shown during streaming is caught by the
         # CLI post-response display fallback (cli.py _reasoning_shown_this_turn).
-        if not agent.stream_delta_callback and not agent._stream_callback:
+        if vertex_reasoning or (not agent.stream_delta_callback and not agent._stream_callback):
             try:
                 agent.reasoning_callback(reasoning_text)
             except Exception:
@@ -1463,7 +1488,7 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
 
     # Sanitize surrogates from API response — some models (e.g. Kimi/GLM via Ollama)
     # can return invalid surrogate code points that crash json.dumps() on persist.
-    _raw_content = flatten_message_text(getattr(assistant_message, "content", None))
+    _raw_content = flatten_message_text(vertex_content if vertex_response else getattr(assistant_message, "content", None))
     _san_content = _sanitize_surrogates(_raw_content)
     if reasoning_text:
         reasoning_text = _sanitize_surrogates(reasoning_text)
@@ -1518,6 +1543,8 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
             raw_reasoning_content = model_extra["reasoning_content"]
     if raw_reasoning_content is not None:
         msg["reasoning_content"] = _sanitize_surrogates(raw_reasoning_content)
+    elif vertex_reasoning:
+        msg["reasoning_content"] = _sanitize_surrogates(vertex_reasoning)
     elif assistant_tool_calls and agent._needs_thinking_reasoning_pad():
         # DeepSeek v4 thinking mode and Kimi / Moonshot thinking mode
         # both require reasoning_content on every assistant tool-call
@@ -1739,6 +1766,12 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
     auth resolution and client construction — no duplicated provider→key
     mappings.
     """
+    # 显式关闭模型自动切换时直接停用回退，严格锁定当前选定模型。
+    if getattr(agent, "_auto_model_fallback", True) is False:
+        return False
+    # 用户明确选择 Vertex 时保持模型，不把其上下文交给其他渠道。
+    if str(getattr(agent, "provider", "")).lower() in {"vertex", "custom:vertex"}:
+        return False
     if reason in {FailoverReason.rate_limit, FailoverReason.billing, FailoverReason.upstream_rate_limit}:
         # Only start cooldown when leaving the primary provider.  If we're
         # already on a fallback and chain-switching, the primary wasn't the
@@ -2107,6 +2140,10 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
         # short-circuit the freshly activated fallback before it gets a
         # single stream attempt.
         _reset_stale_streak(agent)
+        # Re-enable vision capability probing for the new fallback provider:
+        # a primary model that rejected image inputs must not poison a
+        # multimodal fallback for the rest of the turn.
+        agent._vision_supported = True
         return True
     except Exception as e:
         if fb_provider == "nous":
@@ -3051,7 +3088,10 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 # detector (which owns retry + diagnostics) could act.  Keep the
                 # socket read timeout in step with the detector so it no longer
                 # preempts it.
-                _stream_read_timeout = _stream_stale_timeout
+                # Keep the socket read timeout slightly ABOVE the stale-stream
+                # detector so the detector (which owns retry + diagnostics +
+                # socket abort) wins the race instead of raw httpx.ReadTimeout.
+                _stream_read_timeout = _stream_stale_timeout + 15.0
                 logger.debug(
                     "Cloud reasoning stream — read timeout raised to %.0fs to "
                     "match stale-stream detector", _stream_read_timeout,
@@ -3069,9 +3109,15 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         _last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
         _active_slot_by_idx: dict = {}  # raw_index -> current slot in tool_calls_acc
         finish_reason = None
+        provider_finish_reason = None
+        provider_finish_message = ""
         model_name = None
         role = "assistant"
         reasoning_parts: list = []
+        refusal_parts: list = []
+        from agent.vertex_thinking import VertexThoughtSplitter, google_thought, is_vertex_route
+        from agent.gemini_native_adapter import is_native_gemini_base_url
+        vertex_splitter = VertexThoughtSplitter() if is_vertex_route(agent.provider, agent.base_url) and not is_native_gemini_base_url(agent.base_url) else None
         usage_obj = None
         _diag = agent._stream_diag_init()
         request_client_holder["diag"] = _diag
@@ -3152,6 +3198,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                             "role": role,
                             "content": "".join(content_parts) or None,
                             "reasoning_content": "".join(reasoning_parts) or None,
+                            "refusal": "".join(refusal_parts) or None,
                             "tool_calls": tool_calls or None,
                         },
                         "finish_reason": finish_reason or "stop",
@@ -3253,12 +3300,42 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             if hasattr(chunk, "model") and chunk.model:
                 model_name = chunk.model
 
+            # Split Google thought parts before either text callback branch.
+            # Some providers emit chunks whose delta is None (usage-only or
+            # role-only frames); touching .content on those raises AttributeError
+            # and kills the whole stream before delivery.
+            if vertex_splitter is not None and delta is not None:
+                visible, inline_reasoning = vertex_splitter.feed(
+                    getattr(delta, "content", None) or "", google_thought(delta)
+                )
+                delta.content = visible
+                if inline_reasoning and not (getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)):
+                    reasoning_parts.append(inline_reasoning)
+                    _fire_first_delta()
+                    agent._fire_reasoning_delta(inline_reasoning)
+
+            # Native leaked-thinking splitter can emit a clean snapshot
+            # override at stream end so stored/complete reasoning drops any
+            # leaked answer prefix.
+            _replace_reasoning = (
+                getattr(delta, "_replace_reasoning", None)
+                if delta is not None
+                else None
+            )
+            if _replace_reasoning is not None:
+                reasoning_parts[:] = [_replace_reasoning] if _replace_reasoning else []
+
             # Accumulate reasoning content
             reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
             if reasoning_text:
                 reasoning_parts.append(reasoning_text)
                 _fire_first_delta()
                 agent._fire_reasoning_delta(reasoning_text)
+
+            # Accumulate refusal / policy-block explanation if delivered in stream delta.
+            refusal_text = getattr(delta, "refusal", None) if delta is not None else None
+            if isinstance(refusal_text, str) and refusal_text:
+                refusal_parts.append(refusal_text)
 
             # Accumulate text content — fire callback only when no tool calls
             if delta and delta.content:
@@ -3361,6 +3438,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
             if chunk.choices[0].finish_reason:
                 finish_reason = chunk.choices[0].finish_reason
+            _chunk_pfr = getattr(chunk.choices[0], "provider_finish_reason", None)
+            if _chunk_pfr:
+                provider_finish_reason = _chunk_pfr
+                provider_finish_message = str(
+                    getattr(chunk.choices[0], "provider_finish_message", "") or ""
+                )
 
             # Usage in the final chunk
             if hasattr(chunk, "usage") and chunk.usage:
@@ -3393,6 +3476,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             )
             message = getattr(first_choice, "message", None)
             if message is not None:
+                if vertex_splitter is not None:
+                    from agent.vertex_thinking import split_vertex_message
+                    clean_content, thought = split_vertex_message(message)
+                    message.content = clean_content
+                    if thought and not (getattr(message, "reasoning_content", None) or getattr(message, "reasoning", None)):
+                        message.reasoning_content = thought
                 reasoning_text = (
                     getattr(message, "reasoning_content", None)
                     or getattr(message, "reasoning", None)
@@ -3405,6 +3494,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     _fire_first_delta()
                     agent._fire_stream_delta(content)
             return final_response
+
+        if vertex_splitter is not None:
+            visible_tail, reasoning_tail = vertex_splitter.flush()
+            if reasoning_tail:
+                reasoning_parts.append(reasoning_tail)
+                agent._fire_reasoning_delta(reasoning_tail)
+            if visible_tail:
+                content_parts.append(visible_tail)
+                if not tool_calls_acc:
+                    agent._fire_stream_delta(visible_tail)
 
         # Build mock response matching non-streaming shape
         full_content = "".join(content_parts) or None
@@ -3497,20 +3596,22 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 dropped_tool_names=_dropped_names or None,
             )
 
-        # Text-only stream drop: the upstream closed the connection (or the
-        # SSE stream simply ended) with no finish_reason after delivering
-        # text content but no tool calls.  Without this guard the partial
-        # text is silently stamped finish_reason="stop" and the turn ends as
-        # if complete — the model's intended next step is lost (#32086).
+        # Text-only / reasoning-only stream drop: the upstream closed the
+        # connection (or the SSE stream simply ended) with no finish_reason
+        # after delivering text or reasoning content but no tool calls.
+        # Without this guard the partial output is silently stamped
+        # finish_reason="stop" and the turn ends as if complete (or enters
+        # empty-response loops on reasoning-only drops) (#32086).
         _text_only_dropped_no_finish = (
             finish_reason is None
-            and content_parts
+            and (content_parts or reasoning_parts)
             and not tool_calls_acc
         )
         if _text_only_dropped_no_finish:
             logger.warning(
-                "Stream ended with no finish_reason after delivering text "
-                "with no tool calls; treating as a mid-stream drop."
+                "Stream ended with no finish_reason after delivering %s "
+                "with no tool calls; treating as a mid-stream drop.",
+                "text" if content_parts else "reasoning only",
             )
             return _build_partial_stream_stub(
                 role, full_content,
@@ -3523,17 +3624,25 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             effective_finish_reason = "length"
 
         full_reasoning = "".join(reasoning_parts) or None
+        full_refusal = "".join(refusal_parts) or None
         mock_message = SimpleNamespace(
             role=role,
             content=full_content,
             tool_calls=mock_tool_calls,
             reasoning_content=full_reasoning,
+            refusal=full_refusal,
         )
         mock_choice = SimpleNamespace(
             index=0,
             message=mock_message,
             finish_reason=effective_finish_reason,
         )
+        if provider_finish_reason:
+            mock_message.provider_finish_reason = provider_finish_reason
+            mock_choice.provider_finish_reason = provider_finish_reason
+            if provider_finish_message:
+                mock_message.provider_finish_message = provider_finish_message
+                mock_choice.provider_finish_message = provider_finish_message
         return SimpleNamespace(
             id="stream-" + str(uuid.uuid4()),
             model=model_name,
@@ -3772,11 +3881,24 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                             type(e).__name__,
                         )
                         return
+                    _raw_exc = (
+                        e.__cause__
+                        if getattr(e, "code", None) == "gemini_stream_error"
+                        and getattr(e, "__cause__", None) is not None
+                        else e
+                    )
                     _is_timeout = isinstance(
-                        e, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout)
+                        _raw_exc, (_httpx.ReadTimeout, _httpx.ConnectTimeout, _httpx.PoolTimeout)
                     )
                     _is_conn_err = isinstance(
-                        e, (_httpx.ConnectError, _httpx.RemoteProtocolError, ConnectionError)
+                        _raw_exc,
+                        (
+                            _httpx.ConnectError,
+                            _httpx.RemoteProtocolError,
+                            _httpx.ReadError,
+                            _httpx.WriteError,
+                            ConnectionError,
+                        ),
                     )
                     _is_stream_parse_err = agent._is_provider_stream_parse_error(e)
                     _is_empty_stream = isinstance(e, EmptyStreamError)
@@ -4325,15 +4447,34 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 )
             except Exception:
                 _content_filter_terminated = False
-            _stub = SimpleNamespace(
-                id=PARTIAL_STREAM_STUB_ID,
-                model=getattr(agent, "model", "unknown"),
-                choices=[SimpleNamespace(
-                    index=0, message=_stub_msg, finish_reason=_stub_finish_reason,
-                )],
-                usage=None,
-                _dropped_tool_names=_partial_names or None,
-            )
+            if getattr(agent, "api_mode", None) == "anthropic_messages":
+                # Native Anthropic responses use ``content`` blocks and
+                # ``stop_reason`` rather than OpenAI ``choices``. Returning an
+                # OpenAI-shaped stub fails AnthropicTransport.validate_response
+                # and discards partial-stream recovery.
+                _stub_blocks = (
+                    [SimpleNamespace(type="text", text=_partial_text)]
+                    if _partial_text
+                    else []
+                )
+                _stub = SimpleNamespace(
+                    id=PARTIAL_STREAM_STUB_ID,
+                    model=getattr(agent, "model", "unknown"),
+                    content=_stub_blocks,
+                    stop_reason="max_tokens",
+                    usage=None,
+                    _dropped_tool_names=_partial_names or None,
+                )
+            else:
+                _stub = SimpleNamespace(
+                    id=PARTIAL_STREAM_STUB_ID,
+                    model=getattr(agent, "model", "unknown"),
+                    choices=[SimpleNamespace(
+                        index=0, message=_stub_msg, finish_reason=_stub_finish_reason,
+                    )],
+                    usage=None,
+                    _dropped_tool_names=_partial_names or None,
+                )
             if _content_filter_terminated:
                 _stub._content_filter_terminated = True
             # Partial-stream stub: chunks WERE received (deltas fired), so

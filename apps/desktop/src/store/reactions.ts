@@ -2,6 +2,7 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { activeGateway } from '@/store/gateway'
 import { notifyError } from '@/store/notifications'
 import { $activeSessionId, $messages, setMessages } from '@/store/session'
+import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import type { MessageReaction } from '@/types/hermes'
 
 /** The six iOS Tapback defaults, in Apple's order. */
@@ -29,16 +30,35 @@ export function applyReaction(
   return [...without, { emoji, author, at: Date.now() / 1000 }]
 }
 
-function writeReactions(messageId: string, reactions: MessageReaction[], rowId?: number) {
+function writeReactions(
+  sessionId: string,
+  messageId: string,
+  reactions: MessageReaction[],
+  rowId?: number
+) {
+  const mapMessages = (messages: ChatMessage[]) =>
+    messages.map(message =>
+      message.id === messageId ? { ...message, reactions, ...(rowId === undefined ? {} : { rowId }) } : message
+    )
+
   // A NEW ChatMessage object per change is load-bearing: the runtime
   // repository caches normalized ThreadMessages in a WeakMap keyed by
   // ChatMessage identity, so a mutation in place renders stale.
   // Keyed by the renderer id, not rowId: a live message has no rowId yet.
-  setMessages(messages =>
-    messages.map(message =>
-      message.id === messageId ? { ...message, reactions, ...(rowId === undefined ? {} : { rowId }) } : message
-    )
-  )
+  const delegate = sessionTileDelegate()
+
+  if (delegate && $sessionStates.get()[sessionId]) {
+    delegate.updateSession(sessionId, state => ({
+      ...state,
+      messages: mapMessages(state.messages)
+    }))
+
+    return
+  }
+
+  if (sessionId === $activeSessionId.get()) {
+    setMessages(mapMessages)
+  }
 }
 
 /**
@@ -51,14 +71,15 @@ function writeReactions(messageId: string, reactions: MessageReaction[], rowId?:
 export async function toggleMessageReaction(
   message: ChatMessage,
   emoji: null | string,
-  author: MessageReaction['author'] = 'user'
+  author: MessageReaction['author'] = 'user',
+  targetSessionId?: string | null
 ): Promise<void> {
   // A live message hasn't round-tripped through a resume yet, so it carries no
   // rowId. Rather than disable the affordance (which made reactions invisible
   // in any active conversation), let the backend resolve the newest row of
   // this role — which is exactly the message being reacted to.
   const rowId = message.rowId
-  const sessionId = $activeSessionId.get()
+  const sessionId = targetSessionId ?? $activeSessionId.get()
   const gateway = activeGateway()
 
   if (!sessionId || !gateway) {
@@ -67,9 +88,11 @@ export async function toggleMessageReaction(
     return
   }
 
-  const snapshot = $messages.get().find(m => m.id === message.id)?.reactions
+  const currentMessages =
+    $sessionStates.get()[sessionId]?.messages ?? (sessionId === $activeSessionId.get() ? $messages.get() : [])
+  const snapshot = currentMessages.find(m => m.id === message.id)?.reactions ?? message.reactions
 
-  writeReactions(message.id, applyReaction(snapshot, emoji, author))
+  writeReactions(sessionId, message.id, applyReaction(snapshot, emoji, author))
 
   try {
     const result = await gateway.request<MessageReactResponse>('message.react', {
@@ -80,11 +103,11 @@ export async function toggleMessageReaction(
     })
 
     // Learn the row id from the response so later toggles address it directly.
-    writeReactions(message.id, result?.reactions ?? [], result?.row_id)
+    writeReactions(sessionId, message.id, result?.reactions ?? [], result?.row_id)
   } catch (err) {
     // Be optimistic, THEN honest: a rejected write rolls back visibly and says
     // why, instead of the reaction quietly vanishing (desktop AGENTS.md).
-    writeReactions(message.id, snapshot ?? [])
+    writeReactions(sessionId, message.id, snapshot ?? [])
     notifyError(err, 'Could not react')
   }
 }

@@ -148,6 +148,13 @@ export function useVoiceConversation({
       try {
         const result = await handle.stop()
 
+        if (!enabledRef.current) {
+          dropSpeechSession()
+          setStatus('idle')
+
+          return
+        }
+
         if (!result || (!result.heardSpeech && !forceTranscribe) || !onTranscribeAudio) {
           if (enabledRef.current && !mutedRef.current && !busyRef.current && statusRef.current !== 'speaking') {
             pendingStartRef.current = true
@@ -160,6 +167,13 @@ export function useVoiceConversation({
 
         try {
           const transcript = (await onTranscribeAudio(result.audio)).trim()
+
+          if (!enabledRef.current) {
+            dropSpeechSession()
+            setStatus('idle')
+
+            return
+          }
 
           if (!transcript) {
             if (enabledRef.current) {
@@ -186,8 +200,15 @@ export function useVoiceConversation({
           awaitingSpokenResponseRef.current = true
           dropSpeechSession()
           await onSubmit(transcript)
-          setStatus('thinking')
+          setStatus(enabledRef.current ? 'thinking' : 'idle')
         } catch (error) {
+          if (!enabledRef.current) {
+            dropSpeechSession()
+            setStatus('idle')
+
+            return
+          }
+
           notifyError(error, voiceCopy.transcriptionFailed)
 
           if (enabledRef.current && !mutedRef.current && !busyRef.current) {
@@ -245,6 +266,13 @@ export function useVoiceConversation({
         },
         onSilence: () => void handleTurn()
       })
+
+      if (!enabledRef.current) {
+        handle.cancel()
+
+        return
+      }
+
       setStatus('listening')
       // Clear any prior turn-timeout before arming a fresh one. Each listen
       // cycle reassigns turnTimeoutRef; without clearing first, a stale 60s
@@ -326,6 +354,13 @@ export function useVoiceConversation({
       try {
         const transcript = (await onTranscribeAudio(audio)).trim()
 
+        if (!enabledRef.current) {
+          dropSpeechSession()
+          setStatus('idle')
+
+          return
+        }
+
         if (!transcript) {
           resumeListening()
 
@@ -347,16 +382,30 @@ export function useVoiceConversation({
         // path refuses while `busy`, so wait for the interrupt to settle.
         const deadline = Date.now() + INTERRUPT_SETTLE_TIMEOUT_MS
 
-        while (busyRef.current && Date.now() < deadline) {
+        while (enabledRef.current && busyRef.current && Date.now() < deadline) {
           await new Promise(resolve => window.setTimeout(resolve, 100))
+        }
+
+        if (!enabledRef.current) {
+          dropSpeechSession()
+          setStatus('idle')
+
+          return
         }
 
         awaitingSpokenResponseRef.current = true
         dropSpeechSession()
         consumePendingResponse()
         await onSubmit(transcript)
-        setStatus('thinking')
+        setStatus(enabledRef.current ? 'thinking' : 'idle')
       } catch (error) {
+        if (!enabledRef.current) {
+          dropSpeechSession()
+          setStatus('idle')
+
+          return
+        }
+
         notifyError(error, voiceCopy.transcriptionFailed)
         resumeListening()
       }
@@ -644,6 +693,19 @@ export function useVoiceConversation({
         return
       }
 
+      const target = event.target
+
+      if (
+        target instanceof HTMLElement &&
+        (target.isContentEditable ||
+          target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          Boolean(target.closest('[contenteditable="true"], input, textarea, select')))
+      ) {
+        return
+      }
+
       if (statusRef.current !== 'listening') {
         return
       }
@@ -731,6 +793,17 @@ export function useVoiceConversation({
 
     wasEnabledRef.current = enabled
   }, [enabled, end, start])
+
+  const endRef = useRef(end)
+  endRef.current = end
+
+  useEffect(
+    () => () => {
+      enabledRef.current = false
+      void endRef.current()
+    },
+    []
+  )
 
   return { end, level, muted, start, status, stopTurn, toggleMute }
 }

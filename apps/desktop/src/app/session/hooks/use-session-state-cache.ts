@@ -4,8 +4,9 @@ import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { preserveLocalAssistantErrors } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { persistInFlightTurnState } from '@/lib/inflight-turn-journal'
+import { clearInFlightTurnJournal, persistInFlightTurnState } from '@/lib/inflight-turn-journal'
 import { setMutableRef } from '@/lib/mutable-ref'
+import { normalizeProfileKey } from '@/store/profile'
 import {
   $activeSessionId,
   $busy,
@@ -20,15 +21,17 @@ import {
   setTurnStartedAt,
   setYoloActive
 } from '@/store/session'
-import { publishSessionState } from '@/store/session-states'
+import { clearTileRuntimeBinding, dropSessionState, publishSessionState } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../types'
+import { cleanupSessionResources } from '../cleanup-session-resources'
 
 import { chatMessageArraysEquivalent } from './use-session-actions/utils'
 
 interface SessionStateCacheOptions {
   activeSessionId: string | null
   busyRef: MutableRefObject<boolean>
+  onEvictSessionRuntime?: (runtimeId: string, storedSessionId?: string | null) => void
   selectedStoredSessionId: string | null
   setAwaitingResponse: (awaiting: boolean) => void
   setBusy: (busy: boolean) => void
@@ -48,11 +51,14 @@ function syncRuntimeMetadataToView(state: ClientSessionState) {
 export function useSessionStateCache({
   activeSessionId,
   busyRef,
+  onEvictSessionRuntime,
   selectedStoredSessionId,
   setAwaitingResponse,
   setBusy,
   setMessages
 }: SessionStateCacheOptions) {
+  const onEvictSessionRuntimeRef = useRef(onEvictSessionRuntime)
+  onEvictSessionRuntimeRef.current = onEvictSessionRuntime
   const busy = useStore($busy)
   const activeSessionIdRef = useRef<string | null>(activeSessionId)
   const selectedStoredSessionIdRef = useRef<string | null>(selectedStoredSessionId)
@@ -88,75 +94,148 @@ export function useSessionStateCache({
   // Runtime id whose transcript currently occupies `$messages` — lets the
   // flush below tell a same-session refresh from a thread switch.
   const viewSessionIdRef = useRef<string | null>(null)
+  // Durable storedSessionId whose messages currently occupy `$messages` — lets
+  // resumeSession tell whether `$messages.get()` actually belongs to the target
+  // session even if `selectedStoredSessionIdRef` already flipped before awaits.
+  const messagesOwnerStoredIdRef = useRef<string | null>(null)
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     setMutableRef(busyRef, busy)
   }, [busy, busyRef])
 
-  const ensureSessionState = useCallback((sessionId: string, storedSessionId?: string | null) => {
-    const existing = sessionStateByRuntimeIdRef.current.get(sessionId)
+  const ensureSessionState = useCallback(
+    (sessionId: string, storedSessionId?: string | null, profile?: string | null) => {
+      const normalizedProfile = profile?.trim() ? normalizeProfileKey(profile) : undefined
+      const existing = sessionStateByRuntimeIdRef.current.get(sessionId)
 
-    if (existing) {
-      if (storedSessionId !== undefined && storedSessionId !== existing.storedSessionId) {
-        // Stored id changed (e.g. auto-compression rotated it). Create a NEW
-        // state object rather than mutating in place — updateSessionState needs
-        // the PREVIOUS state to detect transitions (busy→idle, id rotation).
-        const updated = { ...existing, storedSessionId }
+      if (existing) {
+        const storedChanged = storedSessionId !== undefined && storedSessionId !== existing.storedSessionId
+        const profileChanged = normalizedProfile !== undefined && normalizedProfile !== existing.profile
 
-        sessionStateByRuntimeIdRef.current.set(sessionId, updated)
+        if (storedChanged || profileChanged) {
+          // Stored id (e.g. auto-compression rotation) or owning profile changed.
+          // Create a NEW state object rather than mutating in place —
+          // updateSessionState needs the PREVIOUS state to detect transitions.
+          const updated = {
+            ...existing,
+            ...(storedChanged ? { storedSessionId } : {}),
+            ...(profileChanged ? { profile: normalizedProfile } : {})
+          }
 
-        // Drop the obsolete stored→runtime reverse mapping as soon as the id
-        // rotates (e.g. auto-compression forks a continuation). Leaving the
-        // stale key lets getRuntimeIdForStoredSession resolve the old stored id
-        // to this runtime, which the compression route-follow logic relies on
-        // being absent. The rotation signal was previously emitted centrally
-        // from handleTransition (session-states.ts), but updateSessionState
-        // now skips publishSessionState (and thus handleTransition) when the
-        // updater is a no-op — fire it here so the route-follow effect still
-        // tracks compression without needing a dummy state write.
-        if (existing.storedSessionId && existing.storedSessionId !== storedSessionId) {
-          runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
+          sessionStateByRuntimeIdRef.current.set(sessionId, updated)
 
-          // A rotation event needs a real next id — a null/cleared stored id
-          // is a detach, not a rotation the route-follow effect should chase.
-          if (storedSessionId && sessionId === $activeSessionId.get()) {
-            setActiveSessionStoredIdRotation({
-              nextStoredSessionId: storedSessionId,
-              previousStoredSessionId: existing.storedSessionId,
-              runtimeSessionId: sessionId
-            })
+          // Drop the obsolete stored→runtime reverse mapping as soon as the id
+          // rotates (e.g. auto-compression forks a continuation). Leaving the
+          // stale key lets getRuntimeIdForStoredSession resolve the old stored id
+          // to this runtime, which the compression route-follow logic relies on
+          // being absent. The rotation signal was previously emitted centrally
+          // from handleTransition (session-states.ts), but updateSessionState
+          // now skips publishSessionState (and thus handleTransition) when the
+          // updater is a no-op — fire it here so the route-follow effect still
+          // tracks compression without needing a dummy state write.
+          if (storedChanged && existing.storedSessionId && existing.storedSessionId !== storedSessionId) {
+            runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
+            clearInFlightTurnJournal(existing.storedSessionId)
+
+            // A rotation event needs a real next id — a null/cleared stored id
+            // is a detach, not a rotation the route-follow effect should chase.
+            if (storedSessionId && sessionId === $activeSessionId.get()) {
+              setActiveSessionStoredIdRotation({
+                nextStoredSessionId: storedSessionId,
+                previousStoredSessionId: existing.storedSessionId,
+                runtimeSessionId: sessionId
+              })
+            }
+          }
+
+          if (storedChanged && storedSessionId) {
+            runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
           }
         }
 
-        if (storedSessionId) {
-          runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
-        }
+        return sessionStateByRuntimeIdRef.current.get(sessionId)!
       }
 
-      return sessionStateByRuntimeIdRef.current.get(sessionId)!
-    }
+      const created = createClientSessionState(storedSessionId ?? null, [], normalizedProfile)
+      sessionStateByRuntimeIdRef.current.set(sessionId, created)
 
-    const created = createClientSessionState(storedSessionId ?? null)
-    sessionStateByRuntimeIdRef.current.set(sessionId, created)
+      if (storedSessionId) {
+        runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
+      }
 
-    if (storedSessionId) {
-      runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
-    }
-
-    return created
-  }, [])
+      return created
+    },
+    []
+  )
 
   const resetViewSync = useCallback(() => {
     // Drop any RAF-pending transcript stage so a backgrounded turn cannot
     // repaint over the chat the user just switched to (#47709 / #47743).
     pendingViewStateRef.current = null
     viewSessionIdRef.current = null
+    messagesOwnerStoredIdRef.current = null
 
     if (viewSyncRafRef.current !== null && typeof window !== 'undefined') {
       window.cancelAnimationFrame(viewSyncRafRef.current)
       viewSyncRafRef.current = null
     }
+  }, [])
+
+  const clearSessionStateCache = useCallback(() => {
+    const runtimeIds = [...sessionStateByRuntimeIdRef.current.keys()]
+    const storedIds = [...runtimeIdByStoredSessionIdRef.current.keys()]
+
+    resetViewSync()
+    sessionStateByRuntimeIdRef.current.clear()
+    runtimeIdByStoredSessionIdRef.current.clear()
+    cleanupSessionResources({ runtimeIds })
+
+    for (const runtimeId of runtimeIds) {
+      onEvictSessionRuntimeRef.current?.(runtimeId, undefined)
+    }
+
+    for (const storedId of storedIds) {
+      onEvictSessionRuntimeRef.current?.('', storedId)
+    }
+  }, [resetViewSync])
+
+  const evictSessionRuntime = useCallback((runtimeId: string) => {
+    const existing = sessionStateByRuntimeIdRef.current.get(runtimeId)
+    const droppedStoredIds: string[] = []
+    sessionStateByRuntimeIdRef.current.delete(runtimeId)
+
+    if (existing?.storedSessionId) {
+      droppedStoredIds.push(existing.storedSessionId)
+
+      if (runtimeIdByStoredSessionIdRef.current.get(existing.storedSessionId) === runtimeId) {
+        runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
+      }
+    }
+
+    for (const [storedId, mappedRuntimeId] of runtimeIdByStoredSessionIdRef.current.entries()) {
+      if (mappedRuntimeId === runtimeId) {
+        runtimeIdByStoredSessionIdRef.current.delete(storedId)
+        droppedStoredIds.push(storedId)
+      }
+    }
+
+    if (pendingViewStateRef.current?.sessionId === runtimeId) {
+      pendingViewStateRef.current = null
+    }
+
+    if (viewSessionIdRef.current === runtimeId) {
+      viewSessionIdRef.current = null
+    }
+
+    dropSessionState(runtimeId)
+    clearTileRuntimeBinding(runtimeId)
+    cleanupSessionResources({
+      clearQueuesAndDrafts: false,
+      runtimeIds: [runtimeId],
+      storedIds: droppedStoredIds
+    })
+    onEvictSessionRuntimeRef.current?.(runtimeId, existing?.storedSessionId)
   }, [])
 
   const flushPendingViewState = useCallback(() => {
@@ -196,6 +275,7 @@ export function useSessionStateCache({
     }
 
     viewSessionIdRef.current = pending.sessionId
+    messagesOwnerStoredIdRef.current = pending.state.storedSessionId ?? null
 
     syncRuntimeMetadataToView(pending.state)
     setBusy(pending.state.busy)
@@ -208,7 +288,7 @@ export function useSessionStateCache({
   }, [busyRef, setAwaitingResponse, setBusy, setMessages])
 
   const syncSessionStateToView = useCallback(
-    (sessionId: string, state: ClientSessionState) => {
+    (sessionId: string, state: ClientSessionState, immediate = false) => {
       // Only the currently-viewed session may stage into the shared `$messages`
       // view. A background session (e.g. one still busy and emitting stream /
       // error updates after the user toggled away) must update its own cache
@@ -226,16 +306,14 @@ export function useSessionStateCache({
       pendingViewStateRef.current = { sessionId, state }
 
       // Terminal / attention transitions (turn finished, error, or the agent is
-      // now waiting on the user) MUST reach the view immediately. Electron
-      // throttles `requestAnimationFrame` to ~0 while the window is
-      // backgrounded, occluded, or unfocused, so an RAF-deferred flush can be
-      // stranded in `pendingViewStateRef` indefinitely — that's the "new chat
-      // stuck on Thinking until I refocus / F5" bug. Flush these synchronously
-      // (cancelling any in-flight RAF, since we're about to publish the latest
-      // state anyway). The plain busy heartbeat stays RAF-batched: that
-      // coalescing exists only to keep periodic `session.info` updates from
-      // churning `$messages` and jerking the scroll position while reading.
-      const isCriticalTransition = !state.busy || state.needsInput
+      // now waiting on the user) — and explicit/cross-session switches — MUST
+      // reach the view immediately. Electron throttles `requestAnimationFrame`
+      // to ~0 while the window is backgrounded, occluded, or unfocused, so an
+      // RAF-deferred flush can be stranded in `pendingViewStateRef` indefinitely
+      // — that's the "new chat stuck on Thinking until I refocus / F5" bug.
+      // Plain same-session busy heartbeats stay RAF-batched.
+      const isSessionSwitch = viewSessionIdRef.current !== null && viewSessionIdRef.current !== sessionId
+      const isCriticalTransition = !state.busy || state.needsInput || immediate || isSessionSwitch
 
       if (isCriticalTransition) {
         if (viewSyncRafRef.current !== null && typeof window !== 'undefined') {
@@ -280,9 +358,11 @@ export function useSessionStateCache({
     (
       sessionId: string,
       updater: (state: ClientSessionState) => ClientSessionState,
-      storedSessionId?: string | null
+      storedSessionId?: string | null,
+      profile?: string | null
     ) => {
-      const previous = ensureSessionState(sessionId, storedSessionId)
+      const prevBeforeEnsure = sessionStateByRuntimeIdRef.current.get(sessionId)
+      const previous = ensureSessionState(sessionId, storedSessionId, profile)
       // Give the updater the raw previous state so it can return the same
       // reference when nothing changed (the caller sees a no-op). Previously
       // the param was always a fresh spread, so every call looked like a
@@ -291,11 +371,13 @@ export function useSessionStateCache({
       const next = updater(previous)
 
       // If the updater returned the same reference, nothing changed for this
-      // session — skip the store write, publishSessionState, and view sync.
-      // The cache entry was already updated by ensureSessionState (if
-      // storedSessionId rotated); the caller gets its return value from the
-      // cache, so stale reads don't regress.
+      // session — skip the store write, publishSessionState, and view sync,
+      // unless ensureSessionState newly stamped or updated `profile`.
       if (next === previous) {
+        if (previous.profile !== prevBeforeEnsure?.profile) {
+          publishSessionState(sessionId, previous)
+        }
+
         return previous
       }
 
@@ -329,8 +411,11 @@ export function useSessionStateCache({
 
   return {
     activeSessionIdRef,
+    clearSessionStateCache,
     ensureSessionState,
+    evictSessionRuntime,
     getRuntimeIdForStoredSession,
+    messagesOwnerStoredIdRef,
     resetViewSync,
     runtimeIdByStoredSessionIdRef,
     selectedStoredSessionIdRef,

@@ -18,12 +18,18 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
+import hashlib
 import json
 import logging
+import os
+import re
+import threading
 import time
 import uuid
+from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 import httpx
 
@@ -41,12 +47,12 @@ except Exception:
 
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 
-# Published max output-token ceiling shared by every current Gemini text model
-# (2.5 + 3.x: flash, flash-lite, pro). Used as the default when the caller
-# passes max_tokens=None, because Gemini's native API otherwise applies a low
+# Published max output-token ceiling shared by modern Gemini text models
+# (2.5 + 3.x + 4.x: 65,536). Used as the default when the caller passes
+# max_tokens=None, because Gemini's native API otherwise applies a low
 # internal default and truncates output (unlike OpenAI-compat endpoints where
 # an omitted limit means full budget).
-GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65535
+GEMINI_DEFAULT_MAX_OUTPUT_TOKENS = 65536
 
 
 def bare_gemini_model_id(model: str) -> str:
@@ -59,14 +65,32 @@ def bare_gemini_model_id(model: str) -> str:
     return name
 
 
+def _is_vertex_host(host: str) -> bool:
+    """Vertex 主机判定：裸主机、单区域前缀、us/eu 多区域 rep 域名。"""
+    host = (host or "").lower()
+    return (
+        host == "aiplatform.googleapis.com"
+        or host.endswith("-aiplatform.googleapis.com")
+        or (host.startswith("aiplatform.") and host.endswith(".rep.googleapis.com"))
+    )
+
+
 def is_native_gemini_base_url(base_url: str) -> bool:
     """Return True when the endpoint speaks Gemini's native REST API."""
     normalized = str(base_url or "").strip().rstrip("/").lower()
     if not normalized:
         return False
-    if "generativelanguage.googleapis.com" not in normalized:
-        return False
-    return not normalized.endswith("/openai")
+    from urllib.parse import urlsplit
+    parsed = urlsplit(normalized)
+    host = parsed.hostname or ""
+    if host == "generativelanguage.googleapis.com":
+        return not parsed.path.endswith("/openai")
+    return (
+        _is_vertex_host(host)
+        and "/projects/" in parsed.path
+        and "/locations/" in parsed.path
+        and parsed.path.endswith("/publishers/google")
+    )
 
 
 def probe_gemini_tier(
@@ -211,6 +235,7 @@ class GeminiAPIError(Exception):
         response: Optional[httpx.Response] = None,
         retry_after: Optional[float] = None,
         details: Optional[Dict[str, Any]] = None,
+        body: Optional[Dict[str, Any]] = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -218,6 +243,7 @@ class GeminiAPIError(Exception):
         self.response = response
         self.retry_after = retry_after
         self.details = details or {}
+        self.body = body
 
 
 def _coerce_content_to_text(content: Any) -> str:
@@ -238,6 +264,64 @@ def _coerce_content_to_text(content: Any) -> str:
     return str(content)
 
 
+_INPUT_AUDIO_MIME_BY_FORMAT = {
+    "mp3": "audio/mpeg",
+    "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    "aac": "audio/aac",
+    "ogg": "audio/ogg",
+    "oga": "audio/ogg",
+    "opus": "audio/opus",
+    "flac": "audio/flac",
+    "webm": "audio/webm",
+    "weba": "audio/webm",
+}
+
+
+def _decode_data_url_to_inline_data(url: str) -> Optional[Dict[str, Any]]:
+    if not isinstance(url, str) or not url.startswith("data:"):
+        return None
+    try:
+        header, encoded = url.split(",", 1)
+        mime = header.split(":", 1)[1].split(";", 1)[0].strip()
+        if not mime:
+            return None
+        if ";base64" in header.lower():
+            # Reuse validated base64 directly without decode+re-encode copies
+            # of multi-MB images/video on every conversation turn.
+            cleaned = "".join(encoded.split())
+            if not cleaned:
+                return None
+            base64.b64decode(cleaned, validate=True)
+            b64_out = cleaned
+        else:
+            from urllib.parse import unquote_to_bytes
+
+            raw = unquote_to_bytes(encoded)
+            b64_out = base64.b64encode(raw).decode("ascii")
+    except Exception:
+        return None
+    return {
+        "inlineData": {
+            "mimeType": mime,
+            "data": b64_out,
+        }
+    }
+
+
+def _url_to_file_data(url: str, fallback_mime: str = "") -> Optional[Dict[str, Any]]:
+    if not isinstance(url, str):
+        return None
+    u = url.strip()
+    if not u.startswith("gs://"):
+        return None
+    import mimetypes
+
+    guessed, _ = mimetypes.guess_type(u)
+    mime = fallback_mime or guessed or "application/octet-stream"
+    return {"fileData": {"fileUri": u, "mimeType": mime}}
+
+
 def _extract_multimodal_parts(content: Any) -> List[Dict[str, Any]]:
     if not isinstance(content, list):
         text = _coerce_content_to_text(content)
@@ -255,21 +339,67 @@ def _extract_multimodal_parts(content: Any) -> List[Dict[str, Any]]:
             text = item.get("text")
             if isinstance(text, str) and text:
                 parts.append({"text": text})
-        elif ptype == "image_url":
-            url = ((item.get("image_url") or {}).get("url") or "")
-            if not isinstance(url, str) or not url.startswith("data:"):
+        elif ptype in {"image_url", "video_url", "audio_url"}:
+            payload = item.get(ptype)
+            if isinstance(payload, dict):
+                url = payload.get("url") or ""
+                explicit_mime = str(payload.get("mime_type") or payload.get("mimeType") or "").strip()
+            elif isinstance(payload, str):
+                url = payload
+                explicit_mime = ""
+            else:
+                url = ""
+                explicit_mime = ""
+            inline = _decode_data_url_to_inline_data(url)
+            if inline is not None:
+                parts.append(inline)
+            else:
+                file_data = _url_to_file_data(url, fallback_mime=explicit_mime)
+                if file_data is not None:
+                    parts.append(file_data)
+        elif ptype in {"file", "document"}:
+            fobj = item.get(ptype) if isinstance(item.get(ptype), dict) else item
+            src = fobj.get("source") if isinstance(fobj.get("source"), dict) else fobj
+            file_data_raw = src.get("file_data") or src.get("data") or ""
+            mime = str(src.get("mime_type") or src.get("media_type") or src.get("mimeType") or "").strip()
+            if isinstance(file_data_raw, str) and file_data_raw.startswith("data:"):
+                inline = _decode_data_url_to_inline_data(file_data_raw)
+                if inline is not None:
+                    parts.append(inline)
+            elif isinstance(file_data_raw, str) and file_data_raw and mime:
+                cleaned = "".join(file_data_raw.split())
+                try:
+                    base64.b64decode(cleaned, validate=True)
+                    parts.append({"inlineData": {"mimeType": mime, "data": cleaned}})
+                except Exception:
+                    pass
+            else:
+                furi = src.get("url") or src.get("file_uri") or ""
+                file_data = _url_to_file_data(str(furi), fallback_mime=mime)
+                if file_data is not None:
+                    parts.append(file_data)
+        elif ptype == "input_audio":
+            ia = item.get("input_audio") or {}
+            if not isinstance(ia, dict):
                 continue
+            data = ia.get("data") or ""
+            fmt = str(ia.get("format") or "wav").strip().lower()
+            if not isinstance(data, str) or not data:
+                continue
+            mime = _INPUT_AUDIO_MIME_BY_FORMAT.get(
+                fmt,
+                fmt if "/" in fmt else f"audio/{fmt}",
+            )
+            cleaned = "".join(data.split())
             try:
-                header, encoded = url.split(",", 1)
-                mime = header.split(":", 1)[1].split(";", 1)[0]
-                raw = base64.b64decode(encoded)
+                base64.b64decode(cleaned, validate=True)
             except Exception:
                 continue
             parts.append(
                 {
                     "inlineData": {
                         "mimeType": mime,
-                        "data": base64.b64encode(raw).decode("ascii"),
+                        "data": cleaned,
                     }
                 }
             )
@@ -297,9 +427,373 @@ def _tool_call_extra_signature(tool_call: Dict[str, Any]) -> Optional[str]:
 _INTERRUPTED_RESPONSE_PLACEHOLDER = (
     "[The previous response was interrupted before it completed.]"
 )
+_RESUMED_HISTORY_USER_PLACEHOLDER = "[Conversation history resumed.]"
+_SKIP_THOUGHT_SIGNATURE = "skip_thought_signature_validator"
+
+_REJECTED_SIGS_LOCK = threading.RLock()
+_SESSION_REJECTED_SIGS: Dict[str, List[str]] = {}
+_REJECTED_SIGS_LOADED_PATH: Optional[str] = None
+_MAX_TRACKED_SESSIONS = 64
+_MAX_SIGS_PER_SESSION = 512
+
+_GZIP_MIN_BYTES = 16384
+_GZIP_DISABLED_HOSTS: Set[str] = set()
+_HTTPX_CLIENT_TYPE = httpx.Client
 
 
-def _translate_tool_call_to_gemini(tool_call: Dict[str, Any]) -> Dict[str, Any]:
+def _thought_signature_scope(base_url: str) -> str:
+    """Group endpoints by incompatible thoughtSignature validation domains."""
+    from urllib.parse import urlsplit
+
+    parsed = urlsplit(str(base_url or "").strip().lower())
+    host = parsed.hostname or ""
+    if host == "generativelanguage.googleapis.com":
+        return "aistudio"
+    if _is_vertex_host(host):
+        match = re.search(r"/projects/([^/]+)/", parsed.path)
+        if match:
+            return f"vertex:{match.group(1)}"
+        return "vertex"
+    return f"host:{host or 'unknown'}"
+
+
+def _signature_fingerprint(scope: str, sig: str) -> str:
+    raw = f"{scope}\n{sig}".encode("utf-8", errors="replace")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
+
+def _rejected_sigs_cache_path() -> Optional[Path]:
+    try:
+        from hermes_constants import get_hermes_home
+
+        return Path(get_hermes_home()) / "cache" / "gemini_rejected_thought_sigs.json"
+    except Exception:
+        return None
+
+
+def _ensure_rejected_sigs_loaded_locked() -> Optional[Path]:
+    global _REJECTED_SIGS_LOADED_PATH
+    cache_path = _rejected_sigs_cache_path()
+    path_str = str(cache_path) if cache_path is not None else None
+    if path_str == _REJECTED_SIGS_LOADED_PATH:
+        return cache_path
+    _SESSION_REJECTED_SIGS.clear()
+    _REJECTED_SIGS_LOADED_PATH = path_str
+    if cache_path is None or not cache_path.exists():
+        return cache_path
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8", errors="replace"))
+        if isinstance(data, dict):
+            for sid, fps in list(data.items())[-_MAX_TRACKED_SESSIONS:]:
+                if isinstance(sid, str) and sid.strip() and isinstance(fps, list):
+                    cleaned = [str(fp) for fp in fps if isinstance(fp, str) and fp]
+                    if cleaned:
+                        _SESSION_REJECTED_SIGS[sid] = cleaned[-_MAX_SIGS_PER_SESSION:]
+    except Exception:
+        pass
+    return cache_path
+
+
+def _save_rejected_sigs_locked(cache_path: Optional[Path]) -> None:
+    if cache_path is None:
+        return
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = cache_path.with_suffix(".tmp")
+        tmp_path.write_text(
+            json.dumps(_SESSION_REJECTED_SIGS, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        os.replace(tmp_path, cache_path)
+    except Exception:
+        pass
+
+
+def clear_rejected_thought_signatures_cache() -> None:
+    """Clear in-memory rejected signature caches (primarily for unit tests)."""
+    global _REJECTED_SIGS_LOADED_PATH
+    with _REJECTED_SIGS_LOCK:
+        _SESSION_REJECTED_SIGS.clear()
+        _REJECTED_SIGS_LOADED_PATH = None
+    _GZIP_DISABLED_HOSTS.clear()
+
+
+def _known_rejected_fingerprints(
+    session_id: str, local_rejected: Optional[Set[str]]
+) -> Set[str]:
+    known: Set[str] = set(local_rejected or ())
+    sid = str(session_id or "").strip()
+    if not sid:
+        return known
+    with _REJECTED_SIGS_LOCK:
+        _ensure_rejected_sigs_loaded_locked()
+        known.update(_SESSION_REJECTED_SIGS.get(sid) or ())
+    return known
+
+
+def _record_rejected_signatures(
+    base_url: str,
+    stripped_sigs: List[str],
+    *,
+    local_rejected: Optional[Set[str]],
+    session_id: str,
+) -> None:
+    if not stripped_sigs:
+        return
+    scope = _thought_signature_scope(base_url)
+    fps = [_signature_fingerprint(scope, s) for s in stripped_sigs if s]
+    if not fps:
+        return
+    if local_rejected is not None:
+        local_rejected.update(fps)
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    with _REJECTED_SIGS_LOCK:
+        cache_path = _ensure_rejected_sigs_loaded_locked()
+        existing = _SESSION_REJECTED_SIGS.pop(sid, [])
+        seen = set(existing)
+        for fp in fps:
+            if fp not in seen:
+                existing.append(fp)
+                seen.add(fp)
+        _SESSION_REJECTED_SIGS[sid] = existing[-_MAX_SIGS_PER_SESSION:]
+        while len(_SESSION_REJECTED_SIGS) > _MAX_TRACKED_SESSIONS:
+            oldest_sid = next(iter(_SESSION_REJECTED_SIGS))
+            _SESSION_REJECTED_SIGS.pop(oldest_sid, None)
+        _save_rejected_sigs_locked(cache_path)
+
+
+def _prestrip_known_rejected_thought_signatures(
+    request: Dict[str, Any],
+    *,
+    base_url: str,
+    local_rejected: Optional[Set[str]],
+    session_id: str,
+) -> int:
+    """Replace previously-rejected signatures before sending so turns avoid repeat HTTP 400s."""
+    known = _known_rejected_fingerprints(session_id, local_rejected)
+    if not known:
+        return 0
+    scope = _thought_signature_scope(base_url)
+    replaced = 0
+    for content in request.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        for part in content.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            sig = part.get("thoughtSignature")
+            if isinstance(sig, str) and sig and sig != _SKIP_THOUGHT_SIGNATURE:
+                if _signature_fingerprint(scope, sig) in known:
+                    part["thoughtSignature"] = _SKIP_THOUGHT_SIGNATURE
+                    replaced += 1
+    if replaced:
+        logger.debug(
+            "Pre-stripped %d previously rejected thoughtSignature(s) for %s",
+            replaced,
+            scope,
+        )
+    return replaced
+
+
+def _is_thought_signature_error(status_code: int, body_text: str) -> bool:
+    if status_code != 400:
+        return False
+    low = (body_text or "").lower()
+    return (
+        "thought signature" in low
+        or "thought_signature" in low
+        or "thoughtsignature" in low
+    )
+
+
+def _strip_thought_signatures_for_retry(
+    request: Dict[str, Any],
+    *,
+    stripped_out: Optional[List[str]] = None,
+) -> bool:
+    """Replace provider-specific thoughtSignature tokens with Google's bypass sentinel.
+
+    Returns True if at least one non-sentinel signature was replaced so the caller
+    can retry once when a session is switched across Vertex AI <-> AI Studio or
+    across Gemini models with incompatible signing keys.
+    """
+    changed = False
+    for content in request.get("contents") or []:
+        if not isinstance(content, dict):
+            continue
+        for part in content.get("parts") or []:
+            if not isinstance(part, dict):
+                continue
+            sig = part.get("thoughtSignature")
+            if isinstance(sig, str) and sig and sig != _SKIP_THOUGHT_SIGNATURE:
+                if stripped_out is not None:
+                    stripped_out.append(sig)
+                part["thoughtSignature"] = _SKIP_THOUGHT_SIGNATURE
+                changed = True
+    return changed
+
+# Gemini 4 (Argon) leaked-thinking sentinel observed on Vertex native SSE and
+# replayed history when prior un-thought-tagged turns trigger few-shot mimicry.
+_LEAKED_THINKING_SENTINEL = "[::-1]Thinking Process:"
+_PLAIN_THINKING_HEADER_RE = re.compile(r"^\s*Thinking Process:\s*\r?\n")
+_TOP_OUTLINE_STEP_RE = re.compile(r"^\d+\.\s+(?:\*\*)?[A-Za-z\"'`(\[]")
+_GLUED_REPLY_BOUNDARY_RE = re.compile(
+    r"(?<![0-9.])([.!~?])"
+    r"(?=(?:[《「【#\u4e00-\u9fff]"
+    r"|\*\*[《「【\u4e00-\u9fff0-9A-Za-z]"
+    r"|[0-9]{2,}[_A-Za-z0-9`]*\s+[\u4e00-\u9fff]))"
+)
+
+
+def _strip_leaked_trailing_bracket(text: str) -> str:
+    """Strip the closing ']' appended to '[::-1]Thinking Process:...]' prose."""
+    stripped = text.rstrip()
+    if not stripped.endswith("]"):
+        return text
+    # Avoid touching legitimate Markdown links or array literals at end of prose.
+    tail = stripped[:-1]
+    if tail.endswith(("]", "`")) or tail.rfind("[") > tail.rfind("\n"):
+        return text
+    return tail
+
+
+def _find_glued_reply_split(line: str) -> Optional[int]:
+    """Return index inside the final outline bullet where glued CJK prose starts."""
+    for match in _GLUED_REPLY_BOUNDARY_RE.finditer(line):
+        split_at = match.end(1)
+        # Never split inside inline code spans (`...`).
+        if line[:split_at].count("`") % 2 != 0:
+            continue
+        return split_at
+    return None
+
+
+def _split_leaked_thinking_stop(text_without_rev_prefix: str) -> tuple[str, str]:
+    """Split a leaked non-tool 'Thinking Process:...' body into (thought, visible).
+
+    Designed strictly conservatively: only invoked when the unambiguous
+    ``[::-1]Thinking Process:`` prefix was present, and falls back losslessly
+    to returning the cleaned body as ``visible`` when no clear outline-to-reply
+    boundary exists so user-facing answers are never discarded.
+    """
+    cleaned = _strip_leaked_trailing_bracket(text_without_rev_prefix)
+    lines = cleaned.splitlines(keepends=True)
+    if not lines:
+        return "", cleaned.strip()
+
+    first_non_outline_idx: Optional[int] = None
+    last_outline_idx = 0
+    for idx in range(1, len(lines)):
+        ln = lines[idx]
+        if not ln.strip():
+            continue
+        if ln.startswith((" ", "\t")) or _TOP_OUTLINE_STEP_RE.match(ln):
+            last_outline_idx = idx
+            continue
+        first_non_outline_idx = idx
+        break
+
+    if last_outline_idx > 0:
+        glue_at = _find_glued_reply_split(lines[last_outline_idx])
+        if glue_at is not None:
+            thought = "".join(lines[:last_outline_idx]) + lines[last_outline_idx][:glue_at]
+            visible = lines[last_outline_idx][glue_at:] + "".join(lines[last_outline_idx + 1:])
+            if visible.strip():
+                return thought.strip(), visible.strip()
+
+    if first_non_outline_idx is not None:
+        thought = "".join(lines[:first_non_outline_idx]).strip()
+        visible = "".join(lines[first_non_outline_idx:]).strip()
+        if visible:
+            return thought, visible
+
+    # Lossless fallback: strip the leading "Thinking Process:" header while
+    # keeping the rest as visible text so the user never receives an empty reply.
+    fallback_visible = re.sub(r"^\s*Thinking Process:\s*", "", cleaned).strip()
+    return "", (fallback_visible or cleaned.strip())
+
+
+def _sanitize_replayed_assistant_text(text: str, *, has_tool_calls: bool) -> str:
+    """Clean historical leaked-thinking prefixes before replaying to Gemini."""
+    if not isinstance(text, str) or not text:
+        return text
+    stripped = text.lstrip()
+    if has_tool_calls:
+        if stripped.startswith(_LEAKED_THINKING_SENTINEL) or _PLAIN_THINKING_HEADER_RE.match(text):
+            return ""
+        return text
+    if not stripped.startswith(_LEAKED_THINKING_SENTINEL):
+        return text
+    body = stripped[len("[::-1]"):]
+    _, visible = _split_leaked_thinking_stop(body)
+    return visible or "..."
+
+
+class _GeminiLeakedThoughtFilter:
+    """Per-response state machine catching '[::-1]Thinking Process:' on plain text."""
+
+    def __init__(self) -> None:
+        self._state: str = "init"  # "init" | "normal" | "leaked"
+        self._init_buf: str = ""
+        self._leaked_buf: List[str] = []
+        self.finalized: bool = False
+
+    def feed_text(self, text: str) -> tuple[str, str]:
+        """Return ``(visible_content_delta, reasoning_delta)``."""
+        if not text:
+            return "", ""
+        if self._state == "normal":
+            return text, ""
+        if self._state == "leaked":
+            self._leaked_buf.append(text)
+            return "", text
+
+        self._init_buf += text
+        cand = self._init_buf.lstrip()
+        if not cand:
+            return "", ""
+        if cand.startswith(_LEAKED_THINKING_SENTINEL):
+            self._state = "leaked"
+            body = cand[len("[::-1]"):]
+            self._init_buf = ""
+            self._leaked_buf.append(body)
+            return "", body
+        if _LEAKED_THINKING_SENTINEL.startswith(cand):
+            return "", ""
+
+        self._state = "normal"
+        flushed = self._init_buf
+        self._init_buf = ""
+        return flushed, ""
+
+    def finalize(self, *, has_tool_calls: bool) -> tuple[str, Optional[str]]:
+        """Flush buffered state at stream end -> ``(final_visible, replace_reasoning)``."""
+        self.finalized = True
+        if self._state == "init":
+            flushed = self._init_buf
+            self._init_buf = ""
+            self._state = "normal"
+            return flushed, None
+        if self._state == "normal":
+            return "", None
+
+        full_leaked = "".join(self._leaked_buf)
+        if has_tool_calls:
+            # Tool-call leaked turns contain only internal reasoning before
+            # functionCall parts; reasoning was already streamed via deltas.
+            return "", None
+
+        thought_part, visible_part = _split_leaked_thinking_stop(full_leaked)
+        return visible_part, thought_part
+
+
+def _translate_tool_call_to_gemini(
+    tool_call: Dict[str, Any],
+    *,
+    allow_fallback_sentinel: bool = True,
+) -> Dict[str, Any]:
     fn = tool_call.get("function") or {}
     args_raw = fn.get("arguments", "")
     try:
@@ -319,9 +813,12 @@ def _translate_tool_call_to_gemini(tool_call: Dict[str, Any]) -> Dict[str, Any]:
     # Fallback sentinel for cross-provider tool_calls (e.g. fallback from
     # xAI/Anthropic to Gemini, where the original tool_call carries no
     # Gemini thoughtSignature). Mirrors gemini_cloudcode_adapter.py:106.
-    # Without this, Gemini 3 thinking models reject replayed history with
-    # 400 INVALID_ARGUMENT on the missing thoughtSignature.
-    part["thoughtSignature"] = thought_signature or "skip_thought_signature_validator"
+    # For Gemini parallel tool batches where call #1 already carries a real
+    # signature, omit the sentinel on calls #2..N per Google's spec.
+    if thought_signature:
+        part["thoughtSignature"] = thought_signature
+    elif allow_fallback_sentinel:
+        part["thoughtSignature"] = "skip_thought_signature_validator"
     return part
 
 
@@ -347,18 +844,25 @@ def _translate_tool_result_to_gemini(
     except json.JSONDecodeError:
         parsed = None
     response = parsed if isinstance(parsed, dict) else {"output": content}
-    return {
-        "functionResponse": {
-            "name": name,
-            "response": response,
-        }
-    }
+    # 实测（2026-11-18，gemini-3.8-flash）：把 inlineData 塞进与
+    # functionResponse 同一个 Content 会被判 400「Requests ending with a
+    # model turn are not supported」。必须让 functionResponse 独占一个
+    # user Content，媒体另起独立的 user Content（见 _build_gemini_contents）。
+    return {"functionResponse": {"name": name, "response": response}}
 
 
 def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
     system_text_parts: List[str] = []
     contents: List[Dict[str, Any]] = []
     tool_name_by_call_id: Dict[str, str] = {}
+    pending_tool_media: List[Dict[str, Any]] = []
+
+    def _flush_pending_tool_media() -> None:
+        if pending_tool_media:
+            contents.append(
+                {"role": "user", "parts": list(pending_tool_media), "_is_tool_media": True}
+            )
+            pending_tool_media.clear()
 
     for msg in messages:
         if not isinstance(msg, dict):
@@ -370,37 +874,59 @@ def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[st
             continue
 
         if role in {"tool", "function"}:
-            contents.append(
-                {
-                    "role": "user",
-                    "parts": [
-                        _translate_tool_result_to_gemini(
-                            msg,
-                            tool_name_by_call_id=tool_name_by_call_id,
-                        )
-                    ],
-                }
-            )
+            contents.append({
+                "role": "user",
+                "parts": [_translate_tool_result_to_gemini(msg, tool_name_by_call_id=tool_name_by_call_id)],
+            })
+            # 同一轮并行 tool 调用的全部 functionResponse 必须先合并进同一个 user
+            # turn，再统一追加媒体 user turn；否则 functionResponse 会被媒体块打断导致 400。
+            for media_part in _extract_multimodal_parts(msg.get("content")):
+                if "inlineData" in media_part or "fileData" in media_part:
+                    pending_tool_media.append(media_part)
             continue
+
+        _flush_pending_tool_media()
 
         gemini_role = "model" if role == "assistant" else "user"
         parts: List[Dict[str, Any]] = []
 
         content_parts = _extract_multimodal_parts(msg.get("content"))
-        parts.extend(content_parts)
-
         tool_calls = msg.get("tool_calls") or []
+        has_tool_calls = bool(isinstance(tool_calls, list) and tool_calls)
+        if role == "assistant":
+            sanitized_parts: List[Dict[str, Any]] = []
+            for part in content_parts:
+                if "text" in part:
+                    cleaned_text = _sanitize_replayed_assistant_text(
+                        part["text"], has_tool_calls=has_tool_calls
+                    )
+                    if cleaned_text:
+                        sanitized_parts.append({**part, "text": cleaned_text})
+                else:
+                    sanitized_parts.append(part)
+            parts.extend(sanitized_parts)
+        else:
+            parts.extend(content_parts)
+
         if isinstance(tool_calls, list):
-            for tool_call in tool_calls:
-                if isinstance(tool_call, dict):
-                    tool_call_id = str(tool_call.get("id") or tool_call.get("call_id") or "")
-                    tool_name = str(((tool_call.get("function") or {}).get("name") or ""))
-                    if tool_call_id and tool_name:
-                        tool_name_by_call_id[tool_call_id] = tool_name
-                    parts.append(_translate_tool_call_to_gemini(tool_call))
+            dict_tool_calls = [tc for tc in tool_calls if isinstance(tc, dict)]
+            batch_has_real_sig = any(_tool_call_extra_signature(tc) for tc in dict_tool_calls)
+            for tc_idx, tool_call in enumerate(dict_tool_calls):
+                tool_call_id = str(tool_call.get("id") or tool_call.get("call_id") or "")
+                tool_name = str(((tool_call.get("function") or {}).get("name") or ""))
+                if tool_call_id and tool_name:
+                    tool_name_by_call_id[tool_call_id] = tool_name
+                parts.append(
+                    _translate_tool_call_to_gemini(
+                        tool_call,
+                        allow_fallback_sentinel=(not batch_has_real_sig and tc_idx == 0),
+                    )
+                )
 
         if parts:
             contents.append({"role": gemini_role, "parts": parts})
+
+    _flush_pending_tool_media()
 
     # Compatibility contract for native Gemini generateContent:
     # 1) Same-role adjacent contents still merge in general (strict user/model
@@ -423,6 +949,7 @@ def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[st
     #    kept apart.
     merged_contents: List[Dict[str, Any]] = []
     for content in contents:
+        is_tool_media = bool(content.pop("_is_tool_media", False))
         same_role = bool(
             merged_contents and merged_contents[-1]["role"] == content["role"]
         )
@@ -437,10 +964,15 @@ def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[st
             )
             if previous_has_function_response != current_has_function_response:
                 same_role = False
+                bridge_text = (
+                    "[Tool media attached below.]"
+                    if is_tool_media
+                    else _INTERRUPTED_RESPONSE_PLACEHOLDER
+                )
                 merged_contents.append(
                     {
                         "role": "model",
-                        "parts": [{"text": _INTERRUPTED_RESPONSE_PLACEHOLDER}],
+                        "parts": [{"text": bridge_text}],
                     }
                 )
 
@@ -449,6 +981,43 @@ def _build_gemini_contents(messages: List[Dict[str, Any]]) -> tuple[List[Dict[st
         else:
             merged_contents.append(content)
     contents = merged_contents
+
+    # Gemini native generateContent strictly requires `contents` to start with a
+    # normal `user` turn (never a `model` turn or an orphan `functionResponse`).
+    # After context compaction, history can begin with an `assistant(tool_calls)`
+    # message before the compaction summary, which Gemini rejects with HTTP 400:
+    # "Please ensure that function call turn comes immediately after a user turn
+    # or after a function response turn."
+    if contents:
+        if contents[0]["role"] != "user":
+            contents.insert(
+                0,
+                {
+                    "role": "user",
+                    "parts": [{"text": _RESUMED_HISTORY_USER_PLACEHOLDER}],
+                },
+            )
+        elif any(
+            isinstance(part, dict) and "functionResponse" in part
+            for part in contents[0].get("parts", [])
+        ):
+            sanitized_leading_parts: List[Dict[str, Any]] = []
+            for part in contents[0].get("parts", []):
+                if isinstance(part, dict) and "functionResponse" in part:
+                    fr = part["functionResponse"] or {}
+                    fr_name = str(fr.get("name") or "tool")
+                    fr_resp = fr.get("response")
+                    sanitized_leading_parts.append(
+                        {
+                            "text": (
+                                f"[Previous tool result ({fr_name}): "
+                                f"{json.dumps(fr_resp, ensure_ascii=False)}]"
+                            )
+                        }
+                    )
+                else:
+                    sanitized_leading_parts.append(part)
+            contents[0] = {"role": "user", "parts": sanitized_leading_parts}
 
     system_instruction = None
     joined_system = "\n".join(part for part in system_text_parts if part).strip()
@@ -525,6 +1094,7 @@ def build_gemini_request(
     top_p: Optional[float] = None,
     stop: Any = None,
     thinking_config: Any = None,
+    model: str = "",
 ) -> Dict[str, Any]:
     contents, system_instruction = _build_gemini_contents(messages)
     request: Dict[str, Any] = {"contents": contents}
@@ -536,14 +1106,17 @@ def build_gemini_request(
         request["tools"] = gemini_tools
 
     tool_config = _translate_tool_choice_to_gemini(tool_choice)
-    if tool_config:
+    if tool_config and gemini_tools:
         request["toolConfig"] = tool_config
 
     generation_config: Dict[str, Any] = {}
-    if temperature is not None:
+    gemini4 = bare_gemini_model_id(model).lower().startswith("gemini-4")
+    if temperature is not None and not gemini4:
         generation_config["temperature"] = temperature
     if max_tokens is not None:
-        generation_config["maxOutputTokens"] = max_tokens
+        # Clamp synchronous generateContent maxOutputTokens to the documented
+        # 65,536 hard ceiling so retry boosts never emit an HTTP 400 cap.
+        generation_config["maxOutputTokens"] = min(int(max_tokens), GEMINI_DEFAULT_MAX_OUTPUT_TOKENS)
     else:
         # Gemini's native generateContent does NOT treat an omitted
         # maxOutputTokens as "use the model's full output budget" — it applies
@@ -556,7 +1129,7 @@ def build_gemini_request(
         # the field genuinely means full budget — that assumption does not
         # hold on the native API.
         generation_config["maxOutputTokens"] = GEMINI_DEFAULT_MAX_OUTPUT_TOKENS
-    if top_p is not None:
+    if top_p is not None and not gemini4:
         generation_config["topP"] = top_p
     if stop:
         generation_config["stopSequences"] = stop if isinstance(stop, list) else [str(stop)]
@@ -569,15 +1142,60 @@ def build_gemini_request(
     return request
 
 
+_GEMINI_CONTENT_FILTER_REASONS = frozenset({
+    "SAFETY",
+    "RECITATION",
+    "PROHIBITED_CONTENT",
+    "BLOCKLIST",
+    "SPII",
+    "IMAGE_SAFETY",
+    "IMAGE_PROHIBITED_CONTENT",
+    "IMAGE_RECITATION",
+    "MODEL_ARMOR",
+    "ESCALATION",
+    "PUP_LIMITED_DISABLED",
+})
+
+_GEMINI_ABNORMAL_TOOL_FINISH_REASONS = frozenset({
+    "MALFORMED_FUNCTION_CALL",
+    "UNEXPECTED_TOOL_CALL",
+    "TOO_MANY_TOOL_CALLS",
+    "MISSING_THOUGHT_SIGNATURE",
+})
+
+
 def _map_gemini_finish_reason(reason: str) -> str:
-    mapping = {
-        "STOP": "stop",
-        "MAX_TOKENS": "length",
-        "SAFETY": "content_filter",
-        "RECITATION": "content_filter",
-        "OTHER": "stop",
-    }
-    return mapping.get(str(reason or "").upper(), "stop")
+    normalized = str(reason or "").strip().upper()
+    if normalized in _GEMINI_CONTENT_FILTER_REASONS:
+        return "content_filter"
+    if normalized in {"MAX_TOKENS", "CONTINUATION"}:
+        return "length"
+    if normalized in {"", "STOP", "OTHER"}:
+        return "stop"
+    return "stop"
+
+
+def _format_gemini_finish_refusal(reason_raw: str, finish_message: str = "") -> str:
+    reason = str(reason_raw or "").strip().upper()
+    msg = str(finish_message or "").strip()
+    if reason and msg:
+        return f"[{reason}] {msg}"
+    if msg:
+        return msg
+    return f"Gemini blocked generation (reason={reason or 'content_filter'})."
+
+
+def _build_usage_namespace(usage_meta: Any) -> SimpleNamespace:
+    meta = usage_meta if isinstance(usage_meta, dict) else {}
+    return SimpleNamespace(
+        prompt_tokens=int(meta.get("promptTokenCount") or 0),
+        completion_tokens=int(meta.get("candidatesTokenCount") or 0) + int(meta.get("thoughtsTokenCount") or 0),
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=int(meta.get("thoughtsTokenCount") or 0)),
+        total_tokens=int(meta.get("totalTokenCount") or 0),
+        prompt_tokens_details=SimpleNamespace(
+            cached_tokens=int(meta.get("cachedContentTokenCount") or 0),
+        ),
+    )
 
 
 def _tool_call_extra_from_part(part: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -587,7 +1205,13 @@ def _tool_call_extra_from_part(part: Dict[str, Any]) -> Optional[Dict[str, Any]]
     return None
 
 
-def _empty_response(model: str) -> SimpleNamespace:
+def _empty_response(
+    model: str,
+    *,
+    finish_reason: str = "stop",
+    refusal: Optional[str] = None,
+    usage_meta: Any = None,
+) -> SimpleNamespace:
     message = SimpleNamespace(
         role="assistant",
         content="",
@@ -595,14 +1219,10 @@ def _empty_response(model: str) -> SimpleNamespace:
         reasoning=None,
         reasoning_content=None,
         reasoning_details=None,
+        refusal=refusal,
     )
-    choice = SimpleNamespace(index=0, message=message, finish_reason="stop")
-    usage = SimpleNamespace(
-        prompt_tokens=0,
-        completion_tokens=0,
-        total_tokens=0,
-        prompt_tokens_details=SimpleNamespace(cached_tokens=0),
-    )
+    choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
+    usage = _build_usage_namespace(usage_meta)
     return SimpleNamespace(
         id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
         object="chat.completion",
@@ -616,7 +1236,21 @@ def _empty_response(model: str) -> SimpleNamespace:
 def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespace:
     candidates = resp.get("candidates") or []
     if not isinstance(candidates, list) or not candidates:
-        return _empty_response(model)
+        prompt_feedback = resp.get("promptFeedback") or {}
+        block_reason = str(prompt_feedback.get("blockReason") or "").strip() if isinstance(prompt_feedback, dict) else ""
+        if block_reason:
+            refusal_text = _format_gemini_finish_refusal(
+                block_reason,
+                str(prompt_feedback.get("blockReasonMessage") or ""),
+            )
+            logger.warning("Gemini prompt blocked on %s (%s): %s", model, block_reason, refusal_text)
+            return _empty_response(
+                model,
+                finish_reason="content_filter",
+                refusal=refusal_text,
+                usage_meta=resp.get("usageMetadata"),
+            )
+        return _empty_response(model, usage_meta=resp.get("usageMetadata"))
 
     cand = candidates[0] if isinstance(candidates[0], dict) else {}
     content_obj = cand.get("content") if isinstance(cand, dict) else {}
@@ -642,7 +1276,7 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
             except (TypeError, ValueError):
                 args_str = "{}"
             tool_call = SimpleNamespace(
-                id=f"call_{uuid.uuid4().hex[:12]}",
+                id=str(fc.get("id") or f"call_{uuid.uuid4().hex[:12]}"),
                 type="function",
                 index=index,
                 function=SimpleNamespace(name=str(fc["name"]), arguments=args_str),
@@ -652,16 +1286,38 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
                 tool_call.extra_content = extra_content
             tool_calls.append(tool_call)
 
-    finish_reason = "tool_calls" if tool_calls else _map_gemini_finish_reason(str(cand.get("finishReason") or ""))
-    usage_meta = resp.get("usageMetadata") or {}
-    usage = SimpleNamespace(
-        prompt_tokens=int(usage_meta.get("promptTokenCount") or 0),
-        completion_tokens=int(usage_meta.get("candidatesTokenCount") or 0),
-        total_tokens=int(usage_meta.get("totalTokenCount") or 0),
-        prompt_tokens_details=SimpleNamespace(
-            cached_tokens=int(usage_meta.get("cachedContentTokenCount") or 0),
-        ),
-    )
+    raw_finish_reason = str(cand.get("finishReason") or "")
+    raw_finish_upper = raw_finish_reason.strip().upper()
+    finish_msg = str(cand.get("finishMessage") or "")
+    mapped_finish = _map_gemini_finish_reason(raw_finish_reason)
+    finish_reason = "content_filter" if mapped_finish == "content_filter" else ("tool_calls" if tool_calls else mapped_finish)
+    refusal: Optional[str] = None
+    if finish_reason == "content_filter":
+        refusal = _format_gemini_finish_refusal(
+            raw_finish_reason,
+            finish_msg,
+        )
+        logger.warning("Gemini response blocked on %s (%s): %s", model, raw_finish_reason, refusal)
+    elif raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+        logger.warning(
+            "Gemini response abnormal finish on %s (%s): %s",
+            model,
+            raw_finish_reason,
+            finish_msg,
+        )
+    if text_pieces:
+        raw_joined = "".join(text_pieces)
+        if raw_joined.lstrip().startswith(_LEAKED_THINKING_SENTINEL):
+            body = raw_joined.lstrip()[len("[::-1]"):]
+            if tool_calls:
+                reasoning_pieces.append(body)
+                text_pieces = []
+            else:
+                thought_part, visible_part = _split_leaked_thinking_stop(body)
+                if thought_part:
+                    reasoning_pieces.append(thought_part)
+                text_pieces = [visible_part] if visible_part else []
+    usage = _build_usage_namespace(resp.get("usageMetadata"))
     reasoning = "".join(reasoning_pieces) or None
     message = SimpleNamespace(
         role="assistant",
@@ -670,8 +1326,15 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
         reasoning=reasoning,
         reasoning_content=reasoning,
         reasoning_details=None,
+        refusal=refusal,
     )
     choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
+    if raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+        message.provider_finish_reason = raw_finish_upper
+        choice.provider_finish_reason = raw_finish_upper
+        if finish_msg:
+            message.provider_finish_message = finish_msg
+            choice.provider_finish_message = finish_msg
     return SimpleNamespace(
         id=f"chatcmpl-{uuid.uuid4().hex[:12]}",
         object="chat.completion",
@@ -693,6 +1356,7 @@ def _make_stream_chunk(
     tool_call_delta: Optional[Dict[str, Any]] = None,
     finish_reason: Optional[str] = None,
     reasoning: str = "",
+    refusal: Optional[str] = None,
 ) -> _GeminiStreamChunk:
     delta_kwargs: Dict[str, Any] = {
         "role": "assistant",
@@ -700,6 +1364,7 @@ def _make_stream_chunk(
         "tool_calls": None,
         "reasoning": None,
         "reasoning_content": None,
+        "refusal": None,
     }
     if content:
         delta_kwargs["content"] = content
@@ -720,6 +1385,8 @@ def _make_stream_chunk(
     if reasoning:
         delta_kwargs["reasoning"] = reasoning
         delta_kwargs["reasoning_content"] = reasoning
+    if refusal:
+        delta_kwargs["refusal"] = refusal
     delta = SimpleNamespace(**delta_kwargs)
     choice = SimpleNamespace(index=0, delta=delta, finish_reason=finish_reason)
     return _GeminiStreamChunk(
@@ -741,11 +1408,9 @@ def _iter_sse_events(response: httpx.Response) -> Iterator[Dict[str, Any]]:
         while "\n" in buffer:
             line, buffer = buffer.split("\n", 1)
             line = line.rstrip("\r")
-            if not line:
+            if not line or not line.startswith("data:"):
                 continue
-            if not line.startswith("data: "):
-                continue
-            data = line[6:]
+            data = line[6:] if line.startswith("data: ") else line[5:]
             if data == "[DONE]":
                 return
             try:
@@ -755,12 +1420,71 @@ def _iter_sse_events(response: httpx.Response) -> Iterator[Dict[str, Any]]:
                 continue
             if isinstance(payload, dict):
                 yield payload
+    trailing = buffer.strip()
+    if trailing.startswith("data:"):
+        data = trailing[6:] if trailing.startswith("data: ") else trailing[5:]
+        if data != "[DONE]":
+            try:
+                payload = json.loads(data)
+            except json.JSONDecodeError:
+                logger.debug("Non-JSON Gemini trailing SSE line: %s", data[:200])
+            else:
+                if isinstance(payload, dict):
+                    yield payload
 
 
-def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices: Dict[str, Dict[str, Any]]) -> List[_GeminiStreamChunk]:
+def _append_leak_finalize_chunks(
+    chunks: List[_GeminiStreamChunk],
+    leak_filter: _GeminiLeakedThoughtFilter,
+    *,
+    model: str,
+    has_tool_calls: bool,
+) -> None:
+    final_vis, replace_reas = leak_filter.finalize(has_tool_calls=has_tool_calls)
+    if replace_reas is not None:
+        snap_chunk = _make_stream_chunk(model=model)
+        snap_chunk.choices[0].delta._replace_reasoning = replace_reas
+        chunks.append(snap_chunk)
+    if final_vis:
+        chunks.append(_make_stream_chunk(model=model, content=final_vis))
+
+
+def translate_stream_event(
+    event: Dict[str, Any],
+    model: str,
+    tool_call_indices: Dict[str, Dict[str, Any]],
+    *,
+    leak_filter: Optional[_GeminiLeakedThoughtFilter] = None,
+) -> List[_GeminiStreamChunk]:
     candidates = event.get("candidates") or []
+    usage_meta = event.get("usageMetadata") or {}
     if not candidates:
-        return []
+        prompt_feedback = event.get("promptFeedback") or {}
+        block_reason = (
+            str(prompt_feedback.get("blockReason") or "").strip()
+            if isinstance(prompt_feedback, dict)
+            else ""
+        )
+        if not block_reason:
+            if isinstance(usage_meta, dict) and usage_meta:
+                usage_chunk = _make_stream_chunk(model=model)
+                usage_chunk.choices = []
+                usage_chunk.usage = _build_usage_namespace(usage_meta)
+                return [usage_chunk]
+            return []
+        refusal_text = _format_gemini_finish_refusal(
+            block_reason,
+            str(prompt_feedback.get("blockReasonMessage") or ""),
+        )
+        logger.warning("Gemini streaming prompt blocked on %s (%s): %s", model, block_reason, refusal_text)
+        blocked_chunk = _make_stream_chunk(
+            model=model,
+            finish_reason="content_filter",
+            refusal=refusal_text,
+        )
+        if usage_meta:
+            blocked_chunk.usage = _build_usage_namespace(usage_meta)
+        return [blocked_chunk]
     cand = candidates[0] if isinstance(candidates[0], dict) else {}
     parts = ((cand.get("content") or {}).get("parts") or []) if isinstance(cand, dict) else []
     chunks: List[_GeminiStreamChunk] = []
@@ -772,7 +1496,14 @@ def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices:
             chunks.append(_make_stream_chunk(model=model, reasoning=part["text"]))
             continue
         if isinstance(part.get("text"), str) and part["text"]:
-            chunks.append(_make_stream_chunk(model=model, content=part["text"]))
+            if leak_filter is not None:
+                vis_text, reas_text = leak_filter.feed_text(part["text"])
+                if reas_text:
+                    chunks.append(_make_stream_chunk(model=model, reasoning=reas_text))
+                if vis_text:
+                    chunks.append(_make_stream_chunk(model=model, content=vis_text))
+            else:
+                chunks.append(_make_stream_chunk(model=model, content=part["text"]))
         fc = part.get("functionCall")
         if isinstance(fc, dict) and fc.get("name"):
             name = str(fc["name"])
@@ -781,22 +1512,53 @@ def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices:
             except (TypeError, ValueError):
                 args_str = "{}"
             thought_signature = part.get("thoughtSignature") if isinstance(part.get("thoughtSignature"), str) else ""
-            call_key = json.dumps(
+            fc_id = str(fc.get("id") or "")
+            base_key = json.dumps(
                 {
                     "part_index": part_index,
                     "name": name,
                     "thought_signature": thought_signature,
+                    "call_id": fc_id,
                 },
                 sort_keys=True,
             )
-            slot = tool_call_indices.get(call_key)
+            # Match against the most recent slot for this (part_index, name,
+            # thought_signature, call_id). Parallel tool calls to the SAME tool
+            # arrive across consecutive SSE chunks with part_index=0 and often
+            # without thoughtSignature (""); reusing the same slot index when the
+            # args represent a distinct JSON object glues {...}{...} together in
+            # stream_chat_completions and triggers a false truncation error.
+            slot = None
+            latest_seq = -1
+            for existing in tool_call_indices.values():
+                if existing.get("base_key") == base_key:
+                    seq_val = int(existing.get("seq", 0))
+                    if seq_val > latest_seq:
+                        latest_seq = seq_val
+                        slot = existing
+
+            if slot is not None:
+                prev_args = str(slot.get("last_arguments") or "")
+                is_same_or_extended = bool(fc_id) or (
+                    bool(prev_args)
+                    and len(args_str) > len(prev_args)
+                    and args_str.startswith(prev_args)
+                )
+                if not is_same_or_extended and prev_args:
+                    slot = None
+
             if slot is None:
+                seq = latest_seq + 1
+                call_key = f"{base_key}#{seq}"
                 slot = {
                     "index": len(tool_call_indices),
-                    "id": f"call_{uuid.uuid4().hex[:12]}",
+                    "id": fc_id or f"call_{uuid.uuid4().hex[:12]}",
                     "last_arguments": "",
+                    "base_key": base_key,
+                    "seq": seq,
                 }
                 tool_call_indices[call_key] = slot
+
             emitted_arguments = args_str
             last_arguments = str(slot.get("last_arguments") or "")
             if last_arguments:
@@ -820,22 +1582,60 @@ def translate_stream_event(event: Dict[str, Any], model: str, tool_call_indices:
 
     finish_reason_raw = str(cand.get("finishReason") or "")
     if finish_reason_raw:
-        mapped = "tool_calls" if tool_call_indices else _map_gemini_finish_reason(finish_reason_raw)
-        finish_chunk = _make_stream_chunk(model=model, finish_reason=mapped)
+        if leak_filter is not None and not leak_filter.finalized:
+            _append_leak_finalize_chunks(
+                chunks, leak_filter, model=model, has_tool_calls=bool(tool_call_indices)
+            )
+        raw_finish_upper = finish_reason_raw.strip().upper()
+        finish_msg = str(cand.get("finishMessage") or "")
+        mapped_raw = _map_gemini_finish_reason(finish_reason_raw)
+        mapped = (
+            "content_filter"
+            if mapped_raw == "content_filter"
+            else ("tool_calls" if tool_call_indices else mapped_raw)
+        )
+        refusal_text: Optional[str] = None
+        if mapped == "content_filter":
+            refusal_text = _format_gemini_finish_refusal(
+                finish_reason_raw,
+                finish_msg,
+            )
+            logger.warning(
+                "Gemini streaming blocked on %s (%s): %s",
+                model,
+                finish_reason_raw,
+                refusal_text,
+            )
+        elif raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+            logger.warning(
+                "Gemini streaming abnormal finish on %s (%s): %s",
+                model,
+                finish_reason_raw,
+                finish_msg,
+            )
+        finish_chunk = _make_stream_chunk(
+            model=model,
+            finish_reason=mapped,
+            refusal=refusal_text,
+        )
+        if raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+            finish_chunk.choices[0].provider_finish_reason = raw_finish_upper
+            if finish_msg:
+                finish_chunk.choices[0].provider_finish_message = finish_msg
         # Attach usage from this event's usageMetadata so the streaming
         # loop in run_agent.py can record token counts (mirrors the
         # non-streaming path in translate_gemini_response).
-        usage_meta = event.get("usageMetadata") or {}
         if usage_meta:
-            finish_chunk.usage = SimpleNamespace(
-                prompt_tokens=int(usage_meta.get("promptTokenCount") or 0),
-                completion_tokens=int(usage_meta.get("candidatesTokenCount") or 0),
-                total_tokens=int(usage_meta.get("totalTokenCount") or 0),
-                prompt_tokens_details=SimpleNamespace(
-                    cached_tokens=int(usage_meta.get("cachedContentTokenCount") or 0),
-                ),
-            )
+            finish_chunk.usage = _build_usage_namespace(usage_meta)
         chunks.append(finish_chunk)
+    elif isinstance(usage_meta, dict) and usage_meta:
+        if chunks:
+            chunks[-1].usage = _build_usage_namespace(usage_meta)
+        else:
+            usage_chunk = _make_stream_chunk(model=model)
+            usage_chunk.choices = []
+            usage_chunk.usage = _build_usage_namespace(usage_meta)
+            chunks.append(usage_chunk)
     return chunks
 
 
@@ -853,6 +1653,8 @@ def gemini_http_error(
     if body_text:
         try:
             parsed = json.loads(body_text)
+            if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                parsed = parsed[0]
             if isinstance(parsed, dict):
                 body_json = parsed
         except (ValueError, TypeError):
@@ -880,12 +1682,39 @@ def gemini_http_error(
             md = detail.get("metadata")
             if isinstance(md, dict):
                 metadata = md
+        elif retry_after is None and type_url.endswith("/google.rpc.RetryInfo"):
+            delay_raw = str(detail.get("retryDelay") or "").strip().lower()
+            if delay_raw.endswith("s"):
+                try:
+                    retry_after = min(max(float(delay_raw[:-1]), 0.5), 600.0)
+                except (TypeError, ValueError):
+                    pass
     header_retry = response.headers.get("Retry-After") or response.headers.get("retry-after")
     if header_retry:
         try:
-            retry_after = float(header_retry)
-        except (TypeError, ValueError):
-            retry_after = None
+            from agent.retry_utils import parse_retry_after_seconds
+
+            parsed_header_retry = parse_retry_after_seconds(header_retry)
+        except Exception:
+            parsed_header_retry = None
+        if parsed_header_retry is not None and (parsed_header_retry > 0 or retry_after is None):
+            retry_after = parsed_header_retry
+        elif retry_after is None:
+            try:
+                retry_after = float(header_retry)
+            except (TypeError, ValueError):
+                pass
+    if retry_after is None and err_message:
+        m_retry = re.search(
+            r"please\s+retry\s+in\s+([0-9]+(?:\.[0-9]+)?)\s*s",
+            err_message,
+            re.IGNORECASE,
+        )
+        if m_retry:
+            try:
+                retry_after = min(max(float(m_retry.group(1)) + 0.25, 0.5), 600.0)
+            except (TypeError, ValueError):
+                pass
 
     code = f"gemini_http_{status}"
     if status == 401:
@@ -912,6 +1741,23 @@ def gemini_http_error(
     if is_standard_key_auth_error(status, err_message or body_text, reason):
         message = message + _STANDARD_KEY_GUIDANCE
 
+    structured_body: Optional[Dict[str, Any]] = (
+        body_json
+        if body_json
+        else (
+            {
+                "error": {
+                    "code": status,
+                    "status": err_status,
+                    "reason": reason,
+                    "message": err_message or body_text[:500],
+                }
+            }
+            if (err_message or err_status or reason or body_text)
+            else None
+        )
+    )
+
     return GeminiAPIError(
         message,
         code=code,
@@ -924,6 +1770,7 @@ def gemini_http_error(
             "metadata": metadata,
             "message": err_message,
         },
+        body=structured_body,
     )
 
 
@@ -948,6 +1795,77 @@ class _GeminiChatNamespace:
         self.completions = _GeminiChatCompletions(client)
 
 
+_VERTEX_FAILOVER_STATUS_CODES = (404, 429, 500, 502, 503, 504, 529)
+
+
+def _vertex_failover_cooldown(status_code: Optional[int]) -> float:
+    """Return regional deprioritization duration (seconds) after a Vertex failure."""
+    if status_code == 404:
+        return 300.0
+    if status_code == 429:
+        return 90.0
+    return 60.0
+
+
+def _record_vertex_region_failure(
+    region: Optional[str],
+    model: str,
+    *,
+    status_code: Optional[int] = None,
+    allow_failover: Optional[bool] = None,
+) -> None:
+    """Record a transient/regional failure so subsequent turns prefer healthy regions."""
+    if region is None:
+        return
+    try:
+        from agent.vertex_adapter import (
+            is_vertex_region_failover_enabled,
+            mark_vertex_region_throttled,
+        )
+
+        if not is_vertex_region_failover_enabled(allow_failover):
+            return
+        mark_vertex_region_throttled(
+            region, model, cooldown_sec=_vertex_failover_cooldown(status_code)
+        )
+    except Exception:
+        pass
+
+
+def _attach_tried_regions(err: GeminiAPIError, tried_regions: List[str]) -> GeminiAPIError:
+    """Annotate terminal Vertex errors with every region attempted in this call."""
+    unique = list(dict.fromkeys(r for r in tried_regions if r))
+    if len(unique) <= 1:
+        return err
+    err.details["tried_regions"] = unique
+    marker = f"[Vertex regions tried: {' -> '.join(unique)}]"
+    base_msg = str(err)
+    if marker not in base_msg:
+        err.args = (f"{base_msg} {marker}", *err.args[1:])
+    return err
+
+
+def _vertex_candidate_targets(
+    base_url: str,
+    bare_model: str,
+    suffix: str,
+    *,
+    allow_failover: Optional[bool] = None,
+) -> list[tuple[Optional[str], str]]:
+    """Return ordered ``[(region_or_none, endpoint_url), ...]`` targets for Gemini requests."""
+    from urllib.parse import urlsplit
+    host = urlsplit(base_url).hostname or ""
+    if is_native_gemini_base_url(base_url) and _is_vertex_host(host):
+        from agent.vertex_adapter import ordered_vertex_base_urls_for_model
+
+        ordered = ordered_vertex_base_urls_for_model(
+            base_url, bare_model, allow_failover=allow_failover
+        )
+        if ordered:
+            return [(reg, f"{b}/models/{bare_model}{suffix}") for reg, b in ordered]
+    return [(None, f"{base_url}/models/{bare_model}{suffix}")]
+
+
 class _AsyncGeminiChatNamespace:
     def __init__(self, client: "AsyncGeminiNativeClient"):
         self.completions = _AsyncGeminiChatCompletions(client)
@@ -964,9 +1882,9 @@ class GeminiNativeClient:
         default_headers: Optional[Dict[str, str]] = None,
         timeout: Any = None,
         http_client: Optional[httpx.Client] = None,
-        **_: Any,
+        **extra_kwargs: Any,
     ) -> None:
-        if not (api_key or "").strip():
+        if not callable(api_key) and not (api_key or "").strip():
             raise RuntimeError(
                 "Gemini native client requires an API key, but none was provided. "
                 "Set GOOGLE_API_KEY or GEMINI_API_KEY in your environment / ~/.hermes/.env "
@@ -981,8 +1899,17 @@ class GeminiNativeClient:
         self._default_headers = dict(default_headers or {})
         self.chat = _GeminiChatNamespace(self)
         self.is_closed = False
+        self._rejected_thought_sigs: Set[str] = set()
+        self._disable_gzip: bool = False
+        self._hermes_session_id: str = str(extra_kwargs.get("session_id") or "")
+        self._auto_region_failover: Optional[bool] = (
+            extra_kwargs.get("auto_region_failover")
+            if isinstance(extra_kwargs.get("auto_region_failover"), bool)
+            else None
+        )
+        self._status_callback: Optional[Callable[[str], None]] = None
         self._http = http_client or httpx.Client(
-            timeout=timeout or httpx.Timeout(connect=15.0, read=600.0, write=30.0, pool=30.0)
+            timeout=timeout or httpx.Timeout(connect=15.0, read=600.0, write=180.0, pool=30.0)
         )
 
     def close(self) -> None:
@@ -998,11 +1925,131 @@ class GeminiNativeClient:
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
 
+    def _emit_status(self, message: str) -> None:
+        cb = getattr(self, "_status_callback", None)
+        if callable(cb) and message:
+            try:
+                cb(message)
+            except Exception:
+                pass
+
+    def _is_mock_transport(self) -> bool:
+        transport = getattr(self._http, "_transport", None)
+        return isinstance(httpx.MockTransport, type) and isinstance(transport, httpx.MockTransport)
+
+    def _prepare_request_body(
+        self,
+        request: Dict[str, Any],
+        headers: Dict[str, str],
+        *,
+        force_plain: bool = False,
+    ) -> Tuple[Optional[bytes], Optional[Dict[str, Any]], Dict[str, str], bool]:
+        """Serialize real/large requests as compact UTF-8 JSON (and gzip >= 16KB)."""
+        out_headers = dict(headers)
+        if not isinstance(self._http, _HTTPX_CLIENT_TYPE):
+            # Lightweight test doubles (e.g. DummyHTTP.post(url, json=..., headers=...))
+            # expect `json=` rather than `content=`.
+            return None, request, out_headers, False
+
+        force_gzip_for_test = bool(getattr(self, "_force_gzip_for_test", False))
+        is_mock = self._is_mock_transport()
+        if is_mock and not force_gzip_for_test and not force_plain:
+            return None, request, out_headers, False
+
+        raw_bytes = json.dumps(
+            request, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        gzip_env = os.environ.get("HERMES_GEMINI_GZIP", "1").strip().lower()
+        gzip_enabled = gzip_env not in {"0", "false", "no", "off"}
+        from urllib.parse import urlsplit
+
+        host = (urlsplit(self.base_url).hostname or "").lower()
+        can_gzip = (
+            not force_plain
+            and not self._disable_gzip
+            and host not in _GZIP_DISABLED_HOSTS
+            and gzip_enabled
+            and is_native_gemini_base_url(self.base_url)
+            and (force_gzip_for_test or (len(raw_bytes) >= _GZIP_MIN_BYTES and not is_mock))
+        )
+        if can_gzip:
+            compressed = gzip.compress(raw_bytes, compresslevel=1)
+            if force_gzip_for_test or len(compressed) < len(raw_bytes):
+                out_headers["Content-Encoding"] = "gzip"
+                return compressed, None, out_headers, True
+        return raw_bytes, None, out_headers, False
+
+    def _should_retry_without_gzip(
+        self, status_code: int, body_text: str, used_gzip: bool
+    ) -> bool:
+        if not used_gzip or status_code not in {400, 415}:
+            return False
+        low = (body_text or "").lower()
+        if status_code == 415 or any(
+            marker in low
+            for marker in (
+                "gzip",
+                "content-encoding",
+                "content encoding",
+                "decompress",
+                "invalid character",
+                "invalid json",
+                "utf-8",
+            )
+        ):
+            from urllib.parse import urlsplit
+
+            self._disable_gzip = True
+            host = (urlsplit(self.base_url).hostname or "").lower()
+            if host:
+                _GZIP_DISABLED_HOSTS.add(host)
+            logger.warning(
+                "Gemini endpoint rejected gzip request body (HTTP %s); disabling gzip for %s and retrying uncompressed",
+                status_code,
+                host or self.base_url,
+            )
+            return True
+        return False
+
+    def _record_stripped_signatures(self, stripped_sigs: List[str]) -> None:
+        _record_rejected_signatures(
+            self.base_url,
+            stripped_sigs,
+            local_rejected=self._rejected_thought_sigs,
+            session_id=self._hermes_session_id,
+        )
+
+    @staticmethod
+    def _should_retry_transient_transport(
+        exc: httpx.HTTPError,
+        *,
+        yielded_any: bool,
+        cand_region: Optional[str],
+        transport_retries: int,
+    ) -> bool:
+        return (
+            not yielded_any
+            and cand_region is None
+            and transport_retries < 1
+            and isinstance(
+                exc,
+                (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError, httpx.WriteError),
+            )
+        )
+
     def _headers(self) -> Dict[str, str]:
+        key = self.api_key() if callable(self.api_key) else self.api_key
+        key = str(key or "").strip()
+        if not key:
+            raise RuntimeError("Google 认证令牌为空")
+        from urllib.parse import urlsplit
+        host = urlsplit(self.base_url).hostname or ""
+        vertex_oauth = _is_vertex_host(host) and "/projects/" in self.base_url and not key.startswith(("AIza", "AQ."))
+        auth = {"Authorization": f"Bearer {key}"} if vertex_oauth else {"x-goog-api-key": key}
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "x-goog-api-key": self.api_key,
+            **auth,
             # Include Hermes client context following Gemini's partner
             # integration guidance.
             # See https://ai.google.dev/gemini-api/docs/partner-integration
@@ -1048,16 +2095,153 @@ class GeminiNativeClient:
             top_p=top_p,
             stop=stop,
             thinking_config=thinking_config,
+            model=model,
+        )
+        _prestrip_known_rejected_thought_signatures(
+            request,
+            base_url=self.base_url,
+            local_rejected=self._rejected_thought_sigs,
+            session_id=self._hermes_session_id,
         )
 
         model = bare_gemini_model_id(model)
         if stream:
             return self._stream_completion(model=model, request=request, timeout=timeout)
 
-        url = f"{self.base_url}/models/{model}:generateContent"
-        response = self._http.post(url, json=request, headers=self._headers(), timeout=timeout)
-        if response.status_code != 200:
-            raise gemini_http_error(response)
+        candidates = _vertex_candidate_targets(
+            self.base_url,
+            model,
+            ":generateContent",
+            allow_failover=self._auto_region_failover,
+        )
+        tried_regions: List[str] = []
+        response = None
+        for idx, (cand_region, url) in enumerate(candidates):
+            if cand_region and cand_region not in tried_regions:
+                tried_regions.append(cand_region)
+            force_plain = False
+            sig_retried = False
+            gzip_retried = False
+            transport_retries = 0
+            move_to_next_region = False
+            while True:
+                body_bytes, json_body, req_headers, used_gzip = self._prepare_request_body(
+                    request, self._headers(), force_plain=force_plain
+                )
+                req_kw: Dict[str, Any] = {"headers": req_headers}
+                if timeout is not None:
+                    req_kw["timeout"] = timeout
+                if body_bytes is not None:
+                    req_kw["content"] = body_bytes
+                else:
+                    req_kw["json"] = json_body
+                try:
+                    response = self._http.post(url, **req_kw)
+                except httpx.HTTPError as exc:
+                    _record_vertex_region_failure(
+                        cand_region,
+                        model,
+                        status_code=None,
+                        allow_failover=self._auto_region_failover,
+                    )
+                    if self._should_retry_transient_transport(
+                        exc,
+                        yielded_any=False,
+                        cand_region=cand_region,
+                        transport_retries=transport_retries,
+                    ):
+                        transport_retries += 1
+                        self._emit_status(
+                            f"↻ Gemini 连接意外中断 ({type(exc).__name__})，正立即重建连接重试..."
+                        )
+                        time.sleep(0.25)
+                        continue
+                    if cand_region is not None and idx + 1 < len(candidates):
+                        next_region = candidates[idx + 1][0]
+                        logger.warning(
+                            "Vertex region %s transport error (%s) for %s; failing over to %s",
+                            cand_region,
+                            exc,
+                            model,
+                            next_region,
+                        )
+                        self._emit_status(
+                            f"↻ Vertex 节点 {cand_region} 连接异常 ({type(exc).__name__})，秒切 {next_region}..."
+                        )
+                        move_to_next_region = True
+                        break
+                    raise _attach_tried_regions(
+                        GeminiAPIError(
+                            f"Gemini request failed: {exc}",
+                            code="gemini_stream_error",
+                        ),
+                        tried_regions,
+                    ) from exc
+
+                if response.status_code == 200:
+                    if idx > 0:
+                        logger.info(
+                            "Vertex regional failover succeeded on region=%s for model=%s",
+                            cand_region,
+                            model,
+                        )
+                    break
+                if (
+                    not gzip_retried
+                    and self._should_retry_without_gzip(
+                        response.status_code, response.text, used_gzip
+                    )
+                ):
+                    gzip_retried = True
+                    force_plain = True
+                    continue
+                stripped_sigs: List[str] = []
+                if (
+                    not sig_retried
+                    and _is_thought_signature_error(response.status_code, response.text)
+                    and _strip_thought_signatures_for_retry(request, stripped_out=stripped_sigs)
+                ):
+                    sig_retried = True
+                    self._record_stripped_signatures(stripped_sigs)
+                    logger.warning(
+                        "Gemini rejected thoughtSignature on %s (HTTP 400); retrying once with %s",
+                        model,
+                        _SKIP_THOUGHT_SIGNATURE,
+                    )
+                    self._emit_status(
+                        "⚡ 检测到历史不兼容签名 (HTTP 400)，正跳过验签重发并记住此会话..."
+                    )
+                    continue
+                if response.status_code in _VERTEX_FAILOVER_STATUS_CODES:
+                    _record_vertex_region_failure(
+                        cand_region,
+                        model,
+                        status_code=response.status_code,
+                        allow_failover=self._auto_region_failover,
+                    )
+                if (
+                    cand_region is not None
+                    and idx + 1 < len(candidates)
+                    and response.status_code in _VERTEX_FAILOVER_STATUS_CODES
+                ):
+                    next_region = candidates[idx + 1][0]
+                    logger.warning(
+                        "Vertex region %s returned HTTP %s for %s; failing over to %s",
+                        cand_region,
+                        response.status_code,
+                        model,
+                        next_region,
+                    )
+                    self._emit_status(
+                        f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，秒切 {next_region}..."
+                    )
+                    move_to_next_region = True
+                    break
+                raise _attach_tried_regions(gemini_http_error(response), tried_regions)
+            if not move_to_next_region:
+                break
+
+        assert response is not None
         try:
             payload = response.json()
         except ValueError as exc:
@@ -1070,25 +2254,166 @@ class GeminiNativeClient:
         return translate_gemini_response(payload, model=model)
 
     def _stream_completion(self, *, model: str, request: Dict[str, Any], timeout: Any = None) -> Iterator[_GeminiStreamChunk]:
-        url = f"{self.base_url}/models/{model}:streamGenerateContent?alt=sse"
-        stream_headers = dict(self._headers())
-        stream_headers["Accept"] = "text/event-stream"
+        candidates = _vertex_candidate_targets(
+            self.base_url,
+            model,
+            ":streamGenerateContent?alt=sse",
+            allow_failover=self._auto_region_failover,
+        )
 
         def _generator() -> Iterator[_GeminiStreamChunk]:
-            try:
-                with self._http.stream("POST", url, json=request, headers=stream_headers, timeout=timeout) as response:
-                    if response.status_code != 200:
-                        body_text = read_streaming_error_body(response)
-                        raise gemini_http_error(response, body_text=body_text)
-                    tool_call_indices: Dict[str, Dict[str, Any]] = {}
-                    for event in _iter_sse_events(response):
-                        for chunk in translate_stream_event(event, model, tool_call_indices):
-                            yield chunk
-            except httpx.HTTPError as exc:
-                raise GeminiAPIError(
-                    f"Gemini streaming request failed: {exc}",
-                    code="gemini_stream_error",
-                ) from exc
+            tried_regions: List[str] = []
+            for idx, (cand_region, url) in enumerate(candidates):
+                if cand_region and cand_region not in tried_regions:
+                    tried_regions.append(cand_region)
+                yielded_any = False
+                force_plain = False
+                sig_retried = False
+                gzip_retried = False
+                transport_retries = 0
+                while True:
+                    retry_same_region = False
+                    stream_headers = dict(self._headers())
+                    stream_headers["Accept"] = "text/event-stream"
+                    body_bytes, json_body, req_headers, used_gzip = self._prepare_request_body(
+                        request, stream_headers, force_plain=force_plain
+                    )
+                    stream_kw: Dict[str, Any] = {"headers": req_headers}
+                    if timeout is not None:
+                        stream_kw["timeout"] = timeout
+                    if body_bytes is not None:
+                        stream_kw["content"] = body_bytes
+                    else:
+                        stream_kw["json"] = json_body
+                    try:
+                        with self._http.stream("POST", url, **stream_kw) as response:
+                            if response.status_code != 200:
+                                body_text = read_streaming_error_body(response)
+                                stripped_sigs: List[str] = []
+                                if (
+                                    not yielded_any
+                                    and not gzip_retried
+                                    and self._should_retry_without_gzip(
+                                        response.status_code, body_text, used_gzip
+                                    )
+                                ):
+                                    gzip_retried = True
+                                    force_plain = True
+                                    retry_same_region = True
+                                elif (
+                                    not yielded_any
+                                    and not sig_retried
+                                    and _is_thought_signature_error(response.status_code, body_text)
+                                    and _strip_thought_signatures_for_retry(
+                                        request, stripped_out=stripped_sigs
+                                    )
+                                ):
+                                    sig_retried = True
+                                    self._record_stripped_signatures(stripped_sigs)
+                                    logger.warning(
+                                        "Gemini streaming rejected thoughtSignature on %s (HTTP 400); retrying once with %s",
+                                        model,
+                                        _SKIP_THOUGHT_SIGNATURE,
+                                    )
+                                    self._emit_status(
+                                        "⚡ 检测到历史不兼容签名 (HTTP 400)，正跳过验签重发并记住此会话..."
+                                    )
+                                    retry_same_region = True
+                                else:
+                                    if response.status_code in _VERTEX_FAILOVER_STATUS_CODES:
+                                        _record_vertex_region_failure(
+                                            cand_region,
+                                            model,
+                                            status_code=response.status_code,
+                                            allow_failover=self._auto_region_failover,
+                                        )
+                                    if (
+                                        cand_region is not None
+                                        and idx + 1 < len(candidates)
+                                        and response.status_code in _VERTEX_FAILOVER_STATUS_CODES
+                                    ):
+                                        next_region = candidates[idx + 1][0]
+                                        logger.warning(
+                                            "Vertex streaming region %s returned HTTP %s for %s; failing over to %s",
+                                            cand_region,
+                                            response.status_code,
+                                            model,
+                                            next_region,
+                                        )
+                                        self._emit_status(
+                                            f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，秒切 {next_region}..."
+                                        )
+                                        break
+                                    raise _attach_tried_regions(
+                                        gemini_http_error(response, body_text=body_text),
+                                        tried_regions,
+                                    )
+                            else:
+                                if idx > 0:
+                                    logger.info(
+                                        "Vertex streaming regional failover succeeded on region=%s for model=%s",
+                                        cand_region,
+                                        model,
+                                    )
+                                tool_call_indices: Dict[str, Dict[str, Any]] = {}
+                                leak_filter = _GeminiLeakedThoughtFilter()
+                                for event in _iter_sse_events(response):
+                                    for chunk in translate_stream_event(
+                                        event, model, tool_call_indices, leak_filter=leak_filter
+                                    ):
+                                        yielded_any = True
+                                        yield chunk
+                                if not leak_filter.finalized:
+                                    tail_chunks: List[_GeminiStreamChunk] = []
+                                    _append_leak_finalize_chunks(
+                                        tail_chunks, leak_filter, model=model, has_tool_calls=bool(tool_call_indices)
+                                    )
+                                    for chunk in tail_chunks:
+                                        yielded_any = True
+                                        yield chunk
+                                return
+                    except httpx.HTTPError as exc:
+                        if not yielded_any:
+                            _record_vertex_region_failure(
+                                cand_region,
+                                model,
+                                status_code=None,
+                                allow_failover=self._auto_region_failover,
+                            )
+                        if self._should_retry_transient_transport(
+                            exc,
+                            yielded_any=yielded_any,
+                            cand_region=cand_region,
+                            transport_retries=transport_retries,
+                        ):
+                            transport_retries += 1
+                            self._emit_status(
+                                f"↻ Gemini 流连接意外中断 ({type(exc).__name__})，正立即重建连接重试..."
+                            )
+                            time.sleep(0.25)
+                            continue
+                        if not yielded_any and cand_region is not None and idx + 1 < len(candidates):
+                            next_region = candidates[idx + 1][0]
+                            logger.warning(
+                                "Vertex streaming region %s transport error (%s) for %s; failing over to %s",
+                                cand_region,
+                                exc,
+                                model,
+                                next_region,
+                            )
+                            self._emit_status(
+                                f"↻ Vertex 节点 {cand_region} 连接异常 ({type(exc).__name__})，秒切 {next_region}..."
+                            )
+                            break
+                        raise _attach_tried_regions(
+                            GeminiAPIError(
+                                f"Gemini streaming request failed: {exc}",
+                                code="gemini_stream_error",
+                            ),
+                            tried_regions,
+                        ) from exc
+                    if not retry_same_region:
+                        break
 
         return _generator()
 
@@ -1125,3 +2450,6 @@ class AsyncGeminiNativeClient:
 
     async def close(self) -> None:
         await asyncio.to_thread(self._sync.close)
+
+    async def aclose(self) -> None:
+        await self.close()

@@ -267,6 +267,56 @@ def _(rid, params: dict) -> dict:
             return _ok(rid, {"value": _load_approval_mode()})
         except Exception as e:
             return _err(rid, 5001, str(e))
+    if key == "vertex.region":
+        try:
+            from agent.vertex_adapter import (
+                _resolve_region,
+                extract_vertex_region,
+                is_vertex_region_failover_enabled,
+                resolve_vertex_regions_for_model,
+            )
+
+            session = _sessions.get(params.get("session_id", ""))
+            agent = session.get("agent") if session else None
+            model = (
+                getattr(agent, "model", None)
+                or (_metadata_mirror(session).get("model") if session else None)
+                or _resolve_model()
+            )
+            configured_region = _resolve_region()
+            live_region = (
+                extract_vertex_region(getattr(agent, "base_url", "") or "")
+                if agent is not None
+                else None
+            )
+            current_region = live_region or configured_region
+            resolved = resolve_vertex_regions_for_model(
+                model, preferred_region=current_region
+            )
+            canonical_order = (
+                "us",
+                "eu",
+                "asia-southeast1",
+                "global",
+                "europe-west2",
+            )
+            ordered_regions = [r for r in canonical_order if r in resolved]
+            for r in resolved:
+                if r not in ordered_regions:
+                    ordered_regions.append(r)
+            return _ok(
+                rid,
+                {
+                    "key": "vertex.region",
+                    "region": current_region,
+                    "configured_region": configured_region,
+                    "failover": bool(is_vertex_region_failover_enabled()),
+                    "model": str(model or ""),
+                    "regions": ordered_regions,
+                },
+            )
+        except Exception as e:
+            return _err(rid, 5001, str(e))
     if key == "details_mode":
         allowed_dm = frozenset({"hidden", "collapsed", "expanded"})
         raw = (

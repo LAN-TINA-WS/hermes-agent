@@ -435,3 +435,17 @@ test('addWorktree: a remote default branch gets its own worktree, not a home swi
     fs.rmSync(cloneDir, { recursive: true, force: true })
   }
 })
+
+test('addWorktree rejects option-injecting base refs such as origin/--upload-pack=...', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-wt-inject-'))
+
+  try {
+    await ensureGitRepo('git', dir)
+    await assert.rejects(
+      addWorktree(dir, { base: 'origin/--upload-pack=calc.exe', name: 'safe' }, 'git'),
+      /must not start with "-"/
+    )
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})

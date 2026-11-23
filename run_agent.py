@@ -516,6 +516,7 @@ class AIAgent:
                 DeprecationWarning,
                 stacklevel=2,
             )
+        self._task_ids: set[str] = set()
         from agent.agent_init import init_agent
         init_agent(
             self,
@@ -1082,6 +1083,15 @@ class AIAgent:
                 _thinking_cb(text)
             except Exception:
                 logger.debug("thinking_callback error in _emit_wait_notice", exc_info=True)
+        # Desktop swallows thinking.delta (to avoid spinner text in the Thinking
+        # disclosure), so also forward live wait notices via status_callback("wait")
+        # for UI status rows while chat gateways suppress kind="wait".
+        _status_cb = getattr(self, "status_callback", None)
+        if _status_cb and text:
+            try:
+                _status_cb("wait", text)
+            except Exception:
+                logger.debug("status_callback error in _emit_wait_notice", exc_info=True)
 
     # ── Buffered retry/fallback status ────────────────────────────────────
     # Retry and fallback chains were flooding the CLI/gateway with status
@@ -2080,6 +2090,13 @@ class AIAgent:
                 id(item) for item in (conversation_history or [])
                 if isinstance(item, dict)
             }
+            if (
+                conversation_history
+                and getattr(self, "_seeded_history_copy_source", None) is conversation_history
+            ):
+                _copied_history_ids = getattr(self, "_seeded_history_copy_ids", None)
+                if isinstance(_copied_history_ids, set) and _copied_history_ids:
+                    history_ids |= _copied_history_ids
 
             # Bounded scan: skip the longest identity-matched prefix of the
             # list snapshot taken at the end of the previous successful flush.
@@ -2255,15 +2272,30 @@ class AIAgent:
             # re-writes the whole tail (same recovery contract as before,
             # minus the partial-prefix case that could double-pay counters).
             if _batch_rows:
-                self._session_db.append_messages_batch(
-                    session_id=self.session_id,
-                    messages=_batch_rows,
-                    compression_lock_holder=getattr(
-                        self, "_active_compression_lock_holder", None
-                    ),
-                )
-                for _written in _batch_msgs:
+                _inserted_row_ids: List[int] = []
+                try:
+                    self._session_db.append_messages_batch(
+                        session_id=self.session_id,
+                        messages=_batch_rows,
+                        compression_lock_holder=getattr(
+                            self, "_active_compression_lock_holder", None
+                        ),
+                        row_ids_out=_inserted_row_ids,
+                    )
+                except TypeError:
+                    # Backwards compatibility for test fakes that do not accept
+                    # the optional ``row_ids_out`` keyword argument.
+                    self._session_db.append_messages_batch(
+                        session_id=self.session_id,
+                        messages=_batch_rows,
+                        compression_lock_holder=getattr(
+                            self, "_active_compression_lock_holder", None
+                        ),
+                    )
+                for _idx, _written in enumerate(_batch_msgs):
                     _written[_DB_PERSISTED_MARKER] = True
+                    if _idx < len(_inserted_row_ids):
+                        _written["_row_id"] = _inserted_row_ids[_idx]
             # The intrinsic markers are now the sole source of truth. Reset the
             # one-shot seed so no id() outlives this flush to alias a message
             # allocated next turn at a recycled address.
@@ -4216,26 +4248,38 @@ class AIAgent:
         Safe to call multiple times (idempotent).  Each cleanup step is
         independently guarded so a failure in one does not prevent the rest.
         """
-        task_id = getattr(self, "session_id", None) or ""
+        raw_task_ids = getattr(self, "_task_ids", None)
+        cleanup_ids = set(raw_task_ids.copy()) if isinstance(raw_task_ids, set) else set(raw_task_ids or ())
+        session_id = getattr(self, "session_id", None)
+        if session_id:
+            cleanup_ids.add(session_id)
+        ordered_cleanup_ids = sorted(cleanup_ids) if cleanup_ids else [""]
 
         # 1. Kill background processes for this task
         try:
             from tools.process_registry import process_registry
-            process_registry.kill_all(task_id=task_id)
         except Exception:
-            pass
+            process_registry = None
+        if process_registry is not None:
+            for tid in ordered_cleanup_ids:
+                try:
+                    process_registry.kill_all(task_id=tid)
+                except Exception:
+                    pass
 
         # 2. Clean terminal sandbox environments
-        try:
-            cleanup_vm(task_id)
-        except Exception:
-            pass
+        for tid in ordered_cleanup_ids:
+            try:
+                cleanup_vm(tid)
+            except Exception:
+                pass
 
         # 3. Clean browser daemon sessions
-        try:
-            cleanup_browser(task_id)
-        except Exception:
-            pass
+        for tid in ordered_cleanup_ids:
+            try:
+                cleanup_browser(tid)
+            except Exception:
+                pass
 
         # 4. Release the session-owned computer-use backend.  This ends the
         # exact cua-driver session, drops typed-browser refs/grants, and stops
@@ -4244,10 +4288,14 @@ class AIAgent:
         # the narrow core footprint.
         try:
             from tools.computer_use import release_computer_use_session
-
-            release_computer_use_session(task_id)
         except Exception:
-            pass
+            release_computer_use_session = None
+        if release_computer_use_session is not None:
+            for tid in ordered_cleanup_ids:
+                try:
+                    release_computer_use_session(tid)
+                except Exception:
+                    pass
 
         # 5. Close active child agents
         try:
@@ -4709,7 +4757,7 @@ class AIAgent:
             elif bool(is_closed_attr):
                 return True
 
-        http_client = getattr(client, "_client", None)
+        http_client = getattr(client, "_client", None) or getattr(client, "_http", None)
         if http_client is not None:
             return bool(getattr(http_client, "is_closed", False))
         return False
@@ -4756,11 +4804,24 @@ class AIAgent:
                 keepalive_expiry=20.0,
             )
 
-            # Timeouts: generous read=None for SSE streaming endpoints.
+            _write_timeout = 15.0
+            _read_timeout: Optional[float] = None
+            try:
+                from agent.gemini_native_adapter import is_native_gemini_base_url
+                if is_native_gemini_base_url(base_url):
+                    _write_timeout = 180.0
+                    _read_timeout = 600.0
+            except Exception:
+                pass
+
+            # Timeouts: read=None for OpenAI/Anthropic callers (which supply
+            # per-call timeouts), and explicit read=600.0 + write=180.0 for
+            # native Gemini/Vertex so non-streaming or helper calls without a
+            # per-call timeout never wait infinitely on a dead socket.
             _timeout = _httpx.Timeout(
                 connect=15.0,
-                read=None,
-                write=15.0,
+                read=_read_timeout,
+                write=_write_timeout,
                 pool=10.0,
             )
 
@@ -4972,6 +5033,15 @@ class AIAgent:
     def _create_request_openai_client(self, *, reason: str, api_kwargs: Optional[dict] = None) -> Any:
         from unittest.mock import Mock
 
+        # Vertex OAuth2 tokens expire after ~1 hour. Refresh proactively so the
+        # token in _client_kwargs stays fresh before each request. When the token
+        # is actually near-expiry, get_vertex_config() re-mints it (5-min margin
+        # inside vertex_adapter), self.api_key changes, the kwargs snapshot below
+        # will differ from the cached kwargs, and a new client is built — no 401.
+        if getattr(self, "provider", "") in {"vertex", "custom:vertex"} and self.api_mode == "chat_completions":
+            if not self._try_refresh_vertex_client_credentials():
+                raise RuntimeError("Vertex 认证刷新失败，已停止请求；不会切换到其他模型。")
+
         primary_client = self._ensure_primary_openai_client(reason=reason)
         if self.provider == "moa":
             return primary_client
@@ -5013,6 +5083,10 @@ class AIAgent:
                     and not self._is_openai_client_closed(cached)
                 ):
                     cache["in_use"] = True
+                    if hasattr(cached, "_hermes_session_id"):
+                        cached._hermes_session_id = str(getattr(self, "session_id", "") or "")
+                    if hasattr(cached, "_status_callback"):
+                        cached._status_callback = getattr(self, "_emit_status", None)
                     return cached
                 # kwargs changed (credential rotation, provider failover),
                 # poisoned by a cross-thread abort (#29507), or externally
@@ -5556,7 +5630,7 @@ class AIAgent:
         )
         return True
 
-    def _try_refresh_vertex_client_credentials(self) -> bool:
+    def _try_refresh_vertex_client_credentials(self, *, force: bool = False) -> bool:
         """Re-mint the Vertex OAuth2 access token and rebuild the OpenAI client.
 
         Vertex tokens live ~1 hour. On a long-lived agent (gateway session) a
@@ -5566,13 +5640,16 @@ class AIAgent:
         new token into the client kwargs, and rebuilds the primary OpenAI
         client. Returns True when a usable token+base_url were obtained.
         """
-        if self.api_mode != "chat_completions" or self.provider != "vertex":
+        if self.api_mode != "chat_completions" or self.provider not in {"vertex", "custom:vertex"}:
             return False
 
         try:
-            from agent.vertex_adapter import get_vertex_config
+            from agent.vertex_adapter import get_vertex_config, vertex_base_url_for_model
 
-            token, base_url = get_vertex_config()
+            token, base_url = (
+                get_vertex_config(force_refresh=True) if force else get_vertex_config()
+            )
+            base_url = vertex_base_url_for_model(base_url, getattr(self, "model", None))
         except Exception as exc:
             logger.debug("Vertex credential refresh failed: %s", exc)
             return False
@@ -5582,6 +5659,9 @@ class AIAgent:
         if not isinstance(base_url, str) or not base_url.strip():
             return False
 
+        if (self.api_key == token.strip()
+                and self.base_url.rstrip("/") == base_url.strip().rstrip("/")):
+            return True
         self.api_key = token.strip()
         self.base_url = base_url.strip().rstrip("/")
         self._client_kwargs["api_key"] = self.api_key
@@ -6442,6 +6522,10 @@ class AIAgent:
         fallback chain configured).  Mirrors the early-return guard in
         ``try_activate_fallback`` (#35314, #17446).
         """
+        if getattr(self, "_auto_model_fallback", True) is False:
+            return False
+        if str(getattr(self, "provider", "") or "").strip().lower() in {"vertex", "custom:vertex"}:
+            return False
         chain = getattr(self, "_fallback_chain", None) or []
         index = getattr(self, "_fallback_index", 0)
         return index < len(chain)
@@ -6902,7 +6986,7 @@ class AIAgent:
             "alibaba", "minimax", "minimax-cn",
             "opencode-go", "opencode-zen",
             "zai", "bedrock",
-            "xiaomi", "vertex",
+            "xiaomi", "vertex", "custom:vertex",
         }:
             return True
         base = (getattr(self, "base_url", "") or "").lower()
@@ -6916,6 +7000,7 @@ class AIAgent:
             # Vertex AI OpenAI-compat endpoint — Gemini model ids keep dots
             # (e.g. google/gemini-3.5-flash); the hyphenated form is wrong.
             or "aiplatform.googleapis.com" in base
+            or ".rep.googleapis.com" in base
             # AWS Bedrock runtime endpoints — defense-in-depth when
             # ``provider`` is unset but ``base_url`` still names Bedrock.
             or "bedrock-runtime." in base
@@ -7782,6 +7867,11 @@ class AIAgent:
         )
         from agent.subagent_lifecycle import bind_subagent_parent
         effective_task_id = task_id or str(uuid.uuid4())
+        task_ids = getattr(self, "_task_ids", None)
+        if task_ids is None:
+            task_ids = set()
+            self._task_ids = task_ids
+        task_ids.add(effective_task_id)
         session_id = str(getattr(self, "session_id", None) or "")
         task_context = {
             "session_id": session_id,

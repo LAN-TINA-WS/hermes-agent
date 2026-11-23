@@ -104,4 +104,47 @@ describe('PERF: @ path completions are cached and skip the debounce', () => {
 
     vi.useRealTimers()
   })
+
+  it('T5-P2-3: invalidates adapter query cache when cwd or sessionId changes', async () => {
+    vi.useFakeTimers()
+    queryClient.clear()
+
+    const gateway = {
+      request: vi.fn(async (_method: string, params: { cwd?: string; word: string }) => ({
+        items: [{ text: `@file:${params.cwd}/${params.word.slice(1)}`, display: `${params.cwd}`, meta: 'file' }]
+      }))
+    }
+
+    const { rerender, result } = renderHook(
+      ({ cwd, sessionId }: { cwd: string; sessionId: string }) =>
+        useAtCompletions({ gateway: gateway as never, sessionId, cwd }),
+      { initialProps: { cwd: '/repo-a', sessionId: 's1' } }
+    )
+
+    await type(result, ['src'], 0)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(gateway.request).toHaveBeenLastCalledWith('complete.path', {
+      cwd: '/repo-a',
+      session_id: 's1',
+      word: '@src'
+    })
+
+    rerender({ cwd: '/repo-b', sessionId: 's2' })
+
+    await type(result, ['src'], 0)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(gateway.request).toHaveBeenLastCalledWith('complete.path', {
+      cwd: '/repo-b',
+      session_id: 's2',
+      word: '@src'
+    })
+
+    vi.useRealTimers()
+  })
 })

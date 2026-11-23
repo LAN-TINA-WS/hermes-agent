@@ -98,6 +98,69 @@ def test_stale_env_pool_entry_does_not_count_when_var_unset(tmp_path, monkeypatc
     assert is_provider_explicitly_configured("deepseek") is False
 
 
+def test_vertex_not_explicit_by_default(tmp_path, monkeypatch):
+    """Unconfigured Vertex (empty project_id, no env vars) stays non-explicit."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    for key in ("VERTEX_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_PROJECT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    _write_config(tmp_path, {"model": {"provider": "yeta", "default": "deepseek"}})
+    _write_auth_store(tmp_path, {"version": 1, "providers": {}, "active_provider": "openai-codex"})
+
+    from hermes_cli.auth import is_provider_explicitly_configured
+    assert is_provider_explicitly_configured("vertex") is False
+
+
+def test_vertex_explicit_via_config_project_id(tmp_path, monkeypatch):
+    """Non-empty vertex.project_id in config.yaml marks vertex as explicitly configured."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    for key in ("VERTEX_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_PROJECT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    _write_config(tmp_path, {
+        "model": {"provider": "yeta", "default": "deepseek"},
+        "vertex": {"project_id": "my-gcp-project", "region": "eu"},
+    })
+    _write_auth_store(tmp_path, {"version": 1, "providers": {}, "active_provider": "openai-codex"})
+
+    from hermes_cli.auth import is_provider_explicitly_configured
+    assert is_provider_explicitly_configured("vertex") is True
+
+
+def test_vertex_explicit_via_providers_entry_respects_enabled(tmp_path, monkeypatch):
+    """Enabled providers.<slug> block marks the provider explicit; enabled: false hides it."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    for key in ("VERTEX_CREDENTIALS_PATH", "GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_PROJECT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    _write_auth_store(tmp_path, {"version": 1, "providers": {}, "active_provider": "openai-codex"})
+
+    _write_config(tmp_path, {
+        "model": {"provider": "yeta"},
+        "providers": {"vertex": {"name": "Vertex AI", "models": {"google/gemini-4-argon": {}}}},
+    })
+    from hermes_cli.auth import is_provider_explicitly_configured
+    assert is_provider_explicitly_configured("vertex") is True
+
+    _write_config(tmp_path, {
+        "model": {"provider": "yeta"},
+        "vertex": {"project_id": "my-gcp-project"},
+        "providers": {"vertex": {"enabled": False}},
+    })
+    assert is_provider_explicitly_configured("vertex") is False
+
+
+def test_vertex_explicit_via_credentials_env_var(tmp_path, monkeypatch):
+    """Explicit VERTEX_CREDENTIALS_PATH in env marks vertex as configured."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes"))
+    for key in ("GOOGLE_APPLICATION_CREDENTIALS", "VERTEX_PROJECT_ID"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("VERTEX_CREDENTIALS_PATH", str(tmp_path / "sa.json"))
+    _write_config(tmp_path, {"model": {"provider": "yeta"}})
+    _write_auth_store(tmp_path, {"version": 1, "providers": {}, "active_provider": "openai-codex"})
+
+    from hermes_cli.auth import is_provider_explicitly_configured
+    assert is_provider_explicitly_configured("vertex") is True
+
+
+
 
 
 

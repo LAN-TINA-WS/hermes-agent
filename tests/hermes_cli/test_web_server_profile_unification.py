@@ -449,3 +449,80 @@ class TestProfileScopedAudio:
         assert resp.status_code == 404
         resp = client.post("/api/audio/speak?profile=ghost", json={"text": "x"})
         assert resp.status_code == 404
+
+
+class TestProfileScopedAutoArchive:
+    """T3-P2-2: _maybe_auto_archive_for_profile must read the target profile's config."""
+
+    def _seed_stale_session(self, home, session_id: str, age_days: int = 30) -> None:
+        import time
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=home / "state.db")
+        try:
+            old_ts = time.time() - age_days * 86400
+            db.create_session(session_id=session_id, source="cli", model="m")
+            db._conn.execute(
+                "UPDATE sessions SET started_at=?, last_activity_at=?, ended_at=? WHERE id=?",
+                (old_ts, old_ts, old_ts + 10, session_id),
+            )
+            db._conn.commit()
+        finally:
+            db.close()
+
+    def _is_archived(self, home, session_id: str) -> bool:
+        from hermes_state import SessionDB
+
+        db = SessionDB(db_path=home / "state.db", read_only=True)
+        try:
+            row = db.get_session(session_id)
+            return bool(row and row.get("archived"))
+        finally:
+            db.close()
+
+    def test_default_auto_archive_does_not_archive_disabled_profile(
+        self, client, isolated_profiles
+    ):
+        from hermes_cli import web_server
+
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_beta"]
+        (default_home / "config.yaml").write_text(
+            yaml.safe_dump({"sessions": {"auto_archive": True, "auto_archive_days": 3, "min_interval_hours": 0}}),
+            encoding="utf-8",
+        )
+        (worker_home / "config.yaml").write_text(
+            yaml.safe_dump({"sessions": {"auto_archive": False}}),
+            encoding="utf-8",
+        )
+        self._seed_stale_session(worker_home, "worker-stale-1")
+        web_server._last_auto_archive_check.clear()
+
+        resp = client.get("/api/sessions", params={"profile": "worker_beta"})
+        assert resp.status_code == 200
+        assert self._is_archived(worker_home, "worker-stale-1") is False
+
+    def test_target_profile_auto_archive_archives_only_target(
+        self, client, isolated_profiles
+    ):
+        from hermes_cli import web_server
+
+        default_home = isolated_profiles["default"]
+        worker_home = isolated_profiles["worker_beta"]
+        (default_home / "config.yaml").write_text(
+            yaml.safe_dump({"sessions": {"auto_archive": False}}),
+            encoding="utf-8",
+        )
+        (worker_home / "config.yaml").write_text(
+            yaml.safe_dump({"sessions": {"auto_archive": True, "auto_archive_days": 3, "min_interval_hours": 0}}),
+            encoding="utf-8",
+        )
+        self._seed_stale_session(default_home, "default-stale-1")
+        self._seed_stale_session(worker_home, "worker-stale-2")
+        web_server._last_auto_archive_check.clear()
+
+        resp = client.get("/api/sessions", params={"profile": "worker_beta"})
+        assert resp.status_code == 200
+        assert self._is_archived(worker_home, "worker-stale-2") is True
+        assert self._is_archived(default_home, "default-stale-1") is False
+

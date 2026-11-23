@@ -1461,6 +1461,23 @@ export const zh: Translations = {
     restartGateway: '重启网关',
     gatewayRestartFailed: '网关重启失败。',
     updateHermes: '更新 Hermes',
+    vertexRegion: {
+      autoFailover: '自动跨区容灾',
+      failoverHeading: '容灾策略',
+      failoverOn: '自动容灾',
+      failoverPinned: '锁定当前区域',
+      pinnedShort: '锁定',
+      placeholder: '搜索或切换 Vertex 区域…',
+      regionLabels: {
+        'asia-southeast1': '新加坡',
+        eu: '欧洲多区域',
+        'europe-west2': '伦敦',
+        global: '全球路由',
+        us: '美国多区域'
+      },
+      regionsHeading: '区域节点',
+      title: 'Vertex 区域'
+    },
     actionRunning: '运行中',
     actionDone: '完成',
     actionFailed: '失败',
@@ -2694,6 +2711,7 @@ export const zh: Translations = {
       turnRunning: '运行中',
       contextUsage: '上下文用量',
       contextUsagePanel: {
+        cacheHit: '缓存命中率',
         categories: {
           conversation: '对话',
           mcp: 'MCP',
@@ -2705,10 +2723,13 @@ export const zh: Translations = {
           tool_definitions: '工具定义'
         },
         empty: '暂无上下文数据',
+        lastTurnTps: '上一轮 TPS',
         loading: '正在加载明细…',
+        pendingTurn: '待本轮请求',
         percentFull: percent => `已用 ${percent}%`,
         title: '上下文用量',
-        tokenSummary: (used, max) => `${used} / ${max} Tokens`
+        tokenSummary: (used, max) => `${used} / ${max} Tokens`,
+        vertexRegion: 'Vertex 区域'
       },
       session: '会话',
       yoloOn: 'YOLO 已开启 — 自动批准危险命令。Shift+点击可全局切换。',

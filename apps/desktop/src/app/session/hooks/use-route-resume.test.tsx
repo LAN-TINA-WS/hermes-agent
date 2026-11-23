@@ -304,6 +304,135 @@ describe('useRouteResume', () => {
     expect(resumeSession).toHaveBeenCalledTimes(1)
     expect(resumeSession).toHaveBeenCalledWith('session-1', true)
   })
+
+  it('T5-P1-7: latches gateway reconnect while off chat view and re-resumes when returning to /session-1', () => {
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: 'runtime-1' }
+    const creatingSessionRef = { current: false }
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['session-1', 'runtime-1']]) }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: 'session-1' }
+
+    const base = {
+      activeSessionId: 'runtime-1',
+      activeSessionIdRef,
+      creatingSessionRef,
+      freshDraftReady: false,
+      resumeSession,
+      runtimeIdByStoredSessionIdRef,
+      selectedStoredSessionId: 'session-1',
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    // Navigate to Settings, drop gateway, and reconnect while still on Settings.
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="open" locationPathname="/settings" routedSessionId={null} />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="closed" locationPathname="/settings" routedSessionId={null} />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="open" locationPathname="/settings" routedSessionId={null} />
+    )
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    // Return to /session-1: latched reconnect fires resumeSession once even though alreadyActive is true.
+    rerender(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    expect(resumeSession).toHaveBeenCalledTimes(1)
+    expect(resumeSession).toHaveBeenCalledWith('session-1', true)
+  })
+
+  it('T5-P1-7: preserves reconnect latch across re-disconnect in Settings until gateway is open on chat view', () => {
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: 'runtime-1' }
+    const creatingSessionRef = { current: false }
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['session-1', 'runtime-1']]) }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: 'session-1' }
+
+    const base = {
+      activeSessionId: 'runtime-1',
+      activeSessionIdRef,
+      creatingSessionRef,
+      freshDraftReady: false,
+      resumeSession,
+      runtimeIdByStoredSessionIdRef,
+      selectedStoredSessionId: 'session-1',
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="closed" locationPathname="/settings" routedSessionId={null} />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="open" locationPathname="/settings" routedSessionId={null} />
+    )
+    // Re-disconnect before returning to chat.
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="closed" locationPathname="/settings" routedSessionId={null} />
+    )
+    // Return to chat while still closed -> no resume yet, latch preserved.
+    rerender(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="closed" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    expect(resumeSession).not.toHaveBeenCalled()
+
+    // Gateway opens -> single resume fires.
+    rerender(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    expect(resumeSession).toHaveBeenCalledTimes(1)
+    expect(resumeSession).toHaveBeenCalledWith('session-1', true)
+  })
+
+  it('T5-P1-7: clears reconnect latch when returning to NEW_CHAT_ROUTE without resuming old session', () => {
+    const resumeSession = vi.fn(async () => undefined)
+    const startFreshSessionDraft = vi.fn()
+    const activeSessionIdRef: MutableRefObject<null | string> = { current: 'runtime-1' }
+    const creatingSessionRef = { current: false }
+    const runtimeIdByStoredSessionIdRef = { current: new Map([['session-1', 'runtime-1']]) }
+    const selectedStoredSessionIdRef: MutableRefObject<null | string> = { current: 'session-1' }
+
+    const base = {
+      activeSessionId: 'runtime-1',
+      activeSessionIdRef,
+      creatingSessionRef,
+      freshDraftReady: false,
+      resumeSession,
+      runtimeIdByStoredSessionIdRef,
+      selectedStoredSessionId: 'session-1',
+      selectedStoredSessionIdRef,
+      startFreshSessionDraft
+    }
+
+    const { rerender } = render(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/session-1" routedSessionId="session-1" />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="closed" locationPathname="/settings" routedSessionId={null} />
+    )
+    rerender(
+      <RouteResumeHarness {...base} currentView="settings" gatewayState="open" locationPathname="/settings" routedSessionId={null} />
+    )
+    // Return to '/' (NEW_CHAT_ROUTE): should start fresh draft and consume latch, never resuming session-1.
+    rerender(
+      <RouteResumeHarness {...base} currentView="chat" gatewayState="open" locationPathname="/" routedSessionId={null} />
+    )
+    expect(resumeSession).not.toHaveBeenCalled()
+    expect(startFreshSessionDraft).toHaveBeenCalledWith(true)
+  })
 })
 
 describe('useRouteResume bounded auto-retry after a failed resume', () => {

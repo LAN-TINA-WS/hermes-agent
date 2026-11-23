@@ -297,3 +297,23 @@ class TestUnconnectedPlatformKeepsItsBudget:
         )
         assert _row("ob-1")["attempts"] == 0
 
+
+class TestOwnerAliveWindowsSafe:
+    def test_owner_alive_uses_pid_exists_without_os_kill(self, monkeypatch):
+        import os
+        import gateway.status as gs
+
+        monkeypatch.setattr(gs, "get_process_start_time", lambda pid: None)
+        monkeypatch.setattr(os, "kill", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("os.kill must not be called")))
+
+        monkeypatch.setattr(gs, "_pid_exists", lambda pid: False)
+        assert dl._owner_alive(12345, None) is False
+
+        monkeypatch.setattr(gs, "_pid_exists", lambda pid: True)
+        assert dl._owner_alive(12345, None) is True
+
+    def test_owner_alive_rejects_nonpositive_pid(self):
+        assert dl._owner_alive(0, None) is False
+        assert dl._owner_alive(-1, None) is False
+        assert dl._owner_alive(-999, None) is False
+

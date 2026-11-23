@@ -29,9 +29,12 @@ Nothing in this module touches the agent's system prompt or toolset.
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
+import os
 import re
+import threading
 import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
@@ -46,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TURNS = 20
 DEFAULT_JUDGE_TIMEOUT = 30.0
+MAX_WAIT_FOR_SECONDS = 3600
 # Judge output budget. The freeform judge returns a one-line JSON verdict, but
 # reasoning models (deepseek-v4, qwq, etc.) burn tokens on hidden reasoning
 # before emitting the visible JSON — and the first /goal turn's prompt is
@@ -455,11 +459,17 @@ class GoalState:
         subgoals: List[str] = []
         if isinstance(raw_subgoals, list):
             subgoals = [str(s).strip() for s in raw_subgoals if str(s).strip()]
+        try:
+            raw_mt = data.get("max_turns", DEFAULT_MAX_TURNS)
+            mt = DEFAULT_MAX_TURNS if isinstance(raw_mt, bool) or raw_mt is None else int(raw_mt)
+        except (TypeError, ValueError):
+            mt = DEFAULT_MAX_TURNS
+        max_turns = max(1, mt)
         return cls(
             goal=data.get("goal", ""),
             status=data.get("status", "active"),
             turns_used=int(data.get("turns_used", 0) or 0),
-            max_turns=int(data.get("max_turns", DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS),
+            max_turns=max_turns,
             created_at=float(data.get("created_at", 0.0) or 0.0),
             last_turn_at=float(data.get("last_turn_at", 0.0) or 0.0),
             last_verdict=data.get("last_verdict"),
@@ -501,6 +511,23 @@ def _meta_key(session_id: str) -> str:
 
 
 _DB_CACHE: Dict[str, Any] = {}
+_DB_CACHE_LOCK = threading.Lock()
+_UNSET = object()
+
+
+def close_cached_dbs() -> None:
+    """Close and clear all cached SessionDB instances."""
+    with _DB_CACHE_LOCK:
+        dbs = list(_DB_CACHE.values())
+        _DB_CACHE.clear()
+    for db in dbs:
+        try:
+            db.close()
+        except Exception:
+            pass
+
+
+atexit.register(close_cached_dbs)
 
 
 def _get_session_db() -> Optional[Any]:
@@ -521,16 +548,29 @@ def _get_session_db() -> Optional[Any]:
         logger.debug("GoalManager: SessionDB bootstrap failed (%s)", exc)
         return None
 
-    cached = _DB_CACHE.get(home)
-    if cached is not None:
-        return cached
+    with _DB_CACHE_LOCK:
+        cached = _DB_CACHE.get(home)
+        if cached is not None and getattr(cached, "_conn", _UNSET) is not None:
+            return cached
+        if cached is not None:
+            _DB_CACHE.pop(home, None)
+
     try:
         db = SessionDB()
     except Exception as exc:  # pragma: no cover
         logger.debug("GoalManager: SessionDB() raised (%s)", exc)
         return None
-    _DB_CACHE[home] = db
-    return db
+
+    with _DB_CACHE_LOCK:
+        existing = _DB_CACHE.get(home)
+        if existing is not None and getattr(existing, "_conn", _UNSET) is not None:
+            try:
+                db.close()
+            except Exception:
+                pass
+            return existing
+        _DB_CACHE[home] = db
+        return db
 
 
 def load_goal(session_id: str) -> Optional[GoalState]:
@@ -772,7 +812,7 @@ def _parse_judge_response(raw: str) -> Tuple[str, str, bool, Optional[Dict[str, 
     def _first_int(*keys: str) -> Optional[int]:
         for k in keys:
             v = data.get(k)
-            if v is None:
+            if v is None or isinstance(v, bool):
                 continue
             try:
                 iv = int(v)
@@ -792,7 +832,7 @@ def _parse_judge_response(raw: str) -> Tuple[str, str, bool, Optional[Dict[str, 
         return "wait", reason, False, {"pid": pid}
     seconds = _first_int("wait_for_seconds", "seconds", "wait_seconds")
     if seconds is not None:
-        return "wait", reason, False, {"seconds": seconds}
+        return "wait", reason, False, {"seconds": min(seconds, MAX_WAIT_FOR_SECONDS)}
     # Wait with no usable target — can't park on nothing; treat as continue.
     return "continue", f"{reason} (wait verdict had no target — continuing)", False, None
 
@@ -1095,7 +1135,14 @@ class GoalManager:
 
     def __init__(self, session_id: str, *, default_max_turns: int = DEFAULT_MAX_TURNS):
         self.session_id = session_id
-        self.default_max_turns = int(default_max_turns or DEFAULT_MAX_TURNS)
+        try:
+            if isinstance(default_max_turns, bool) or default_max_turns is None:
+                dt = DEFAULT_MAX_TURNS
+            else:
+                dt = int(default_max_turns)
+        except (TypeError, ValueError):
+            dt = DEFAULT_MAX_TURNS
+        self.default_max_turns = dt if dt >= 1 else DEFAULT_MAX_TURNS
         self._state: Optional[GoalState] = load_goal(session_id)
 
     # --- introspection ------------------------------------------------
@@ -1146,11 +1193,22 @@ class GoalManager:
         goal = (goal or "").strip()
         if not goal:
             raise ValueError("goal text is empty")
+        if max_turns is None:
+            resolved_max_turns = self.default_max_turns
+        elif isinstance(max_turns, bool):
+            raise ValueError("max_turns must be an integer >= 1")
+        else:
+            try:
+                resolved_max_turns = int(max_turns)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("max_turns must be an integer >= 1") from exc
+            if resolved_max_turns < 1:
+                raise ValueError("max_turns must be an integer >= 1")
         state = GoalState(
             goal=goal,
             status="active",
             turns_used=0,
-            max_turns=int(max_turns) if max_turns else self.default_max_turns,
+            max_turns=resolved_max_turns,
             created_at=time.time(),
             last_turn_at=0.0,
             contract=contract if contract is not None else GoalContract(),
@@ -1189,12 +1247,14 @@ class GoalManager:
             return None
         self._state.status = "active"
         self._state.paused_reason = None
-        # Resuming starts fresh — clear any stale barrier.
+        # Resuming starts fresh — clear any stale barrier and failure streaks.
         self._state.waiting_on_pid = None
         self._state.waiting_on_session = None
         self._state.waiting_until = 0.0
         self._state.waiting_reason = None
         self._state.waiting_since = 0.0
+        self._state.consecutive_parse_failures = 0
+        self._state.consecutive_transport_failures = 0
         if reset_budget:
             self._state.turns_used = 0
         save_goal(self.session_id, self._state)
@@ -1320,9 +1380,12 @@ class GoalManager:
         """
         if self._state is None or self._state.status != "active":
             raise RuntimeError("no active goal to park")
+        if isinstance(seconds, bool):
+            raise ValueError("seconds must be a positive integer")
         seconds = int(seconds)
         if seconds <= 0:
             raise ValueError("seconds must be a positive integer")
+        seconds = min(seconds, MAX_WAIT_FOR_SECONDS)
         self._state.waiting_on_pid = None
         self._state.waiting_on_session = None
         self._state.waiting_until = time.time() + seconds
@@ -1471,30 +1534,70 @@ class GoalManager:
         else:
             state.consecutive_transport_failures = 0
 
-        # WAIT verdict: the judge decided the agent is blocked on async work
-        # and re-poking now would be busy-work. Set the barrier and park —
-        # the turn we just counted stands (the judge call happened), but no
-        # continuation fires. The loop resumes automatically when the pid
-        # exits or the deadline passes (next evaluate_after_turn falls through
-        # the is_waiting() short-circuit once the barrier clears).
+        # Validate judge-supplied wait directives against active background
+        # processes so hallucinated/external/self PIDs or unknown sessions
+        # degrade safely to "continue", and clamp time barriers.
         if verdict == "wait" and wait_directive:
-            if wait_directive.get("session_id"):
-                self.wait_on_session(str(wait_directive["session_id"]), reason=reason)
-                tgt = f"session {wait_directive['session_id']}"
-            elif wait_directive.get("pid"):
-                self.wait_on(int(wait_directive["pid"]), reason=reason)
-                tgt = f"pid {wait_directive['pid']}"
-            else:
-                self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason)
-                tgt = f"{wait_directive['seconds']}s"
-            return {
-                "status": "active",
-                "should_continue": False,
-                "continuation_prompt": None,
-                "verdict": "wait",
-                "reason": reason,
-                "message": f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}",
+            active_bg = [
+                p for p in (background_processes or [])
+                if isinstance(p, dict) and p.get("status") != "exited"
+            ]
+            known_sessions = {
+                str(p["session_id"]).strip()
+                for p in active_bg
+                if p.get("session_id")
             }
+            known_pids = set()
+            for p in active_bg:
+                raw_pid = p.get("pid")
+                if raw_pid is not None and not isinstance(raw_pid, bool):
+                    try:
+                        pid_val = int(raw_pid)
+                    except (TypeError, ValueError):
+                        continue
+                    if pid_val > 0 and pid_val != os.getpid():
+                        known_pids.add(pid_val)
+
+            if "session_id" in wait_directive:
+                sess_id = str(wait_directive["session_id"]).strip()
+                if not sess_id or sess_id not in known_sessions:
+                    verdict = "continue"
+                    wait_directive = None
+                    reason = f"{reason} (invalid wait session_id — continuing)"
+                    state.last_verdict = "continue"
+                    state.last_reason = reason
+            elif "pid" in wait_directive:
+                raw_pid = wait_directive["pid"]
+                valid_pid = False
+                if not isinstance(raw_pid, bool):
+                    try:
+                        pid_val = int(raw_pid)
+                        valid_pid = pid_val in known_pids and pid_val != os.getpid()
+                    except (TypeError, ValueError):
+                        valid_pid = False
+                if not valid_pid:
+                    verdict = "continue"
+                    wait_directive = None
+                    reason = f"{reason} (invalid wait pid — continuing)"
+                    state.last_verdict = "continue"
+                    state.last_reason = reason
+            elif "seconds" in wait_directive:
+                raw_secs = wait_directive["seconds"]
+                if isinstance(raw_secs, bool):
+                    verdict = "continue"
+                    wait_directive = None
+                    state.last_verdict = "continue"
+                else:
+                    try:
+                        secs_val = int(raw_secs)
+                    except (TypeError, ValueError):
+                        secs_val = 0
+                    if secs_val <= 0:
+                        verdict = "continue"
+                        wait_directive = None
+                        state.last_verdict = "continue"
+                    else:
+                        wait_directive = {"seconds": min(secs_val, MAX_WAIT_FOR_SECONDS)}
 
         if verdict == "done":
             state.status = "done"
@@ -1582,6 +1685,29 @@ class GoalManager:
                     f"⏸ Goal paused — {state.turns_used}/{state.max_turns} turns used. "
                     "Use /goal resume to keep going, or /goal clear to stop."
                 ),
+            }
+
+        # WAIT verdict: the judge decided the agent is blocked on async work
+        # and re-poking now would be busy-work. Checked AFTER turns_used >=
+        # max_turns so a wait verdict on the final turn cannot park and later
+        # exceed max_turns.
+        if verdict == "wait" and wait_directive:
+            if wait_directive.get("session_id"):
+                self.wait_on_session(str(wait_directive["session_id"]), reason=reason)
+                tgt = f"session {wait_directive['session_id']}"
+            elif wait_directive.get("pid"):
+                self.wait_on(int(wait_directive["pid"]), reason=reason)
+                tgt = f"pid {wait_directive['pid']}"
+            else:
+                self.wait_for_seconds(int(wait_directive["seconds"]), reason=reason)
+                tgt = f"{wait_directive['seconds']}s"
+            return {
+                "status": "active",
+                "should_continue": False,
+                "continuation_prompt": None,
+                "verdict": "wait",
+                "reason": reason,
+                "message": f"⏳ Goal parked (judge) — waiting on {tgt}: {reason}",
             }
 
         save_goal(self.session_id, state)
@@ -1705,7 +1831,10 @@ def run_kanban_goal_loop(
             except Exception:
                 pass
 
-    max_turns = int(max_turns or DEFAULT_MAX_TURNS)
+    try:
+        max_turns = DEFAULT_MAX_TURNS if isinstance(max_turns, bool) or max_turns is None else int(max_turns)
+    except (TypeError, ValueError):
+        max_turns = DEFAULT_MAX_TURNS
     if max_turns < 1:
         max_turns = DEFAULT_MAX_TURNS
 
@@ -1713,6 +1842,8 @@ def run_kanban_goal_loop(
     # The first turn already consumed one unit of budget.
     turns_used = 1
     nudged_to_finalize = False
+    consecutive_parse_failures = 0
+    consecutive_transport_failures = 0
 
     while True:
         # Did the worker terminate the task itself this turn?
@@ -1738,6 +1869,15 @@ def run_kanban_goal_loop(
         # via kanban_complete / kanban_block, not by parking), so a WAIT
         # verdict is treated as CONTINUE here.
         verdict, reason, _parse_failed, _wait, _transport_failed = judge_goal(goal_text, last_response)
+        if _parse_failed:
+            consecutive_parse_failures += 1
+        else:
+            consecutive_parse_failures = 0
+        if _transport_failed:
+            consecutive_transport_failures += 1
+        else:
+            consecutive_transport_failures = 0
+
         if verdict == "wait":
             verdict = "continue"
         _log(f"kanban goal loop: turn {turns_used}/{max_turns} verdict={verdict} reason={_truncate(reason, 120)}")
@@ -1758,6 +1898,36 @@ def run_kanban_goal_loop(
             prompt = KANBAN_GOAL_FINALIZE_TEMPLATE.format(reason=_truncate(reason, 400))
             nudged_to_finalize = True
         else:
+            if consecutive_transport_failures >= DEFAULT_MAX_CONSECUTIVE_TRANSPORT_FAILURES:
+                msg = (
+                    f"Goal-mode judge API unreachable {consecutive_transport_failures} turns in a row "
+                    f"({_truncate(reason, 300)})."
+                )
+                _log(f"kanban goal loop: task {task_id} {msg}; blocking")
+                try:
+                    block_fn(msg)
+                except Exception as exc:
+                    _log(f"kanban goal loop: block_fn failed ({exc})")
+                return {
+                    "outcome": "stopped",
+                    "turns_used": turns_used,
+                    "reason": f"judge API unreachable ({consecutive_transport_failures} consecutive transport failures)",
+                }
+            if consecutive_parse_failures >= DEFAULT_MAX_CONSECUTIVE_PARSE_FAILURES:
+                msg = (
+                    f"Goal-mode judge returned unparseable output {consecutive_parse_failures} turns in a row "
+                    f"({_truncate(reason, 300)})."
+                )
+                _log(f"kanban goal loop: task {task_id} {msg}; blocking")
+                try:
+                    block_fn(msg)
+                except Exception as exc:
+                    _log(f"kanban goal loop: block_fn failed ({exc})")
+                return {
+                    "outcome": "stopped",
+                    "turns_used": turns_used,
+                    "reason": f"judge output unparseable ({consecutive_parse_failures} consecutive parse failures)",
+                }
             prompt = KANBAN_GOAL_CONTINUATION_TEMPLATE.format(reason=_truncate(reason, 400))
 
         # Budget check BEFORE spending another turn.
@@ -1798,6 +1968,8 @@ __all__ = [
     "KANBAN_GOAL_CONTINUATION_TEMPLATE",
     "KANBAN_GOAL_FINALIZE_TEMPLATE",
     "DEFAULT_MAX_TURNS",
+    "MAX_WAIT_FOR_SECONDS",
+    "close_cached_dbs",
     "load_goal",
     "save_goal",
     "clear_goal",

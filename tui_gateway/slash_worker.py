@@ -52,9 +52,64 @@ _in_flight = threading.Event()  # set while a command is executing
 logger = logging.getLogger(__name__)
 
 
+_IS_WINDOWS = sys.platform == "win32"
+
+# pid -> open SYNCHRONIZE handle (Windows).  Holding the handle pins the
+# *process object*, so a recycled PID can never make a dead parent look alive.
+_WIN_PARENT_HANDLES: dict = {}
+
+
+def _windows_parent_exited(pid, kernel32=None) -> bool:
+    """Windows: True once the process ``pid`` has exited.
+
+    ``os.getppid()`` is frozen at spawn time on Windows (children are never
+    reparented), so the POSIX ppid-change check can never fire there.  Instead
+    keep a ``SYNCHRONIZE`` handle on the parent and poll it with
+    ``WaitForSingleObject(handle, 0)``.  Unknown failures are treated as
+    "still alive" so the worker is never killed on a false positive.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        if kernel32 is None:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.GetLastError.restype = ctypes.c_uint
+        SYNCHRONIZE = 0x00100000
+        ERROR_INVALID_PARAMETER = 87
+        WAIT_TIMEOUT = 0x00000102
+        handle = _WIN_PARENT_HANDLES.get(pid)
+        if handle is None:
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                # 87 == no such PID: the parent is already gone.
+                return kernel32.GetLastError() == ERROR_INVALID_PARAMETER
+            _WIN_PARENT_HANDLES[pid] = handle
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
+    except Exception:
+        return False
+
+
 def _is_orphaned(original_ppid, getppid=os.getppid) -> bool:
-    """Return whether this worker no longer has its original POSIX parent."""
-    return getppid() != original_ppid
+    """Return whether this worker has lost its original parent.
+
+    POSIX: the ppid changes when we are reparented.  Windows never reparents,
+    so (for the real ``os.getppid``) also watch the parent's process handle.
+    """
+    if getppid() != original_ppid:
+        return True
+    if _IS_WINDOWS and getppid is os.getppid:
+        return _windows_parent_exited(original_ppid)
+    return False
 
 
 def _prepare_slash_worker_runtime() -> None:

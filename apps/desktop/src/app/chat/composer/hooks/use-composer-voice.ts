@@ -118,8 +118,7 @@ export function useComposerVoice({
 
     triggerHaptic('submit')
     resetBrowseState(sessionId)
-    clearDraft()
-    await onSubmit(text)
+    await onSubmit(text, { attachments: [] })
   }
 
   const wakePausedRef = useRef(false)

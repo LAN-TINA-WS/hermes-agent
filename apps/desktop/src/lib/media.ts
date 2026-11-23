@@ -1,4 +1,5 @@
 import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
+import { fileUrlToPath, hasUrlScheme, pathToFileUrl } from '@/lib/path-url'
 import { capitalize } from '@/lib/text'
 import { $connection } from '@/store/session'
 
@@ -45,13 +46,21 @@ export function mediaMime(path: string): string {
 }
 
 export function mediaName(path: string): string {
-  try {
-    const url = new URL(path)
-
-    return url.pathname.split('/').filter(Boolean).pop() || path
-  } catch {
-    return path.split(/[\\/]/).filter(Boolean).pop() || path
+  if (/^file:/i.test(path)) {
+    return fileUrlToPath(path).split(/[\\/]/).filter(Boolean).pop() || path
   }
+
+  if (hasUrlScheme(path)) {
+    try {
+      const url = new URL(path)
+
+      return url.pathname.split('/').filter(Boolean).pop() || path
+    } catch {
+      // Fall through to path segment split.
+    }
+  }
+
+  return path.split(/[\\/]/).filter(Boolean).pop() || path
 }
 
 export function mediaMarkdownHref(path: string): string {
@@ -116,7 +125,7 @@ export function mediaExternalUrl(path: string): string {
     }
   }
 
-  return /^file:/i.test(path) ? path : `file://${path}`
+  return /^file:/i.test(path) ? path : pathToFileUrl(path)
 }
 
 // Custom Electron scheme (registered in electron/main.ts) that streams a local
@@ -139,15 +148,7 @@ export function mediaPathFromMarkdownHref(href?: string): string | null {
 }
 
 export function filePathFromMediaPath(path: string): string {
-  if (!path.startsWith('file:')) {
-    return path
-  }
-
-  try {
-    return decodeURIComponent(new URL(path).pathname)
-  } catch {
-    return path.replace(/^file:\/\//, '')
-  }
+  return fileUrlToPath(path)
 }
 
 // True when this desktop shell is wired to a remote gateway. Local media paths

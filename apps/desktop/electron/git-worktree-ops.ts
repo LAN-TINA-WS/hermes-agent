@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { assertSafeGitBranchRef } from './git-ref-validation'
 import { resolveRequestedPathForIpc } from './hardening'
 
 function runGit(gitBin, args, cwd): Promise<string> {
@@ -268,19 +269,24 @@ async function addExistingBranchWorktree(gitBin, root, name) {
     // The remote-tracking ref is stale if the user did not fetch recently. This
     // fetch is best effort: after a failure, the last known ref is still there
     // to branch from.
+    const safeRemote = assertSafeGitBranchRef(remote, 'remote name')
+    const safeBranch = assertSafeGitBranchRef(branch, 'branch name')
+    const safeRequested = assertSafeGitBranchRef(requested, 'remote branch ref')
+
     try {
-      await runGit(gitBin, ['fetch', remote, branch], root)
+      await runGit(gitBin, ['fetch', '--', safeRemote, safeBranch], root)
     } catch {
       // The user is offline, or the branch is gone from the remote. Use the ref
       // that the repo already has.
     }
 
-    await runGit(gitBin, ['worktree', 'add', '--track', '-b', branch, dir, requested], root)
+    await runGit(gitBin, ['worktree', 'add', '--track', '-b', safeBranch, '--', dir, safeRequested], root)
 
-    return { path: dir, branch, repoRoot: root }
+    return { path: dir, branch: safeBranch, repoRoot: root }
   }
 
-  await runGit(gitBin, ['worktree', 'add', dir, branch], root)
+  const safeBranch = assertSafeGitBranchRef(branch, 'branch name')
+  await runGit(gitBin, ['worktree', 'add', '--', dir, safeBranch], root)
 
   return { path: dir, branch, repoRoot: root }
 }
@@ -298,23 +304,24 @@ async function addWorktree(repoPath, options, gitBin) {
   }
 
   const slug = slugify(opts.name || `work-${Date.now().toString(36)}`)
-  const branch = sanitizeBranch(opts.branch) || `hermes/${slug}`
+  const branch = assertSafeGitBranchRef(sanitizeBranch(opts.branch) || `hermes/${slug}`, 'branch name')
   const dir = uniqueDir(path.join(root, '.worktrees', slug))
 
-  const args = ['worktree', 'add', '-b', branch, dir]
+  const args = ['worktree', 'add', '-b', branch]
+  let baseRefToUse = ''
 
   if (opts.base) {
     // Remote-tracking branches may be stale or missing if the user hasn't
     // fetched recently. When the base is an `origin/…` ref, fetch just that
     // branch so `git worktree add -b new origin/main` works against the
     // latest remote commit. Local branches are used as-is.
-    const base = String(opts.base)
+    const base = assertSafeGitBranchRef(String(opts.base), 'base branch')
 
     if (base.startsWith('origin/')) {
-      const remoteBranch = base.slice('origin/'.length)
+      const remoteBranch = assertSafeGitBranchRef(base.slice('origin/'.length), 'remote branch')
 
       try {
-        await runGit(gitBin, ['fetch', 'origin', remoteBranch], root)
+        await runGit(gitBin, ['fetch', '--', 'origin', remoteBranch], root)
       } catch {
         // The fetch isn't mandatory, but it would be nice to do if possible.
         // If it's not possible, just use the local ref of the remote branch.
@@ -329,7 +336,13 @@ async function addWorktree(repoPath, options, gitBin) {
       args.push('--no-track')
     }
 
-    args.push(base)
+    baseRefToUse = base
+  }
+
+  args.push('--', dir)
+
+  if (baseRefToUse) {
+    args.push(baseRefToUse)
   }
 
   try {

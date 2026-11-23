@@ -6,7 +6,7 @@ import { $backgroundStatusBySession } from '@/store/composer-status'
 import { seedAgentTerminalCommand, syncAgentTerminalSnapshot } from './agent-terminal-stream'
 import { setActiveTerminalId } from './buffer'
 import { AgentTerminalInstance, TerminalInstance } from './instance'
-import { $activeTerminalId, $terminals, ensureAgentTerminal } from './terminals'
+import { $activeTerminalId, $terminals, ensureAgentTerminal, getTerminalReviveBuffer } from './terminals'
 
 interface TerminalWorkspaceProps {
   onAddSelectionToChat: (text: string, label?: string) => void
@@ -57,7 +57,7 @@ export function TerminalWorkspace({ onAddSelectionToChat }: TerminalWorkspacePro
             key={term.id}
             onAddSelectionToChat={onAddSelectionToChat}
             restoreCwd={term.restoreCwd}
-            reviveBuffer={term.reviveBuffer}
+            reviveBuffer={getTerminalReviveBuffer(term.id)}
           />
         )
       )}

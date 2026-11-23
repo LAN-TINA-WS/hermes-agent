@@ -7,10 +7,26 @@
  */
 
 import { useStore } from '@nanostores/react'
-import { type PointerEvent as ReactPointerEvent, useCallback, useMemo, useRef, useSyncExternalStore } from 'react'
+import {
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore
+} from 'react'
 
-import { beginSashDrag, endSashDrag } from '@/components/pane-shell/geometry'
+import {
+  beginLayoutTransition,
+  beginSashDrag,
+  endLayoutTransition,
+  endSashDrag
+} from '@/components/pane-shell/geometry'
 import { useContributions } from '@/contrib/react/use-contributions'
+import { MOTION_EASE_IN_CSS, MOTION_EASE_OUT_CSS, motionMs } from '@/lib/motion'
 import { rafCoalesce } from '@/lib/raf-coalesce'
 import { cn } from '@/lib/utils'
 import { $paneStates, type PaneStateSnapshot, setPaneHeightOverride, setPaneWidthOverride } from '@/store/panes'
@@ -82,6 +98,49 @@ function useSubtreeOverrides(paneIds: readonly string[]): TrackContext['override
   }, [key])
 
   return useSyncExternalStore(cb => $paneStates.listen(cb), snapshot, snapshot)
+}
+
+type TrackAnimPhase = 'entering' | 'entering-active' | 'leaving' | 'leaving-active'
+
+interface TrackAnimState {
+  phase: TrackAnimPhase
+  /** Target (on enter) or starting (on leave) size along the split axis in px. */
+  sizePx: number
+  /** Current pixel size when interrupting an in-flight transition cleanly. */
+  fromPx: number
+  durationMs: number
+}
+
+const DEFAULT_FALLBACK_ENTER_PX = 280
+
+function estimateTrackEnterPx(
+  container: HTMLElement | null,
+  track: string | null,
+  horizontal: boolean,
+  rememberedPx?: number
+): number {
+  if (rememberedPx && rememberedPx > 32) {
+    return rememberedPx
+  }
+
+  if (container && track) {
+    const resolved = resolveCssPx(container, track, horizontal)
+
+    if (resolved && resolved > 32) {
+      return Math.round(resolved)
+    }
+  }
+
+  if (container) {
+    const r = container.getBoundingClientRect()
+    const total = horizontal ? r.width : r.height
+
+    if (total > 0) {
+      return Math.round(Math.max(220, Math.min(460, total * 0.34)))
+    }
+  }
+
+  return DEFAULT_FALLBACK_ENTER_PX
 }
 
 export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boolean; rootRow?: boolean }) {
@@ -507,7 +566,230 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     return { child, collapsed, minimized, narrowCollapsed, sizing, track }
   })
 
-  const growable = tracks.map((_, i) => i).filter(i => !tracks[i].collapsed && !tracks[i].minimized)
+  // Smooth docked pane push-expand / pull-collapse state machine.
+  // While animating, the wrapper transitions `flex-basis` + `opacity` while
+  // locking inner content to `--pane-anim-size` (zero internal text reflow!)
+  // and holding `beginLayoutTransition()` so `:root` geometry vars and xterm
+  // `fit()` wait for settle instead of thrashing every frame.
+  const [animMap, setAnimMap] = useState<Record<string, TrackAnimState>>({})
+  const prevCollapsedRef = useRef<Map<string, boolean>>(new Map())
+  const lastSizePxRef = useRef<Map<string, number>>(new Map())
+  const timersRef = useRef<Map<string, number>>(new Map())
+  const rafsRef = useRef<Map<string, number>>(new Map())
+  const lockedIdsRef = useRef<Set<string>>(new Set())
+
+  const clearAnimHandles = useCallback((id: string) => {
+    const t = timersRef.current.get(id)
+
+    if (t !== undefined) {
+      window.clearTimeout(t)
+      timersRef.current.delete(id)
+    }
+
+    const r = rafsRef.current.get(id)
+
+    if (r !== undefined) {
+      window.cancelAnimationFrame(r)
+      rafsRef.current.delete(id)
+    }
+  }, [])
+
+  const acquireLock = useCallback((id: string) => {
+    if (!lockedIdsRef.current.has(id)) {
+      lockedIdsRef.current.add(id)
+      beginLayoutTransition()
+    }
+  }, [])
+
+  const releaseLock = useCallback((id: string) => {
+    if (lockedIdsRef.current.delete(id)) {
+      endLayoutTransition()
+    }
+  }, [])
+
+  // Release any outstanding transition locks & timers if this split unmounts mid-flight.
+  useEffect(() => {
+    const timers = timersRef.current
+    const rafs = rafsRef.current
+    const locks = lockedIdsRef.current
+
+    return () => {
+      timers.forEach(t => window.clearTimeout(t))
+      timers.clear()
+      rafs.forEach(r => window.cancelAnimationFrame(r))
+      rafs.clear()
+      locks.forEach(() => endLayoutTransition())
+      locks.clear()
+    }
+  }, [])
+
+  const collapseSig = tracks
+    .map(t => `${t.child.id}:${t.collapsed ? 1 : 0}:${t.narrowCollapsed ? 1 : 0}:${t.minimized ? 1 : 0}`)
+    .join('|')
+
+  useLayoutEffect(() => {
+    const container = containerRef.current
+    const prevMap = prevCollapsedRef.current
+    const enterMs = motionMs(210)
+    const exitMs = motionMs(155)
+    const canAnimate = enterMs > 0 && exitMs > 0 && !editMode
+
+    // Capture live pixel sizes of currently visible non-animating children before any state flip.
+    if (container) {
+      tracks.forEach((t, idx) => {
+        if (!t.collapsed && !t.minimized && !lockedIdsRef.current.has(t.child.id)) {
+          const el = container.children[idx] as HTMLElement | undefined
+
+          if (el) {
+            const rect = el.getBoundingClientRect()
+            const px = Math.round(horizontal ? rect.width : rect.height)
+
+            if (px > 32) {
+              lastSizePxRef.current.set(t.child.id, px)
+            }
+          }
+        }
+      })
+    }
+
+    const updates: Array<{ id: string; state: TrackAnimState }> = []
+    const clears: string[] = []
+
+    tracks.forEach((t, idx) => {
+      const id = t.child.id
+      const wasCollapsed = prevMap.get(id)
+      prevMap.set(id, t.collapsed)
+
+      // Never animate initial mount, edit mode, minimized rails, or narrow-overlay swaps.
+      if (wasCollapsed === undefined || wasCollapsed === t.collapsed || !canAnimate || t.narrowCollapsed || t.minimized) {
+        if (t.narrowCollapsed || !canAnimate) {
+          clearAnimHandles(id)
+          releaseLock(id)
+          clears.push(id)
+        }
+
+        return
+      }
+
+      const el = container?.children[idx] as HTMLElement | undefined
+      const liveRect = el ? el.getBoundingClientRect() : null
+      const livePx = liveRect ? Math.round(horizontal ? liveRect.width : liveRect.height) : 0
+
+      if (wasCollapsed && !t.collapsed) {
+        // Hidden -> Visible: smooth push-expand from 0px (or interrupted mid-leave px) to targetPx.
+        const targetPx = estimateTrackEnterPx(container, t.track, horizontal, lastSizePxRef.current.get(id))
+        const fromPx = livePx > 2 && livePx < targetPx ? livePx : 0
+        updates.push({
+          id,
+          state: { durationMs: enterMs, fromPx, phase: 'entering', sizePx: targetPx }
+        })
+      } else if (!wasCollapsed && t.collapsed) {
+        // Visible -> Hidden: smooth pull-collapse from livePx -> 0px before settling to display:none.
+        const startPx = livePx > 24 ? livePx : (lastSizePxRef.current.get(id) ?? 0)
+
+        if (startPx > 24) {
+          lastSizePxRef.current.set(id, startPx)
+          updates.push({
+            id,
+            state: { durationMs: exitMs, fromPx: startPx, phase: 'leaving', sizePx: startPx }
+          })
+        }
+      }
+    })
+
+    // Prune tracking entries for children removed from this split.
+    const liveIds = new Set(tracks.map(t => t.child.id))
+
+    for (const id of [...prevMap.keys()]) {
+      if (!liveIds.has(id)) {
+        prevMap.delete(id)
+        lastSizePxRef.current.delete(id)
+        clearAnimHandles(id)
+        releaseLock(id)
+        clears.push(id)
+      }
+    }
+
+    if (updates.length === 0 && clears.length === 0) {
+      return
+    }
+
+    setAnimMap(prev => {
+      let next = prev
+
+      for (const id of clears) {
+        if (id in next) {
+          if (next === prev) {
+            next = { ...prev }
+          }
+
+          delete next[id]
+        }
+      }
+
+      for (const u of updates) {
+        if (next === prev) {
+          next = { ...prev }
+        }
+
+        next[u.id] = u.state
+      }
+
+      return next
+    })
+
+    for (const { id, state } of updates) {
+      clearAnimHandles(id)
+      acquireLock(id)
+
+      const nextPhase: TrackAnimPhase = state.phase === 'entering' ? 'entering-active' : 'leaving-active'
+
+      // Double-rAF guarantees the browser paints the initial frame (`0px` or `startPx`)
+      // before arming the CSS transition to the destination size.
+      const raf1 = window.requestAnimationFrame(() => {
+        const raf2 = window.requestAnimationFrame(() => {
+          rafsRef.current.delete(id)
+          setAnimMap(prev => (prev[id] ? { ...prev, [id]: { ...prev[id], phase: nextPhase } } : prev))
+        })
+
+        rafsRef.current.set(id, raf2)
+      })
+
+      rafsRef.current.set(id, raf1)
+
+      const timer = window.setTimeout(() => {
+        timersRef.current.delete(id)
+        clearAnimHandles(id)
+        releaseLock(id)
+        setAnimMap(prev => {
+          if (!(id in prev)) {
+            return prev
+          }
+
+          const next = { ...prev }
+          delete next[id]
+
+          return next
+        })
+      }, state.durationMs + 48)
+
+      timersRef.current.set(id, timer)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [collapseSig, editMode, horizontal])
+
+  const isEffectiveCollapsed = (index: number) => {
+    const t = tracks[index]
+    const anim = animMap[t.child.id]
+
+    if (anim && (anim.phase === 'leaving' || anim.phase === 'leaving-active')) {
+      return false
+    }
+
+    return t.collapsed
+  }
+
+  const growable = tracks.map((_, i) => i).filter(i => !isEffectiveCollapsed(i) && !tracks[i].minimized)
   const allFixed = growable.length > 0 && growable.every(i => tracks[i].track !== null)
 
   // Only an uncapped fixed track may absorb leftover. A maxWidth/maxHeight
@@ -531,7 +813,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
   // their visible neighbors keep a shared, draggable boundary.
   const seamPartner = (i: number): number => {
     for (let j = i - 1; j >= 0; j--) {
-      if (!tracks[j].collapsed) {
+      if (!isEffectiveCollapsed(j)) {
         return j
       }
     }
@@ -542,7 +824,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
   // Which half of this row a visible child sits in — a minimized zone's rail
   // hugs the app edge it collapsed toward, so its divider stroke must face
   // the content side (left rail → stroke right, right rail → stroke left).
-  const visibleOrder = tracks.map((t, j) => (t.collapsed ? -1 : j)).filter(j => j >= 0)
+  const visibleOrder = tracks.map((_, j) => (isEffectiveCollapsed(j) ? -1 : j)).filter(j => j >= 0)
 
   const railSideFor = (i: number): 'left' | 'right' => {
     const pos = visibleOrder.indexOf(i)
@@ -553,44 +835,82 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
   return (
     <div
       className={cn('flex min-h-0 min-w-0 flex-1', horizontal ? 'flex-row' : 'flex-col')}
+      data-native-motion="split"
       data-tree-split={node.id}
       ref={containerRef}
     >
       {tracks.map(({ child, collapsed, minimized, narrowCollapsed, sizing, track }, i) => {
-        const partner = collapsed ? -1 : seamPartner(i)
+        const anim = animMap[child.id]
+        const leaving = Boolean(anim && (anim.phase === 'leaving' || anim.phase === 'leaving-active'))
+        const entering = Boolean(anim && (anim.phase === 'entering' || anim.phase === 'entering-active'))
+        const effectivelyCollapsed = collapsed && !leaving
+        const partner = effectivelyCollapsed ? -1 : seamPartner(i)
         const absorbs = i === absorberIndex
+
+        let wrapperStyle: CSSProperties
+
+        if (effectivelyCollapsed) {
+          wrapperStyle = { display: 'none' }
+        } else if (anim) {
+          const isActivePhase = anim.phase === 'entering-active' || anim.phase === 'leaving-active'
+
+          const targetBasis =
+            anim.phase === 'entering'
+              ? anim.fromPx
+              : anim.phase === 'entering-active'
+                ? anim.sizePx
+                : anim.phase === 'leaving'
+                  ? anim.fromPx
+                  : 0
+
+          const opacity = anim.phase === 'entering' || anim.phase === 'leaving-active' ? 0 : 1
+          const ease = entering ? MOTION_EASE_OUT_CSS : MOTION_EASE_IN_CSS
+          const opacityMs = Math.max(60, Math.round(anim.durationMs * 0.82))
+
+          wrapperStyle = {
+            '--pane-anim-size': `${anim.sizePx}px`,
+            flex: `0 0 ${targetBasis}px`,
+            minHeight: 0,
+            minWidth: 0,
+            opacity,
+            overflow: 'hidden',
+            pointerEvents: leaving ? 'none' : undefined,
+            transition: isActivePhase
+              ? `flex-basis ${anim.durationMs}ms ${ease}, opacity ${opacityMs}ms ${entering ? 'ease-out' : 'ease-in'}`
+              : 'none'
+          } as CSSProperties
+        } else if (minimized) {
+          wrapperStyle = { flex: '0 0 auto' }
+        } else {
+          wrapperStyle = {
+            // One flexbox formula for everything: a sized zone is
+            // grow-0 shrink-1 from its preferred basis (it yields
+            // gracefully on tight windows, floored by min-width);
+            // everything else splits the leftover by weight. In an
+            // all-fixed run an UNCAPPED last track grows into the
+            // leftover; capped sidebars stay at their declared size.
+            flex: track ? `${absorbs ? 1 : 0} 1 ${track}` : `${grow(i)} ${grow(i)} 0px`,
+            // Pane-declared clamps apply along THIS split's axis only
+            // (a rail's width clamp shouldn't constrain its height).
+            // The absorber is uncapped by selection, so dropping its
+            // max is a no-op; capped tracks always keep theirs.
+            minWidth: (horizontal && sizing?.minWidth) || 0,
+            maxWidth: horizontal && !absorbs ? sizing?.maxWidth : undefined,
+            minHeight: (!horizontal && sizing?.minHeight) || 0,
+            maxHeight: horizontal || absorbs ? undefined : sizing?.maxHeight
+          }
+        }
 
         return (
           <div
             className="relative flex min-h-0 min-w-0"
+            data-pane-anim={anim ? (horizontal ? 'row' : 'column') : undefined}
             key={child.id}
-            style={
-              collapsed
-                ? { display: 'none' }
-                : minimized
-                  ? { flex: '0 0 auto' }
-                  : {
-                      // One flexbox formula for everything: a sized zone is
-                      // grow-0 shrink-1 from its preferred basis (it yields
-                      // gracefully on tight windows, floored by min-width);
-                      // everything else splits the leftover by weight. In an
-                      // all-fixed run an UNCAPPED last track grows into the
-                      // leftover; capped sidebars stay at their declared size.
-                      flex: track ? `${absorbs ? 1 : 0} 1 ${track}` : `${grow(i)} ${grow(i)} 0px`,
-                      // Pane-declared clamps apply along THIS split's axis only
-                      // (a rail's width clamp shouldn't constrain its height).
-                      // The absorber is uncapped by selection, so dropping its
-                      // max is a no-op; capped tracks always keep theirs.
-                      minWidth: (horizontal && sizing?.minWidth) || 0,
-                      maxWidth: horizontal && !absorbs ? sizing?.maxWidth : undefined,
-                      minHeight: (!horizontal && sizing?.minHeight) || 0,
-                      maxHeight: horizontal || absorbs ? undefined : sizing?.maxHeight
-                    }
-            }
+            style={wrapperStyle}
           >
             {partner >= 0 && (
               <Sash
-                disabled={minimized || tracks[partner].minimized}
+                disabled={minimized || tracks[partner].minimized || Boolean(anim) || Boolean(animMap[tracks[partner].child.id])}
                 horizontal={horizontal}
                 onDoubleClick={() => resetBoundary(partner, i)}
                 onPointerDown={e => startSash(partner, i, e)}

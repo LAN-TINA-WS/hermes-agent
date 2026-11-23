@@ -266,12 +266,12 @@ def test_stream_event_translation_emits_tool_call_delta_with_stable_index():
     from agent.gemini_native_adapter import translate_stream_event
 
     tool_call_indices = {}
-    event = {
+    event_with_id = {
         "candidates": [
             {
                 "content": {
                     "parts": [
-                        {"functionCall": {"name": "search", "args": {"q": "abc"}}}
+                        {"functionCall": {"id": "call_search_1", "name": "search", "args": {"q": "abc"}}}
                     ]
                 },
                 "finishReason": "STOP",
@@ -279,15 +279,36 @@ def test_stream_event_translation_emits_tool_call_delta_with_stable_index():
         ]
     }
 
-    first = translate_stream_event(event, model="gemini-2.5-flash", tool_call_indices=tool_call_indices)
-    second = translate_stream_event(event, model="gemini-2.5-flash", tool_call_indices=tool_call_indices)
+    first = translate_stream_event(event_with_id, model="gemini-2.5-flash", tool_call_indices=tool_call_indices)
+    second = translate_stream_event(event_with_id, model="gemini-2.5-flash", tool_call_indices=tool_call_indices)
 
     assert first[0].choices[0].delta.tool_calls[0].index == 0
     assert second[0].choices[0].delta.tool_calls[0].index == 0
-    assert first[0].choices[0].delta.tool_calls[0].id == second[0].choices[0].delta.tool_calls[0].id
+    assert first[0].choices[0].delta.tool_calls[0].id == "call_search_1"
+    assert second[0].choices[0].delta.tool_calls[0].id == "call_search_1"
     assert first[0].choices[0].delta.tool_calls[0].function.arguments == '{"q": "abc"}'
     assert second[0].choices[0].delta.tool_calls[0].function.arguments == ""
     assert first[-1].choices[0].finish_reason == "tool_calls"
+
+    # Un-ID'd identical parallel calls in consecutive SSE chunks must get distinct indices.
+    unkeyed_indices = {}
+    event_no_id = {
+        "candidates": [
+            {
+                "content": {
+                    "parts": [
+                        {"functionCall": {"name": "search", "args": {"q": "abc"}}}
+                    ]
+                },
+            }
+        ]
+    }
+    p1 = translate_stream_event(event_no_id, model="gemini-2.5-flash", tool_call_indices=unkeyed_indices)
+    p2 = translate_stream_event(event_no_id, model="gemini-2.5-flash", tool_call_indices=unkeyed_indices)
+    assert p1[0].choices[0].delta.tool_calls[0].index == 0
+    assert p2[0].choices[0].delta.tool_calls[0].index == 1
+    assert p1[0].choices[0].delta.tool_calls[0].id != p2[0].choices[0].delta.tool_calls[0].id
+    assert p2[0].choices[0].delta.tool_calls[0].function.arguments == '{"q": "abc"}'
 
 
 
@@ -301,6 +322,304 @@ def test_stream_event_translation_emits_tool_call_delta_with_stable_index():
 # ---------------------------------------------------------------------------
 # X-Goog-Api-Client header tests
 # ---------------------------------------------------------------------------
+
+
+def test_prohibited_content_and_safety_finish_reasons_map_to_content_filter():
+    from agent.gemini_native_adapter import (
+        _map_gemini_finish_reason,
+        translate_gemini_response,
+        translate_stream_event,
+    )
+
+    for reason in (
+        "SAFETY",
+        "RECITATION",
+        "PROHIBITED_CONTENT",
+        "BLOCKLIST",
+        "SPII",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "MODEL_ARMOR",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
+    ):
+        assert _map_gemini_finish_reason(reason) == "content_filter", reason
+
+    assert _map_gemini_finish_reason("MAX_TOKENS") == "length"
+    assert _map_gemini_finish_reason("CONTINUATION") == "length"
+    assert _map_gemini_finish_reason("STOP") == "stop"
+
+    # Streaming partial text followed by PROHIBITED_CONTENT + finishMessage
+    tool_call_indices = {}
+    first = translate_stream_event(
+        {"candidates": [{"content": {"parts": [{"text": "五"}]}}]},
+        model="gemini-4-carbon",
+        tool_call_indices=tool_call_indices,
+    )
+    assert first[0].choices[0].delta.content == "五"
+
+    second = translate_stream_event(
+        {
+            "candidates": [
+                {
+                    "content": {"parts": []},
+                    "finishReason": "PROHIBITED_CONTENT",
+                    "finishMessage": "The model output could not be generated.",
+                }
+            ],
+            "usageMetadata": {
+                "promptTokenCount": 100,
+                "candidatesTokenCount": 1,
+                "totalTokenCount": 101,
+            },
+        },
+        model="gemini-4-carbon",
+        tool_call_indices=tool_call_indices,
+    )
+    assert second[-1].choices[0].finish_reason == "content_filter"
+    assert "[PROHIBITED_CONTENT]" in (second[-1].choices[0].delta.refusal or "")
+    assert "could not be generated" in (second[-1].choices[0].delta.refusal or "")
+
+    # Prompt-level blockReason when candidates is empty
+    blocked_prompt = translate_gemini_response(
+        {
+            "promptFeedback": {
+                "blockReason": "PROHIBITED_CONTENT",
+                "blockReasonMessage": "Prompt blocked due to policy.",
+            }
+        },
+        model="gemini-4-carbon",
+    )
+    assert blocked_prompt.choices[0].finish_reason == "content_filter"
+    assert "PROHIBITED_CONTENT" in (blocked_prompt.choices[0].message.refusal or "")
+
+
+def test_build_gemini_request_uses_65536_default_output_ceiling():
+    from agent.gemini_native_adapter import GEMINI_DEFAULT_MAX_OUTPUT_TOKENS, build_gemini_request
+
+    wire = build_gemini_request(
+        messages=[{"role": "user", "content": "hi"}],
+        model="gemini-4-hydrogen",
+        max_tokens=None,
+    )
+    assert GEMINI_DEFAULT_MAX_OUTPUT_TOKENS == 65536
+    assert wire["generationConfig"]["maxOutputTokens"] == 65536
+
+
+def test_stream_parallel_same_tool_calls_without_thought_signatures_stay_separate():
+    import httpx
+    from agent.gemini_native_adapter import GeminiNativeClient
+
+    sse_events = [
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "skill_view", "args": {"name": "colab-cli-gpu"}}}
+                        ]
+                    }
+                }
+            ]
+        },
+        {
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {"functionCall": {"name": "skill_view", "args": {"name": "style-lora-training-protocol"}}}
+                        ]
+                    },
+                    "finishReason": "STOP",
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 12, "totalTokenCount": 22},
+        },
+    ]
+    sse_body = "".join(f"data: {json.dumps(ev)}\n\n" for ev in sse_events)
+
+    def handler(_req):
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text=sse_body,
+        )
+
+    with GeminiNativeClient(
+        api_key="test-key",
+        base_url="https://aiplatform.googleapis.com/v1beta1/projects/p/locations/global/publishers/google",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    ) as client:
+        chunks = list(
+            client.chat.completions.create(
+                model="google/gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "view both skills"}],
+                stream=True,
+            )
+        )
+
+    acc = {}
+    for chunk in chunks:
+        for choice in chunk.choices:
+            for tc in choice.delta.tool_calls or []:
+                slot = acc.setdefault(tc.index, {"id": "", "name": "", "arguments": ""})
+                if tc.id:
+                    slot["id"] = tc.id
+                if tc.function and tc.function.name:
+                    slot["name"] += tc.function.name
+                if tc.function and tc.function.arguments:
+                    slot["arguments"] += tc.function.arguments
+
+    assert sorted(acc.keys()) == [0, 1]
+    assert acc[0]["id"] != acc[1]["id"]
+    assert json.loads(acc[0]["arguments"]) == {"name": "colab-cli-gpu"}
+    assert json.loads(acc[1]["arguments"]) == {"name": "style-lora-training-protocol"}
+
+
+def test_malformed_function_call_surfaces_provider_finish_and_trailing_usage(caplog):
+    import logging
+    import httpx
+    from agent.gemini_native_adapter import (
+        GeminiNativeClient,
+        translate_gemini_response,
+        translate_stream_event,
+    )
+
+    caplog.set_level(logging.WARNING)
+    # 1) Non-streaming MALFORMED_FUNCTION_CALL preserves provider_finish_reason & logs warning
+    non_stream = translate_gemini_response(
+        {
+            "candidates": [
+                {
+                    "content": {"parts": []},
+                    "finishReason": "MALFORMED_FUNCTION_CALL",
+                    "finishMessage": "Malformed JSON arguments for terminal.",
+                }
+            ],
+            "usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 0, "thoughtsTokenCount": 120},
+        },
+        model="gemini-4-hydrogen",
+    )
+    assert non_stream.choices[0].finish_reason == "stop"
+    assert non_stream.choices[0].provider_finish_reason == "MALFORMED_FUNCTION_CALL"
+    assert "Malformed JSON arguments" in non_stream.choices[0].provider_finish_message
+    assert non_stream.usage.completion_tokens == 120
+    assert any("MALFORMED_FUNCTION_CALL" in r.message for r in caplog.records)
+
+    # 2) Streaming empty-candidates trailing usage chunk is preserved AND missing-trailing-newline SSE flushes
+    usage_only = translate_stream_event(
+        {"usageMetadata": {"promptTokenCount": 50, "candidatesTokenCount": 0, "thoughtsTokenCount": 88}},
+        model="gemini-4-hydrogen",
+        tool_call_indices={},
+    )
+    assert len(usage_only) == 1
+    assert usage_only[0].choices == []
+    assert usage_only[0].usage.completion_tokens_details.reasoning_tokens == 88
+
+    sse_no_trailing_nl = (
+        'data: {"candidates":[{"content":{"parts":[]},"finishReason":"MALFORMED_FUNCTION_CALL","finishMessage":"bad call"}]}\n\n'
+        'data: {"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":0,"thoughtsTokenCount":33}}'
+    )
+    with GeminiNativeClient(
+        api_key="test-key",
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(
+                    200,
+                    headers={"content-type": "text/event-stream"},
+                    text=sse_no_trailing_nl,
+                )
+            )
+        ),
+    ) as client:
+        chunks = list(
+            client.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+        )
+    assert any(
+        ch.choices and getattr(ch.choices[0], "provider_finish_reason", None) == "MALFORMED_FUNCTION_CALL"
+        for ch in chunks
+    )
+    assert any(getattr(ch, "usage", None) and ch.usage.completion_tokens == 33 for ch in chunks)
+
+
+def test_transient_transport_error_retries_once_on_single_endpoint(monkeypatch):
+    import time as _time
+    import httpx
+    from agent.gemini_native_adapter import GeminiNativeClient
+
+    monkeypatch.setattr(_time, "sleep", lambda _s: None)
+    attempts = []
+
+    def handler(_req):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise httpx.ReadError("[SSL: UNEXPECTED_EOF_WHILE_READING]")
+        event = {"candidates": [{"content": {"parts": [{"text": "reconnected-ok"}]}, "finishReason": "STOP"}]}
+        return httpx.Response(
+            200,
+            headers={"content-type": "text/event-stream"},
+            text="data: " + json.dumps(event) + "\n\n",
+        )
+
+    statuses = []
+    with GeminiNativeClient(
+        api_key="test-key",
+        http_client=httpx.Client(transport=httpx.MockTransport(handler)),
+    ) as client:
+        client._status_callback = statuses.append
+        chunks = list(
+            client.chat.completions.create(
+                model="gemini-4-hydrogen",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+            )
+        )
+    assert len(attempts) == 2
+    assert "".join(c.choices[0].delta.content or "" for c in chunks if c.choices) == "reconnected-ok"
+    assert any("ReadError" in s for s in statuses)
+
+
+def test_gemini_http_error_parses_retry_info_and_retry_in_message():
+    import httpx
+    from agent.gemini_native_adapter import gemini_http_error
+
+    resp_details = httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded. Please retry in 11.89s.",
+                "details": [
+                    {
+                        "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                        "retryDelay": "12s",
+                    }
+                ],
+            }
+        },
+    )
+    err1 = gemini_http_error(resp_details)
+    assert err1.retry_after == 12.0
+
+    resp_msg = httpx.Response(
+        429,
+        json={
+            "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "Quota exceeded.\nPlease retry in 11.8s.",
+            }
+        },
+    )
+    err2 = gemini_http_error(resp_msg)
+    assert err2.retry_after == pytest.approx(12.05)
+
 
 
 

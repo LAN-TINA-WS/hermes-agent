@@ -25,12 +25,22 @@ from hermes_state_common import (
     MAX_FTS5_QUERY_CHARS,
     SCHEMA_VERSION,
     _FTS_CJK_TRIGGERS,
+    _FTS_CONTENT_EXPR,
+    _fts_indexable_content_sql,
+    _hydrate_reasoning_fields,
     escape_like as _escape_like,
 )
 
 # Moved methods logged under the "hermes_state" logger before the split;
 # keep that logger identity so log filtering/capture behavior is unchanged.
 logger = logging.getLogger("hermes_state")
+
+_FTS_OPTIMIZE_MAX_BUSY_RETRIES = 15
+
+
+def _is_sqlite_busy_error(exc: sqlite3.OperationalError) -> bool:
+    err = str(exc).lower()
+    return "locked" in err or "busy" in err
 
 
 class SessionSearchMixin:
@@ -134,9 +144,10 @@ class SessionSearchMixin:
                 hw = int(hw_row[0])
                 # Sweep a generous window around the boundary.
                 lo, hi = hw - 1000, hw + 1000
+                _m_content = _fts_indexable_content_sql("m.content")
                 conn.execute(
                     "INSERT INTO messages_fts(rowid, content, tool_name, tool_calls) "
-                    "SELECT m.id, m.content, m.tool_name, m.tool_calls "
+                    f"SELECT m.id, {_m_content}, m.tool_name, m.tool_calls "
                     "FROM messages m "
                     "WHERE m.id > ? AND m.id <= ? "
                     "AND NOT EXISTS (SELECT 1 FROM messages_fts_docsize d WHERE d.id = m.id)",
@@ -145,7 +156,7 @@ class SessionSearchMixin:
                 if include_trigram:
                     conn.execute(
                         "INSERT INTO messages_fts_trigram(rowid, content, tool_name, tool_calls) "
-                        "SELECT m.id, m.content, m.tool_name, m.tool_calls "
+                        f"SELECT m.id, {_m_content}, m.tool_name, m.tool_calls "
                         "FROM messages m "
                         "WHERE m.id > ? AND m.id <= ? AND m.role <> 'tool' "
                         "AND NOT EXISTS (SELECT 1 FROM messages_fts_trigram_docsize d WHERE d.id = m.id)",
@@ -194,9 +205,14 @@ class SessionSearchMixin:
                 logger.info("Old FTS shadow table %s torn down.", tbl)
             return True  # re-check: more trash tables / chunks may remain
 
+        self._fts_last_step_busy = False
         try:
-            return bool(self._execute_write(_do))
+            more = bool(self._execute_write(_do))
+            return more
         except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc):
+                raise
+            self._fts_last_step_busy = True
             logger.debug("FTS trash teardown chunk failed (will retry): %s", exc)
             return True
 
@@ -235,7 +251,7 @@ class SessionSearchMixin:
             upper = min(progress + chunk, high_water)
             conn.execute(
                 "INSERT INTO messages_fts(rowid, content, tool_name, tool_calls) "
-                "SELECT id, content, tool_name, tool_calls FROM messages "
+                f"SELECT id, {_FTS_CONTENT_EXPR}, tool_name, tool_calls FROM messages "
                 "WHERE id > ? AND id <= ?",
                 (progress, upper),
             )
@@ -243,7 +259,7 @@ class SessionSearchMixin:
                 conn.execute(
                     "INSERT INTO messages_fts_trigram"
                     "(rowid, content, tool_name, tool_calls) "
-                    "SELECT id, content, tool_name, tool_calls FROM messages "
+                    f"SELECT id, {_FTS_CONTENT_EXPR}, tool_name, tool_calls FROM messages "
                     "WHERE id > ? AND id <= ? AND role <> 'tool'",
                     (progress, upper),
                 )
@@ -256,9 +272,13 @@ class SessionSearchMixin:
             )
             return upper < high_water
 
+        self._fts_last_step_busy = False
         try:
             more = self._execute_write(_do)
         except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc):
+                raise
+            self._fts_last_step_busy = True
             logger.debug("FTS rebuild chunk failed (will retry): %s", exc)
             return True  # transient (lock contention) — caller retries
         if more is False:
@@ -309,7 +329,7 @@ class SessionSearchMixin:
             upper = min(progress + chunk, high_water)
             conn.execute(
                 "INSERT INTO messages_fts_cjk(rowid, content, tool_name, tool_calls) "
-                "SELECT id, content, tool_name, tool_calls FROM messages "
+                f"SELECT id, {_FTS_CONTENT_EXPR}, tool_name, tool_calls FROM messages "
                 "WHERE id > ? AND id <= ? AND role <> 'tool'",
                 (progress, upper),
             )
@@ -320,9 +340,13 @@ class SessionSearchMixin:
             )
             return upper < high_water
 
+        self._fts_last_step_busy = False
         try:
             more = self._execute_write(_do)
         except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_error(exc):
+                raise
+            self._fts_last_step_busy = True
             logger.debug("CJK FTS rebuild chunk failed (will retry): %s", exc)
             return True
         if more is False:
@@ -342,9 +366,10 @@ class SessionSearchMixin:
             if hw_row is not None:
                 hw = int(hw_row[0])
                 lo, hi = hw - 1000, hw + 1000
+                _m_content = _fts_indexable_content_sql("m.content")
                 conn.execute(
                     "INSERT INTO messages_fts_cjk(rowid, content, tool_name, tool_calls) "
-                    "SELECT m.id, m.content, m.tool_name, m.tool_calls "
+                    f"SELECT m.id, {_m_content}, m.tool_name, m.tool_calls "
                     "FROM messages m "
                     "WHERE m.id > ? AND m.id <= ? AND m.role <> 'tool' "
                     "AND NOT EXISTS (SELECT 1 FROM messages_fts_cjk_docsize d WHERE d.id = m.id)",
@@ -617,6 +642,7 @@ class SessionSearchMixin:
         """
         def _stage(conn):
             self._drop_fts_triggers(conn)
+            conn.execute("DROP VIEW IF EXISTS messages_fts_src")
             conn.execute("DROP VIEW IF EXISTS messages_fts_trigram_src")
             had = bool(conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -768,32 +794,49 @@ class SessionSearchMixin:
 
         # Phase 1: backfill (foreground, throttled between chunks so a live
         # gateway sharing the DB stays responsive).
+        def _run_bounded_step_loop(step_fn, progress_phase: Optional[str]) -> bool:
+            busy_retries = 0
+            while True:
+                _t0 = time.monotonic()
+                self._fts_last_step_busy = False
+                if not step_fn():
+                    return True
+                if getattr(self, "_fts_last_step_busy", False):
+                    busy_retries += 1
+                    if busy_retries >= _FTS_OPTIMIZE_MAX_BUSY_RETRIES:
+                        return False
+                else:
+                    busy_retries = 0
+                if progress_phase is not None:
+                    _emit(progress_phase)
+                _pause(time.monotonic() - _t0)
+
         _emit("backfill")
-        while True:
-            _t0 = time.monotonic()
-            if not self.fts_rebuild_step():
-                break
-            _emit("backfill")
-            _pause(time.monotonic() - _t0)
+        if not _run_bounded_step_loop(self.fts_rebuild_step, "backfill"):
+            logger.warning(
+                "FTS storage optimization aborted during backfill after %d consecutive lock retries",
+                _FTS_OPTIMIZE_MAX_BUSY_RETRIES,
+            )
+            return {"ok": False, "reason": "database_locked", "vacuumed": None}
         _emit("backfill")
 
         # Phase 1b: backfill the CJK-bigram index (its own marker pair; a
         # no-op when the tokenizer isn't loadable or nothing is pending).
-        while True:
-            _t0 = time.monotonic()
-            if not self.fts_cjk_rebuild_step():
-                break
-            _emit("backfill")
-            _pause(time.monotonic() - _t0)
+        if not _run_bounded_step_loop(self.fts_cjk_rebuild_step, "backfill"):
+            logger.warning(
+                "FTS storage optimization aborted during CJK backfill after %d consecutive lock retries",
+                _FTS_OPTIMIZE_MAX_BUSY_RETRIES,
+            )
+            return {"ok": False, "reason": "database_locked", "vacuumed": None}
 
         # Phase 2: tear down the demoted legacy shadow tables in chunks.
         _emit("teardown")
-        while True:
-            _t0 = time.monotonic()
-            if not self._fts_teardown_trash_step():
-                break
-            _emit("teardown")
-            _pause(time.monotonic() - _t0)
+        if not _run_bounded_step_loop(self._fts_teardown_trash_step, "teardown"):
+            logger.warning(
+                "FTS storage optimization aborted during teardown after %d consecutive lock retries",
+                _FTS_OPTIMIZE_MAX_BUSY_RETRIES,
+            )
+            return {"ok": False, "reason": "database_locked", "vacuumed": None}
 
         # Refuse to stamp "optimized" while work remains or the base index is
         # still empty against a non-empty messages table. Pre-fix code could
@@ -976,6 +1019,7 @@ class SessionSearchMixin:
                 bookend_start_rows = conn.execute(
                     f"SELECT * FROM messages "
                     f"WHERE session_id = ? AND id < ?{role_clause} "
+                    f"AND (active = 1 OR compacted = 1) "
                     f"AND length(content) > 0 "
                     f"ORDER BY id ASC LIMIT ?",
                     (session_id, window_min_id, *role_params, bookend),
@@ -984,6 +1028,7 @@ class SessionSearchMixin:
                 bookend_end_rows = conn.execute(
                     f"SELECT * FROM messages "
                     f"WHERE session_id = ? AND id > ?{role_clause} "
+                    f"AND (active = 1 OR compacted = 1) "
                     f"AND length(content) > 0 "
                     f"ORDER BY id DESC LIMIT ?",
                     (session_id, window_max_id, *role_params, bookend),
@@ -1005,6 +1050,7 @@ class SessionSearchMixin:
                     msg["tool_calls"] = []
             if msg.get("display_metadata") is not None:
                 msg["display_metadata"] = self._decode_display_metadata(msg["display_metadata"])
+            _hydrate_reasoning_fields(msg)
             return msg
 
         return {

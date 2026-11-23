@@ -56,10 +56,20 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_KEEP = 5
 
-# Entries under skills/ that should NEVER be rolled up into a snapshot.
+# Entries under skills/ that should NEVER be rolled up into a snapshot or
+# moved during rollback staging.
 # .hub/ is managed by the skills hub; rolling it back would break lockfile
 # invariants. .curator_backups is the backup dir itself — recursion bomb.
-_EXCLUDE_TOP_LEVEL = {".curator_backups", ".hub"}
+# .curator.lock / .usage.json.lock / .curator_suppressed.lock are ephemeral
+# lockfiles (and actively byte-locked on Windows while curator/usage ops run,
+# which breaks tarfile reads/moves).
+_EXCLUDE_TOP_LEVEL = {
+    ".curator_backups",
+    ".hub",
+    ".curator.lock",
+    ".usage.json.lock",
+    ".curator_suppressed.lock",
+}
 
 # Snapshot id regex: UTC ISO with colons replaced by dashes so the filename
 # is portable (Windows-safe). An optional ``-NN`` suffix handles two
@@ -213,7 +223,12 @@ def _write_manifest(dest: Path, reason: str, archive_path: Path,
     )
 
 
-def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[Set[str]] = None) -> Optional[Path]:
+def snapshot_skills(
+    reason: str = "manual",
+    *,
+    protect_ids: Optional[Set[str]] = None,
+    force: bool = False,
+) -> Optional[Path]:
     """Create a tar.gz snapshot of ``~/.hermes/skills/`` and prune old ones.
 
     Returns the snapshot directory path, or ``None`` if the snapshot was
@@ -224,8 +239,12 @@ def snapshot_skills(reason: str = "manual", *, protect_ids: Optional[Set[str]] =
     ``protect_ids`` is forwarded to the prune step so callers can guarantee
     specific snapshot ids survive even when they fall outside the keep
     window (rollback passes the id it is about to restore from).
+
+    ``force=True`` bypasses the ``is_enabled()`` config check (used by
+    ``rollback()`` so a mandatory pre-rollback safety snapshot is always
+    attempted even if periodic snapshots are disabled).
     """
-    if not is_enabled():
+    if not force and not is_enabled():
         logger.debug("Curator backup disabled by config; skipping snapshot")
         return None
 
@@ -609,12 +628,19 @@ def rollback(backup_id: Optional[str] = None) -> Tuple[bool, str, Optional[Path]
         # Protect the target from this snapshot's prune step: at the steady
         # keep limit, pruning the oldest snapshot would otherwise delete the
         # very snapshot we are about to extract from.
-        snapshot_skills(
+        snap = snapshot_skills(
             reason=f"pre-rollback to {target.name}",
             protect_ids={target.name},
+            force=True,
         )
     except Exception as e:
         return (False, f"pre-rollback safety snapshot failed: {e}", None)
+    if snap is None:
+        return (
+            False,
+            "pre-rollback safety snapshot failed (could not back up current skills before rollback)",
+            None,
+        )
 
     # Additionally move current entries into an internal staging dir so
     # the extract happens into an empty skills tree (predictable result).

@@ -4695,6 +4695,10 @@ This compaction should PRIORITISE preserving all information related to the focu
                     continue
                 kept = [tc for tc in tcs if self._get_tool_call_id(tc) not in missing_results]
                 if len(kept) != len(tcs):
+                    # Assistant tool_calls changed; drop cached raw Anthropic
+                    # blocks so replay cannot resurrect stripped orphan tool_use
+                    # blocks (HTTP 400).
+                    msg.pop("anthropic_content_blocks", None)
                     if kept:
                         msg["tool_calls"] = kept
                     else:
@@ -6766,9 +6770,11 @@ This compaction should PRIORITISE preserving all information related to the focu
                     self._summary_has_user_turn
                 )
                 # Content rewritten → the api_content sidecar (exact bytes
-                # previously sent) is stale; drop it so replay can't resend
-                # the pre-merge bytes without the summary.
+                # previously sent) and cached raw Anthropic content blocks are
+                # stale; drop both so replay can't resend the pre-merge turn
+                # without the compaction summary.
                 drop_stale_api_content(msg)
+                msg.pop("anthropic_content_blocks", None)
                 _merge_summary_into_tail = False
             compressed.append(msg)
 

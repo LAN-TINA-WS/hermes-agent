@@ -15,7 +15,7 @@ import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
 import type { ClientSessionState } from '@/app/types'
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { textPart } from '@/lib/chat-messages'
+import { chatMessageText, textPart } from '@/lib/chat-messages'
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
 import { triggerHaptic } from '@/lib/haptics'
 import { clearClarifyRequest } from '@/store/clarify'
@@ -25,15 +25,17 @@ import { notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
 import { $connection, $sessions, sessionMatchesStoredId } from '@/store/session'
-import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
+import { $sessionStates, patchSessionTile, sessionTileDelegate } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { clearSessionSubagents } from '@/store/subagents'
 import { clearSessionTodos } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
+import { setSessionWaitStatus } from '@/store/wait-status'
 import type { SessionInfo } from '@/types/hermes'
 
 import { uploadComposerAttachment } from '../session/hooks/use-prompt-actions'
 import {
+  activeReplyInsertionIndex,
   applyBranchVisibility,
   applyReloadOptimistic,
   applyRewindOptimistic,
@@ -42,7 +44,8 @@ import {
   planReload,
   planRestore,
   runRewindSubmit,
-  truncateSubmitParams
+  truncateSubmitParams,
+  withInterruptedNoticeIfTrailingUser
 } from '../session/hooks/use-prompt-actions/rewind'
 import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
 import { type SubmitTextOptions } from '../session/hooks/use-prompt-actions/utils'
@@ -200,6 +203,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
     busyRef,
     copy,
     createBackendSessionForSend: async () => runtimeIdRef.current,
+    evictSessionRuntime: runtimeId => sessionTileDelegate()?.evictRuntime?.(runtimeId),
     getRoutedStoredSessionId: () => storedIdRef.current,
     getRuntimeIdForStoredSession: storedId => (storedId === storedIdRef.current ? runtimeIdRef.current : null),
     // A tile IS its session — no route to abandon, so the create-abort guard's
@@ -214,6 +218,11 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
     updateSessionState: (sessionId, updater) => sessionTileDelegate()!.updateSession(sessionId, updater),
     scope: {
       clearAttachments: scope.attachments.clear,
+      onRuntimeRecovered: (newId, storedId) => {
+        if (storedId) {
+          patchSessionTile(storedId, { runtimeId: newId })
+        }
+      },
       readAttachments: () => scope.attachments.$attachments.get(),
       // Busy/messages flow through updateSession -> the tile's state slice;
       // the primary view atoms must never see a tile turn.
@@ -247,7 +256,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
 
     update(state => ({
       ...state,
-      messages: finalizeInterruptedMessages(state.messages, state.streamId),
+      messages: withInterruptedNoticeIfTrailingUser(finalizeInterruptedMessages(state.messages, state.streamId)),
       busy: false,
       awaitingResponse: false,
       streamId: null,
@@ -260,6 +269,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
     clearSessionSubagents(sessionId)
     resetSessionBackground(sessionId)
     setSessionDraftingTool(sessionId, '')
+    setSessionWaitStatus(sessionId, null)
     clearAllPrompts(sessionId)
     clearClarifyRequest(undefined, sessionId)
 
@@ -293,10 +303,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
           parts: [textPart(text)]
         }
 
-        const streamIndex = state.streamId ? state.messages.findIndex(candidate => candidate.id === state.streamId) : -1
-
-        const lastAssistantIndex = state.messages.map(candidate => candidate.role).lastIndexOf('assistant')
-        const insertionIndex = streamIndex >= 0 ? streamIndex : lastAssistantIndex
+        const insertionIndex = activeReplyInsertionIndex(state.messages, state.streamId)
 
         const messages =
           insertionIndex >= 0
@@ -388,7 +395,15 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
           PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
         )
       } catch (err) {
-        update(current => ({ ...current, busy: false, awaitingResponse: false }))
+        update(current => ({
+          ...current,
+          busy: false,
+          awaitingResponse: false,
+          interrupted: state.interrupted,
+          messages: state.messages,
+          pendingBranchGroup: state.pendingBranchGroup ?? null,
+          sawAssistantPayload: state.sawAssistantPayload
+        }))
         notifyError(err, copy.regenerateFailed)
       }
     },
@@ -456,9 +471,33 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
 
   const dismissError = useCallback(
     (messageId: string) => {
-      update(state => ({ ...state, messages: state.messages.filter(m => m.id !== messageId) }))
+      const dismissedRowId = readMessages().find(message => message.id === messageId)?.rowId
+
+      update(state => ({
+        ...state,
+        messages: state.messages.flatMap(message => {
+          if (message.id !== messageId || !message.error) {
+            return [message]
+          }
+
+          if (!chatMessageText(message).trim() && !message.parts.some(part => part.type !== 'text')) {
+            return []
+          }
+
+          return [{ ...message, error: undefined, pending: false }]
+        })
+      }))
+
+      const sessionId = runtimeIdRef.current
+
+      if (sessionId) {
+        void requestGateway('session.clear_error', {
+          session_id: sessionId,
+          ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {})
+        }).catch(() => undefined)
+      }
     },
-    [update]
+    [readMessages, requestGateway, update]
   )
 
   return useMemo(

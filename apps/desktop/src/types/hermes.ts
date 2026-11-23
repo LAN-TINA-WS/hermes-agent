@@ -526,6 +526,8 @@ export type TimelineDisplayMetadata =
       duration_seconds?: number
     }
   | { reactions: MessageReaction[] }
+  | { error: string }
+  | { interrupted: boolean }
 
 /** One emoji reaction on a message. One per author, iOS-Tapback style. */
 export interface MessageReaction {
@@ -543,7 +545,14 @@ export interface SessionMessage {
   reasoning?: null | string
   reasoning_content?: null | string
   reasoning_details?: unknown
-  display_kind?: 'async_delegation_complete' | 'auto_continue' | 'hidden' | 'model_switch' | string
+  display_kind?:
+    | 'async_delegation_complete'
+    | 'auto_continue'
+    | 'hidden'
+    | 'model_switch'
+    | 'turn_error'
+    | 'turn_interrupted'
+    | string
   /**
    * A backend older than this app can still serve this as unparsed JSON text,
    * so readers must narrow before indexing into it.
@@ -628,18 +637,30 @@ export interface SessionRuntimeInfo {
   tools?: Record<string, string[]>
   usage?: Partial<UsageStats>
   version?: string
+  vertex_region?: string
+  vertex_region_failover?: boolean
   yolo?: boolean
 }
 
 export interface UsageStats {
+  cache_hit_percent?: number
+  cache_read?: number
+  cache_write?: number
   calls: number
   context_max?: number
   context_percent?: number
   context_used?: number
   cost_usd?: number
   input: number
+  last_cache_read?: number
+  last_latency_s?: number
+  last_output_tokens?: number
+  last_prompt_tokens?: number
+  last_tps?: number
   output: number
   total: number
+  vertex_region?: string
+  vertex_region_failover?: boolean
 }
 
 /** One graph node in the star map (learned skill or memory chunk). */

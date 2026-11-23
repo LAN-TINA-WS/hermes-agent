@@ -286,13 +286,21 @@ class TestShellFileOpsHelpers:
         assert file_ops._escape_shell_arg("hello") == "'hello'"
 
 
-    def test_escape_shell_arg_rewrites_forward_slash_native_paths(self, monkeypatch, file_ops):
+    def test_escape_shell_path_rewrites_forward_slash_native_paths(self, monkeypatch, file_ops):
         import tools.environments.local as local_mod
 
         monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
-        assert file_ops._escape_shell_arg(
+        assert file_ops._escape_shell_path(
             "C:/Users/alice/notes.txt"
         ) == "'/c/Users/alice/notes.txt'"
+
+    def test_escape_shell_arg_preserves_non_path_backslashes_on_windows(self, monkeypatch, file_ops):
+        import tools.environments.local as local_mod
+
+        monkeypatch.setattr(local_mod, "_IS_WINDOWS", True)
+        assert file_ops._escape_shell_arg(r"\d+\s+\bword\b") == r"'\d+\s+\bword\b'"
+        assert file_ops._escape_shell_arg(r"C:\Users\alice") == r"'C:\Users\alice'"
+        assert file_ops._escape_shell_arg("it's") == "'it'\"'\"'s'"
 
     def test_read_file_uses_bash_safe_windows_paths(self, mock_env, monkeypatch):
         import tools.environments.local as local_mod

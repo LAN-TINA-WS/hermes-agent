@@ -87,6 +87,27 @@ export const GeneratedImage: FC<{ aspectRatio?: string; result?: unknown }> = ({
     }
   }, [image])
 
+  useEffect(() => {
+    if (!loaded || canvasGone) {
+      return
+    }
+
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches
+
+    if (reducedMotion) {
+      setCanvasGone(true)
+
+      return
+    }
+
+    const timer = window.setTimeout(() => setCanvasGone(true), 550)
+
+    return () => clearTimeout(timer)
+  }, [canvasGone, loaded])
+
   // Completed but no usable image (generation failed): the agent's prose carries
   // the explanation, so render nothing here.
   if (!pending && !image) {

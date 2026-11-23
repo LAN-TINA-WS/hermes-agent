@@ -1992,6 +1992,8 @@ def _merge_anchor_into_user_message(target: dict, anchor: dict) -> None:
     else:
         merged = f"{anchor_content or ''}\n\n{target_content or ''}".strip()
         target["content"] = merged
+    from agent.turn_context import drop_stale_api_content
+    drop_stale_api_content(target)
     for flag in _SYNTHETIC_USER_FLAGS:
         target.pop(flag, None)
 
@@ -3109,6 +3111,8 @@ def compress_context(
                     _tail["content"] = _append_text_to_content(
                         _stripped, _snapshot_text
                     )
+                    from agent.turn_context import drop_stale_api_content
+                    drop_stale_api_content(_tail)
                     merged = True
                 elif _stripped != _tail.get("content") and not _message_text(
                     {"role": "user", "content": _stripped}
@@ -3117,6 +3121,8 @@ def compress_context(
                     # refresh it in place instead of stacking a duplicate.
                     _tail["content"] = todo_snapshot
                     _tail["_todo_snapshot_synthetic"] = True
+                    from agent.turn_context import drop_stale_api_content
+                    drop_stale_api_content(_tail)
                     merged = True
             if not merged:
                 compressed.append({
@@ -3197,12 +3203,17 @@ def compress_context(
                         PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
                     )
 
+                    _archive_kwargs: Dict[str, Any] = {
+                        "model_config_patch": {
+                            PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None,
+                        },
+                    }
+                    if _lock_holder is not None:
+                        _archive_kwargs["compression_lock_holder"] = _lock_holder
                     agent._session_db.archive_and_compact(
                         agent.session_id,
                         compressed,
-                        model_config_patch={
-                            PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: None,
-                        },
+                        **_archive_kwargs,
                     )
                     split_status = "in_place_committed"
                     # Reset the flush identity set so the next turn's appends are
@@ -3770,7 +3781,7 @@ def try_shrink_image_parts_in_messages(
             import base64 as _b64_dim
             import io as _io_dim
             header_d, _, data_d = data_url.partition(",")
-            if not data_d or not data_url.startswith("data:"):
+            if not data_d or not data_url.lower().startswith("data:image/"):
                 return None
             from PIL import Image as _PILImage
             with _PILImage.open(_io_dim.BytesIO(_b64_dim.b64decode(data_d))) as _img:
@@ -3787,7 +3798,7 @@ def try_shrink_image_parts_in_messages(
         to satisfy *that same* constraint — so the caller knows retrying is
         pointless even if a different image in the request shrank.
         """
-        if not isinstance(url, str) or not url.startswith("data:"):
+        if not isinstance(url, str) or not url.lower().startswith("data:image/"):
             return None, False
 
         # Determine which constraint is binding.  The accept/reject gate below

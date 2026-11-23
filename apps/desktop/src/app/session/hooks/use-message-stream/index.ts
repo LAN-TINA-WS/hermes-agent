@@ -35,6 +35,7 @@ import { completionErrorText, delegateTaskPayloads, MAX_STREAM_FLUSH_GAP_MS, STR
 interface MessageStreamOptions {
   activeGatewayProfile?: string
   activeSessionIdRef: MutableRefObject<string | null>
+  evictSessionRuntime?: (runtimeId: string) => void
   hydrateFromStoredSession: (
     attempts?: number,
     storedSessionId?: string | null,
@@ -47,12 +48,14 @@ interface MessageStreamOptions {
   updateSessionState: (
     sessionId: string,
     updater: (state: ClientSessionState) => ClientSessionState,
-    storedSessionId?: string | null
+    storedSessionId?: string | null,
+    profile?: string | null
   ) => ClientSessionState
 }
 
 interface QueuedStreamDeltas {
   assistant: string
+  profile?: string
   reasoning: string
 }
 
@@ -66,6 +69,7 @@ const nextStreamMessageId = (prefix: string) => `${prefix}-${Date.now()}-${++str
 export function useMessageStream({
   activeGatewayProfile = 'default',
   activeSessionIdRef,
+  evictSessionRuntime,
   hydrateFromStoredSession,
   queryClient,
   refreshHermesConfig,
@@ -87,54 +91,60 @@ export function useMessageStream({
       seed: () => ChatMessagePart[],
       opts: {
         pending?: (message: ChatMessage) => boolean
+        profile?: string
       } = {}
     ) => {
       const apply = () => {
-        updateSessionState(sessionId, state => {
-          // After a stop, drop any late deltas / tool events for the
-          // cancelled turn so they don't keep growing the (now finalized)
-          // assistant bubble or, worse, seed a brand-new bubble that
-          // appears to belong to the next user message.
-          if (state.interrupted) {
-            return state
-          }
+        updateSessionState(
+          sessionId,
+          state => {
+            // After a stop, drop any late deltas / tool events for the
+            // cancelled turn so they don't keep growing the (now finalized)
+            // assistant bubble or, worse, seed a brand-new bubble that
+            // appears to belong to the next user message.
+            if (state.interrupted) {
+              return state
+            }
 
-          const streamId = state.streamId ?? nextStreamMessageId('assistant-stream')
-          const groupId = state.pendingBranchGroup ?? undefined
-          const prev = state.messages
-          let nextMessages: ChatMessage[]
+            const streamId = state.streamId ?? nextStreamMessageId('assistant-stream')
+            const groupId = state.pendingBranchGroup ?? undefined
+            const prev = state.messages
+            let nextMessages: ChatMessage[]
 
-          if (!prev.some(m => m.id === streamId)) {
-            nextMessages = [
-              ...prev,
-              {
-                id: streamId,
-                role: 'assistant',
-                parts: seed(),
-                pending: true,
-                branchGroupId: groupId
-              }
-            ]
-          } else {
-            nextMessages = prev.map(m =>
-              m.id === streamId
-                ? {
-                    ...m,
-                    parts: transform(m.parts, m),
-                    pending: opts.pending ? opts.pending(m) : true
-                  }
-                : m
-            )
-          }
+            if (!prev.some(m => m.id === streamId)) {
+              nextMessages = [
+                ...prev,
+                {
+                  id: streamId,
+                  role: 'assistant',
+                  parts: seed(),
+                  pending: true,
+                  branchGroupId: groupId
+                }
+              ]
+            } else {
+              nextMessages = prev.map(m =>
+                m.id === streamId
+                  ? {
+                      ...m,
+                      parts: transform(m.parts, m),
+                      pending: opts.pending ? opts.pending(m) : true
+                    }
+                  : m
+              )
+            }
 
-          return {
-            ...state,
-            messages: nextMessages,
-            streamId,
-            sawAssistantPayload: true,
-            awaitingResponse: false
-          }
-        })
+            return {
+              ...state,
+              messages: nextMessages,
+              streamId,
+              sawAssistantPayload: true,
+              awaitingResponse: false
+            }
+          },
+          undefined,
+          opts.profile
+        )
       }
 
       apply()
@@ -212,19 +222,21 @@ export function useMessageStream({
 
         queue.delete(id)
 
-        if (queued.assistant) {
-          mutateStream(
-            id,
-            parts => dedupeGeneratedImageEchoesInParts(appendAssistantTextPart(parts, queued.assistant)),
-            () => [assistantTextPart(queued.assistant)]
-          )
-        }
-
         if (queued.reasoning) {
           mutateStream(
             id,
             parts => appendReasoningPart(parts, queued.reasoning),
-            () => [reasoningPart(queued.reasoning)]
+            () => [reasoningPart(queued.reasoning)],
+            { profile: queued.profile }
+          )
+        }
+
+        if (queued.assistant) {
+          mutateStream(
+            id,
+            parts => dedupeGeneratedImageEchoesInParts(appendAssistantTextPart(parts, queued.assistant)),
+            () => [assistantTextPart(queued.assistant)],
+            { profile: queued.profile }
           )
         }
       }
@@ -329,13 +341,18 @@ export function useMessageStream({
   }, [flushQueuedDeltas])
 
   const queueDelta = useCallback(
-    (sessionId: string, key: keyof QueuedStreamDeltas, delta: string) => {
+    (sessionId: string, key: 'assistant' | 'reasoning', delta: string, profile?: string) => {
       if (!delta) {
         return
       }
 
       const queued = queuedDeltasRef.current.get(sessionId) ?? { assistant: '', reasoning: '' }
       queued[key] += delta
+
+      if (profile) {
+        queued.profile = profile
+      }
+
       queuedDeltasRef.current.set(sessionId, queued)
       scheduleDeltaFlush()
     },
@@ -390,24 +407,24 @@ export function useMessageStream({
   }, [flushQueuedDeltas])
 
   const appendAssistantDelta = useCallback(
-    (sessionId: string, delta: string) => {
+    (sessionId: string, delta: string, profile?: string) => {
       if (!delta) {
         return
       }
 
-      queueDelta(sessionId, 'assistant', delta)
+      queueDelta(sessionId, 'assistant', delta, profile)
     },
     [queueDelta]
   )
 
   const appendReasoningDelta = useCallback(
-    (sessionId: string, delta: string, replace = false) => {
+    (sessionId: string, delta: string, replace = false, profile?: string) => {
       if (!delta) {
         return
       }
 
       if (!replace) {
-        queueDelta(sessionId, 'reasoning', delta)
+        queueDelta(sessionId, 'reasoning', delta, profile)
 
         return
       }
@@ -427,7 +444,8 @@ export function useMessageStream({
 
           return appendReasoningPart(parts, delta)
         },
-        () => [reasoningPart(delta)]
+        () => [reasoningPart(delta)],
+        { profile }
       )
     },
     [flushQueuedDeltas, mutateStream, queueDelta]
@@ -438,7 +456,8 @@ export function useMessageStream({
       sessionId: string,
       payload: GatewayEventPayload | undefined,
       phase: 'running' | 'complete',
-      sourceEventType?: string
+      sourceEventType?: string,
+      profile?: string
     ) => {
       // Text deltas flush on a timer but tool events apply now; flush first so
       // a tool part can't jump ahead of the text that preceded it.
@@ -473,73 +492,87 @@ export function useMessageStream({
         sessionId,
         parts => dedupeGeneratedImageEchoesInParts(upsertToolPart(parts, payload, phase)),
         () => upsertToolPart([], payload, phase),
-        { pending: m => phase !== 'complete' || (m.pending ?? false) }
+        { pending: m => phase !== 'complete' || (m.pending ?? false), profile }
       )
     },
     [flushQueuedDeltas, mutateStream, sessionInterrupted]
   )
 
   const finalizeInterimAssistantMessage = useCallback(
-    (sessionId: string, text: string) => {
-      updateSessionState(sessionId, state => {
-        if (state.interrupted) {
-          return state
-        }
+    (sessionId: string, text: string, profile?: string) => {
+      updateSessionState(
+        sessionId,
+        state => {
+          if (state.interrupted) {
+            return state
+          }
 
-        const authoritativeText = renderMediaTags(text).trim()
+          const authoritativeText = renderMediaTags(text).trim()
 
-        if (!authoritativeText) {
-          return state
-        }
+          if (!authoritativeText) {
+            return state
+          }
 
-        const streamId = state.streamId
+          const streamId = state.streamId
 
-        const replaceTextPart = (parts: ChatMessagePart[]) => {
-          const visibleText = stripGeneratedImageEchoes(authoritativeText, generatedImageEchoSources(parts)).trim()
+          const replaceTextPart = (parts: ChatMessagePart[]) => {
+            const visibleText = stripGeneratedImageEchoes(authoritativeText, generatedImageEchoSources(parts)).trim()
 
-          return mergeFinalAssistantText(parts, visibleText)
-        }
+            return mergeFinalAssistantText(parts, visibleText)
+          }
 
-        let nextMessages = state.messages
+          let nextMessages = state.messages
 
-        if (streamId && nextMessages.some(m => m.id === streamId)) {
-          // Seal the streaming bubble in place, marked interim so it renders
-          // without an action footer (see ChatMessage.interim).
-          nextMessages = nextMessages.map(m =>
-            m.id === streamId ? { ...m, parts: replaceTextPart(m.parts), pending: false, interim: true } : m
-          )
-        } else {
-          // No streaming bubble — create a standalone interim message
-          nextMessages = [
-            ...nextMessages,
-            {
-              id: nextStreamMessageId('assistant-interim'),
-              role: 'assistant' as const,
-              parts: [assistantTextPart(authoritativeText)],
-              pending: false,
-              interim: true,
-              branchGroupId: state.pendingBranchGroup ?? undefined
-            }
-          ]
-        }
+          if (streamId && nextMessages.some(m => m.id === streamId)) {
+            // Seal the streaming bubble in place, marked interim so it renders
+            // without an action footer (see ChatMessage.interim).
+            nextMessages = nextMessages.map(m =>
+              m.id === streamId ? { ...m, parts: replaceTextPart(m.parts), pending: false, interim: true } : m
+            )
+          } else {
+            // No streaming bubble — create a standalone interim message
+            nextMessages = [
+              ...nextMessages,
+              {
+                id: nextStreamMessageId('assistant-interim'),
+                role: 'assistant' as const,
+                parts: [assistantTextPart(authoritativeText)],
+                pending: false,
+                interim: true,
+                branchGroupId: state.pendingBranchGroup ?? undefined
+              }
+            ]
+          }
 
-        return {
-          ...state,
-          messages: nextMessages,
-          streamId: null,
-          interimBoundaryPending: true,
-          sawAssistantPayload: state.sawAssistantPayload || Boolean(authoritativeText)
-        }
-      })
+          return {
+            ...state,
+            messages: nextMessages,
+            streamId: null,
+            interimBoundaryPending: true,
+            sawAssistantPayload: state.sawAssistantPayload || Boolean(authoritativeText)
+          }
+        },
+        undefined,
+        profile
+      )
     },
     [updateSessionState]
   )
 
   const completeAssistantMessage = useCallback(
-    (sessionId: string, text: string, responsePreviewed?: boolean, failure?: { error: string; partial: boolean }) => {
+    (
+      sessionId: string,
+      text: string,
+      responsePreviewed?: boolean,
+      failure?: { error: string; partial: boolean },
+      reasoning?: string,
+      profile?: string
+    ) => {
       let shouldHydrate = false
 
-      const completedState = updateSessionState(sessionId, state => {
+      const completedState = updateSessionState(
+        sessionId,
+        state => {
         // Late completion from an already-cancelled turn: cancelRun has
         // already finalized the bubble (kept the partial text, dropped it if
         // empty). Re-running the dedupe below would replace the partial with
@@ -567,6 +600,27 @@ export function useMessageStream({
         const keepFailedPartialText = Boolean(failure?.partial && finalText)
         const interimBoundaryPending = state.interimBoundaryPending
 
+        const mergeReasoning = (parts: ChatMessagePart[], sealed = false): ChatMessagePart[] => {
+          if (!reasoning?.trim()) {
+            return parts
+          }
+
+          const index = parts.findLastIndex(part => part.type === 'reasoning')
+          const existing = parts[index]
+
+          if (existing?.type === 'reasoning' && existing.text.trim() === reasoning.trim()) {
+            return parts
+          }
+
+          // Completion is a snapshot of the current reasoning, not another
+          // delta. Never replace reasoning already sealed at an interim boundary.
+          if (index >= 0 && !sealed) {
+            return parts.map((part, partIndex) => (partIndex === index ? { ...part, text: reasoning } : part))
+          }
+
+          return [...parts, reasoningPart(reasoning)]
+        }
+
         const replaceTextPart = (parts: ChatMessagePart[]) => {
           const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
 
@@ -577,22 +631,26 @@ export function useMessageStream({
         // reply — clear `interim` so it regains the action footer.
         const completeMessage = (message: ChatMessage): ChatMessage => {
           const settled = { ...message, pending: false, interim: false }
+          const parts = mergeReasoning(message.parts, message.interim)
 
           if (completionError && !keepFailedPartialText) {
-            return { ...settled, error: completionError, parts: message.parts.filter(part => part.type !== 'text') }
+            return { ...settled, error: completionError, parts: parts.filter(part => part.type !== 'text') }
           }
 
           return {
             ...settled,
-            parts: replaceTextPart(message.parts),
+            parts: replaceTextPart(parts),
             ...(completionError ? { error: completionError } : {})
           }
         }
 
         const newAssistantFromCompletion = (): ChatMessage => ({
-          id: `assistant-${Date.now()}`,
+          id: nextStreamMessageId('assistant'),
           role: 'assistant',
-          parts: completionError && !keepFailedPartialText ? [] : [assistantTextPart(finalText)],
+          parts: mergeFinalAssistantText(
+            mergeReasoning([]),
+            completionError && !keepFailedPartialText ? '' : finalText
+          ),
           branchGroupId: state.pendingBranchGroup ?? undefined,
           ...(completionError && { error: completionError })
         })
@@ -603,12 +661,19 @@ export function useMessageStream({
         if (streamId && prev.some(m => m.id === streamId)) {
           nextMessages = prev.map(m => (m.id === streamId ? completeMessage(m) : m))
         } else {
-          const fallbackIndex = [...prev]
-            .reverse()
-            .findIndex(message => message.role === 'assistant' && !message.hidden)
+          const lastVisibleUserIdx = prev.findLastIndex(message => message.role === 'user' && !message.hidden)
+          const currentTurnFallbackIdx = (() => {
+            for (let i = prev.length - 1; i > lastVisibleUserIdx; i -= 1) {
+              if (prev[i].role === 'assistant' && !prev[i].hidden) {
+                return i
+              }
+            }
 
-          if (fallbackIndex >= 0) {
-            const index = prev.length - 1 - fallbackIndex
+            return -1
+          })()
+
+          if (currentTurnFallbackIdx >= 0) {
+            const index = currentTurnFallbackIdx
             const existing = prev[index]
             const existingText = chatMessageText(existing).trim()
 
@@ -645,19 +710,25 @@ export function useMessageStream({
               nextMessages = prev.map((message, messageIndex) =>
                 messageIndex === index ? completeMessage(message) : message
               )
-            } else if (finalText) {
+            } else if (finalText || reasoning?.trim() || completionError) {
               nextMessages = [...prev, newAssistantFromCompletion()]
             }
-          } else if (finalText) {
+          } else if (finalText || reasoning?.trim() || completionError) {
             nextMessages = [...prev, newAssistantFromCompletion()]
           }
         }
 
-        const hasInlineError = nextMessages.some(m => m.role === 'assistant' && m.error && !m.hidden)
+        const lastUserIdxAfter = nextMessages.findLastIndex(m => m.role === 'user' && !m.hidden)
+        const hasInlineError = nextMessages
+          .slice(lastUserIdxAfter + 1)
+          .some(m => m.role === 'assistant' && m.error && !m.hidden)
         const lastVisible = [...nextMessages].reverse().find(m => !m.hidden)
         const unresolvedUserTail = lastVisible?.role === 'user'
         shouldHydrate =
-          !completionError && !hasInlineError && !unresolvedUserTail && (!state.sawAssistantPayload || !finalText)
+          !completionError &&
+          !hasInlineError &&
+          !unresolvedUserTail &&
+          (!state.sawAssistantPayload || (!finalText && !reasoning?.trim()))
 
         return {
           ...state,
@@ -670,7 +741,10 @@ export function useMessageStream({
           interimBoundaryPending: false,
           turnStartedAt: null
         }
-      })
+      },
+      undefined,
+      profile
+      )
 
       // Persistence / mid-turn disk-full failures land as a terminal frame with
       // an error string, not a rejected prompt.submit. Toast them here so a
@@ -704,48 +778,57 @@ export function useMessageStream({
   )
 
   const failAssistantMessage = useCallback(
-    (sessionId: string, errorMessage: string) => {
-      updateSessionState(sessionId, state => {
-        const streamId = state.streamId ?? `assistant-error-${Date.now()}`
-        const groupId = state.pendingBranchGroup ?? undefined
-        const prev = state.messages
-        const error = errorMessage.trim() || 'Hermes reported an error'
+    (sessionId: string, errorMessage: string, profile?: string) => {
+      updateSessionState(
+        sessionId,
+        state => {
+          if (state.interrupted) {
+            return state
+          }
 
-        const nextMessages = prev.some(m => m.id === streamId)
-          ? prev.map(message =>
-              message.id === streamId
-                ? {
-                    ...message,
-                    error,
-                    pending: false
-                  }
-                : message
-            )
-          : [
-              ...prev,
-              {
-                id: streamId,
-                role: 'assistant' as const,
-                parts: [],
-                error,
-                pending: false,
-                branchGroupId: groupId
-              }
-            ]
+          const streamId = state.streamId ?? nextStreamMessageId('assistant-error')
+          const groupId = state.pendingBranchGroup ?? undefined
+          const prev = state.messages
+          const error = errorMessage.trim() || 'Hermes reported an error'
 
-        return {
-          ...state,
-          messages: nextMessages,
-          streamId: null,
-          pendingBranchGroup: null,
-          sawAssistantPayload: true,
-          awaitingResponse: false,
-          busy: false,
-          needsInput: false,
-          interimBoundaryPending: false,
-          turnStartedAt: null
-        }
-      })
+          const nextMessages = prev.some(m => m.id === streamId)
+            ? prev.map(message =>
+                message.id === streamId
+                  ? {
+                      ...message,
+                      error,
+                      pending: false
+                    }
+                  : message
+              )
+            : [
+                ...prev,
+                {
+                  id: streamId,
+                  role: 'assistant' as const,
+                  parts: [],
+                  error,
+                  pending: false,
+                  branchGroupId: groupId
+                }
+              ]
+
+          return {
+            ...state,
+            messages: nextMessages,
+            streamId: null,
+            pendingBranchGroup: null,
+            sawAssistantPayload: true,
+            awaitingResponse: false,
+            busy: false,
+            needsInput: false,
+            interimBoundaryPending: false,
+            turnStartedAt: null
+          }
+        },
+        undefined,
+        profile
+      )
     },
     [updateSessionState]
   )
@@ -756,6 +839,7 @@ export function useMessageStream({
     appendReasoningDelta,
     activeSessionIdRef,
     compactedTurnRef,
+    evictSessionRuntime,
     lastCwdInfoSessionRef,
     nativeSubagentSessionsRef,
     completeAssistantMessage,
@@ -774,8 +858,10 @@ export function useMessageStream({
     appendAssistantDelta,
     appendReasoningDelta,
     completeAssistantMessage,
+    flushQueuedDeltas,
     handleGatewayEvent,
     finalizeInterimAssistantMessage,
+    nativeSubagentSessionsRef,
     upsertToolCall
   }
 }

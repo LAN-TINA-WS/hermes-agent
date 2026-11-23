@@ -396,6 +396,10 @@ function MarkdownImageContent({ className, src, alt, ...props }: ComponentProps<
       slot="aui_markdown-image"
       src={resolvedSrc}
       {...props}
+      onError={event => {
+        props.onError?.(event)
+        setFailed(true)
+      }}
     />
   )
 }
@@ -600,9 +604,9 @@ function MarkdownTextSurface({
       components={components}
       containerClassName={cn(MARKDOWN_CONTAINER_CLASS_NAME, containerClassName)}
       containerProps={containerProps}
-      defer={defer}
+      defer={defer && isStreaming}
       lineNumbers={false}
-      mode="streaming"
+      mode={isStreaming ? 'streaming' : 'static'}
       // Incomplete-markdown repair runs in preprocessWithTailRepair on the
       // full accumulated text; the built-in tail-bounded remend is disabled
       // because a custom parseMarkdownIntoBlocksFn is supplied, and

@@ -567,6 +567,33 @@ describe('preserveLocalAssistantErrors', () => {
     expect(assistant?.error).toBe('OpenRouter 403')
     expect(assistant?.pending).toBe(false)
   })
+
+  it('anchors an earlier turn error in place without duplicating its user prompt when newer user turns follow', () => {
+    const nextMessages: ChatMessage[] = [
+      { id: 'prev-asst', parts: [{ text: 'previous reply', type: 'text' }], role: 'assistant' },
+      { id: 'db-user-a', parts: [{ text: '很不错！接下来就是日常啦！', type: 'text' }], role: 'user' },
+      { id: 'db-user-b', parts: [{ text: '继续', type: 'text' }], role: 'user' },
+      { id: 'db-user-c', parts: [{ text: '继续', type: 'text' }], role: 'user' }
+    ]
+
+    const currentMessages: ChatMessage[] = [
+      { id: 'prev-asst', parts: [{ text: 'previous reply', type: 'text' }], role: 'assistant' },
+      { id: 'user-opt-a', parts: [{ text: '很不错！接下来就是日常啦！', type: 'text' }], role: 'user' },
+      { id: 'assistant-err-a', error: 'Model safety filter stopped generation', parts: [], role: 'assistant' },
+      { id: 'user-opt-b', parts: [{ text: '继续', type: 'text' }], role: 'user' },
+      { id: 'user-opt-c', parts: [{ text: '继续', type: 'text' }], role: 'user' }
+    ]
+
+    const merged = preserveLocalAssistantErrors(nextMessages, currentMessages)
+
+    expect(merged.map(message => message.id)).toEqual([
+      'prev-asst',
+      'db-user-a',
+      'assistant-err-a',
+      'db-user-b',
+      'db-user-c'
+    ])
+  })
 })
 
 describe('upsertToolPart', () => {
@@ -1012,12 +1039,12 @@ describe('mergeFinalAssistantText', () => {
     expect(result.some(p => p.type === 'tool-call')).toBe(true)
   })
 
-  it('drops reasoning that the final text fully covers (reasoning ⊆ final)', () => {
+  it('preserves independent reasoning even when the final text fully covers it', () => {
     const parts = [reasoningPart('Let me check the files.'), { type: 'text' as const, text: 'streamed' }]
 
     const result = mergeFinalAssistantText(parts, 'Let me check the files. Everything looks good.')
 
-    expect(result.filter(p => p.type === 'reasoning')).toHaveLength(0)
+    expect(result.filter(p => p.type === 'reasoning')).toEqual([parts[0]])
     expect(result.filter(p => p.type === 'text')).toHaveLength(1)
   })
 
@@ -1132,5 +1159,113 @@ describe('collectUnspokenTurnSpeech', () => {
     expect(collectUnspokenTurnSpeech([], null)).toBeNull()
     expect(collectUnspokenTurnSpeech([assistant('a1', 'Done.')], 'a1')).toBeNull()
     expect(collectUnspokenTurnSpeech([user('u1', 'hello'), assistant('a1', '')], null)).toBeNull()
+  })
+})
+
+describe('persisted turn_error / turn_interrupted & identical multi-turn error preservation', () => {
+  it('renders persisted turn_error and turn_interrupted rows in exact order without merging into adjacent assistant rows', () => {
+    const messages = toChatMessages([
+      { id: 1, role: 'user', content: 'run tool', timestamp: 100 },
+      {
+        id: 2,
+        role: 'assistant',
+        content: 'step 1',
+        tool_calls: [{ id: 'tc-1', function: { name: 'terminal', arguments: '{}' } }],
+        timestamp: 101
+      },
+      { id: 3, role: 'tool', tool_call_id: 'tc-1', content: 'ok', timestamp: 102 },
+      { id: 4, role: 'user', content: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]', timestamp: 103 },
+      {
+        id: 5,
+        role: 'assistant',
+        content: 'HTTP 429: rate limit exceeded',
+        display_kind: 'turn_error',
+        display_metadata: { error: 'HTTP 429: rate limit exceeded' },
+        timestamp: 104
+      },
+      { id: 6, role: 'user', content: '继续', timestamp: 105 },
+      {
+        id: 7,
+        role: 'assistant',
+        content: 'HTTP 429: rate limit exceeded',
+        display_kind: 'turn_error',
+        display_metadata: { error: 'HTTP 429: rate limit exceeded' },
+        timestamp: 106
+      },
+      { id: 8, role: 'user', content: '进度如何？', timestamp: 107 },
+      {
+        id: 9,
+        role: 'assistant',
+        content: 'Interrupted by user.',
+        display_kind: 'turn_interrupted',
+        display_metadata: { interrupted: true },
+        timestamp: 108
+      }
+    ])
+
+    expect(messages.map(m => ({ id: m.id, role: m.role, error: m.error, text: chatMessageText(m) }))).toEqual([
+      { id: 'row-1-user', role: 'user', error: undefined, text: 'run tool' },
+      { id: 'row-2-assistant', role: 'assistant', error: undefined, text: 'step 1' },
+      { id: 'row-4-user', role: 'user', error: undefined, text: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]' },
+      { id: 'row-5-assistant', role: 'assistant', error: 'HTTP 429: rate limit exceeded', text: '' },
+      { id: 'row-6-user', role: 'user', error: undefined, text: '继续' },
+      { id: 'row-7-assistant', role: 'assistant', error: 'HTTP 429: rate limit exceeded', text: '' },
+      { id: 'row-8-user', role: 'user', error: undefined, text: '进度如何？' },
+      { id: 'row-9-system', role: 'system', error: undefined, text: 'Interrupted by user.' }
+    ])
+  })
+
+  it('keeps multiple consecutive identical 429 errors and skips interleaved system rows when anchoring', () => {
+    const current: ChatMessage[] = [
+      { id: 'u-bg', role: 'user', parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }] },
+      { id: 'err-bg', role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' },
+      { id: 'u-1', role: 'user', parts: [{ type: 'text', text: '继续' }] },
+      { id: 'sys-switch', role: 'system', parts: [{ type: 'text', text: 'model changed' }] },
+      { id: 'err-1', role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' },
+      { id: 'u-2', role: 'user', parts: [{ type: 'text', text: '继续' }] },
+      { id: 'err-2', role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' }
+    ]
+
+    // Scenario A: none persisted yet, except latest projected onto u-2
+    const nextWithLatestProjected: ChatMessage[] = [
+      { id: 'row-10-user', rowId: 10, role: 'user', parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }] },
+      { id: 'row-11-user', rowId: 11, role: 'user', parts: [{ type: 'text', text: '继续' }] },
+      { id: 'row-12-system', rowId: 12, role: 'system', parts: [{ type: 'text', text: 'model changed' }] },
+      { id: 'row-13-user', rowId: 13, role: 'user', parts: [{ type: 'text', text: '继续' }] },
+      { id: 'assistant-stream-rt', role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' }
+    ]
+
+    const mergedA = preserveLocalAssistantErrors(nextWithLatestProjected, current)
+
+    expect(mergedA.map(m => ({ id: m.id, error: m.error }))).toEqual([
+      { id: 'row-10-user', error: undefined },
+      { id: 'err-bg', error: 'HTTP 429: rate limit exceeded' },
+      { id: 'row-11-user', error: undefined },
+      { id: 'err-1', error: 'HTTP 429: rate limit exceeded' },
+      { id: 'row-12-system', error: undefined },
+      { id: 'row-13-user', error: undefined },
+      { id: 'assistant-stream-rt', error: 'HTTP 429: rate limit exceeded' }
+    ])
+
+    // Scenario B: u-1's error persisted as turn_error, u-2's error is local-only -> err-1 must NOT steal u-2
+    const nextWithFirstPersisted: ChatMessage[] = [
+      { id: 'row-10-user', rowId: 10, role: 'user', parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }] },
+      { id: 'row-11-user', rowId: 11, role: 'user', parts: [{ type: 'text', text: '继续' }] },
+      { id: 'row-12-system', rowId: 12, role: 'system', parts: [{ type: 'text', text: 'model changed' }] },
+      { id: 'row-12b-assistant', rowId: 120, role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' },
+      { id: 'row-13-user', rowId: 13, role: 'user', parts: [{ type: 'text', text: '继续' }] }
+    ]
+
+    const mergedB = preserveLocalAssistantErrors(nextWithFirstPersisted, current)
+
+    expect(mergedB.map(m => ({ id: m.id, error: m.error }))).toEqual([
+      { id: 'row-10-user', error: undefined },
+      { id: 'err-bg', error: 'HTTP 429: rate limit exceeded' },
+      { id: 'row-11-user', error: undefined },
+      { id: 'row-12-system', error: undefined },
+      { id: 'row-12b-assistant', error: 'HTTP 429: rate limit exceeded' },
+      { id: 'row-13-user', error: undefined },
+      { id: 'err-2', error: 'HTTP 429: rate limit exceeded' }
+    ])
   })
 })

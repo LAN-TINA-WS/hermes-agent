@@ -1,9 +1,12 @@
 'use client'
 
 import { useStore } from '@nanostores/react'
-import { type FC, useCallback, useEffect, useMemo, useState } from 'react'
+import { atom } from 'nanostores'
+import { type FC, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
+import { NO_PANE_GROUP, usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { $activeTreeGroup } from '@/components/pane-shell/tree/store'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -48,14 +51,75 @@ export const APPROVAL_TOOLS = new Set(['terminal', 'execute_code'])
 // Canonical gateway choices (ui-tui/src/components/prompts.tsx).
 type ApprovalChoice = 'once' | 'session' | 'always' | 'deny'
 
+const OPEN_OVERLAY_SELECTOR =
+  '[role="dialog"],[role="alertdialog"],[role="menu"],[role="listbox"],[data-radix-popper-content-wrapper],[data-overlay-surface]'
+
+const INTERACTIVE_INPUT_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""], [role="textbox"], .xterm, .xterm-helper-textarea, .cm-editor'
+
+// Single inline approval owner per session so parallel pending terminal/execute_code
+// rows in one turn never mount duplicate InlineApprovalBars or duplicate keydown listeners.
+const $inlineApprovalOwners = atom<Record<string, string>>({})
+
+function doesPartMatchRequest(part: ToolPart, request: ApprovalRequest): boolean {
+  if (!APPROVAL_TOOLS.has(part.toolName)) {
+    return false
+  }
+
+  const args = part.args as { command?: unknown; code?: unknown } | undefined
+  const argCmd =
+    typeof args?.command === 'string' ? args.command.trim() : typeof args?.code === 'string' ? args.code.trim() : ''
+  const reqCmd = request.command.trim()
+
+  if (argCmd && reqCmd) {
+    return argCmd === reqCmd || reqCmd.startsWith(argCmd) || argCmd.startsWith(reqCmd)
+  }
+
+  return true
+}
+
+function isInteractiveInputTarget(el: HTMLElement | null): boolean {
+  if (!el) {
+    return false
+  }
+
+  return el.isContentEditable || Boolean(el.closest(INTERACTIVE_INPUT_SELECTOR))
+}
+
 export const PendingToolApproval: FC<{ part: ToolPart }> = ({ part }) => {
   // The tool row lives in whichever session's transcript rendered it — read
   // THAT session's approval (works for the primary and every tile).
+  const ownerId = useId()
   const sessionId = useStore(useSessionView().$runtimeId)
+  const sessionKey = sessionId ?? ''
   const $request = useMemo(() => sessionApprovalRequest(sessionId), [sessionId])
   const request = useStore($request)
+  const owners = useStore($inlineApprovalOwners)
+  const eligible = Boolean(request && doesPartMatchRequest(part, request))
 
-  if (!request || !APPROVAL_TOOLS.has(part.toolName)) {
+  useEffect(() => {
+    if (!eligible) {
+      return
+    }
+
+    const current = $inlineApprovalOwners.get()
+
+    if (!current[sessionKey]) {
+      $inlineApprovalOwners.set({ ...current, [sessionKey]: ownerId })
+    }
+
+    return () => {
+      const latest = $inlineApprovalOwners.get()
+
+      if (latest[sessionKey] === ownerId) {
+        const next = { ...latest }
+        delete next[sessionKey]
+        $inlineApprovalOwners.set(next)
+      }
+    }
+  }, [eligible, ownerId, sessionKey])
+
+  if (!eligible || !request || owners[sessionKey] !== ownerId) {
     return null
   }
 
@@ -106,6 +170,9 @@ const ApprovalBar: FC<{ request: ApprovalRequest; surface: 'floating' | 'inline'
   const { t } = useI18n()
   const copy = t.assistant.approval
   const gateway = useStore($gateway)
+  const paneVisible = usePaneVisible()
+  const paneGroup = usePaneGroup()
+  const barRef = useRef<HTMLDivElement>(null)
   const [submitting, setSubmitting] = useState<ApprovalChoice | null>(null)
   // "Always allow" persists the pattern to ~/.hermes/config.yaml permanently, so
   // it goes through a confirm step rather than firing straight from the menu.
@@ -157,14 +224,46 @@ const ApprovalBar: FC<{ request: ApprovalRequest; surface: 'floating' | 'inline'
   )
 
   // ⌘/Ctrl+Enter → Run, Esc → Reject.
-  // While the confirm dialog is open it owns the keyboard (Esc closes it), so
-  // the strip-level shortcuts stand down to avoid denying the whole approval.
+  // While the confirm dialog is open, a Radix popper/menu is open, focus is in
+  // an editable field or xterm, or another pane owns focus, stand down so we
+  // never hijack keys or accidentally approve/deny commands from other panes.
   useEffect(() => {
-    if (confirmAlways) {
+    if (confirmAlways || !paneVisible) {
       return
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) {
+        return
+      }
+
+      if (document.querySelector(OPEN_OVERLAY_SELECTOR)) {
+        return
+      }
+
+      const activeTreeGroup = $activeTreeGroup.get()
+
+      if (paneGroup !== NO_PANE_GROUP && activeTreeGroup !== null && paneGroup !== activeTreeGroup) {
+        return
+      }
+
+      const barGroup = barRef.current?.closest<HTMLElement>('[data-tree-group]')?.dataset.treeGroup
+      const activeEl = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      const targetEl = event.target instanceof HTMLElement ? event.target : null
+      const focusEl = activeEl && activeEl !== document.body ? activeEl : targetEl
+
+      if (barGroup && focusEl) {
+        const focusGroup = focusEl.closest<HTMLElement>('[data-tree-group]')?.dataset.treeGroup
+
+        if (focusGroup && focusGroup !== barGroup) {
+          return
+        }
+      }
+
+      if (isInteractiveInputTarget(focusEl)) {
+        return
+      }
+
       if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
         event.preventDefault()
         void respond('once')
@@ -174,15 +273,16 @@ const ApprovalBar: FC<{ request: ApprovalRequest; surface: 'floating' | 'inline'
       }
     }
 
-    window.addEventListener('keydown', onKeyDown, true)
+    window.addEventListener('keydown', onKeyDown)
 
-    return () => window.removeEventListener('keydown', onKeyDown, true)
-  }, [confirmAlways, respond])
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [confirmAlways, paneGroup, paneVisible, respond])
 
   return (
     <div
       className={cn(surface === 'inline' ? 'mt-1 ps-5' : 'mt-2')}
       data-slot={surface === 'inline' ? 'tool-approval-inline' : 'tool-approval-actions'}
+      ref={barRef}
     >
       <div className="flex items-center gap-2.5">
         <div className="inline-flex h-6 items-stretch overflow-hidden rounded-md border border-primary/25 bg-primary/10 text-primary">

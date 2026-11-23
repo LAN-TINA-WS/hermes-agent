@@ -90,3 +90,18 @@ def test_has_pending_fallback_empty_chain():
     assert agent._has_pending_fallback() is False
 
 
+def test_has_pending_fallback_false_for_vertex_providers():
+    for prov in ("vertex", "custom:vertex"):
+        agent = _bare_agent()
+        agent.provider = prov
+        agent._fallback_chain = [{"provider": "deepseek", "model": "deepseek-flash"}]
+        agent._fallback_index = 0
+        assert agent._has_pending_fallback() is False
+
+    non_vertex = _bare_agent()
+    non_vertex.provider = "openrouter"
+    non_vertex._fallback_chain = [{"provider": "deepseek", "model": "deepseek-flash"}]
+    non_vertex._fallback_index = 0
+    assert non_vertex._has_pending_fallback() is True
+
+

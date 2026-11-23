@@ -1,21 +1,32 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ExpandableBlock } from './expandable-block'
 
 // jsdom has no ResizeObserver and reports scrollHeight === 0, so the block
 // never flips to `overflowing` on its own. Stub RO to fire immediately and
-// force a tall scrollHeight on the observed node so the toggle mounts.
+// force a tall scrollHeight on the scroller (parent of the observed content
+// wrapper) so the toggle mounts.
 class TestResizeObserver {
+  private static targets = new Set<Element>()
+
   constructor(private readonly callback: ResizeObserverCallback) {}
 
   observe(target: Element) {
-    Object.defineProperty(target, 'scrollHeight', { configurable: true, value: 400 })
+    TestResizeObserver.targets.add(target)
+    const scroller = target.parentElement ?? target
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 120 })
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 400 })
     this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver)
   }
 
-  unobserve() {}
-  disconnect() {}
+  unobserve(target: Element) {
+    TestResizeObserver.targets.delete(target)
+  }
+
+  disconnect() {
+    TestResizeObserver.targets.clear()
+  }
 }
 
 afterEach(() => {
@@ -33,7 +44,7 @@ describe('ExpandableBlock', () => {
       </ExpandableBlock>
     )
 
-    const inner = container.querySelector('[data-testid="content"]')!.parentElement!
+    const inner = container.querySelector('.scrollbar-overlay')!
     const toggle = screen.getByRole('button', { name: /expand|collapse/i })
     const fade = toggle.parentElement!
 
@@ -70,5 +81,51 @@ describe('ExpandableBlock', () => {
     fireEvent.click(toggle)
 
     expect(screen.getByRole('button', { name: 'Collapse' }).getAttribute('aria-expanded')).toBe('true')
+  })
+
+  it('observes the unclamped inner wrapper so streaming growth reveals the expand button', () => {
+    const callbacks = new Set<ResizeObserverCallback>()
+    const observedTargets: Element[] = []
+
+    class StreamingObserver {
+      constructor(private readonly callback: ResizeObserverCallback) {
+        callbacks.add(callback)
+      }
+
+      observe(target: Element) {
+        observedTargets.push(target)
+        const scroller = target.parentElement!
+        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 120 })
+        Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 120 })
+        this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver)
+      }
+
+      unobserve() {}
+      disconnect() {}
+    }
+
+    vi.stubGlobal('ResizeObserver', StreamingObserver)
+
+    const { container } = render(
+      <ExpandableBlock>
+        <pre data-testid="content">short</pre>
+      </ExpandableBlock>
+    )
+
+    const scroller = container.querySelector('.scrollbar-overlay')!
+    const contentWrapper = container.querySelector('[data-testid="content"]')!.parentElement!
+    expect(observedTargets).toContain(contentWrapper)
+    expect(observedTargets).not.toContain(scroller)
+    expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull()
+
+    // Simulate content growing past the clamped 120px outer box.
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 240 })
+    act(() => {
+      for (const cb of callbacks) {
+        cb([{ target: contentWrapper } as unknown as ResizeObserverEntry], {} as ResizeObserver)
+      }
+    })
+
+    expect(screen.getByRole('button', { name: 'Expand' })).toBeTruthy()
   })
 })

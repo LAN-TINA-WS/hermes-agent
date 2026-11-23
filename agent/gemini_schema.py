@@ -51,6 +51,16 @@ def sanitize_gemini_schema(schema: Any) -> Dict[str, Any]:
     for key, value in schema.items():
         if key not in _GEMINI_SCHEMA_ALLOWED_KEYS:
             continue
+        if key == "type":
+            if isinstance(value, list):
+                non_null = [t for t in value if isinstance(t, str) and t.lower() != "null"]
+                if any(isinstance(t, str) and t.lower() == "null" for t in value):
+                    cleaned["nullable"] = True
+                if non_null:
+                    cleaned["type"] = non_null[0]
+            else:
+                cleaned[key] = value
+            continue
         if key == "properties":
             if not isinstance(value, dict):
                 continue

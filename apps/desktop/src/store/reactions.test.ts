@@ -1,6 +1,16 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { applyReaction, QUICK_REACTIONS } from '@/store/reactions'
+import { createClientSessionState } from '@/lib/chat-runtime'
+import { setPrimaryGateway } from '@/store/gateway'
+import { applyReaction, QUICK_REACTIONS, toggleMessageReaction } from '@/store/reactions'
+import { $activeSessionId, $messages, setMessages } from '@/store/session'
+import {
+  $sessionStates,
+  $sessionTileDelegate,
+  clearAllSessionStates,
+  publishSessionState,
+  setSessionTileDelegate
+} from '@/store/session-states'
 import type { MessageReaction } from '@/types/hermes'
 
 const at = 1_700_000_000
@@ -55,5 +65,68 @@ describe('QUICK_REACTIONS', () => {
   it('is the six iOS Tapback defaults, each distinct', () => {
     expect(QUICK_REACTIONS).toHaveLength(6)
     expect(new Set(QUICK_REACTIONS).size).toBe(6)
+  })
+})
+
+describe('toggleMessageReaction T5-P2-2 tile session targeting', () => {
+  afterEach(() => {
+    setPrimaryGateway(null)
+    $activeSessionId.set(null)
+    setMessages([])
+    clearAllSessionStates()
+    $sessionTileDelegate.set(null)
+    vi.restoreAllMocks()
+  })
+
+  it('sends message.react to the explicit tile sessionId and updates tile state without touching main $messages', async () => {
+    const request = vi.fn(async () => ({
+      row_id: 99,
+      reactions: [{ emoji: '❤️', author: 'user' as const, at: 1 }]
+    }))
+
+    setPrimaryGateway({ request } as never)
+    $activeSessionId.set('rt-main')
+    setMessages([{ id: 'm-main', role: 'assistant', parts: [{ type: 'text', text: 'main msg' }] }])
+
+    publishSessionState('rt-tile', {
+      ...createClientSessionState('stored-tile'),
+      messages: [{ id: 'm-tile', role: 'assistant', parts: [{ type: 'text', text: 'tile msg' }] }]
+    })
+
+    setSessionTileDelegate({
+      archiveSession: async () => undefined,
+      branchSession: async () => undefined,
+      deleteSession: async () => undefined,
+      executeSlash: async () => undefined,
+      interruptSession: async () => undefined,
+      resumeTile: async () => 'rt-tile',
+      submitToSession: async () => undefined,
+      updateSession: (runtimeId, updater) => {
+        const prev = $sessionStates.get()[runtimeId]!
+        const next = updater(prev)
+        publishSessionState(runtimeId, next)
+
+        return next
+      }
+    })
+
+    await toggleMessageReaction(
+      { id: 'm-tile', role: 'assistant', parts: [{ type: 'text', text: 'tile msg' }] },
+      '❤️',
+      'user',
+      'rt-tile'
+    )
+
+    expect(request).toHaveBeenCalledWith('message.react', {
+      session_id: 'rt-tile',
+      newest_role: 'assistant',
+      emoji: '❤️',
+      author: 'user'
+    })
+    expect($sessionStates.get()['rt-tile']?.messages[0]?.reactions).toEqual([
+      { emoji: '❤️', author: 'user', at: 1 }
+    ])
+    expect($sessionStates.get()['rt-tile']?.messages[0]?.rowId).toBe(99)
+    expect($messages.get()[0]?.reactions).toBeUndefined()
   })
 })

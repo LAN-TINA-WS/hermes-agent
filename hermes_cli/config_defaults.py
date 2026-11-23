@@ -69,6 +69,10 @@ DEFAULT_CONFIG = {
         # on flaky primaries; raise it if you prefer to tolerate longer
         # provider hiccups on a single provider.
         "api_max_retries": 3,
+        # Allow automatic failover to fallback_providers / fallback_model on
+        # repeated errors/rate-limits. Set false to lock strictly onto the
+        # active model (preserves prompt cache and expected output quality).
+        "auto_model_fallback": True,
         "service_tier": "",
         # Tool-use enforcement: injects system prompt guidance that tells the
         # model to actually call tools instead of describing intended actions.
@@ -3120,6 +3124,10 @@ DEFAULT_CONFIG = {
         # (regional endpoints silently 404 them). Override to a regional value
         # (e.g. "us-central1") only if your models are pinned to a region.
         "region": "global",
+        # Cross-region failover on HTTP 429/5xx (e.g. "eu -> us -> global").
+        # "auto" inherits agent.auto_model_fallback (which preserves prompt
+        # cache locality when False); set True/False explicitly to override.
+        "auto_region_failover": "auto",
     },
 
     # Config schema version - bump this when adding new required fields

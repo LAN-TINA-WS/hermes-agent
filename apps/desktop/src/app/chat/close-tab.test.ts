@@ -91,7 +91,7 @@ describe('closeWorkspaceTab', () => {
     const load = vi.fn()
 
     expect(closeWorkspaceTab(load)).toBe(true)
-    expect(closeSessionTile).toHaveBeenCalledWith('stored-b')
+    expect(closeSessionTile).toHaveBeenCalledWith('stored-b', { recordHistory: false })
     expect(load).toHaveBeenCalledWith('stored-b')
     // Promotion refills main — it must not ALSO blank it.
     expect(requestFreshSession).not.toHaveBeenCalled()
@@ -116,11 +116,13 @@ describe('closeWorkspaceTab', () => {
     expect(requestFreshSession).not.toHaveBeenCalled()
   })
 
-  it('is a no-op over a full-page view, which owns no chat tab', () => {
+  it('is a no-op over a full-page view even when session tiles are stacked beside it', () => {
     loadedMainOnly()
+    nextSessionTileForWorkspace.mockReturnValue('stored-b')
     $workspaceIsPage.set(true)
 
     expect(closeWorkspaceTab(vi.fn())).toBe(false)
+    expect(closeSessionTile).not.toHaveBeenCalled()
     expect(requestFreshSession).not.toHaveBeenCalled()
   })
 

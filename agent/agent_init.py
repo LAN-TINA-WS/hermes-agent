@@ -1249,14 +1249,22 @@ def init_agent(
                     except Exception:
                         pass
                     # --- Init-time fallback (#17929) ---
+                    _auto_fb_enabled = True
+                    try:
+                        from hermes_cli.config import load_config_readonly
+                        from hermes_cli.fallback_config import is_auto_model_fallback_enabled
+                        _auto_fb_enabled = is_auto_model_fallback_enabled(load_config_readonly())
+                    except Exception:
+                        pass
                     _fb_entries = []
-                    if isinstance(fallback_model, list):
-                        _fb_entries = [
-                            f for f in fallback_model
-                            if isinstance(f, dict) and f.get("provider") and f.get("model")
-                        ]
-                    elif isinstance(fallback_model, dict) and fallback_model.get("provider") and fallback_model.get("model"):
-                        _fb_entries = [fallback_model]
+                    if _auto_fb_enabled:
+                        if isinstance(fallback_model, list):
+                            _fb_entries = [
+                                f for f in fallback_model
+                                if isinstance(f, dict) and f.get("provider") and f.get("model")
+                            ]
+                        elif isinstance(fallback_model, dict) and fallback_model.get("provider") and fallback_model.get("model"):
+                            _fb_entries = [fallback_model]
                     _fb_resolved = False
                     for _fb in _fb_entries:
                         try:
@@ -1778,6 +1786,15 @@ def init_agent(
     _agent_section = _agent_cfg.get("agent", {})
     if not isinstance(_agent_section, dict):
         _agent_section = {}
+    try:
+        from hermes_cli.fallback_config import is_auto_model_fallback_enabled
+        agent._auto_model_fallback = is_auto_model_fallback_enabled(_agent_cfg)
+    except Exception:
+        agent._auto_model_fallback = True
+    if not agent._auto_model_fallback:
+        agent._fallback_chain = []
+        agent._fallback_model = None
+        agent._fallback_index = 0
     agent._tool_use_enforcement = _agent_section.get("tool_use_enforcement", "auto")
 
     # Intent-ack continuation config: "auto" (default — codex_responses only,

@@ -710,7 +710,7 @@ def list_task_attachments(task_id: str, board: Optional[str] = Query(None)):
 
 
 @router.post("/tasks/{task_id}/attachments")
-async def upload_task_attachment(
+def upload_task_attachment(
     task_id: str,
     file: UploadFile = File(...),
     board: Optional[str] = Query(None),
@@ -740,39 +740,48 @@ async def upload_task_attachment(
         candidate = dest_path.name
 
         total = 0
+        dest_created = False
         try:
-            with open(dest_path, "wb") as out:
-                while True:
-                    chunk = await file.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > KANBAN_ATTACHMENT_MAX_BYTES:
-                        out.close()
-                        dest_path.unlink(missing_ok=True)
-                        raise HTTPException(
-                            status_code=413,
-                            detail=(
-                                f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit"
-                            ),
-                        )
-                    out.write(chunk)
-        except HTTPException:
-            raise
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"failed to store attachment: {exc}")
+            try:
+                with open(dest_path, "wb") as out:
+                    dest_created = True
+                    while True:
+                        chunk = file.file.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > KANBAN_ATTACHMENT_MAX_BYTES:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=(
+                                    f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit"
+                                ),
+                            )
+                        out.write(chunk)
+            except HTTPException:
+                raise
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"failed to store attachment: {exc}")
 
-        att_id = kanban_db.add_attachment(
-            conn,
-            task_id,
-            filename=candidate,
-            stored_path=str(dest_path.resolve()),
-            content_type=file.content_type,
-            size=total,
-            uploaded_by=(uploaded_by or "dashboard"),
-        )
-        att = kanban_db.get_attachment(conn, att_id)
-        return {"attachment": _attachment_dict(att) if att else None}
+            att_id = kanban_db.add_attachment(
+                conn,
+                task_id,
+                filename=candidate,
+                stored_path=str(dest_path.resolve()),
+                content_type=file.content_type,
+                size=total,
+                uploaded_by=(uploaded_by or "dashboard"),
+            )
+            att = kanban_db.get_attachment(conn, att_id)
+            return {"attachment": _attachment_dict(att) if att else None}
+        except BaseException:
+            # File handle is closed before unlinking (required on Windows).
+            if dest_created:
+                try:
+                    dest_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     finally:

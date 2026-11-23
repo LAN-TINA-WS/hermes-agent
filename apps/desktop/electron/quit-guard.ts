@@ -90,3 +90,124 @@ export function quitPromptFor(work: ActiveWork, quittingForHandoff: boolean): nu
     message: work.count === 1 ? 'Hermes is still working on 1 chat.' : `Hermes is still working on ${work.count} chats.`
   }
 }
+
+export interface QuitEventLike {
+  preventDefault: () => void
+}
+
+export interface QuitParentWindowLike {
+  isDestroyed: () => boolean
+}
+
+export interface BeforeQuitControllerDeps<TParent extends QuitParentWindowLike = QuitParentWindowLike> {
+  skipQuitConfirm?: boolean
+  getActiveWork: () => ActiveWork
+  isQuittingForHandoff: () => boolean
+  getParentWindow: () => TParent | null | undefined
+  showPrompt: (parent: TParent, prompt: QuitPrompt) => Promise<{ response: number }>
+  hasPendingSsh: () => boolean
+  runSshTeardown: () => Promise<void>
+  runSyncTeardown: () => void
+  retriggerQuit: () => void
+}
+
+export interface BeforeQuitController {
+  heldQuitForActiveWork: (event: QuitEventLike) => boolean
+  handleBeforeQuit: (event: QuitEventLike) => void
+  getState: () => {
+    quitPromptOpen: boolean
+    quitConfirmedWithActiveWork: boolean
+    sshQuitTeardownDone: boolean
+    sshQuitTeardownInFlight: boolean
+  }
+}
+
+export function createBeforeQuitController<TParent extends QuitParentWindowLike = QuitParentWindowLike>(
+  deps: BeforeQuitControllerDeps<TParent>
+): BeforeQuitController {
+  let quitPromptOpen = false
+  let quitConfirmedWithActiveWork = false
+  let sshQuitTeardownDone = false
+  let sshQuitTeardownInFlight = false
+
+  const heldQuitForActiveWork = (event: QuitEventLike): boolean => {
+    if (deps.skipQuitConfirm || quitConfirmedWithActiveWork) {
+      return false
+    }
+
+    if (quitPromptOpen) {
+      event.preventDefault()
+
+      return true
+    }
+
+    const prompt = quitPromptFor(deps.getActiveWork(), deps.isQuittingForHandoff())
+    const parent = deps.getParentWindow()
+
+    if (!prompt || !parent || parent.isDestroyed()) {
+      return false
+    }
+
+    event.preventDefault()
+    quitPromptOpen = true
+
+    void deps
+      .showPrompt(parent, prompt)
+      .then(({ response }) => {
+        quitPromptOpen = false
+
+        if (response === 1) {
+          quitConfirmedWithActiveWork = true
+          deps.retriggerQuit()
+        }
+      })
+      .catch(() => {
+        quitPromptOpen = false
+        quitConfirmedWithActiveWork = true
+        deps.retriggerQuit()
+      })
+
+    return true
+  }
+
+  return {
+    getState() {
+      return {
+        quitConfirmedWithActiveWork,
+        quitPromptOpen,
+        sshQuitTeardownDone,
+        sshQuitTeardownInFlight
+      }
+    },
+
+    handleBeforeQuit(event: QuitEventLike): void {
+      if (heldQuitForActiveWork(event)) {
+        return
+      }
+
+      if (deps.hasPendingSsh() && !sshQuitTeardownDone) {
+        event.preventDefault()
+
+        if (sshQuitTeardownInFlight) {
+          return
+        }
+
+        sshQuitTeardownInFlight = true
+        void deps
+          .runSshTeardown()
+          .catch(() => {})
+          .finally(() => {
+            sshQuitTeardownInFlight = false
+            sshQuitTeardownDone = true
+            deps.retriggerQuit()
+          })
+
+        return
+      }
+
+      deps.runSyncTeardown()
+    },
+
+    heldQuitForActiveWork
+  }
+}

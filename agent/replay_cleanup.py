@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 from agent.tool_dispatch_helpers import make_tool_result_message
 from agent.tool_result_classification import tool_may_have_side_effect
 from agent.turn_context import drop_stale_api_content
+from hermes_state_common import NON_MODEL_DISPLAY_KINDS
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,17 @@ def sanitize_replay_history(
     """
     if not agent_history:
         return agent_history
+    if any(
+        isinstance(m, dict) and m.get("display_kind") in NON_MODEL_DISPLAY_KINDS
+        for m in agent_history
+    ):
+        agent_history = [
+            m
+            for m in agent_history
+            if not (isinstance(m, dict) and m.get("display_kind") in NON_MODEL_DISPLAY_KINDS)
+        ]
+        if not agent_history:
+            return agent_history
     return strip_dangling_tool_call_tail(strip_interrupted_tool_tails(agent_history))
 
 

@@ -2,8 +2,12 @@ import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { $clarifyRequests } from '@/store/clarify'
-import type { ComposerAttachment } from '@/store/composer'
+import { createComposerAttachmentScope, type ComposerAttachment } from '@/store/composer'
 import { $gateway } from '@/store/gateway'
+import { atom } from 'nanostores'
+
+import { requestComposerSubmit } from '../focus'
+import { ComposerScopeProvider, type ComposerScope } from '../scope'
 
 import { useComposerSubmit } from './use-composer-submit'
 
@@ -261,5 +265,130 @@ describe('useComposerSubmit with a clarify parked on the session', () => {
     await waitFor(() => expect(onSubmit).toHaveBeenCalled())
     expect(gatewayRequest).not.toHaveBeenCalled()
     expect($clarifyRequests.get()['other-session']).toBeDefined()
+  })
+})
+
+describe('useComposerSubmit Track 5 regressions (P0-1, P0-2)', () => {
+  afterEach(() => {
+    cleanup()
+    vi.restoreAllMocks()
+  })
+
+  it('T5-P0-1: routes external requestComposerSubmit only to the matching ComposerScope target', async () => {
+    const mainSubmit = vi.fn(async () => true)
+    const tileSubmit = vi.fn(async () => true)
+
+    const makeArgs = (onSubmit: typeof mainSubmit) => ({
+      activeQueueSessionKey: 'stored',
+      activeQueueSessionKeyRef: { current: 'stored' },
+      attachments: [],
+      busy: false,
+      compacting: false,
+      clearDraft: vi.fn(),
+      disabled: false,
+      draftRef: { current: '' },
+      drainNextQueued: vi.fn(async () => false),
+      editorRef: { current: document.createElement('div') },
+      exitQueuedEdit: vi.fn(() => false),
+      focusInput: vi.fn(),
+      inputDisabled: false,
+      loadIntoComposer: vi.fn(),
+      onCancel: vi.fn(),
+      onSteer: vi.fn(async () => true),
+      onSubmit,
+      queueCurrentDraft: vi.fn(() => true),
+      queueEdit: null,
+      queuedPrompts: [],
+      sessionId: 'rt',
+      setComposerText: vi.fn(),
+      stashAt: vi.fn()
+    })
+
+    const tileScope: ComposerScope = {
+      $awaitingInput: atom(false),
+      $messages: atom([]),
+      attachments: createComposerAttachmentScope(),
+      target: 'tile:t1'
+    }
+
+    renderHook(() => useComposerSubmit(makeArgs(mainSubmit)))
+    renderHook(() => useComposerSubmit(makeArgs(tileSubmit)), {
+      wrapper: ({ children }) => <ComposerScopeProvider value={tileScope}>{children}</ComposerScopeProvider>
+    })
+
+    act(() => {
+      requestComposerSubmit('ship to main', { target: 'main' })
+    })
+
+    await waitFor(() => expect(mainSubmit).toHaveBeenCalledTimes(1))
+    expect(mainSubmit).toHaveBeenCalledWith('ship to main', { composerScope: 'stored' })
+    expect(tileSubmit).not.toHaveBeenCalled()
+
+    act(() => {
+      requestComposerSubmit('ship to tile', { target: 'tile:t1' })
+    })
+
+    await waitFor(() => expect(tileSubmit).toHaveBeenCalledTimes(1))
+    expect(tileSubmit).toHaveBeenCalledWith('ship to tile', { composerScope: 'stored' })
+    expect(mainSubmit).toHaveBeenCalledTimes(1)
+  })
+
+  it('T5-P0-2: failed dispatchSubmit skips loadIntoComposer when activeQueueSessionKeyRef switched away', async () => {
+    let resolveSubmit!: (accepted: boolean) => void
+    const activeQueueSessionKeyRef = { current: 'session-A' as string | null }
+    const loadIntoComposer = vi.fn()
+    const stashAt = vi.fn()
+    const draftRef = { current: 'hello from A' }
+    const editor = document.createElement('div')
+    editor.textContent = 'hello from A'
+
+    const hook = renderHook(() =>
+      useComposerSubmit({
+        activeQueueSessionKey: 'session-A',
+        activeQueueSessionKeyRef,
+        attachments: [],
+        busy: false,
+        compacting: false,
+        clearDraft: () => {
+          draftRef.current = ''
+          editor.textContent = ''
+        },
+        disabled: false,
+        draftRef,
+        drainNextQueued: vi.fn(async () => false),
+        editorRef: { current: editor },
+        exitQueuedEdit: vi.fn(() => false),
+        focusInput: vi.fn(),
+        inputDisabled: false,
+        loadIntoComposer,
+        onCancel: vi.fn(),
+        onSteer: vi.fn(async () => true),
+        onSubmit: () =>
+          new Promise<boolean>(resolve => {
+            resolveSubmit = resolve
+          }),
+        queueCurrentDraft: vi.fn(() => true),
+        queueEdit: null,
+        queuedPrompts: [],
+        sessionId: 'rt-A',
+        setComposerText: vi.fn(),
+        stashAt
+      })
+    )
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    // User switches to session-B while session-A's submit is in flight.
+    activeQueueSessionKeyRef.current = 'session-B'
+
+    await act(async () => {
+      resolveSubmit(false)
+      await Promise.resolve()
+    })
+
+    expect(loadIntoComposer).not.toHaveBeenCalled()
+    expect(stashAt).toHaveBeenCalledWith('session-A', expect.stringMatching(/^hello from A/), [])
   })
 })

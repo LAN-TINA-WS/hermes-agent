@@ -288,7 +288,16 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_runs, claim_dispatch, heartbeat_run_claim
+from cron.jobs import (
+    get_due_jobs,
+    mark_job_run,
+    save_job_output,
+    advance_next_runs,
+    claim_dispatch,
+    heartbeat_run_claim,
+    release_run_claims,
+    rollback_dispatches,
+)
 from cron.executions import create_execution, finish_execution, mark_execution_running
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
@@ -592,6 +601,53 @@ def _get_lock_paths() -> tuple[Path, Path]:
     hermes_home = _get_hermes_home()
     lock_dir = hermes_home / "cron"
     return lock_dir, lock_dir / ".tick.lock"
+
+
+def _is_live_gateway_active_for_home(home: Path) -> bool:
+    """Return True when another live gateway process owns *home*.
+
+    Uses ``gateway.status.resolve_gateway_liveness`` with ``cleanup_stale=False``
+    so this check never deletes PID/lock files, and ignores ``os.getpid()`` so
+    a gateway running cron in-process never yields to itself.  If *home* is a
+    named profile (``<root>/profiles/<name>``) without its own gateway PID,
+    falls back to checking the root home's ``gateway_state.json``
+    ``served_profiles`` for a live multiplex gateway.  Fails open (``False``)
+    on probe errors so cron is never starved.
+    """
+    try:
+        import gateway.status as status_mod
+
+        resolved_home = Path(home).expanduser().resolve()
+        liveness = status_mod.resolve_gateway_liveness(
+            profile_dir=resolved_home,
+            use_cache=False,
+            pid_probe=lambda p: status_mod.get_running_pid(p, cleanup_stale=False),
+        )
+        if getattr(liveness, "probe_error", False):
+            return False
+        if liveness.running:
+            return liveness.pid is None or liveness.pid != os.getpid()
+
+        if resolved_home.parent.name == "profiles":
+            profile_name = resolved_home.name
+            root_home = resolved_home.parent.parent
+            root_liveness = status_mod.resolve_gateway_liveness(
+                profile_dir=root_home,
+                use_cache=False,
+                pid_probe=lambda p: status_mod.get_running_pid(p, cleanup_stale=False),
+            )
+            if (
+                not getattr(root_liveness, "probe_error", False)
+                and root_liveness.running
+                and (root_liveness.pid is None or root_liveness.pid != os.getpid())
+            ):
+                runtime = status_mod.read_runtime_status(root_home / "gateway_state.json") or {}
+                served = [str(p) for p in (runtime.get("served_profiles") or [])]
+                if profile_name in served:
+                    return True
+        return False
+    except Exception:
+        return False
 
 
 def _resolve_origin(job: dict) -> Optional[dict]:
@@ -2370,14 +2426,9 @@ def _run_job_script_with_claim_heartbeat(
     storage.  ``heartbeat_run_claim`` compares that stable owner before every
     refresh, so a stale runner cannot extend a replacement owner's claim.
     """
-    schedule = job.get("schedule")
     claim = job.get("run_claim")
     owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
-    if not (
-        isinstance(schedule, dict)
-        and schedule.get("kind") == "once"
-        and owner
-    ):
+    if not owner:
         return _run_job_script(script_path, workdir=workdir)
 
     job_id = str(job.get("id") or "")
@@ -2767,6 +2818,18 @@ def _guard_job_credential_exfil(job: dict) -> None:
         raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
+def _resolve_job_workdir(job: dict, job_id: str) -> Optional[str]:
+    """Return validated per-job working directory, or None if unset/missing."""
+    workdir = (job.get("workdir") or "").strip() or None
+    if workdir and not Path(workdir).is_dir():
+        logger.warning(
+            "Job '%s': configured workdir %r no longer exists — running without it",
+            job_id, workdir,
+        )
+        workdir = None
+    return workdir
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None
 ) -> tuple[bool, str, str, Optional[str]]:
@@ -2818,13 +2881,7 @@ def run_job(
         # paths. For no_agent jobs this is passed as the subprocess cwd so the
         # Python process cwd is NEVER mutated — avoiding the global-side-effect
         # bug where os.chdir() leaks into concurrent gateway sessions (#69396).
-        _job_workdir = (job.get("workdir") or "").strip() or None
-        if _job_workdir and not Path(_job_workdir).is_dir():
-            logger.warning(
-                "Job '%s': configured workdir %r no longer exists — running without it",
-                job_id, _job_workdir,
-            )
-            _job_workdir = None
+        _job_workdir = _resolve_job_workdir(job, job_id)
 
         try:
             ok, output = _run_job_script_with_claim_heartbeat(
@@ -2894,79 +2951,11 @@ def run_job(
         return True, doc, output, None
 
     # ---------------------------------------------------------------
-    # Default (LLM) path — import and construct the agent machinery now
-    # that we know we actually need it. Doing these imports here instead of
-    # at module top keeps no_agent ticks from paying for AIAgent / SessionDB
-    # construction costs.
+    # Default (LLM) path — resolve workdir and run any wake-gate script
+    # BEFORE constructing AIAgent / SessionDB so skipped runs (wakeAgent=false,
+    # blocked prompts, empty script stdout) never open or leak a SessionDB.
     # ---------------------------------------------------------------
-    from run_agent import AIAgent
-
-    # Initialize SQLite session store so cron job messages are persisted
-    # and discoverable via session_search (same pattern as gateway/run.py).
-    #
-    # Bounded with its own timeout (separate from HERMES_CRON_TIMEOUT, which
-    # only watches the agent's run_conversation below): SessionDB.__init__
-    # opens/migrates state.db synchronously and has no timeout of its own
-    # against a wedged sqlite3.connect (e.g. a stale flock left by a crashed
-    # sibling process). An unbounded hang here is invisible to every other
-    # cron safeguard, because it happens BEFORE _submit_with_guard's future
-    # exists — the finally block that releases the job from
-    # _running_job_ids never runs, so the job stays wedged "running" until
-    # the whole gateway process is restarted, silently skipping every
-    # scheduled fire in between with "already running — skipping".
-    _session_db = None
-    try:
-        from hermes_state import SessionDB
-
-        # Resolve timeout: env override → config.yaml → default 10s.
-        # Mirrors the script_timeout_seconds resolution pattern.
-        _session_db_timeout: float | None = None
-        _raw_env_timeout = os.getenv("HERMES_CRON_SESSION_DB_TIMEOUT", "").strip()
-        if _raw_env_timeout:
-            try:
-                _session_db_timeout = float(_raw_env_timeout)
-            except (ValueError, TypeError):
-                logger.warning(
-                    "Invalid HERMES_CRON_SESSION_DB_TIMEOUT=%r; using config/default",
-                    _raw_env_timeout,
-                )
-        if _session_db_timeout is None:
-            try:
-                from hermes_cli.config import load_config
-                _cfg = load_config() or {}
-                _cron_cfg = _cfg.get("cron", {}) if isinstance(_cfg, dict) else {}
-                _configured = _cron_cfg.get("session_db_timeout_seconds")
-                if _configured is not None:
-                    _session_db_timeout = float(_configured)
-            except Exception as exc:
-                logger.debug(
-                    "Failed to load cron.session_db_timeout_seconds from config: %s",
-                    exc,
-                )
-        if _session_db_timeout is None:
-            _session_db_timeout = 10.0
-
-        if _session_db_timeout > 0:
-            _session_db_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-            try:
-                _session_db = _session_db_pool.submit(SessionDB).result(timeout=_session_db_timeout)
-            finally:
-                # Don't wait for a wedged connect() to unwind — abandon the
-                # worker thread (same pattern as the agent inactivity timeout
-                # further down) rather than blocking shutdown on it too.
-                _session_db_pool.shutdown(wait=False)
-        else:
-            # 0 = unlimited (legacy behavior, opt-in for debugging)
-            _session_db = SessionDB()
-    except concurrent.futures.TimeoutError:
-        logger.error(
-            "Job '%s': SessionDB init did not return within %.0fs — proceeding "
-            "without a session store for this run instead of blocking it "
-            "forever",
-            job.get("id", "?"), _session_db_timeout,
-        )
-    except Exception as e:
-        logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
+    _job_workdir = _resolve_job_workdir(job, job_id)
 
     # Wake-gate: if this job has a pre-check script, run it BEFORE building
     # the prompt so a ``{"wakeAgent": false}`` response can short-circuit
@@ -2975,7 +2964,9 @@ def run_job(
     prerun_script = None
     script_path = job.get("script")
     if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(job, script_path)
+        prerun_script = _run_job_script_with_claim_heartbeat(
+            job, script_path, workdir=_job_workdir,
+        )
         _ran_ok, _script_output = prerun_script
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info(
@@ -3018,109 +3009,165 @@ def run_job(
     if prompt is None:
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
         return True, "", SILENT_MARKER, None
-    _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
 
-    logger.info("Running job '%s' (ID: %s)", job_name, job_id)
-    logger.info("Prompt: %s", prompt[:100])
+    from run_agent import AIAgent
 
-    agent = None
+    # Initialize SQLite session store so cron job messages are persisted
+    # and discoverable via session_search (same pattern as gateway/run.py).
+    #
+    # Bounded with its own timeout (separate from HERMES_CRON_TIMEOUT, which
+    # only watches the agent's run_conversation below): SessionDB.__init__
+    # opens/migrates state.db synchronously and has no timeout of its own
+    # against a wedged sqlite3.connect (e.g. a stale flock left by a crashed
+    # sibling process).
+    _session_db = None
 
-    # Use ContextVars for per-job session/delivery state so parallel jobs
-    # don't clobber each other's targets (os.environ is process-global).
-    from gateway.session_context import set_session_vars, clear_session_vars, _VAR_MAP
+    def _close_late_session_db(f: concurrent.futures.Future) -> None:
+        if f.cancelled():
+            return
+        try:
+            if f.exception() is not None:
+                return
+            late_db = f.result()
+        except BaseException:
+            return
+        if late_db is not None:
+            try:
+                late_db.close()
+            except Exception:
+                logger.debug(
+                    "Job '%s': failed to close late SessionDB",
+                    job_id,
+                    exc_info=True,
+                )
 
-    # Cron execution is an internal scheduler context, not a live inbound
-    # gateway message. Do not seed HERMES_SESSION_* contextvars from the
-    # stored ``origin`` (which is delivery routing metadata, not a sender
-    # identity). Several tool consumers branch on these vars during job
-    # execution and would otherwise behave as if a real user from the
-    # origin chat was driving the agent:
-    #   - tools/terminal_tool.py: background-process notification routing
-    #     (notify_on_complete / watch_patterns) reads HERMES_SESSION_PLATFORM
-    #     and HERMES_SESSION_CHAT_ID to populate watcher_platform / chat_id,
-    #     which would route completion notifications to the origin chat
-    #     instead of via HERMES_CRON_AUTO_DELIVER_* below.
-    #   - tools/tts_tool.py: picks Opus vs MP3 based on
-    #     HERMES_SESSION_PLATFORM == "telegram".
-    #   - tools/skills_tool.py + agent/prompt_builder.py: per-platform
-    #     skill-disable lists and the system-prompt cache key both consume
-    #     HERMES_SESSION_PLATFORM.
-    #   - tools/send_message_tool.py: mirror source labelling and the
-    #     send_message gate read HERMES_SESSION_PLATFORM.
-    # Cron output delivery itself reads job["origin"] directly via
-    # _resolve_origin(job) and the HERMES_CRON_AUTO_DELIVER_* vars set
-    # below, so clearing HERMES_SESSION_* here does not affect delivery.
-    # Resolve workdir BEFORE set_session_vars so we can pass it as cwd=,
-    # letting set_session_vars handle the _SESSION_CWD ContextVar set/clear
-    # via its existing machinery (clear_session_vars calls clear_session_cwd
-    # internally). This avoids a separate import/set/clear dance (#69396).
-    _job_workdir = (job.get("workdir") or "").strip() or None
-    if _job_workdir and not Path(_job_workdir).is_dir():
-        logger.warning(
-            "Job '%s': configured workdir %r no longer exists — running without it",
-            job_id, _job_workdir,
+    try:
+        from hermes_state import SessionDB
+
+        # Resolve timeout: env override → config.yaml → default 10s.
+        # Mirrors the script_timeout_seconds resolution pattern.
+        _session_db_timeout: float | None = None
+        _raw_env_timeout = os.getenv("HERMES_CRON_SESSION_DB_TIMEOUT", "").strip()
+        if _raw_env_timeout:
+            try:
+                _session_db_timeout = float(_raw_env_timeout)
+            except (ValueError, TypeError):
+                logger.warning(
+                    "Invalid HERMES_CRON_SESSION_DB_TIMEOUT=%r; using config/default",
+                    _raw_env_timeout,
+                )
+        if _session_db_timeout is None:
+            try:
+                from hermes_cli.config import load_config
+                _cfg = load_config() or {}
+                _cron_cfg = _cfg.get("cron", {}) if isinstance(_cfg, dict) else {}
+                _configured = _cron_cfg.get("session_db_timeout_seconds")
+                if _configured is not None:
+                    _session_db_timeout = float(_configured)
+            except Exception as exc:
+                logger.debug(
+                    "Failed to load cron.session_db_timeout_seconds from config: %s",
+                    exc,
+                )
+        if _session_db_timeout is None:
+            _session_db_timeout = 10.0
+
+        if _session_db_timeout > 0:
+            _session_db_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            _session_db_fut = None
+            try:
+                _session_db_fut = _session_db_pool.submit(SessionDB)
+                _session_db = _session_db_fut.result(timeout=_session_db_timeout)
+            except concurrent.futures.TimeoutError:
+                if _session_db_fut is not None:
+                    _session_db_fut.add_done_callback(_close_late_session_db)
+                raise
+            except BaseException:
+                if _session_db_fut is not None:
+                    _session_db_fut.add_done_callback(_close_late_session_db)
+                raise
+            finally:
+                # Don't wait for a wedged connect() to unwind — abandon the
+                # worker thread (same pattern as the agent inactivity timeout
+                # further down) rather than blocking shutdown on it too.
+                _session_db_pool.shutdown(wait=False)
+        else:
+            # 0 = unlimited (legacy behavior, opt-in for debugging)
+            _session_db = SessionDB()
+    except concurrent.futures.TimeoutError:
+        logger.error(
+            "Job '%s': SessionDB init did not return within %.0fs — proceeding "
+            "without a session store for this run instead of blocking it "
+            "forever",
+            job.get("id", "?"), _session_db_timeout,
         )
-        _job_workdir = None
+    except Exception as e:
+        logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
 
-    _ctx_tokens = set_session_vars(
-        platform="",
-        chat_id="",
-        chat_name="",
-        # A cron job cannot receive a completion after its turn ends. We clear the
-        # HERMES_SESSION_* routing keys just below, so an async delegation's
-        # completion event carries session_key="" — _enrich_async_delegation_routing
-        # cannot resolve it and _inject_watch_notification drops it ("no routing
-        # metadata"). And by the time a child finishes, run_job has already shipped
-        # the job's final response via _deliver_result; there is no turn left to
-        # re-enter. (Worse, get_current_session_key() can fall back to the ambient
-        # os.environ HERMES_SESSION_KEY, which risks routing a cron subagent's output
-        # into an unrelated user chat.)
-        #
-        # Declaring the channel stateless routes delegate_task to its existing
-        # inline/synchronous path, so results return within the job's own turn.
-        # See declare_stateless_channel(). Upstream: #53027, #63142.
-        async_delivery=False,
-        cwd=_job_workdir or "",
-    )
-    _cron_delivery_vars = (
-        "HERMES_CRON_AUTO_DELIVER_PLATFORM",
-        "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
-        "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
-    )
-    for _var_name in _cron_delivery_vars:
-        _VAR_MAP[_var_name].set("")
-
-    # Per-job working directory — _SESSION_CWD was already set via
-    # set_session_vars(cwd=...) above. Here we only handle the
-    # process-global TERMINAL_CWD env var, which is serialized by
-    # _terminal_cwd_lock to avoid leaking into concurrent jobs.
-    #
-    # os.environ["TERMINAL_CWD"] is process-global, so this override is
-    # serialized by _terminal_cwd_lock (acquired just below): a workdir job
-    # holds it as a writer for its whole run, excluding every other job, while
-    # workdir-less jobs hold it as readers and stay parallel with each other.
-    # The sequential pool only keeps workdir jobs from overlapping EACH OTHER;
-    # the lock is what additionally keeps a concurrently-firing workdir-less
-    # parallel-pool job from observing this override and running its shell /
-    # file / code-exec commands in the wrong directory.  For workdir-less jobs
-    # we leave TERMINAL_CWD untouched — preserves the original behaviour
-    # (skip_context_files=True, tools use whatever cwd the scheduler has).
-    #
-    # The critical path (resolve_context_cwd / build_context_files_prompt)
-    # checks _SESSION_CWD first, so gateway sessions with no override see
-    # their own cwd, not the cron's workdir (#69396).
-
-    # Snapshot the current env value BEFORE acquiring the lock so the finally
-    # below can always restore it, even if an exception fires before we set the
-    # override inside the try.  This read can't leak the lock (it precedes the
-    # acquire) and is a no-op for workdir-less jobs (they never mutate the env).
-    _prior_terminal_cwd = os.environ.get("TERMINAL_CWD", "_UNSET_")
-
+    _ctx_tokens = None
     _holds_cwd_write = _job_workdir is not None
-    if _holds_cwd_write:
-        _terminal_cwd_lock.acquire_write()
-    else:
-        _terminal_cwd_lock.acquire_read()
+    try:
+        _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+
+        logger.info("Running job '%s' (ID: %s)", job_name, job_id)
+        logger.info("Prompt: %s", prompt[:100])
+
+        agent = None
+
+        # Use ContextVars for per-job session/delivery state so parallel jobs
+        # don't clobber each other's targets (os.environ is process-global).
+        from gateway.session_context import set_session_vars, clear_session_vars, _VAR_MAP
+
+        _ctx_tokens = set_session_vars(
+            platform="",
+            chat_id="",
+            chat_name="",
+            # A cron job cannot receive a completion after its turn ends. We clear the
+            # HERMES_SESSION_* routing keys just below, so an async delegation's
+            # completion event carries session_key="" — _enrich_async_delegation_routing
+            # cannot resolve it and _inject_watch_notification drops it ("no routing
+            # metadata"). And by the time a child finishes, run_job has already shipped
+            # the job's final response via _deliver_result; there is no turn left to
+            # re-enter. (Worse, get_current_session_key() can fall back to the ambient
+            # os.environ HERMES_SESSION_KEY, which risks routing a cron subagent's output
+            # into an unrelated user chat.)
+            #
+            # Declaring the channel stateless routes delegate_task to its existing
+            # inline/synchronous path, so results return within the job's own turn.
+            # See declare_stateless_channel(). Upstream: #53027, #63142.
+            async_delivery=False,
+            cwd=_job_workdir or "",
+        )
+        _cron_delivery_vars = (
+            "HERMES_CRON_AUTO_DELIVER_PLATFORM",
+            "HERMES_CRON_AUTO_DELIVER_CHAT_ID",
+            "HERMES_CRON_AUTO_DELIVER_THREAD_ID",
+        )
+        for _var_name in _cron_delivery_vars:
+            _VAR_MAP[_var_name].set("")
+
+        # Snapshot the current env value BEFORE acquiring the lock so the finally
+        # below can always restore it, even if an exception fires before we set the
+        # override inside the try.  This read can't leak the lock (it precedes the
+        # acquire) and is a no-op for workdir-less jobs (they never mutate the env).
+        _prior_terminal_cwd = os.environ.get("TERMINAL_CWD", "_UNSET_")
+
+        if _holds_cwd_write:
+            _terminal_cwd_lock.acquire_write()
+        else:
+            _terminal_cwd_lock.acquire_read()
+    except BaseException:
+        if _ctx_tokens is not None:
+            try:
+                clear_session_vars(_ctx_tokens)
+            except Exception:
+                pass
+        if _session_db is not None:
+            try:
+                _session_db.close()
+            except Exception:
+                pass
+        raise
 
     # Everything after the acquire MUST live inside this try, so the finally
     # below always releases the lock even if the env override or any later
@@ -3576,10 +3623,6 @@ def run_job(
         # re-dispatches it and get_due_jobs stale-removes the job record out
         # from under the live run. Refreshing the claim from this monitor
         # keeps "expired claim" meaning "owner died".
-        _job_schedule = job.get("schedule")
-        _is_oneshot = (
-            isinstance(_job_schedule, dict) and _job_schedule.get("kind") == "once"
-        )
         _run_claim = job.get("run_claim")
         _run_claim_owner = (
             str(_run_claim.get("by") or "") if isinstance(_run_claim, dict) else ""
@@ -3588,7 +3631,7 @@ def run_job(
 
         def _heartbeat_run_claim_if_due():
             nonlocal _last_claim_heartbeat
-            if not _is_oneshot or not _run_claim_owner:
+            if not _run_claim_owner:
                 return
             _mono = time.monotonic()
             if _mono - _last_claim_heartbeat < _RUN_CLAIM_HEARTBEAT_SECONDS:
@@ -3608,15 +3651,20 @@ def run_job(
         _cron_context = contextvars.copy_context()
         _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
         _inactivity_timeout = False
+        _wait_interval = (
+            min(_POLL_INTERVAL, max(0.005, float(_RUN_CLAIM_HEARTBEAT_SECONDS)))
+            if _run_claim_owner
+            else _POLL_INTERVAL
+        )
         try:
             if _cron_inactivity_limit is None:
-                # Unlimited — no inactivity watchdog, but a one-shot still
+                # Unlimited — no inactivity watchdog, but a claimed run still
                 # needs its run_claim heartbeat, so poll instead of blocking.
-                if _is_oneshot:
+                if _run_claim_owner:
                     result = None
                     while True:
                         done, _ = concurrent.futures.wait(
-                            {_cron_future}, timeout=_POLL_INTERVAL,
+                            {_cron_future}, timeout=_wait_interval,
                         )
                         if done:
                             result = _cron_future.result()
@@ -3628,7 +3676,7 @@ def run_job(
                 result = None
                 while True:
                     done, _ = concurrent.futures.wait(
-                        {_cron_future}, timeout=_POLL_INTERVAL,
+                        {_cron_future}, timeout=_wait_interval,
                     )
                     if done:
                         result = _cron_future.result()
@@ -4146,6 +4194,7 @@ def tick(
     sync: bool = True,
     *,
     can_dispatch=None,
+    yield_to_live_gateway: bool = False,
 ):
     """
     Check and run all due jobs.
@@ -4159,10 +4208,20 @@ def tick(
         loop: Optional asyncio event loop (from gateway) for live adapter sends
         can_dispatch: Optional synchronous gate; false leaves due jobs untouched
             for the next allowed tick
+        yield_to_live_gateway: When True, skip ticking if another live gateway
+            process is active for this profile's HERMES_HOME.
 
     Returns:
         Number of jobs executed (0 if another tick is already running)
     """
+    if _interpreter_shutting_down():
+        logger.warning("Cron tick skipped — interpreter is shutting down")
+        return 0
+
+    if yield_to_live_gateway and _is_live_gateway_active_for_home(_get_hermes_home()):
+        logger.debug("Cron tick yielded to live gateway")
+        return 0
+
     lock_dir, lock_file = _get_lock_paths()
     lock_dir.mkdir(parents=True, exist_ok=True)
 
@@ -4185,6 +4244,10 @@ def tick(
             logger.debug("Cron dispatch paused while gateway drains existing work")
             return 0
 
+        if _interpreter_shutting_down():
+            logger.warning("Cron tick skipped — interpreter is shutting down")
+            return 0
+
         due_jobs = get_due_jobs()
 
         if not due_jobs:
@@ -4196,11 +4259,44 @@ def tick(
             # jobs are reaped even when nothing is due.
             if verbose:
                 logger.info("%s - No jobs due", _hermes_now().strftime('%H:%M:%S'))
-            try:
-                from tools.mcp_tool import _kill_orphaned_mcp_children
-                _kill_orphaned_mcp_children()
-            except Exception as _e:
-                logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
+            if not _interpreter_shutting_down():
+                try:
+                    from tools.mcp_tool import _kill_orphaned_mcp_children
+                    _kill_orphaned_mcp_children()
+                except Exception as _e:
+                    logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
+            return 0
+
+        _pre_dispatch_next_runs = {j["id"]: j.get("next_run_at") for j in due_jobs}
+        _dispatch_claim_owners = {
+            j["id"]: (j.get("run_claim") or {}).get("by")
+            if isinstance(j.get("run_claim"), dict)
+            else None
+            for j in due_jobs
+        }
+
+        def _rollback_failed_jobs(failed_ids: list[str]) -> None:
+            if not failed_ids:
+                return
+            by_owner: dict[Optional[str], dict[str, Optional[str]]] = {}
+            for jid in failed_ids:
+                owner = _dispatch_claim_owners.get(jid)
+                by_owner.setdefault(owner, {})[jid] = _pre_dispatch_next_runs.get(jid)
+            for owner, prev_map in by_owner.items():
+                try:
+                    rollback_dispatches(prev_map, expected_owner=owner)
+                except Exception:
+                    logger.debug(
+                        "Failed to rollback cron dispatches for %s",
+                        list(prev_map.keys()),
+                        exc_info=True,
+                    )
+
+        if _interpreter_shutting_down():
+            logger.warning(
+                "Cron tick aborted before advancing schedules — interpreter is shutting down"
+            )
+            _rollback_failed_jobs([j["id"] for j in due_jobs])
             return 0
 
         if verbose:
@@ -4259,6 +4355,7 @@ def tick(
 
         _results: list = []
         _all_futures: list = []
+        _aborted_dispatch_ids: list[str] = []
 
         def _submit_with_guard(job: dict, pool: concurrent.futures.ThreadPoolExecutor):
             """Submit a job fire-and-forget with the in-flight dedup guard.
@@ -4278,35 +4375,50 @@ def tick(
                     "Job '%s' not dispatched — interpreter is shutting down",
                     job.get("name", job_id),
                 )
+                _aborted_dispatch_ids.append(job_id)
                 return None
             with _running_lock:
                 if job_id in _running_job_ids:
                     logger.info("Job '%s' already running — skipping", job.get("name", job_id))
                     return None
                 _running_job_ids.add(job_id)
-            # Record the attempt before executor dispatch. Recovery classifies
-            # abandoned records as unknown; it never automatically retries them.
-            execution = create_execution(job_id, source="builtin")
-            dispatched_job = dict(job, execution_id=execution["id"])
-            _ctx = contextvars.copy_context()
 
-            def _run_and_release(j=dispatched_job, ctx=_ctx):
-                try:
-                    return ctx.run(_process_job, j)
-                finally:
-                    with _running_lock:
-                        _running_job_ids.discard(j["id"])
-
+            execution = None
             try:
+                # Record the attempt before executor dispatch. Recovery classifies
+                # abandoned records as unknown; it never automatically retries them.
+                execution = create_execution(job_id, source="builtin")
+                dispatched_job = dict(job, execution_id=execution["id"])
+                _ctx = contextvars.copy_context()
+
+                def _run_and_release(j=dispatched_job, ctx=_ctx):
+                    try:
+                        return ctx.run(_process_job, j)
+                    finally:
+                        with _running_lock:
+                            _running_job_ids.discard(j["id"])
+
                 return pool.submit(_run_and_release)
-            except Exception as submit_err:
+            except BaseException as submit_err:
                 with _running_lock:
                     _running_job_ids.discard(job_id)
-                finish_execution(
-                    execution["id"],
-                    success=False,
-                    error=f"Executor dispatch failed: {submit_err}",
-                )
+                if execution is not None:
+                    try:
+                        finish_execution(
+                            execution["id"],
+                            success=False,
+                            error=f"Executor dispatch failed: {submit_err}",
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Job '%s': failed to finish execution %s after dispatch error",
+                            job.get("name", job_id),
+                            execution.get("id"),
+                            exc_info=True,
+                        )
+                _aborted_dispatch_ids.append(job_id)
+                if not isinstance(submit_err, Exception):
+                    raise
                 # Interpreter began finalizing between the guard above and the
                 # submit — release the in-flight claim we just took and skip.
                 if isinstance(submit_err, RuntimeError) and _interpreter_shutting_down(submit_err):
@@ -4322,36 +4434,40 @@ def tick(
                 )
                 return None
 
-        # Sequential pass for env-mutating (workdir) jobs.
-        # Queued to a persistent single-thread pool so they run one at a time
-        # WITHOUT blocking the ticker thread — a long workdir job no
-        # longer starves the rest of the schedule (same fix as the parallel
-        # pass, just serialized).  The in-flight guard prevents a still-running
-        # job from being re-queued on the next tick.
-        if sequential_jobs:
-            seq_pool = _get_sequential_pool()
-            for job in sequential_jobs:
-                fut = _submit_with_guard(job, seq_pool)
-                if fut is None:
-                    continue
-                _all_futures.append(fut)
-                if not sync:
-                    _results.append(True)  # optimistically counted
+        try:
+            # Sequential pass for env-mutating (workdir) jobs.
+            # Queued to a persistent single-thread pool so they run one at a time
+            # WITHOUT blocking the ticker thread — a long workdir job no
+            # longer starves the rest of the schedule (same fix as the parallel
+            # pass, just serialized).  The in-flight guard prevents a still-running
+            # job from being re-queued on the next tick.
+            if sequential_jobs:
+                seq_pool = _get_sequential_pool()
+                for job in sequential_jobs:
+                    fut = _submit_with_guard(job, seq_pool)
+                    if fut is None:
+                        continue
+                    _all_futures.append(fut)
+                    if not sync:
+                        _results.append(True)  # optimistically counted
 
-        # Parallel pass — persistent pool, non-blocking dispatch.
-        # Jobs that are already running (from a previous tick) are skipped.
-        # mark_job_run() updates next_run_at on completion, so the next tick
-        # after completion finds the job due again naturally.  No catch-up
-        # queue needed.
-        if parallel_jobs:
-            pool = _get_parallel_pool(_max_workers)
-            for job in parallel_jobs:
-                fut = _submit_with_guard(job, pool)
-                if fut is None:
-                    continue
-                _all_futures.append(fut)
-                if not sync:
-                    _results.append(True)  # optimistically counted
+            # Parallel pass — persistent pool, non-blocking dispatch.
+            # Jobs that are already running (from a previous tick) are skipped.
+            # mark_job_run() updates next_run_at on completion, so the next tick
+            # after completion finds the job due again naturally.  No catch-up
+            # queue needed.
+            if parallel_jobs:
+                pool = _get_parallel_pool(_max_workers)
+                for job in parallel_jobs:
+                    fut = _submit_with_guard(job, pool)
+                    if fut is None:
+                        continue
+                    _all_futures.append(fut)
+                    if not sync:
+                        _results.append(True)  # optimistically counted
+        finally:
+            if _aborted_dispatch_ids:
+                _rollback_failed_jobs(_aborted_dispatch_ids)
 
         # Best-effort sweep of MCP stdio subprocesses that survived their
         # session teardown.  Must run AFTER jobs finish so active sessions
@@ -4382,16 +4498,23 @@ def tick(
         # sweep still happens after jobs finish without stalling the tick.
         if _all_futures:
             _remaining = [len(_all_futures)]
+            _remaining_lock = threading.Lock()
 
             def _on_done(_f: concurrent.futures.Future) -> None:
-                _remaining[0] -= 1
                 try:
                     _exc = _f.exception()
                     if _exc is not None:
-                        logger.error("Cron job future failed in async mode: %s", _exc, exc_info=(type(_exc), _exc, _exc.__traceback__))
+                        logger.error(
+                            "Cron job future failed in async mode: %s",
+                            _exc,
+                            exc_info=(type(_exc), _exc, _exc.__traceback__),
+                        )
                 except Exception:
                     pass
-                if _remaining[0] <= 0:
+                with _remaining_lock:
+                    _remaining[0] -= 1
+                    should_sweep = _remaining[0] == 0
+                if should_sweep:
                     _sweep_mcp_orphans()
 
             for _f in _all_futures:
@@ -4409,6 +4532,7 @@ def tick(
                 pass
         elif msvcrt:
             try:
+                lock_fd.seek(0)
                 msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
             except (OSError, IOError):
                 pass

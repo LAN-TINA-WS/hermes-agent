@@ -10,6 +10,7 @@ import path from 'node:path'
 
 import simpleGit from 'simple-git'
 
+import { assertSafeGitRevision } from './git-ref-validation'
 import { resolveRequestedPathForIpc } from './hardening'
 
 const COMMIT_CONTEXT_DIFF_MAX_CHARS = 120_000
@@ -245,14 +246,15 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
 
   try {
     if (scope === 'branch' || scope === 'lastTurn') {
-      const base = scope === 'branch' ? await branchBase(git) : baseRef
+      const rawBase = scope === 'branch' ? await branchBase(git) : baseRef
 
-      if (!base) {
+      if (!rawBase) {
         return { files: [], base: null }
       }
 
+      const base = assertSafeGitRevision(rawBase, 'base ref')
       const range = scope === 'branch' ? `${base}...HEAD` : base
-      const summary = await git.diffSummary([range])
+      const summary = await git.diffSummary([range, '--'])
 
       const files = summary.files.slice(0, REVIEW_FILE_CAP).map(file => ({
         path: resolveRenamePath(file.file),
@@ -338,13 +340,25 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
   const safe = args => git.diff(args).catch(() => '')
 
   if (scope === 'branch') {
-    const base = await branchBase(git)
+    const rawBase = await branchBase(git)
 
-    return base ? safe([`${base}...HEAD`, '--', filePath]) : ''
+    if (!rawBase) {
+      return ''
+    }
+
+    const base = assertSafeGitRevision(rawBase, 'base ref')
+
+    return safe([`${base}...HEAD`, '--', filePath])
   }
 
   if (scope === 'lastTurn') {
-    return baseRef ? safe([baseRef, '--', filePath]) : ''
+    if (!baseRef) {
+      return ''
+    }
+
+    const safeBase = assertSafeGitRevision(baseRef, 'base ref')
+
+    return safe([safeBase, '--', filePath])
   }
 
   if (staged) {

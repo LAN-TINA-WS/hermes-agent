@@ -66,6 +66,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   const virtualizer = useVirtualizer({
     count: listRows.length,
     estimateSize: () => ROW_ESTIMATE_PX,
+    gap: 1,
     getItemKey: index => {
       const row = listRows[index]
 
@@ -137,12 +138,19 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     )
   })
 
+  // Strip compact/overflow overrides so VirtualSessionList always keeps its own
+  // scrollable container even when embedded inside a compact-mode section.
+  const scrollerClassName = className
+    ?.split(/\s+/)
+    .filter(token => token && !/^(?:compact:|overflow-)/.test(token))
+    .join(' ')
+
   // When sortable, the caller wraps this in a ReorderableList that owns the
   // DndContext + SortableContext (keyed on the same ids); the virtualized rows
   // just consume that context via useSortable.
   return (
     <div
-      className={cn('relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain', className)}
+      className={cn('relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain', scrollerClassName)}
       ref={scrollerRef}
     >
       <div className="grid gap-px" style={{ paddingBottom: `${paddingBottom}px`, paddingTop: `${paddingTop}px` }}>

@@ -104,15 +104,23 @@ export async function waitForHermesReady(baseUrl: string, options: HermesReadyOp
     options.sleep ??
     (ms =>
       new Promise<void>((resolve, reject) => {
-        const timer = setTimeout(resolve, ms)
-        signal?.addEventListener(
-          'abort',
-          () => {
-            clearTimeout(timer)
-            reject(supersededError())
-          },
-          { once: true }
-        )
+        if (signal?.aborted) {
+          reject(supersededError())
+
+          return
+        }
+
+        const onAbort = () => {
+          clearTimeout(timer)
+          reject(supersededError())
+        }
+
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }, ms)
+
+        signal?.addEventListener('abort', onAbort, { once: true })
       }))
 
   const base = baseUrl.replace(/\/+$/, '')

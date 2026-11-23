@@ -208,6 +208,53 @@ def test_explicit_only_filters_ambient_credentials_but_keeps_current_and_custom_
     ]
 
 
+def test_explicit_only_keeps_overlay_when_enabled_in_user_providers():
+    """Overlay rows (e.g. vertex, is_user_defined=False) must stay visible in
+    explicit_only=True pickers when explicitly declared in config.yaml's
+    providers: dict with enabled!=False, and drop when enabled=False."""
+    rows = [
+        {"slug": "yeta", "name": "YETA", "models": ["m1"],
+         "total_models": 1, "is_current": True, "is_user_defined": True,
+         "source": "user-config"},
+        {"slug": "vertex", "name": "Google Vertex AI", "models": ["google/gemini-4-argon"],
+         "total_models": 1, "is_current": False, "is_user_defined": False,
+         "source": "hermes"},
+    ]
+    ctx_enabled = ConfigContext(
+        current_provider="yeta",
+        current_model="m1",
+        current_base_url="",
+        user_providers={
+            "yeta": {"models": {"m1": {}}},
+            "vertex": {"name": "Vertex AI", "models": {"google/gemini-4-argon": {}}},
+        },
+        custom_providers=[],
+    )
+    with (
+        _list_auth_returning(rows),
+        patch("hermes_cli.auth.is_provider_explicitly_configured", return_value=False),
+    ):
+        payload = build_models_payload(ctx_enabled, explicit_only=True)
+    assert [row["slug"] for row in payload["providers"]] == ["yeta", "vertex"]
+
+    ctx_disabled = ConfigContext(
+        current_provider="yeta",
+        current_model="m1",
+        current_base_url="",
+        user_providers={
+            "yeta": {"models": {"m1": {}}},
+            "vertex": {"enabled": False, "models": {"google/gemini-4-argon": {}}},
+        },
+        custom_providers=[],
+    )
+    with (
+        _list_auth_returning(rows),
+        patch("hermes_cli.auth.is_provider_explicitly_configured", return_value=False),
+    ):
+        payload_disabled = build_models_payload(ctx_disabled, explicit_only=True)
+    assert [row["slug"] for row in payload_disabled["providers"]] == ["yeta"]
+
+
 
 # ─── picker_hints ──────────────────────────────────────────────────────
 

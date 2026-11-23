@@ -245,3 +245,96 @@ class TestDispatchGuardReleasedAfterHang:
         finally:
             sched._running_job_ids.discard("guard-sessiondb-hang")
             sched._shutdown_parallel_pool()
+
+
+class TestDeferredSessionDBAndTimeoutClose:
+    """T2-P0-6: SessionDB is deferred past early exits and closed on late timeout/setup error."""
+
+    def test_early_returns_never_open_sessiondb(self, tmp_path):
+        import cron.scheduler as sched
+        from cron.scheduler import CronPromptInjectionBlocked
+
+        constructed = []
+
+        def fake_session_db():
+            constructed.append(True)
+            return MagicMock()
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("hermes_state.SessionDB", side_effect=fake_session_db):
+            # 1) wakeAgent=false
+            with patch("cron.scheduler._run_job_script", return_value=(True, '{"wakeAgent": false}')):
+                ok, _doc, resp, err = run_job({
+                    "id": "wake-false", "name": "wf", "script": "gate.sh", "prompt": "hi",
+                })
+                assert ok is True and err is None and "[SILENT]" in resp
+
+            # 2) CronPromptInjectionBlocked
+            with patch("cron.scheduler._build_job_prompt", side_effect=CronPromptInjectionBlocked("bad")):
+                ok, _doc, _resp, err = run_job({
+                    "id": "inj-block", "name": "ib", "prompt": "hi",
+                })
+                assert ok is False and "bad" in (err or "")
+
+            # 3) prompt is None (empty script stdout)
+            with patch("cron.scheduler._build_job_prompt", return_value=None):
+                ok, _doc, resp, err = run_job({
+                    "id": "prompt-none", "name": "pn", "script": "s.sh",
+                })
+                assert ok is True and err is None and "[SILENT]" in resp
+
+        assert constructed == [], f"SessionDB should not be constructed on skipped runs, got {constructed}"
+
+    def test_slow_sessiondb_timeout_closes_late_instance(self, tmp_path, monkeypatch):
+        import threading
+
+        monkeypatch.setenv("HERMES_CRON_SESSION_DB_TIMEOUT", "0.05")
+        release_init = threading.Event()
+        closed_event = threading.Event()
+        late_db = MagicMock()
+        late_db.close.side_effect = lambda: closed_event.set()
+
+        def slow_session_db():
+            release_init.wait(timeout=5)
+            return late_db
+
+        job = {"id": "late-db-close", "name": "test", "prompt": "hello"}
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", side_effect=slow_session_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value=_RUNTIME,
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, _doc, final_response, _err = run_job(job)
+
+        assert success is True
+        assert final_response == "ok"
+        assert mock_agent_cls.call_args.kwargs["session_db"] is None
+
+        # Unblock slow SessionDB after run_job returned; done callback must close it.
+        release_init.set()
+        assert closed_event.wait(timeout=5), "late SessionDB was never closed by done callback"
+        late_db.close.assert_called_once()
+
+    def test_setup_error_after_sessiondb_creation_closes_sessiondb(self, tmp_path, monkeypatch):
+        import pytest
+
+        monkeypatch.setenv("HERMES_CRON_SESSION_DB_TIMEOUT", "0")
+        fake_db = MagicMock()
+        job = {"id": "setup-err-db", "name": "test", "prompt": "hello"}
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch("gateway.session_context.set_session_vars", side_effect=RuntimeError("ctx boom")):
+            with pytest.raises(RuntimeError, match="ctx boom"):
+                run_job(job)
+
+        fake_db.close.assert_called_once()

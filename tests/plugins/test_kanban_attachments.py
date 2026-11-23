@@ -293,3 +293,93 @@ def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
         conn.close()
 
 
+def test_upload_attachment_is_sync_and_cleans_up_on_db_and_write_errors(client, monkeypatch):
+    import inspect
+    import sys
+
+    plugin_mod = sys.modules["hermes_dashboard_plugin_kanban_attach_test"]
+    assert not inspect.iscoroutinefunction(plugin_mod.upload_task_attachment)
+
+    task_id = _create_task_via_api(client)
+    task_dir = kb.task_attachments_dir(task_id)
+
+    # Case 1: DB add_attachment raises ValueError after file write completes
+    def _fail_add(*args, **kwargs):
+        raise ValueError("simulated db validation failure")
+
+    with monkeypatch.context() as m:
+        m.setattr(kb, "add_attachment", _fail_add)
+        r = client.post(
+            f"/api/plugins/kanban/tasks/{task_id}/attachments",
+            files={"file": ("orphan_db.txt", b"payload", "text/plain")},
+        )
+    assert r.status_code == 400
+    assert not task_dir.exists() or list(task_dir.iterdir()) == []
+
+    # Case 2: OSError mid-write leaves zero orphan blobs
+    real_open = open
+
+    class _FailOnWriteFile:
+        def __init__(self, real_fh):
+            self._fh = real_fh
+
+        def write(self, data):
+            raise OSError("disk I/O failure")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            self._fh.close()
+            return False
+
+    def _failing_open(path, mode="r", *args, **kwargs):
+        fh = real_open(path, mode, *args, **kwargs)
+        if mode == "wb" and str(task_id) in str(path):
+            return _FailOnWriteFile(fh)
+        return fh
+
+    with monkeypatch.context() as m:
+        m.setattr("builtins.open", _failing_open)
+        r2 = client.post(
+            f"/api/plugins/kanban/tasks/{task_id}/attachments",
+            files={"file": ("orphan_io.txt", b"payload", "text/plain")},
+        )
+    assert r2.status_code == 500
+    assert not task_dir.exists() or list(task_dir.iterdir()) == []
+
+
+def test_terminate_reclaimed_worker_windows_uses_terminate_pid_force(monkeypatch):
+    import gateway.status as gs
+
+    calls = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(kb, "_claimer_id", lambda: "winhost:1:abc")
+    monkeypatch.setattr(gs, "terminate_pid", lambda pid, force=False: calls.append((pid, force)))
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+
+    info = kb._terminate_reclaimed_worker(4321, "winhost:9:xyz")
+    assert calls == [(4321, True)]
+    assert info["termination_attempted"] is True
+    assert info["terminated"] is True
+    assert info["sigkill"] is True
+
+
+def test_terminate_reclaimed_worker_windows_already_dead_oserror_marks_terminated(monkeypatch):
+    import gateway.status as gs
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(kb, "_claimer_id", lambda: "winhost:1:abc")
+
+    def _raise_oserror(pid, force=False):
+        raise OSError("process not found")
+
+    monkeypatch.setattr(gs, "terminate_pid", _raise_oserror)
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
+
+    info = kb._terminate_reclaimed_worker(9876, "winhost:9:xyz")
+    assert info["termination_attempted"] is True
+    assert info["terminated"] is True
+    assert kb._worker_survived_termination(info) is False
+
+

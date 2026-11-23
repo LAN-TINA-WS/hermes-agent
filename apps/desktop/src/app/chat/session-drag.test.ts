@@ -2,8 +2,10 @@ import type { PointerEvent as ReactPointerEvent } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { group } from '@/components/pane-shell/tree/model'
-import { $layoutTree } from '@/components/pane-shell/tree/store'
+import * as treeStore from '@/components/pane-shell/tree/store'
 import { openSessionTile } from '@/store/session-states'
+
+const { $layoutTree } = treeStore
 
 import { requestComposerInsertRefs } from './composer/focus'
 import { startSessionDrag } from './session-drag'
@@ -108,6 +110,29 @@ describe('session drop targeting across stacked tabs', () => {
     dragTo(document.getElementById('row')!, 500, 740)
 
     expect(requestComposerInsertRefs).not.toHaveBeenCalled()
+    expect(openSessionTile).not.toHaveBeenCalled()
+  })
+
+  it('T5-P1-9: dragging the loaded workspace tab moves workspace pane instead of calling openSessionTile', () => {
+    const row = mountStackedTabs()
+    const moveSpy = vi.spyOn(treeStore, 'moveTreePane')
+
+    startSessionDrag(
+      { id: 'main-stored', profile: 'default', title: 'Main chat' },
+      {
+        button: 0,
+        clientX: 0,
+        clientY: 0,
+        currentTarget: row,
+        pointerId: 1
+      } as unknown as ReactPointerEvent<HTMLElement>,
+      { sourcePaneId: 'workspace' }
+    )
+
+    window.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: 980, clientY: 400 }))
+    window.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: 980, clientY: 400 }))
+
+    expect(moveSpy).toHaveBeenCalledWith('workspace', expect.objectContaining({ groupId: 'g1', pos: 'right' }))
     expect(openSessionTile).not.toHaveBeenCalled()
   })
 })

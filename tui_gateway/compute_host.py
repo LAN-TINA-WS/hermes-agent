@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import logging
 import os
 import signal
 import subprocess
@@ -22,6 +23,21 @@ from pathlib import Path
 from typing import Any, Callable, Collection
 
 from agent.interrupt_compat import request_hard_interrupt
+
+logger = logging.getLogger(__name__)
+
+# ``*.respond`` RPCs that the parent forwards to the child because the prompt
+# they answer is blocked inside this process (see ``ComputeHost._handle_respond``).
+_RESPOND_METHODS = frozenset(
+    {
+        "clarify.respond",
+        "terminal.read.respond",
+        "preview.read.respond",
+        "sudo.respond",
+        "secret.respond",
+        "approval.respond",
+    }
+)
 
 
 def now_ns() -> int:
@@ -275,6 +291,8 @@ class ComputeHost:
             self._handle_reload_mcp(frame)
         elif kind == "control":
             self._handle_control(frame)
+        elif kind == "respond":
+            self._handle_respond(frame)
         elif kind == "shutdown":
             self.emit({"type": "shutdown.ack", "request_id": frame.get("request_id")})
             # Explicit supervisor/test shutdown is a clean child-process close;
@@ -370,9 +388,78 @@ class ComputeHost:
                 session["queued_prompt"] = None
                 session.pop("queued_prompts", None)
                 session["_queued_prompt_generation"] = int(session.get("_queued_prompt_generation", 0)) + 1
+            # Release any prompt (clarify/sudo/secret/terminal.read/approval)
+            # the turn is blocked on.  Those waits live in *this* process, so
+            # the parent's session.interrupt cannot reach them; without this
+            # an unbounded clarify/approval wait strands the turn forever.
+            try:
+                server._clear_pending(sid)
+            except Exception:
+                logger.debug("compute host: _clear_pending(%s) failed", sid, exc_info=True)
+            try:
+                from tools.approval import resolve_gateway_approval
+
+                resolve_gateway_approval(str(session.get("session_key") or sid), "deny", resolve_all=True)
+            except Exception:
+                logger.debug("compute host: resolve_gateway_approval(%s) failed", sid, exc_info=True)
             self.emit({"type": "interrupt.ack", "sid": sid, "request_id": frame.get("request_id"), "applied": True, "applied_ns": now_ns()})
         except Exception as exc:
             self.emit({"type": "interrupt.ack", "sid": sid, "request_id": frame.get("request_id"), "applied": False, "message": str(exc)})
+
+    def _handle_respond(self, frame: dict[str, Any]) -> None:
+        """Resolve a prompt answer forwarded from the parent process.
+
+        ``_block()`` / ``_await_gateway_decision()`` park inside *this*
+        process while the client's ``*.respond`` RPC lands in the parent, so
+        the parent forwards it here (``HostSupervisor.forward_respond``).  Run
+        on a short-lived daemon thread rather than the stdin reader (a slow
+        ``_sess`` must not stall interrupt frames) or the turn executor (which
+        may be saturated by the very turns waiting for this answer).
+        """
+        method = str(frame.get("method") or "")
+        request_id = frame.get("request_id")
+        params = frame.get("params")
+        if method not in _RESPOND_METHODS or not isinstance(params, dict):
+            self.emit(
+                {
+                    "type": "respond.ack",
+                    "request_id": request_id,
+                    "method": method,
+                    "ok": False,
+                    "message": "unsupported respond frame",
+                }
+            )
+            return
+
+        def _run() -> None:
+            try:
+                from tui_gateway import server
+
+                handler = server._methods[method]
+                response = handler(request_id, dict(params))
+                ok = isinstance(response, dict) and "error" not in response
+                result = response.get("result") if isinstance(response, dict) else None
+                self.emit(
+                    {
+                        "type": "respond.ack",
+                        "request_id": request_id,
+                        "method": method,
+                        "ok": bool(ok),
+                        "result": result if isinstance(result, dict) else {},
+                    }
+                )
+            except Exception as exc:
+                self.emit(
+                    {
+                        "type": "respond.ack",
+                        "request_id": request_id,
+                        "method": method,
+                        "ok": False,
+                        "message": str(exc),
+                    }
+                )
+
+        threading.Thread(target=_run, name="compute-host-respond", daemon=True).start()
 
     def _run_spike_turn(self, session: HostSession, frame: dict[str, Any]) -> None:
         request_id = frame.get("request_id") or uuid.uuid4().hex
@@ -790,13 +877,72 @@ class ComputeHost:
     def _parent_guard_loop(self) -> None:
         while not self._closed.wait(1.0):
             ppid = os.getppid()
-            if ppid in {0, 1} or (self._parent_pid and ppid != self._parent_pid):
+            if (
+                ppid in {0, 1}
+                or (self._parent_pid and ppid != self._parent_pid)
+                # Windows never reparents: os.getppid() stays frozen at the
+                # spawn-time parent forever, so watch its process handle.
+                or (_IS_WINDOWS and self._parent_pid and _windows_parent_exited(self._parent_pid))
+            ):
                 self.emit({"type": "orphan", "old_ppid": self._parent_pid, "ppid": ppid})
                 self.shutdown(reason="orphan")
                 os._exit(0)
 
 
+_IS_WINDOWS = sys.platform == "win32"
+
+# pid -> open SYNCHRONIZE handle.  Holding the handle pins the process object
+# so a recycled PID can never make a dead parent look alive.
+_WIN_PARENT_HANDLES: dict[int, Any] = {}
+
+
+def _windows_parent_exited(pid: int, kernel32: Any = None) -> bool:
+    """Windows: True once process ``pid`` has exited.
+
+    ``OpenProcess(SYNCHRONIZE)`` + ``WaitForSingleObject(handle, 0)``.  Unknown
+    failures count as "still alive" so the host is never killed on a false
+    positive.
+    """
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    try:
+        if kernel32 is None:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint]
+            kernel32.WaitForSingleObject.restype = ctypes.c_uint
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.GetLastError.restype = ctypes.c_uint
+        SYNCHRONIZE = 0x00100000
+        ERROR_INVALID_PARAMETER = 87
+        WAIT_TIMEOUT = 0x00000102
+        handle = _WIN_PARENT_HANDLES.get(pid)
+        if handle is None:
+            handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not handle:
+                return kernel32.GetLastError() == ERROR_INVALID_PARAMETER
+            _WIN_PARENT_HANDLES[pid] = handle
+        return kernel32.WaitForSingleObject(handle, 0) != WAIT_TIMEOUT
+    except Exception:
+        return False
+
+
 def _rss_mb(pid: int) -> float:
+    try:
+        import psutil  # type: ignore
+
+        return psutil.Process(int(pid)).memory_info().rss / (1024.0 * 1024.0)
+    except Exception:
+        pass
+    if _IS_WINDOWS:
+        # No ``ps`` on Windows; don't spawn a failing subprocess every beat.
+        return 0.0
     try:
         out = subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True, encoding="utf-8", errors="replace", stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2).strip()
         return int(out.splitlines()[-1].strip()) / 1024.0 if out else 0.0

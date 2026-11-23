@@ -15,6 +15,7 @@ import {
 } from 'react'
 import { type GetTargetScrollTop, useStickToBottom } from 'use-stick-to-bottom'
 
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { useI18n } from '@/i18n'
 import { messageRenderWeight } from '@/lib/render-weight'
 import { cn } from '@/lib/utils'
@@ -94,7 +95,7 @@ export function buildGroups(signature: string): MessageGroup[] {
   }
 
   const messages = signature.split('\n').map(row => {
-    const [index, id, role, weight] = row.split(':')
+    const [index, id, role, weight] = row.includes('\u0000') ? row.split('\u0000') : row.split(':')
 
     return { id, index: Number(index), role, weight: Number(weight) || 1 }
   })
@@ -211,7 +212,7 @@ export function liveTailStart(
   return Math.min(floor, Math.max(ceiling, start))
 }
 
-const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
+const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   clampToComposer,
   components,
   emptyPlaceholder,
@@ -226,8 +227,9 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // new resetKey per appended part, which reconciled every turn's subtree on
   // every tick (measured: 540 wasted Block renders per explain() sample with
   // two threads streaming).
+  // NUL-delimited so message ids containing `:` cannot shift field parsing.
   const structuralSignature = useAuiState(s =>
-    s.thread.messages.map((message, index) => `${index}:${message.id}:${message.role}`).join('\n')
+    s.thread.messages.map((message, index) => `${index}\u0000${message.id}\u0000${message.role}`).join('\n')
   )
 
   const weightSignature = useAuiState(s =>
@@ -239,6 +241,17 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // part-appends can't churn group identity (that would defeat the rows memo
   // below on every tick). Weights are folded in separately for the budget.
   const groups = useMemo(() => buildGroups(structuralSignature), [structuralSignature])
+  const messageIdsByIndex = useMemo(
+    () =>
+      structuralSignature
+        ? structuralSignature.split('\n').map(row => {
+            const parts = row.includes('\u0000') ? row.split('\u0000') : row.split(':')
+
+            return parts[1] ?? ''
+          })
+        : [],
+    [structuralSignature]
+  )
   const renderEmpty = groups.length === 0 && Boolean(emptyPlaceholder)
 
   // use-stick-to-bottom owns scrollTop (single writer): follow while locked,
@@ -353,13 +366,12 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   const hiddenCount = firstVisibleGroupIndex(weightedGroups, renderBudget)
   const visibleGroups = hiddenCount > 0 ? groups.slice(hiddenCount) : groups
 
-  // Where the always-rendered live tail begins. Derived from the WEIGHTED
-  // groups (render cost, not turns) so the tail is a viewport's worth of content —
-  // see liveTailStart. Computed once here rather than per row.
-  const tailStart = useMemo(
-    () => liveTailStart(hiddenCount > 0 ? weightedGroups.slice(hiddenCount) : weightedGroups),
-    [weightedGroups, hiddenCount]
-  )
+  // Track whether the initial FIRST_PAINT_BUDGET → RENDER_BUDGET backfill is
+  // still pending so the settle loop does not hand off at ~32ms (locking
+  // `overflow-anchor: none` and `loadSettledRef = true`) before the transition
+  // actually commits the remaining turns.
+  const backfillPendingRef = useRef(false)
+  backfillPendingRef.current = renderBudget < RENDER_BUDGET && hiddenCount > 0
 
   // Secondary windows (new-session scratch, subagent watch, cmd-click pop-out)
   // hide the titlebar tool cluster + session header, but the OS traffic lights
@@ -377,11 +389,13 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     ? 'pt-[calc(var(--titlebar-height)+0.75rem)]'
     : 'pt-[calc(var(--titlebar-height)-0.5rem)]'
 
-  useEffect(() => setThreadAtBottom(isAtBottom), [isAtBottom])
-  useEffect(() => () => resetThreadScroll(), [])
+  const { target: scrollScope } = useComposerScope()
+
+  useEffect(() => setThreadAtBottom(isAtBottom, scrollScope), [isAtBottom, scrollScope])
+  useEffect(() => () => resetThreadScroll(scrollScope), [scrollScope])
 
   // Floating jump button (outside this subtree) → return to the bottom.
-  useEffect(() => onScrollToBottomRequest(() => void scrollToBottom()), [scrollToBottom])
+  useEffect(() => onScrollToBottomRequest(() => void scrollToBottom(), scrollScope), [scrollScope, scrollToBottom])
 
   const endEditHold = useCallback(() => {
     scrollRef.current?.removeAttribute('data-editing')
@@ -401,8 +415,8 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
     el.setAttribute('data-editing', 'true')
   }, [endEditHold, scrollRef, stopScroll])
 
-  useEffect(() => onThreadEditOpen(beginEditHold), [beginEditHold])
-  useEffect(() => onThreadEditClose(endEditHold), [endEditHold])
+  useEffect(() => onThreadEditOpen(beginEditHold, scrollScope), [beginEditHold, scrollScope])
+  useEffect(() => onThreadEditClose(endEditHold, scrollScope), [endEditHold, scrollScope])
   useEffect(() => () => endEditHold(), [endEditHold])
   // New run → snap to the latest turn.
   useAuiEvent('thread.runStart', () => void scrollToBottom())
@@ -459,10 +473,14 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
       lastHeight = height
       node.scrollTop = height
 
-      // Most session switches are synchronous and stabilize within 2 frames;
-      // the old 90-frame ceiling was for slow async image loads. Cap at 15
-      // frames to minimize the settle-loop racing markdown paint on every switch.
-      if (stableFrames >= 2 || ++frame > 15) {
+      // Wait until any in-flight FIRST_PAINT_BUDGET → RENDER_BUDGET backfill
+      // has committed before declaring the viewport settled; otherwise `settle`
+      // exits in ~32ms with `overflow-anchor: none` while the deferred backfill
+      // + syntax highlighting are still expanding above the fold.
+      const backfillPending = backfillPendingRef.current
+      const maxFrames = backfillPending ? 45 : 15
+
+      if ((!backfillPending && stableFrames >= 2) || ++frame > maxFrames) {
         void scrollToBottom('instant')
         loadSettledRef.current = true
 
@@ -520,27 +538,17 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
   // bails out on element identity and a scroll flip re-renders nothing below.
   const rows = useMemo(
     () =>
-      visibleGroups.map((group, indexInVisible) => (
-        // content-visibility:auto — off-screen turns skip style recalc,
-        // layout, and paint. On a long transcript this is what keeps
-        // UNRELATED UI fast: any dialog/popover mount (Radix Presence
-        // reads getComputedStyle) forces a whole-document style recalc,
-        // measured ~650-730ms per open on a 1300-message session and
-        // ~100-200ms with this on. contain-intrinsic-size keeps a
-        // placeholder height for never-rendered turns (auto: remembered
-        // real size once rendered), so scrollbar/anchoring stay stable.
-        // Sticky human bubbles are unaffected — their turn is rendered
-        // whenever any part of it intersects the viewport.
-        //
-        // The live tail (newest turns) is exempt: virtualizing a turn
-        // whose final size hasn't been remembered yet snaps it to a stale
-        // height when it scrolls off, drifting stick-to-bottom up over old
-        // turns. See liveTailStart.
+      visibleGroups.map(group => (
+        // Turn DOM is already strictly bounded by `RENDER_BUDGET = 300` and
+        // `selectTranscriptWindow`. Putting `content-visibility: auto` with a
+        // synthetic `37.5rem` (600px) intrinsic placeholder on the outer turn
+        // wrapper forced `contain: layout style paint`, clipping
+        // `StickyHumanMessageContainer`'s `-mx-4` bleed, desyncing Chromium's
+        // `position: sticky` compositor offset on programmatic `scrollTop`, and
+        // snapping visible collapsed-tool turns from 600px to real height while
+        // `overflow-anchor: none` was active during session switches.
         <div
-          className={cn(
-            'flex min-w-0 flex-col gap-(--conversation-turn-gap) pb-(--conversation-turn-gap)',
-            indexInVisible < tailStart && '[contain-intrinsic-size:auto_37.5rem] [content-visibility:auto]'
-          )}
+          className="flex min-w-0 flex-col gap-(--conversation-turn-gap) pb-(--conversation-turn-gap)"
           key={group.id}
         >
           <MessageRenderBoundary resetKey={structuralSignature}>
@@ -550,16 +558,24 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
                 data-slot="aui_turn-pair"
               >
                 {group.indices.map(index => (
-                  <ThreadPrimitive.MessageByIndex components={components} index={index} key={index} />
+                  <ThreadPrimitive.MessageByIndex
+                    components={components}
+                    index={index}
+                    key={messageIdsByIndex[index] || index}
+                  />
                 ))}
               </div>
             ) : (
-              <ThreadPrimitive.MessageByIndex components={components} index={group.index} />
+              <ThreadPrimitive.MessageByIndex
+                components={components}
+                index={group.index}
+                key={messageIdsByIndex[group.index] || group.index}
+              />
             )}
           </MessageRenderBoundary>
         </div>
       )),
-    [visibleGroups, components, structuralSignature, tailStart]
+    [visibleGroups, components, messageIdsByIndex, structuralSignature]
   )
 
   return (
@@ -625,6 +641,28 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = ({
         )}
       </div>
     </div>
+  )
+}
+
+const ThreadMessageListInner: FC<ThreadMessageListProps> = props => {
+  // Read `sessionKey` from the committed runtime `extras` so the viewport key
+  // and `s.thread.messages` ALWAYS flip atomically in the exact same commit.
+  // Keying `ThreadMessageListViewport` by `effectiveSessionKey` gives every
+  // switched session a clean `useStickToBottom` instance (no stale
+  // `lastScrollTop` / false `escapedFromLock` from the outgoing chat) and
+  // clean per-message local state, while keeping DOM nodes stably mounted
+  // across re-renders within the same session.
+  const committedSessionKey = useAuiState(
+    s => (s.thread.extras as { sessionKey?: string | null } | undefined)?.sessionKey
+  )
+  const effectiveSessionKey = committedSessionKey !== undefined ? committedSessionKey : (props.sessionKey ?? null)
+
+  return (
+    <ThreadMessageListViewport
+      {...props}
+      key={effectiveSessionKey ?? 'default'}
+      sessionKey={effectiveSessionKey}
+    />
   )
 }
 

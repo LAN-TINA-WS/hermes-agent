@@ -277,6 +277,31 @@ class TestChatCompletionsBuildKwargs:
         )
         assert "temperature" not in kw
 
+    def test_custom_profile_anthropic_max_overrides_65536_floor(self, transport):
+        from agent.anthropic_adapter import _get_anthropic_max_output
+        from providers import get_provider_profile
+
+        assert _get_anthropic_max_output("claude-opus-5-5") == 128000
+        profile = get_provider_profile("custom")
+        msgs = [{"role": "user", "content": "Hi"}]
+
+        claude_kw = transport.build_kwargs(
+            model="claude-opus-5-5",
+            messages=msgs,
+            provider_profile=profile,
+            anthropic_max_output=_get_anthropic_max_output("claude-opus-5-5"),
+            max_tokens_param_fn=lambda v: {"max_tokens": v},
+        )
+        assert claude_kw["max_tokens"] == 128000
+
+        local_kw = transport.build_kwargs(
+            model="llama3",
+            messages=msgs,
+            provider_profile=profile,
+            max_tokens_param_fn=lambda v: {"max_tokens": v},
+        )
+        assert local_kw["max_tokens"] == 65536
+
 
 class TestChatCompletionsKimi:
     """Regression tests for the Kimi/Moonshot quirks migrated into the transport."""

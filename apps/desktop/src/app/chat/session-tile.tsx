@@ -48,6 +48,7 @@ import {
 } from '@/store/session'
 import {
   $sessionStates,
+  $sessionTileDelegate,
   $sessionTiles,
   closeSessionTile,
   discardSessionTile,
@@ -227,6 +228,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   const tile = tiles.find(t => t.storedSessionId === storedSessionId)
   const runtimeId = tile?.runtimeId ?? null
   const gatewayOpen = useStore($gatewayState) === 'open'
+  const delegate = useStore($sessionTileDelegate)
   const resumingRef = useRef(false)
   const view = useMemo(() => buildTileView(storedSessionId), [storedSessionId])
 
@@ -283,13 +285,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   // latched every restored tile into the error card.
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    if (!gatewayOpen || runtimeId || tile?.error || resumingRef.current) {
-      return
-    }
-
-    const delegate = sessionTileDelegate()
-
-    if (!delegate) {
+    if (!gatewayOpen || runtimeId || tile?.error || resumingRef.current || !delegate) {
       return
     }
 
@@ -313,7 +309,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
       .finally(() => {
         resumingRef.current = false
       })
-  }, [gatewayOpen, runtimeId, storedSessionId, tile?.error])
+  }, [delegate, gatewayOpen, runtimeId, storedSessionId, tile?.error])
 
   // The gateway (re)opening invalidates any latched error — it likely came
   // from a not-yet-open gateway or the previous connection. Clearing it
@@ -394,17 +390,22 @@ function tileDragPayload(storedSessionId: string): SessionDragPayload {
 // input) doesn't close silently.
 // ---------------------------------------------------------------------------
 
-/** Stored id awaiting close confirmation (null = no dialog). */
-const $confirmCloseTile = atom<null | string>(null)
+/** Stored ids awaiting close confirmation (empty = no dialog). */
+const $confirmCloseTiles = atom<readonly string[]>([])
 
 /** The tile closer, gated: a quiet session closes immediately; a busy or
- *  input-blocked one asks first. One state read — the tile's runtime slice. */
+ *  input-blocked one asks first. Queues confirmations so batch close verbs
+ *  ("Close Others / Right / All") never clobber earlier busy tabs. */
 export function requestCloseSessionTile(storedSessionId: string): void {
   const runtimeId = $sessionTiles.get().find(t => t.storedSessionId === storedSessionId)?.runtimeId
   const state = runtimeId ? $sessionStates.get()[runtimeId] : undefined
 
   if (state?.busy || state?.awaitingResponse || state?.needsInput) {
-    $confirmCloseTile.set(storedSessionId)
+    const queue = $confirmCloseTiles.get()
+
+    if (!queue.includes(storedSessionId)) {
+      $confirmCloseTiles.set([...queue, storedSessionId])
+    }
   } else {
     closeSessionTile(storedSessionId)
   }
@@ -413,14 +414,22 @@ export function requestCloseSessionTile(storedSessionId: string): void {
 /** Mounted once at the shell root: the "Close running tab?" confirmation. */
 export function SessionTileCloseConfirm() {
   const { t } = useI18n()
-  const storedSessionId = useStore($confirmCloseTile)
+  const queue = useStore($confirmCloseTiles)
+  const storedSessionId = queue[0] ?? null
+
+  const pop = () => {
+    if (storedSessionId) {
+      $confirmCloseTiles.set($confirmCloseTiles.get().filter(id => id !== storedSessionId))
+    }
+  }
 
   return (
     <ConfirmDialog
       confirmLabel={t.zones.closeRunningConfirm}
       description={t.zones.closeRunningBody}
       destructive
-      onClose={() => $confirmCloseTile.set(null)}
+      key={storedSessionId ?? 'closed'}
+      onClose={pop}
       onConfirm={() => {
         if (storedSessionId) {
           closeSessionTile(storedSessionId)

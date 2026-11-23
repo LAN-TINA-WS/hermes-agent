@@ -185,8 +185,9 @@ function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot,
  * either interpreter.
  *
  * Wait-loop: bounded (matches POSIX's ~30s cap) so a never-exiting / mismatched
- * PID can't wedge the cleanup forever. The `/FI "PID eq"` filter is an EXACT
- * match, so no redundant `| find` (which would substring-match 99→990).
+ * PID can't wedge the cleanup forever. Uses `/FI "PID eq"` with `/FO CSV` and
+ * pure cmd.exe `for /f` (no `| find` or `| findstr` pipe, which hangs under a
+ * console-less detached `cmd.exe` with `stdio: 'ignore'`).
  *
  * Removal: even after the desktop PID is gone, Windows releases directory
  * handles lazily, so a single `rmdir /s /q` can half-fail — retry up to 10x.
@@ -218,17 +219,20 @@ function buildWindowsCleanupScript({
   }
 
   lines.push(
+    'if %PID% leq 0 goto waited_done',
     'set /a waited=0',
     ':waitloop',
-    'rem /FI "PID eq %PID%" is an EXACT filter — tasklist outputs the one task',
-    'rem row for that PID, or "INFO: No tasks..." otherwise. /NH drops the',
-    'rem header; findstr matches the PID as a whole space-delimited token so',
-    'rem PID 99 cannot match 990 (the substring trap of a bare `find`).',
-    'tasklist /NH /FI "PID eq %PID%" 2>nul | findstr /r /c:" %PID% " >nul',
-    'if %ERRORLEVEL% neq 0 goto waited_done',
+    'rem /FI "PID eq %PID%" is an EXACT filter — tasklist /NH /FO CSV outputs',
+    'rem quoted CSV columns ("Image Name","PID",...) or "INFO: No tasks..." when',
+    'rem exited. Pure cmd.exe `for /f` avoids external pipes, which hang in a',
+    'rem detached console-less process with stdio: ignore, and extracts token 2',
+    'rem cleanly even when the executable name has spaces.',
+    'set "FOUND="',
+    'for /f "usebackq tokens=2 delims=," %%A in (`tasklist /NH /FO CSV /FI "PID eq %PID%" 2^>nul`) do if "%%~A"=="%PID%" set "FOUND=1"',
+    'if not defined FOUND goto waited_done',
     'set /a waited+=1',
     'if %waited% geq 60 goto waited_done',
-    'timeout /t 1 /nobreak >nul',
+    'ping -n 2 127.0.0.1 >nul',
     'goto waitloop',
     ':waited_done',
     `cd /d ${q(agentRoot)}`,
@@ -244,7 +248,7 @@ function buildWindowsCleanupScript({
       `if not exist ${q(appPath)} goto rmdone`,
       'set /a tries+=1',
       'if %tries% geq 10 goto rmdone',
-      'timeout /t 1 /nobreak >nul',
+      'ping -n 2 127.0.0.1 >nul',
       'goto rmloop',
       ':rmdone'
     )
@@ -254,6 +258,206 @@ function buildWindowsCleanupScript({
   lines.push('')
 
   return lines.join('\r\n')
+}
+
+export interface DesktopUninstallExecutionDeps {
+  isUninstallInFlight: () => boolean
+  setFlags: (flags: {
+    uninstallInFlight: boolean
+    softRehomeInProgress: boolean
+    isQuittingForHandoff: boolean
+  }) => void
+  getVenvPython: () => string
+  fileExists: (targetPath: string) => boolean
+  venvRoot: string
+  findSystemPython: () => string | null
+  activeHermesRoot: string
+  hermesHome: string
+  isWindows: boolean
+  isPackaged: boolean
+  execPath: string
+  platform: NodeJS.Platform | string
+  env: NodeJS.ProcessEnv
+  pid: number
+  tempDir: () => string
+  now?: () => number
+  disposeTerminals: () => void
+  releaseBackendLock: () => Promise<{ unlocked: boolean }>
+  writeScript: (scriptPath: string, content: string, options?: { mode?: number }) => void
+  spawnDetached: (runner: string, args: string[]) => void
+  scheduleQuit: () => void
+  restartBackend: () => void
+  log: (message: string) => void
+}
+
+export type DesktopUninstallResult =
+  | {
+      ok: true
+      mode: string
+      willRemoveAppBundle: boolean
+      scriptPath: string
+    }
+  | {
+      ok: false
+      error: string
+      message: string
+    }
+
+export async function executeDesktopUninstall(
+  mode: string,
+  deps: DesktopUninstallExecutionDeps
+): Promise<DesktopUninstallResult> {
+  if (deps.isUninstallInFlight()) {
+    return {
+      ok: false,
+      error: 'uninstall-in-progress',
+      message: 'An uninstall is already in progress.'
+    }
+  }
+
+  let uninstallArgs: string[]
+
+  try {
+    uninstallArgs = uninstallArgsForMode(mode)
+  } catch (error) {
+    return {
+      ok: false,
+      error: 'invalid-mode',
+      message: error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  const venvPy = deps.getVenvPython()
+
+  if (!deps.fileExists(venvPy)) {
+    return {
+      ok: false,
+      error: 'agent-missing',
+      message: `Can't run the uninstaller: no Hermes agent venv at ${deps.venvRoot}.`
+    }
+  }
+
+  let py = venvPy
+  let pythonPath: string | null = null
+
+  if (modeRemovesAgent(mode)) {
+    const sysPy = deps.findSystemPython()
+
+    if (sysPy) {
+      py = sysPy
+      pythonPath = deps.activeHermesRoot
+    } else if (deps.isWindows) {
+      deps.log(
+        '[uninstall] no system Python found for lite/full on Windows; falling back ' +
+          'to the venv python — venv files locked by the running interpreter may ' +
+          'remain and need manual deletion.'
+      )
+    }
+  }
+
+  const appPath = resolveRemovableAppPath(deps.execPath, deps.platform, deps.env)
+  const removeBundle = shouldRemoveAppBundle(deps.isPackaged, appPath) ? appPath : null
+  let handedOff = false
+
+  deps.setFlags({
+    isQuittingForHandoff: true,
+    softRehomeInProgress: true,
+    uninstallInFlight: true
+  })
+
+  try {
+    deps.disposeTerminals()
+
+    let lock: { unlocked: boolean }
+
+    try {
+      lock = await deps.releaseBackendLock()
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+
+      deps.log(`[uninstall] backend teardown failed: ${message}`)
+
+      return {
+        ok: false,
+        error: 'backend-teardown-failed',
+        message: `Uninstall aborted: failed to stop Hermes backend (${message}).`
+      }
+    }
+
+    if (!lock?.unlocked) {
+      const message =
+        'Uninstall aborted: another process is holding the Hermes install open ' +
+        '(a second Hermes window or a terminal running hermes?). Close it and retry.'
+
+      deps.log(`[uninstall] ${message}`)
+
+      return { ok: false, error: 'backend-locked', message }
+    }
+
+    const scriptArgs = {
+      agentRoot: deps.activeHermesRoot,
+      appPath: removeBundle,
+      desktopPid: deps.pid,
+      hermesHome: deps.hermesHome,
+      pythonExe: py,
+      pythonPath,
+      uninstallArgs
+    }
+
+    const stamp = (deps.now ?? Date.now)()
+    const p = deps.isWindows ? path.win32 : path.posix
+    let scriptPath: string
+    let runner: string
+    let runnerArgs: string[]
+
+    try {
+      if (deps.isWindows) {
+        scriptPath = p.join(deps.tempDir(), `hermes-uninstall-${stamp}.cmd`)
+        deps.writeScript(scriptPath, buildWindowsCleanupScript(scriptArgs))
+        runner = deps.env.ComSpec || 'cmd.exe'
+        runnerArgs = ['/c', scriptPath]
+      } else {
+        scriptPath = p.join(deps.tempDir(), `hermes-uninstall-${stamp}.sh`)
+        deps.writeScript(scriptPath, buildPosixCleanupScript(scriptArgs), { mode: 0o755 })
+        runner = '/bin/bash'
+        runnerArgs = [scriptPath]
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'script-write-failed',
+        message: error instanceof Error ? error.message : String(error)
+      }
+    }
+
+    try {
+      deps.spawnDetached(runner, runnerArgs)
+    } catch (error) {
+      return {
+        ok: false,
+        error: 'spawn-failed',
+        message: error instanceof Error ? error.message : String(error)
+      }
+    }
+
+    handedOff = true
+    deps.log(
+      `[uninstall] launched detached cleanup (${mode}): ${scriptPath} ` +
+        `(removesAgent=${modeRemovesAgent(mode)} removesUserData=${modeRemovesUserData(mode)} bundle=${removeBundle || 'none'})`
+    )
+    deps.scheduleQuit()
+
+    return { ok: true, mode, scriptPath, willRemoveAppBundle: Boolean(removeBundle) }
+  } finally {
+    if (!handedOff) {
+      deps.setFlags({
+        isQuittingForHandoff: false,
+        softRehomeInProgress: false,
+        uninstallInFlight: false
+      })
+      deps.restartBackend()
+    }
+  }
 }
 
 export {

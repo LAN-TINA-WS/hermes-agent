@@ -490,7 +490,7 @@ class TestWeixinVoiceSending:
 
         payload = api_post_mock.await_args.kwargs["payload"]
         voice_item = payload["msg"]["item_list"][0]["voice_item"]
-        assert voice_item.get("playtime", 0) == 0
+        assert voice_item.get("playtime", 0) >= 1
         assert voice_item["encode_type"] == 6
         assert voice_item["sample_rate"] == 24000
         assert voice_item["bits_per_sample"] == 16
@@ -827,4 +827,198 @@ class TestWeixinVoiceGatewayHandoff:
             "VOICE event body leaked Tencent's STT text — runner would trust "
             "the wrong transcript instead of re-transcribing (#27300)."
         )
+
+
+class TestWeixinM4CReliabilityFixes:
+    """Sync regression tests for T7-P1-4 and T7-P1-5."""
+
+    def test_connect_reentry_closes_prior_sessions_and_cancels_poll_task(self):
+        adapter = _make_adapter()
+        adapter._acquire_platform_lock = lambda *a, **kw: True
+        adapter._token_store.restore = lambda *a, **kw: None
+        created_sessions = []
+
+        class _FakeClientSession:
+            def __init__(self, *args, **kwargs):
+                self.closed = False
+                self.close = AsyncMock(side_effect=self._do_close)
+                created_sessions.append(self)
+
+            async def _do_close(self):
+                self.closed = True
+
+        async def _fake_poll_loop():
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                raise
+
+        async def _drive():
+            with patch("gateway.platforms.weixin.check_weixin_requirements", return_value=True), \
+                 patch("gateway.platforms.weixin.aiohttp.ClientSession", _FakeClientSession), \
+                 patch.object(adapter, "_poll_loop", side_effect=_fake_poll_loop):
+                assert await adapter.connect() is True
+                first_poll_task = adapter._poll_task
+                first_poll_sess = adapter._poll_session
+                first_send_sess = adapter._send_session
+                await asyncio.sleep(0)
+
+                assert await adapter.connect(is_reconnect=True) is True
+                assert first_poll_task.cancelled() or first_poll_task.done()
+                assert first_poll_sess.close.await_count == 1
+                assert first_send_sess.close.await_count == 1
+                assert adapter._poll_task is not first_poll_task
+                assert adapter._running is True
+                await adapter.disconnect()
+
+        asyncio.run(_drive())
+
+    def test_flush_text_batch_contains_handle_message_exceptions(self):
+        adapter = _make_adapter()
+        adapter._poll_session = object()
+        adapter._text_batch_delay_seconds = 0.01
+        adapter._text_batch_split_delay_seconds = 0.01
+        adapter.handle_message = AsyncMock(side_effect=RuntimeError("dispatch boom"))
+
+        async def _drive():
+            msg = {
+                "from_user_id": "wxid_user1",
+                "message_id": "msg-err-1",
+                "item_list": [{"type": 1, "text_item": {"text": "hello"}}],
+            }
+            await adapter._process_message(msg)
+            task = next(iter(adapter._pending_text_batch_tasks.values()))
+            await task
+            assert adapter._pending_text_batch_tasks == {}
+
+        asyncio.run(_drive())
+        assert adapter.handle_message.await_count == 1
+
+    def test_send_text_chunk_session_expired_retries_without_token_when_retries_zero(self):
+        adapter = _make_adapter()
+        adapter._session = object()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._send_chunk_retries = 0
+        adapter._send_chunk_retry_delay_seconds = 0
+        adapter._token_store.set("test-account", "wxid_u1", "ctx-tok-1")
+
+        calls = []
+
+        async def _fake_send(*args, **kwargs):
+            calls.append(kwargs.get("context_token"))
+            if len(calls) == 1:
+                return {"errcode": -14, "errmsg": "session expired"}
+            return {"ret": 0}
+
+        with patch("gateway.platforms.weixin._send_message", side_effect=_fake_send):
+            res = asyncio.run(adapter.send("wxid_u1", "hello"))
+
+        assert res.success is True
+        assert calls == ["ctx-tok-1", None]
+        assert adapter._token_store.get("test-account", "wxid_u1") is None
+
+    def test_send_text_chunk_repeated_session_expired_raises_runtime_error_not_assertion(self):
+        adapter = _make_adapter()
+        adapter._session = object()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._send_chunk_retries = 0
+        adapter._send_chunk_retry_delay_seconds = 0
+        adapter._token_store.set("test-account", "wxid_u1", "ctx-tok-1")
+
+        async def _always_expired(*args, **kwargs):
+            return {"errcode": -14, "errmsg": "session expired"}
+
+        with patch("gateway.platforms.weixin._send_message", side_effect=_always_expired):
+            res = asyncio.run(adapter.send("wxid_u1", "hello"))
+
+        assert res.success is False
+        assert "iLink sendmessage error" in (res.error or "")
+
+    def test_send_text_chunk_stale_minus2_does_not_open_rate_limit_breaker(self):
+        adapter = _make_adapter()
+        adapter._session = object()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._send_chunk_retries = 0
+        adapter._send_chunk_retry_delay_seconds = 0
+        adapter._rate_limit_circuit_threshold = 1
+        adapter._token_store.set("test-account", "wxid_u1", "ctx-tok-1")
+
+        async def _always_stale_minus2(*args, **kwargs):
+            return {"ret": -2, "errmsg": "unknown error"}
+
+        with patch("gateway.platforms.weixin._send_message", side_effect=_always_stale_minus2):
+            res = asyncio.run(adapter.send("wxid_u1", "hello"))
+
+        assert res.success is False
+        assert adapter._rate_limit_cooldown_remaining() == 0.0
+
+    def test_send_file_and_send_propagate_non_zero_ret_and_media_errors(self, tmp_path):
+        adapter = _make_adapter()
+        adapter._session = object()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._base_url = "https://weixin.example.com"
+        adapter._token_store.set("test-account", "wxid_u1", "ctx-tok")
+
+        img = tmp_path / "photo.png"
+        img.write_bytes(b"png-data")
+
+        with patch("gateway.platforms.weixin._get_upload_url", new=AsyncMock(return_value={"upload_full_url": "https://cdn.example.com/u"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=AsyncMock(return_value="enc-q")), \
+             patch("gateway.platforms.weixin._api_post", new=AsyncMock(return_value={"ret": -14, "errmsg": "session expired"})), \
+             patch("gateway.platforms.weixin._send_message", new=AsyncMock(return_value={"ret": 0})) as text_mock:
+            res = asyncio.run(adapter.send("wxid_u1", f"hello\nMEDIA:{img}"))
+
+        assert res.success is False
+        assert "iLink media send error" in (res.error or "")
+        assert text_mock.await_count == 1  # text still attempted
+        assert adapter._token_store.get("test-account", "wxid_u1") is None
+
+    def test_silk_uppercase_extension_builds_voice_bubble(self, tmp_path):
+        adapter = _make_adapter()
+        adapter._session = object()
+        adapter._send_session = adapter._session
+        adapter._token = "test-token"
+        adapter._base_url = "https://weixin.example.com"
+        adapter._token_store.get = lambda account_id, chat_id: "ctx-token"
+
+        silk = tmp_path / "VOICE.SILK"
+        silk.write_bytes(b"\x02#!SILK_V3\x01\x00")
+        with patch("gateway.platforms.weixin._get_upload_url", new=AsyncMock(return_value={"upload_full_url": "https://cdn.example.com/u"})), \
+             patch("gateway.platforms.weixin._upload_ciphertext", new=AsyncMock(return_value="enc-q")), \
+             patch("gateway.platforms.weixin._api_post", new=AsyncMock(return_value={"ret": 0})) as api_post_mock:
+            asyncio.run(adapter.send_voice("wxid_u1", str(silk)))
+
+        payload = api_post_mock.await_args.kwargs["payload"]
+        item = payload["msg"]["item_list"][0]
+        assert item["type"] == weixin.ITEM_VOICE
+        assert item["voice_item"]["encode_type"] == 6
+        assert item["voice_item"]["sample_rate"] == 24000
+        assert item["voice_item"]["bits_per_sample"] == 16
+        assert item["voice_item"]["playtime"] >= 1
+
+    def test_file_uri_to_path_windows_posix_and_unc(self):
+        import os
+
+        if os.name == "nt":
+            assert WeixinAdapter._file_uri_to_path("file:///C:/foo%20bar.png") == r"C:\foo bar.png"
+            assert WeixinAdapter._file_uri_to_path("file://C%3A/foo.png") == r"C:\foo.png"
+            assert WeixinAdapter._file_uri_to_path("file://C%3A%5CUsers%5Cimg.png") == r"C:\Users\img.png"
+            assert WeixinAdapter._file_uri_to_path("file://localhost/C:/foo%20bar.png") == r"C:\foo bar.png"
+            assert WeixinAdapter._file_uri_to_path("file:///C:/foo%25bar.png") == r"C:\foo%bar.png"
+            assert WeixinAdapter._file_uri_to_path("file://server/share/file%20name.png") == r"\\server\share\file name.png"
+            assert WeixinAdapter._file_uri_to_path("file:///tmp/a%20b.png") == r"\tmp\a b.png"
+        else:
+            assert WeixinAdapter._file_uri_to_path("file:///tmp/a%20b.png") == "/tmp/a b.png"
+
+        adapter = _make_adapter()
+        adapter.send_document = AsyncMock(return_value=weixin.SendResult(success=True, message_id="m1"))
+        asyncio.run(adapter.send_image("wxid_u1", "file:///C:/dir%20one/pic.png", "cap"))
+        sent_path = adapter.send_document.await_args.args[1]
+        if os.name == "nt":
+            assert sent_path == r"C:\dir one\pic.png"
+        assert "%20" not in sent_path
 

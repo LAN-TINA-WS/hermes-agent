@@ -171,8 +171,8 @@ def test_profile_call_cannot_retarget_ticker_store_mid_write(
 
 
 
-@pytest.mark.asyncio
-async def test_cron_mutation_without_profile_finds_named_profile_job(isolated_profiles):
+def test_cron_mutation_without_profile_finds_named_profile_job(isolated_profiles):
+    import asyncio
     from hermes_cli import web_server
 
     worker_job = web_server._call_cron_for_profile(
@@ -183,12 +183,12 @@ async def test_cron_mutation_without_profile_finds_named_profile_job(isolated_pr
         name="named-profile-job",
     )
 
-    paused = await web_server.pause_cron_job(worker_job["id"])
+    paused = asyncio.run(web_server.pause_cron_job(worker_job["id"]))
     assert paused["profile"] == "worker_alpha"
     assert paused["enabled"] is False
 
-    default_jobs = await web_server.list_cron_jobs(profile="default")
-    worker_jobs = await web_server.list_cron_jobs(profile="worker_alpha")
+    default_jobs = asyncio.run(web_server.list_cron_jobs(profile="default"))
+    worker_jobs = asyncio.run(web_server.list_cron_jobs(profile="worker_alpha"))
 
     assert default_jobs == []
     assert len(worker_jobs) == 1
@@ -196,20 +196,20 @@ async def test_cron_mutation_without_profile_finds_named_profile_job(isolated_pr
     assert worker_jobs[0]["enabled"] is False
 
 
-
-
-@pytest.mark.asyncio
-async def test_dashboard_cron_rejects_missing_context_from(isolated_profiles):
+def test_dashboard_cron_rejects_missing_context_from(isolated_profiles):
+    import asyncio
     from hermes_cli import web_server
 
     with pytest.raises(HTTPException) as create_exc:
-        await web_server.create_cron_job(
-            web_server.CronJobCreate(
-                prompt="process missing upstream",
-                schedule="every 1h",
-                context_from=["missing-job-id"],
-            ),
-            profile="worker_alpha",
+        asyncio.run(
+            web_server.create_cron_job(
+                web_server.CronJobCreate(
+                    prompt="process missing upstream",
+                    schedule="every 1h",
+                    context_from=["missing-job-id"],
+                ),
+                profile="worker_alpha",
+            )
         )
 
     assert create_exc.value.status_code == 400
@@ -224,18 +224,81 @@ async def test_dashboard_cron_rejects_missing_context_from(isolated_profiles):
     )
 
     with pytest.raises(HTTPException) as update_exc:
-        await web_server.update_cron_job(
-            job["id"],
-            web_server.CronJobUpdate(
-                updates={
-                    "context_from": ["missing-job-id"],
-                }
-            ),
-            profile="worker_alpha",
+        asyncio.run(
+            web_server.update_cron_job(
+                job["id"],
+                web_server.CronJobUpdate(
+                    updates={
+                        "context_from": ["missing-job-id"],
+                    }
+                ),
+                profile="worker_alpha",
+            )
         )
 
     assert update_exc.value.status_code == 400
     assert "missing-job-id" in update_exc.value.detail
+
+
+def test_desktop_cron_can_dispatch_yields_to_live_gateway(tmp_path, monkeypatch):
+    """T2-P0-5: _desktop_cron_can_dispatch must yield when gateway.pid or gateway_state.json is live."""
+    from gateway import status as gw_status
+    from hermes_cli import web_server
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+    pid_calls = []
+    state = {"pid": None, "runtime_pid": None}
+
+    def fake_get_running_pid(pid_path=None, *, cleanup_stale=True):
+        pid_calls.append((pid_path, cleanup_stale))
+        return state["pid"]
+
+    monkeypatch.setattr(gw_status, "get_running_pid", fake_get_running_pid)
+    monkeypatch.setattr(gw_status, "read_runtime_status", lambda path=None: {"pid": state["runtime_pid"]} if state["runtime_pid"] else None)
+    monkeypatch.setattr(gw_status, "get_runtime_status_running_pid", lambda runtime, expected_home=None: (runtime or {}).get("pid"))
+
+    token = set_hermes_home_override(tmp_path)
+    try:
+        state["pid"] = 12345
+        assert web_server._desktop_cron_can_dispatch() is False
+        assert pid_calls[-1] == (tmp_path / "gateway.pid", False)
+
+        state["pid"] = None
+        state["runtime_pid"] = 67890
+        assert web_server._desktop_cron_can_dispatch() is False
+
+        state["runtime_pid"] = None
+        assert web_server._desktop_cron_can_dispatch() is True
+    finally:
+        reset_hermes_home_override(token)
+
+
+def test_start_desktop_cron_ticker_prewaits_and_passes_can_dispatch(monkeypatch):
+    """T2-P0-5: _start_desktop_cron_ticker yields before starting and passes can_dispatch."""
+    from cron import scheduler_provider
+    from hermes_cli import web_server
+
+    stop_event = threading.Event()
+    checks = {"count": 0}
+    started_with = {}
+
+    def fake_can_dispatch():
+        checks["count"] += 1
+        return checks["count"] >= 2
+
+    class FakeInProcess(scheduler_provider.InProcessCronScheduler):
+        def start(self, stop_ev, *, adapters=None, loop=None, interval=60, can_dispatch=None):
+            started_with["stop_ev"] = stop_ev
+            started_with["interval"] = interval
+            started_with["can_dispatch"] = can_dispatch
+
+    monkeypatch.setattr(web_server, "_desktop_cron_can_dispatch", fake_can_dispatch)
+    monkeypatch.setattr(scheduler_provider, "resolve_cron_scheduler", lambda: FakeInProcess())
+
+    web_server._start_desktop_cron_ticker(stop_event, interval=0)
+    assert checks["count"] >= 2
+    assert started_with["can_dispatch"] is fake_can_dispatch
+
 
 
 

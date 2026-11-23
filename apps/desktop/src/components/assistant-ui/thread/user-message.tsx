@@ -1,6 +1,7 @@
 import { ActionBarPrimitive, BranchPickerPrimitive, MessagePrimitive, useAuiState } from '@assistant-ui/react'
 import { type FC, type ReactNode, useCallback, useRef, useState } from 'react'
 
+import { useComposerScope } from '@/app/chat/composer/scope'
 import { DirectiveContent } from '@/components/assistant-ui/directive-text'
 import { messageAttachmentRefs, messageContentText } from '@/components/assistant-ui/thread/content'
 import { ReactionBadge, ReactionPicker } from '@/components/assistant-ui/thread/message-reactions'
@@ -39,7 +40,7 @@ export function StickyHumanMessageContainer({
     // while attachments below it scroll away.
     <>
       <div
-        className="group/user-message sticky z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible bg-(--ui-chat-surface-background) px-4 pb-(--conversation-turn-gap) pt-1"
+        className="group/user-message sticky z-40 -mx-4 flex w-[calc(100%+2rem)] min-w-0 max-w-none flex-col items-stretch gap-0 self-end overflow-visible bg-(--ui-chat-surface-background) px-4 pb-(--conversation-turn-gap) pt-[0.48rem]"
         data-message-id={messageId}
         data-role="user"
         data-slot="aui_user-message-root"
@@ -153,6 +154,7 @@ export const UserMessage: FC<{
     return messageAttachmentRefs(custom.attachmentRefs)
   })
 
+  const { target: scrollScope } = useComposerScope()
   const [pickerOpen, setPickerOpen] = useState(false)
   const { enabled: reactionsEnabled, react, reactions: shownReactions } = useMessageReactions(messageId, 'user')
 
@@ -186,6 +188,8 @@ export const UserMessage: FC<{
     const outer = inner?.parentElement
 
     if (!inner || !outer) {
+      lastClampHeightRef.current = -1
+
       return
     }
 
@@ -196,7 +200,7 @@ export const UserMessage: FC<{
     const entryHeight = entries.find(entry => entry.target === inner)?.borderBoxSize?.[0]?.blockSize
     const fullHeight = Math.ceil(entryHeight ?? inner.scrollHeight)
 
-    if (fullHeight === lastClampHeightRef.current) {
+    if (fullHeight === lastClampHeightRef.current && outer.style.getPropertyValue('--human-msg-full')) {
       return
     }
 
@@ -210,7 +214,7 @@ export const UserMessage: FC<{
     }
 
     outer.style.setProperty('--human-msg-full', `${fullHeight}px`)
-    setBodyClamped(fullHeight > lineHeightRef.current * 2 + 1)
+    setBodyClamped(fullHeight > lineHeightRef.current * 4 + 1)
   }, [])
 
   useResizeObserver(measureClamp, clampInnerRef)
@@ -346,7 +350,7 @@ export const UserMessage: FC<{
                           return
                         }
 
-                        notifyThreadEditOpen()
+                        notifyThreadEditOpen(scrollScope)
                       }}
                       title={copy.editMessage}
                       type="button"
