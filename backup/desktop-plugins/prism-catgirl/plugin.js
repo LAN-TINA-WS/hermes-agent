@@ -917,7 +917,7 @@ const PRISM_CATGIRL_CSS = `
     10px 8px 34px -10px rgba(214, 160, 228, 0.34);
 }
 
-/* ── 5. Iridescent Popovers, Context Menus, Dropdowns, Sheets, Toasts & Modals ── */
+/* ── 5. Iridescent Popovers, Context Menus, Dropdowns, Command Palette, Completion Drawers, Sheets, Toasts & Modals ── */
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="popover-content"],
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="context-menu-content"],
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="context-menu-sub-content"],
@@ -927,12 +927,23 @@ const PRISM_CATGIRL_CSS = `
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="dialog-content"],
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="sheet-content"],
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="command-dialog"],
+:root[data-hermes-theme="${THEME_ID}"] [role="dialog"].rounded-xl:not([data-overlay-surface]),
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-completion-drawer"],
+:root[data-hermes-theme="${THEME_ID}"] [data-floating-pane],
+:root[data-hermes-theme="${THEME_ID}"] div.fixed.rounded-xl.shadow-nous,
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="tool-approval-fallback"] > div,
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="thread-timeline-popover"],
 :root[data-hermes-theme="${THEME_ID}"] body > div[role="region"] [data-slot="alert"],
 :root[data-hermes-theme="${THEME_ID}"] div[role="search"].fixed.right-4 {
   background: var(--pc-popover-bg) !important;
   border: 1px solid var(--pc-halo) !important;
   box-shadow: var(--pc-popover-shadow) !important;
+}
+
+/* Keep DialogContent banner variant's inner wrapper transparent so the outer iridescent shell shows through cleanly */
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="dialog-content"] > div.relative.z-10.rounded-xl {
+  background: transparent !important;
+  border-color: transparent !important;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="context-menu-separator"],
@@ -1302,19 +1313,28 @@ const PRISM_CATGIRL_CSS = `
   box-shadow: 0 0 0 2.5px rgba(147, 212, 235, 0.24) !important;
 }
 
-/* Command Palette (Ctrl+K) & Dropdown / Select / Context Menu Highlights */
-:root[data-hermes-theme="${THEME_ID}"] [data-slot="command"] {
+/* Command Palette (Ctrl+K), Session Switcher, Completion Drawer ("/" / "@" / ":") & Dropdown / Select / Context Menu Highlights */
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="command"],
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-group"] [cmdk-group-heading] {
   background: transparent !important;
 }
 
-:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-item"][data-selected="true"] {
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-input-wrapper"] {
+  border-bottom-color: var(--pc-hair) !important;
+}
+
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-item"][data-selected="true"],
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-completion-drawer"] button[data-highlighted],
+:root[data-hermes-theme="${THEME_ID}"] div.fixed.rounded-xl.shadow-nous .row-hover.bg-accent {
   position: relative;
   background: var(--pc-nav-on) !important;
   border-radius: 7px !important;
   box-shadow: inset 0 0 0 1px var(--pc-halo) !important;
 }
 
-:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-item"][data-selected="true"]::before {
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="command-item"][data-selected="true"]::before,
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-completion-drawer"] button[data-highlighted]::before,
+:root[data-hermes-theme="${THEME_ID}"] div.fixed.rounded-xl.shadow-nous .row-hover.bg-accent::before {
   content: '';
   position: absolute;
   left: 2px;
@@ -1324,6 +1344,11 @@ const PRISM_CATGIRL_CSS = `
   border-radius: 999px;
   background: var(--pc-vertical-prism);
   pointer-events: none;
+}
+
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-completion-drawer"] button:hover:not([data-highlighted]) {
+  background: var(--pc-soft-hv) !important;
+  border-radius: 7px !important;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="select-item"][data-highlighted],

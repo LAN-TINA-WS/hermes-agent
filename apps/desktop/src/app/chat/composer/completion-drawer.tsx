@@ -13,9 +13,15 @@ const DRAWER_SHELL = cn(
   composerPanelCard
 )
 
-export const COMPLETION_DRAWER_CLASS = cn(DRAWER_SHELL, 'bottom-full mb-1')
+export const COMPLETION_DRAWER_CLASS = cn(
+  DRAWER_SHELL,
+  'bottom-full mb-1 origin-bottom animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-1'
+)
 
-export const COMPLETION_DRAWER_BELOW_CLASS = cn(DRAWER_SHELL, 'top-full mt-1')
+export const COMPLETION_DRAWER_BELOW_CLASS = cn(
+  DRAWER_SHELL,
+  'top-full mt-1 origin-top animate-in fade-in-0 zoom-in-95 slide-in-from-top-1'
+)
 
 export function ComposerCompletionDrawer({
   adapter,

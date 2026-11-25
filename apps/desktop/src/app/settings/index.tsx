@@ -293,46 +293,51 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
     </>
   )
 
+  const panelRevealKey =
+    activeView.startsWith('config:') && activeView !== 'config:appearance' ? 'config-sections' : activeView
+
   return (
     <OverlayView closeLabel={t.settings.closeSettings} onClose={onClose}>
       <OverlaySplitLayout>
         <OverlayNav footer={navFooter} groups={navGroups} />
 
         <OverlayMain className="px-0 pb-0">
-          {activeView === 'config:appearance' ? (
-            <AppearanceSettings />
-          ) : activeView === 'about' ? (
-            <AboutSettings />
-          ) : activeView === 'gateway' ? (
-            <GatewaySettings />
-          ) : activeView === 'keybinds' ? (
-            <KeybindSettings />
-          ) : activeView.startsWith('config:') ? (
-            <ConfigSettings
-              activeSectionId={activeView.slice('config:'.length)}
-              importInputRef={importInputRef}
-              onConfigSaved={onConfigSaved}
-              onMainModelChanged={onMainModelChanged}
-            />
-          ) : activeView === 'providers' ? (
-            <ProvidersSettings
-              onClose={onClose}
-              onConfigSaved={onConfigSaved}
-              onMainModelChanged={onMainModelChanged}
-              onViewChange={setProviderView}
-              view={providerView}
-            />
-          ) : activeView === 'keys' ? (
-            <KeysSettings view={keysView} />
-          ) : activeView === 'notifications' ? (
-            <NotificationsSettings />
-          ) : activeView === 'billing' ? (
-            <BillingSettings />
-          ) : activeView === 'plugins' ? (
-            <PluginsSettings />
-          ) : (
-            <SessionsSettings />
-          )}
+          <div className="hermes-tab-reveal flex min-h-0 flex-1 flex-col overflow-hidden" key={panelRevealKey}>
+            {activeView === 'config:appearance' ? (
+              <AppearanceSettings />
+            ) : activeView === 'about' ? (
+              <AboutSettings />
+            ) : activeView === 'gateway' ? (
+              <GatewaySettings />
+            ) : activeView === 'keybinds' ? (
+              <KeybindSettings />
+            ) : activeView.startsWith('config:') ? (
+              <ConfigSettings
+                activeSectionId={activeView.slice('config:'.length)}
+                importInputRef={importInputRef}
+                onConfigSaved={onConfigSaved}
+                onMainModelChanged={onMainModelChanged}
+              />
+            ) : activeView === 'providers' ? (
+              <ProvidersSettings
+                onClose={onClose}
+                onConfigSaved={onConfigSaved}
+                onMainModelChanged={onMainModelChanged}
+                onViewChange={setProviderView}
+                view={providerView}
+              />
+            ) : activeView === 'keys' ? (
+              <KeysSettings view={keysView} />
+            ) : activeView === 'notifications' ? (
+              <NotificationsSettings />
+            ) : activeView === 'billing' ? (
+              <BillingSettings />
+            ) : activeView === 'plugins' ? (
+              <PluginsSettings />
+            ) : (
+              <SessionsSettings />
+            )}
+          </div>
         </OverlayMain>
       </OverlaySplitLayout>
     </OverlayView>

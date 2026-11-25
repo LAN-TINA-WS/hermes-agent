@@ -26,6 +26,7 @@ import { RemoteDisplayBanner } from '@/components/remote-display-banner'
 import { emitGatewayEvent } from '@/contrib/events'
 import { getSessionMessages, triggerCronJob } from '@/hermes'
 import { type ChatMessage, chatMessageText, preserveLocalAssistantErrors, toChatMessages } from '@/lib/chat-messages'
+import { clearInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { sessionMessagesSignature } from '@/lib/session-signatures'
 import { isMessagingSource } from '@/lib/session-source'
 import { latestSessionTodos } from '@/lib/todos'
@@ -703,15 +704,21 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         return
       }
 
-      const dismissedRowId =
-        $messages.get().find(message => message.id === messageId)?.rowId ??
-        sessionStateByRuntimeIdRef.current
-          .get(runtimeSessionId)
-          ?.messages.find(message => message.id === messageId)?.rowId
+      const cachedState = sessionStateByRuntimeIdRef.current.get(runtimeSessionId)
+
+      const dismissedMessage =
+        $messages.get().find(message => message.id === messageId) ??
+        cachedState?.messages.find(message => message.id === messageId)
+
+      const dismissedRowId = dismissedMessage?.rowId
+      const dismissedErrorText = dismissedMessage?.error?.trim() || undefined
 
       const clearErrorIn = (messages: ChatMessage[]): ChatMessage[] =>
         messages.flatMap(message => {
-          if (message.id !== messageId || !message.error) {
+          const matchesTarget =
+            message.id === messageId || (dismissedRowId !== undefined && message.rowId === dismissedRowId)
+
+          if (!matchesTarget || !message.error) {
             return [message]
           }
 
@@ -731,12 +738,17 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         messages: clearErrorIn(state.messages)
       }))
 
+      // Drop any locally journaled errored tail so re-entering this session
+      // cannot resurrect the dismissed banner from localStorage.
+      clearInFlightTurnJournal(cachedState?.storedSessionId ?? $selectedStoredSessionId.get())
+
       // Also clear any backend-retained failed inflight snapshot (and durable
-      // `turn_error` row when rowId is known) so tab switches or reconnects do
-      // not resurrect the dismissed banner.
+      // `turn_error` row when rowId or error_text is known) so tab switches or
+      // reconnects do not resurrect the dismissed banner.
       void requestGateway('session.clear_error', {
         session_id: runtimeSessionId,
-        ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {})
+        ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {}),
+        ...(dismissedErrorText ? { error_text: dismissedErrorText } : {})
       }).catch(() => undefined)
     },
     [activeSessionIdRef, requestGateway, updateSessionState]

@@ -27,6 +27,7 @@ import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/compon
 import { ZoomableImage } from '@/components/chat/zoomable-image'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { CopyButton } from '@/components/ui/copy-button'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { FadeText } from '@/components/ui/fade-text'
@@ -127,11 +128,11 @@ function ToolPayloadDisclosure({ args, result }: { args: unknown; result: unknow
         <DisclosureCaret className="text-(--ui-text-tertiary)" open={open} size="0.625rem" />
         Tool payload
       </button>
-      {open && (
+      <CollapsibleMotion durationSec={0.16} open={open}>
         <pre className={cn(TOOL_PAYLOAD_PRE_CLASS, 'mt-1 whitespace-pre-wrap wrap-anywhere')}>
           {technicalTrace(args, result)}
         </pre>
-      )}
+      </CollapsibleMotion>
     </div>
   )
 }
@@ -588,8 +589,11 @@ function ToolEntry({ part }: ToolEntryProps) {
         </DisclosureRow>
       </div>
       {isPending && <PendingToolApproval part={part} />}
-      {open && (
-        <div className="relative grid w-full min-w-0 max-w-full gap-1.5 overflow-hidden p-1.5">
+      <CollapsibleMotion durationSec={0.18} open={open}>
+        <div
+          className="relative grid w-full min-w-0 max-w-full gap-1.5 overflow-hidden p-1.5"
+          data-native-motion="disclosure"
+        >
           {copyAction.text && (
             <CopyButton
               appearance="inline"
@@ -614,7 +618,7 @@ function ToolEntry({ part }: ToolEntryProps) {
             <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
               {view.searchQuery && (
                 <p className="mb-1 flex min-w-0 gap-1.5 wrap-anywhere">
-                  <span className="shrink-0 font-medium text-(--ui-text-tertiary)">Search</span>
+                  <span className="shrink-0 font-medium text-(--ui-text-tertiary)">{t.ui.tool.searchLabel}</span>
                   <span>{view.searchQuery}</span>
                 </p>
               )}
@@ -703,7 +707,7 @@ function ToolEntry({ part }: ToolEntryProps) {
             ))}
           {toolViewMode === 'technical' && <ToolPayloadDisclosure args={part.args} result={part.result} />}
         </div>
-      )}
+      </CollapsibleMotion>
     </div>
   )
 }
@@ -940,7 +944,9 @@ const ToolRun: FC<PropsWithChildren<{ endIndex: number; startIndex: number }>> =
         summary={summary}
       />
       {live && !unfurled && <ToolRunTicker>{children}</ToolRunTicker>}
-      {expanded && <div className="grid min-w-0 max-w-full gap-(--tool-row-gap)">{children}</div>}
+      <CollapsibleMotion disabled={count > 30} durationSec={0.18} open={expanded}>
+        <div className="grid min-w-0 max-w-full gap-(--tool-row-gap)">{children}</div>
+      </CollapsibleMotion>
     </div>
   )
 }

@@ -564,7 +564,7 @@ export function useMessageStream({
       sessionId: string,
       text: string,
       responsePreviewed?: boolean,
-      failure?: { error: string; partial: boolean },
+      failure?: { error: string; errorRowId?: number; partial: boolean },
       reasoning?: string,
       profile?: string
     ) => {
@@ -629,16 +629,24 @@ export function useMessageStream({
 
         // Settling the final response onto a bubble makes it the turn's real
         // reply — clear `interim` so it regains the action footer.
+        const errorRowPatch = failure?.errorRowId !== undefined ? { rowId: failure.errorRowId } : {}
+
         const completeMessage = (message: ChatMessage): ChatMessage => {
           const settled = { ...message, pending: false, interim: false }
           const parts = mergeReasoning(message.parts, message.interim)
 
           if (completionError && !keepFailedPartialText) {
-            return { ...settled, error: completionError, parts: parts.filter(part => part.type !== 'text') }
+            return {
+              ...settled,
+              ...errorRowPatch,
+              error: completionError,
+              parts: parts.filter(part => part.type !== 'text')
+            }
           }
 
           return {
             ...settled,
+            ...(completionError && settled.rowId === undefined ? errorRowPatch : {}),
             parts: replaceTextPart(parts),
             ...(completionError ? { error: completionError } : {})
           }
@@ -652,7 +660,7 @@ export function useMessageStream({
             completionError && !keepFailedPartialText ? '' : finalText
           ),
           branchGroupId: state.pendingBranchGroup ?? undefined,
-          ...(completionError && { error: completionError })
+          ...(completionError && { error: completionError, ...errorRowPatch })
         })
 
         const prev = state.messages

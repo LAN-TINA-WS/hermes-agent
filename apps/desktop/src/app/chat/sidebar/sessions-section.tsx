@@ -3,6 +3,7 @@ import type * as React from 'react'
 import { useCallback, useMemo } from 'react'
 
 import { SidebarPanelLabel } from '@/app/shell/sidebar-label'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { SidebarGroup, SidebarGroupContent } from '@/components/ui/sidebar'
 import type { HermesGitWorktree } from '@/global'
@@ -434,6 +435,8 @@ export function SidebarSessionsSection({
   // The virtualizer owns its own scroller, so suppress the wrapper's overflow
   // to avoid a double scroll container.
   const resolvedContentClassName = cn(contentClassName, flatVirtualized && 'overflow-y-visible')
+  const isFlexFill = Boolean(contentClassName?.includes('flex-1'))
+  const disableHeightCollapse = flatVirtualized || sessions.length > 40
 
   return (
     <SidebarGroup className={rootClassName}>
@@ -446,11 +449,22 @@ export function SidebarSessionsSection({
         onToggle={onToggle}
         open={sectionOpen}
       />
-      {sectionOpen && (
-        <SidebarGroupContent className={resolvedContentClassName}>
-          {inner}
-          {footer}
-        </SidebarGroupContent>
+      {isFlexFill ? (
+        sectionOpen && (
+          <SidebarGroupContent
+            className={cn(resolvedContentClassName, collapsible && 'animate-in fade-in-0 slide-in-from-top-1 duration-150')}
+          >
+            {inner}
+            {footer}
+          </SidebarGroupContent>
+        )
+      ) : (
+        <CollapsibleMotion disabled={disableHeightCollapse} open={sectionOpen}>
+          <SidebarGroupContent className={resolvedContentClassName}>
+            {inner}
+            {footer}
+          </SidebarGroupContent>
+        </CollapsibleMotion>
       )}
     </SidebarGroup>
   )

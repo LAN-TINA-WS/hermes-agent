@@ -78,16 +78,23 @@ export function ListColumn({ children, header }: { children: ReactNode; header?:
 export function DetailColumn({
   actionBar,
   children,
-  footer
+  footer,
+  revealKey
 }: {
   actionBar?: ReactNode
   children: ReactNode
   footer?: ReactNode
+  revealKey?: string
 }) {
   return (
     <main className="flex min-h-0 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
-        <div className="mx-auto max-w-2xl space-y-5 px-5 py-4">{children}</div>
+        <div
+          className={cn('mx-auto max-w-2xl space-y-5 px-5 py-4', revealKey && 'hermes-tab-reveal')}
+          key={revealKey ?? 'detail'}
+        >
+          {children}
+        </div>
       </div>
       {footer && (
         <div className="mx-auto w-full max-w-2xl shrink-0 px-5 pb-3 pt-1.5 text-right text-[0.65rem] text-muted-foreground/50">

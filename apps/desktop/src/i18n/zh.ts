@@ -257,6 +257,10 @@ export const zh: Translations = {
       'view.toggleStatusbar': '切换状态栏',
       'view.showFiles': '显示文件浏览器',
       'view.showTerminal': '显示终端',
+      'view.newTerminal': '新建终端',
+      'view.nextTerminal': '下一个终端',
+      'view.prevTerminal': '上一个终端',
+      'view.closeTerminal': '关闭终端',
       'view.terminalSelection': '将终端选区发送到输入框',
       'view.terminalCopy': '复制终端选区',
       'view.terminalPaste': '粘贴到终端',
@@ -576,6 +580,7 @@ export const zh: Translations = {
       },
       stt: {
         enabled: '语音转文字',
+        echoTranscripts: '回显转写文本',
         provider: '语音转文字提供方',
         local: {
           model: '本地转写模型',
@@ -641,6 +646,10 @@ export const zh: Translations = {
         },
         piper: {
           voice: 'Piper 语音'
+        },
+        deepinfra: {
+          model: 'DeepInfra TTS 模型',
+          voice: 'DeepInfra 音色'
         }
       },
       memory: {
@@ -691,6 +700,10 @@ export const zh: Translations = {
       },
       terminal: {
         cwd: '工具与终端操作的默认项目目录。',
+        dockerImage: '执行后端为 Docker 时使用的容器镜像。',
+        singularityImage: '执行后端为 Singularity 时使用的镜像。',
+        modalImage: '执行后端为 Modal 时使用的镜像。',
+        daytonaImage: '执行后端为 Daytona 时使用的镜像。',
         persistentShell: '当后端支持时，在命令之间保留 Shell 状态。',
         envPassthrough: '传入工具执行的环境变量。'
       },
@@ -723,8 +736,23 @@ export const zh: Translations = {
       },
       stt: {
         enabled: '启用本地或提供方支持的语音转写。',
+        echoTranscripts: '将语音消息的原始转写文本回发到对话中。',
         elevenlabs: {
           languageCode: '可选的 ISO-639-3 语言代码。留空让 ElevenLabs 自动检测。'
+        }
+      },
+      tts: {
+        xai: {
+          voiceId: 'xAI 音色 ID（例如 eve）或自定义音色 ID。',
+          language: '口语语言代码（例如 en、pt-BR），或填 "auto" 自动检测。',
+          speed: '播放语速。0.7 = 较慢，1.0 = 正常，1.5 = 较快。',
+          autoSpeechTags: '合成前允许 LLM 在文本中插入表现力语音标签（如 [laughing]、[sighs]）。',
+          optimizeStreamingLatency: '延迟与音质的权衡。0 = 最佳音质，2 = 最低延迟。',
+          sampleRate: '音频采样率（Hz）。数值越高音质越好、文件越大。',
+          bitRate: 'MP3 比特率（bps），仅在编码格式为 mp3 时生效。'
+        },
+        neutts: {
+          device: 'NeuTTS 的本地推理设备。'
         }
       },
       updates: {
@@ -2258,6 +2286,94 @@ export const zh: Translations = {
       'composer.cancel': '关闭弹窗 · 取消运行',
       'composer.history': '循环弹窗 / 历史'
     },
+    slashGroups: {
+      Session: '会话',
+      Configuration: '配置',
+      'Tools & Skills': '工具与技能',
+      Info: '信息',
+      Exit: '退出',
+      Commands: '命令',
+      Skills: '技能',
+      Options: '选项',
+      Themes: '主题',
+      Sessions: '会话列表'
+    },
+    slashDescriptions: {
+      '/new': '开始新的桌面对话',
+      '/save': '将当前对话记录导出为 JSON',
+      '/retry': '重试上一条用户消息',
+      '/prompt': '在 $EDITOR（Markdown）中撰写下一条提示并发送',
+      '/undo': '撤销上一轮用户与助手的对话',
+      '/title': '重命名当前会话',
+      '/handoff': '将当前会话移交到消息平台',
+      '/branch': '从最新消息分叉出一条新对话',
+      '/compress': '压缩当前对话上下文',
+      '/rollback': '查看或恢复文件系统检查点',
+      '/stop': '停止正在运行的后台进程',
+      '/background': '在后台运行一条提示',
+      '/agents': '查看活跃的桌面会话与运行中任务',
+      '/journey': '打开记忆星图（技能与记忆演进）',
+      '/queue': '将提示加入下一轮排队',
+      '/steer': '在下一次工具调用后插入引导消息',
+      '/goal': '管理当前会话的长期目标',
+      '/moa': '用默认多智能体聚合（MoA）预设执行单次提示后恢复原模型',
+      '/subgoal': '为当前目标添加或管理附加子条件',
+      '/status': '查看当前会话状态',
+      '/egress': '查看 Docker 出口代理状态',
+      '/context': '查看上下文窗口明细、占比、压缩统计与吞吐',
+      '/whoami': '查看当前斜杠命令权限（管理员 / 用户）',
+      '/profile': '切换当前活跃的 Hermes 配置档案',
+      '/resume': '恢复已保存的会话',
+      '/diff': '查看当前工作目录的 Git 变更',
+      '/yolo': '切换 YOLO 模式（自动批准危险命令）',
+      '/approvals': '查看或设置审批模式 [manual|smart|off]',
+      '/personality': '切换当前会话的人格风格',
+      '/skin': '切换桌面主题或轮换到下一个主题',
+      '/wake': '控制桌面唤醒词监听 [on|off|status]',
+      '/tools': '查看或开关智能体可用工具',
+      '/memory': '审核待写入记忆或开关审批门控',
+      '/bundles': '列出技能组合包（一次触发多个技能）',
+      '/pet': '开关或领养桌面宠物（/pet、/pet list、/pet boba）',
+      '/hatch': '生成一只新宠物（打开宠物生成器）',
+      '/learn': '从指定目录、URL、当前对话或笔记学习可复用技能',
+      '/init': '扫描代码仓库并生成或更新 AGENTS.md 项目指令',
+      '/suggestions': '审核系统建议的自动化任务（采纳 / 忽略）',
+      '/blueprint': '基于蓝图模板快速配置自动化任务',
+      '/browser': '管理浏览器 CDP 连接 [connect|disconnect|status]（仅本地网关）',
+      '/help': '显示桌面端可用的斜杠命令',
+      '/usage': '查看当前会话的 Token 用量',
+      '/subscription': '在浏览器中查看并管理 Nous 订阅方案',
+      '/topup': '查看 Nous 余额并在门户管理账单',
+      '/platform': '暂停、恢复或列出异常的网关平台',
+      '/version': '显示 Hermes Agent 版本号',
+      '/debug': '生成诊断调试报告',
+      '/export': '将配置档案（设置、技能、主题）导出为共享压缩包',
+      '/import': '导入共享配置档案压缩包作为新档案',
+      '/codex-runtime': '切换 OpenAI/Codex 模型的 codex app-server 运行时',
+      '/battery': '切换状态栏中的彩色电量指示器',
+      '/timestamps': '切换消息与 /history 中的 [HH:MM] 时间戳',
+      '/focus': '切换专注视图（仅显示你的提示与最终回复）'
+    },
+    slashBrowseAllSessions: '浏览全部会话…',
+    slashSkinList: '显示可用桌面主题',
+    slashSkinNext: '切换到下一个桌面主题',
+    referenceKinds: {
+      Files: '文件',
+      Folders: '文件夹',
+      Links: '链接',
+      Images: '图片',
+      Tools: '工具',
+      Lines: '代码行',
+      Terminal: '终端',
+      Sessions: '会话',
+      Git: 'Git',
+      Diff: '差异',
+      Staged: '已暂存',
+      Commands: '命令',
+      Skills: '技能',
+      Themes: '主题',
+      Emoji: '表情'
+    },
     attachUrlTitle: '附加 URL',
     attachUrlDesc: 'Hermes 将抓取该页面并作为本回合的上下文。',
     urlPlaceholder: 'https://example.com/post',
@@ -2669,7 +2785,7 @@ export const zh: Translations = {
       connectionCloud: host => `云端: ${host}`,
       connectionCloudTooltip: host => `Hermes Cloud · ${host}`,
       connectionSshTooltip: host => `SSH · ${host}`,
-      connectionRemoteTooltip: host => `Remote · ${host}`,
+      connectionRemoteTooltip: host => `远程 · ${host}`,
       backendLabel: version => `后端 v${version}`,
       commit: sha => `提交 ${sha}`,
       branch: branch => `分支 ${branch}`,
@@ -3161,6 +3277,37 @@ export const zh: Translations = {
       title: '侧边栏',
       description: '显示移动端侧边栏。',
       toggle: open => `${open ? '显示' : '隐藏'}侧边栏`
+    },
+    zoom: {
+      zoomOut: '缩小',
+      reset: '重置',
+      zoomIn: '放大',
+      close: '关闭'
+    },
+    systemMessage: {
+      steered: '已引导',
+      interruptedByUser: '已由用户中断。',
+      modelChanged: '已切换模型'
+    },
+    reactions: {
+      moreEmoji: '更多表情',
+      reactedByHermes: 'Hermes 已回应',
+      removeReaction: emoji => `移除 ${emoji} 回应`
+    },
+    timeline: {
+      label: '对话时间轴'
+    },
+    embed: {
+      openDiagram: '打开图表'
+    },
+    sessionTile: {
+      openFailed: '无法打开此会话'
+    },
+    modelCatalog: {
+      moaPresets: 'MoA 预设'
+    },
+    tool: {
+      searchLabel: '搜索'
     }
   }
 }

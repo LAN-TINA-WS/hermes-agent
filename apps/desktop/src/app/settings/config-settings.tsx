@@ -296,7 +296,7 @@ export function ConfigSettings({
   const visibleFields = activeSectionId === 'voice' ? fields.filter(([key]) => voiceFieldVisible(key, config)) : fields
 
   return (
-    <SettingsContent>
+    <SettingsContent revealKey={activeSectionId}>
       {activeSectionId === 'model' && (
         <div className="mb-6">
           <ModelSettings onMainModelChanged={onMainModelChanged} />

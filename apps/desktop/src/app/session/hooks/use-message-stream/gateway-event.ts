@@ -817,10 +817,16 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // Terminal error frames (status "error") carry the failure in
         // structured fields: `error` is the message, and `partial` marks
         // `text` as streamed output to keep rather than the error string.
+        const errorRowId =
+          typeof payload?.error_row_id === 'number' && Number.isFinite(payload.error_row_id)
+            ? payload.error_row_id
+            : undefined
+
         const failure =
           payload?.status === 'error'
             ? {
                 error: coerceGatewayText(payload.error).trim() || finalText || 'Hermes reported an error',
+                ...(errorRowId !== undefined ? { errorRowId } : {}),
                 partial: Boolean(payload.partial)
               }
             : undefined

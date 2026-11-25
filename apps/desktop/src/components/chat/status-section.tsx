@@ -1,5 +1,6 @@
 import { type ReactNode, useState } from 'react'
 
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 
 interface StatusSectionProps {
@@ -36,7 +37,9 @@ export function StatusSection({ accessory, children, defaultCollapsed = true, ic
         </button>
         {accessory && <div className="flex shrink-0 items-center gap-1">{accessory}</div>}
       </div>
-      {!collapsed && <div className="px-1 pb-0.5">{children}</div>}
+      <CollapsibleMotion open={!collapsed}>
+        <div className="px-1 pb-0.5">{children}</div>
+      </CollapsibleMotion>
     </div>
   )
 }

@@ -2,6 +2,7 @@ import type * as React from 'react'
 import { useState } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
@@ -136,8 +137,8 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
           title={group.path ? displayPath(group.path) : undefined}
         />
       </WorkspaceContextMenu>
-      {open && (
-        <>
+      <CollapsibleMotion disabled={visibleSessions.length > 40} open={open}>
+        <SidebarRowStack>
           {visibleSessions.length === 0 ? (
             <div className="min-h-7 pl-2 text-[0.75rem] leading-7 text-(--ui-text-quaternary)">{s.noSessions}</div>
           ) : (
@@ -157,8 +158,8 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
                 onClick={() => setVisibleCount(count => count + SIDEBAR_GROUP_PAGE)}
               />
             ))}
-        </>
-      )}
+        </SidebarRowStack>
+      </CollapsibleMotion>
     </SidebarRowStack>
   )
 }

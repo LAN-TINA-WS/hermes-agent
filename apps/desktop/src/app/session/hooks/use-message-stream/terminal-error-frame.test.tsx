@@ -116,4 +116,20 @@ describe('terminal error message.complete frames', () => {
     const bubble = lastAssistant()
     expect(bubble?.error).toBe('Error: something broke')
   })
+
+  it('stamps error_row_id onto the failed bubble rowId so dismissError targets the exact DB row', async () => {
+    await mountStream()
+    await start()
+
+    await completeWithError({
+      text: 'Error: Gemini HTTP 429',
+      error: 'Gemini HTTP 429',
+      error_row_id: 223306,
+      recoverable: true
+    })
+
+    const bubble = lastAssistant()
+    expect(bubble?.error).toBe('Gemini HTTP 429')
+    expect(bubble?.rowId).toBe(223306)
+  })
 })

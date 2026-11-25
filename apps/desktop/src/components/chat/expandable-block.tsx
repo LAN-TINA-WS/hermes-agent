@@ -38,7 +38,7 @@ export function ExpandableBlock({ children, className }: ExpandableBlockProps) {
         className={cn(
           // `scrollbar-overlay` opts out of the app-wide classic thin gutters so
           // this scroller keeps platform overlay bars (no always-on track).
-          'scrollbar-overlay overflow-y-auto overflow-x-auto',
+          'hermes-expandable-body scrollbar-overlay overflow-y-auto overflow-x-auto',
           expanded ? 'max-h-[40dvh]' : 'max-h-[7.5rem]',
           className
         )}
@@ -61,7 +61,7 @@ export function ExpandableBlock({ children, className }: ExpandableBlockProps) {
             onClick={() => setExpanded(v => !v)}
             type="button"
           >
-            <ChevronDown className={cn('size-3.5 transition-transform', expanded && 'rotate-180')} />
+            <ChevronDown className={cn('size-3.5 transition-transform duration-200 ease-out', expanded && 'rotate-180')} />
           </button>
         </div>
       )}

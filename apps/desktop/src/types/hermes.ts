@@ -598,6 +598,8 @@ export interface SessionResumeResponse {
     /** Retained failed turn: the error the terminal frame carried (the frame
      *  itself may have been lost to a disconnect). */
     error?: string
+    /** Durable `messages.id` of the persisted `turn_error` row when available. */
+    error_row_id?: number
     recoverable?: boolean
     status?: string
     streaming?: boolean

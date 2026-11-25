@@ -14,6 +14,7 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useEffect, useRef,
 import { HUD_SURFACE } from '@/app/floating-hud'
 import { TITLEBAR_HEIGHT } from '@/app/shell/titlebar'
 import { Codicon } from '@/components/ui/codicon'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { ContribBoundary } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { Contribution } from '@/contrib/types'
@@ -148,8 +149,9 @@ function FloatingPane({ pane }: { pane: Contribution }) {
 
   return (
     <div
-      className={cn('pointer-events-auto fixed z-45 flex flex-col overflow-hidden', HUD_SURFACE)}
+      className={cn('hermes-float-reveal pointer-events-auto fixed z-45 flex flex-col overflow-hidden', HUD_SURFACE)}
       data-floating-pane={pane.id}
+      data-native-motion="floating"
       style={{
         left: rect.x,
         top: rect.y,
@@ -176,11 +178,11 @@ function FloatingPane({ pane }: { pane: Contribution }) {
         </button>
       </header>
 
-      {!collapsed && (
+      <CollapsibleMotion className="flex min-h-0 flex-1 flex-col" clipWhenOpen durationSec={0.18} open={!collapsed}>
         <div className="min-h-0 flex-1 overflow-auto">
           <ContribBoundary id={pane.id}>{pane.render?.()}</ContribBoundary>
         </div>
-      )}
+      </CollapsibleMotion>
     </div>
   )
 }

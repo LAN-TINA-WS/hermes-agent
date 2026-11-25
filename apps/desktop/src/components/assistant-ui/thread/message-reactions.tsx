@@ -3,6 +3,7 @@ import { type FC, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
+import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { Plus } from '@/lib/icons'
 import { cn } from '@/lib/utils'
@@ -97,6 +98,7 @@ export const ReactionPicker: FC<{
   open: boolean
   selected?: string
 }> = ({ align = 'end', children, onOpenChange, onSelect, open, selected }) => {
+  const { t } = useI18n()
   const [expanded, setExpanded] = useState(false)
 
   return (
@@ -141,7 +143,7 @@ export const ReactionPicker: FC<{
                 {emoji}
               </Button>
             ))}
-            <Button aria-label="More emoji" onClick={() => setExpanded(true)} size="icon-sm" variant="ghost">
+            <Button aria-label={t.ui.reactions.moreEmoji} onClick={() => setExpanded(true)} size="icon-sm" variant="ghost">
               <Plus />
             </Button>
           </>
@@ -164,6 +166,8 @@ export const ReactionBadge: FC<{
   onRetract?: () => void
   reactions: MessageReaction[]
 }> = ({ className, onRetract, reactions }) => {
+  const { t } = useI18n()
+
   if (!reactions.length) {
     return null
   }
@@ -176,7 +180,7 @@ export const ReactionBadge: FC<{
       {reactions.map(reaction =>
         reaction.author === 'user' && onRetract ? (
           <button
-            aria-label={`Remove ${reaction.emoji} reaction`}
+            aria-label={t.ui.reactions.removeReaction(reaction.emoji)}
             className="reaction-pop cursor-pointer leading-none transition-transform hover:scale-110 active:scale-95"
             key={`${reaction.author}-${reaction.emoji}`}
             onClick={event => {
@@ -197,7 +201,7 @@ export const ReactionBadge: FC<{
           <span
             className="reaction-pop leading-none"
             key={`${reaction.author}-${reaction.emoji}`}
-            title="Reacted by Hermes"
+            title={t.ui.reactions.reactedByHermes}
           >
             {reaction.emoji}
           </span>

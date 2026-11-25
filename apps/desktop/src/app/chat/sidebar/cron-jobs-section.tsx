@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from 'react'
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { ActionsContextMenu, type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
 import { Codicon } from '@/components/ui/codicon'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { SidebarGroup, SidebarGroupContent } from '@/components/ui/sidebar'
@@ -149,7 +150,7 @@ export function SidebarCronJobsSection({
           />
         </button>
       </div>
-      {open && (
+      <CollapsibleMotion open={open}>
         <SidebarGroupContent className="flex max-h-72 flex-col gap-px overflow-x-hidden overflow-y-auto overscroll-contain pb-1.75 compact:max-h-none compact:overflow-visible">
           {shown.map(job => (
             <CronJobSidebarRow
@@ -170,7 +171,7 @@ export function SidebarCronJobsSection({
             />
           )}
         </SidebarGroupContent>
-      )}
+      </CollapsibleMotion>
     </SidebarGroup>
   )
 }
@@ -319,7 +320,9 @@ function CronJobSidebarRow({
           </div>
         </div>
       </ActionsContextMenu>
-      {expanded && <CronJobSidebarRuns jobId={job.id} onOpenRun={onOpenRun} />}
+      <CollapsibleMotion open={expanded}>
+        <CronJobSidebarRuns jobId={job.id} onOpenRun={onOpenRun} />
+      </CollapsibleMotion>
     </div>
   )
 }

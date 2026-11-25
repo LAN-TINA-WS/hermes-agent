@@ -242,13 +242,13 @@ const SMOOTH_MOTION_CSS = `
   transform-origin: top right;
 }
 
-:root[${MODE_ON}] [data-floating-pane] {
+:root[${MODE_ON}] [data-floating-pane]:not([data-native-motion]) {
   animation: hm-overlay-pop var(--hm-dur-float) var(--hm-ease-out) backwards;
 }
 
-/* ── 5. Thinking & Tool Disclosure Body Reveal (backwards fill preserves hover dimming!) ── */
-:root[${MODE_ON}][${ROOT_READY_ATTR}="1"] [data-slot="aui_thinking-disclosure"] > div.mt-0\\.5,
-:root[${MODE_ON}][${ROOT_READY_ATTR}="1"] [data-slot="tool-block"][data-tool-open] > div.relative.grid {
+/* ── 5. Thinking & Tool Disclosure Body Reveal (Fallback only when native collapse absent) ── */
+:root[${MODE_ON}][${ROOT_READY_ATTR}="1"] [data-slot="aui_thinking-disclosure"] > div.mt-0\\.5:not([data-native-motion]),
+:root[${MODE_ON}][${ROOT_READY_ATTR}="1"] [data-slot="tool-block"][data-tool-open] > div.relative.grid:not([data-native-motion]) {
   animation: hm-disclosure-open var(--hm-dur-float) var(--hm-ease-out) backwards;
 }
 
@@ -284,7 +284,8 @@ const SMOOTH_MOTION_CSS = `
 :root[${MODE_ON}] [data-sidebar="menu-button"],
 :root[${MODE_ON}] [data-slot="command-item"],
 :root[${MODE_ON}] [data-slot="select-item"],
-:root[${MODE_ON}] [data-slot="dropdown-menu-item"] {
+:root[${MODE_ON}] [data-slot="dropdown-menu-item"],
+:root[${MODE_ON}] [data-slot="context-menu-item"] {
   transition-duration: var(--hm-dur-micro) !important;
   transition-timing-function: var(--hm-ease-out) !important;
 }

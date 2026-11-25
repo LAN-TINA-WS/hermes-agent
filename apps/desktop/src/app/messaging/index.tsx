@@ -439,6 +439,7 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
                 />
               )
             }
+            revealKey={selected?.id}
           >
             {selected && (
               <PlatformDetail

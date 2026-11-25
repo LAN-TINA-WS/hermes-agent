@@ -1721,6 +1721,12 @@ export interface Translations {
     helpFooter: string
     commandDescs: Record<string, string>
     hotkeyDescs: Record<string, string>
+    slashGroups: Record<string, string>
+    slashDescriptions: Record<string, string>
+    slashBrowseAllSessions: string
+    slashSkinList: string
+    slashSkinNext: string
+    referenceKinds: Record<string, string>
     attachUrlTitle: string
     attachUrlDesc: string
     urlPlaceholder: string
@@ -2547,6 +2553,37 @@ export interface Translations {
       title: string
       description: string
       toggle: (open: boolean) => string
+    }
+    zoom: {
+      zoomOut: string
+      reset: string
+      zoomIn: string
+      close: string
+    }
+    systemMessage: {
+      steered: string
+      interruptedByUser: string
+      modelChanged: string
+    }
+    reactions: {
+      moreEmoji: string
+      reactedByHermes: string
+      removeReaction: (emoji: string) => string
+    }
+    timeline: {
+      label: string
+    }
+    embed: {
+      openDiagram: string
+    }
+    sessionTile: {
+      openFailed: string
+    }
+    modelCatalog: {
+      moaPresets: string
+    }
+    tool: {
+      searchLabel: string
     }
   }
 }

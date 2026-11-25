@@ -2,6 +2,7 @@ import type * as React from 'react'
 import { useRef } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { Tip } from '@/components/ui/tooltip'
 import type { SessionInfo } from '@/hermes'
@@ -167,7 +168,9 @@ export function ProjectOverviewRow({
           {shell}
         </ProjectContextMenu>
       )}
-      {open && preview.length > 0 && <SidebarRowNest>{renderRows?.(preview)}</SidebarRowNest>}
+      <CollapsibleMotion open={open && preview.length > 0}>
+        <SidebarRowNest>{renderRows?.(preview)}</SidebarRowNest>
+      </CollapsibleMotion>
     </div>
   )
 }

@@ -1191,4 +1191,70 @@ describe('appendLiveSessionProjection', () => {
       pending: true
     })
   })
+
+  it('does not duplicate a persisted turn_error row when inflight retains the same error across resumes', () => {
+    const stored: ChatMessage[] = [
+      { ...msg('row-223321-user', 'user', '继续'), rowId: 223321 },
+      {
+        id: 'row-223322-assistant',
+        rowId: 223322,
+        role: 'assistant',
+        parts: [],
+        pending: false,
+        error: 'The model declined to respond to this request (safety refusal).'
+      }
+    ]
+
+    const first = appendLiveSessionProjection(stored, {
+      session_id: 'runtime-1',
+      inflight: {
+        user: '继续',
+        assistant: '',
+        error: 'The model declined to respond to this request (safety refusal).',
+        error_row_id: 223322,
+        streaming: false,
+        status: 'error',
+        recoverable: true
+      }
+    })
+
+    const second = appendLiveSessionProjection(first, {
+      session_id: 'runtime-1',
+      inflight: {
+        user: '继续',
+        assistant: '',
+        error: 'The model declined to respond to this request (safety refusal).',
+        error_row_id: 223322,
+        streaming: false,
+        status: 'error',
+        recoverable: true
+      }
+    })
+
+    const errored = second.filter(message => message.role === 'assistant' && message.error)
+    expect(errored).toHaveLength(1)
+    expect(errored[0].id).toBe('row-223322-assistant')
+    expect(errored[0].rowId).toBe(223322)
+  })
+
+  it('preserves error_row_id on a projected inflight error bubble so dismissError can delete it in DB', () => {
+    const stored: ChatMessage[] = [{ ...msg('row-223321-user', 'user', '继续'), rowId: 223321 }]
+
+    const restored = appendLiveSessionProjection(stored, {
+      session_id: 'runtime-1',
+      inflight: {
+        user: '继续',
+        assistant: '',
+        error: 'Gemini HTTP 429',
+        error_row_id: 223306,
+        streaming: false,
+        status: 'error',
+        recoverable: true
+      }
+    })
+
+    const errored = restored.filter(message => message.role === 'assistant' && message.error)
+    expect(errored).toHaveLength(1)
+    expect(errored[0].rowId).toBe(223306)
+  })
 })

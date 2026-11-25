@@ -122,6 +122,9 @@ export type GatewayEventPayload = {
   // message.complete with status "error" — the failed turn was retained
   // backend-side and will replay through session.resume's inflight payload.
   recoverable?: boolean
+  // message.complete with status "error" — durable `messages.id` of the
+  // persisted `turn_error` row so dismissError can soft-delete the exact row.
+  error_row_id?: number
   // Structured billing wall forwarded on message.complete when a turn fails
   // with FailoverReason.billing (shape mirrors @hermes/shared BillingBlock).
   billing?: BillingBlock

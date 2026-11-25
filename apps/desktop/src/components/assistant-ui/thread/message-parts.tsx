@@ -14,6 +14,7 @@ import { formatElapsed, useElapsedSeconds, useMeasuredDuration } from '@/compone
 import { ActivityTimerText } from '@/components/chat/activity-timer-text'
 import { GeneratedImage } from '@/components/chat/generated-image-result'
 import { SCAFFOLD_LABEL_CLASS, SCAFFOLD_META_CLASS, ScaffoldRow } from '@/components/chat/scaffold-row'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import { useI18n } from '@/i18n'
 import { generatedImageFromResult } from '@/lib/generated-images'
 import { useEnterAnimation } from '@/lib/use-enter-animation'
@@ -166,7 +167,7 @@ const ThinkingDisclosure: FC<{
         <span className={cn(SCAFFOLD_LABEL_CLASS, pending && 'shimmer')}>{thoughtLabel}</span>
         {pending && <ActivityTimerText className={SCAFFOLD_META_CLASS} seconds={elapsed} />}
       </ScaffoldRow>
-      {open && (
+      <CollapsibleMotion clipWhenOpen durationSec={0.18} open={open}>
         <div
           className={cn(
             // Body sits flush with the "Thinking" header — no left indent —
@@ -175,11 +176,12 @@ const ThinkingDisclosure: FC<{
             'mt-0.5 w-full min-w-0 max-w-full overflow-hidden wrap-anywhere pb-1',
             isPreview && 'max-h-40'
           )}
+          data-native-motion="disclosure"
           ref={scrollRef}
         >
           <div ref={contentRef}>{children}</div>
         </div>
-      )}
+      </CollapsibleMotion>
     </div>
   )
 }

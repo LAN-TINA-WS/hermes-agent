@@ -618,7 +618,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
                 />
               ))}
             </ListColumn>
-            <DetailColumn footer={t.skills.changesApplyNewSessions}>
+            <DetailColumn footer={t.skills.changesApplyNewSessions} revealKey={activeSkill?.name}>
               {activeSkill && (
                 <SkillDetail
                   onArchive={() => setArchiveTarget(activeSkill.name)}
@@ -669,7 +669,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
               )
             })}
           </ListColumn>
-          <DetailColumn footer={t.skills.changesApplyNewSessions}>
+          <DetailColumn footer={t.skills.changesApplyNewSessions} revealKey={activeToolset?.name}>
             {activeToolset && (
               <ToolsetDetail onConfiguredChange={refreshToolsets} toolCalls={toolCalls ?? {}} toolset={activeToolset} />
             )}

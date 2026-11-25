@@ -2065,6 +2065,94 @@ export const en: Translations = {
       'composer.cancel': 'close popover · cancel run',
       'composer.history': 'cycle popover / history'
     },
+    slashGroups: {
+      Session: 'Session',
+      Configuration: 'Configuration',
+      'Tools & Skills': 'Tools & Skills',
+      Info: 'Info',
+      Exit: 'Exit',
+      Commands: 'Commands',
+      Skills: 'Skills',
+      Options: 'Options',
+      Themes: 'Themes',
+      Sessions: 'Sessions'
+    },
+    slashDescriptions: {
+      '/new': 'Start a new desktop chat',
+      '/save': 'Save the current transcript to JSON',
+      '/retry': 'Retry the last user message',
+      '/prompt': 'Compose your next prompt in $EDITOR (markdown), then send it',
+      '/undo': 'Remove the last user/assistant exchange',
+      '/title': 'Rename the current session',
+      '/handoff': 'Hand off this session to a messaging platform',
+      '/branch': 'Branch the latest message into a new chat',
+      '/compress': 'Compress this conversation context',
+      '/rollback': 'List or restore filesystem checkpoints',
+      '/stop': 'Stop running background processes',
+      '/background': 'Run a prompt in the background',
+      '/agents': 'Show active desktop sessions and running tasks',
+      '/journey': 'Open the memory graph — skills + memories over time',
+      '/queue': 'Queue a prompt for the next turn',
+      '/steer': 'Steer the current run after the next tool call',
+      '/goal': 'Manage the standing goal for this session',
+      '/moa': 'Run one prompt through the default Mixture of Agents preset, then restore your model',
+      '/subgoal': 'Add or manage extra criteria on the active goal',
+      '/status': 'Show current session status',
+      '/egress': 'Show Docker egress proxy status',
+      '/context': 'Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput',
+      '/whoami': 'Show your slash command access (admin / user)',
+      '/profile': 'Switch the active Hermes profile',
+      '/resume': 'Resume a saved session',
+      '/diff': 'Show git changes in the working directory',
+      '/yolo': 'Toggle YOLO — auto-approve dangerous commands',
+      '/approvals': 'Show or set approval mode [manual|smart|off]',
+      '/personality': 'Switch personality for this session',
+      '/skin': 'Switch desktop theme or cycle to the next one',
+      '/wake': 'Control the desktop wake-word listener [on|off|status]',
+      '/tools': 'List or toggle tools available to the agent',
+      '/memory': 'Review pending memory writes / toggle the approval gate',
+      '/bundles': 'List skill bundles (aliases /<name> for multiple skills)',
+      '/pet': 'Toggle or adopt a petdex mascot (/pet, /pet list, /pet boba)',
+      '/hatch': 'Generate a new pet (opens the pet generator)',
+      '/learn': 'Learn a reusable skill from anything you describe (dirs, URLs, this chat, notes)',
+      '/init': 'Generate or update AGENTS.md project instructions from a repo scan',
+      '/suggestions': 'Review suggested automations (accept/dismiss)',
+      '/blueprint': 'Set up an automation from a blueprint template',
+      '/browser': 'Manage browser CDP connection [connect|disconnect|status] (local gateway only)',
+      '/help': 'Show desktop slash commands',
+      '/usage': 'Show token usage for this session',
+      '/subscription': 'View your Nous plan and change it in the browser',
+      '/topup': 'Show your Nous balance and manage billing on the portal',
+      '/platform': 'Pause, resume, or list a failing gateway platform',
+      '/version': 'Show Hermes Agent version',
+      '/debug': 'Create a debug report',
+      '/export': 'Export a profile (config, skills, theme) to a shareable archive',
+      '/import': 'Import a shared profile archive as a new profile',
+      '/codex-runtime': 'Toggle codex app-server runtime for OpenAI/Codex models',
+      '/battery': 'Toggle a color-coded battery indicator in the status bar',
+      '/timestamps': 'Toggle [HH:MM] timestamps on messages and /history',
+      '/focus': 'Toggle focus view — show only your prompt and the final response'
+    },
+    slashBrowseAllSessions: 'Browse all sessions…',
+    slashSkinList: 'Show available desktop themes',
+    slashSkinNext: 'Cycle to the next desktop theme',
+    referenceKinds: {
+      Files: 'Files',
+      Folders: 'Folders',
+      Links: 'Links',
+      Images: 'Images',
+      Tools: 'Tools',
+      Lines: 'Lines',
+      Terminal: 'Terminal',
+      Sessions: 'Sessions',
+      Git: 'Git',
+      Diff: 'Diff',
+      Staged: 'Staged',
+      Commands: 'Commands',
+      Skills: 'Skills',
+      Themes: 'Themes',
+      Emoji: 'Emoji'
+    },
     attachUrlTitle: 'Attach a URL',
     attachUrlDesc: 'Hermes will fetch the page and include it as context for this turn.',
     urlPlaceholder: 'https://example.com/post',
@@ -3000,6 +3088,37 @@ export const en: Translations = {
       title: 'Sidebar',
       description: 'Displays the mobile sidebar.',
       toggle: open => `${open ? 'Show' : 'Hide'} sidebar`
+    },
+    zoom: {
+      zoomOut: 'Zoom out',
+      reset: 'Reset',
+      zoomIn: 'Zoom in',
+      close: 'Close'
+    },
+    systemMessage: {
+      steered: 'steered',
+      interruptedByUser: 'Interrupted by user.',
+      modelChanged: 'model changed'
+    },
+    reactions: {
+      moreEmoji: 'More emoji',
+      reactedByHermes: 'Reacted by Hermes',
+      removeReaction: emoji => `Remove ${emoji} reaction`
+    },
+    timeline: {
+      label: 'Conversation timeline'
+    },
+    embed: {
+      openDiagram: 'Open diagram'
+    },
+    sessionTile: {
+      openFailed: "Couldn't open this session"
+    },
+    modelCatalog: {
+      moaPresets: 'MoA presets'
+    },
+    tool: {
+      searchLabel: 'Search'
     }
   }
 }

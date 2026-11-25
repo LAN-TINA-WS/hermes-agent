@@ -441,6 +441,44 @@ def test_session_clear_error_dismisses_matching_turn_error_row_only(monkeypatch,
         db.close()
 
 
+def test_session_clear_error_falls_back_to_error_text_when_row_id_absent(monkeypatch, tmp_path):
+    """session.clear_error(error_text=...) soft-deletes the matching persisted turn_error row without clobbering a newer inflight error."""
+    db = SessionDB(db_path=tmp_path / "state.db")
+    try:
+        sid_key = "s_clear_err_text"
+        db.create_session(sid_key, source="desktop")
+        rids: list[int] = []
+        db.append_messages_batch(
+            sid_key,
+            [
+                {"role": "user", "content": "u1"},
+                {"role": "assistant", "content": "HTTP 429 rate limit", "display_kind": "turn_error", "display_metadata": {"error": "HTTP 429 rate limit"}},
+                {"role": "user", "content": "u2"},
+                {"role": "assistant", "content": "safety refusal", "display_kind": "turn_error", "display_metadata": {"error": "safety refusal"}},
+            ],
+            row_ids_out=rids,
+        )
+        session = _session(session_key=sid_key)
+        server._fail_inflight_turn(session, "safety refusal", error_row_id=rids[3])
+        monkeypatch.setitem(server._sessions, "sid-ui-clear-text", session)
+        monkeypatch.setattr(server, "_get_db", lambda: db)
+
+        # Dismissing the older 429 by error_text (no row_id) must soft-delete rids[1]
+        # while keeping the newer inflight_turn ("safety refusal") intact.
+        resp = server.handle_request({
+            "id": "rid-text-1",
+            "method": "session.clear_error",
+            "params": {"session_id": "sid-ui-clear-text", "error_text": "HTTP 429 rate limit"},
+        })
+        assert resp["result"]["cleared"] is True
+        assert session["inflight_turn"] is not None
+        assert session["inflight_turn"]["error"] == "safety refusal"
+        active_rows = db.get_messages(sid_key, include_ancestors=True, sanitize_display=True)
+        assert [r["id"] for r in active_rows] == [rids[0], rids[2], rids[3]]
+    finally:
+        db.close()
+
+
 def test_repair_message_sequence_does_not_mutate_caller_dicts():
     """repair_message_sequence_with_cursor must shallow-copy merged user dicts and keep cursor intact."""
     from agent.agent_runtime_helpers import repair_message_sequence_with_cursor

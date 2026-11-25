@@ -2273,6 +2273,7 @@ button[data-slot='aui_msg-reactions'] svg {
 /* Native bidirectional motion choreography (Plan B) ---------------------------- */
 /* Synchronized with `:root[data-hm-motion]` ("standard" | "snappy" | "off").    */
 :root {
+  --hermes-motion-scale: 1;
   --hermes-overlay-in-ms: 200ms;
   --hermes-overlay-out-ms: 135ms;
   --hermes-backdrop-in-ms: 150ms;
@@ -2280,6 +2281,7 @@ button[data-slot='aui_msg-reactions'] svg {
 }
 
 :root[data-hm-motion='snappy'] {
+  --hermes-motion-scale: 0.68;
   --hermes-overlay-in-ms: 135ms;
   --hermes-overlay-out-ms: 95ms;
   --hermes-backdrop-in-ms: 105ms;
@@ -2287,10 +2289,225 @@ button[data-slot='aui_msg-reactions'] svg {
 }
 
 :root[data-hm-motion='off'] {
+  --hermes-motion-scale: 0;
   --hermes-overlay-in-ms: 0.01ms;
   --hermes-overlay-out-ms: 0.01ms;
   --hermes-backdrop-in-ms: 0.01ms;
   --hermes-backdrop-out-ms: 0.01ms;
+}
+
+/* Tailwind v4 enter/exit animation primitives (`tw-animate-css` compatible).
+   Powers ContextMenu, DropdownMenu, Popover, Select, Dialog, Sheet, CommandPalette,
+   SessionPicker, Kanban Drawer, Tooltip, and CompletionDrawer bidirectionally.
+   Animates `transform` (which composes cleanly with Tailwind v4's individual
+   `translate` property used by `-translate-x-1/2 -translate-y-1/2`). */
+@keyframes hermes-tw-enter {
+  from {
+    opacity: var(--tw-enter-opacity, 1);
+    transform: translate3d(var(--tw-enter-translate-x, 0), var(--tw-enter-translate-y, 0), 0)
+      scale3d(var(--tw-enter-scale, 1), var(--tw-enter-scale, 1), 1);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes hermes-tw-exit {
+  from {
+    opacity: 1;
+    transform: none;
+  }
+  to {
+    opacity: var(--tw-exit-opacity, 1);
+    transform: translate3d(var(--tw-exit-translate-x, 0), var(--tw-exit-translate-y, 0), 0)
+      scale3d(var(--tw-exit-scale, 1), var(--tw-exit-scale, 1), 1);
+  }
+}
+
+@utility animate-in {
+  animation-name: hermes-tw-enter;
+  animation-duration: calc(min(var(--tw-duration, 155ms), 260ms) * var(--hermes-motion-scale, 1));
+  animation-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+  animation-fill-mode: backwards;
+}
+
+@utility animate-out {
+  animation-name: hermes-tw-exit;
+  animation-duration: calc(min(var(--tw-duration, 115ms), 190ms) * var(--hermes-motion-scale, 1));
+  animation-timing-function: cubic-bezier(0.4, 0, 1, 1);
+  animation-fill-mode: forwards;
+}
+
+@utility fade-in {
+  --tw-enter-opacity: 0;
+}
+
+@utility fade-in-0 {
+  --tw-enter-opacity: 0;
+}
+
+@utility fade-out {
+  --tw-exit-opacity: 0;
+}
+
+@utility fade-out-0 {
+  --tw-exit-opacity: 0;
+}
+
+@utility zoom-in-95 {
+  --tw-enter-scale: 0.95;
+}
+
+@utility zoom-out-95 {
+  --tw-exit-scale: 0.95;
+}
+
+@utility zoom-in-90 {
+  --tw-enter-scale: 0.9;
+}
+
+@utility zoom-out-90 {
+  --tw-exit-scale: 0.9;
+}
+
+@utility slide-in-from-top {
+  --tw-enter-translate-y: -100%;
+}
+
+@utility slide-in-from-top-1 {
+  --tw-enter-translate-y: -0.25rem;
+}
+
+@utility slide-in-from-top-2 {
+  --tw-enter-translate-y: -0.5rem;
+}
+
+@utility slide-in-from-bottom {
+  --tw-enter-translate-y: 100%;
+}
+
+@utility slide-in-from-bottom-1 {
+  --tw-enter-translate-y: 0.25rem;
+}
+
+@utility slide-in-from-bottom-2 {
+  --tw-enter-translate-y: 0.5rem;
+}
+
+@utility slide-in-from-left {
+  --tw-enter-translate-x: -100%;
+}
+
+@utility slide-in-from-left-1 {
+  --tw-enter-translate-x: -0.25rem;
+}
+
+@utility slide-in-from-left-2 {
+  --tw-enter-translate-x: -0.5rem;
+}
+
+@utility slide-in-from-right {
+  --tw-enter-translate-x: 100%;
+}
+
+@utility slide-in-from-right-1 {
+  --tw-enter-translate-x: 0.25rem;
+}
+
+@utility slide-in-from-right-2 {
+  --tw-enter-translate-x: 0.5rem;
+}
+
+@utility slide-in-from-right-4 {
+  --tw-enter-translate-x: 1rem;
+}
+
+@utility slide-out-to-top {
+  --tw-exit-translate-y: -100%;
+}
+
+@utility slide-out-to-top-1 {
+  --tw-exit-translate-y: -0.25rem;
+}
+
+@utility slide-out-to-bottom {
+  --tw-exit-translate-y: 100%;
+}
+
+@utility slide-out-to-bottom-1 {
+  --tw-exit-translate-y: 0.25rem;
+}
+
+@utility slide-out-to-left {
+  --tw-exit-translate-x: -100%;
+}
+
+@utility slide-out-to-left-1 {
+  --tw-exit-translate-x: -0.25rem;
+}
+
+@utility slide-out-to-right {
+  --tw-exit-translate-x: 100%;
+}
+
+@utility slide-out-to-right-1 {
+  --tw-exit-translate-x: 0.25rem;
+}
+
+@keyframes hermes-tab-reveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.hermes-tab-reveal {
+  animation: hermes-tab-reveal calc(130ms * var(--hermes-motion-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+@keyframes hermes-float-reveal {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.976);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.hermes-float-reveal {
+  animation: hermes-float-reveal calc(175ms * var(--hermes-motion-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.hermes-expandable-body {
+  transition: max-height calc(200ms * var(--hermes-motion-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+:root[data-hm-motion='off'] :is([class*='animate-in'], [class*='animate-out'], .hermes-tab-reveal, .hermes-float-reveal) {
+  animation: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :is(
+    [class*='animate-in'],
+    [class*='animate-out'],
+    .hermes-tab-reveal,
+    .hermes-float-reveal,
+    .hermes-overlay-backdrop,
+    .hermes-overlay-card
+  ) {
+    animation: none !important;
+  }
+
+  .hermes-expandable-body {
+    transition: none !important;
+  }
 }
 
 @keyframes hermes-overlay-backdrop-in {

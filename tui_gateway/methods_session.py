@@ -3191,25 +3191,43 @@ def _(rid, params: dict) -> dict:
             row_id = int(raw_row_id)
         except (TypeError, ValueError):
             return _err(rid, 4006, "invalid row_id")
+    raw_error_text = params.get("error_text")
+    error_text = (
+        raw_error_text.strip()
+        if isinstance(raw_error_text, str) and raw_error_text.strip()
+        else None
+    )
     cleared = False
     resolved_row_id = row_id
     with session["history_lock"]:
         turn = session.get("inflight_turn")
         if isinstance(turn, dict) and not turn.get("streaming") and turn.get("error"):
             turn_row_id = turn.get("error_row_id")
-            if row_id is None or turn_row_id is None or turn_row_id == row_id:
+            turn_error = str(turn.get("error") or "").strip()
+            row_matches = row_id is None or turn_row_id is None or turn_row_id == row_id
+            text_matches = (
+                row_id is not None
+                or error_text is None
+                or not turn_error
+                or turn_error == error_text
+            )
+            if row_matches and text_matches:
                 if resolved_row_id is None and turn_row_id is not None:
                     resolved_row_id = int(turn_row_id)
                 _clear_inflight_turn(session)
                 cleared = True
-    if resolved_row_id is not None:
+    if resolved_row_id is not None or error_text is not None:
         session_key = _session_lookup_key(session)
         if session_key:
             with _session_db(session) as db:
                 if db is not None:
                     try:
-                        if db.dismiss_turn_error(session_key, row_id=resolved_row_id) > 0:
-                            cleared = True
+                        if resolved_row_id is not None:
+                            if db.dismiss_turn_error(session_key, row_id=resolved_row_id) > 0:
+                                cleared = True
+                        elif error_text is not None:
+                            if db.dismiss_turn_error(session_key, error_text=error_text) > 0:
+                                cleared = True
                     except Exception:
                         logger.debug("dismiss_turn_error failed", exc_info=True)
     return _ok(rid, {"cleared": cleared})

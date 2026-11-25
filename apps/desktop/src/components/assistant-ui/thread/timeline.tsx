@@ -2,6 +2,7 @@ import { useAui, useAuiState } from '@assistant-ui/react'
 import { type FC, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { cn } from '@/lib/utils'
 
@@ -250,6 +251,7 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
   // goes through a ref so the memo keys on the SIGNAL alone — an accessor whose
   // identity churned would otherwise re-derive every render, which is exactly
   // the streaming cost this is here to avoid.
+  const { t } = useI18n()
   const aui = useAui()
   const auiRef = useRef(aui)
   auiRef.current = aui
@@ -403,7 +405,7 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
 
   return (
     <div
-      aria-label="Conversation timeline"
+      aria-label={t.ui.timeline.label}
       className="group/timeline pointer-events-auto absolute right-0 top-1/2 z-40 flex -translate-y-1/2 flex-col items-end"
       data-slot="thread-timeline"
       data-suppress-pane-reveal=""

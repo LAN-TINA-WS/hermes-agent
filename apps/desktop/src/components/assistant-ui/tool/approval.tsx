@@ -8,6 +8,7 @@ import { useSessionView } from '@/app/chat/session-view'
 import { NO_PANE_GROUP, usePaneGroup, usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { $activeTreeGroup } from '@/components/pane-shell/tree/store'
 import { Button } from '@/components/ui/button'
+import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
 import {
   Dialog,
   DialogContent,
@@ -146,7 +147,7 @@ export const PendingApprovalFallback: FC = () => {
 
   return (
     <div
-      className="pointer-events-none absolute left-1/2 z-30 w-[calc(100%-2rem)] max-w-2xl -translate-x-1/2"
+      className="pointer-events-none absolute left-1/2 z-30 w-[calc(100%-2rem)] max-w-2xl -translate-x-1/2 origin-bottom animate-in fade-in-0 zoom-in-95 slide-in-from-bottom-2 duration-150"
       data-slot="tool-approval-fallback"
       style={{ bottom: 'calc(var(--composer-measured-height) + 0.875rem)' }}
     >
@@ -280,7 +281,11 @@ const ApprovalBar: FC<{ request: ApprovalRequest; surface: 'floating' | 'inline'
 
   return (
     <div
-      className={cn(surface === 'inline' ? 'mt-1 ps-5' : 'mt-2')}
+      className={cn(
+        surface === 'inline'
+          ? 'mt-1 origin-top ps-5 animate-in fade-in-0 slide-in-from-top-1 duration-150'
+          : 'mt-2'
+      )}
       data-slot={surface === 'inline' ? 'tool-approval-inline' : 'tool-approval-actions'}
       ref={barRef}
     >
@@ -359,11 +364,11 @@ const ApprovalBar: FC<{ request: ApprovalRequest; surface: 'floating' | 'inline'
         )}
       </div>
 
-      {showCommand && hasCommand && (
+      <CollapsibleMotion open={showCommand && hasCommand}>
         <pre className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words rounded-md border border-(--ui-stroke-tertiary) bg-(--ui-chat-surface-background) px-2.5 py-1.5 font-mono text-xs leading-snug text-foreground">
           {request.command.trim()}
         </pre>
-      )}
+      </CollapsibleMotion>
 
       <Dialog onOpenChange={setConfirmAlways} open={confirmAlways}>
         <DialogContent className="max-w-md">

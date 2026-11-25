@@ -6895,12 +6895,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         session_id: str,
         row_id: Optional[int] = None,
         compression_lock_holder: Optional[str] = None,
+        error_text: Optional[str] = None,
     ) -> int:
         """Soft-delete persisted ``turn_error`` display row(s) for *session_id*.
 
         Updates ``active = 0`` ONLY where ``session_id = ?`` and
         ``display_kind = 'turn_error'`` (and ``id = ?`` when ``row_id`` is
-        given). Returns the number of rows dismissed.
+        given, or the newest active row matching ``error_text`` when only
+        ``error_text`` is given). Returns the number of rows dismissed.
         """
         if not session_id:
             return 0
@@ -6914,6 +6916,21 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     "UPDATE messages SET active = 0 "
                     "WHERE id = ? AND session_id = ? AND display_kind = 'turn_error' AND active = 1",
                     (int(row_id), session_id),
+                )
+            elif error_text and error_text.strip():
+                needle = error_text.strip()
+                row = conn.execute(
+                    "SELECT id FROM messages "
+                    "WHERE session_id = ? AND display_kind = 'turn_error' AND active = 1 "
+                    "AND TRIM(content) = ? ORDER BY id DESC LIMIT 1",
+                    (session_id, needle),
+                ).fetchone()
+                if row is None:
+                    return 0
+                cursor = conn.execute(
+                    "UPDATE messages SET active = 0 "
+                    "WHERE id = ? AND session_id = ? AND display_kind = 'turn_error' AND active = 1",
+                    (int(row[0]), session_id),
                 )
             else:
                 cursor = conn.execute(

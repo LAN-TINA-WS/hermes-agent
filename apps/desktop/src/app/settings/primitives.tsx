@@ -12,11 +12,25 @@ import { PAGE_INSET_X } from '../layout-constants'
 
 // `bare` drops the page gutters + tall bottom pad for embedding in a tighter
 // surface (e.g. the boot-failure recovery card owns its own padding).
-export function SettingsContent({ children, bare = false }: { children: ReactNode; bare?: boolean }) {
+export function SettingsContent({
+  children,
+  bare = false,
+  revealKey
+}: {
+  children: ReactNode
+  bare?: boolean
+  revealKey?: string
+}) {
   return (
     <section className="min-h-0 overflow-hidden">
       <div className={cn('h-full min-h-0 overflow-y-auto', bare ? 'px-5 pb-6' : cn('pb-20', PAGE_INSET_X))}>
-        {children}
+        {revealKey ? (
+          <div className="hermes-tab-reveal" key={revealKey}>
+            {children}
+          </div>
+        ) : (
+          children
+        )}
       </div>
     </section>
   )

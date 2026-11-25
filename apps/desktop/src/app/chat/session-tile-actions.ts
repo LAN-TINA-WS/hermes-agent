@@ -15,16 +15,17 @@ import { useGatewayRequest } from '@/app/gateway/hooks/use-gateway-request'
 import type { ClientSessionState } from '@/app/types'
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { chatMessageText, textPart } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
 import { triggerHaptic } from '@/lib/haptics'
+import { clearInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { clearClarifyRequest } from '@/store/clarify'
 import type { ComposerAttachment } from '@/store/composer'
 import { resetSessionBackground } from '@/store/composer-status'
 import { notifyError } from '@/store/notifications'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
-import { $connection, $sessions, sessionMatchesStoredId } from '@/store/session'
+import { $activeSessionId, $connection, $messages, $sessions, sessionMatchesStoredId, setMessages } from '@/store/session'
 import { $sessionStates, patchSessionTile, sessionTileDelegate } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { clearSessionSubagents } from '@/store/subagents'
@@ -471,12 +472,21 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
 
   const dismissError = useCallback(
     (messageId: string) => {
-      const dismissedRowId = readMessages().find(message => message.id === messageId)?.rowId
+      const sessionId = runtimeIdRef.current
 
-      update(state => ({
-        ...state,
-        messages: state.messages.flatMap(message => {
-          if (message.id !== messageId || !message.error) {
+      const dismissedMessage =
+        readMessages().find(message => message.id === messageId) ??
+        $messages.get().find(message => message.id === messageId)
+
+      const dismissedRowId = dismissedMessage?.rowId
+      const dismissedErrorText = dismissedMessage?.error?.trim() || undefined
+
+      const clearErrorIn = (messages: ChatMessage[]): ChatMessage[] =>
+        messages.flatMap(message => {
+          const matchesTarget =
+            message.id === messageId || (dismissedRowId !== undefined && message.rowId === dismissedRowId)
+
+          if (!matchesTarget || !message.error) {
             return [message]
           }
 
@@ -486,14 +496,39 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
 
           return [{ ...message, error: undefined, pending: false }]
         })
+
+      // View first (mirrors wiring.tsx): when this tile is the active session,
+      // `update()` syncs through `flushPendingViewState`, which runs
+      // `preserveLocalAssistantErrors(next, $messages.get())` and would
+      // immediately re-graft any error still present in `$messages`.
+      const viewMessages = $messages.get()
+
+      const touchesView =
+        (Boolean(sessionId) && $activeSessionId.get() === sessionId) ||
+        viewMessages.some(
+          message =>
+            Boolean(message.error) &&
+            (message.id === messageId || (dismissedRowId !== undefined && message.rowId === dismissedRowId))
+        )
+
+      if (touchesView) {
+        setMessages(clearErrorIn(viewMessages))
+      }
+
+      update(state => ({
+        ...state,
+        messages: clearErrorIn(state.messages)
       }))
 
-      const sessionId = runtimeIdRef.current
+      // Drop any locally journaled errored tail so re-entering this session
+      // cannot resurrect the dismissed banner from localStorage.
+      clearInFlightTurnJournal(storedIdRef.current)
 
       if (sessionId) {
         void requestGateway('session.clear_error', {
           session_id: sessionId,
-          ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {})
+          ...(dismissedRowId !== undefined ? { row_id: dismissedRowId } : {}),
+          ...(dismissedErrorText ? { error_text: dismissedErrorText } : {})
         }).catch(() => undefined)
       }
     },

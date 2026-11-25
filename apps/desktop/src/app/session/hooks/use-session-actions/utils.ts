@@ -773,6 +773,12 @@ export function appendLiveSessionProjection(
   // the terminal frame may have been lost to a disconnect) — surface the
   // failure on the projected row instead of rendering the partial as healthy.
   const inflightError = projection.inflight?.error?.trim() ?? ''
+
+  const inflightErrorRowId =
+    typeof projection.inflight?.error_row_id === 'number' && Number.isFinite(projection.inflight.error_row_id)
+      ? projection.inflight.error_row_id
+      : undefined
+
   const queuedUser = projection.queued?.user?.trim() ?? ''
 
   if (
@@ -858,6 +864,7 @@ export function appendLiveSessionProjection(
       if (
         candidate.role === 'assistant' &&
         (candidate.id === liveStreamId ||
+          (inflightErrorRowId !== undefined && candidate.rowId === inflightErrorRowId) ||
           (candidate.error && normalizeRunText(candidate.error) === normalizeRunText(inflightError)))
       ) {
         alreadyHasError = true
@@ -874,7 +881,8 @@ export function appendLiveSessionProjection(
       role: 'assistant',
       parts: inflightAssistant ? [assistantTextPart(inflightAssistant)] : [],
       pending: false,
-      error: inflightError
+      error: inflightError,
+      ...(inflightErrorRowId !== undefined ? { rowId: inflightErrorRowId } : {})
     }
 
     return [
@@ -992,8 +1000,41 @@ export function appendLiveSessionProjection(
         !liveAssistantOfCurrentTurn.interim))
   )
 
+  const existingCurrentTurnErrorIndex =
+    inflightError && !inflightStreaming
+      ? baseMessages.findIndex(
+          (candidate, index) =>
+            index > effectiveLatestUserIndex &&
+            candidate.role === 'assistant' &&
+            !candidate.hidden &&
+            Boolean(candidate.error) &&
+            ((inflightErrorRowId !== undefined && candidate.rowId === inflightErrorRowId) ||
+              normalizeRunText(candidate.error ?? '') === normalizeRunText(inflightError))
+        )
+      : -1
+
   if (inflightAssistant || inflightStreaming || inflightError || (inflightUser && queuedUser)) {
-    if (turnAlreadyStructured && !inflightError) {
+    if (existingCurrentTurnErrorIndex >= 0) {
+      // The authoritative transcript already holds this turn's persisted
+      // `turn_error` row (or matching local error banner). Never push a second
+      // `assistant-stream-*` copy beneath it — only backfill `rowId` / missing
+      // partial text in place if absent.
+      const existing = baseMessages[existingCurrentTurnErrorIndex]
+      const needsRowId = inflightErrorRowId !== undefined && existing.rowId === undefined
+      const needsPartial = Boolean(inflightAssistant.trim()) && existing.parts.length === 0
+
+      if (needsRowId || needsPartial) {
+        baseMessages = baseMessages.map((message, index) =>
+          index === existingCurrentTurnErrorIndex
+            ? {
+                ...message,
+                ...(needsRowId ? { rowId: inflightErrorRowId } : {}),
+                ...(needsPartial ? { parts: [assistantTextPart(inflightAssistant)] } : {})
+              }
+            : message
+        )
+      }
+    } else if (turnAlreadyStructured && !inflightError) {
       // Structure is authoritative; skip the text-only dump row.
     } else if (canUpdateLiveAssistantInPlace && liveAssistantOfCurrentTurn) {
       // Update existing live stream row in place instead of pushing a second
@@ -1021,7 +1062,10 @@ export function appendLiveSessionProjection(
                 ? [assistantTextPart(inflightAssistant)]
                 : [],
           pending: inflightStreaming,
-          ...(inflightError ? { error: inflightError } : {})
+          ...(inflightError ? { error: inflightError } : {}),
+          ...(inflightError && inflightErrorRowId !== undefined && message.rowId === undefined
+            ? { rowId: inflightErrorRowId }
+            : {})
         }
       })
     } else {
@@ -1037,7 +1081,8 @@ export function appendLiveSessionProjection(
         role: 'assistant',
         parts: inflightAssistant ? [assistantTextPart(inflightAssistant)] : [],
         pending: inflightStreaming,
-        ...(inflightError ? { error: inflightError } : {})
+        ...(inflightError ? { error: inflightError } : {}),
+        ...(inflightError && inflightErrorRowId !== undefined ? { rowId: inflightErrorRowId } : {})
       })
     }
   }
