@@ -75,8 +75,56 @@ def _is_vertex_host(host: str) -> bool:
     )
 
 
-def is_native_gemini_base_url(base_url: str) -> bool:
-    """Return True when the endpoint speaks Gemini's native REST API."""
+_CUSTOM_NATIVE_GEMINI_LOCK = threading.RLock()
+_CUSTOM_NATIVE_GEMINI_CACHE: Tuple[
+    Optional[str],
+    Optional[int],
+    Optional[int],
+    frozenset,
+    Dict[str, frozenset],
+] = (
+    None,
+    None,
+    None,
+    frozenset(),
+    {},
+)
+
+
+def _normalize_gemini_base_url(base_url: str) -> str:
+    """Normalize a base URL for Gemini native matching while preserving path case.
+
+    Lowercases only the scheme and network location (host/port) and strips any
+    trailing slash on the path so case-sensitive relay paths (e.g. ``/v1Beta``
+    or custom prefixes) are never mangled.
+    """
+    raw = str(base_url or "").strip()
+    if not raw:
+        return ""
+    from urllib.parse import urlsplit, urlunsplit
+
+    parsed = urlsplit(raw)
+    if parsed.scheme and parsed.netloc:
+        return urlunsplit((
+            parsed.scheme.lower(),
+            parsed.netloc.lower(),
+            parsed.path.rstrip("/"),
+            parsed.query,
+            parsed.fragment,
+        ))
+    return raw.rstrip("/")
+
+
+def _normalize_gemini_provider_slug(provider: str) -> str:
+    """Normalize a provider identifier for provider-scoped ``gemini_native`` lookup."""
+    slug = str(provider or "").strip().lower()
+    if slug.startswith("custom:"):
+        slug = slug.split(":", 1)[1].strip()
+    return slug.replace("_", "-")
+
+
+def _is_official_google_gemini_base_url(base_url: str) -> bool:
+    """Return True only for official Google AI Studio or Vertex AI Gemini REST endpoints."""
     normalized = str(base_url or "").strip().rstrip("/").lower()
     if not normalized:
         return False
@@ -91,6 +139,126 @@ def is_native_gemini_base_url(base_url: str) -> bool:
         and "/locations/" in parsed.path
         and parsed.path.endswith("/publishers/google")
     )
+
+
+def _custom_native_gemini_registry() -> Tuple[frozenset, Dict[str, frozenset]]:
+    """Return ``(urls, provider_slug_to_urls)`` for custom providers declaring ``gemini_native: true``."""
+    global _CUSTOM_NATIVE_GEMINI_CACHE
+    try:
+        from hermes_constants import get_hermes_home
+        cfg_path = Path(get_hermes_home()) / "config.yaml"
+        path_str = str(cfg_path)
+        st = cfg_path.stat()
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+    except OSError:
+        return frozenset(), {}
+    except Exception:
+        return frozenset(), {}
+
+    with _CUSTOM_NATIVE_GEMINI_LOCK:
+        cached_path, cached_mtime, cached_size, cached_urls, cached_providers = (
+            _CUSTOM_NATIVE_GEMINI_CACHE
+        )
+        if cached_path == path_str and cached_mtime == mtime_ns and cached_size == size:
+            return cached_urls, cached_providers
+
+        urls: Set[str] = set()
+        non_native_urls: Set[str] = set()
+        provider_urls_mut: Dict[str, Set[str]] = {}
+        try:
+            import yaml
+            data = yaml.safe_load(cfg_path.read_text(encoding="utf-8", errors="replace")) or {}
+            if isinstance(data, dict):
+                entries: List[Tuple[List[str], Dict[str, Any]]] = []
+                providers_cfg = data.get("providers")
+                if isinstance(providers_cfg, dict):
+                    for key, entry in providers_cfg.items():
+                        if isinstance(entry, dict):
+                            slugs = [str(key or "")]
+                            if entry.get("name"):
+                                slugs.append(str(entry["name"]))
+                            if entry.get("provider_key"):
+                                slugs.append(str(entry["provider_key"]))
+                            entries.append((slugs, entry))
+                custom_list = data.get("custom_providers")
+                if isinstance(custom_list, list):
+                    for entry in custom_list:
+                        if isinstance(entry, dict):
+                            slugs = []
+                            if entry.get("provider_key"):
+                                slugs.append(str(entry["provider_key"]))
+                            if entry.get("name"):
+                                slugs.append(str(entry["name"]))
+                            entries.append((slugs, entry))
+                for raw_slugs, entry in entries:
+                    if entry.get("enabled") is False:
+                        continue
+                    is_native_entry = entry.get("gemini_native") is True
+                    for url_key in ("base_url", "url", "api"):
+                        raw_url = entry.get(url_key)
+                        if isinstance(raw_url, str) and raw_url.strip():
+                            norm = _normalize_gemini_base_url(raw_url)
+                            if norm and not norm.lower().endswith("/openai"):
+                                if is_native_entry:
+                                    urls.add(norm)
+                                    for raw_slug in raw_slugs:
+                                        slug = _normalize_gemini_provider_slug(raw_slug)
+                                        if slug:
+                                            provider_urls_mut.setdefault(slug, set()).add(norm)
+                                else:
+                                    non_native_urls.add(norm)
+                            break
+        except Exception:
+            urls = set()
+            non_native_urls = set()
+            provider_urls_mut = {}
+
+        # Only unambiguous URLs (not also configured by a non-native custom
+        # provider) qualify for bare "custom" / empty-provider URL fallback.
+        result_urls = frozenset(urls - non_native_urls)
+        result_providers = {k: frozenset(v) for k, v in provider_urls_mut.items()}
+        _CUSTOM_NATIVE_GEMINI_CACHE = (
+            path_str,
+            mtime_ns,
+            size,
+            result_urls,
+            result_providers,
+        )
+        return result_urls, result_providers
+
+
+def _custom_native_gemini_base_urls() -> frozenset:
+    """Return normalized base URLs of custom providers explicitly declaring ``gemini_native: true``."""
+    urls, _ = _custom_native_gemini_registry()
+    return urls
+
+
+def is_native_gemini_base_url(base_url: str, provider: str = "") -> bool:
+    """Return True when the endpoint speaks Gemini's native REST API.
+
+    Official Google AI Studio and Vertex AI endpoints always take the fast path
+    unchanged. Third-party custom providers only opt in when their config block
+    explicitly declares ``gemini_native: true``. When ``provider`` is given and
+    is not bare ``"custom"``, matching is scoped strictly to that provider's
+    configured URL so two custom providers sharing one relay URL never collide.
+    """
+    normalized = _normalize_gemini_base_url(base_url)
+    if not normalized:
+        return False
+    if _is_official_google_gemini_base_url(base_url):
+        return True
+    if normalized.lower().endswith("/openai"):
+        return False
+    urls, provider_urls = _custom_native_gemini_registry()
+    prov_raw = str(provider or "").strip().lower()
+    if prov_raw and prov_raw != "custom":
+        slug = _normalize_gemini_provider_slug(prov_raw)
+        if not slug:
+            return False
+        matched_urls = provider_urls.get(slug)
+        return bool(matched_urls and normalized in matched_urls)
+    return normalized in urls
 
 
 def probe_gemini_tier(
@@ -511,10 +679,12 @@ def _save_rejected_sigs_locked(cache_path: Optional[Path]) -> None:
 
 def clear_rejected_thought_signatures_cache() -> None:
     """Clear in-memory rejected signature caches (primarily for unit tests)."""
-    global _REJECTED_SIGS_LOADED_PATH
+    global _REJECTED_SIGS_LOADED_PATH, _CUSTOM_NATIVE_GEMINI_CACHE
     with _REJECTED_SIGS_LOCK:
         _SESSION_REJECTED_SIGS.clear()
         _REJECTED_SIGS_LOADED_PATH = None
+    with _CUSTOM_NATIVE_GEMINI_LOCK:
+        _CUSTOM_NATIVE_GEMINI_CACHE = (None, None, None, frozenset(), {})
     _GZIP_DISABLED_HOSTS.clear()
 
 
@@ -1185,15 +1355,30 @@ def _format_gemini_finish_refusal(reason_raw: str, finish_message: str = "") -> 
     return f"Gemini blocked generation (reason={reason or 'content_filter'})."
 
 
-def _build_usage_namespace(usage_meta: Any) -> SimpleNamespace:
-    meta = usage_meta if isinstance(usage_meta, dict) else {}
+_GEMINI_USAGE_COUNT_KEYS = (
+    "promptTokenCount",
+    "candidatesTokenCount",
+    "thoughtsTokenCount",
+    "totalTokenCount",
+    "cachedContentTokenCount",
+)
+
+
+def _build_usage_namespace(usage_meta: Any) -> Optional[SimpleNamespace]:
+    if not isinstance(usage_meta, dict) or not usage_meta:
+        return None
+    if not any(
+        k in usage_meta and usage_meta.get(k) is not None
+        for k in _GEMINI_USAGE_COUNT_KEYS
+    ):
+        return None
     return SimpleNamespace(
-        prompt_tokens=int(meta.get("promptTokenCount") or 0),
-        completion_tokens=int(meta.get("candidatesTokenCount") or 0) + int(meta.get("thoughtsTokenCount") or 0),
-        completion_tokens_details=SimpleNamespace(reasoning_tokens=int(meta.get("thoughtsTokenCount") or 0)),
-        total_tokens=int(meta.get("totalTokenCount") or 0),
+        prompt_tokens=int(usage_meta.get("promptTokenCount") or 0),
+        completion_tokens=int(usage_meta.get("candidatesTokenCount") or 0) + int(usage_meta.get("thoughtsTokenCount") or 0),
+        completion_tokens_details=SimpleNamespace(reasoning_tokens=int(usage_meta.get("thoughtsTokenCount") or 0)),
+        total_tokens=int(usage_meta.get("totalTokenCount") or 0),
         prompt_tokens_details=SimpleNamespace(
-            cached_tokens=int(meta.get("cachedContentTokenCount") or 0),
+            cached_tokens=int(usage_meta.get("cachedContentTokenCount") or 0),
         ),
     )
 
@@ -1466,10 +1651,11 @@ def translate_stream_event(
             else ""
         )
         if not block_reason:
-            if isinstance(usage_meta, dict) and usage_meta:
+            usage_ns = _build_usage_namespace(usage_meta)
+            if usage_ns is not None:
                 usage_chunk = _make_stream_chunk(model=model)
                 usage_chunk.choices = []
-                usage_chunk.usage = _build_usage_namespace(usage_meta)
+                usage_chunk.usage = usage_ns
                 return [usage_chunk]
             return []
         refusal_text = _format_gemini_finish_refusal(
@@ -1482,8 +1668,9 @@ def translate_stream_event(
             finish_reason="content_filter",
             refusal=refusal_text,
         )
-        if usage_meta:
-            blocked_chunk.usage = _build_usage_namespace(usage_meta)
+        usage_ns = _build_usage_namespace(usage_meta)
+        if usage_ns is not None:
+            blocked_chunk.usage = usage_ns
         return [blocked_chunk]
     cand = candidates[0] if isinstance(candidates[0], dict) else {}
     parts = ((cand.get("content") or {}).get("parts") or []) if isinstance(cand, dict) else []
@@ -1625,17 +1812,20 @@ def translate_stream_event(
         # Attach usage from this event's usageMetadata so the streaming
         # loop in run_agent.py can record token counts (mirrors the
         # non-streaming path in translate_gemini_response).
-        if usage_meta:
-            finish_chunk.usage = _build_usage_namespace(usage_meta)
+        usage_ns = _build_usage_namespace(usage_meta)
+        if usage_ns is not None:
+            finish_chunk.usage = usage_ns
         chunks.append(finish_chunk)
     elif isinstance(usage_meta, dict) and usage_meta:
-        if chunks:
-            chunks[-1].usage = _build_usage_namespace(usage_meta)
-        else:
-            usage_chunk = _make_stream_chunk(model=model)
-            usage_chunk.choices = []
-            usage_chunk.usage = _build_usage_namespace(usage_meta)
-            chunks.append(usage_chunk)
+        usage_ns = _build_usage_namespace(usage_meta)
+        if usage_ns is not None:
+            if chunks:
+                chunks[-1].usage = usage_ns
+            else:
+                usage_chunk = _make_stream_chunk(model=model)
+                usage_chunk.choices = []
+                usage_chunk.usage = usage_ns
+                chunks.append(usage_chunk)
     return chunks
 
 
@@ -1969,7 +2159,7 @@ class GeminiNativeClient:
             and not self._disable_gzip
             and host not in _GZIP_DISABLED_HOSTS
             and gzip_enabled
-            and is_native_gemini_base_url(self.base_url)
+            and _is_official_google_gemini_base_url(self.base_url)
             and (force_gzip_for_test or (len(raw_bytes) >= _GZIP_MIN_BYTES and not is_mock))
         )
         if can_gzip:

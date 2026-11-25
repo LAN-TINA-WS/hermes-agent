@@ -570,29 +570,61 @@ def _image_to_base64_data_url(image_path: Path, mime_type: Optional[str] = None)
 # provider accepts the image and we reject outright.
 _MAX_BASE64_BYTES = 20 * 1024 * 1024
 
-# Proactive embed cap (4 MB).  This is the size we resize an image DOWN to
-# before embedding it into conversation history, regardless of the 20 MB hard
-# ceiling.  Anthropic's per-image base64 limit is 5 MB; once an oversized image
-# is baked into history (e.g. a vision tool-result), it is re-sent on every
-# subsequent turn and permanently wedges the session with a 400 that retries
-# can't clear (the bad bytes are immutable history).  Capping at embed time —
-# with headroom under 5 MB — is the only durable fix.  Matches the post-failure
-# shrink target in agent.conversation_compression so behaviour is consistent
-# whether we resize proactively or reactively.
-_EMBED_TARGET_BYTES = 4 * 1024 * 1024
+def _env_positive_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw:
+        try:
+            val = int(raw.strip())
+            if val > 0:
+                return val
+        except (TypeError, ValueError):
+            pass
+    return default
 
-# Proactive embed dimension cap (px, longest side).  Anthropic enforces an
-# 8000px per-side ceiling INDEPENDENTLY of the 5 MB byte cap — a tall full-page
-# screenshot can be well under 5 MB yet far over 8000px (e.g. 1200×12000 at
-# 0.06 MB), so the byte-only embed check above lets it slip into immutable
-# history un-resized and the session bricks on a non-retryable 400.  We cap at
-# 7900 (headroom under 8000) so the proactive resize shrinks tall small-byte
-# images before they are embedded.
-_EMBED_MAX_DIMENSION = 7900
+
+# Proactive embed cap (1.2 MB base64, ~900 KB binary).  This is the size we
+# resize an image DOWN to before embedding it into conversation history,
+# regardless of the 20 MB hard ceiling.  Capping at embed time keeps
+# multi-screenshot turns well under OpenRouter / Gemini 20 MB total payload
+# ceilings and Anthropic's 5 MB per-image ceiling without wedging immutable
+# conversation history.
+_EMBED_TARGET_BYTES = _env_positive_int("HERMES_VISION_EMBED_TARGET_BYTES", 1_200_000)
+
+# Proactive embed dimension cap (px, longest side).  2048 px preserves crisp
+# UI/text legibility while cutting HiDPI 4K/5K screenshot payloads dramatically
+# and staying well under Anthropic's 8000 px per-side ceiling.
+_EMBED_MAX_DIMENSION = _env_positive_int("HERMES_VISION_EMBED_MAX_DIMENSION", 2048)
+
+# Opaque PNGs larger than this binary threshold (400 KB) are proactively
+# re-encoded to JPEG q=85 (optimize=True) so 8-10 HiDPI PNG screenshots drop
+# from ~25 MB to ~1.5-2.5 MB while keeping full visual clarity.
+_OPAQUE_PNG_REENCODE_THRESHOLD_BYTES = _env_positive_int(
+    "HERMES_VISION_OPAQUE_PNG_BYTES", 400_000
+)
 
 # Target size when auto-resizing on API failure (5 MB).  After a provider
 # rejects an image, we downscale to this target and retry once.
 _RESIZE_TARGET_BYTES = 5 * 1024 * 1024
+
+
+def _image_has_transparency(img: Any) -> bool:
+    """Return True only when ``img`` actually contains non-opaque pixels (alpha < 255)."""
+    try:
+        mode = getattr(img, "mode", "") or ""
+        if mode in ("RGBA", "LA", "PA"):
+            alpha = img.getchannel("A")
+            lo, _ = alpha.getextrema()
+            return int(lo) < 255
+        if "transparency" in getattr(img, "info", {}):
+            rgba = img.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            lo, _ = alpha.getextrema()
+            return int(lo) < 255
+        if mode == "RGBa":
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _is_image_size_error(error: Exception) -> bool:
@@ -645,19 +677,31 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
     file_size = image_path.stat().st_size
     estimated_b64 = (file_size * 4) // 3 + 100  # ~header overhead
     needs_resize_for_bytes = estimated_b64 > max_base64_bytes
+    mime = mime_type or _determine_mime_type(image_path)
 
-    # Check pixel dimensions even if bytes are fine.
+    # Check pixel dimensions and opaque-PNG compression opportunity even if
+    # bytes are currently under max_base64_bytes.
     needs_resize_for_dims = False
-    if max_dimension is not None:
+    needs_reencode_opaque_png = False
+    _check_large_png = (
+        mime == "image/png" and file_size > _OPAQUE_PNG_REENCODE_THRESHOLD_BYTES
+    )
+    if max_dimension is not None or _check_large_png:
         try:
             from PIL import Image as _PILQuick
             with _PILQuick.open(image_path) as _quick_img:
-                if max(_quick_img.size) > max_dimension:
+                if max_dimension is not None and max(_quick_img.size) > max_dimension:
                     needs_resize_for_dims = True
+                if _check_large_png and not _image_has_transparency(_quick_img):
+                    needs_reencode_opaque_png = True
         except Exception:
             pass  # can't check; Pillow path below will handle or skip
 
-    if not needs_resize_for_bytes and not needs_resize_for_dims:
+    if (
+        not needs_resize_for_bytes
+        and not needs_resize_for_dims
+        and not needs_reencode_opaque_png
+    ):
         # Small enough — just encode directly.
         data_url = _image_to_base64_data_url(image_path, mime_type=mime_type)
         if len(data_url) <= max_base64_bytes:
@@ -693,11 +737,6 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
                 file_size / (1024 * 1024), estimated_b64 / (1024 * 1024),
                 max_base64_bytes / (1024 * 1024), max_dimension)
 
-    mime = mime_type or _determine_mime_type(image_path)
-    # Choose output format: JPEG for photos (smaller), PNG for transparency
-    pil_format = "PNG" if mime == "image/png" else "JPEG"
-    out_mime = "image/png" if pil_format == "PNG" else "image/jpeg"
-
     try:
         src_img = Image.open(image_path)
     except Exception as exc:
@@ -708,15 +747,44 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
 
     with src_img:
         img = src_img
-        # Convert RGBA to RGB for JPEG output
-        if pil_format == "JPEG" and img.mode in {"RGBA", "P"}:
-            img = img.convert("RGB")
+        has_alpha = _image_has_transparency(img)
+        # Preserve PNG only when genuine transparency exists; opaque screenshots
+        # and photos re-encode to JPEG (typically 5-10x smaller at q=85).
+        pil_format = "PNG" if (mime == "image/png" and has_alpha) else "JPEG"
+        out_mime = "image/png" if pil_format == "PNG" else "image/jpeg"
 
-        # Strategy: halve dimensions until both base64 fits AND pixel dimensions
-        # are within limits, up to 4 rounds.
-        # For JPEG, also try reducing quality at each size step.
-        # For PNG, quality is irrelevant — only dimension reduction helps.
-        quality_steps = (85, 70, 50) if pil_format == "JPEG" else (None,)
+        if pil_format == "JPEG" and img.mode != "RGB":
+            img = img.convert("RGB")
+        elif pil_format == "PNG" and img.mode not in {"RGB", "RGBA", "L", "LA", "P"}:
+            img = img.convert("RGBA")
+
+        # Cap long edge to max_dimension upfront BEFORE attempt 0 encode so we
+        # never waste CPU encoding an oversized canvas.
+        did_initial_downscale = False
+        if max_dimension is not None and max(img.width, img.height) > max_dimension:
+            cap_scale = max_dimension / float(max(img.width, img.height))
+            cap_w = max(1, int(round(img.width * cap_scale)))
+            cap_h = max(1, int(round(img.height * cap_scale)))
+            img = img.resize((cap_w, cap_h), Image.LANCZOS)
+            did_initial_downscale = True
+            logger.info("Pre-capped image to %dx%d (max_dimension=%d)", cap_w, cap_h, max_dimension)
+
+        # Skip wasted 100%-scale re-encode when the source is already the same
+        # format, was not downscaled upfront, and is far over the byte budget.
+        skip_attempt_zero = (
+            not did_initial_downscale
+            and out_mime == mime
+            and needs_resize_for_bytes
+            and (
+                (pil_format == "PNG" and estimated_b64 > int(max_base64_bytes * 1.15))
+                or (pil_format == "JPEG" and estimated_b64 > int(max_base64_bytes * 3.0))
+            )
+        )
+
+        # Strategy: try JPEG quality stepping (85 -> 75 -> 65 -> 55, optimize=True)
+        # or PNG optimize=True, then halve dimensions up to 4 rounds until both
+        # base64 size and pixel dimensions fit.
+        quality_steps = (85, 75, 65, 55) if pil_format == "JPEG" else (None,)
         prev_dims = (img.width, img.height)
         candidate = None  # will be set on first loop iteration
 
@@ -727,6 +795,8 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
             return max(w, h) <= max_dimension
 
         for attempt in range(5):
+            if attempt == 0 and skip_attempt_zero:
+                continue
             if attempt > 0:
                 # Proportional scaling: halve the longer side and scale the
                 # shorter side to preserve aspect ratio (min dimension 64).
@@ -750,15 +820,26 @@ def _resize_image_for_vision(image_path: Path, mime_type: Optional[str] = None,
 
             for q in quality_steps:
                 buf = _io.BytesIO()
-                save_kwargs = {"format": pil_format}
+                save_kwargs: Dict[str, Any] = {"format": pil_format, "optimize": True}
                 if q is not None:
                     save_kwargs["quality"] = q
                 img.save(buf, **save_kwargs)
                 encoded = base64.b64encode(buf.getvalue()).decode("ascii")
                 candidate = f"data:{out_mime};base64,{encoded}"
                 if len(candidate) <= max_base64_bytes and _dims_ok(img.width, img.height):
-                    logger.info("Auto-resized image fits: %.1f MB (quality=%s, %dx%d)",
-                                len(candidate) / (1024 * 1024), q,
+                    # If we only entered to compress an opaque PNG that already
+                    # fit byte/dim limits, keep the original if JPEG wasn't smaller.
+                    if (
+                        needs_reencode_opaque_png
+                        and not needs_resize_for_bytes
+                        and not needs_resize_for_dims
+                        and len(candidate) >= estimated_b64
+                    ):
+                        raw_url = _image_to_base64_data_url(image_path, mime_type=mime_type)
+                        if len(raw_url) <= len(candidate):
+                            return raw_url
+                    logger.info("Auto-resized image fits: %.1f MB (format=%s, quality=%s, %dx%d)",
+                                len(candidate) / (1024 * 1024), pil_format, q,
                                 img.width, img.height)
                     return candidate
 
@@ -1030,43 +1111,57 @@ async def _vision_analyze_native(
             should_cleanup = True
             image_size_bytes = temp_image_path.stat().st_size
 
-        image_data_url = await _run_encode_on_cpu_executor(
-            _image_to_base64_data_url,
-            temp_image_path, mime_type=detected_mime_type,
+        # Proactive embed cap: check binary file size, pixel dimensions, and
+        # opaque-PNG re-encoding threshold BEFORE base64-encoding giant raw
+        # files into memory. This image gets baked into conversation history
+        # and re-sent on every subsequent turn, so sizing down proactively to
+        # _EMBED_TARGET_BYTES (1.2 MB) / _EMBED_MAX_DIMENSION (2048px) and
+        # converting opaque PNGs > 400 KB to JPEG q=85 prevents multi-image
+        # turns from hitting OpenRouter/Gemini 20 MB HTTP 413 or Anthropic 5 MB
+        # per-image 400 limits.
+        _stat_size = temp_image_path.stat().st_size
+        _estimated_b64 = (_stat_size * 4) // 3 + 100
+        _over_bytes = _estimated_b64 > _EMBED_TARGET_BYTES
+        _large_png = (
+            detected_mime_type == "image/png"
+            and _stat_size > _OPAQUE_PNG_REENCODE_THRESHOLD_BYTES
         )
-
-        # Proactive embed cap: this image gets baked into conversation
-        # history and re-sent on every subsequent turn.  Anthropic rejects
-        # any single base64 image over 5 MB OR over 8000px per side with a
-        # 400, and because history is immutable, an oversized embed
-        # permanently wedges the session — retries can't clear bytes (or
-        # pixels) that are already in the request.  Resize DOWN to the embed
-        # target (4 MB / 7900px, headroom under both ceilings) whenever the
-        # payload exceeds either limit, not just at the 20 MB hard ceiling.
-        _over_bytes = len(image_data_url) > _EMBED_TARGET_BYTES
         _over_dims = await _run_encode_on_cpu_executor(
             _image_exceeds_dimension, temp_image_path, _EMBED_MAX_DIMENSION,
         )
-        if _over_bytes or _over_dims:
+        if _over_bytes or _over_dims or _large_png:
             image_data_url = await _run_encode_on_cpu_executor(
                 _resize_image_for_vision,
                 temp_image_path, mime_type=detected_mime_type,
                 max_base64_bytes=_EMBED_TARGET_BYTES,
                 max_dimension=_EMBED_MAX_DIMENSION,
             )
-            # If even resizing can't get under the absolute hard ceiling,
-            # there's nothing more we can do — reject rather than embed a
-            # session-wedging payload.
-            if len(image_data_url) > _MAX_BASE64_BYTES:
-                return tool_error(
-                    f"Image too large for vision API: base64 payload is "
-                    f"{len(image_data_url) / (1024 * 1024):.1f} MB "
-                    f"(limit {_MAX_BASE64_BYTES / (1024 * 1024):.0f} MB) "
-                    f"even after resizing. Install Pillow "
-                    f"(`pip install Pillow`) for better auto-resize, "
-                    f"or compress the image manually.",
-                    success=False,
+        else:
+            image_data_url = await _run_encode_on_cpu_executor(
+                _image_to_base64_data_url,
+                temp_image_path, mime_type=detected_mime_type,
+            )
+            if len(image_data_url) > _EMBED_TARGET_BYTES:
+                image_data_url = await _run_encode_on_cpu_executor(
+                    _resize_image_for_vision,
+                    temp_image_path, mime_type=detected_mime_type,
+                    max_base64_bytes=_EMBED_TARGET_BYTES,
+                    max_dimension=_EMBED_MAX_DIMENSION,
                 )
+
+        # If even resizing can't get under the absolute hard ceiling,
+        # there's nothing more we can do — reject rather than embed a
+        # session-wedging payload.
+        if len(image_data_url) > _MAX_BASE64_BYTES:
+            return tool_error(
+                f"Image too large for vision API: base64 payload is "
+                f"{len(image_data_url) / (1024 * 1024):.1f} MB "
+                f"(limit {_MAX_BASE64_BYTES / (1024 * 1024):.0f} MB) "
+                f"even after resizing. Install Pillow "
+                f"(`pip install Pillow`) for better auto-resize, "
+                f"or compress the image manually.",
+                success=False,
+            )
 
         return _build_native_vision_tool_result(
             image_url=image_url,

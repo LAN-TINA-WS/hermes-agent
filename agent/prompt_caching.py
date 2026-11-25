@@ -32,6 +32,49 @@ class PromptCachePlan:
         return _count_cache_markers(self.messages, self.tools)
 
 
+_NATIVE_ANTHROPIC_CACHEABLE_PART_TYPES = frozenset({
+    "text",
+    "tool_use",
+    "tool_result",
+    "image",
+    "document",
+})
+
+
+def _is_eligible_cache_part(part: Any, *, native_anthropic: bool) -> bool:
+    """Return True if a single content part can legally carry ``cache_control``.
+
+    OpenAI-compatible media parts (``image_url``, ``video_url``, ``audio_url``,
+    ``input_audio``, ``input_image``) must NEVER receive ``cache_control`` —
+    providers either reject them with HTTP 400 or silently drop the breakpoint.
+    On ``native_anthropic=False`` (OpenRouter / OpenAI-wire proxies), only
+    non-empty ``type == "text"`` parts may carry markers. On
+    ``native_anthropic=True``, Anthropic's native cacheable block types
+    (``text``, ``tool_use``, ``tool_result``, ``image``, ``document``) are
+    accepted (with ``text`` still requiring non-empty text).
+    """
+    if not isinstance(part, dict):
+        return False
+    ptype = part.get("type")
+    if native_anthropic:
+        if ptype not in _NATIVE_ANTHROPIC_CACHEABLE_PART_TYPES:
+            return False
+        if ptype == "text":
+            return bool(part.get("text"))
+        return True
+    return ptype == "text" and bool(part.get("text"))
+
+
+def _find_cacheable_part(content: list, *, native_anthropic: bool) -> dict | None:
+    """Walk ``content`` backwards and return the last eligible cacheable part."""
+    if not content or not isinstance(content[-1], dict):
+        return None
+    for part in reversed(content):
+        if _is_eligible_cache_part(part, native_anthropic=native_anthropic):
+            return part
+    return None
+
+
 def _apply_cache_marker(msg: dict, cache_marker: dict, native_anthropic: bool = False) -> None:
     """Add cache_control to a single message, handling all format variations."""
     role = msg.get("role", "")
@@ -64,39 +107,48 @@ def _apply_cache_marker(msg: dict, cache_marker: dict, native_anthropic: bool = 
         return
 
     if isinstance(content, list) and content:
-        last = content[-1]
-        if isinstance(last, dict):
-            last["cache_control"] = cache_marker
+        target = _find_cacheable_part(content, native_anthropic=native_anthropic)
+        if target is not None:
+            target["cache_control"] = cache_marker
 
 
 def _can_carry_marker(msg: dict, native_anthropic: bool) -> bool:
     """True if a marker on this message is actually honored by the provider.
 
-    On the native Anthropic layout every message works (top-level markers are
-    relocated by the adapter). On the envelope layout (OpenRouter et al.) only
-    markers inside content parts are honored: empty-content messages (e.g.
-    assistant turns that are pure tool_calls) and empty tool messages would
-    receive a top-level marker the provider ignores — wasting one of the four
-    breakpoints. Skip those so the breakpoints land on messages that count.
+    On the native Anthropic layout, ``role="tool"`` and string/empty messages
+    work via top-level or text markers, while list content requires at least
+    one eligible Anthropic block (never OpenAI-compat ``image_url``/``video_url``/
+    ``audio_url``/``input_audio``). On the envelope layout (OpenRouter et al.)
+    only markers inside non-empty ``type == "text"`` content parts are honored:
+    empty-content messages and media-only list messages would waste one of the
+    four breakpoints (or 400 on media parts), so skip them.
     """
-    if native_anthropic:
-        return True
+    role = msg.get("role", "")
     content = msg.get("content")
+    if native_anthropic:
+        if role == "tool":
+            return True
+        if isinstance(content, list):
+            return _find_cacheable_part(content, native_anthropic=True) is not None
+        return True
     if content is None or content == "":
         return False
     if isinstance(content, list):
-        # _apply_cache_marker only marks the LAST content part, so the carrier
-        # predicate must agree: a list whose last element isn't a dict cannot
-        # actually receive a marker and would waste a breakpoint. Mirror the
-        # `content` truthiness + last-element-dict check in _apply_cache_marker.
-        return bool(content) and isinstance(content[-1], dict)
+        return _find_cacheable_part(content, native_anthropic=False) is not None
     return isinstance(content, str)
 
 
-def _build_marker(ttl: str) -> Dict[str, str]:
-    """Build a cache_control marker dict for the given TTL ('5m' or '1h')."""
+def _build_marker(ttl: str, *, model: str | None = None) -> Dict[str, str]:
+    """Build a cache_control marker dict for the given TTL ('5m' or '1h').
+
+    Only Claude models support the ``1h`` TTL tier. When ``model`` is supplied
+    and is not a Claude model, ``1h`` is clamped to ``5m`` (bare ``ephemeral``).
+    """
+    effective_ttl = ttl
+    if effective_ttl == "1h" and model and "claude" not in str(model).lower():
+        effective_ttl = "5m"
     marker: Dict[str, str] = {"type": "ephemeral"}
-    if ttl == "1h":
+    if effective_ttl == "1h":
         marker["ttl"] = "1h"
     return marker
 
@@ -296,6 +348,61 @@ def _completed_transaction_endpoint_indexes(
     return endpoints
 
 
+def _strip_cache_control_cow(
+    api_messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Copy-on-write variant of :func:`strip_anthropic_cache_control`.
+
+    Returns a shallow-copied message list where ONLY messages carrying
+    existing ``cache_control`` markers or decoration-produced text lists are
+    copied and normalized; unmarked messages (including multi-MB base64 media
+    payloads) are kept as shared references without ``copy.deepcopy``.
+    """
+    messages = list(api_messages or [])
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        has_top_marker = "cache_control" in msg
+        content = msg.get("content")
+        is_list = isinstance(content, list)
+        has_part_marker = is_list and any(
+            isinstance(part, dict) and "cache_control" in part for part in content
+        )
+        cleaned_content = content
+        if has_part_marker:
+            cleaned_content = [
+                {k: v for k, v in part.items() if k != "cache_control"}
+                if isinstance(part, dict) and "cache_control" in part
+                else part
+                for part in content
+            ]
+        decoration_shape = bool(
+            is_list
+            and cleaned_content
+            and all(
+                isinstance(part, dict)
+                and part.get("type", "text") == "text"
+                and isinstance(part.get("text"), str)
+                and set(part.keys()) <= {"type", "text"}
+                for part in cleaned_content
+            )
+            and (
+                len(cleaned_content) == 1
+                or (msg.get("role") == "system" and len(cleaned_content) == 2)
+            )
+        )
+        if not has_top_marker and not has_part_marker and not decoration_shape:
+            continue
+        copied = dict(msg)
+        copied.pop("cache_control", None)
+        if decoration_shape:
+            copied["content"] = "".join(part["text"] for part in cleaned_content)
+        elif has_part_marker:
+            copied["content"] = cleaned_content
+        messages[idx] = copied
+    return messages
+
+
 def build_prompt_cache_plan(
     api_messages: List[Dict[str, Any]],
     tools: List[Dict[str, Any]] | None,
@@ -304,10 +411,10 @@ def build_prompt_cache_plan(
     native_anthropic: bool = False,
     static_system_prefix: str | None = None,
     direct_native_tool_cache: bool = False,
+    model: str | None = None,
 ) -> PromptCachePlan:
     """Build isolated cache sections for one resolved request destination."""
-    messages = copy.deepcopy(api_messages or [])
-    strip_anthropic_cache_control(messages)
+    messages = _strip_cache_control_cow(api_messages or [])
     planned_tools = strip_anthropic_tool_cache_control(tools)
 
     if not direct_native_tool_cache or not planned_tools:
@@ -316,10 +423,11 @@ def build_prompt_cache_plan(
             cache_ttl=cache_ttl,
             native_anthropic=native_anthropic,
             static_system_prefix=static_system_prefix,
+            model=model,
         )
         return PromptCachePlan(messages=planned_messages, tools=planned_tools)
 
-    marker = _build_marker(cache_ttl)
+    marker = _build_marker(cache_ttl, model=model)
     if (
         messages
         and isinstance(messages[0], dict)
@@ -327,19 +435,24 @@ def build_prompt_cache_plan(
     ):
         # Tool-cache layout: only the static prefix carries a system-side
         # marker; the volatile suffix's budget is spent on the tools array.
+        # Fall back to marking the whole system message when static_system_prefix
+        # is absent or mismatched so direct native Anthropic never emits 0
+        # system cache markers.
+        messages[0] = copy.deepcopy(messages[0])
         _apply_system_cache_markers(
             messages[0],
             marker,
             static_system_prefix,
             native_anthropic=True,
             mark_suffix=False,
-            fallback_to_whole=False,
+            fallback_to_whole=True,
         )
     planned_tools[-1]["cache_control"] = dict(marker)
     for endpoint in _completed_transaction_endpoint_indexes(
         messages,
         native_anthropic=True,
     )[-2:]:
+        messages[endpoint] = copy.deepcopy(messages[endpoint])
         _apply_cache_marker(messages[endpoint], marker, native_anthropic=True)
 
     return PromptCachePlan(messages=messages, tools=planned_tools)
@@ -350,6 +463,7 @@ def apply_anthropic_cache_control(
     cache_ttl: str = "5m",
     native_anthropic: bool = False,
     static_system_prefix: str | None = None,
+    model: str | None = None,
 ) -> List[Dict[str, Any]]:
     """Apply Anthropic cache-control markers to API messages.
 
@@ -363,10 +477,10 @@ def apply_anthropic_cache_control(
         Shallow copy of message list with selective deep copies of modified messages.
     """
     if not api_messages:
-        return api_messages
+        return list(api_messages) if isinstance(api_messages, list) else api_messages
 
     messages = list(api_messages)
-    marker = _build_marker(cache_ttl)
+    marker = _build_marker(cache_ttl, model=model)
 
     breakpoints_used = 0
 

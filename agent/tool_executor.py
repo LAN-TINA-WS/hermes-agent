@@ -1661,11 +1661,45 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     return None
 
 
-def _append_media_followups(agent, messages: list, followups) -> None:
-    """Append lifted multimodal follow-ups after a fully-closed tool batch."""
+def _bundle_media_followups(followups) -> List[Dict[str, Any]]:
+    """Bundle all same-turn multimodal follow-ups into ONE ``role="user"`` message.
+
+    Each tool call's ``[Framework Attachment: ref_id="..." from tool "..."]``
+    text label stays directly ahead of its media parts inside the single
+    combined ``content`` list. This prevents consecutive ``role="user"``
+    messages (which violate strict role alternation and cause ``messages`` vs
+    ``api_messages`` index divergence after ``drop_thinking_only_and_merge_users``).
+    """
     if not followups:
+        return []
+    if len(followups) == 1:
+        return [followups[0]]
+
+    combined_parts: List[Dict[str, Any]] = []
+    extra_non_user: List[Dict[str, Any]] = []
+    for item in followups:
+        if isinstance(item, dict) and item.get("role") == "user":
+            content = item.get("content")
+            if isinstance(content, list):
+                combined_parts.extend(content)
+            elif isinstance(content, str) and content:
+                combined_parts.append({"type": "text", "text": content})
+        elif isinstance(item, dict):
+            extra_non_user.append(item)
+
+    bundled: List[Dict[str, Any]] = []
+    if combined_parts:
+        bundled.append({"role": "user", "content": combined_parts})
+    bundled.extend(extra_non_user)
+    return bundled
+
+
+def _append_media_followups(agent, messages: list, followups) -> None:
+    """Append lifted multimodal follow-ups as a single user message after a closed tool batch."""
+    bundled = _bundle_media_followups(followups)
+    if not bundled:
         return
-    messages.extend(followups)
+    messages.extend(bundled)
     _flush_session_db_after_tool_progress(
         agent,
         messages,
@@ -2538,7 +2572,7 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
                 messages, unanswered, reason="keyboard interrupt",
             )
         if media_followups:
-            messages.extend(media_followups)
+            messages.extend(_bundle_media_followups(media_followups))
         raise
 
     # ── Whole-turn finalize (budget + /steer) ─────────────────────────

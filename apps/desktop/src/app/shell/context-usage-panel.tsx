@@ -34,6 +34,7 @@ export function ContextUsagePanel({
     }
 
     let cancelled = false
+    setBreakdown(null)
     setLoading(true)
 
     void requestGateway<ContextBreakdown>('session.context_breakdown', { session_id: sessionId })
@@ -80,7 +81,8 @@ export function ContextUsagePanel({
     [breakdown?.categories, copy]
   )
 
-  const segmentTotal = categories.reduce((sum, category) => sum + category.tokens, 0) || contextUsed || 1
+  const segmentTotal = categories.reduce((sum, category) => sum + category.tokens, 0)
+  const barCapacity = Math.max(contextMax, segmentTotal, 1)
 
   return (
     <div className="flex w-72 flex-col gap-3 p-3 text-[0.75rem]" data-slot="context-usage-panel">
@@ -94,7 +96,7 @@ export function ContextUsagePanel({
 
       <p className="text-[0.6875rem] text-foreground">{copy.percentFull(contextPercent)}</p>
 
-      <ContextUsageBar categories={categories} segmentTotal={segmentTotal} />
+      <ContextUsageBar capacity={barCapacity} categories={categories} />
 
       <ul className="flex flex-col gap-1.5">
         {categories.map(category => (
@@ -158,11 +160,11 @@ export function ContextUsagePanel({
 }
 
 function ContextUsageBar({
-  categories,
-  segmentTotal
+  capacity,
+  categories
 }: {
+  capacity: number
   categories: readonly ContextUsageCategory[]
-  segmentTotal: number
 }) {
   return (
     <div
@@ -178,7 +180,7 @@ function ContextUsageBar({
           key={category.id}
           style={{
             background: category.color,
-            width: `${(category.tokens / segmentTotal) * 100}%`
+            width: `${(category.tokens / capacity) * 100}%`
           }}
         />
       ))}

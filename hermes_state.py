@@ -5234,7 +5234,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         record_model_usage = (not absolute) and (
             input_tokens or output_tokens or cache_read_tokens
             or cache_write_tokens or reasoning_tokens or api_call_count
-            or estimated_cost_usd
+            or estimated_cost_usd or actual_cost_usd
         )
 
         def _do(conn):

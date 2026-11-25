@@ -19,6 +19,7 @@ preserved.
 
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
@@ -404,6 +405,12 @@ def _custom_provider_extra_body_for_agent(
         provider_key_filter = ""
     elif provider_norm.startswith("custom:"):
         provider_key_filter = provider_norm.split(":", 1)[1].strip()
+    elif provider_norm:
+        # Mid-session switch_model() stores the bare provider key (e.g.
+        # "openrouter_flex") rather than "custom:openrouter_flex". Match
+        # strictly against that key + base_url so built-in providers are
+        # unaffected.
+        provider_key_filter = provider_norm
     else:
         return None
 
@@ -416,11 +423,17 @@ def _custom_provider_extra_body_for_agent(
         if not isinstance(entry, dict):
             continue
         if provider_key_filter:
-            entry_keys = {
+            raw_keys = (
                 str(entry.get("provider_key", "") or "").strip().lower(),
                 str(entry.get("name", "") or "").strip().lower(),
+            )
+            entry_keys = {k for k in raw_keys if k} | {
+                k.replace("_", "-") for k in raw_keys if k
             }
-            if provider_key_filter not in entry_keys:
+            if (
+                provider_key_filter not in entry_keys
+                and provider_key_filter.replace("_", "-") not in entry_keys
+            ):
                 continue
         if _normalized_custom_base_url(entry.get("base_url")) != target_url:
             continue
@@ -428,18 +441,29 @@ def _custom_provider_extra_body_for_agent(
         if not isinstance(extra_body, dict) or not extra_body:
             continue
         provider_model = str(entry.get("model", "") or "").strip()
-        if provider_model:
+        raw_models = entry.get("models")
+        has_models = (
+            (isinstance(raw_models, dict) and bool(raw_models))
+            or (isinstance(raw_models, (list, tuple)) and bool(raw_models))
+        )
+        if provider_model or has_models:
             if _custom_provider_model_matches(model, entry):
-                return dict(extra_body)
+                return copy.deepcopy(extra_body)
         elif fallback is None:
-            fallback = dict(extra_body)
+            fallback = copy.deepcopy(extra_body)
 
     return fallback
 
 
 def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, Any]]) -> None:
+    req_provider = str(getattr(agent, "requested_provider", None) or "").strip()
+    effective_provider = (
+        req_provider
+        if req_provider and req_provider.lower() != "auto"
+        else getattr(agent, "provider", "")
+    )
     extra_body = _custom_provider_extra_body_for_agent(
-        provider=agent.provider,
+        provider=effective_provider,
         model=agent.model,
         base_url=agent.base_url,
         custom_providers=custom_providers,
@@ -448,12 +472,43 @@ def _merge_custom_provider_extra_body(agent, custom_providers: List[Dict[str, An
         return
 
     overrides = dict(getattr(agent, "request_overrides", {}) or {})
-    merged_extra_body = dict(extra_body)
+    merged_extra_body = copy.deepcopy(extra_body)
     existing_extra_body = overrides.get("extra_body")
+    added_keys = set(extra_body.keys())
     if isinstance(existing_extra_body, dict):
+        # Caller-provided keys with distinct values take precedence and must not
+        # be marked as provider-owned so a later switch_model() preserves them.
+        # Keys whose values match the provider's own extra_body (for example when
+        # resolve_runtime_provider pre-populated runtime["request_overrides"])
+        # ARE provider-owned and must be scrubbed when switching away.
+        caller_distinct_keys = {
+            k
+            for k, v in existing_extra_body.items()
+            if k in extra_body and v != extra_body[k]
+        }
+        added_keys -= caller_distinct_keys
         merged_extra_body.update(existing_extra_body)
     overrides["extra_body"] = merged_extra_body
     agent.request_overrides = overrides
+    prev_keys = set(getattr(agent, "_custom_provider_extra_body_keys", ()) or ())
+    agent._custom_provider_extra_body_keys = prev_keys | added_keys
+
+
+def _refresh_custom_provider_extra_body(agent, custom_providers: List[Dict[str, Any]]) -> None:
+    """Scrub previous custom-provider extra_body keys and apply the new provider's."""
+    prev_keys = set(getattr(agent, "_custom_provider_extra_body_keys", ()) or ())
+    if prev_keys:
+        overrides = dict(getattr(agent, "request_overrides", {}) or {})
+        existing = overrides.get("extra_body")
+        if isinstance(existing, dict):
+            cleaned = {k: v for k, v in existing.items() if k not in prev_keys}
+            if cleaned:
+                overrides["extra_body"] = cleaned
+            else:
+                overrides.pop("extra_body", None)
+            agent.request_overrides = overrides
+        agent._custom_provider_extra_body_keys = set()
+    _merge_custom_provider_extra_body(agent, custom_providers)
 
 
 def init_agent(
@@ -1371,7 +1426,12 @@ def init_agent(
             logger.debug("custom-provider TLS resolution skipped", exc_info=True)
 
         agent.api_key = client_kwargs.get("api_key", "")
+        _prev_base_url = agent.base_url
         agent.base_url = client_kwargs.get("base_url", agent.base_url)
+        if not _prev_base_url and agent.base_url and not getattr(agent, "_cache_disabled", False):
+            agent._use_prompt_caching, agent._use_native_cache_layout = (
+                agent._anthropic_prompt_cache_policy()
+            )
         try:
             from agent.ssl_guard import verify_ca_bundle_with_fallback
 
@@ -2791,6 +2851,7 @@ def init_agent(
     # preferred model gets a fresh attempt each time.  Uses a single dict
     # so new state fields are easy to add without N individual attributes.
     _cc = agent.context_compressor
+    from agent.agent_runtime_helpers import _copy_request_overrides
     agent._primary_runtime = {
         "model": agent.model,
         "provider": agent.provider,
@@ -2799,6 +2860,10 @@ def init_agent(
         "api_mode": agent.api_mode,
         "api_key": getattr(agent, "api_key", ""),
         "client_kwargs": dict(agent._client_kwargs),
+        "request_overrides": _copy_request_overrides(getattr(agent, "request_overrides", None)),
+        "_custom_provider_extra_body_keys": set(
+            getattr(agent, "_custom_provider_extra_body_keys", ()) or ()
+        ),
         "use_prompt_caching": agent._use_prompt_caching,
         "use_native_cache_layout": agent._use_native_cache_layout,
         # Context engine state that _try_activate_fallback() overwrites.

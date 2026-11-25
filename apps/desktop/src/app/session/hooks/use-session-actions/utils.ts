@@ -20,7 +20,8 @@ import {
   setCurrentServiceTier,
   setCurrentUsage,
   setSessions,
-  setYoloActive
+  setYoloActive,
+  usageFromSnapshot
 } from '@/store/session'
 
 // Re-exported for the many session-actions/tile call sites that already import
@@ -273,6 +274,10 @@ export function chatReactionsEquivalent(a: ChatMessage['reactions'], b: ChatMess
 }
 
 export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean {
+  if (a === b) {
+    return true
+  }
+
   if (
     a.id !== b.id ||
     a.role !== b.role ||
@@ -1387,7 +1392,7 @@ export function applyRuntimeInfo(
     publishRuntimeToComposer(sessionState)
 
     if (info.usage) {
-      setCurrentUsage(current => ({ ...current, ...info.usage }))
+      setCurrentUsage(usageFromSnapshot(info.usage))
     }
   }
 

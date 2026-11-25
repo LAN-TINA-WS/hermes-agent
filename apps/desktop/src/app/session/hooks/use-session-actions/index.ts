@@ -54,7 +54,8 @@ import {
   setSessions,
   setSessionStartedAt,
   setTurnStartedAt,
-  setYoloActive
+  setYoloActive,
+  usageFromSnapshot
 } from '@/store/session'
 import {
   $sessionStates,
@@ -138,7 +139,7 @@ function applyStoredUsage(stored: { input_tokens?: number | null; output_tokens?
   const input = stored.input_tokens || 0
   const output = stored.output_tokens || 0
 
-  setCurrentUsage(current => ({ ...current, input, output, total: input + output }))
+  setCurrentUsage({ calls: 0, input, output, total: input + output })
 }
 
 function reconcileAuthoritativeMessages(
@@ -690,11 +691,16 @@ export function useSessionActions({
       const storedForProfile = await resolveStoredSession(storedSessionId)
       const sessionProfile = storedForProfile?.profile
 
-      if (resumeRequestRef.current !== requestId) {
+      if (!isCurrentResume()) {
         return
       }
 
       await ensureGatewayProfile(sessionProfile)
+
+      if (!isCurrentResume()) {
+        return
+      }
+
       const resolvedProfile = normalizeProfileKey(sessionProfile ?? $activeGatewayProfile.get())
 
       // Re-check after the profile-resolve / gateway-swap awaits above: the
@@ -786,7 +792,7 @@ export function useSessionActions({
               }
 
               if (usage) {
-                setCurrentUsage(current => ({ ...current, ...usage }))
+                setCurrentUsage(usageFromSnapshot(usage))
               }
 
               return
@@ -927,6 +933,10 @@ export function useSessionActions({
             dropSessionState(cachedRuntimeId)
           }
         }
+      }
+
+      if (!isCurrentResume()) {
+        return
       }
 
       setFreshDraftReady(false)

@@ -166,7 +166,9 @@ export const GeneratedImage: FC<{ aspectRatio?: string; result?: unknown }> = ({
                 'absolute inset-0 size-full object-contain opacity-0 transition-opacity duration-500 ease-out',
                 loaded && 'opacity-100'
               )}
+              decoding="async"
               draggable={false}
+              loading="lazy"
               onError={() => setFailed(true)}
               onLoad={event => {
                 const { naturalHeight, naturalWidth } = event.currentTarget

@@ -364,7 +364,11 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   }, [groups, weightSignature])
 
   const hiddenCount = firstVisibleGroupIndex(weightedGroups, renderBudget)
-  const visibleGroups = hiddenCount > 0 ? groups.slice(hiddenCount) : groups
+
+  const visibleGroups = useMemo(
+    () => (hiddenCount > 0 ? groups.slice(hiddenCount) : groups),
+    [groups, hiddenCount]
+  )
 
   // Track whether the initial FIRST_PAINT_BUDGET → RENDER_BUDGET backfill is
   // still pending so the settle loop does not hand off at ~32ms (locking

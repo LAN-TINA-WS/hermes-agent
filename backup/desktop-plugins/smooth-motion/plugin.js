@@ -280,7 +280,7 @@ const SMOOTH_MOTION_CSS = `
 }
 
 :root[${MODE_ON}] [data-overlay-surface] aside button,
-:root[${MODE_ON}] .row-hover,
+:root[${MODE_ON}] .row-hover:not(:hover),
 :root[${MODE_ON}] [data-sidebar="menu-button"],
 :root[${MODE_ON}] [data-slot="command-item"],
 :root[${MODE_ON}] [data-slot="select-item"],
@@ -432,11 +432,23 @@ export default {
       let rafId = 0
       let readyTimer = 0
       let termEnterRaf = 0
+      let observer = null
+      let disposed = false
+
+      const hasNativeSplitMotion = () => Boolean(document.querySelector('[data-native-motion="split"]'))
+
+      const disconnectObserver = () => {
+        if (observer) {
+          observer.disconnect()
+          observer = null
+        }
+      }
 
       const scanPanes = (initial = false) => {
-        // When Plan-B native split choreography is active, skip plugin-level GPU slide-in
-        // on tree groups & PersistentTerminal so animations never double-stack!
-        if (document.querySelector('[data-native-motion="split"]')) {
+        // When Plan-B native split choreography is active, disconnect any fallback
+        // observer immediately so Blink never allocates MutationRecords on #root!
+        if (disposed || hasNativeSplitMotion()) {
+          disconnectObserver()
           return
         }
 
@@ -479,6 +491,9 @@ export default {
               }
               termEnterRaf = window.requestAnimationFrame(() => {
                 termEnterRaf = 0
+                if (disposed) {
+                  return
+                }
                 const nextR = termHost.getBoundingClientRect()
                 if (nextR.width >= 40 && nextR.height >= 40) {
                   triggerEnter(termHost, detectSlideDirection(nextR))
@@ -492,7 +507,7 @@ export default {
       }
 
       const scheduleScan = () => {
-        if (rafId) {
+        if (disposed || rafId) {
           return
         }
         rafId = window.requestAnimationFrame(() => {
@@ -501,52 +516,52 @@ export default {
         })
       }
 
-      // Seed existing visible panes silently so cold boot / hot-reload never shakes the screen.
-      scanPanes(true)
-      readyTimer = window.setTimeout(() => {
-        scanPanes(true)
-        document.documentElement.setAttribute(ROOT_READY_ATTR, '1')
-      }, 280)
-
-      // Ultra-lightweight observer: ONLY listens to split wrapper visibility/style changes,
-      // tree node additions, and persistent terminal aria-hidden flips. Ignores chat text streams!
-      const observer = new MutationObserver(records => {
-        for (let i = 0; i < records.length; i += 1) {
-          const rec = records[i]
-          const target = rec.target
-          if (!(target instanceof HTMLElement)) {
-            continue
-          }
-          if (rec.type === 'attributes') {
-            if (
-              rec.attributeName === 'aria-hidden' &&
-              target.hasAttribute('data-persistent-terminal')
-            ) {
-              scheduleScan()
-              return
-            }
-            if (
-              rec.attributeName === 'style' &&
-              target.parentElement &&
-              target.parentElement.hasAttribute('data-tree-split')
-            ) {
-              scheduleScan()
-              return
-            }
-          } else if (rec.type === 'childList') {
-            if (
-              target.hasAttribute('data-tree-split') ||
-              (target.parentElement && target.parentElement.hasAttribute('data-tree-split'))
-            ) {
-              scheduleScan()
-              return
-            }
-          }
+      const attachFallbackObserver = () => {
+        if (disposed || observer || hasNativeSplitMotion()) {
+          return
         }
-      })
-
-      const rootEl = document.getElementById('root') || document.body
-      if (rootEl) {
+        const rootEl = document.getElementById('root') || document.body
+        if (!rootEl) {
+          return
+        }
+        observer = new MutationObserver(records => {
+          if (disposed || hasNativeSplitMotion()) {
+            disconnectObserver()
+            return
+          }
+          for (let i = 0; i < records.length; i += 1) {
+            const rec = records[i]
+            const target = rec.target
+            if (!(target instanceof HTMLElement)) {
+              continue
+            }
+            if (rec.type === 'attributes') {
+              if (
+                rec.attributeName === 'aria-hidden' &&
+                target.hasAttribute('data-persistent-terminal')
+              ) {
+                scheduleScan()
+                return
+              }
+              if (
+                rec.attributeName === 'style' &&
+                target.parentElement &&
+                target.parentElement.hasAttribute('data-tree-split')
+              ) {
+                scheduleScan()
+                return
+              }
+            } else if (rec.type === 'childList') {
+              if (
+                target.hasAttribute('data-tree-split') ||
+                (target.parentElement && target.parentElement.hasAttribute('data-tree-split'))
+              ) {
+                scheduleScan()
+                return
+              }
+            }
+          }
+        })
         observer.observe(rootEl, {
           subtree: true,
           childList: true,
@@ -555,8 +570,26 @@ export default {
         })
       }
 
+      // Seed existing visible panes silently so cold boot / hot-reload never shakes the screen.
+      // Only attach the fallback #root MutationObserver after ready if native split motion is absent.
+      scanPanes(true)
+      readyTimer = window.setTimeout(() => {
+        readyTimer = 0
+        if (disposed) {
+          return
+        }
+        document.documentElement.setAttribute(ROOT_READY_ATTR, '1')
+        if (hasNativeSplitMotion()) {
+          disconnectObserver()
+          return
+        }
+        scanPanes(true)
+        attachFallbackObserver()
+      }, 280)
+
       ctx.onDispose(() => {
-        observer.disconnect()
+        disposed = true
+        disconnectObserver()
         if (readyTimer) window.clearTimeout(readyTimer)
         if (rafId) window.cancelAnimationFrame(rafId)
         if (termEnterRaf) window.cancelAnimationFrame(termEnterRaf)

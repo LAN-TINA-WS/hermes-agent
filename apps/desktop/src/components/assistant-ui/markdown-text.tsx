@@ -8,7 +8,7 @@ import {
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
 import type { code as streamdownCode } from '@streamdown/code'
-import { type ComponentProps, memo, useEffect, useMemo, useState } from 'react'
+import { type ComponentProps, createContext, memo, useContext, useEffect, useMemo, useState } from 'react'
 
 import { ExpandableBlock } from '@/components/chat/expandable-block'
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
@@ -87,15 +87,241 @@ function useCodePlugin(): CodePlugin | null {
   return plugin
 }
 
+// Bounded caches for `preprocessWithTailRepair`:
+// 1) Exact-string LRU avoids re-running regexes on unchanged text (re-renders,
+//    turn completion, idle tiles).
+// 2) Streaming-append settled-prefix cache splits off completed blank-line-
+//    delimited blocks outside open code fences, display math, and reasoning
+//    blocks so each streamed delta only preprocesses the active tail.
+const PREPROCESS_EXACT_CACHE_MAX = 256
+const preprocessExactCache = new Map<string, string>()
+
+const PREPROCESS_APPEND_CACHE_MAX = 4
+const PREPROCESS_APPEND_MIN_LENGTH = 512
+const preprocessAppendCache: { processedPrefix: string; rawPrefix: string }[] = []
+
+const PREPROCESS_FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)$/
+const PREPROCESS_LATEX_OPEN_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\\{1,2}\[[ \t]*\r?$/
+const PREPROCESS_LATEX_CLOSE_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\\{1,2}\][ \t]*\r?$/
+const PREPROCESS_CUSTOM_MATH_LINE_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\[\/math\][ \t]*\r?$/
+const PREPROCESS_REASONING_OPEN_RE = /<(think|thinking|reasoning|scratchpad|analysis)>/i
+const PREPROCESS_REASONING_BLOCK_RE = /<(think|thinking|reasoning|scratchpad|analysis)>[\s\S]*?<\/\1>\s*/gi
+const PREPROCESS_PREVIEW_HINT_RE = /\[Preview:|https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i
+const PREPROCESS_TRAILING_DOUBLE_BACKTICK_RE = /(?<!`)``[ \t]*$/
+const PREPROCESS_TRAILING_BLANK_LINE_RE = /\r?\n[ \t]*\r?\n$/
+
+function hasUnclosedReasoningTag(slice: string): boolean {
+  if (!slice.includes('<')) {
+    return false
+  }
+
+  return PREPROCESS_REASONING_OPEN_RE.test(slice.replace(PREPROCESS_REASONING_BLOCK_RE, ''))
+}
+
+function countUnescapedDoubleDollars(line: string): number {
+  let count = 0
+  let pos = line.indexOf('$$')
+
+  while (pos !== -1) {
+    let slashes = 0
+
+    for (let cursor = pos - 1; cursor >= 0 && line[cursor] === '\\'; cursor -= 1) {
+      slashes += 1
+    }
+
+    if (slashes % 2 === 0) {
+      count += 1
+    }
+
+    pos = line.indexOf('$$', pos + 2)
+  }
+
+  return count
+}
+
+function findSafePreprocessBoundary(text: string): number {
+  let inFence = false
+  let fenceChar = ''
+  let fenceLen = 0
+  let inDollarMath = false
+  let inLatexDisplayMath = false
+  let inCustomDisplayMath = false
+  let sawNonBlank = false
+  let boundary = 0
+  let pendingBoundary = -1
+  let lastNonBlankEndedWithDoubleBacktick = false
+
+  const len = text.length
+
+  for (let lineStart = 0; lineStart < len; ) {
+    const nl = text.indexOf('\n', lineStart)
+    const lineEnd = nl === -1 ? len : nl
+    const line = text.slice(lineStart, lineEnd)
+    const trimmed = line.trim()
+
+    if (trimmed.length === 0) {
+      if (
+        sawNonBlank &&
+        !inFence &&
+        !inDollarMath &&
+        !inLatexDisplayMath &&
+        !inCustomDisplayMath &&
+        !lastNonBlankEndedWithDoubleBacktick &&
+        nl !== -1
+      ) {
+        pendingBoundary = nl + 1
+      }
+    } else {
+      sawNonBlank = true
+
+      if (pendingBoundary !== -1) {
+        boundary = pendingBoundary
+        pendingBoundary = -1
+      }
+
+      const fenceMatch = PREPROCESS_FENCE_LINE_RE.exec(line)
+
+      if (fenceMatch) {
+        const marker = fenceMatch[2]
+        const info = fenceMatch[3].trim()
+
+        if (!inFence) {
+          inFence = true
+          fenceChar = marker[0]
+          fenceLen = marker.length
+        } else if (!info && marker[0] === fenceChar && marker.length >= fenceLen) {
+          inFence = false
+          fenceChar = ''
+          fenceLen = 0
+        }
+      } else if (!inFence) {
+        if (inLatexDisplayMath) {
+          if (PREPROCESS_LATEX_CLOSE_RE.test(line)) {
+            inLatexDisplayMath = false
+          }
+        } else if (inCustomDisplayMath) {
+          if (PREPROCESS_CUSTOM_MATH_LINE_RE.test(line)) {
+            inCustomDisplayMath = false
+          }
+        } else if (PREPROCESS_LATEX_OPEN_RE.test(line)) {
+          inLatexDisplayMath = true
+        } else if (PREPROCESS_CUSTOM_MATH_LINE_RE.test(line)) {
+          inCustomDisplayMath = true
+        }
+
+        if (line.includes('$$') && countUnescapedDoubleDollars(line) % 2 === 1) {
+          inDollarMath = !inDollarMath
+        }
+      }
+
+      lastNonBlankEndedWithDoubleBacktick = !inFence && PREPROCESS_TRAILING_DOUBLE_BACKTICK_RE.test(line)
+    }
+
+    lineStart = nl === -1 ? len : nl + 1
+  }
+
+  if (boundary <= 0) {
+    return 0
+  }
+
+  const prefix = text.slice(0, boundary)
+
+  if (
+    hasUnclosedReasoningTag(prefix) ||
+    prefix.includes('[/math]') ||
+    prefix.includes('[/inline]') ||
+    PREPROCESS_PREVIEW_HINT_RE.test(prefix)
+  ) {
+    return 0
+  }
+
+  return boundary
+}
+
+function rememberPreprocessAppend(rawPrefix: string, processedPrefix: string): void {
+  if (rawPrefix.length < PREPROCESS_APPEND_MIN_LENGTH) {
+    return
+  }
+
+  const index = preprocessAppendCache.findIndex(entry => rawPrefix.startsWith(entry.rawPrefix))
+
+  if (index !== -1) {
+    preprocessAppendCache.splice(index, 1)
+  }
+
+  preprocessAppendCache.push({ processedPrefix, rawPrefix })
+
+  if (preprocessAppendCache.length > PREPROCESS_APPEND_CACHE_MAX) {
+    preprocessAppendCache.shift()
+  }
+}
+
 // Replaces Streamdown's `parseIncompleteMarkdown` (full-text remend per
 // flush) with a tail-bounded repair. Must stay module-scope so the prop
 // identity is stable across renders.
 function preprocessWithTailRepair(text: string): string {
+  const exactHit = preprocessExactCache.get(text)
+
+  if (exactHit !== undefined) {
+    preprocessExactCache.delete(text)
+    preprocessExactCache.set(text, exactHit)
+
+    return exactHit
+  }
+
+  let result: string
+
   try {
-    return tailBoundedRemend(preprocessMarkdown(text))
+    const appendEntry = preprocessAppendCache.find(
+      entry => text.length > entry.rawPrefix.length && text.startsWith(entry.rawPrefix)
+    )
+
+    if (appendEntry) {
+      const delta = text.slice(appendEntry.rawPrefix.length)
+      const tailBoundary = findSafePreprocessBoundary(delta)
+
+      if (tailBoundary > 0) {
+        const settledDelta = delta.slice(0, tailBoundary)
+        const processedDelta = preprocessMarkdown(settledDelta)
+
+        if (PREPROCESS_TRAILING_BLANK_LINE_RE.test(processedDelta)) {
+          const nextRawPrefix = appendEntry.rawPrefix + settledDelta
+          const nextProcessedPrefix = appendEntry.processedPrefix + processedDelta
+          const activeTail = delta.slice(tailBoundary)
+
+          rememberPreprocessAppend(nextRawPrefix, nextProcessedPrefix)
+          result = nextProcessedPrefix + tailBoundedRemend(preprocessMarkdown(activeTail))
+        } else {
+          result = appendEntry.processedPrefix + tailBoundedRemend(preprocessMarkdown(delta))
+        }
+      } else {
+        result = appendEntry.processedPrefix + tailBoundedRemend(preprocessMarkdown(delta))
+      }
+    } else {
+      const boundary = text.length >= PREPROCESS_APPEND_MIN_LENGTH ? findSafePreprocessBoundary(text) : 0
+      const rawPrefix = boundary >= PREPROCESS_APPEND_MIN_LENGTH ? text.slice(0, boundary) : ''
+      const processedPrefix = rawPrefix ? preprocessMarkdown(rawPrefix) : ''
+
+      if (processedPrefix && PREPROCESS_TRAILING_BLANK_LINE_RE.test(processedPrefix)) {
+        const activeTail = text.slice(boundary)
+
+        rememberPreprocessAppend(rawPrefix, processedPrefix)
+        result = processedPrefix + tailBoundedRemend(preprocessMarkdown(activeTail))
+      } else {
+        result = tailBoundedRemend(preprocessMarkdown(text))
+      }
+    }
   } catch {
     return text
   }
+
+  preprocessExactCache.set(text, result)
+
+  if (preprocessExactCache.size > PREPROCESS_EXACT_CACHE_MAX) {
+    preprocessExactCache.delete(preprocessExactCache.keys().next().value as string)
+  }
+
+  return result
 }
 
 function useOpenMediaFile(path: string) {
@@ -459,6 +685,132 @@ function HugeTextFallback({ containerClassName, text }: { containerClassName?: s
   )
 }
 
+// Streaming state + artifact gating flow through context to the code-card
+// wrapper ONLY so `MARKDOWN_COMPONENTS` stays referentially identical forever:
+// flipping `isStreaming: true -> false` at turn completion updates code blocks
+// in place instead of unmounting/remounting every heading, paragraph, list,
+// table, and code card in the message.
+const MarkdownStreamContext = createContext({ disableArtifacts: false, isStreaming: false })
+
+function MarkdownSyntaxHighlighter(props: SyntaxHighlighterProps) {
+  const { disableArtifacts, isStreaming } = useContext(MarkdownStreamContext)
+  const artifact = disableArtifacts ? null : detectArtifact(props.language, props.code)
+
+  if (artifact) {
+    return <ArtifactCard code={props.code} detection={artifact} streaming={isStreaming} />
+  }
+
+  return (
+    <RichCodeBlock
+      code={props.code}
+      fallback={<SyntaxHighlighter {...props} defer={isStreaming} />}
+      language={props.language}
+      streaming={isStreaming}
+    />
+  )
+}
+
+const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
+  h1: ({ className, ...props }: ComponentProps<'h1'>) => (
+    <h1 className={cn('my-1 font-semibold', HEADING_SIZES.h1, className)} {...props} />
+  ),
+  h2: ({ className, ...props }: ComponentProps<'h2'>) => (
+    <h2 className={cn('my-1 font-semibold', HEADING_SIZES.h2, className)} {...props} />
+  ),
+  h3: ({ className, ...props }: ComponentProps<'h3'>) => (
+    <h3 className={cn('my-1 font-semibold', HEADING_SIZES.h3, className)} {...props} />
+  ),
+  h4: ({ className, ...props }: ComponentProps<'h4'>) => (
+    <h4 className={cn('my-1 font-semibold', HEADING_SIZES.h4, className)} {...props} />
+  ),
+  p: ({ className, ...props }: ComponentProps<'p'>) => (
+    // Vertical rhythm is owned by styles.css (`--paragraph-gap`), which
+    // must out-specify Tailwind Typography's `prose` margins — so no
+    // `my-*` here on purpose.
+    <p className={cn('wrap-anywhere leading-(--dt-line-height)', className)} {...props} />
+  ),
+  a: MarkdownLink,
+  // Inline code must not vote when an ancestor resolves `dir="auto"`
+  // (HTML's algorithm skips descendants that carry their own dir),
+  // mirroring the CSS isolate that already keeps it out of the
+  // plaintext scan. Fenced code never reaches this override; it goes
+  // through the code plugin's CodeCard path.
+  inlineCode: ({ className, ...props }: ComponentProps<'code'>) => (
+    <code className={className} dir="ltr" {...props} />
+  ),
+  // `---` as quiet spacing, not a heavy full-width rule.
+  hr: (_props: ComponentProps<'hr'>) => <div aria-hidden className="my-3" />,
+  // Lists and blockquotes have chrome that sits *beside* the text
+  // (markers, the quote border), and that side is driven by the CSS
+  // `direction` of the box, which `unicode-bidi: plaintext` never
+  // touches — an RTL list otherwise renders its numbers stranded at
+  // the far left. `dir="auto"` lets the browser resolve the box
+  // direction from content; the plaintext rules in styles.css keep
+  // owning per-line text direction. Inline code carries `dir="ltr"`
+  // (see the `code` override) so it doesn't vote here either, same
+  // contract as the CSS isolate.
+  // A `> [!NOTE]`/`[!WARNING]`/... blockquote renders as a GFM alert
+  // callout; everything else stays a plain quote.
+  blockquote: ({ children, className, ...props }: ComponentProps<'blockquote'>) => {
+    const alert = extractAlert(children)
+
+    if (alert) {
+      return <MarkdownAlert type={alert.type}>{alert.body}</MarkdownAlert>
+    }
+
+    return (
+      <blockquote
+        className={cn('border-s-2 border-(--ui-stroke-tertiary) ps-3 text-muted-foreground italic', className)}
+        dir="auto"
+        {...props}
+      >
+        {children}
+      </blockquote>
+    )
+  },
+  ul: ({ className, ...props }: ComponentProps<'ul'>) => (
+    <ul className={cn('my-1 gap-0', className)} dir="auto" {...props} />
+  ),
+  ol: ({ className, ...props }: ComponentProps<'ol'>) => (
+    <ol className={cn('my-1 gap-0', className)} dir="auto" {...props} />
+  ),
+  li: ({ className, ...props }: ComponentProps<'li'>) => (
+    <li className={cn('leading-(--dt-line-height)', className)} {...props} />
+  ),
+  table: ({ className, ...props }: ComponentProps<'table'>) => (
+    <div className="aui-md-table my-2 max-w-full overflow-x-auto rounded-[0.375rem] border border-(--ui-stroke-tertiary)">
+      <table
+        className={cn(
+          'm-0 w-full min-w-[18rem] border-collapse text-[0.8125rem] [&_tr]:border-b [&_tr]:border-(--ui-stroke-tertiary) last:[&_tr]:border-0',
+          className
+        )}
+        {...props}
+      />
+    </div>
+  ),
+  thead: ({ className, ...props }: ComponentProps<'thead'>) => (
+    <thead className={cn('m-0 bg-muted/35 text-muted-foreground', className)} {...props} />
+  ),
+  th: ({ className, ...props }: ComponentProps<'th'>) => (
+    <th
+      className={cn(
+        'whitespace-nowrap px-2.5 py-1.5 text-left align-middle text-[0.75rem] font-medium text-muted-foreground',
+        className
+      )}
+      {...props}
+    />
+  ),
+  td: ({ className, ...props }: ComponentProps<'td'>) => (
+    <td className={cn('px-2.5 py-1.5 align-top text-[0.8125rem] leading-snug', className)} {...props} />
+  ),
+  img: MarkdownImage,
+  // ```mermaid / ```svg fences route to their lazy renderers; substantial
+  // html/svg/code fences promote to an artifact card that opens in the
+  // right rail; every other language falls back to the Shiki-highlighted
+  // code block.
+  SyntaxHighlighter: MarkdownSyntaxHighlighter
+} as StreamdownTextComponents
+
 function MarkdownTextSurface({
   containerClassName,
   containerProps,
@@ -475,123 +827,8 @@ function MarkdownTextSurface({
   const code = useCodePlugin()
   const plugins = useMemo(() => (code ? { math: mathPlugin, code } : { math: mathPlugin }), [code])
 
-  const components = useMemo(
-    () =>
-      ({
-        h1: ({ className, ...props }: ComponentProps<'h1'>) => (
-          <h1 className={cn('my-1 font-semibold', HEADING_SIZES.h1, className)} {...props} />
-        ),
-        h2: ({ className, ...props }: ComponentProps<'h2'>) => (
-          <h2 className={cn('my-1 font-semibold', HEADING_SIZES.h2, className)} {...props} />
-        ),
-        h3: ({ className, ...props }: ComponentProps<'h3'>) => (
-          <h3 className={cn('my-1 font-semibold', HEADING_SIZES.h3, className)} {...props} />
-        ),
-        h4: ({ className, ...props }: ComponentProps<'h4'>) => (
-          <h4 className={cn('my-1 font-semibold', HEADING_SIZES.h4, className)} {...props} />
-        ),
-        p: ({ className, ...props }: ComponentProps<'p'>) => (
-          // Vertical rhythm is owned by styles.css (`--paragraph-gap`), which
-          // must out-specify Tailwind Typography's `prose` margins — so no
-          // `my-*` here on purpose.
-          <p className={cn('wrap-anywhere leading-(--dt-line-height)', className)} {...props} />
-        ),
-        a: MarkdownLink,
-        // Inline code must not vote when an ancestor resolves `dir="auto"`
-        // (HTML's algorithm skips descendants that carry their own dir),
-        // mirroring the CSS isolate that already keeps it out of the
-        // plaintext scan. Fenced code never reaches this override; it goes
-        // through the code plugin's CodeCard path.
-        inlineCode: ({ className, ...props }: ComponentProps<'code'>) => (
-          <code className={className} dir="ltr" {...props} />
-        ),
-        // `---` as quiet spacing, not a heavy full-width rule.
-        hr: (_props: ComponentProps<'hr'>) => <div aria-hidden className="my-3" />,
-        // Lists and blockquotes have chrome that sits *beside* the text
-        // (markers, the quote border), and that side is driven by the CSS
-        // `direction` of the box, which `unicode-bidi: plaintext` never
-        // touches — an RTL list otherwise renders its numbers stranded at
-        // the far left. `dir="auto"` lets the browser resolve the box
-        // direction from content; the plaintext rules in styles.css keep
-        // owning per-line text direction. Inline code carries `dir="ltr"`
-        // (see the `code` override) so it doesn't vote here either, same
-        // contract as the CSS isolate.
-        // A `> [!NOTE]`/`[!WARNING]`/... blockquote renders as a GFM alert
-        // callout; everything else stays a plain quote.
-        blockquote: ({ children, className, ...props }: ComponentProps<'blockquote'>) => {
-          const alert = extractAlert(children)
-
-          if (alert) {
-            return <MarkdownAlert type={alert.type}>{alert.body}</MarkdownAlert>
-          }
-
-          return (
-            <blockquote
-              className={cn('border-s-2 border-(--ui-stroke-tertiary) ps-3 text-muted-foreground italic', className)}
-              dir="auto"
-              {...props}
-            >
-              {children}
-            </blockquote>
-          )
-        },
-        ul: ({ className, ...props }: ComponentProps<'ul'>) => (
-          <ul className={cn('my-1 gap-0', className)} dir="auto" {...props} />
-        ),
-        ol: ({ className, ...props }: ComponentProps<'ol'>) => (
-          <ol className={cn('my-1 gap-0', className)} dir="auto" {...props} />
-        ),
-        li: ({ className, ...props }: ComponentProps<'li'>) => (
-          <li className={cn('leading-(--dt-line-height)', className)} {...props} />
-        ),
-        table: ({ className, ...props }: ComponentProps<'table'>) => (
-          <div className="aui-md-table my-2 max-w-full overflow-x-auto rounded-[0.375rem] border border-(--ui-stroke-tertiary)">
-            <table
-              className={cn(
-                'm-0 w-full min-w-[18rem] border-collapse text-[0.8125rem] [&_tr]:border-b [&_tr]:border-(--ui-stroke-tertiary) last:[&_tr]:border-0',
-                className
-              )}
-              {...props}
-            />
-          </div>
-        ),
-        thead: ({ className, ...props }: ComponentProps<'thead'>) => (
-          <thead className={cn('m-0 bg-muted/35 text-muted-foreground', className)} {...props} />
-        ),
-        th: ({ className, ...props }: ComponentProps<'th'>) => (
-          <th
-            className={cn(
-              'whitespace-nowrap px-2.5 py-1.5 text-left align-middle text-[0.75rem] font-medium text-muted-foreground',
-              className
-            )}
-            {...props}
-          />
-        ),
-        td: ({ className, ...props }: ComponentProps<'td'>) => (
-          <td className={cn('px-2.5 py-1.5 align-top text-[0.8125rem] leading-snug', className)} {...props} />
-        ),
-        img: MarkdownImage,
-        // ```mermaid / ```svg fences route to their lazy renderers; substantial
-        // html/svg/code fences promote to an artifact card that opens in the
-        // right rail; every other language falls back to the Shiki-highlighted
-        // code block.
-        SyntaxHighlighter: (props: SyntaxHighlighterProps) => {
-          const artifact = disableArtifacts ? null : detectArtifact(props.language, props.code)
-
-          if (artifact) {
-            return <ArtifactCard code={props.code} detection={artifact} streaming={isStreaming} />
-          }
-
-          return (
-            <RichCodeBlock
-              code={props.code}
-              fallback={<SyntaxHighlighter {...props} defer={isStreaming} />}
-              language={props.language}
-              streaming={isStreaming}
-            />
-          )
-        }
-      }) as StreamdownTextComponents,
+  const streamContext = useMemo(
+    () => ({ disableArtifacts: Boolean(disableArtifacts), isStreaming }),
     [disableArtifacts, isStreaming]
   )
 
@@ -600,23 +837,25 @@ function MarkdownTextSurface({
   }
 
   return (
-    <StreamdownTextPrimitive
-      components={components}
-      containerClassName={cn(MARKDOWN_CONTAINER_CLASS_NAME, containerClassName)}
-      containerProps={containerProps}
-      defer={defer && isStreaming}
-      lineNumbers={false}
-      mode={isStreaming ? 'streaming' : 'static'}
-      // Incomplete-markdown repair runs in preprocessWithTailRepair on the
-      // full accumulated text; the built-in tail-bounded remend is disabled
-      // because a custom parseMarkdownIntoBlocksFn is supplied, and
-      // parseIncompleteMarkdown stays false to avoid a second full-text
-      // remend pass.
-      parseIncompleteMarkdown={false}
-      parseMarkdownIntoBlocksFn={parseMarkdownIntoBlocksCached}
-      plugins={plugins}
-      preprocess={preprocessWithTailRepair}
-    />
+    <MarkdownStreamContext.Provider value={streamContext}>
+      <StreamdownTextPrimitive
+        components={MARKDOWN_COMPONENTS}
+        containerClassName={cn(MARKDOWN_CONTAINER_CLASS_NAME, containerClassName)}
+        containerProps={containerProps}
+        defer={defer && isStreaming}
+        lineNumbers={false}
+        mode={isStreaming ? 'streaming' : 'static'}
+        // Incomplete-markdown repair runs in preprocessWithTailRepair on the
+        // full accumulated text; the built-in tail-bounded remend is disabled
+        // because a custom parseMarkdownIntoBlocksFn is supplied, and
+        // parseIncompleteMarkdown stays false to avoid a second full-text
+        // remend pass.
+        parseIncompleteMarkdown={false}
+        parseMarkdownIntoBlocksFn={parseMarkdownIntoBlocksCached}
+        plugins={plugins}
+        preprocess={preprocessWithTailRepair}
+      />
+    </MarkdownStreamContext.Provider>
   )
 }
 

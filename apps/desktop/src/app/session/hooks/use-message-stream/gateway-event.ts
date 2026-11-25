@@ -57,7 +57,8 @@ import {
   setCurrentUsage,
   setSessions,
   setTurnStartedAt,
-  setYoloActive
+  setYoloActive,
+  usageFromSnapshot
 } from '@/store/session'
 import { clearTileRuntimeBinding, dropSessionState } from '@/store/session-states'
 import { pruneDelegateFallbackSubagents, pruneFinishedSessionSubagents, upsertSubagent } from '@/store/subagents'
@@ -538,7 +539,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         }
 
         if (payload?.usage && (!explicitSid || isActiveEvent)) {
-          setCurrentUsage(current => ({ ...current, ...payload.usage }))
+          setCurrentUsage(usageFromSnapshot(payload.usage))
         }
 
         requestDesktopOnboardingForCredentialWarning(payload?.credential_warning)
@@ -865,6 +866,8 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         }
 
         if (payload?.usage) {
+          const nextUsage = usageFromSnapshot(payload.usage)
+
           // Per-session twin FIRST (the statusbar reads it for focused tiles);
           // the primary-only global mirrors the ACTIVE session — ungated it
           // let a background tile's turn overwrite the primary's count.
@@ -872,14 +875,14 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             sessionId,
             state => ({
               ...state,
-              usage: { calls: 0, input: 0, output: 0, total: 0, ...state.usage, ...payload.usage }
+              usage: nextUsage
             }),
             undefined,
             eventProfile
           )
 
           if (isActiveEvent) {
-            setCurrentUsage(current => ({ ...current, ...payload.usage }))
+            setCurrentUsage(nextUsage)
           }
         }
       } else if (event.type === 'session.title') {

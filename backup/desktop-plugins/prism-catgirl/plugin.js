@@ -25,7 +25,6 @@ import { host, icons, PALETTE_AREA, THEMES_AREA } from '@hermes/plugin-sdk'
 const THEME_ID = 'prism-catgirl'
 const STYLE_ID = 'hermes-theme-prism-catgirl-css'
 const USER_THEMES_STORAGE_KEY = 'hermes-desktop-user-themes-v1'
-const SHIMMER_STORAGE_KEY = 'prism-catgirl-shimmer'
 const INTENSITY_STORAGE_KEY = 'prism-catgirl-intensity'
 const MENU_INTENSITY_STORAGE_KEY = 'prism-catgirl-menu-intensity'
 const SIDE_MODE_STORAGE_KEY = 'prism-catgirl-side-mode'
@@ -125,10 +124,9 @@ const PRISM_CATGIRL_THEME = {
     fontMono: SYSTEM_MONO
   },
   terminal: {
-    // Pure white canvas + CSS multiply on [data-persistent-terminal] = 100% lossless
-    // full-aurora see-through while preserving WebGL crisp subpixel text & 4.5:1 contrast!
-    background: '#FFFFFF',
-    cursorAccent: '#FFFFFF',
+    // Direct-composite pastel ice-white canvas (zero mix-blend-mode GPU readback!).
+    background: '#F5F9FF',
+    cursorAccent: '#F5F9FF',
     foreground: '#2B2858',
     cursor: '#5288E8',
     selectionBackground: 'rgba(110, 159, 238, 0.26)',
@@ -150,10 +148,9 @@ const PRISM_CATGIRL_THEME = {
     brightWhite: '#FFFFFF'
   },
   darkTerminal: {
-    // Pure black canvas + CSS screen on [data-persistent-terminal] = 100% lossless
-    // dark-aurora see-through with luminous starlight ANSI glyphs!
-    background: '#000000',
-    cursorAccent: '#000000',
+    // Direct-composite starlight indigo canvas (zero mix-blend-mode GPU readback!).
+    background: '#141B40',
+    cursorAccent: '#141B40',
     foreground: '#EEF5FF',
     cursor: '#93D4EB',
     selectionBackground: 'rgba(129, 179, 245, 0.34)',
@@ -184,12 +181,6 @@ const PRISM_CATGIRL_CSS = `
    - Dedicated Left-Sidebar & Right-Sidebar aurora palettes (ZERO reddish bottom-right!)
    Strictly scoped to :root[data-hermes-theme="prism-catgirl"]
    ========================================================================== */
-
-@keyframes pc-prism-flow {
-  0% { background-position: 0% 50%; }
-  50% { background-position: 100% 50%; }
-  100% { background-position: 0% 50%; }
-}
 
 /* ── DEFAULT / LEFT-SIDEBAR MODE (Light) ─────────────────────────────────── */
 :root[data-hermes-theme="${THEME_ID}"] {
@@ -235,7 +226,6 @@ const PRISM_CATGIRL_CSS = `
     #9B76DF 70%,
     #DF7AA8 100%
   );
-  --pc-shimmer-anim: pc-prism-flow 7.5s ease-in-out infinite;
 
   /* Light Standard (Left-Sidebar: richer Sky Blue down left edge + sheerer 0.32 crystal sheet + crisp visible pane border!) */
   --pc-base-bg: #EAF3FF;
@@ -686,10 +676,6 @@ const PRISM_CATGIRL_CSS = `
     linear-gradient(138deg, rgba(20, 27, 68, 0.97) 0%, rgba(27, 31, 76, 0.97) 52%, rgba(46, 28, 80, 0.97) 100%);
 }
 
-:root[data-hermes-theme="${THEME_ID}"][data-pc-shimmer="off"] {
-  --pc-shimmer-anim: none;
-}
-
 :root[data-hermes-theme="${THEME_ID}"] *::selection {
   background: var(--ui-selection-solid);
 }
@@ -863,15 +849,25 @@ const PRISM_CATGIRL_CSS = `
     0 3px 12px -2px rgba(214, 160, 228, 0.28);
 }
 
-/* ── 4. Living Iridescent Composer Input Surface ────────────────────────── */
+/* ── 4. Iridescent Composer Input Surface (Zero backdrop-filter / Zero 120Hz paint shimmer) ── */
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"] {
   background: var(--pc-comp) !important;
   border-color: transparent !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow:
     0 6px 24px -10px rgba(110, 159, 238, 0.24),
     0 4px 18px -10px rgba(214, 160, 224, 0.20),
     0 1px 3px rgba(28, 35, 80, 0.06);
   transition: box-shadow 220ms ease;
+}
+
+/* Zero GPU framebuffer blur readbacks on composer glass backing, dock cards & floating pills */
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"] > div.-z-10,
+:root[data-hermes-theme="${THEME_ID}"] .composer-fallback-surface > div.-z-10,
+:root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-root"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"]::after {
@@ -881,9 +877,7 @@ const PRISM_CATGIRL_CSS = `
   z-index: 20;
   padding: 1.5px;
   border-radius: inherit;
-  background: var(--pc-prism-loop);
-  background-size: 280% 280%;
-  background-position: 18% 50%;
+  background: var(--pc-prism-grad);
   opacity: 0.78;
   -webkit-mask:
     linear-gradient(#fff 0 0) content-box,
@@ -900,7 +894,6 @@ const PRISM_CATGIRL_CSS = `
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"]:hover::after,
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"]:focus-within::after {
   opacity: 1;
-  animation: var(--pc-shimmer-anim);
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="composer-surface"]:focus-within {
@@ -937,6 +930,8 @@ const PRISM_CATGIRL_CSS = `
 :root[data-hermes-theme="${THEME_ID}"] div[role="search"].fixed.right-4 {
   background: var(--pc-popover-bg) !important;
   border: 1px solid var(--pc-halo) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow: var(--pc-popover-shadow) !important;
 }
 
@@ -1011,19 +1006,15 @@ const PRISM_CATGIRL_CSS = `
 /* ── 8. Welcome "HERMES AGENT" Wordmark, Markdown Headings, Blockquotes & Code Cards ── */
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="aui_intro"] .fit-text {
   mix-blend-mode: normal !important;
-  filter: var(--pc-wordmark-shadow);
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="aui_intro"] .fit-text > :not([aria-hidden]) > * {
   background-image: var(--pc-wordmark-grad) !important;
-  background-size: 165% 100%;
-  background-position: 15% 50%;
+  background-size: 100% 100%;
   -webkit-background-clip: text !important;
   background-clip: text !important;
   color: transparent !important;
   -webkit-text-fill-color: transparent !important;
-  animation: var(--pc-shimmer-anim);
-  animation-duration: 11s;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-slot="aui_assistant-message-content"] .aui-md :where(h1, h2) {
@@ -1084,6 +1075,8 @@ const PRISM_CATGIRL_CSS = `
 :root[data-hermes-theme="${THEME_ID}"] .thread-jump-button {
   background: var(--pc-popover-bg) !important;
   border-color: var(--pc-halo);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow:
     0 4px 16px -4px rgba(110, 159, 238, 0.28),
     0 2px 10px -4px rgba(196, 158, 232, 0.22);
@@ -1096,11 +1089,15 @@ const PRISM_CATGIRL_CSS = `
 /* ── 10. Settings & All Overlay Modals (Antigravity V16 Frosted Prism Twin!) ── */
 :root[data-hermes-theme="${THEME_ID}"] [data-overlay-surface] {
   background-color: var(--pc-overlay-backdrop) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-overlay-surface] > div {
   background: var(--pc-overlay-bg) !important;
   border: 1px solid var(--pc-halo) !important;
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
   box-shadow: var(--pc-overlay-shadow) !important;
 }
 
@@ -1373,16 +1370,11 @@ const PRISM_CATGIRL_CSS = `
   background: var(--pc-terminal-veil) !important;
 }
 
-/* Lossless GPU blend: Light pure-white canvas -> multiply (100% aurora see-through + razor-sharp ink);
-   Dark pure-black canvas -> screen (100% dark-aurora see-through + luminous starlight ANSI text)! */
+/* Direct-composite WebGL terminal (no mix-blend-mode backdrop readback on every frame) */
 :root[data-hermes-theme="${THEME_ID}"] [data-persistent-terminal] {
   background: transparent !important;
   background-color: transparent !important;
-  mix-blend-mode: multiply !important;
-}
-
-:root[data-hermes-theme="${THEME_ID}"].dark [data-persistent-terminal] {
-  mix-blend-mode: screen !important;
+  mix-blend-mode: normal !important;
 }
 
 :root[data-hermes-theme="${THEME_ID}"] [data-terminal],
@@ -1524,18 +1516,6 @@ function syncBootCache() {
   }
 }
 
-function applyShimmerAttr(enabled) {
-  if (typeof document === 'undefined') {
-    return
-  }
-
-  if (enabled) {
-    document.documentElement.removeAttribute('data-pc-shimmer')
-  } else {
-    document.documentElement.setAttribute('data-pc-shimmer', 'off')
-  }
-}
-
 function applyIntensityAttr(intensity) {
   if (typeof document === 'undefined') {
     return
@@ -1609,51 +1589,104 @@ export default {
     const removeStyle = injectStyle()
     ctx.onDispose(removeStyle)
 
-    const shimmerOn = ctx.storage.get(SHIMMER_STORAGE_KEY, true)
-    applyShimmerAttr(Boolean(shimmerOn))
+    if (typeof document !== 'undefined') {
+      document.documentElement.removeAttribute('data-pc-shimmer')
+    }
 
-    const savedIntensity = ctx.storage.get(INTENSITY_STORAGE_KEY, 'standard')
+    let savedIntensity = ctx.storage.get(INTENSITY_STORAGE_KEY, 'standard')
     applyIntensityAttr(savedIntensity)
 
-    const savedMenuIntensity = ctx.storage.get(MENU_INTENSITY_STORAGE_KEY, 'follow')
+    let savedMenuIntensity = ctx.storage.get(MENU_INTENSITY_STORAGE_KEY, 'follow')
     applyMenuIntensityAttr(savedMenuIntensity)
 
+    let savedSideMode = ctx.storage.get(SIDE_MODE_STORAGE_KEY, 'auto')
+    let disposed = false
+
     const syncSide = () => {
-      const mode = ctx.storage.get(SIDE_MODE_STORAGE_KEY, 'auto')
-      applySideAttr(mode)
+      if (disposed) return
+      applySideAttr(savedSideMode)
     }
     syncSide()
 
-    // Lightweight auto-sync when sidebar is flipped (⇄ button) or window resizes
+    // Lightweight auto-sync when sidebar is flipped (⇄ button) or window/sidebar resizes
     if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       let rafId = 0
+      let clickTimerId = 0
+
       const scheduleSync = () => {
-        if (ctx.storage.get(SIDE_MODE_STORAGE_KEY, 'auto') !== 'auto') return
+        if (disposed || savedSideMode !== 'auto') return
         if (rafId) return
         rafId = window.requestAnimationFrame(() => {
           rafId = 0
+          if (disposed) return
           syncSide()
         })
       }
+
       const t1 = window.setTimeout(syncSide, 250)
       const t2 = window.setTimeout(syncSide, 1200)
-      const onClick = () => {
+
+      const onClick = event => {
+        if (disposed || savedSideMode !== 'auto') return
+        const target = event.target
+        const targetEl = target instanceof Element ? target : target && target.parentElement
+        if (
+          targetEl &&
+          targetEl.closest(
+            '[data-slot="aui_thread-viewport"], [data-slot="composer-surface"], [data-slot="composer-root"]'
+          )
+        ) {
+          return
+        }
         scheduleSync()
-        window.setTimeout(scheduleSync, 120)
+        if (clickTimerId) {
+          window.clearTimeout(clickTimerId)
+        }
+        clickTimerId = window.setTimeout(() => {
+          clickTimerId = 0
+          if (!disposed) {
+            scheduleSync()
+          }
+        }, 120)
       }
+
+      let resizeObserver = null
+      if (typeof ResizeObserver !== 'undefined') {
+        const sidebarEl =
+          document.querySelector('[data-slot="sidebar"]') ||
+          document.querySelector('[data-slot="sidebar-inner"]')
+        if (sidebarEl) {
+          resizeObserver = new ResizeObserver(scheduleSync)
+          resizeObserver.observe(sidebarEl)
+        }
+      }
+
       window.addEventListener('resize', scheduleSync, { passive: true })
       document.addEventListener('click', onClick, { passive: true, capture: true })
 
       ctx.onDispose(() => {
+        disposed = true
         window.clearTimeout(t1)
         window.clearTimeout(t2)
-        if (rafId) window.cancelAnimationFrame(rafId)
+        if (clickTimerId) {
+          window.clearTimeout(clickTimerId)
+          clickTimerId = 0
+        }
+        if (rafId) {
+          window.cancelAnimationFrame(rafId)
+          rafId = 0
+        }
+        if (resizeObserver) {
+          resizeObserver.disconnect()
+          resizeObserver = null
+        }
         window.removeEventListener('resize', scheduleSync)
         document.removeEventListener('click', onClick, { capture: true })
       })
     }
 
     ctx.onDispose(() => {
+      disposed = true
       if (typeof document !== 'undefined') {
         document.documentElement.removeAttribute('data-pc-shimmer')
         document.documentElement.removeAttribute('data-pc-intensity')
@@ -1678,16 +1711,13 @@ export default {
         label: '虹彩星猫: 切换侧栏方向适配（自动 / 右侧栏 / 左侧栏）',
         icon: icons.Palette,
         keywords: ['prism', 'catgirl', '虹彩星猫', 'side', 'flip', 'right', 'left', '右侧栏', '左侧栏', '翻转', '方向'],
-        detail: () => {
-          const cur = ctx.storage.get(SIDE_MODE_STORAGE_KEY, 'auto')
-          return SIDE_MODE_LABELS[cur] || SIDE_MODE_LABELS.auto
-        },
+        detail: () => SIDE_MODE_LABELS[savedSideMode] || SIDE_MODE_LABELS.auto,
         detailVariant: 'state',
         keepOpen: true,
         run: () => {
-          const cur = ctx.storage.get(SIDE_MODE_STORAGE_KEY, 'auto')
-          const idx = SIDE_MODES.indexOf(cur)
+          const idx = SIDE_MODES.indexOf(savedSideMode)
           const next = SIDE_MODES[(idx + 1) % SIDE_MODES.length]
+          savedSideMode = next
           ctx.storage.set(SIDE_MODE_STORAGE_KEY, next)
           applySideAttr(next)
           host.notify({
@@ -1707,16 +1737,13 @@ export default {
         label: '虹彩星猫: 切换炫彩渐变背景浓度',
         icon: icons.Palette,
         keywords: ['prism', 'catgirl', '虹彩星猫', '猫娘', 'theme', 'gradient', 'intensity', '炫彩', '渐变', '浓度'],
-        detail: () => {
-          const cur = ctx.storage.get(INTENSITY_STORAGE_KEY, 'standard')
-          return INTENSITY_LABELS[cur] || INTENSITY_LABELS.standard
-        },
+        detail: () => INTENSITY_LABELS[savedIntensity] || INTENSITY_LABELS.standard,
         detailVariant: 'state',
         keepOpen: true,
         run: () => {
-          const cur = ctx.storage.get(INTENSITY_STORAGE_KEY, 'standard')
-          const idx = INTENSITIES.indexOf(cur)
+          const idx = INTENSITIES.indexOf(savedIntensity)
           const next = INTENSITIES[(idx + 1) % INTENSITIES.length]
+          savedIntensity = next
           ctx.storage.set(INTENSITY_STORAGE_KEY, next)
           applyIntensityAttr(next)
           host.notify({
@@ -1736,45 +1763,18 @@ export default {
         label: '虹彩星猫: 切换右键/浮层菜单炫彩浓度（跟随 / 微彩 / 标准 / 浓郁）',
         icon: icons.Palette,
         keywords: ['prism', 'catgirl', '虹彩星猫', 'menu', 'popover', 'context', '右键', '菜单', '浮层', '浓度'],
-        detail: () => {
-          const cur = ctx.storage.get(MENU_INTENSITY_STORAGE_KEY, 'follow')
-          return MENU_INTENSITY_LABELS[cur] || MENU_INTENSITY_LABELS.follow
-        },
+        detail: () => MENU_INTENSITY_LABELS[savedMenuIntensity] || MENU_INTENSITY_LABELS.follow,
         detailVariant: 'state',
         keepOpen: true,
         run: () => {
-          const cur = ctx.storage.get(MENU_INTENSITY_STORAGE_KEY, 'follow')
-          const idx = MENU_INTENSITIES.indexOf(cur)
+          const idx = MENU_INTENSITIES.indexOf(savedMenuIntensity)
           const next = MENU_INTENSITIES[(idx + 1) % MENU_INTENSITIES.length]
+          savedMenuIntensity = next
           ctx.storage.set(MENU_INTENSITY_STORAGE_KEY, next)
           applyMenuIntensityAttr(next)
           host.notify({
             kind: 'info',
             message: `虹彩星猫菜单浓度已切换为：${MENU_INTENSITY_LABELS[next]}`
-          })
-        }
-      }
-    })
-
-    // 5. Command Palette toggle for rainbow border & wordmark shimmer
-    ctx.register({
-      id: 'toggle-shimmer',
-      area: PALETTE_AREA,
-      data: {
-        id: 'prism-catgirl-toggle-shimmer',
-        label: '虹彩星猫: 切换炫彩边框流光动画',
-        icon: icons.Palette,
-        keywords: ['prism', 'catgirl', '虹彩星猫', 'shimmer', '流光', '动画'],
-        detail: () => (ctx.storage.get(SHIMMER_STORAGE_KEY, true) ? 'on' : 'off'),
-        detailVariant: 'state',
-        keepOpen: true,
-        run: () => {
-          const next = !ctx.storage.get(SHIMMER_STORAGE_KEY, true)
-          ctx.storage.set(SHIMMER_STORAGE_KEY, next)
-          applyShimmerAttr(next)
-          host.notify({
-            kind: 'info',
-            message: next ? '虹彩星猫边框流光已开启' : '虹彩星猫边框流光已切为静态炫彩'
           })
         }
       }

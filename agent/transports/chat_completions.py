@@ -76,6 +76,27 @@ def _add_prompt_cache_key(
         api_kwargs["prompt_cache_key"] = cache_key
 
 
+def _inject_openrouter_sticky_session_id(
+    extra_body: dict[str, Any],
+    base_url: Any,
+    session_id: Any,
+) -> None:
+    """Attach OpenRouter's sticky cache-routing session_id for any openrouter.ai endpoint."""
+    if "session_id" in extra_body:
+        return
+    try:
+        from utils import base_url_host_matches
+        if not base_url_host_matches(str(base_url or ""), "openrouter.ai"):
+            return
+        from agent.portal_tags import get_conversation_context
+        from agent.transports.codex import _cache_scope_from_session_id
+        sticky_key = _cache_scope_from_session_id(get_conversation_context() or session_id)
+        if sticky_key:
+            extra_body["session_id"] = sticky_key
+    except Exception:
+        pass
+
+
 def _reasoning_config_for_model(model: str, reasoning_config: dict | None) -> dict | None:
     """Return the model's wire-compatible reasoning config."""
     if not isinstance(reasoning_config, dict):
@@ -279,18 +300,22 @@ class ChatCompletionsTransport(ProviderTransport):
         strip_extra_content = not _model_consumes_thought_signature(
             kwargs.get("model")
         )
+        _NON_WIRE_MESSAGE_KEYS = (
+            "codex_reasoning_items",
+            "codex_message_items",
+            "tool_name",
+            "effect_disposition",
+            "timestamp",  # #47868 — strict providers reject this
+            "api_content",  # persist-what-you-send sidecar
+            "message_id",  # DB reload metadata
+            "observed",  # DB / observation metadata
+            "anthropic_content_blocks",  # Anthropic->OpenAI failover sidecar
+        )
         needs_sanitize = False
         for msg in messages:
             if not isinstance(msg, dict):
                 continue
-            if (
-                "codex_reasoning_items" in msg
-                or "codex_message_items" in msg
-                or "tool_name" in msg
-                or "effect_disposition" in msg
-                or "timestamp" in msg  # #47868 — strict providers reject this
-                or "api_content" in msg  # persist-what-you-send sidecar
-            ):
+            if any(k in msg for k in _NON_WIRE_MESSAGE_KEYS):
                 needs_sanitize = True
                 break
             if any(isinstance(k, str) and k.startswith("_") for k in msg):
@@ -326,21 +351,10 @@ class ChatCompletionsTransport(ProviderTransport):
                     sanitized[msg_idx] = copied_msg
                 return copied_msg
 
-            if (
-                "codex_reasoning_items" in msg
-                or "codex_message_items" in msg
-                or "tool_name" in msg
-                or "effect_disposition" in msg
-                or "timestamp" in msg  # #47868 — leak into strict providers
-                or "api_content" in msg  # persist-what-you-send sidecar
-            ):
+            if any(k in msg for k in _NON_WIRE_MESSAGE_KEYS):
                 out_msg = mutable_msg()
-                out_msg.pop("codex_reasoning_items", None)
-                out_msg.pop("codex_message_items", None)
-                out_msg.pop("tool_name", None)
-                out_msg.pop("effect_disposition", None)
-                out_msg.pop("timestamp", None)  # #47868 — leak into strict providers
-                out_msg.pop("api_content", None)  # persist-what-you-send sidecar
+                for key in _NON_WIRE_MESSAGE_KEYS:
+                    out_msg.pop(key, None)
 
 
             # Drop all Hermes-internal scaffolding markers (``_``-prefixed).
@@ -546,6 +560,8 @@ class ChatCompletionsTransport(ProviderTransport):
         provider_prefs = params.get("provider_preferences")
         if provider_prefs and is_openrouter:
             extra_body["provider"] = provider_prefs
+        if is_openrouter:
+            _inject_openrouter_sticky_session_id(extra_body, base_url, params.get("session_id"))
 
         # Pareto Code router plugin — model-gated. Same shape as the
         # profile path in plugins/model-providers/openrouter/__init__.py;
@@ -579,6 +595,12 @@ class ChatCompletionsTransport(ProviderTransport):
                 gh_reasoning = params.get("github_reasoning_extra")
                 if gh_reasoning is not None:
                     extra_body["reasoning"] = gh_reasoning
+            elif (
+                reasoning_config
+                and isinstance(reasoning_config, dict)
+                and reasoning_config.get("enabled") is False
+            ):
+                extra_body["reasoning"] = {"enabled": False}
             else:
                 _effort = "medium"
                 if reasoning_config and isinstance(reasoning_config, dict):
@@ -603,13 +625,37 @@ class ChatCompletionsTransport(ProviderTransport):
         if additions:
             extra_body.update(additions)
 
-        if extra_body:
-            api_kwargs["extra_body"] = extra_body
-
-        # Request overrides last (service_tier etc.)
+        # Request overrides last (service_tier, provider routing, etc.) — merge
+        # extra_body dicts rather than replacing them (mirrors _build_kwargs_from_profile).
         overrides = params.get("request_overrides")
         if overrides:
-            api_kwargs.update(overrides)
+            for k, v in overrides.items():
+                if k == "extra_body" and isinstance(v, dict):
+                    extra_body.update(v)
+                else:
+                    api_kwargs[k] = v
+
+        try:
+            from agent.gemini_native_adapter import is_native_gemini_base_url
+            _legacy_native_gemini = is_native_gemini_base_url(
+                base_url, provider=provider_name
+            )
+        except Exception:
+            _legacy_native_gemini = False
+
+        if _legacy_native_gemini:
+            api_kwargs.pop("reasoning_effort", None)
+            if "thinking_config" not in extra_body and "thinkingConfig" not in extra_body:
+                raw_thinking_config = _build_gemini_thinking_config(model, reasoning_config)
+                if raw_thinking_config:
+                    extra_body["thinking_config"] = raw_thinking_config
+            extra_body = {
+                k: v for k, v in extra_body.items()
+                if k in ("thinking_config", "thinkingConfig")
+            }
+
+        if extra_body:
+            api_kwargs["extra_body"] = extra_body
 
         _add_prompt_cache_key(
             api_kwargs,
@@ -681,7 +727,10 @@ class ChatCompletionsTransport(ProviderTransport):
         # (e.g. opencode-go: mimo-v2.5-pro = 131072). For Claude models routed
         # through custom proxies, allow _ANTHROPIC_OUTPUT_LIMITS (e.g. 128000)
         # to lift CustomProfile's 65536 local-Ollama floor.
-        profile_max = profile.get_max_tokens(model)
+        try:
+            profile_max = profile.get_max_tokens(model, base_url=params.get("base_url"))
+        except TypeError:
+            profile_max = profile.get_max_tokens(model)
 
         if ephemeral is not None and max_tokens_fn:
             api_kwargs.update(max_tokens_fn(ephemeral))
@@ -743,22 +792,37 @@ class ChatCompletionsTransport(ProviderTransport):
                 else:
                     api_kwargs[k] = v
 
+        _inject_openrouter_sticky_session_id(
+            extra_body,
+            params.get("base_url"),
+            params.get("session_id"),
+        )
+
+        try:
+            from agent.gemini_native_adapter import is_native_gemini_base_url
+            _profile_provider = params.get("provider_name") or getattr(profile, "name", "")
+            _native_gemini = is_native_gemini_base_url(
+                params.get("base_url"), provider=_profile_provider
+            )
+        except Exception:
+            _native_gemini = False
+
+        if _native_gemini and profile.name == "custom":
+            api_kwargs.pop("reasoning_effort", None)
+            if "thinking_config" not in extra_body and "thinkingConfig" not in extra_body:
+                raw_thinking = _build_gemini_thinking_config(model, reasoning_config)
+                if raw_thinking:
+                    extra_body["thinking_config"] = raw_thinking
+
         if extra_body:
-            # Native Gemini (generativelanguage.googleapis.com, non-/openai)
+            # Native Gemini (generativelanguage.googleapis.com, non-/openai,
+            # Vertex native, or explicit gemini_native custom providers)
             # speaks Google's REST schema, not OpenAI's. OpenAI-style extra_body
             # keys (tags, reasoning, provider, plugins, …) are unknown fields
             # there and Gemini rejects the whole request with a non-retryable
             # HTTP 400 ("Invalid JSON payload received. Unknown name 'tags'").
-            # This happens when a profile that emits extra_body (e.g. the Nous
-            # profile's portal `tags`) is active but the resolved endpoint is a
-            # Gemini base_url — typical when only Google credentials are set and
-            # a fallback/aux call lands on Gemini. The native client only reads
-            # thinking_config from extra_body, so drop everything else here.
-            try:
-                from agent.gemini_native_adapter import is_native_gemini_base_url
-                _native_gemini = is_native_gemini_base_url(params.get("base_url"))
-            except Exception:
-                _native_gemini = False
+            # The native client only reads thinking_config from extra_body, so
+            # drop everything else here.
             if _native_gemini:
                 extra_body = {
                     k: v for k, v in extra_body.items()

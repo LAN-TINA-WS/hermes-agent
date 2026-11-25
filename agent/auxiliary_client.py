@@ -2368,7 +2368,7 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
             if provider_id == "gemini":
                 from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
-                if is_native_gemini_base_url(base_url):
+                if is_native_gemini_base_url(base_url, provider=provider_id):
                     return GeminiNativeClient(api_key=api_key, base_url=base_url), model
             extra = {}
             if base_url_host_matches(base_url, "api.kimi.com"):
@@ -2408,7 +2408,7 @@ def _resolve_api_key_provider() -> Tuple[Optional[OpenAI], Optional[str]]:
         if provider_id == "gemini":
             from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
-            if is_native_gemini_base_url(base_url):
+            if is_native_gemini_base_url(base_url, provider=provider_id):
                 return GeminiNativeClient(api_key=api_key, base_url=base_url), model
         extra = {}
         if base_url_host_matches(base_url, "api.kimi.com"):
@@ -3248,6 +3248,120 @@ def _validate_base_url(base_url: str) -> None:
         ) from exc
 
 
+def _extract_entry_extra_headers(custom_entry: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Extract sanitized string HTTP headers from a custom provider entry."""
+    if not isinstance(custom_entry, dict):
+        return {}
+    raw = custom_entry.get("extra_headers")
+    if not isinstance(raw, dict):
+        return {}
+    out: Dict[str, str] = {}
+    for k, v in raw.items():
+        ks = str(k or "").strip()
+        if ks and v is not None:
+            out[ks] = str(v)
+    return out
+
+
+def _merge_custom_client_headers(
+    base_url: str,
+    headers: Optional[Dict[str, str]] = None,
+    *,
+    custom_entry: Optional[Dict[str, Any]] = None,
+) -> Tuple[Dict[str, str], Dict[str, str]]:
+    """Merge OpenRouter headers, user default headers, and custom provider extra_headers.
+
+    Returns ``(merged_headers, provider_extra_headers)``.
+    """
+    merged: Dict[str, str] = dict(headers or {})
+    if base_url and base_url_host_matches(base_url, "openrouter.ai"):
+        for k, v in build_or_headers().items():
+            merged.setdefault(k, v)
+    user_merged = _apply_user_default_headers(merged or None)
+    if user_merged:
+        merged = dict(user_merged)
+    if custom_entry is not None:
+        provider_extra_headers = _extract_entry_extra_headers(custom_entry)
+    else:
+        try:
+            from hermes_cli.config import get_custom_provider_extra_headers
+
+            provider_extra_headers = dict(
+                get_custom_provider_extra_headers(base_url) or {}
+            )
+        except Exception:
+            provider_extra_headers = {}
+    if provider_extra_headers:
+        merged.update(provider_extra_headers)
+    return merged, provider_extra_headers
+
+
+def _lookup_custom_provider_extra_body(
+    *,
+    provider: str,
+    model: str,
+    base_url: str,
+    custom_entry: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve provider-level ``extra_body`` for custom / named custom providers."""
+    if isinstance(custom_entry, dict):
+        eb = custom_entry.get("extra_body")
+        return copy.deepcopy(eb) if isinstance(eb, dict) and eb else {}
+    if not base_url:
+        return {}
+    try:
+        from agent.agent_init import _custom_provider_extra_body_for_agent
+        from hermes_cli.config import (
+            get_compatible_custom_providers,
+            load_config_readonly,
+        )
+
+        entries = get_compatible_custom_providers(load_config_readonly())
+        found = _custom_provider_extra_body_for_agent(
+            provider=provider,
+            model=model,
+            base_url=base_url,
+            custom_providers=entries,
+        )
+        return copy.deepcopy(found) if isinstance(found, dict) and found else {}
+    except Exception:
+        return {}
+
+
+def _attach_client_provider_metadata(
+    client: Any,
+    *,
+    provider_extra_body: Optional[Dict[str, Any]] = None,
+    custom_extra_headers: Optional[Dict[str, str]] = None,
+    resolved_provider: Optional[str] = None,
+) -> Any:
+    """Attach provider-level metadata onto a constructed auxiliary client."""
+    if client is None:
+        return client
+    try:
+        if provider_extra_body:
+            client._hermes_provider_extra_body = copy.deepcopy(provider_extra_body)
+        if custom_extra_headers:
+            client._hermes_custom_extra_headers = dict(custom_extra_headers)
+        if resolved_provider:
+            client._hermes_resolved_provider = str(resolved_provider)
+    except Exception:
+        pass
+    return client
+
+
+def _propagate_client_provider_metadata(src: Any, dst: Any) -> Any:
+    """Copy provider-level metadata across client wrappers and sync->async conversion."""
+    if src is None or dst is None or src is dst:
+        return dst
+    return _attach_client_provider_metadata(
+        dst,
+        provider_extra_body=getattr(src, "_hermes_provider_extra_body", None),
+        custom_extra_headers=getattr(src, "_hermes_custom_extra_headers", None),
+        resolved_provider=getattr(src, "_hermes_resolved_provider", None),
+    )
+
+
 def _try_custom_endpoint() -> Tuple[Optional[Any], Optional[str]]:
     runtime = _resolve_custom_runtime()
     if len(runtime) == 2:
@@ -3263,16 +3377,24 @@ def _try_custom_endpoint() -> Tuple[Optional[Any], Optional[str]]:
     logger.debug("Auxiliary client: custom endpoint (%s, api_mode=%s)", model, custom_mode or "chat_completions")
     _clean_base, _dq = _extract_url_query_params(custom_base)
     _extra = {"default_query": _dq} if _dq else {}
-    # User-configured model.default_headers override the SDK's identifying
-    # headers (User-Agent: OpenAI/Python ..., X-Stainless-*) on this custom
-    # endpoint's auxiliary calls too — matching the main agent client so the
-    # whole session reaches a gateway/WAF that rejects the SDK fingerprint. (#40033)
-    _custom_headers = _apply_user_default_headers(None)
+    # User-configured model.default_headers, OpenRouter attribution headers
+    # (when targeting openrouter.ai), and providers.<name>.extra_headers.
+    _custom_headers, _prov_extra_headers = _merge_custom_client_headers(_clean_base)
     if _custom_headers:
         _extra["default_headers"] = _custom_headers
+    _custom_eb = _lookup_custom_provider_extra_body(
+        provider="custom", model=model, base_url=_clean_base,
+    )
     if custom_mode == "codex_responses":
         real_client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra)
-        return CodexAuxiliaryClient(real_client, model), model
+        wrapped = CodexAuxiliaryClient(real_client, model)
+        _attach_client_provider_metadata(
+            wrapped,
+            provider_extra_body=_custom_eb,
+            custom_extra_headers=_prov_extra_headers,
+            resolved_provider="custom",
+        )
+        return wrapped, model
     if custom_mode == "anthropic_messages":
         # Third-party Anthropic-compatible gateway (MiniMax, Zhipu GLM,
         # LiteLLM proxies, etc.).  Must NEVER be treated as OAuth —
@@ -3285,16 +3407,44 @@ def _try_custom_endpoint() -> Tuple[Optional[Any], Optional[str]]:
                 "Custom endpoint declares api_mode=anthropic_messages but the "
                 "anthropic SDK is not installed — falling back to OpenAI-wire."
             )
-            return _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra), model
-        return (
-            AnthropicAuxiliaryClient(real_client, model, custom_key, custom_base, is_oauth=False),
-            model,
+            fb_client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra)
+            _attach_client_provider_metadata(
+                fb_client,
+                provider_extra_body=_custom_eb,
+                custom_extra_headers=_prov_extra_headers,
+                resolved_provider="custom",
+            )
+            return fb_client, model
+        ant_client = AnthropicAuxiliaryClient(real_client, model, custom_key, custom_base, is_oauth=False)
+        _attach_client_provider_metadata(
+            ant_client,
+            provider_extra_body=_custom_eb,
+            custom_extra_headers=_prov_extra_headers,
+            resolved_provider="custom",
         )
+        return ant_client, model
+    from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+    if is_native_gemini_base_url(_clean_base, provider="custom"):
+        _gn_kw = {"default_headers": _custom_headers} if _custom_headers else {}
+        gn_client = GeminiNativeClient(api_key=custom_key, base_url=_clean_base, **_gn_kw)
+        _attach_client_provider_metadata(
+            gn_client,
+            provider_extra_body=_custom_eb,
+            custom_extra_headers=_prov_extra_headers,
+            resolved_provider="custom",
+        )
+        return gn_client, model
     # URL-based anthropic detection for custom endpoints that didn't set
     # api_mode explicitly (e.g. kimi.com/coding reached via custom config).
     _fallback_client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **_extra)
     _fallback_client = _maybe_wrap_anthropic(
         _fallback_client, model, custom_key, custom_base, custom_mode,
+    )
+    _attach_client_provider_metadata(
+        _fallback_client,
+        provider_extra_body=_custom_eb,
+        custom_extra_headers=_prov_extra_headers,
+        resolved_provider="custom",
     )
     return _fallback_client, model
 
@@ -4335,6 +4485,7 @@ def _retry_same_provider_sync(
         reasoning_config=reasoning_config,
         base_url=retry_base or resolved_base_url,
         task=task,
+        provider_extra_body=getattr(retry_client, "_hermes_provider_extra_body", None),
     )
     # Preserve per-request attribution headers (e.g. Copilot's
     # ``x-initiator: user``) across the rebuilt-client retry — dropping them
@@ -4410,6 +4561,7 @@ async def _retry_same_provider_async(
         reasoning_config=reasoning_config,
         base_url=retry_base or resolved_base_url,
         task=task,
+        provider_extra_body=getattr(retry_client, "_hermes_provider_extra_body", None),
     )
     # Preserve per-request attribution headers across the rebuilt-client
     # retry — see the sync variant above (#60293).
@@ -4739,7 +4891,8 @@ def _call_fallback_candidate_sync(
         temperature=temperature, max_tokens=max_tokens,
         tools=fallback_tools, timeout=effective_timeout,
         extra_body=effective_extra_body, reasoning_config=reasoning_config,
-        base_url=destination.base_url, task=task)
+        base_url=destination.base_url, task=task,
+        provider_extra_body=getattr(fb_client, "_hermes_provider_extra_body", None))
     try:
         return _validate_llm_response(
             _relay_sync_completion(
@@ -4784,7 +4937,8 @@ def _call_fallback_candidate_sync(
                     tools=retry_tools, timeout=effective_timeout,
                     extra_body=effective_extra_body,
                     reasoning_config=reasoning_config,
-                    base_url=retry_destination.base_url, task=task)
+                    base_url=retry_destination.base_url, task=task,
+                    provider_extra_body=getattr(retry_client, "_hermes_provider_extra_body", None))
                 try:
                     return _validate_llm_response(
                         _relay_sync_completion(
@@ -4845,7 +4999,8 @@ async def _call_fallback_candidate_async(
         temperature=temperature, max_tokens=max_tokens,
         tools=fallback_tools, timeout=effective_timeout,
         extra_body=effective_extra_body, reasoning_config=reasoning_config,
-        base_url=destination.base_url, task=task)
+        base_url=destination.base_url, task=task,
+        provider_extra_body=getattr(fb_client, "_hermes_provider_extra_body", None))
     try:
         return _validate_llm_response(
             await _relay_async_completion(
@@ -4891,7 +5046,8 @@ async def _call_fallback_candidate_async(
                     tools=retry_tools, timeout=effective_timeout,
                     extra_body=effective_extra_body,
                     reasoning_config=reasoning_config,
-                    base_url=retry_destination.base_url, task=task)
+                    base_url=retry_destination.base_url, task=task,
+                    provider_extra_body=getattr(retry_client, "_hermes_provider_extra_body", None))
                 try:
                     return _validate_llm_response(
                         await _relay_async_completion(
@@ -5617,16 +5773,16 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     from openai import AsyncOpenAI
 
     if isinstance(sync_client, CodexAuxiliaryClient):
-        return AsyncCodexAuxiliaryClient(sync_client), model
+        return _propagate_client_provider_metadata(sync_client, AsyncCodexAuxiliaryClient(sync_client)), model
     if isinstance(sync_client, AnthropicAuxiliaryClient):
-        return AsyncAnthropicAuxiliaryClient(sync_client), model
+        return _propagate_client_provider_metadata(sync_client, AsyncAnthropicAuxiliaryClient(sync_client)), model
     if isinstance(sync_client, BedrockAuxiliaryClient):
-        return AsyncBedrockAuxiliaryClient(sync_client), model
+        return _propagate_client_provider_metadata(sync_client, AsyncBedrockAuxiliaryClient(sync_client)), model
     try:
         from agent.gemini_native_adapter import GeminiNativeClient, AsyncGeminiNativeClient
 
         if isinstance(sync_client, GeminiNativeClient):
-            return AsyncGeminiNativeClient(sync_client), model
+            return _propagate_client_provider_metadata(sync_client, AsyncGeminiNativeClient(sync_client)), model
     except ImportError:
         pass
     try:
@@ -5674,6 +5830,11 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     _merged_async = _apply_user_default_headers(async_kwargs.get("default_headers"))
     if _merged_async:
         async_kwargs["default_headers"] = _merged_async
+    _sync_custom_hdrs = getattr(sync_client, "_hermes_custom_extra_headers", None)
+    if isinstance(_sync_custom_hdrs, dict) and _sync_custom_hdrs:
+        _hdrs = dict(async_kwargs.get("default_headers") or {})
+        _hdrs.update(_sync_custom_hdrs)
+        async_kwargs["default_headers"] = _hdrs
     async_kwargs = {
         **_openai_http_client_kwargs(sync_base_url, async_mode=True),
         **async_kwargs,
@@ -5681,7 +5842,9 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     # See _create_openai_client: disable SDK-internal retries so Hermes owns
     # the auxiliary retry/timeout budget (issue #54465).
     async_kwargs.setdefault("max_retries", 0)
-    return AsyncOpenAI(**async_kwargs), model
+    async_client = AsyncOpenAI(**async_kwargs)
+    _propagate_client_provider_metadata(sync_client, async_client)
+    return async_client, model
 
 
 def _normalize_resolved_model(model_name: Optional[str], provider: str) -> Optional[str]:
@@ -5864,12 +6027,15 @@ def resolve_provider_client(
                 "(api_mode=%s, model=%s, base_url=%s)",
                 api_mode or "auto-detected", final_model_str,
                 base_url_str[:60] if base_url_str else "")
-            return CodexAuxiliaryClient(client_obj, final_model_str)
+            return _propagate_client_provider_metadata(
+                client_obj, CodexAuxiliaryClient(client_obj, final_model_str)
+            )
         # Anthropic-wire endpoints: rewrap plain OpenAI clients so
         # chat.completions.create() is translated to /v1/messages.
-        return _maybe_wrap_anthropic(
+        wrapped_ant = _maybe_wrap_anthropic(
             client_obj, final_model_str, api_key_str, base_url_str, api_mode,
         )
+        return _propagate_client_provider_metadata(client_obj, wrapped_ant)
 
     # ── Auto: try all providers in priority order ────────────────────
     if provider == "auto":
@@ -6043,10 +6209,40 @@ def resolve_provider_client(
                         extra["default_headers"] = dict(_ph_custom.default_headers)
                 except Exception:
                     pass
-            _merged_custom = _apply_user_default_headers(extra.get("default_headers"))
+            _merged_custom, _prov_hdrs_custom = _merge_custom_client_headers(
+                custom_base, extra.get("default_headers")
+            )
             if _merged_custom:
                 extra["default_headers"] = _merged_custom
+            _eff_custom_prov = (
+                str(main_runtime.get("provider") or "").strip()
+                if isinstance(main_runtime, dict) and main_runtime.get("provider")
+                else provider
+            )
+            _custom_eb = _lookup_custom_provider_extra_body(
+                provider=_eff_custom_prov,
+                model=final_model or "",
+                base_url=custom_base,
+            )
+            from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+            if is_native_gemini_base_url(custom_base, provider=_eff_custom_prov):
+                _gn_kw = {"default_headers": extra["default_headers"]} if extra.get("default_headers") else {}
+                client = GeminiNativeClient(api_key=custom_key, base_url=_clean_base, **_gn_kw)
+                _attach_client_provider_metadata(
+                    client,
+                    provider_extra_body=_custom_eb,
+                    custom_extra_headers=_prov_hdrs_custom,
+                    resolved_provider=_eff_custom_prov,
+                )
+                return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
+                        else (client, final_model))
             client = _create_openai_client(api_key=custom_key, base_url=_clean_base, **extra)
+            _attach_client_provider_metadata(
+                client,
+                provider_extra_body=_custom_eb,
+                custom_extra_headers=_prov_hdrs_custom,
+                resolved_provider=_eff_custom_prov,
+            )
             client = _wrap_if_needed(client, final_model, custom_base, custom_key)
             return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                     else (client, final_model))
@@ -6123,9 +6319,22 @@ def resolve_provider_client(
                     raw_base_for_wrap = custom_base
                 _clean_base2, _dq2 = _extract_url_query_params(openai_base)
                 _extra2 = {"default_query": _dq2} if _dq2 else {}
-                _headers2 = _apply_user_default_headers(_extra2.get("default_headers"))
+                _custom_prov_name = str(
+                    custom_entry.get("provider_key") or original_provider or provider
+                ).strip()
+                _headers2, _prov_hdrs2 = _merge_custom_client_headers(
+                    custom_base,
+                    _extra2.get("default_headers"),
+                    custom_entry=custom_entry,
+                )
                 if _headers2:
                     _extra2["default_headers"] = _headers2
+                _entry_eb = _lookup_custom_provider_extra_body(
+                    provider=_custom_prov_name,
+                    model=final_model or "",
+                    base_url=custom_base,
+                    custom_entry=custom_entry,
+                )
                 logger.debug(
                     "resolve_provider_client: named custom provider %r (%s, api_mode=%s)",
                     provider, final_model, entry_api_mode or "chat_completions")
@@ -6148,19 +6357,59 @@ def resolve_provider_client(
                         _fallback_base = _to_openai_base_url(custom_base)
                         _fb_clean, _fb_dq = _extract_url_query_params(_fallback_base)
                         _fb_extra = {"default_query": _fb_dq} if _fb_dq else {}
-                        _fb_headers = _apply_user_default_headers(_fb_extra.get("default_headers"))
+                        _fb_headers, _fb_prov_hdrs = _merge_custom_client_headers(
+                            _fallback_base,
+                            _fb_extra.get("default_headers"),
+                            custom_entry=custom_entry,
+                        )
                         if _fb_headers:
                             _fb_extra["default_headers"] = _fb_headers
                         client = _create_openai_client(api_key=custom_key, base_url=_fb_clean, **_fb_extra)
+                        _attach_client_provider_metadata(
+                            client,
+                            provider_extra_body=_entry_eb,
+                            custom_extra_headers=_fb_prov_hdrs,
+                            resolved_provider=_custom_prov_name,
+                        )
                         return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
                                 else (client, final_model))
                     sync_anthropic = AnthropicAuxiliaryClient(
                         real_client, final_model, custom_key, custom_base, is_oauth=False,
                     )
+                    _attach_client_provider_metadata(
+                        sync_anthropic,
+                        provider_extra_body=_entry_eb,
+                        custom_extra_headers=_prov_hdrs2,
+                        resolved_provider=_custom_prov_name,
+                    )
                     if async_mode:
-                        return AsyncAnthropicAuxiliaryClient(sync_anthropic), final_model
+                        return _propagate_client_provider_metadata(
+                            sync_anthropic, AsyncAnthropicAuxiliaryClient(sync_anthropic)
+                        ), final_model
                     return sync_anthropic, final_model
+                from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+                if is_native_gemini_base_url(custom_base, provider=_custom_prov_name):
+                    _gn_clean, _ = _extract_url_query_params(custom_base)
+                    client = GeminiNativeClient(
+                        api_key=custom_key,
+                        base_url=_gn_clean,
+                        **({"default_headers": _headers2} if _headers2 else {}),
+                    )
+                    _attach_client_provider_metadata(
+                        client,
+                        provider_extra_body=_entry_eb,
+                        custom_extra_headers=_prov_hdrs2,
+                        resolved_provider=_custom_prov_name,
+                    )
+                    return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
+                            else (client, final_model))
                 client = _create_openai_client(api_key=custom_key, base_url=_clean_base2, **_extra2)
+                _attach_client_provider_metadata(
+                    client,
+                    provider_extra_body=_entry_eb,
+                    custom_extra_headers=_prov_hdrs2,
+                    resolved_provider=_custom_prov_name,
+                )
                 # codex_responses or inherited auto-detect (via _wrap_if_needed).
                 # _wrap_if_needed reads the closed-over `api_mode` (the task-level
                 # override). Named-provider entry api_mode=codex_responses also
@@ -6168,7 +6417,9 @@ def resolve_provider_client(
                 if entry_api_mode == "codex_responses" and not isinstance(
                     client, CodexAuxiliaryClient
                 ):
-                    client = CodexAuxiliaryClient(client, final_model)
+                    client = _propagate_client_provider_metadata(
+                        client, CodexAuxiliaryClient(client, final_model)
+                    )
                 else:
                     client = _wrap_if_needed(client, final_model, raw_base_for_wrap, custom_key)
                 return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
@@ -6289,7 +6540,7 @@ def resolve_provider_client(
         if provider == "gemini":
             from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
 
-            if is_native_gemini_base_url(base_url):
+            if is_native_gemini_base_url(base_url, provider=provider):
                 client = GeminiNativeClient(api_key=api_key, base_url=base_url)
                 logger.debug("resolve_provider_client: %s (%s)", provider, final_model)
                 return (_to_async_client(client, final_model, is_vision=is_vision) if async_mode
@@ -6427,7 +6678,7 @@ def resolve_provider_client(
             from agent.vertex_adapter import vertex_base_url_for_model
             from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
             base_url = vertex_base_url_for_model(base_url, final_model)
-            if is_native_gemini_base_url(base_url):
+            if is_native_gemini_base_url(base_url, provider=provider):
                 client = GeminiNativeClient(api_key=token, base_url=base_url)
             else:
                 from openai import OpenAI
@@ -7882,6 +8133,7 @@ def _build_call_kwargs(
     reasoning_config: Optional[dict] = None,
     base_url: Optional[str] = None,
     task: Optional[str] = None,
+    provider_extra_body: Optional[dict] = None,
 ) -> dict:
     """Build kwargs for .chat.completions.create() with model/provider adjustments."""
     kwargs: Dict[str, Any] = {
@@ -7949,7 +8201,9 @@ def _build_call_kwargs(
         if not _is_gemini_native and _effective_base:
             try:
                 from agent.gemini_native_adapter import is_native_gemini_base_url
-                _is_gemini_native = is_native_gemini_base_url(_effective_base)
+                _is_gemini_native = is_native_gemini_base_url(
+                    _effective_base, provider=_provider_norm
+                )
             except Exception:
                 pass
         _nous_on_messages = False
@@ -8001,6 +8255,19 @@ def _build_call_kwargs(
     effective_base = base_url or (
         _current_custom_base_url() if provider == "custom" else ""
     )
+    if (
+        not effective_base
+        and provider
+        and str(provider).strip().lower() not in {"", "auto", "custom"}
+    ):
+        try:
+            from hermes_cli.runtime_provider import _get_named_custom_provider
+
+            _ncp_entry = _get_named_custom_provider(str(provider).strip())
+            if isinstance(_ncp_entry, dict) and _ncp_entry.get("base_url"):
+                effective_base = str(_ncp_entry["base_url"]).strip()
+        except Exception:
+            pass
     profile_body: Dict[str, Any] = {}
     profile_reasoning_extra: Dict[str, Any] = {}
     profile_top_level: Dict[str, Any] = {}
@@ -8016,7 +8283,7 @@ def _build_call_kwargs(
             _eff_host = base_url_hostname(effective_base)
             if _is_vertex_host(_eff_host):
                 _profile_name = "vertex"
-            elif is_native_gemini_base_url(effective_base):
+            elif is_native_gemini_base_url(effective_base, provider=_profile_name):
                 _profile_name = "gemini"
         if (
             reasoning_config is None
@@ -8060,8 +8327,26 @@ def _build_call_kwargs(
         )
 
     kwargs.update(profile_top_level)
-    merged_extra = dict(extra_body or {})
-    merged_extra.update(profile_body)
+    # Provider-level extra_body (e.g. OpenRouter-Flex service_tier / provider
+    # routing) is merged BEFORE task/caller overrides so caller overrides win
+    # while Flex constraints always apply on named custom, bare custom, and
+    # auto-resolved calls.
+    _resolved_provider_eb: Dict[str, Any] = {}
+    if isinstance(provider_extra_body, dict) and provider_extra_body:
+        _resolved_provider_eb = copy.deepcopy(provider_extra_body)
+    elif effective_base and str(provider or "").strip().lower() not in {"", "auto"}:
+        _resolved_provider_eb = _lookup_custom_provider_extra_body(
+            provider=str(provider or ""),
+            model=str(model or ""),
+            base_url=effective_base,
+        )
+    merged_extra: Dict[str, Any] = {}
+    if _resolved_provider_eb:
+        merged_extra.update(_resolved_provider_eb)
+    if extra_body:
+        merged_extra.update(extra_body)
+    for _pk, _pv in profile_body.items():
+        merged_extra.setdefault(_pk, _pv)
     merged_extra.update(profile_reasoning_extra)
     if (
         reasoning_config
@@ -8091,6 +8376,22 @@ def _build_call_kwargs(
                 sticky_key = None
             if sticky_key:
                 merged_extra["session_id"] = sticky_key
+    # OpenRouter sticky session_id for ANY openrouter.ai endpoint (openrouter_flex,
+    # custom, and auto-resolved calls, not just the built-in openrouter profile).
+    if (
+        "session_id" not in merged_extra
+        and effective_base
+        and base_url_host_matches(effective_base, "openrouter.ai")
+    ):
+        try:
+            from agent.portal_tags import get_conversation_context
+            from agent.transports.codex import _cache_scope_from_session_id
+
+            _or_sticky_key = _cache_scope_from_session_id(get_conversation_context())
+        except Exception:
+            _or_sticky_key = None
+        if _or_sticky_key:
+            merged_extra["session_id"] = _or_sticky_key
     if merged_extra:
         kwargs["extra_body"] = merged_extra
 
@@ -8840,7 +9141,8 @@ def _call_llm_impl(
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         reasoning_config=reasoning_config,
-        base_url=_base_info or resolved_base_url, task=task)
+        base_url=_base_info or resolved_base_url, task=task,
+        provider_extra_body=getattr(client, "_hermes_provider_extra_body", None))
     if extra_headers:
         kwargs["extra_headers"] = dict(extra_headers)
 
@@ -9610,7 +9912,8 @@ async def _async_call_llm_impl(
         temperature=temperature, max_tokens=max_tokens,
         tools=tools, timeout=effective_timeout, extra_body=effective_extra_body,
         reasoning_config=reasoning_config,
-        base_url=_client_base or resolved_base_url, task=task)
+        base_url=_client_base or resolved_base_url, task=task,
+        provider_extra_body=getattr(client, "_hermes_provider_extra_body", None))
 
     # Convert image blocks for Anthropic-compatible endpoints (e.g. MiniMax)
     if _is_anthropic_compat_endpoint(resolved_provider, _client_base):

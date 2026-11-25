@@ -64,6 +64,32 @@ def _context_thread_target(callback):
     return lambda: context.run(callback)
 
 
+def _usage_has_nonzero_tokens(usage: Any) -> bool:
+    """Return True when a provider usage object reports any non-zero token count."""
+    if usage is None:
+        return False
+    for attr in (
+        "prompt_tokens",
+        "completion_tokens",
+        "total_tokens",
+        "input_tokens",
+        "output_tokens",
+        "cache_read_input_tokens",
+        "cache_creation_input_tokens",
+    ):
+        val = getattr(usage, attr, None)
+        if val is None and isinstance(usage, dict):
+            val = usage.get(attr)
+        if val is None or isinstance(val, bool):
+            continue
+        try:
+            if int(val) > 0:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False
+
+
 def _ra():
     """Lazy ``run_agent`` reference.
 
@@ -2059,6 +2085,21 @@ def try_activate_fallback(agent, reason: "FailoverReason | None" = None) -> bool
             )
         )
 
+        # Scrub previous custom-provider extra_body overrides (e.g. Flex
+        # service_tier) and attach any extra_body configured for the fallback.
+        try:
+            from agent.agent_init import _refresh_custom_provider_extra_body
+
+            _refresh_custom_provider_extra_body(
+                agent,
+                getattr(agent, "_custom_providers", None) or [],
+            )
+        except Exception as _eb_err:
+            logger.debug(
+                "Fallback %s: failed to refresh custom provider extra_body: %s",
+                fb_model, _eb_err,
+            )
+
         # LM Studio: preload before probing the fallback's context length.
         agent._ensure_lmstudio_runtime_loaded()
 
@@ -2358,6 +2399,25 @@ def handle_max_iterations(agent, messages: list, api_call_count: int) -> str:
                     summary_extra_body["plugins"] = [
                         {"id": "pareto-router", "min_coding_score": _ps}
                     ]
+
+            if summary_extra_body is not None:
+                _req_overrides = getattr(agent, "request_overrides", None)
+                if isinstance(_req_overrides, dict):
+                    _override_eb = _req_overrides.get("extra_body")
+                    if isinstance(_override_eb, dict):
+                        summary_extra_body.update(_override_eb)
+                try:
+                    from agent.transports.chat_completions import (
+                        _inject_openrouter_sticky_session_id,
+                    )
+
+                    _inject_openrouter_sticky_session_id(
+                        summary_extra_body,
+                        getattr(agent, "base_url", None),
+                        getattr(agent, "session_id", None),
+                    )
+                except Exception:
+                    pass
 
             if summary_extra_body:
                 summary_kwargs["extra_body"] = summary_extra_body
@@ -3136,7 +3196,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 ),
             }
             # Native Gemini rejects OpenAI's usage-streaming extension.
-            if not is_native_gemini_base_url(agent.base_url):
+            _stream_provider = str(
+                getattr(agent, "requested_provider", None)
+                or getattr(agent, "provider", "")
+                or ""
+            ).strip()
+            if not is_native_gemini_base_url(agent.base_url, provider=_stream_provider):
                 stream_kwargs["stream_options"] = {"include_usage": True}
             request_client = _set_request_client(
                 agent._create_request_openai_client(
@@ -3291,9 +3356,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             if not chunk.choices:
                 if hasattr(chunk, "model") and chunk.model:
                     model_name = chunk.model
-                # Usage comes in the final chunk with empty choices
+                # Usage comes in the final chunk with empty choices. Guard
+                # against trailing all-zero usage chunks overwriting an
+                # earlier valid non-zero usage object.
                 if hasattr(chunk, "usage") and chunk.usage:
-                    usage_obj = chunk.usage
+                    if usage_obj is None or _usage_has_nonzero_tokens(chunk.usage):
+                        usage_obj = chunk.usage
                 continue
 
             delta = chunk.choices[0].delta
@@ -3445,9 +3513,14 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     getattr(chunk.choices[0], "provider_finish_message", "") or ""
                 )
 
-            # Usage in the final chunk
+            # Usage in the final chunk (never let an all-zero trailing chunk
+            # overwrite a non-zero usage_obj captured from an earlier chunk).
             if hasattr(chunk, "usage") and chunk.usage:
-                usage_obj = chunk.usage
+                if usage_obj is None or _usage_has_nonzero_tokens(chunk.usage):
+                    usage_obj = chunk.usage
+
+        if usage_obj is not None and not _usage_has_nonzero_tokens(usage_obj):
+            usage_obj = None
 
         _close_managed_stream()
 

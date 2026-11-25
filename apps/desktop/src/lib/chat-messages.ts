@@ -1131,6 +1131,12 @@ export function preserveLocalAssistantErrors(
   nextMessages: ChatMessage[],
   currentMessages: ChatMessage[]
 ): ChatMessage[] {
+  // Fast path: 99.9% of transcripts have zero local assistant error messages,
+  // so skip allocating Maps/Sets and cloning every message in the transcript.
+  if (!currentMessages.some(message => message.role === 'assistant' && Boolean(message.error) && !message.hidden)) {
+    return nextMessages
+  }
+
   const localById = new Map(currentMessages.map(message => [message.id, message]))
 
   const mergedNextMessages = nextMessages.map(message => {

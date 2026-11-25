@@ -223,6 +223,10 @@ _LONG_HANDLERS = frozenset(
         "complete.path",
         "complete.slash",
         "cron.manage",
+        # File/image uploads decode multi-MiB base64 payloads and write to disk;
+        # keep them off the reader loop so interrupts/heartbeats stay responsive.
+        "file.attach",
+        "image.attach_bytes",
         "insights.get",
         "llm.oneshot",
         # model.options builds the full picker payload — per-provider credential
@@ -247,6 +251,7 @@ _LONG_HANDLERS = frozenset(
         "pet.thumb",
         "learning.frames",
         "plugins.manage",
+        "preview.restart",
         # reload.mcp shuts down and rediscovers every MCP server — with a
         # flapping server (retry loops, connect timeouts up to 120s) that can
         # block for minutes. Inline it froze the reader thread: config.set,
@@ -282,8 +287,12 @@ _LONG_HANDLERS = frozenset(
         "session.active_list",
         "session.branch",
         "session.compress",
+        # Read-only DB history reconciliation and full JSON session exports can
+        # block on SQLite/filesystem I/O — run them off the reader loop.
+        "session.history",
         "session.list",
         "session.resume",
+        "session.save",
         # Workspace re-home runs git branch/root subprocess probes against an
         # arbitrary folder — inline they'd stall the reader on a slow mount.
         "session.workspace.move",
@@ -2216,31 +2225,101 @@ def _start_agent_build(sid: str, session: dict) -> None:
                     # provider and fail with "No LLM provider configured".
                     kw.update(resume_overrides)
                 else:
-                    # Model/effort/fast the desktop picked for a brand-new chat
-                    # ride in as per-session overrides so the first build uses
-                    # them directly (no global config, no build-then-switch).
-                    if override := current.get("model_override"):
-                        kw["model_override"] = override
+                    # Effort/fast the desktop picked for a brand-new chat ride
+                    # in as per-session overrides so the first build uses them
+                    # directly (no global config, no build-then-switch).
                     if (reasoning := current.get("create_reasoning_override")) is not None:
                         kw["reasoning_config_override"] = reasoning
                     if (tier := current.get("create_service_tier_override")) is not None:
                         kw["service_tier_override"] = tier
+                # A live session model_override (e.g. a user /model switch on a
+                # cold-resumed or lazy session) ALWAYS takes precedence over
+                # stale DB resume_runtime_overrides so the switch never silently
+                # rolls back on first turn. Snapshot version under _sessions_lock
+                # and re-check atomically before publishing the agent.
+                with _sessions_lock:
+                    built_version = int(current.get("_model_override_version", 0) or 0)
+                    build_model_override = current.get("model_override")
+                    if isinstance(build_model_override, dict):
+                        build_model_override = dict(build_model_override)
+                built_override = build_model_override
+                if build_model_override:
+                    kw["model_override"] = build_model_override
+                    if isinstance(build_model_override, dict):
+                        if build_model_override.get("provider"):
+                            kw["provider_override"] = build_model_override["provider"]
+                        else:
+                            kw.pop("provider_override", None)
                 agent = _make_agent(sid, key, **kw)
+
+                # Publish atomically once no newer model_override arrived while
+                # _make_agent / reconcile was running outside _sessions_lock.
+                for _reconcile_attempt in range(5):
+                    with _sessions_lock:
+                        if _sessions.get(sid) is not current:
+                            return
+                        latest_version = int(current.get("_model_override_version", 0) or 0)
+                        latest_override = current.get("model_override")
+                        if isinstance(latest_override, dict):
+                            latest_override = dict(latest_override)
+                        if (
+                            (
+                                latest_version == built_version
+                                and latest_override == built_override
+                            )
+                            or not (
+                                isinstance(latest_override, dict)
+                                and latest_override.get("model")
+                            )
+                        ):
+                            current["agent"] = agent
+                            if session_db is not None and session_db is not _db:
+                                current["_owned_session_db"] = session_db
+                            ownership_transferred = True
+                            current["config_model_seen"] = _config_model_target()
+                            break
+                    try:
+                        if callable(getattr(agent, "switch_model", None)):
+                            agent.switch_model(
+                                new_model=latest_override["model"],
+                                new_provider=latest_override.get("provider") or "",
+                                api_key=latest_override.get("api_key") or "",
+                                base_url=latest_override.get("base_url") or "",
+                                api_mode=latest_override.get("api_mode") or "",
+                            )
+                        else:
+                            rebuild_kw = dict(kw)
+                            rebuild_kw["model_override"] = dict(latest_override)
+                            if latest_override.get("provider"):
+                                rebuild_kw["provider_override"] = latest_override["provider"]
+                            else:
+                                rebuild_kw.pop("provider_override", None)
+                            agent = _make_agent(sid, key, **rebuild_kw)
+                    except Exception:
+                        logger.debug(
+                            "in-flight lazy-build model_override reconcile failed; rebuilding",
+                            exc_info=True,
+                        )
+                        rebuild_kw = dict(kw)
+                        rebuild_kw["model_override"] = dict(latest_override)
+                        if latest_override.get("provider"):
+                            rebuild_kw["provider_override"] = latest_override["provider"]
+                        else:
+                            rebuild_kw.pop("provider_override", None)
+                        agent = _make_agent(sid, key, **rebuild_kw)
+                    built_version = latest_version
+                    built_override = latest_override
+                else:
+                    with _sessions_lock:
+                        if _sessions.get(sid) is not current:
+                            return
+                        current["agent"] = agent
+                        if session_db is not None and session_db is not _db:
+                            current["_owned_session_db"] = session_db
+                        ownership_transferred = True
+                        current["config_model_seen"] = _config_model_target()
             finally:
                 _clear_session_context(tokens)
-
-            # Session DB row deferred to first run_conversation() call.
-            # pending_title applied post-first-message (see cli.exec handler).
-            with _sessions_lock:
-                if _sessions.get(sid) is not current:
-                    return
-                current["agent"] = agent
-                if session_db is not None and session_db is not _db:
-                    current["_owned_session_db"] = session_db
-                ownership_transferred = True
-                # Baseline for the per-turn config sync; the profile home
-                # override is still active here.
-                current["config_model_seen"] = _config_model_target()
 
             # No eager slash-worker pre-warm: slash.exec spawns one on demand
             # (its error path already relies on that respawn to recover from a
@@ -4670,13 +4749,32 @@ def _apply_model_switch(
             "vertex", "custom:vertex", "google-vertex",
             "vertex-ai", "gcp-vertex", "vertexai",
         }
-        session["model_override"] = {
+        new_override = {
             "model": result.new_model,
             "provider": "vertex" if _is_vertex_tp else result.target_provider,
             "base_url": "" if _is_vertex_tp else result.base_url,
             "api_key": "" if _is_vertex_tp else result.api_key,
             "api_mode": result.api_mode,
         }
+        with _sessions_lock:
+            session["model_override"] = new_override
+            session["_model_override_version"] = (
+                int(session.get("_model_override_version", 0) or 0) + 1
+            )
+            # Keep cold-resume overrides in sync so a deferred _start_agent_build
+            # never resurrects the stale DB model/provider after a switch while
+            # agent is still None.
+            resume_ov = session.get("resume_runtime_overrides")
+            if isinstance(resume_ov, dict):
+                updated_resume_ov = dict(resume_ov)
+                updated_resume_ov["model_override"] = dict(new_override)
+                if new_override.get("provider"):
+                    updated_resume_ov["provider_override"] = new_override["provider"]
+                else:
+                    updated_resume_ov.pop("provider_override", None)
+                session["resume_runtime_overrides"] = updated_resume_ov
+    if not agent and sid and isinstance(session, dict):
+        _emit("session.info", sid, _fallback_session_info(session))
     if persist_global:
         _persist_model_switch(result)
     return {
@@ -4999,16 +5097,52 @@ def _sync_session_key_after_compress(
 
 
 def _get_usage(agent) -> dict:
-    g = lambda k, fb=None: getattr(agent, k, 0) or (getattr(agent, fb, 0) if fb else 0)
-    usage = {
+    def _tok(k: str, fb: str | None = None) -> int:
+        val = getattr(agent, k, None)
+        if val is not None:
+            if val == 0 and fb is not None:
+                # On a 100% prompt-cache hit, session_input_tokens is genuinely
+                # 0 while session_prompt_tokens holds the cached prompt total.
+                # Do NOT fall back to session_prompt_tokens when cache tokens
+                # explain the zero; only fall back for legacy/stub agents that
+                # never populated session_input_tokens (or session_output_tokens
+                # when no reasoning tokens were recorded).
+                if k == "session_input_tokens":
+                    if (
+                        (getattr(agent, "session_cache_read_tokens", 0) or 0) > 0
+                        or (getattr(agent, "session_cache_write_tokens", 0) or 0) > 0
+                    ):
+                        return 0
+                elif k == "session_output_tokens":
+                    if (getattr(agent, "session_reasoning_tokens", 0) or 0) > 0:
+                        return 0
+                return int(getattr(agent, fb, 0) or 0)
+            return int(val)
+        if fb is not None:
+            return int(getattr(agent, fb, 0) or 0)
+        return 0
+
+    cache_read = _tok("session_cache_read_tokens")
+    cache_write = _tok("session_cache_write_tokens")
+    usage: dict = {
         "model": getattr(agent, "model", "") or "",
-        "input": g("session_input_tokens", "session_prompt_tokens"),
-        "output": g("session_output_tokens", "session_completion_tokens"),
-        "reasoning": g("session_reasoning_tokens"),
-        "prompt": g("session_prompt_tokens"),
-        "completion": g("session_completion_tokens"),
-        "total": g("session_total_tokens"),
-        "calls": g("session_api_calls"),
+        "input": _tok("session_input_tokens", "session_prompt_tokens"),
+        "output": _tok("session_output_tokens", "session_completion_tokens"),
+        "reasoning": _tok("session_reasoning_tokens"),
+        "prompt": _tok("session_prompt_tokens"),
+        "completion": _tok("session_completion_tokens"),
+        "total": _tok("session_total_tokens"),
+        "calls": _tok("session_api_calls"),
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        # Explicit nulls allow shallow-merge UI clients ({ ...prev, ...usage })
+        # to clear stale per-turn/provider fields when metrics reset or a
+        # session switches providers.
+        "last_prompt_tokens": None,
+        "last_cache_read": None,
+        "last_output_tokens": None,
+        "last_latency_s": None,
+        "vertex_region": None,
     }
     comp = getattr(agent, "context_compressor", None)
     if comp:
@@ -5038,12 +5172,6 @@ def _get_usage(agent) -> dict:
             usage["context_max"] = ctx_max
             usage["context_percent"] = max(0, min(100, round(last_prompt / ctx_max * 100)))
         usage["compressions"] = getattr(comp, "compression_count", 0) or 0
-    cache_read = g("session_cache_read_tokens")
-    cache_write = g("session_cache_write_tokens")
-    if cache_read:
-        usage["cache_read"] = cache_read
-    if cache_write:
-        usage["cache_write"] = cache_write
     _last_metrics = getattr(agent, "_last_completed_turn_metrics", None)
     _last_usage = getattr(agent, "_last_turn_usage", None)
     _last_source = (
@@ -5271,6 +5399,93 @@ def _project_info_for_cwd(cwd: str) -> dict | None:
         return None
 
 
+def _normalize_custom_provider_slug(identity: str) -> str:
+    """Normalize a custom provider identity to the model catalog's row slug.
+
+    Keyed ``providers:`` entries in config.yaml appear in the model catalog
+    under their bare config key (e.g. ``openrouter_flex``, ``tokenshop``),
+    while legacy ``custom_providers:`` list entries appear under
+    ``custom:<slug>``. Strip a leading ``custom:`` prefix when the bare key
+    belongs to ``providers:`` (or when no legacy ``custom_providers:`` entry
+    owns it) so ``session.info``, Model Picker highlighting, and
+    ``system_prompt`` ``Provider:`` lines stay aligned.
+    """
+    raw = str(identity or "").strip()
+    if not raw:
+        return ""
+    if not raw.lower().startswith("custom:"):
+        return raw
+    bare = raw.split(":", 1)[1].strip()
+    if not bare:
+        return raw
+    try:
+        cfg = _load_cfg()
+        if isinstance(cfg, dict):
+            user_provs = cfg.get("providers")
+            if isinstance(user_provs, dict):
+                bare_lower = bare.lower()
+                for key in user_provs:
+                    if str(key).strip().lower() == bare_lower:
+                        return str(key).strip()
+            legacy_provs = cfg.get("custom_providers")
+            if isinstance(legacy_provs, list):
+                bare_lower = bare.lower()
+                for entry in legacy_provs:
+                    if not isinstance(entry, dict):
+                        continue
+                    name = str(entry.get("name") or "").strip().lower().replace(" ", "-")
+                    pkey = str(entry.get("provider_key") or "").strip().lower()
+                    if bare_lower in {name, pkey}:
+                        return raw
+    except Exception:
+        pass
+    return bare
+
+
+def _resolve_canonical_custom_provider(
+    provider: str | None,
+    *,
+    requested_provider: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
+    config_provider: str | None = None,
+) -> str:
+    """Resolve bare ``"custom"`` to its canonical named custom provider slug.
+
+    Official built-in providers (``vertex``, ``gemini``, ``openrouter``,
+    ``anthropic``, etc.) are returned completely unchanged.
+    """
+    raw = str(provider or "").strip()
+    if not raw:
+        return ""
+    low = raw.lower()
+    if low != "custom":
+        if low.startswith("custom:"):
+            return _normalize_custom_provider_slug(raw)
+        return raw
+
+    req = str(requested_provider or "").strip()
+    if req and req.lower() not in {"custom", "auto"}:
+        return _normalize_custom_provider_slug(req)
+
+    try:
+        from hermes_cli.runtime_provider import canonical_custom_identity
+
+        recovered = canonical_custom_identity(
+            base_url=str(base_url or "").strip() or None,
+            config_provider=str(config_provider or "").strip() or None,
+            model=str(model or "").strip() or None,
+        )
+        if recovered:
+            return _normalize_custom_provider_slug(recovered)
+    except Exception:
+        logger.debug(
+            "custom provider identity recovery failed (session info)",
+            exc_info=True,
+        )
+    return raw
+
+
 def _session_info(agent, session: dict | None = None) -> dict:
     if session is None:
         for candidate in _sessions.values():
@@ -5322,10 +5537,23 @@ def _session_info(agent, session: dict | None = None) -> dict:
     pending_switch = (session or {}).get("pending_model_switch") or {}
     pending_model = str(pending_switch.get("display_model") or "").strip()
     pending_provider = str(pending_switch.get("display_provider") or "").strip()
+    info_model = pending_model or mirror.get("model", getattr(agent, "model", ""))
+    raw_provider = pending_provider or mirror.get(
+        "provider", getattr(agent, "provider", "")
+    )
+    resolved_provider = _resolve_canonical_custom_provider(
+        raw_provider,
+        requested_provider=(
+            None
+            if pending_provider
+            else getattr(agent, "requested_provider", None)
+        ),
+        base_url=getattr(agent, "base_url", None) if agent else None,
+        model=info_model,
+    )
     info: dict = {
-        "model": pending_model or mirror.get("model", getattr(agent, "model", "")),
-        "provider": pending_provider
-        or mirror.get("provider", getattr(agent, "provider", "")),
+        "model": info_model,
+        "provider": resolved_provider,
         "reasoning_effort": reasoning_effort,
         "service_tier": service_tier,
         "fast": service_tier == "priority",
@@ -6731,10 +6959,25 @@ def _make_agent(
                 raise RuntimeError("Auth fallback resolved without a model")
             model = resolution.selected_model
     _pr = _load_provider_routing()
-    return AIAgent(
+    _runtime_provider = runtime.get("provider")
+    _raw_requested = runtime.get("requested_provider") or requested_provider
+    _effective_requested = (
+        _resolve_canonical_custom_provider(
+            _runtime_provider,
+            requested_provider=_raw_requested,
+            base_url=runtime.get("base_url"),
+            model=model,
+        )
+        if str(_runtime_provider or "").strip().lower() == "custom"
+        else _raw_requested
+    )
+    _request_overrides = runtime.get("request_overrides")
+    agent = AIAgent(
         model=model,
         max_iterations=_cfg_max_turns(cfg, 500),
-        provider=runtime.get("provider"),
+        provider=_runtime_provider,
+        requested_provider=_effective_requested,
+        request_overrides=_request_overrides,
         base_url=runtime.get("base_url"),
         api_key=runtime.get("api_key"),
         api_mode=runtime.get("api_mode"),
@@ -6778,6 +7021,27 @@ def _make_agent(
         fallback_model=_load_fallback_model(),
         **_agent_cbs(sid),
     )
+    # Preserve the named custom provider slug on the constructed agent so
+    # system_prompt's `Provider:` line and session.info stay consistent with
+    # mid-session switch_model() across Desktop restarts (avoiding `stale
+    # runtime identity` rebuilds on every restart). Built-in providers
+    # (vertex, gemini, openrouter, anthropic, ...) are never modified here.
+    if (
+        str(_runtime_provider or "").strip().lower() == "custom"
+        and isinstance(_effective_requested, str)
+        and _effective_requested.strip().lower() not in {"", "custom", "auto"}
+    ):
+        if (
+            isinstance(getattr(agent, "provider", None), str)
+            and agent.provider.strip().lower() == "custom"
+        ):
+            agent.provider = _effective_requested
+            agent.requested_provider = _effective_requested
+            primary_rt = getattr(agent, "_primary_runtime", None)
+            if isinstance(primary_rt, dict):
+                primary_rt["provider"] = _effective_requested
+                primary_rt["requested_provider"] = _effective_requested
+    return agent
 
 
 def _init_session(
@@ -8379,9 +8643,24 @@ def _fallback_session_info(session: dict) -> dict:
         (model_override.get("model") if isinstance(model_override, dict) else "")
         or _resolve_model()
     )
-    provider = (
-        overrides.get("provider_override") if isinstance(overrides, dict) else ""
-    ) or ""
+    raw_provider = (
+        (model_override.get("provider") if isinstance(model_override, dict) else "")
+        or (overrides.get("provider_override") if isinstance(overrides, dict) else "")
+        or ""
+    )
+    provider = _resolve_canonical_custom_provider(
+        raw_provider,
+        base_url=(
+            (model_override.get("base_url") if isinstance(model_override, dict) else None)
+            or (
+                overrides.get("model_override", {}).get("base_url")
+                if isinstance(overrides, dict)
+                and isinstance(overrides.get("model_override"), dict)
+                else None
+            )
+        ),
+        model=model,
+    )
     info = {
         "cwd": cwd,
         "project": _project_info_for_cwd(cwd),

@@ -16,6 +16,9 @@ resolved through :func:`_ra` so those patches keep working.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import logging
 import os
@@ -106,6 +109,9 @@ def _update_last_completed_turn_metrics(
     turn_output_tokens: int,
     turn_api_duration_s: float,
     turn_api_calls: int,
+    turn_prompt_tokens: Optional[int] = None,
+    turn_cache_read_tokens: Optional[int] = None,
+    turn_cache_write_tokens: Optional[int] = None,
 ) -> None:
     """Persist the latest turn's cache-hit and API-throughput telemetry on ``agent``.
 
@@ -113,23 +119,53 @@ def _update_last_completed_turn_metrics(
     turn start for context-engine hooks), this snapshot survives across turn starts
     and failed/rate-limited attempts so the UI keeps displaying the previous
     completed turn's cache hit rate (including explicit ``0%`` misses) and TPS.
+
+    Starts fresh for each update instead of copying stale TPS/cache fields from an
+    earlier turn, and aggregates turn-level prompt/cache counts across multi-call
+    turns so one trailing call cannot overwrite the turn's true cache hit rate.
     """
-    prev = getattr(agent, "_last_completed_turn_metrics", None)
-    metrics: Dict[str, Any] = dict(prev) if isinstance(prev, dict) else {}
-    if prompt_tokens > 0:
-        safe_cache_read = max(0, int(cache_read_tokens))
-        metrics["prompt_tokens"] = int(prompt_tokens)
-        metrics["cache_read_tokens"] = safe_cache_read
-        metrics["cache_write_tokens"] = max(0, int(cache_write_tokens))
+    metrics: Dict[str, Any] = {}
+    eff_turn_prompt = (
+        int(turn_prompt_tokens)
+        if turn_prompt_tokens is not None
+        else int(prompt_tokens)
+    )
+    eff_turn_cache_read = max(
+        0,
+        int(
+            turn_cache_read_tokens
+            if turn_cache_read_tokens is not None
+            else cache_read_tokens
+        ),
+    )
+    eff_turn_cache_write = max(
+        0,
+        int(
+            turn_cache_write_tokens
+            if turn_cache_write_tokens is not None
+            else cache_write_tokens
+        ),
+    )
+    if eff_turn_prompt > 0 or prompt_tokens > 0:
+        denom = eff_turn_prompt if eff_turn_prompt > 0 else int(prompt_tokens)
+        metrics["prompt_tokens"] = denom
+        metrics["latest_prompt_tokens"] = int(prompt_tokens) if prompt_tokens > 0 else denom
+        metrics["turn_prompt_tokens"] = denom
+        metrics["cache_read_tokens"] = eff_turn_cache_read
+        metrics["cache_write_tokens"] = eff_turn_cache_write
+        metrics["turn_cache_read_tokens"] = eff_turn_cache_read
+        metrics["turn_cache_write_tokens"] = eff_turn_cache_write
         metrics["cache_hit_percent"] = max(
             0,
-            min(100, round(safe_cache_read / prompt_tokens * 100)),
+            min(100, round(eff_turn_cache_read / denom * 100)),
         )
     if turn_output_tokens > 0 and turn_api_duration_s > 0:
         duration_clamped = max(0.01, float(turn_api_duration_s))
         metrics["output_tokens"] = int(turn_output_tokens)
         metrics["latency_s"] = round(float(turn_api_duration_s), 2)
         metrics["tps"] = round(turn_output_tokens / duration_clamped, 1)
+        metrics["api_calls"] = max(1, int(turn_api_calls))
+    elif turn_api_calls > 0 and metrics:
         metrics["api_calls"] = max(1, int(turn_api_calls))
     if metrics:
         agent._last_completed_turn_metrics = metrics
@@ -652,22 +688,70 @@ def _restore_or_build_system_prompt(agent, system_message, conversation_history)
 
 def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     """Return False when the persisted runtime-identity lines are stale."""
+    lines = prompt.splitlines()
 
-    def line_value(label: str) -> str:
-        """Last matching line wins.
+    def footer_identity_values() -> Dict[str, str]:
+        """Extract Model / Provider / Platform ONLY from the runtime-identity footer block.
 
-        Safe ONLY for fields emitted in the volatile tier at the very END of
-        the prompt (Model / Provider / Platform). User-supplied project
-        context (AGENTS.md / CLAUDE.md / .cursorrules) is embedded in the
-        middle context tier, so a last-match scan lets project prose shadow
-        any field emitted EARLIER — see ``host_info_value``.
+        Hermes emits the runtime-identity footer at the very end of the volatile
+        tier anchored by ``Conversation started: ...`` (followed immediately by
+        optional ``Session ID:``, ``Model:``, ``Provider:``, ``Platform:`` lines).
+        Scanning the entire prompt would let a ``Platform: ...`` line inside
+        embedded user context (``AGENTS.md`` / ``MEMORY.md`` / ``USER.md``) shadow
+        an omitted footer field and trigger a false-positive prompt rebuild on
+        every turn.
+
+        When ``Conversation started:`` is present, parse only the contiguous
+        footer lines immediately following its last occurrence. Otherwise (e.g.
+        compact synthetic prompts in unit tests), scan only the trailing
+        contiguous identity-key block at the very end of the prompt.
         """
-        prefix = f"{label}:"
-        value = ""
-        for line in prompt.splitlines():
-            if line.startswith(prefix):
-                value = line[len(prefix):].strip()
-        return value
+        identity_keys = ("Model", "Provider", "Platform")
+        allowed_prefixes = (
+            "Conversation started:",
+            "Session ID:",
+            "Model:",
+            "Provider:",
+            "Platform:",
+        )
+
+        # Anchor 1: last ``Conversation started:`` footer block.
+        last_cs_idx = -1
+        for idx, line in enumerate(lines):
+            if line.startswith("Conversation started:"):
+                last_cs_idx = idx
+        if last_cs_idx >= 0:
+            found: Dict[str, str] = {}
+            for candidate in lines[last_cs_idx + 1 : last_cs_idx + 7]:
+                if not candidate.strip():
+                    break
+                if not candidate.startswith(allowed_prefixes):
+                    break
+                for key in identity_keys:
+                    prefix = f"{key}:"
+                    if candidate.startswith(prefix):
+                        found[key] = candidate[len(prefix):].strip()
+                        break
+            return found
+
+        # Anchor 2 (fallback for minimal prompts without Conversation started:):
+        # walk backwards over only the trailing contiguous identity block.
+        end_idx = len(lines) - 1
+        while end_idx >= 0 and not lines[end_idx].strip():
+            end_idx -= 1
+        found = {}
+        idx = end_idx
+        while idx >= 0:
+            candidate = lines[idx]
+            if not candidate.startswith(allowed_prefixes):
+                break
+            for key in identity_keys:
+                prefix = f"{key}:"
+                if candidate.startswith(prefix) and key not in found:
+                    found[key] = candidate[len(prefix):].strip()
+                    break
+            idx -= 1
+        return found
 
     def host_info_value(label: str) -> str:
         """Read a field from the prompt's own host-info block.
@@ -686,7 +770,6 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
         occurrence, so only Hermes' own emitted block can satisfy the read.
         """
         prefix = f"{label}:"
-        lines = prompt.splitlines()
         for idx, line in enumerate(lines):
             if not line.startswith("User home directory:"):
                 continue
@@ -695,12 +778,14 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
                     return candidate[len(prefix):].strip()
         return ""
 
-    stored_model = line_value("Model")
+    identity = footer_identity_values()
+
+    stored_model = identity.get("Model", "")
     current_model = str(getattr(agent, "model", "") or "").strip()
     if stored_model and current_model and stored_model != current_model:
         return False
 
-    stored_provider = line_value("Provider")
+    stored_provider = identity.get("Provider", "")
     current_provider = str(getattr(agent, "provider", "") or "").strip()
     if stored_provider and current_provider and stored_provider != current_provider:
         return False
@@ -718,7 +803,7 @@ def _stored_prompt_matches_runtime(agent, prompt: str) -> bool:
     # Detect runtime-surface drift: the stored prompt records which platform it
     # was built for (e.g. "desktop" vs "cli"). Reusing a desktop-built prompt on
     # a terminal session (or vice versa) would inject the wrong runtime hints.
-    stored_platform = line_value("Platform")
+    stored_platform = identity.get("Platform", "")
     current_platform = str(getattr(agent, "platform", "") or "").strip()
     if stored_platform and current_platform and stored_platform != current_platform:
         return False
@@ -768,6 +853,508 @@ def _agent_has_pending_fallback(agent: Any) -> bool:
     chain = getattr(agent, "_fallback_chain", None) or []
     index = getattr(agent, "_fallback_index", 0)
     return index < len(chain)
+
+
+_OPENROUTER_PREFLIGHT_MEDIA_TRIGGER_BYTES = 16_500_000
+_OPENROUTER_PREFLIGHT_MEDIA_TARGET_BYTES = 10_000_000
+_MEDIA_413_TARGET_STEPS = (10_000_000, 5_000_000, 2_500_000)
+_SHRUNK_MEDIA_CACHE_MAX = 256
+_OMITTED_INLINE_MEDIA_PLACEHOLDER = (
+    "[Earlier inline image/media omitted from API context to stay under "
+    "the provider payload size limit; the image remains preserved in UI history.]"
+)
+
+
+def _extract_inline_media_payload(part: Any) -> Optional[tuple[str, str]]:
+    """Return ``(kind, payload_str)`` for an inline base64 media content part, or None.
+
+    Recognizes OpenAI ``image_url``/``video_url``/``audio_url``, Responses
+    ``input_image``, Anthropic native ``image``/``document`` base64 blocks,
+    ``input_audio``, and inline ``file`` base64 payloads.
+    """
+    if not isinstance(part, dict):
+        return None
+    ptype = part.get("type")
+    if ptype in ("image_url", "video_url", "audio_url"):
+        payload = part.get(ptype)
+        url = ""
+        if isinstance(payload, dict):
+            url = str(payload.get("url") or "")
+        elif isinstance(payload, str):
+            url = payload
+        if url.startswith(("data:image/", "data:video/", "data:audio/")):
+            return ptype, url
+        return None
+    if ptype == "input_image":
+        url = str(part.get("image_url") or "")
+        if url.startswith(("data:image/", "data:video/", "data:audio/")):
+            return "input_image", url
+        return None
+    if ptype in ("image", "document"):
+        source = part.get("source")
+        if isinstance(source, dict) and source.get("type") == "base64":
+            data = source.get("data")
+            if isinstance(data, str) and data:
+                return f"anthropic_{ptype}", data
+        return None
+    if ptype == "input_audio":
+        audio = part.get("input_audio")
+        if isinstance(audio, dict):
+            data = audio.get("data")
+            if isinstance(data, str) and data:
+                return "input_audio", data
+        return None
+    if ptype == "file":
+        fobj = part.get("file")
+        if isinstance(fobj, dict):
+            data = fobj.get("file_data") or fobj.get("data")
+            if isinstance(data, str) and (data.startswith("data:") or len(data) > 256):
+                return "file", data
+        return None
+    return None
+
+
+def _inline_media_part_bytes(part: Any) -> int:
+    """Return byte length of an inline base64 media part, or 0."""
+    extracted = _extract_inline_media_payload(part)
+    if extracted is None:
+        return 0
+    return len(extracted[1])
+
+
+def _estimate_tools_wire_bytes(tools: Any) -> int:
+    """Estimate JSON wire size in bytes of the ``tools`` schema list."""
+    if not tools:
+        return 0
+    try:
+        return len(json.dumps(tools, ensure_ascii=False).encode("utf-8", errors="ignore"))
+    except Exception:
+        try:
+            return len(str(tools))
+        except Exception:
+            return 0
+
+
+def _media_part_fingerprint(msg: Dict[str, Any], part_idx: int, payload: str) -> str:
+    """Stable per-message fingerprint for an inline media part (immune to msg index shifts)."""
+    role = str(msg.get("role") or "")
+    text_bits: list[str] = []
+    content = msg.get("content")
+    if isinstance(content, list):
+        for p in content:
+            if isinstance(p, dict) and p.get("type") == "text" and isinstance(p.get("text"), str):
+                text_bits.append(p["text"][:160])
+                if len(text_bits) >= 2:
+                    break
+    digest_src = f"{role}|{part_idx}|{'|'.join(text_bits)}|{len(payload)}|".encode(
+        "utf-8", errors="ignore"
+    )
+    h = hashlib.sha256()
+    h.update(digest_src)
+    # Hash full payload for exact identity without mutating memory.
+    h.update(payload.encode("ascii", errors="ignore"))
+    return h.hexdigest()
+
+
+def _media_payload_hash(payload: str) -> str:
+    return hashlib.sha256(payload.encode("ascii", errors="ignore")).hexdigest()
+
+
+def _get_agent_media_state(agent: Any) -> tuple[set, dict]:
+    """Return per-agent ``(pruned_media_keys, shrunk_media_cache)`` without failing on stubs."""
+    pruned_keys = getattr(agent, "_pruned_media_keys", None)
+    if not isinstance(pruned_keys, set):
+        pruned_keys = set()
+        try:
+            agent._pruned_media_keys = pruned_keys
+        except Exception:
+            pass
+    shrunk_cache = getattr(agent, "_shrunk_media_cache", None)
+    if not isinstance(shrunk_cache, dict):
+        shrunk_cache = {}
+        try:
+            agent._shrunk_media_cache = shrunk_cache
+        except Exception:
+            pass
+    return pruned_keys, shrunk_cache
+
+
+def _apply_cached_media_transforms(
+    msgs: list,
+    *,
+    pruned_keys: Optional[set] = None,
+    shrunk_cache: Optional[dict] = None,
+    keep_last_media_msg: bool = True,
+) -> bool:
+    """Replay previously pruned historical keys and cached shrunk images onto ``api_messages``.
+
+    Keeps prompt-cache prefixes byte-identical across turns without mutating
+    ``messages`` or ``state.db``. Returns True if any message was modified.
+    """
+    if not isinstance(msgs, list) or not msgs or (not pruned_keys and not shrunk_cache):
+        return False
+
+    last_media_idx = -1
+    if keep_last_media_msg:
+        for idx, msg in enumerate(msgs):
+            if isinstance(msg, dict) and isinstance(msg.get("content"), list):
+                if any(_inline_media_part_bytes(p) > 0 for p in msg["content"]):
+                    last_media_idx = idx
+
+    mutated = False
+    for idx, msg in enumerate(msgs):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_parts = []
+        changed = False
+        for pidx, part in enumerate(content):
+            extracted = _extract_inline_media_payload(part)
+            if extracted is None:
+                new_parts.append(part)
+                continue
+            kind, payload = extracted
+            if (
+                pruned_keys
+                and (not keep_last_media_msg or idx != last_media_idx)
+                and _media_part_fingerprint(msg, pidx, payload) in pruned_keys
+            ):
+                new_parts.append({"type": "text", "text": _OMITTED_INLINE_MEDIA_PLACEHOLDER})
+                changed = True
+                continue
+            if shrunk_cache and kind in ("image_url", "input_image", "anthropic_image"):
+                phash = _media_payload_hash(payload)
+                cached_entry = shrunk_cache.get(phash)
+                if isinstance(cached_entry, tuple) and len(cached_entry) == 2:
+                    shrunk_payload, shrunk_mime = cached_entry
+                    replaced = _replace_image_part_payload(part, kind, shrunk_payload, shrunk_mime)
+                    if replaced is not None:
+                        new_parts.append(replaced)
+                        changed = True
+                        continue
+            new_parts.append(part)
+        if changed:
+            msg["content"] = new_parts
+            mutated = True
+    return mutated
+
+
+def _replace_image_part_payload(
+    part: Dict[str, Any],
+    kind: str,
+    new_payload: str,
+    new_mime: str,
+) -> Optional[Dict[str, Any]]:
+    """Return a NEW image content-part dict carrying ``new_payload`` (never mutates ``part``)."""
+    if kind == "image_url":
+        orig_inner = part.get("image_url")
+        if isinstance(orig_inner, dict):
+            return {**part, "image_url": {**orig_inner, "url": new_payload}}
+        return {**part, "image_url": new_payload}
+    if kind == "input_image":
+        return {**part, "image_url": new_payload}
+    if kind == "anthropic_image":
+        orig_src = part.get("source")
+        if isinstance(orig_src, dict):
+            raw_b64 = new_payload.split(",", 1)[1] if new_payload.startswith("data:") and "," in new_payload else new_payload
+            return {
+                **part,
+                "source": {
+                    **orig_src,
+                    "media_type": new_mime,
+                    "data": raw_b64,
+                },
+            }
+    return None
+
+
+def _shrink_inline_image_payload_to_budget(
+    kind: str,
+    payload: str,
+    per_image_budget: int,
+    *,
+    max_dimension: int = 2048,
+) -> Optional[tuple[str, str]]:
+    """Shrink an inline base64 image payload in memory using Pillow.
+
+    Returns ``(new_data_url_or_b64, new_mime)`` when strictly smaller than
+    ``payload``, or ``None`` if Pillow is unavailable or cannot shrink it.
+    """
+    try:
+        from PIL import Image
+    except ImportError:
+        return None
+
+    try:
+        if kind == "anthropic_image":
+            raw_bytes = base64.b64decode(payload)
+            orig_mime = "image/png"
+            as_data_url = False
+        else:
+            header, sep, b64_part = payload.partition(",")
+            if not sep:
+                return None
+            orig_mime = "image/jpeg"
+            if header.startswith("data:"):
+                mime_candidate = header[len("data:"):].split(";", 1)[0].strip().lower()
+                if mime_candidate.startswith("image/"):
+                    orig_mime = mime_candidate
+            raw_bytes = base64.b64decode(b64_part)
+            as_data_url = True
+
+        with Image.open(io.BytesIO(raw_bytes)) as src_im:
+            # Preserve PNG only when genuine non-opaque alpha exists.
+            has_alpha = False
+            mode = getattr(src_im, "mode", "") or ""
+            if mode in ("RGBA", "LA", "PA"):
+                has_alpha = int(src_im.getchannel("A").getextrema()[0]) < 255
+            elif mode == "P" and "transparency" in getattr(src_im, "info", {}):
+                has_alpha = int(src_im.convert("RGBA").getchannel("A").getextrema()[0]) < 255
+
+            pil_format = "PNG" if (orig_mime == "image/png" and has_alpha) else "JPEG"
+            out_mime = "image/png" if pil_format == "PNG" else "image/jpeg"
+
+            im = src_im
+            if pil_format == "JPEG" and im.mode != "RGB":
+                im = im.convert("RGB")
+            elif pil_format == "PNG" and im.mode not in {"RGB", "RGBA", "L", "LA", "P"}:
+                im = im.convert("RGBA")
+
+            if max(im.width, im.height) > max_dimension:
+                scale = max_dimension / float(max(im.width, im.height))
+                im = im.resize(
+                    (max(1, int(round(im.width * scale))), max(1, int(round(im.height * scale)))),
+                    Image.LANCZOS,
+                )
+
+            quality_steps = (80, 65, 50, 40, 30) if pil_format == "JPEG" else (None,)
+            prev_dims = (im.width, im.height)
+            best_result: Optional[tuple[str, str]] = None
+
+            for attempt in range(6):
+                if attempt > 0:
+                    new_w = max(int(im.width * 0.65), 128)
+                    new_h = max(int(im.height * 0.65), 128)
+                    if (new_w, new_h) == prev_dims:
+                        # Last resort: convert transparent PNG to JPEG if still over budget.
+                        if pil_format == "PNG":
+                            pil_format = "JPEG"
+                            out_mime = "image/jpeg"
+                            im = im.convert("RGB")
+                            quality_steps = (65, 50, 35)
+                        else:
+                            break
+                    else:
+                        im = im.resize((new_w, new_h), Image.LANCZOS)
+                        prev_dims = (new_w, new_h)
+
+                for q in quality_steps:
+                    buf = io.BytesIO()
+                    save_kwargs: Dict[str, Any] = {"format": pil_format, "optimize": True}
+                    if q is not None:
+                        save_kwargs["quality"] = q
+                    im.save(buf, **save_kwargs)
+                    encoded = base64.b64encode(buf.getvalue()).decode("ascii")
+                    out_payload = f"data:{out_mime};base64,{encoded}" if as_data_url else encoded
+                    if best_result is None or len(out_payload) < len(best_result[0]):
+                        best_result = (out_payload, out_mime)
+                    if len(out_payload) <= per_image_budget:
+                        if len(out_payload) < len(payload):
+                            return out_payload, out_mime
+                        return None
+
+            if best_result is not None and len(best_result[0]) < len(payload):
+                return best_result
+    except Exception:
+        return None
+    return None
+
+
+def _shrink_inline_media_in_last_message_to_budget(
+    msgs: list,
+    *,
+    target_bytes: int,
+    extra_overhead_bytes: int = 0,
+    shrunk_cache: Optional[dict] = None,
+) -> tuple[int, int]:
+    """Shrink inline image parts in the latest media message to fit ``target_bytes``.
+
+    Used when pruning older media messages wasn't enough (e.g. a single current
+    message carrying many screenshots or a giant image exceeds 16.5/20 MB).
+    Never mutates shared part dicts or ``messages`` in place — writes new lists
+    and dicts on ``msgs[last_idx]``. Caches shrunk payloads by original SHA-256
+    hash in ``shrunk_cache`` so subsequent turns replay identical shrunk bytes.
+    """
+    if not isinstance(msgs, list) or not msgs:
+        return 0, 0
+    total_bytes, media_msgs = _estimate_messages_wire_bytes(msgs)
+    effective_total = total_bytes + max(0, int(extra_overhead_bytes or 0))
+    if not media_msgs or effective_total <= target_bytes:
+        return 0, 0
+
+    last_idx, last_media_bytes = media_msgs[-1]
+    msg = msgs[last_idx]
+    content = msg.get("content")
+    if not isinstance(content, list):
+        return 0, 0
+
+    image_indices: list[tuple[int, str, str]] = []
+    for pidx, part in enumerate(content):
+        extracted = _extract_inline_media_payload(part)
+        if extracted is not None and extracted[0] in ("image_url", "input_image", "anthropic_image"):
+            image_indices.append((pidx, extracted[0], extracted[1]))
+
+    if not image_indices:
+        return 0, 0
+
+    non_media_bytes = max(0, effective_total - last_media_bytes)
+    per_image_budget = max(80_000, (target_bytes - non_media_bytes) // max(1, len(image_indices)))
+
+    new_parts = list(content)
+    shrunk_count = 0
+    bytes_saved = 0
+
+    for pidx, kind, payload in image_indices:
+        if len(payload) <= per_image_budget:
+            continue
+        orig_hash = _media_payload_hash(payload)
+        cached = shrunk_cache.get(orig_hash) if shrunk_cache is not None else None
+        result: Optional[tuple[str, str]] = None
+        if (
+            isinstance(cached, tuple)
+            and len(cached) == 2
+            and len(cached[0]) <= per_image_budget
+            and len(cached[0]) < len(payload)
+        ):
+            result = cached
+        else:
+            result = _shrink_inline_image_payload_to_budget(kind, payload, per_image_budget)
+            if result is not None and shrunk_cache is not None:
+                shrunk_cache[orig_hash] = result
+                while len(shrunk_cache) > _SHRUNK_MEDIA_CACHE_MAX:
+                    try:
+                        shrunk_cache.pop(next(iter(shrunk_cache)))
+                    except (StopIteration, KeyError):
+                        break
+
+        if result is not None:
+            new_payload, new_mime = result
+            replaced = _replace_image_part_payload(new_parts[pidx], kind, new_payload, new_mime)
+            if replaced is not None:
+                new_parts[pidx] = replaced
+                shrunk_count += 1
+                bytes_saved += max(0, len(payload) - len(new_payload))
+
+    if shrunk_count > 0:
+        msg["content"] = new_parts
+    return shrunk_count, bytes_saved
+
+
+def _estimate_messages_wire_bytes(msgs: list) -> tuple[int, list[tuple[int, int]]]:
+    """Return (estimated_total_bytes, [(msg_idx, media_bytes), ...]) for messages."""
+    total = 0
+    media_msgs: list[tuple[int, int]] = []
+    for idx, msg in enumerate(msgs or []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        msg_media_bytes = 0
+        if isinstance(content, str):
+            total += len(content.encode("utf-8", errors="ignore"))
+        elif isinstance(content, list):
+            for part in content:
+                mbytes = _inline_media_part_bytes(part)
+                if mbytes:
+                    msg_media_bytes += mbytes
+                    total += mbytes
+                elif isinstance(part, dict) and isinstance(part.get("text"), str):
+                    total += len(part["text"].encode("utf-8", errors="ignore"))
+                elif isinstance(part, str):
+                    total += len(part.encode("utf-8", errors="ignore"))
+        if msg_media_bytes > 0:
+            media_msgs.append((idx, msg_media_bytes))
+        tcs = msg.get("tool_calls")
+        if tcs:
+            try:
+                total += len(json.dumps(tcs, ensure_ascii=False).encode("utf-8", errors="ignore"))
+            except Exception:
+                pass
+        for rkey in ("reasoning_content", "reasoning_details"):
+            rval = msg.get(rkey)
+            if isinstance(rval, str) and rval:
+                total += len(rval.encode("utf-8", errors="ignore"))
+            elif rval:
+                try:
+                    total += len(json.dumps(rval, ensure_ascii=False).encode("utf-8", errors="ignore"))
+                except Exception:
+                    pass
+    return total, media_msgs
+
+
+def _prune_inline_media_to_byte_budget(
+    msgs: list,
+    *,
+    trigger_bytes: int = _OPENROUTER_PREFLIGHT_MEDIA_TRIGGER_BYTES,
+    target_bytes: int = _OPENROUTER_PREFLIGHT_MEDIA_TARGET_BYTES,
+    keep_last_media_msg: bool = True,
+    extra_overhead_bytes: int = 0,
+    record_pruned_keys: Optional[set] = None,
+) -> tuple[int, int]:
+    """Replace oldest inline base64 media parts with text placeholders when
+    ``msgs`` (+ ``extra_overhead_bytes``) exceeds ``trigger_bytes``, stopping
+    once estimated bytes <= ``target_bytes``.
+
+    Operates on ``msgs`` (intended to be ``api_messages``, never touching
+    ``messages``, ``state.db``, or UI display history). Preserves the newest
+    media message when ``keep_last_media_msg`` is True so the model still sees
+    the freshly attached image/video for the current turn. When
+    ``record_pruned_keys`` is passed, records stable fingerprints of pruned
+    parts so subsequent turns keep an identical API prefix.
+    Returns ``(removed_parts, bytes_saved)``.
+    """
+    if not isinstance(msgs, list) or not msgs:
+        return 0, 0
+    total_bytes, media_msgs = _estimate_messages_wire_bytes(msgs)
+    overhead = max(0, int(extra_overhead_bytes or 0))
+    effective_total = total_bytes + overhead
+    if not media_msgs or effective_total <= trigger_bytes:
+        return 0, 0
+
+    candidates = media_msgs[:-1] if (keep_last_media_msg and len(media_msgs) > 1) else (
+        [] if keep_last_media_msg else media_msgs
+    )
+    removed_parts = 0
+    bytes_saved = 0
+    current_bytes = effective_total
+
+    for idx, _ in candidates:
+        if current_bytes <= target_bytes:
+            break
+        msg = msgs[idx]
+        content = msg.get("content")
+        if not isinstance(content, list):
+            continue
+        new_parts = []
+        changed = False
+        for pidx, part in enumerate(content):
+            extracted = _extract_inline_media_payload(part)
+            mbytes = len(extracted[1]) if extracted is not None else 0
+            if mbytes > 0 and extracted is not None:
+                if record_pruned_keys is not None:
+                    record_pruned_keys.add(_media_part_fingerprint(msg, pidx, extracted[1]))
+                new_parts.append({"type": "text", "text": _OMITTED_INLINE_MEDIA_PLACEHOLDER})
+                removed_parts += 1
+                bytes_saved += mbytes
+                current_bytes -= mbytes
+                changed = True
+            else:
+                new_parts.append(part)
+        if changed:
+            msg["content"] = new_parts
+
+    return removed_parts, bytes_saved
 
 
 def _next_retry_max_output_tokens(
@@ -1551,6 +2138,10 @@ def run_conversation(
     # retain that ephemeral output and rebase it onto the compacted transcript
     # on the next loop iteration. This prevents a second advisor fan-out.
     pending_moa_prepared_request = None
+    # One-shot `/moa` aggregation must run ONLY once on the first API iteration
+    # of a turn so subsequent tool-loop iterations do not re-run advisors or
+    # mutate the earlier user message in place (which busts prompt cache).
+    _moa_one_shot_applied = False
 
     # Per-turn tally of consecutive successful credential-pool token refreshes,
     # keyed by (provider, pool-entry-id). A persistent upstream 401 lets
@@ -1565,9 +2156,13 @@ def run_conversation(
     # (early failure / interrupt) so the hook receives None rather than a
     # stale prior turn's usage.
     agent._last_turn_usage = None
-    # Per-turn API output/duration accumulators (excludes local tool execution
-    # wall time) used to compute the turn's effective TPS for the UI statusbar
-    # and context-usage popover without clearing the prior turn's snapshot.
+    # Per-turn API prompt/cache/output/duration accumulators (excludes local
+    # tool execution wall time) used to compute truthful turn-level cache hit
+    # rate and effective TPS for the UI statusbar and context-usage popover
+    # without clearing the prior turn's snapshot.
+    _turn_api_prompt_tokens = 0
+    _turn_api_cache_read_tokens = 0
+    _turn_api_cache_write_tokens = 0
     _turn_api_output_tokens = 0
     _turn_api_duration_s = 0.0
     _turn_api_calls = 0
@@ -1898,7 +2493,8 @@ def run_conversation(
         if effective_system:
             api_messages = [{"role": "system", "content": effective_system}] + api_messages
 
-        if moa_config:
+        if moa_config and not _moa_one_shot_applied:
+            _moa_one_shot_applied = True
             try:
                 from agent.message_content import flatten_message_text as _flatten_mt
                 from agent.moa_loop import _preset_temperature, aggregate_moa_context
@@ -2054,6 +2650,14 @@ def run_conversation(
             )
             api_messages = _initial_cache_plan.messages
             tools_for_api = _initial_cache_plan.tools
+        _cache_plan_provider_sig = (
+            getattr(agent, "provider", None),
+            getattr(agent, "model", None),
+            getattr(agent, "base_url", None),
+            getattr(agent, "_use_prompt_caching", False),
+            getattr(agent, "_use_native_cache_layout", False),
+            getattr(agent, "_cache_ttl", None),
+        )
 
         # Build a persistent-MoA request before measuring compression pressure.
         # MoA reference output is injected into the aggregator prompt, but it
@@ -2322,6 +2926,9 @@ def run_conversation(
         retry_count = 0
         max_retries = agent._api_max_retries
         _retry = TurnRetryState()
+        _media_413_recoveries = 0
+        _needs_cache_redecorate = False
+        _initial_attempt_done = False
 
         finish_reason = "stop"
         response = None  # Guard against UnboundLocalError if all retries fail
@@ -2390,19 +2997,95 @@ def run_conversation(
                 # unless the active provider needs it) so the fallback request
                 # isn't sent with stale, primary-shaped reasoning fields.
                 agent._reapply_reasoning_echo_for_provider(api_messages)
+                # Prevent Google AI Studio / OpenRouter 20 MB HTTP 413 loops
+                # when accumulated vision_analyze / video_attach base64 media
+                # pushes the request body over the provider ceiling. Operates
+                # strictly on ``api_messages`` (never mutating ``messages`` or
+                # ``state.db``), replays prior-turn pruned/shrunk fingerprints
+                # for prompt-cache stability, accounts for tools JSON overhead,
+                # and shrinks single-message >16.5 MB images when older-media
+                # pruning alone is insufficient.
+                _media_preflight_base = str(getattr(agent, "base_url", "") or "")
+                if base_url_host_matches(_media_preflight_base, "openrouter.ai"):
+                    _pruned_keys, _shrunk_cache = _get_agent_media_state(agent)
+                    if _apply_cached_media_transforms(
+                        api_messages,
+                        pruned_keys=_pruned_keys,
+                        shrunk_cache=_shrunk_cache,
+                        keep_last_media_msg=True,
+                    ):
+                        _needs_cache_redecorate = True
+
+                    _tools_wire_bytes = _estimate_tools_wire_bytes(tools_for_api)
+                    _pruned_n, _pruned_b = _prune_inline_media_to_byte_budget(
+                        api_messages,
+                        trigger_bytes=_OPENROUTER_PREFLIGHT_MEDIA_TRIGGER_BYTES,
+                        target_bytes=_OPENROUTER_PREFLIGHT_MEDIA_TARGET_BYTES,
+                        keep_last_media_msg=True,
+                        extra_overhead_bytes=_tools_wire_bytes,
+                        record_pruned_keys=_pruned_keys,
+                    )
+                    if _pruned_n > 0:
+                        _needs_cache_redecorate = True
+                        logger.info(
+                            "%sPreflight media trim: omitted %d older inline media part(s) (%.2f MB) to stay under 20 MB limit",
+                            agent.log_prefix,
+                            _pruned_n,
+                            _pruned_b / 1e6,
+                        )
+                    _post_prune_bytes, _post_prune_media = _estimate_messages_wire_bytes(api_messages)
+                    if (
+                        _post_prune_media
+                        and (_post_prune_bytes + _tools_wire_bytes) > _OPENROUTER_PREFLIGHT_MEDIA_TRIGGER_BYTES
+                    ):
+                        _shrunk_n, _shrunk_b = _shrink_inline_media_in_last_message_to_budget(
+                            api_messages,
+                            target_bytes=_OPENROUTER_PREFLIGHT_MEDIA_TARGET_BYTES,
+                            extra_overhead_bytes=_tools_wire_bytes,
+                            shrunk_cache=_shrunk_cache,
+                        )
+                        if _shrunk_n > 0:
+                            _needs_cache_redecorate = True
+                            logger.info(
+                                "%sPreflight media shrink: downscaled %d current-turn image(s) (saved %.2f MB) to stay under 20 MB limit",
+                                agent.log_prefix,
+                                _shrunk_n,
+                                _shrunk_b / 1e6,
+                            )
+
                 # Same story for prompt-cache decoration (#72626): try_activate_
                 # fallback refreshes the policy flags, but the decorated list
-                # still carries the primary's breakpoints (or none). Strip and
-                # re-render for the current provider before building kwargs.
-                api_messages, _moa_prepared_request, tools_for_api = (
-                    _redecorate_prompt_cache_for_provider(
-                        agent,
-                        api_messages,
-                        system_message=system_message,
-                        moa_prepared=_moa_prepared_request,
-                        tools_for_api=tools_for_api,
-                    )
+                # still carries the primary's breakpoints (or none). Skip the
+                # redundant strip + deepcopy on the unchanged first attempt
+                # when build_prompt_cache_plan already decorated for this exact
+                # provider policy; redecorate on retries, failover, or media
+                # mutations.
+                _current_cache_sig = (
+                    getattr(agent, "provider", None),
+                    getattr(agent, "model", None),
+                    getattr(agent, "base_url", None),
+                    getattr(agent, "_use_prompt_caching", False),
+                    getattr(agent, "_use_native_cache_layout", False),
+                    getattr(agent, "_cache_ttl", None),
                 )
+                if (
+                    _initial_attempt_done
+                    or retry_count > 0
+                    or _needs_cache_redecorate
+                    or _current_cache_sig != _cache_plan_provider_sig
+                ):
+                    api_messages, _moa_prepared_request, tools_for_api = (
+                        _redecorate_prompt_cache_for_provider(
+                            agent,
+                            api_messages,
+                            system_message=system_message,
+                            moa_prepared=_moa_prepared_request,
+                            tools_for_api=tools_for_api,
+                        )
+                    )
+                    _cache_plan_provider_sig = _current_cache_sig
+                    _needs_cache_redecorate = False
+                _initial_attempt_done = True
                 if tools_for_api == agent.tools:
                     api_kwargs = agent._build_api_kwargs(api_messages)
                 else:
@@ -3003,7 +3686,7 @@ def run_conversation(
                 _early_usage_recorded = False
 
                 def _record_early_response_usage() -> None:
-                    nonlocal _early_usage_recorded, _turn_api_output_tokens, _turn_api_duration_s, _turn_api_calls
+                    nonlocal _early_usage_recorded, _turn_api_prompt_tokens, _turn_api_cache_read_tokens, _turn_api_cache_write_tokens, _turn_api_output_tokens, _turn_api_duration_s, _turn_api_calls
                     if _early_usage_recorded or not (hasattr(response, "usage") and response.usage):
                         return
                     _early_usage = normalize_usage(
@@ -3031,6 +3714,10 @@ def run_conversation(
                         agent.context_compressor.update_from_response(_early_dict)
                     agent._last_turn_usage = dict(_early_dict)
                     _early_duration = max(0.0, float(api_duration or 0.0))
+                    if _ep > 0:
+                        _turn_api_prompt_tokens += _ep
+                        _turn_api_cache_read_tokens += _early_usage.cache_read_tokens
+                        _turn_api_cache_write_tokens += _early_usage.cache_write_tokens
                     if _ec > 0 and _early_duration > 0:
                         _turn_api_output_tokens += _ec
                         _turn_api_duration_s += _early_duration
@@ -3043,6 +3730,9 @@ def run_conversation(
                         turn_output_tokens=_turn_api_output_tokens,
                         turn_api_duration_s=_turn_api_duration_s,
                         turn_api_calls=_turn_api_calls,
+                        turn_prompt_tokens=_turn_api_prompt_tokens,
+                        turn_cache_read_tokens=_turn_api_cache_read_tokens,
+                        turn_cache_write_tokens=_turn_api_cache_write_tokens,
                     )
                     agent.session_prompt_tokens += _ep
                     agent.session_completion_tokens += _ec
@@ -3060,10 +3750,24 @@ def run_conversation(
                         base_url=agent.base_url,
                         api_key=getattr(agent, "api_key", ""),
                     )
+                    _early_actual_cost = _early_usage.actual_cost_usd
                     if _early_cost.amount_usd is not None:
                         agent.session_estimated_cost_usd += float(_early_cost.amount_usd)
-                    agent.session_cost_status = _early_cost.status
-                    agent.session_cost_source = _early_cost.source
+                    if _early_actual_cost is not None:
+                        agent.session_actual_cost_usd = (
+                            float(getattr(agent, "session_actual_cost_usd", 0.0) or 0.0)
+                            + float(_early_actual_cost)
+                        )
+                    _early_cost_status = (
+                        "actual" if _early_actual_cost is not None else _early_cost.status
+                    )
+                    _early_cost_source = (
+                        "provider_cost_api"
+                        if _early_actual_cost is not None
+                        else _early_cost.source
+                    )
+                    agent.session_cost_status = _early_cost_status
+                    agent.session_cost_source = _early_cost_source
                     if agent._session_db and agent.session_id:
                         try:
                             if not agent._session_db_created:
@@ -3080,8 +3784,9 @@ def run_conversation(
                                     if _early_cost.amount_usd is not None
                                     else None
                                 ),
-                                cost_status=_early_cost.status,
-                                cost_source=_early_cost.source,
+                                actual_cost_usd=_early_actual_cost,
+                                cost_status=_early_cost_status,
+                                cost_source=_early_cost_source,
                                 billing_provider=agent.provider,
                                 billing_base_url=agent.base_url,
                                 billing_mode="subscription_included"
@@ -3577,6 +4282,7 @@ def run_conversation(
                         }
                 
                 # Track actual token usage from response for context management
+                _has_nonzero_usage = False
                 if not _early_usage_recorded and hasattr(response, 'usage') and response.usage:
                     canonical_usage = normalize_usage(
                         response.usage,
@@ -3624,43 +4330,66 @@ def run_conversation(
                     prompt_tokens = canonical_usage.prompt_tokens
                     completion_tokens = canonical_usage.output_tokens
                     total_tokens = canonical_usage.total_tokens
-                    # Forward canonical token + cache buckets so context engines
-                    # can make decisions on cache hit ratios / reasoning costs,
-                    # not just legacy aggregate tokens. Legacy keys stay for
-                    # back-compat with engines that only read prompt/completion/total.
-                    usage_dict = {
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens,
-                        "input_tokens": canonical_usage.input_tokens,
-                        "output_tokens": canonical_usage.output_tokens,
-                        "cache_read_tokens": canonical_usage.cache_read_tokens,
-                        "cache_write_tokens": canonical_usage.cache_write_tokens,
-                        "reasoning_tokens": canonical_usage.reasoning_tokens,
-                    }
-                    agent.context_compressor.update_from_response(usage_dict)
-
-                    # Stash this response's canonical usage so the post-turn
-                    # on_turn_complete() observation hook can forward it (the
-                    # same dict shape passed to update_from_response). A turn
-                    # may make several API calls; the engine's per-turn signal
-                    # of interest is the cost/size of the latest assembled
-                    # request, so we keep the most recent call's usage.
-                    agent._last_turn_usage = dict(usage_dict)
-                    _call_duration = max(0.0, float(api_duration or 0.0))
-                    if completion_tokens > 0 and _call_duration > 0:
-                        _turn_api_output_tokens += completion_tokens
-                        _turn_api_duration_s += _call_duration
-                    _turn_api_calls += 1
-                    _update_last_completed_turn_metrics(
-                        agent,
-                        prompt_tokens=prompt_tokens,
-                        cache_read_tokens=canonical_usage.cache_read_tokens,
-                        cache_write_tokens=canonical_usage.cache_write_tokens,
-                        turn_output_tokens=_turn_api_output_tokens,
-                        turn_api_duration_s=_turn_api_duration_s,
-                        turn_api_calls=_turn_api_calls,
+                    _has_nonzero_usage = (
+                        prompt_tokens > 0 or completion_tokens > 0 or total_tokens > 0
                     )
+                    if not _has_nonzero_usage:
+                        logger.info(
+                            "API response usage_missing/zero (model=%s provider=%s) — skipping compressor/metrics/DB usage accounting",
+                            agent.model,
+                            agent.provider or "unknown",
+                        )
+                        if getattr(
+                            agent.context_compressor,
+                            "awaiting_real_usage_after_compression",
+                            False,
+                        ):
+                            agent.context_compressor.update_from_response({})
+                    else:
+                        # Forward canonical token + cache buckets so context engines
+                        # can make decisions on cache hit ratios / reasoning costs,
+                        # not just legacy aggregate tokens. Legacy keys stay for
+                        # back-compat with engines that only read prompt/completion/total.
+                        usage_dict = {
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "total_tokens": total_tokens,
+                            "input_tokens": canonical_usage.input_tokens,
+                            "output_tokens": canonical_usage.output_tokens,
+                            "cache_read_tokens": canonical_usage.cache_read_tokens,
+                            "cache_write_tokens": canonical_usage.cache_write_tokens,
+                            "reasoning_tokens": canonical_usage.reasoning_tokens,
+                        }
+                        agent.context_compressor.update_from_response(usage_dict)
+
+                        # Stash this response's canonical usage so the post-turn
+                        # on_turn_complete() observation hook can forward it (the
+                        # same dict shape passed to update_from_response). A turn
+                        # may make several API calls; the engine's per-turn signal
+                        # of interest is the cost/size of the latest assembled
+                        # request, so we keep the most recent call's usage.
+                        agent._last_turn_usage = dict(usage_dict)
+                        _call_duration = max(0.0, float(api_duration or 0.0))
+                        if prompt_tokens > 0:
+                            _turn_api_prompt_tokens += prompt_tokens
+                            _turn_api_cache_read_tokens += canonical_usage.cache_read_tokens
+                            _turn_api_cache_write_tokens += canonical_usage.cache_write_tokens
+                        if completion_tokens > 0 and _call_duration > 0:
+                            _turn_api_output_tokens += completion_tokens
+                            _turn_api_duration_s += _call_duration
+                        _turn_api_calls += 1
+                        _update_last_completed_turn_metrics(
+                            agent,
+                            prompt_tokens=prompt_tokens,
+                            cache_read_tokens=canonical_usage.cache_read_tokens,
+                            cache_write_tokens=canonical_usage.cache_write_tokens,
+                            turn_output_tokens=_turn_api_output_tokens,
+                            turn_api_duration_s=_turn_api_duration_s,
+                            turn_api_calls=_turn_api_calls,
+                            turn_prompt_tokens=_turn_api_prompt_tokens,
+                            turn_cache_read_tokens=_turn_api_cache_read_tokens,
+                            turn_cache_write_tokens=_turn_api_cache_write_tokens,
+                        )
                 elif getattr(
                     agent.context_compressor,
                     "awaiting_real_usage_after_compression",
@@ -3673,7 +4402,7 @@ def run_conversation(
                     # does not remain latched indefinitely.
                     agent.context_compressor.update_from_response({})
 
-                if not _early_usage_recorded and hasattr(response, 'usage') and response.usage:
+                if _has_nonzero_usage:
                     # Cache discovered context length after successful call.
                     # Only persist limits confirmed by the provider (parsed
                     # from the error message), not guessed probe tiers.
@@ -3738,8 +4467,22 @@ def run_conversation(
                             agent.session_estimated_cost_usd += float(_moa_ref_cost)
                         except (TypeError, ValueError):  # pragma: no cover - defensive
                             pass
-                    agent.session_cost_status = cost_result.status
-                    agent.session_cost_source = cost_result.source
+                    _actual_cost_delta = canonical_usage.actual_cost_usd
+                    if _actual_cost_delta is not None:
+                        agent.session_actual_cost_usd = (
+                            float(getattr(agent, "session_actual_cost_usd", 0.0) or 0.0)
+                            + float(_actual_cost_delta)
+                        )
+                    _effective_cost_status = (
+                        "actual" if _actual_cost_delta is not None else cost_result.status
+                    )
+                    _effective_cost_source = (
+                        "provider_cost_api"
+                        if _actual_cost_delta is not None
+                        else cost_result.source
+                    )
+                    agent.session_cost_status = _effective_cost_status
+                    agent.session_cost_source = _effective_cost_source
 
                     # Persist token counts to session DB for /insights.
                     # Do this for every platform with a session_id so non-CLI
@@ -3783,8 +4526,9 @@ def run_conversation(
                                 cache_write_tokens=canonical_usage.cache_write_tokens,
                                 reasoning_tokens=canonical_usage.reasoning_tokens,
                                 estimated_cost_usd=_cost_delta,
-                                cost_status=cost_result.status,
-                                cost_source=cost_result.source,
+                                actual_cost_usd=_actual_cost_delta,
+                                cost_status=_effective_cost_status,
+                                cost_source=_effective_cost_source,
                                 billing_provider=agent.provider,
                                 billing_base_url=agent.base_url,
                                 billing_mode="subscription_included"
@@ -5008,6 +5752,97 @@ def run_conversation(
                     )
 
                 if is_payload_too_large:
+                    # Before running full text context compression (which rewrites
+                    # the entire prefix and destroys prompt cache), check whether
+                    # heavy inline base64 media (e.g. stacked vision_analyze PNGs
+                    # or a single >20 MB attachment) caused the 413. Operates
+                    # directly on ``api_messages`` (+ tools JSON bytes) without
+                    # mutating ``messages`` or ``state.db``, steps down targets
+                    # progressively (10M -> 5M -> 2.5M), and refunds retry_count
+                    # so the pruned/shrunk request is actually sent.
+                    _p413_pruned_keys, _p413_shrunk_cache = _get_agent_media_state(agent)
+                    _p413_tools_bytes = _estimate_tools_wire_bytes(tools_for_api)
+                    if _media_413_recoveries < len(_MEDIA_413_TARGET_STEPS):
+                        _step_target = _MEDIA_413_TARGET_STEPS[_media_413_recoveries]
+                        _p413_n, _p413_b = _prune_inline_media_to_byte_budget(
+                            api_messages,
+                            trigger_bytes=0,
+                            target_bytes=_step_target,
+                            keep_last_media_msg=True,
+                            extra_overhead_bytes=_p413_tools_bytes,
+                            record_pruned_keys=_p413_pruned_keys,
+                        )
+                        _s413_n = 0
+                        _s413_b = 0
+                        _rem_bytes, _rem_media = _estimate_messages_wire_bytes(api_messages)
+                        if _rem_media and (
+                            _p413_n == 0
+                            or (_rem_bytes + _p413_tools_bytes) > _step_target
+                        ):
+                            _s413_n, _s413_b = _shrink_inline_media_in_last_message_to_budget(
+                                api_messages,
+                                target_bytes=_step_target,
+                                extra_overhead_bytes=_p413_tools_bytes,
+                                shrunk_cache=_p413_shrunk_cache,
+                            )
+                        _total_413_saved = _p413_b + _s413_b
+                        if (_p413_n > 0 or _s413_n > 0) and (
+                            _total_413_saved >= 50_000 or _s413_n > 0
+                        ):
+                            _media_413_recoveries += 1
+                            retry_count = max(0, retry_count - 1)
+                            _needs_cache_redecorate = True
+                            logger.info(
+                                "%s413 media recovery (%d/%d, target=%.1f MB): omitted %d older part(s), downscaled %d current image(s), saved %.2f MB without text compression",
+                                agent.log_prefix,
+                                _media_413_recoveries,
+                                len(_MEDIA_413_TARGET_STEPS),
+                                _step_target / 1e6,
+                                _p413_n,
+                                _s413_n,
+                                _total_413_saved / 1e6,
+                            )
+                            agent._buffer_status(
+                                f"📐 Payload exceeded size limit (413) — reduced inline media "
+                                f"(omitted {_p413_n}, shrunk {_s413_n}, saved {_total_413_saved / 1e6:.1f} MB) and retrying..."
+                            )
+                            continue
+
+                    # Fail fast only when irreducible inline media alone exceeds
+                    # the provider's hard payload ceiling (20 MB) — otherwise let
+                    # text compression try to reclaim space from history text.
+                    _rem_bytes, _rem_media = _estimate_messages_wire_bytes(api_messages)
+                    if _rem_media:
+                        _rem_media_total = sum(b for _, b in _rem_media)
+                        _rem_non_media = max(0, _rem_bytes - _rem_media_total)
+                        if _rem_media_total >= 20_000_000:
+                            _media_mb = _rem_media_total / (1024 * 1024)
+                            agent._flush_status_buffer()
+                            _final_response = (
+                                f"Request payload too large (HTTP 413): inline media attachment(s) "
+                                f"total {_media_mb:.1f} MB and cannot be reduced further to fit the "
+                                f"provider's payload size limit. Compress or trim the media attachment "
+                                f"(e.g. shorter clip or smaller file) and retry."
+                            )
+                            agent._vprint(f"{agent.log_prefix}❌ {_final_response}", force=True)
+                            logger.error(
+                                "%s413 fail-fast: unshrinkable inline media is %.1f MB (non-media %.1f MB)",
+                                agent.log_prefix,
+                                _media_mb,
+                                _rem_non_media / (1024 * 1024),
+                            )
+                            agent._persist_session(messages, conversation_history)
+                            return {
+                                "final_response": _final_response,
+                                "messages": messages,
+                                "completed": False,
+                                "api_calls": api_call_count,
+                                "error": _final_response,
+                                "partial": True,
+                                "failed": True,
+                                "oversized_media": True,
+                            }
+
                     compression_attempts += 1
                     if compression_attempts > max_compression_attempts:
                         # Terminal — surface the buffered retry trace.

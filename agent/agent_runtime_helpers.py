@@ -1581,6 +1581,12 @@ def restore_primary_runtime(agent) -> bool:
             agent._transport_cache.clear()
         agent.api_key = rt["api_key"]
         agent._client_kwargs = dict(rt["client_kwargs"])
+        if "request_overrides" in rt:
+            agent.request_overrides = _copy_request_overrides(rt["request_overrides"])
+        if "_custom_provider_extra_body_keys" in rt:
+            agent._custom_provider_extra_body_keys = set(
+                rt["_custom_provider_extra_body_keys"] or ()
+            )
         agent._use_prompt_caching = rt["use_prompt_caching"]
         # Default to native layout when the restored snapshot predates the
         # native-vs-proxy split (older sessions saved before this PR).
@@ -1959,6 +1965,39 @@ def dump_api_request_debug(
 
 
 
+def _copy_request_overrides(overrides: Any) -> Dict[str, Any]:
+    """Return an isolated copy of ``request_overrides`` (deep-copying nested ``extra_body``)."""
+    if not isinstance(overrides, dict):
+        return {}
+    copied = dict(overrides)
+    if isinstance(copied.get("extra_body"), dict):
+        copied["extra_body"] = copy.deepcopy(copied["extra_body"])
+    return copied
+
+
+def _effective_provider_for_native_gemini(agent) -> str:
+    """Resolve the most specific provider identity for ``is_native_gemini_base_url``."""
+    prov = str(getattr(agent, "provider", "") or "").strip()
+    req = str(getattr(agent, "requested_provider", "") or "").strip()
+    if prov.lower() in {"", "custom"} and req.lower() not in {"", "auto", "custom"}:
+        return req
+    return prov
+
+
+def configured_prompt_cache_ttl() -> str:
+    """Return configured ``prompt_caching.cache_ttl`` ('5m' or '1h'), defaulting to '5m'."""
+    try:
+        from hermes_cli.config import load_config_readonly
+
+        pc_cfg = load_config_readonly().get("prompt_caching", {}) or {}
+        ttl = pc_cfg.get("cache_ttl", "5m")
+        if ttl in ("5m", "1h"):
+            return ttl
+    except Exception:
+        pass
+    return "5m"
+
+
 def _direct_native_anthropic_tool_cache_capability(
     agent,
     *,
@@ -2045,6 +2084,9 @@ def plan_cache_sections_for_destination(
     api_mode: str,
     model: str,
     cache_disabled: Optional[bool] = None,
+    cache_ttl: Optional[str] = None,
+    static_system_prefix: Optional[str] = None,
+    agent: Any = None,
 ) -> Tuple[list, list]:
     """Plan request-local cache sections for one resolved destination.
 
@@ -2069,6 +2111,8 @@ def plan_cache_sections_for_destination(
         strip_anthropic_tool_cache_control,
     )
 
+    if cache_disabled is None and agent is not None:
+        cache_disabled = getattr(agent, "_cache_disabled", None)
     stub = blank_cache_policy_stub(cache_disabled)
     should_cache, native_layout = anthropic_prompt_cache_policy(
         stub,
@@ -2081,10 +2125,28 @@ def plan_cache_sections_for_destination(
         canonical_messages = copy.deepcopy(messages or [])
         strip_anthropic_cache_control(canonical_messages)
         return canonical_messages, strip_anthropic_tool_cache_control(tools)
+    if cache_ttl in ("5m", "1h"):
+        eff_ttl = cache_ttl
+    elif agent is not None and getattr(agent, "_cache_ttl", None) in ("5m", "1h"):
+        eff_ttl = agent._cache_ttl
+    else:
+        eff_ttl = configured_prompt_cache_ttl()
+    eff_static_prefix = (
+        static_system_prefix
+        if isinstance(static_system_prefix, str)
+        else (
+            getattr(agent, "_cached_system_prompt_static", None)
+            if agent is not None
+            and isinstance(getattr(agent, "_cached_system_prompt_static", None), str)
+            else None
+        )
+    )
     plan = build_prompt_cache_plan(
         messages,
         tools,
+        cache_ttl=eff_ttl,
         native_anthropic=native_layout,
+        static_system_prefix=eff_static_prefix,
         direct_native_tool_cache=_direct_native_anthropic_tool_cache_capability(
             stub,
             provider=provider,
@@ -2092,6 +2154,7 @@ def plan_cache_sections_for_destination(
             api_mode=api_mode,
             model=model,
         ),
+        model=model,
     )
     return plan.messages, plan.tools
 
@@ -2311,37 +2374,53 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
         client_kwargs["base_url"] = vertex_base_url_for_model(
             str(client_kwargs.get("base_url", "") or ""), getattr(agent, "model", None)
         )
-    if agent.provider in {"gemini", "vertex", "custom:vertex"}:
-        from agent.gemini_native_adapter import GeminiNativeClient, is_native_gemini_base_url
+    from agent.gemini_native_adapter import (
+        GeminiNativeClient,
+        _is_official_google_gemini_base_url,
+        is_native_gemini_base_url,
+    )
 
-        base_url = str(client_kwargs.get("base_url", "") or "")
-        if is_native_gemini_base_url(base_url):
-            safe_kwargs = {
-                k: v for k, v in client_kwargs.items()
-                if k in {"api_key", "base_url", "default_headers", "timeout", "http_client"}
-            }
-            if "http_client" not in safe_kwargs:
+    base_url = str(client_kwargs.get("base_url", "") or "")
+    _is_official_google = _is_official_google_gemini_base_url(base_url)
+    _eff_gemini_provider = _effective_provider_for_native_gemini(agent)
+    if (
+        (agent.provider in {"gemini", "vertex", "custom:vertex"} and _is_official_google)
+        or (
+            not _is_official_google
+            and is_native_gemini_base_url(base_url, provider=_eff_gemini_provider)
+        )
+    ):
+        safe_kwargs = {
+            k: v for k, v in client_kwargs.items()
+            if k in {"api_key", "base_url", "default_headers", "timeout", "http_client"}
+        }
+        if "http_client" not in safe_kwargs:
+            try:
+                keepalive_http = agent._build_keepalive_http_client(
+                    base_url, verify=httpx_verify, provider=_eff_gemini_provider,
+                )
+            except TypeError:
                 keepalive_http = agent._build_keepalive_http_client(
                     base_url, verify=httpx_verify,
                 )
-                if keepalive_http is not None:
-                    safe_kwargs["http_client"] = keepalive_http
-            if agent.provider in {"vertex", "custom:vertex"}:
-                try:
-                    from agent.vertex_adapter import is_vertex_region_failover_enabled
-                    safe_kwargs["auto_region_failover"] = is_vertex_region_failover_enabled()
-                except Exception:
-                    pass
-            client = GeminiNativeClient(**safe_kwargs)
-            client._hermes_session_id = str(getattr(agent, "session_id", "") or "")
-            client._status_callback = getattr(agent, "_emit_status", None)
-            _ra().logger.info(
-                "Gemini native client created (%s, shared=%s) %s",
-                reason,
-                shared,
-                agent._client_log_context(),
-            )
-            return client
+            if keepalive_http is not None:
+                safe_kwargs["http_client"] = keepalive_http
+        if agent.provider in {"vertex", "custom:vertex"}:
+            try:
+                from agent.vertex_adapter import is_vertex_region_failover_enabled
+                safe_kwargs["auto_region_failover"] = is_vertex_region_failover_enabled()
+            except Exception:
+                pass
+        client = GeminiNativeClient(**safe_kwargs)
+        client._hermes_session_id = str(getattr(agent, "session_id", "") or "")
+        client._status_callback = getattr(agent, "_emit_status", None)
+        _ra().logger.info(
+            "Gemini native client created (%s, shared=%s) %s",
+            reason,
+            shared,
+            agent._client_log_context(),
+        )
+        return client
     # Inject TCP keepalives so the kernel detects dead provider connections
     # instead of letting them sit silently in CLOSE-WAIT (#10324).  Without
     # this, a peer that drops mid-stream leaves the socket in a state where
@@ -2360,9 +2439,16 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     # Tests in ``tests/run_agent/test_create_openai_client_reuse.py`` and
     # ``tests/run_agent/test_sequential_chats_live.py`` pin this invariant.
     if "http_client" not in client_kwargs:
-        keepalive_http = agent._build_keepalive_http_client(
-            client_kwargs.get("base_url", ""), verify=httpx_verify,
-        )
+        try:
+            keepalive_http = agent._build_keepalive_http_client(
+                client_kwargs.get("base_url", ""),
+                verify=httpx_verify,
+                provider=_eff_gemini_provider,
+            )
+        except TypeError:
+            keepalive_http = agent._build_keepalive_http_client(
+                client_kwargs.get("base_url", ""), verify=httpx_verify,
+            )
         if keepalive_http is not None:
             client_kwargs["http_client"] = keepalive_http
     # Delegate all rate-limit / 5xx retry to hermes's outer conversation loop,
@@ -2485,6 +2571,15 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     # _client_kwargs is a dict — snapshot a shallow copy so mutating the
     # live dict doesn't poison the rollback target.
     _snapshot["_client_kwargs"] = dict(getattr(agent, "_client_kwargs", {}) or {})
+    _orig_overrides = getattr(agent, "request_overrides", _MISSING)
+    if isinstance(_orig_overrides, dict):
+        _snapshot["request_overrides"] = _copy_request_overrides(_orig_overrides)
+    else:
+        _snapshot["request_overrides"] = _orig_overrides
+    _orig_cp_keys = getattr(agent, "_custom_provider_extra_body_keys", _MISSING)
+    _snapshot["_custom_provider_extra_body_keys"] = (
+        set(_orig_cp_keys) if isinstance(_orig_cp_keys, (set, frozenset, list, tuple)) else _orig_cp_keys
+    )
     # Snapshot the credential pool reference so a failed client rebuild can
     # restore the original pool (issue #52727: pool reload is part of this
     # switch and must be reversible on rollback).
@@ -2707,6 +2802,14 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         _runtime_context_length,
     )
 
+    # ── Refresh per-provider extra_body overrides (e.g. OpenRouter-Flex service_tier) ──
+    try:
+        from agent.agent_init import _refresh_custom_provider_extra_body
+
+        _refresh_custom_provider_extra_body(agent, _sm_custom_providers or [])
+    except Exception:
+        logger.debug("custom-provider extra_body refresh skipped on switch_model", exc_info=True)
+
     # ── Re-evaluate prompt caching ──
     agent._use_prompt_caching, agent._use_native_cache_layout = (
         agent._anthropic_prompt_cache_policy(
@@ -2770,6 +2873,10 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
     # ── Invalidate cached system prompt so it rebuilds next turn ──
     agent._cached_system_prompt = None
 
+    # ── Clear previous model's turn metrics so cache hit % / TPS don't bleed ──
+    agent._last_completed_turn_metrics = {}
+    agent._last_turn_usage = {}
+
     # ── Reset the cross-turn stale-call circuit breaker (#58962) ──
     # The breaker's error text tells the user to "switch models ... then
     # retry"; without this reset the streak stays latched and the freshly
@@ -2788,6 +2895,10 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
         "api_mode": agent.api_mode,
         "api_key": getattr(agent, "api_key", ""),
         "client_kwargs": dict(agent._client_kwargs),
+        "request_overrides": _copy_request_overrides(getattr(agent, "request_overrides", None)),
+        "_custom_provider_extra_body_keys": set(
+            getattr(agent, "_custom_provider_extra_body_keys", ()) or ()
+        ),
         "use_prompt_caching": agent._use_prompt_caching,
         "use_native_cache_layout": agent._use_native_cache_layout,
         "reasoning_config": dict(agent.reasoning_config) if getattr(agent, "reasoning_config", None) else None,

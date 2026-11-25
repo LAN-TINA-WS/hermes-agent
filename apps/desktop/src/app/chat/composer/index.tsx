@@ -557,23 +557,30 @@ export function ChatBar({
       return
     }
 
-    // A typed link finished with a space chips like a pasted one — the space
-    // itself rides along inside the insert.
-    if (withUndoPoint(() => chipTypedUrlOnSpace(event))) {
-      event.preventDefault()
-      flushEditorToDraft(event.currentTarget)
+    // Guard space-only chippers BEFORE `withUndoPoint(...)`: taking an undo
+    // snapshot runs `Range.cloneContents()` + full DOM text serialization, so
+    // calling `withUndoPoint` unconditionally ran two DOM walks on every key.
+    if (event.key === ' ' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      const editorText = event.currentTarget.textContent
 
-      return
-    }
+      // A typed link finished with a space chips like a pasted one — the space
+      // itself rides along inside the insert.
+      if (editorText?.includes('://') && withUndoPoint(() => chipTypedUrlOnSpace(event))) {
+        event.preventDefault()
+        flushEditorToDraft(event.currentTarget)
 
-    // Same for a bare `@path` — a hand-typed or Tab-descended path chips into
-    // the `@file:`/`@folder:` ref it means, instead of submitting as plain text
-    // the backend never resolves.
-    if (withUndoPoint(() => chipTypedPathOnSpace(event))) {
-      event.preventDefault()
-      flushEditorToDraft(event.currentTarget)
+        return
+      }
 
-      return
+      // Same for a bare `@path` — a hand-typed or Tab-descended path chips into
+      // the `@file:`/`@folder:` ref it means, instead of submitting as plain text
+      // the backend never resolves.
+      if (editorText?.includes('@') && withUndoPoint(() => chipTypedPathOnSpace(event))) {
+        event.preventDefault()
+        flushEditorToDraft(event.currentTarget)
+
+        return
+      }
     }
 
     // Cmd/Ctrl+Shift+K drains the next queued message. Plain Cmd/Ctrl+K is

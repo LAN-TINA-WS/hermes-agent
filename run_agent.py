@@ -4763,7 +4763,9 @@ class AIAgent:
         return False
 
     @staticmethod
-    def _build_keepalive_http_client(base_url: str = "", *, verify: Any = True) -> Any:
+    def _build_keepalive_http_client(
+        base_url: str = "", *, verify: Any = True, provider: str = ""
+    ) -> Any:
         """Build an httpx.Client with proactive idle-connection reaping.
 
         Previously this method injected a custom ``httpx.HTTPTransport``
@@ -4808,7 +4810,7 @@ class AIAgent:
             _read_timeout: Optional[float] = None
             try:
                 from agent.gemini_native_adapter import is_native_gemini_base_url
-                if is_native_gemini_base_url(base_url):
+                if is_native_gemini_base_url(base_url, provider=provider):
                     _write_timeout = 180.0
                     _read_timeout = 600.0
             except Exception:
@@ -6966,6 +6968,57 @@ class AIAgent:
                 )
             changed = True
 
+        if not changed:
+            # Fallback for lifted multimodal attachments: tool_executor lifts
+            # screenshots/video/audio out of role="tool" into follow-up
+            # role="user" messages tagged with "[Framework Attachment:". When
+            # no role="tool" image messages exist (e.g. 413 payload-size
+            # recovery), strip media parts from those lifted attachment
+            # messages so recovery doesn't dead-end.
+            _MEDIA_TYPES = {
+                "image_url",
+                "input_image",
+                "video_url",
+                "audio_url",
+                "input_audio",
+            }
+            for msg in api_messages:
+                if not isinstance(msg, dict) or msg.get("role") != "user":
+                    continue
+                content = msg.get("content")
+                if not isinstance(content, list):
+                    continue
+                is_framework_attachment = any(
+                    isinstance(part, dict)
+                    and part.get("type") in {"text", "input_text"}
+                    and "[Framework Attachment:" in str(part.get("text") or "")
+                    for part in content
+                )
+                if not is_framework_attachment:
+                    continue
+                text_parts = []
+                had_media = False
+                for part in content:
+                    if not isinstance(part, dict):
+                        if isinstance(part, str) and part.strip():
+                            text_parts.append(part.strip())
+                        continue
+                    ptype = part.get("type")
+                    if ptype in _MEDIA_TYPES:
+                        had_media = True
+                        continue
+                    if ptype in {"text", "input_text"}:
+                        text = str(part.get("text") or "").strip()
+                        if text:
+                            text_parts.append(text)
+                if not had_media:
+                    continue
+                if text_parts:
+                    msg["content"] = "\n\n".join(text_parts)
+                else:
+                    msg["content"] = "[media content removed to fit payload limit]"
+                changed = True
+
         return changed
 
     def _anthropic_preserve_dots(self) -> bool:
@@ -7119,6 +7172,8 @@ class AIAgent:
             "openai/",
             "x-ai/",
             "google/gemini-2",
+            "google/gemini-3",
+            "google/gemini-4",
             "google/gemma-4",
             "qwen/qwen3",
             "tencent/hy3",

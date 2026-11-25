@@ -32,11 +32,13 @@ export function useComposerUndo({ editorRef, syncDraftFromEditor }: UseComposerU
   }, [editorRef])
 
   /** Bank the current state before mutating the editor. `coalesce` marks a
-   *  keystroke, so a run of typing collapses into one undo step. */
+   *  keystroke, so a run of typing collapses into one undo step without paying
+   *  for `snapshot()` (`Range.cloneContents()` + DOM text serialization) on
+   *  coalesced keystrokes inside `COALESCE_WINDOW_MS`. */
   const recordUndoPoint = useCallback(
     (options?: { coalesce?: boolean }) => {
       if (editorRef.current) {
-        history.record(snapshot(), options)
+        history.record(snapshot, options)
       }
     },
     [editorRef, history, snapshot]

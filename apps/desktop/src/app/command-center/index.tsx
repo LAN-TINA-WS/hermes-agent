@@ -418,10 +418,10 @@ export function CommandCenterView({ initialSection, onClose, onDeleteSession, on
           ) : section === 'maintenance' ? (
             <MaintenancePanel />
           ) : (
-            <div className="grid min-h-0 flex-1 grid-rows-[auto_minmax(0,1fr)] gap-4">
-              <div>
+            <div className="grid min-h-0 min-w-0 flex-1 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)] gap-4">
+              <div className="min-w-0">
                 {status ? (
-                  <div className="grid gap-2">
+                  <div className="grid min-w-0 gap-2">
                     <div className="flex items-start justify-between gap-3 max-[47.5rem]:flex-col max-[47.5rem]:gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
@@ -464,12 +464,12 @@ export function CommandCenterView({ initialSection, onClose, onDeleteSession, on
                 )}
               </div>
 
-              <div className="flex min-h-0 flex-col pt-2">
-                <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+              <div className="flex min-h-0 min-w-0 flex-col pt-2">
+                <div className="mb-2 flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
                   <span className="text-[0.625rem] font-medium uppercase tracking-[0.08em] text-(--ui-text-tertiary)">
                     {cc.recentLogs}
                   </span>
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                     <ResponsiveTabs
                       align="end"
                       onChange={id => setLogFile(id as (typeof LOG_FILES)[number])}
@@ -500,7 +500,7 @@ export function CommandCenterView({ initialSection, onClose, onDeleteSession, on
                   )}
                 </div>
                 <LogTail
-                  className="flex-1 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary)"
+                  className="min-w-0 flex-1 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary)"
                   emptyLabel={cc.noLogs}
                   lines={systemLoading && logs.length === 0 ? null : visibleLogs}
                 />

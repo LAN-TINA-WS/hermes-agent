@@ -29,7 +29,7 @@ export function LogTail({ className, emptyLabel, lines }: LogTailProps) {
   }, [lines])
 
   return (
-    <div className={cn('group/logs relative h-full min-h-0', className)}>
+    <div className={cn('group/logs relative h-full min-h-0 min-w-0 max-w-full', className)}>
       <CopyButton
         appearance="inline"
         className="absolute right-2.5 top-1.5 z-10 h-5 gap-0 rounded-md px-1 opacity-5 transition-opacity group-hover/logs:opacity-100 hover:opacity-100 focus-visible:opacity-100"
@@ -38,7 +38,7 @@ export function LogTail({ className, emptyLabel, lines }: LogTailProps) {
         text={() => (lines ?? []).join('\n')}
       />
       <div
-        className="h-full min-h-0 overflow-y-auto [scrollbar-gutter:stable]"
+        className="h-full min-h-0 min-w-0 overflow-auto [scrollbar-gutter:stable]"
         data-selectable-text="true"
         onScroll={event => {
           const el = event.currentTarget
@@ -51,7 +51,7 @@ export function LogTail({ className, emptyLabel, lines }: LogTailProps) {
             {lines === null ? '…' : emptyLabel}
           </p>
         ) : (
-          <CodeCardBody>
+          <CodeCardBody className="min-w-0">
             <pre className="whitespace-pre-wrap break-words">
               {lines.map((line, index) => (
                 <span className={cn('block', line.startsWith('=====') && 'mt-1 text-(--ui-text-tertiary)')} key={index}>

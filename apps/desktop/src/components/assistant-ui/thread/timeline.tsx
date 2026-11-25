@@ -340,6 +340,12 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
       return
     }
 
+    const entryIndexById = new Map<string, number>()
+
+    for (let i = 0; i < entries.length; i += 1) {
+      entryIndexById.set(entries[i].id, i)
+    }
+
     let raf = 0
 
     const compute = () => {
@@ -357,13 +363,30 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
       }
 
       const top = viewport.getBoundingClientRect().top
+      const offsets: (number | null)[] = new Array(entries.length).fill(null)
 
-      const offsets = entries.map(entry => {
-        const node = viewport.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(entry.id)}"]`)
+      // Query mounted `[data-message-id]` elements ONCE instead of running
+      // `viewport.querySelector` per entry across the full session history on
+      // every scroll frame.
+      for (const node of viewport.querySelectorAll<HTMLElement>('[data-message-id]')) {
+        const id = node.getAttribute('data-message-id')
+
+        if (!id) {
+          continue
+        }
+
+        const entryIndex = entryIndexById.get(id)
+
+        if (entryIndex === undefined || offsets[entryIndex] !== null) {
+          continue
+        }
+
         const target = messageLayoutElement(node)
 
-        return target ? target.getBoundingClientRect().top - top : null
-      })
+        if (target) {
+          offsets[entryIndex] = target.getBoundingClientRect().top - top
+        }
+      }
 
       const next = activeTimelineIndex(offsets)
 

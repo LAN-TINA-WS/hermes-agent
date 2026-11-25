@@ -490,7 +490,7 @@ def _build_gateway_vbs_script(
     lines = [
         f"' {_TASK_DESCRIPTION}",
         "Option Explicit",
-        "Dim sh, env, existing_pp",
+        "Dim sh, env, existing_pp, cmd, rc, run_async",
         'Set sh = CreateObject("WScript.Shell")',
         'Set env = sh.Environment("PROCESS")',
         f"env.Item({_quote_vbs_string('HERMES_HOME')}) = {_quote_vbs_string(hermes_home)}",
@@ -506,10 +506,26 @@ def _build_gateway_vbs_script(
         f"  env.Item({_quote_vbs_string('PYTHONPATH')}) = {_quote_vbs_string(static_pythonpath)}",
         "End If",
         f"sh.CurrentDirectory = {_quote_vbs_string(working_dir)}",
-        # Window style 0 = hidden; bWaitOnReturn False = detached/async. The
-        # console python's one console is created hidden and inherited by all
-        # descendants, so nothing ever flashes.
-        f"sh.Run {_quote_vbs_string(command_line)}, 0, False",
+        # Window style 0 = hidden. Default synchronous wait (bWaitOnReturn = True)
+        # + WScript.Quit keeps wscript.exe alive for the gateway lifetime and
+        # propagates real non-zero crash exit codes back to Windows Task
+        # Scheduler so <RestartOnFailure> actually restarts crashed gateways
+        # (a fire-and-forget `0, False` exited immediately with 0, defeating the
+        # restart policy). The Startup-folder wrapper already invokes this .vbs
+        # with `0, False`, so Windows logon never blocks. Pass `--async` when an
+        # explicit fire-and-forget launch is needed.
+        # NOTE: VBScript `And` does not short-circuit, so guard Count > 0 first.
+        "run_async = False",
+        "If WScript.Arguments.Count > 0 Then",
+        '  If LCase(WScript.Arguments(0)) = "--async" Then run_async = True',
+        "End If",
+        f"cmd = {_quote_vbs_string(command_line)}",
+        "If run_async Then",
+        "  sh.Run cmd, 0, False",
+        "Else",
+        "  rc = sh.Run(cmd, 0, True)",
+        "  WScript.Quit rc",
+        "End If",
     ]
     return "\r\n".join(lines) + "\r\n"
 

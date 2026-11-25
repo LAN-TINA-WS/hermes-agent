@@ -506,19 +506,35 @@ def decide_image_input_mode(
     return "text"
 
 
-# Image size handling is REACTIVE rather than proactive: we attempt native
-# attachment at full size regardless of provider, and rely on
-# ``run_agent._try_shrink_image_parts_in_messages`` to shrink + retry if
-# the provider rejects the request (e.g. Anthropic's hard 5 MB per-image
-# ceiling returned as HTTP 400 "image exceeds 5 MB maximum").
-#
-# Why reactive: our knowledge of provider ceilings is partial and evolving
-# (OpenAI accepts 49 MB+, Anthropic 5 MB, Gemini 100 MB, others unknown).
-# A proactive per-provider table would be stale the moment a provider raises
-# or lowers its limit, and silently degrading quality for users on providers
-# that would have accepted the full image is the worse failure mode.
-# The shrink-on-reject path loses 1 API call + maybe 1s of Pillow work when
-# it fires, which is cheaper than permanent quality loss.
+# Proactive attachment sizing: cap long edge to 2048 px, convert opaque
+# PNG/BMP/TIFF/HEIC/AVIF > 400 KB or oversized payloads to JPEG q=85
+# (optimize=True), preserve transparent PNGs with optimize=True, and target
+# <= 1.2 MB base64 (~900 KB binary). Small images (<= 400 KB and <= 2048 px in
+# universal formats) pass through byte-for-byte untouched; reactive shrink in
+# ``run_agent._try_shrink_image_parts_in_messages`` remains as a safety net.
+_ATTACH_TARGET_BYTES = 1_200_000
+_ATTACH_MAX_DIMENSION = 2048
+_ATTACH_OPAQUE_REENCODE_BYTES = 400_000
+
+
+def _image_has_transparency(im: Any) -> bool:
+    """Return True only when ``im`` actually has non-opaque pixels (alpha < 255)."""
+    try:
+        mode = getattr(im, "mode", "") or ""
+        if mode in ("RGBA", "LA", "PA"):
+            alpha = im.getchannel("A")
+            lo, _ = alpha.getextrema()
+            return int(lo) < 255
+        if "transparency" in getattr(im, "info", {}):
+            rgba = im.convert("RGBA")
+            alpha = rgba.getchannel("A")
+            lo, _ = alpha.getextrema()
+            return int(lo) < 255
+        if mode == "RGBa":
+            return True
+    except Exception:
+        return False
+    return False
 
 
 def _sniff_mime_from_bytes(raw: bytes) -> Optional[str]:
@@ -631,13 +647,127 @@ def _transcode_to_png(raw: bytes) -> Optional[bytes]:
             if im.mode not in {"RGB", "RGBA", "L", "LA", "P"}:
                 im = im.convert("RGBA")
             buf = BytesIO()
-            im.save(buf, format="PNG", optimize=False)
+            im.save(buf, format="PNG", optimize=True)
             return buf.getvalue()
     except Exception as exc:
         logger.info(
             "image_routing: Pillow could not transcode image to PNG -- %s", exc
         )
         return None
+
+
+def _optimize_image_bytes(
+    raw: bytes,
+    mime: str,
+    *,
+    max_base64_bytes: int = _ATTACH_TARGET_BYTES,
+    max_dimension: int = _ATTACH_MAX_DIMENSION,
+    opaque_reencode_bytes: int = _ATTACH_OPAQUE_REENCODE_BYTES,
+    was_transcoded: bool = False,
+) -> Tuple[bytes, str]:
+    """Proactively cap dimensions and compress oversized/opaque-PNG attachments.
+
+    Small universal-format files (<= 400 KB and <= 2048 px) pass through
+    byte-for-byte untouched. When an image exceeds ``max_base64_bytes``,
+    exceeds ``max_dimension`` px, or is an opaque PNG (or transcoded
+    BMP/TIFF/HEIC/AVIF) larger than ``opaque_reencode_bytes``, re-encode
+    opaque images as JPEG (quality 85 -> 75 -> 65 -> 55, optimize=True) and
+    transparent PNGs as PNG (optimize=True) down to ``max_base64_bytes``.
+    """
+    estimated_b64 = (len(raw) * 4) // 3 + 100
+    over_bytes = estimated_b64 > max_base64_bytes
+    large_png = mime == "image/png" and len(raw) > opaque_reencode_bytes
+
+    try:
+        from PIL import Image
+        from io import BytesIO
+    except ImportError:
+        return raw, mime
+
+    try:
+        with Image.open(BytesIO(raw)) as src_im:
+            over_dims = max(src_im.size) > max_dimension
+            if not over_bytes and not over_dims and not large_png:
+                return raw, mime
+
+            has_alpha = _image_has_transparency(src_im)
+            # If the only trigger was large_png and the PNG actually has
+            # transparency while fitting byte/dim caps, keep original bytes.
+            if not over_bytes and not over_dims and has_alpha:
+                return raw, mime
+
+            pil_format = "PNG" if (mime == "image/png" and has_alpha) else "JPEG"
+            out_mime = "image/png" if pil_format == "PNG" else "image/jpeg"
+
+            im = src_im
+            if pil_format == "JPEG" and im.mode != "RGB":
+                im = im.convert("RGB")
+            elif pil_format == "PNG" and im.mode not in {"RGB", "RGBA", "L", "LA", "P"}:
+                im = im.convert("RGBA")
+
+            did_initial_downscale = False
+            if max(im.width, im.height) > max_dimension:
+                scale = max_dimension / float(max(im.width, im.height))
+                cap_w = max(1, int(round(im.width * scale)))
+                cap_h = max(1, int(round(im.height * scale)))
+                im = im.resize((cap_w, cap_h), Image.LANCZOS)
+                did_initial_downscale = True
+
+            skip_attempt_zero = (
+                not did_initial_downscale
+                and out_mime == mime
+                and over_bytes
+                and (
+                    (pil_format == "PNG" and estimated_b64 > int(max_base64_bytes * 1.15))
+                    or (pil_format == "JPEG" and estimated_b64 > int(max_base64_bytes * 3.0))
+                )
+            )
+
+            quality_steps = (85, 75, 65, 55) if pil_format == "JPEG" else (None,)
+            prev_dims = (im.width, im.height)
+            best_bytes: Optional[bytes] = None
+
+            for attempt in range(5):
+                if attempt == 0 and skip_attempt_zero:
+                    continue
+                if attempt > 0:
+                    new_w = max(int(im.width * 0.5), 64)
+                    new_h = max(int(im.height * 0.5), 64)
+                    if new_w == 64 and im.width > 0:
+                        new_h = max(int(im.height * (64 / im.width)), 64)
+                    elif new_h == 64 and im.height > 0:
+                        new_w = max(int(im.width * (64 / im.height)), 64)
+                    if (new_w, new_h) == prev_dims:
+                        break
+                    im = im.resize((new_w, new_h), Image.LANCZOS)
+                    prev_dims = (new_w, new_h)
+
+                for q in quality_steps:
+                    buf = BytesIO()
+                    save_kwargs: Dict[str, Any] = {"format": pil_format, "optimize": True}
+                    if q is not None:
+                        save_kwargs["quality"] = q
+                    im.save(buf, **save_kwargs)
+                    out_bytes = buf.getvalue()
+                    best_bytes = out_bytes
+                    out_b64_est = (len(out_bytes) * 4) // 3 + 100
+                    if out_b64_est <= max_base64_bytes and max(im.width, im.height) <= max_dimension:
+                        # If we only re-encoded an opaque PNG that was already
+                        # within dims/bytes and JPEG somehow grew larger, keep raw.
+                        if (
+                            not over_bytes
+                            and not over_dims
+                            and not was_transcoded
+                            and len(out_bytes) >= len(raw)
+                        ):
+                            return raw, mime
+                        return out_bytes, out_mime
+
+            if best_bytes is not None:
+                return best_bytes, out_mime
+    except Exception:
+        return raw, mime
+    return raw, mime
 
 
 def _guess_mime(path: Path, raw: Optional[bytes] = None) -> str:
@@ -667,20 +797,18 @@ def _guess_mime(path: Path, raw: Optional[bytes] = None) -> str:
 
 
 def _file_to_data_url(path: Path) -> Optional[str]:
-    """Encode a local image as a base64 data URL at its native size.
+    """Encode a local image as a base64 data URL with proactive size/format guards.
 
-    Size limits are NOT enforced here — the agent retry loop
-    (``run_agent._try_shrink_image_parts_in_messages``) shrinks on the
-    provider's first rejection. Keeping this simple means providers that
-    accept large images (OpenAI 49 MB+, Gemini 100 MB) don't pay a silent
-    quality tax just because one other provider is stricter.
+    Small universal-format attachments (<= 400 KB and <= 2048 px) pass through
+    verbatim. Oversized images (> 1.2 MB base64 or > 2048 px) and large opaque
+    PNGs/transcoded images (> 400 KB) are proactively resized and encoded as
+    JPEG q=85 (optimize=True) — or optimized PNG when genuine transparency
+    exists — so multi-image turns stay well under OpenRouter / Gemini 20 MB
+    and Anthropic 5 MB limits.
 
-    Format compatibility IS handled here: if the sniffed MIME isn't one
-    of ``_UNIVERSALLY_SUPPORTED_MIMES`` (i.e. it's something like AVIF,
-    HEIC, BMP, TIFF, or ICO that some providers reject outright), we
-    transcode to PNG with Pillow before declaring media_type. This fixes
-    the user-visible "Could not process image" HTTP 400 from Anthropic on
-    Discord-attached AVIF/HEIC/BMP files.
+    Format compatibility is also handled here: if the sniffed MIME isn't one
+    of ``_UNIVERSALLY_SUPPORTED_MIMES`` (e.g. AVIF, HEIC, BMP, TIFF, ICO), we
+    transcode with Pillow before declaring media_type.
 
     Returns None if the file can't be read OR if the format isn't
     universally supported AND Pillow can't transcode it (Pillow missing,
@@ -705,6 +833,8 @@ def _file_to_data_url(path: Path) -> Optional[str]:
         logger.warning("image_routing: failed to read %s — %s", path, exc)
         return None
     mime = _guess_mime(path, raw=raw)
+    was_transcoded = False
+    orig_len = len(raw)
     if mime not in _UNIVERSALLY_SUPPORTED_MIMES:
         transcoded = _transcode_to_png(raw)
         if transcoded is None:
@@ -721,6 +851,21 @@ def _file_to_data_url(path: Path) -> Optional[str]:
         )
         raw = transcoded
         mime = "image/png"
+        was_transcoded = True
+
+    # Apply proactive sizing when oversized, over 2048px, or opaque PNG/transcoded > 400 KB.
+    # For small transcoded fixtures (e.g. tiny BMPs <= 400 KB), keep image/png verbatim.
+    if (not was_transcoded) or orig_len > _ATTACH_OPAQUE_REENCODE_BYTES or len(raw) > _ATTACH_OPAQUE_REENCODE_BYTES:
+        raw, mime = _optimize_image_bytes(raw, mime, was_transcoded=was_transcoded)
+    else:
+        # Still enforce dimension cap on tiny transcoded images if > 2048px.
+        raw, mime = _optimize_image_bytes(
+            raw,
+            mime,
+            opaque_reencode_bytes=max(_ATTACH_OPAQUE_REENCODE_BYTES, len(raw) + 1),
+            was_transcoded=was_transcoded,
+        )
+
     b64 = base64.b64encode(raw).decode("ascii")
     return f"data:{mime};base64,{b64}"
 

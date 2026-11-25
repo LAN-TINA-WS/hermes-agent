@@ -385,6 +385,95 @@ export function messageCreatedAt(message: Pick<ChatMessage, 'timestamp'>, nowMs 
     : new Date(nowMs)
 }
 
+function ensureUniqueToolCallIds(parts: ChatMessagePart[], messageId: string): ChatMessagePart[] {
+  let seen: Set<string> | null = null
+  let out: ChatMessagePart[] | null = null
+
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index]
+
+    if (part.type !== 'tool-call') {
+      if (out) {
+        out.push(part)
+      }
+
+      continue
+    }
+
+    if (!seen) {
+      seen = new Set()
+    }
+
+    const baseId = part.toolCallId || `${messageId}-tool-${index}`
+
+    if (part.toolCallId && !seen.has(baseId)) {
+      seen.add(baseId)
+
+      if (out) {
+        out.push(part)
+      }
+
+      continue
+    }
+
+    if (!out) {
+      out = parts.slice(0, index)
+    }
+
+    let uniqueId = seen.has(baseId) ? `${baseId}-${messageId}-${index}` : baseId
+    let suffix = 1
+
+    while (seen.has(uniqueId)) {
+      suffix += 1
+      uniqueId = `${baseId}-${messageId}-${index}-${suffix}`
+    }
+
+    seen.add(uniqueId)
+    out.push({ ...part, toolCallId: uniqueId } as ChatMessagePart)
+  }
+
+  return out ?? parts
+}
+
+function mergeToolCallParts(prevParts: ChatMessagePart[], nextParts: ChatMessagePart[]): ChatMessagePart[] {
+  const indexByToolCallId = new Map<string, number>()
+  const merged: ChatMessagePart[] = []
+
+  for (const part of prevParts) {
+    if (part.type === 'tool-call' && part.toolCallId) {
+      const existingIndex = indexByToolCallId.get(part.toolCallId)
+
+      if (existingIndex !== undefined) {
+        merged[existingIndex] = part
+
+        continue
+      }
+
+      indexByToolCallId.set(part.toolCallId, merged.length)
+    }
+
+    merged.push(part)
+  }
+
+  for (const part of nextParts) {
+    if (part.type === 'tool-call' && part.toolCallId) {
+      const existingIndex = indexByToolCallId.get(part.toolCallId)
+
+      if (existingIndex !== undefined) {
+        merged[existingIndex] = part
+
+        continue
+      }
+
+      indexByToolCallId.set(part.toolCallId, merged.length)
+    }
+
+    merged.push(part)
+  }
+
+  return merged
+}
+
 export function toRuntimeMessage(message: ChatMessage): ThreadMessage {
   const role =
     message.role === 'user' || message.role === 'assistant' || message.role === 'system' ? message.role : 'assistant'
@@ -421,10 +510,15 @@ export function toRuntimeMessage(message: ChatMessage): ThreadMessage {
     } as ThreadMessage
   }
 
+  const content = ensureUniqueToolCallIds(message.parts, message.id) as Extract<
+    ThreadMessage,
+    { role: 'assistant' }
+  >['content']
+
   return {
     id: message.id,
     role,
-    content: message.parts as Extract<ThreadMessage, { role: 'assistant' }>['content'],
+    content,
     createdAt,
     status: message.error
       ? { type: 'incomplete', reason: 'error', error: message.error }
@@ -486,7 +580,7 @@ export function coalesceToolOnlyAssistants(messages: ChatMessage[], cache: ToolM
       const merged =
         cached && cached.prev === prev && cached.prevParts === prev.parts && cached.parts === message.parts
           ? cached.merged
-          : { ...prev, parts: [...prev.parts, ...message.parts] }
+          : { ...prev, parts: mergeToolCallParts(prev.parts, message.parts) }
 
       cache.set(message, { merged, parts: message.parts, prev, prevParts: prev.parts })
       out[out.length - 1] = merged

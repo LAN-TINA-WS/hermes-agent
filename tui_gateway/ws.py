@@ -39,21 +39,33 @@ _log = logging.getLogger(__name__)
 # to flush a WS frame before we mark the transport dead. Protects handler
 # threads from a wedged socket.
 _WS_WRITE_TIMEOUT_S = 10.0
+# Per-frame socket write timeout inside _safe_send_many so a half-open / stalled
+# TCP peer cannot wedge _send_lock forever.
+_WS_SEND_TIMEOUT_S = 10.0
+# Max in-flight send tasks allowed to queue behind _send_lock before we drop and
+# close a severely backpressured connection instead of leaking unbounded tasks.
+_WS_MAX_PENDING_SEND_TASKS = 64
+# Upper bound on a single coalesced text/chunk payload so a firehose still
+# flushes in bounded WebSocket frames.
+_MAX_COALESCED_TEXT_CHARS = 65536
 _WS_LOG_PAYLOAD_PREVIEW = 240
 
-# Per-token streaming frames are coalesced: buffered and flushed as a batch on
-# a short timer instead of waking the event loop once per token. A model reply
-# emits hundreds of these in a burst, and each one is a loop wakeup competing
-# with the agent turn for the GIL — coalescing cuts that churn (CF-2). The task
-# that introduced this called them "agent.token"/"agent.thinking"; in this
-# codebase the per-token frames are the ``*.delta`` stream events below. Keep
-# this set to genuinely high-frequency, display-only events — anything a client
-# must see promptly (tool/approval/status/completion frames) is non-streaming
-# and flushes the buffer ahead of itself, so ordering is preserved.
-_STREAMING_EVENT_TYPES = frozenset({
+# Per-token streaming frames are coalesced: buffered, merged by adjacent key,
+# and flushed as a batch on a short timer instead of waking the event loop once
+# per token. A model reply emits hundreds of these in a burst, and each one is
+# a loop wakeup competing with the agent turn for the GIL — coalescing cuts
+# that churn (CF-2) and collapsing adjacent payloads avoids emitting N tiny
+# JSON frames under TCP_NODELAY=1. Keep this set to genuinely high-frequency,
+# display-only events — anything a client must see promptly
+# (tool/approval/status/completion frames) is non-streaming and flushes the
+# buffer ahead of itself, so ordering is preserved.
+_TEXT_DELTA_EVENT_TYPES = frozenset({
     "message.delta",
     "reasoning.delta",
     "thinking.delta",
+})
+_STREAMING_EVENT_TYPES = _TEXT_DELTA_EVENT_TYPES | frozenset({
+    "agent.terminal.output",
 })
 # Max time a streamed token waits in the buffer before flush (~30 fps). Short
 # enough to stay imperceptible to the live token cadence.
@@ -94,14 +106,16 @@ class WSTransport:
         self._loop = loop
         self._peer = peer
         self._closed = False
-        # Token-coalescing buffer (CF-2). Streamed token frames land here and a
-        # short timer flushes the batch. The lock guards the buffer + the
-        # "armed" flag against the worker threads that call write(); the timer
-        # handle is only ever touched on the loop thread.
+        # Token-coalescing buffer (CF-2). Streamed token frames land here as
+        # shallow-copied dicts so adjacent deltas can be merged into a single
+        # JSON frame before serialization; non-streaming frames drain and
+        # flush ahead of themselves. The lock guards the buffer, armed flag,
+        # and pending send-task counter against worker threads.
         self._token_lock = threading.Lock()
-        self._pending_tokens: list[str] = []
+        self._pending_tokens: list[dict | str] = []
         self._token_flush_handle: asyncio.TimerHandle | None = None
         self._token_flush_armed = False
+        self._pending_send_tasks = 0
         # Buffer mutation is protected by the thread lock above; actual socket
         # writes need an async boundary because several batches can be queued on
         # the owning loop while it recovers from a stall.
@@ -109,33 +123,186 @@ class WSTransport:
 
     @staticmethod
     def _is_streaming_frame(obj: dict) -> bool:
-        """True for high-frequency per-token frames eligible for coalescing."""
+        """True for high-frequency per-token / terminal-chunk frames eligible for coalescing."""
         params = obj.get("params") if isinstance(obj, dict) else None
         if not isinstance(params, dict):
             return False
         return params.get("type") in _STREAMING_EVENT_TYPES
 
+    @staticmethod
+    def _copy_streaming_frame(obj: dict) -> dict:
+        """Shallow-copy a streaming frame so in-place payload merging never mutates caller dicts."""
+        params = obj.get("params")
+        payload = params.get("payload") if isinstance(params, dict) else None
+        copied_params = dict(params) if isinstance(params, dict) else {}
+        if isinstance(payload, dict):
+            copied_params["payload"] = dict(payload)
+        copied = dict(obj)
+        copied["params"] = copied_params
+        return copied
+
+    @staticmethod
+    def _try_merge_streaming(prev: dict, incoming: dict) -> bool:
+        """Merge ``incoming`` into ``prev`` in place if they are adjacent compatible stream frames."""
+        if (
+            prev.get("jsonrpc") != incoming.get("jsonrpc")
+            or prev.get("method") != incoming.get("method")
+            or prev.keys() != incoming.keys()
+        ):
+            return False
+        prev_params = prev.get("params")
+        inc_params = incoming.get("params")
+        if not isinstance(prev_params, dict) or not isinstance(inc_params, dict):
+            return False
+        event_type = prev_params.get("type")
+        if event_type != inc_params.get("type"):
+            return False
+        if prev_params.get("session_id") != inc_params.get("session_id"):
+            return False
+        # Require any non-payload param keys (if any) to match identically.
+        if prev_params.keys() != inc_params.keys():
+            return False
+        for k in prev_params:
+            if k != "payload" and prev_params[k] != inc_params[k]:
+                return False
+
+        prev_payload = prev_params.get("payload")
+        inc_payload = inc_params.get("payload")
+        if not isinstance(prev_payload, dict) or not isinstance(inc_payload, dict):
+            return False
+
+        if event_type in _TEXT_DELTA_EVENT_TYPES:
+            prev_text = prev_payload.get("text")
+            inc_text = inc_payload.get("text")
+            if not isinstance(prev_text, str) or not isinstance(inc_text, str):
+                return False
+            if len(prev_text) + len(inc_text) > _MAX_COALESCED_TEXT_CHARS:
+                return False
+            if prev_payload.keys() != inc_payload.keys():
+                return False
+            # Ensure all non-text metadata keys match (e.g. `verbose` on
+            # reasoning.delta). If both frames carry a string `rendered`
+            # stream chunk, concatenate that too.
+            has_rendered = "rendered" in prev_payload
+            for k in prev_payload:
+                if k == "text":
+                    continue
+                if k == "rendered" and isinstance(prev_payload[k], str) and isinstance(inc_payload[k], str):
+                    continue
+                if prev_payload[k] != inc_payload[k]:
+                    return False
+            prev_payload["text"] = prev_text + inc_text
+            if has_rendered and isinstance(prev_payload.get("rendered"), str) and isinstance(inc_payload.get("rendered"), str):
+                prev_payload["rendered"] = prev_payload["rendered"] + inc_payload["rendered"]
+            return True
+
+        if event_type == "agent.terminal.output":
+            proc_id = prev_payload.get("process_id")
+            if not proc_id or proc_id != inc_payload.get("process_id"):
+                return False
+            prev_chunk = prev_payload.get("chunk")
+            inc_chunk = inc_payload.get("chunk")
+            if not isinstance(prev_chunk, str) or not isinstance(inc_chunk, str):
+                return False
+            if len(prev_chunk) + len(inc_chunk) > _MAX_COALESCED_TEXT_CHARS:
+                return False
+            if prev_payload.keys() != inc_payload.keys():
+                return False
+            for k in prev_payload:
+                if k not in ("chunk", "process_id") and prev_payload[k] != inc_payload[k]:
+                    return False
+            prev_payload["chunk"] = prev_chunk + inc_chunk
+            return True
+
+        return False
+
+    @staticmethod
+    def _serialize_pending(items: list[dict | str]) -> list[str]:
+        return [
+            item if isinstance(item, str) else json.dumps(item, ensure_ascii=False)
+            for item in items
+        ]
+
+    def _buffer_streaming_locked(self, obj: dict) -> None:
+        if self._pending_tokens and isinstance(self._pending_tokens[-1], dict):
+            if self._try_merge_streaming(self._pending_tokens[-1], obj):
+                return
+        self._pending_tokens.append(self._copy_streaming_frame(obj))
+
+    def _abort_backpressured_locked(self, *, on_loop: bool) -> None:
+        """Close a severely stalled connection instead of piling up unbounded send tasks."""
+        self._closed = True
+        self._token_flush_armed = False
+        self._pending_tokens.clear()
+        _log.warning(
+            "ws send backpressure limit exceeded (%d pending tasks) peer=%s — closing stalled transport",
+            self._pending_send_tasks,
+            self._peer,
+        )
+        if on_loop:
+            handle = self._token_flush_handle
+            if handle is not None:
+                handle.cancel()
+                self._token_flush_handle = None
+            try:
+                self._loop.create_task(self._close_ws_best_effort())
+            except RuntimeError:
+                pass
+        else:
+            try:
+                self._loop.call_soon_threadsafe(self._schedule_close_ws)
+            except RuntimeError:
+                pass
+
+    def _schedule_close_ws(self) -> None:
+        handle = self._token_flush_handle
+        if handle is not None:
+            handle.cancel()
+            self._token_flush_handle = None
+        try:
+            self._loop.create_task(self._close_ws_best_effort())
+        except RuntimeError:
+            pass
+
+    async def _close_ws_best_effort(self) -> None:
+        close_fn = getattr(self._ws, "close", None)
+        if not callable(close_fn):
+            return
+        try:
+            await asyncio.wait_for(close_fn(), timeout=2.0)
+        except Exception:
+            pass
+
+    async def _run_tracked_send_many(self, lines: list[str]) -> None:
+        try:
+            await self._safe_send_many(lines)
+        finally:
+            with self._token_lock:
+                if self._pending_send_tasks > 0:
+                    self._pending_send_tasks -= 1
+
     def write(self, obj: dict) -> bool:
         if self._closed:
             return False
-
-        line = json.dumps(obj, ensure_ascii=False)
 
         try:
             on_loop = asyncio.get_running_loop() is self._loop
         except RuntimeError:
             on_loop = False
 
-        # Coalesce streamed token frames: buffer this frame and arm a short
-        # flush timer instead of waking the loop right now. Cheap and
-        # non-blocking — the worker returns immediately. Ordering is preserved
-        # because every non-streaming frame (below) drains the buffer ahead of
-        # itself.
+        # Coalesce streamed token / terminal frames: merge adjacent compatible
+        # payloads and arm a short flush timer instead of waking the loop per
+        # token. Cheap and non-blocking — the worker returns immediately.
+        # Ordering is preserved because every non-streaming frame (below)
+        # drains the buffer ahead of itself.
         if self._is_streaming_frame(obj):
             with self._token_lock:
                 if self._closed:
                     return False
-                self._pending_tokens.append(line)
+                if self._pending_send_tasks >= _WS_MAX_PENDING_SEND_TASKS:
+                    self._abort_backpressured_locked(on_loop=on_loop)
+                    return False
+                self._buffer_streaming_locked(obj)
                 if not self._token_flush_armed:
                     self._token_flush_armed = True
                     # call_soon_threadsafe arms the call_later timer on the loop
@@ -152,6 +319,8 @@ class WSTransport:
                         return False
             return not self._closed
 
+        line = json.dumps(obj, ensure_ascii=False)
+
         # Non-streaming frame (RPC response, control frame, non-token event):
         # append it behind any buffered tokens and flush the whole batch NOW so
         # it can never overtake the tokens that preceded it. The send is
@@ -159,17 +328,29 @@ class WSTransport:
         # order even if the coalesce timer fires on the loop at the same moment.
         from agent.async_utils import safe_schedule_threadsafe
         with self._token_lock:
-            self._pending_tokens.append(line)
-            batch = self._pending_tokens
+            if self._closed:
+                return False
+            if self._pending_send_tasks >= _WS_MAX_PENDING_SEND_TASKS:
+                self._abort_backpressured_locked(on_loop=on_loop)
+                return False
+            batch = self._serialize_pending(self._pending_tokens)
             self._pending_tokens = []
+            batch.append(line)
+            self._pending_send_tasks += 1
             if on_loop:
                 # Fire-and-forget — don't block the loop waiting on itself.
-                self._loop.create_task(self._safe_send_many(batch))
+                try:
+                    self._loop.create_task(self._run_tracked_send_many(batch))
+                except RuntimeError:
+                    self._pending_send_tasks -= 1
+                    self._closed = True
+                    return False
                 return True
             fut = safe_schedule_threadsafe(
-                self._safe_send_many(batch), self._loop
+                self._run_tracked_send_many(batch), self._loop
             )
             if fut is None:
+                self._pending_send_tasks -= 1
                 self._closed = True
                 return False
 
@@ -183,7 +364,8 @@ class WSTransport:
             # _closed here permanently silenced live windows after one slow
             # write (the "subagent window shows zero streaming" bug). Unblock
             # the worker thread and keep the transport alive; _safe_send_many
-            # latches on a real socket error when the frame actually fails.
+            # latches on a real socket error or per-send timeout when the frame
+            # actually fails.
             _log.warning(
                 "ws write slow (loop stalled >%ss) peer=%s — frame left in flight",
                 _WS_WRITE_TIMEOUT_S, self._peer,
@@ -217,9 +399,17 @@ class WSTransport:
             if not self._pending_tokens or self._closed:
                 self._pending_tokens = []
                 return
-            batch = self._pending_tokens
+            if self._pending_send_tasks >= _WS_MAX_PENDING_SEND_TASKS:
+                self._abort_backpressured_locked(on_loop=True)
+                return
+            batch = self._serialize_pending(self._pending_tokens)
             self._pending_tokens = []
-            self._loop.create_task(self._safe_send_many(batch))
+            self._pending_send_tasks += 1
+            try:
+                self._loop.create_task(self._run_tracked_send_many(batch))
+            except RuntimeError:
+                self._pending_send_tasks -= 1
+                self._closed = True
 
     async def write_async(self, obj: dict) -> bool:
         """Send from the owning event loop. Awaits until the frame is on the wire."""
@@ -230,7 +420,12 @@ class WSTransport:
         # acquisitions would let a later batch slip between the pending tokens
         # and the frame that drained them.
         with self._token_lock:
-            batch = self._pending_tokens
+            if self._closed:
+                return False
+            if self._pending_send_tasks >= _WS_MAX_PENDING_SEND_TASKS:
+                self._abort_backpressured_locked(on_loop=True)
+                return False
+            batch = self._serialize_pending(self._pending_tokens)
             self._pending_tokens = []
             batch.append(json.dumps(obj, ensure_ascii=False))
         await self._safe_send_many(batch)
@@ -245,7 +440,18 @@ class WSTransport:
                 for line in lines:
                     if self._closed:
                         return
-                    await self._ws.send_text(line)
+                    await asyncio.wait_for(
+                        self._ws.send_text(line),
+                        timeout=_WS_SEND_TIMEOUT_S,
+                    )
+            except asyncio.TimeoutError:
+                self._closed = True
+                _log.warning(
+                    "ws send timed out after %.1fs peer=%s — closing stalled transport",
+                    _WS_SEND_TIMEOUT_S,
+                    self._peer,
+                )
+                await self._close_ws_best_effort()
             except Exception as exc:
                 # Latch while still holding the writer lock so queued batches
                 # observe the failure before they get a chance to touch the
@@ -258,6 +464,9 @@ class WSTransport:
 
     def close(self) -> None:
         self._closed = True
+        with self._token_lock:
+            self._pending_tokens.clear()
+            self._token_flush_armed = False
         # Cancel any pending coalesce flush. close() runs on the loop thread
         # (the handle_ws finally), so touching the TimerHandle here is safe.
         handle = self._token_flush_handle

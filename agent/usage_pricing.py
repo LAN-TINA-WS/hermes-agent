@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,6 +37,7 @@ class CanonicalUsage:
     reasoning_tokens: int = 0
     request_count: int = 1
     raw_usage: Optional[dict[str, Any]] = None
+    actual_cost_usd: Optional[float] = None
 
     @property
     def prompt_tokens(self) -> int:
@@ -54,6 +56,10 @@ class CanonicalUsage:
         """
         if not isinstance(other, CanonicalUsage):
             return NotImplemented
+        if self.actual_cost_usd is None and other.actual_cost_usd is None:
+            merged_actual_cost = None
+        else:
+            merged_actual_cost = (self.actual_cost_usd or 0.0) + (other.actual_cost_usd or 0.0)
         return CanonicalUsage(
             input_tokens=self.input_tokens + other.input_tokens,
             output_tokens=self.output_tokens + other.output_tokens,
@@ -62,6 +68,7 @@ class CanonicalUsage:
             reasoning_tokens=self.reasoning_tokens + other.reasoning_tokens,
             request_count=self.request_count + other.request_count,
             raw_usage=None,
+            actual_cost_usd=merged_actual_cost,
         )
 
 
@@ -538,9 +545,9 @@ _OFFICIAL_DOCS_PRICING: Dict[tuple[str, str], PricingEntry] = {
         "google",
         "gemini-4-hydrogen",
     ): PricingEntry(
-        input_cost_per_million=Decimal("2.00"),
-        output_cost_per_million=Decimal("10.00"),
-        cache_read_cost_per_million=Decimal("0.10"),
+        input_cost_per_million=Decimal("1.50"),
+        output_cost_per_million=Decimal("7.50"),
+        cache_read_cost_per_million=Decimal("0.075"),
         source="official_docs_snapshot",
         source_url="https://ai.google.dev/gemini-api/docs/pricing",
         pricing_version="google-pricing-2026-11",
@@ -1189,6 +1196,30 @@ def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+_OPENROUTER_VARIANT_SUFFIXES = (
+    ":nitro",
+    ":floor",
+    ":exacto",
+    ":online",
+    ":thinking",
+)
+
+
+def _strip_openrouter_variant_suffix(model_id: str) -> str:
+    """Strip OpenRouter routing/variant suffixes (:nitro, :floor, etc.) from a model ID."""
+    stripped = model_id
+    changed = True
+    while changed:
+        changed = False
+        lower = stripped.lower()
+        for suffix in _OPENROUTER_VARIANT_SUFFIXES:
+            if lower.endswith(suffix):
+                stripped = stripped[: -len(suffix)]
+                changed = True
+                break
+    return stripped
+
+
 def _pricing_entry_from_metadata(
     metadata: Dict[str, Dict[str, Any]],
     model_id: str,
@@ -1196,9 +1227,14 @@ def _pricing_entry_from_metadata(
     source_url: str,
     pricing_version: str,
 ) -> Optional[PricingEntry]:
-    if model_id not in metadata:
-        return None
-    pricing = metadata[model_id].get("pricing") or {}
+    resolved_id = model_id
+    if resolved_id not in metadata:
+        base_id = _strip_openrouter_variant_suffix(model_id)
+        if base_id != model_id and base_id in metadata:
+            resolved_id = base_id
+        else:
+            return None
+    pricing = metadata[resolved_id].get("pricing") or {}
     prompt = _to_decimal(pricing.get("prompt"))
     completion = _to_decimal(pricing.get("completion"))
     request = _to_decimal(pricing.get("request"))
@@ -1286,7 +1322,20 @@ def normalize_usage(
     provider_name = (provider or "").strip().lower()
     mode = (api_mode or "").strip().lower()
 
-    if mode == "anthropic_messages" or provider_name == "anthropic":
+    _has_anthropic_fields = (
+        getattr(response_usage, "input_tokens", None) is not None
+        or getattr(response_usage, "output_tokens", None) is not None
+    )
+    _has_openai_fields = (
+        getattr(response_usage, "prompt_tokens", None) is not None
+        or getattr(response_usage, "completion_tokens", None) is not None
+    )
+
+    if mode == "anthropic_messages" or (
+        provider_name == "anthropic"
+        and mode != "chat_completions"
+        and (not _has_openai_fields or _has_anthropic_fields)
+    ):
         input_tokens = _to_int(getattr(response_usage, "input_tokens", 0))
         output_tokens = _to_int(getattr(response_usage, "output_tokens", 0))
         cache_read_tokens = _to_int(getattr(response_usage, "cache_read_input_tokens", 0))
@@ -1349,12 +1398,29 @@ def normalize_usage(
                 getattr(completion_details, "reasoning_tokens", 0)
             )
 
+    actual_cost_usd: Optional[float] = None
+    raw_cost = getattr(response_usage, "cost", None)
+    if raw_cost is None and isinstance(response_usage, dict):
+        raw_cost = response_usage.get("cost")
+    if raw_cost is None:
+        _model_extra = getattr(response_usage, "model_extra", None)
+        if isinstance(_model_extra, dict):
+            raw_cost = _model_extra.get("cost")
+    if raw_cost is not None and not isinstance(raw_cost, bool):
+        try:
+            _parsed_cost = float(raw_cost)
+            if math.isfinite(_parsed_cost) and _parsed_cost >= 0.0:
+                actual_cost_usd = _parsed_cost
+        except (TypeError, ValueError):
+            pass
+
     return CanonicalUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cache_read_tokens=cache_read_tokens,
         cache_write_tokens=cache_write_tokens,
         reasoning_tokens=reasoning_tokens,
+        actual_cost_usd=actual_cost_usd,
     )
 
 
@@ -1387,8 +1453,13 @@ def estimate_usage_cost(
         return CostResult(amount_usd=None, status="unknown", source=entry.source, label="n/a")
     if usage.output_tokens and entry.output_cost_per_million is None:
         return CostResult(amount_usd=None, status="unknown", source=entry.source, label="n/a")
-    if usage.cache_read_tokens:
-        if entry.cache_read_cost_per_million is None:
+
+    effective_cache_read_rate = entry.cache_read_cost_per_million
+    if usage.cache_read_tokens and effective_cache_read_rate is None:
+        if entry.input_cost_per_million is not None:
+            effective_cache_read_rate = entry.input_cost_per_million
+            notes.append("cache-read pricing unavailable for route; fell back to input rate")
+        else:
             return CostResult(
                 amount_usd=None,
                 status="unknown",
@@ -1396,8 +1467,13 @@ def estimate_usage_cost(
                 label="n/a",
                 notes=("cache-read pricing unavailable for route",),
             )
-    if usage.cache_write_tokens:
-        if entry.cache_write_cost_per_million is None:
+
+    effective_cache_write_rate = entry.cache_write_cost_per_million
+    if usage.cache_write_tokens and effective_cache_write_rate is None:
+        if entry.input_cost_per_million is not None:
+            effective_cache_write_rate = entry.input_cost_per_million
+            notes.append("cache-write pricing unavailable for route; fell back to input rate")
+        else:
             return CostResult(
                 amount_usd=None,
                 status="unknown",
@@ -1410,10 +1486,10 @@ def estimate_usage_cost(
         amount += Decimal(usage.input_tokens) * entry.input_cost_per_million / _ONE_MILLION
     if entry.output_cost_per_million is not None:
         amount += Decimal(usage.output_tokens) * entry.output_cost_per_million / _ONE_MILLION
-    if entry.cache_read_cost_per_million is not None:
-        amount += Decimal(usage.cache_read_tokens) * entry.cache_read_cost_per_million / _ONE_MILLION
-    if entry.cache_write_cost_per_million is not None:
-        amount += Decimal(usage.cache_write_tokens) * entry.cache_write_cost_per_million / _ONE_MILLION
+    if effective_cache_read_rate is not None:
+        amount += Decimal(usage.cache_read_tokens) * effective_cache_read_rate / _ONE_MILLION
+    if effective_cache_write_rate is not None:
+        amount += Decimal(usage.cache_write_tokens) * effective_cache_write_rate / _ONE_MILLION
     if entry.request_cost is not None and usage.request_count:
         amount += Decimal(usage.request_count) * entry.request_cost
 
