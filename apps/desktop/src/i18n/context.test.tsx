@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesConfigRecord } from '@/hermes'
 
-import { type I18nConfigClient, I18nProvider, useI18n } from './context'
+import { type I18nConfigClient, I18nProvider, LOCALE_STORAGE_KEY, useI18n } from './context'
 import type { Locale } from './types'
 
 function LanguageProbe({ target = 'zh' }: { target?: Locale }) {
@@ -27,6 +27,8 @@ function LanguageProbe({ target = 'zh' }: { target?: Locale }) {
 describe('I18nProvider', () => {
   afterEach(() => {
     cleanup()
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY)
+    delete (window as { hermesDesktop?: unknown }).hermesDesktop
     vi.restoreAllMocks()
   })
 
@@ -246,5 +248,102 @@ describe('I18nProvider', () => {
 
     expect(screen.getByTestId('locale').textContent).toBe('en')
     expect(screen.getByTestId('label').textContent).toBe('Language')
+    expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('en')
+  })
+
+  it('does not push unhydrated fallback en to Electron before config resolves, then caches and syncs hydrated zh', async () => {
+    const electronSetLocale = vi.fn()
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { setLocale: electronSetLocale }
+
+    let resolveConfig!: (config: HermesConfigRecord) => void
+
+    const configClient: I18nConfigClient = {
+      getConfig: vi.fn(
+        () =>
+          new Promise<HermesConfigRecord>(resolve => {
+            resolveConfig = resolve
+          })
+      ),
+      saveConfig: vi.fn()
+    }
+
+    render(
+      <I18nProvider configClient={configClient}>
+        <LanguageProbe />
+      </I18nProvider>
+    )
+
+    // Before config hydration resolves, do NOT clobber Electron's locale with 'en'.
+    expect(screen.getByTestId('locale').textContent).toBe('en')
+    expect(electronSetLocale).not.toHaveBeenCalled()
+
+    resolveConfig({ display: { language: 'zh-Hans' } })
+
+    await waitFor(() => expect(screen.getByTestId('loading').textContent).toBe('false'))
+    await waitFor(() => expect(electronSetLocale).toHaveBeenCalledWith('zh'))
+
+    expect(screen.getByTestId('locale').textContent).toBe('zh')
+    expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('zh')
+    expect(electronSetLocale).toHaveBeenCalledTimes(1)
+  })
+
+  it('initializes immediately from cached localStorage locale without flashing English or clobbering Electron', async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, 'zh')
+    const electronSetLocale = vi.fn()
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { setLocale: electronSetLocale }
+
+    let resolveConfig!: (config: HermesConfigRecord) => void
+
+    const configClient: I18nConfigClient = {
+      getConfig: vi.fn(
+        () =>
+          new Promise<HermesConfigRecord>(resolve => {
+            resolveConfig = resolve
+          })
+      ),
+      saveConfig: vi.fn()
+    }
+
+    render(
+      <I18nProvider configClient={configClient}>
+        <LanguageProbe />
+      </I18nProvider>
+    )
+
+    // Immediately mounts in cached zh — no English flash and never sends 'en' to Electron.
+    expect(screen.getByTestId('locale').textContent).toBe('zh')
+    expect(screen.getByTestId('label').textContent).toBe('语言')
+    expect(electronSetLocale).toHaveBeenCalledWith('zh')
+    expect(electronSetLocale).not.toHaveBeenCalledWith('en')
+
+    // Config updates cache & Electron if external config changed to ja.
+    resolveConfig({ display: { language: 'ja-JP' } })
+
+    await waitFor(() => expect(screen.getByTestId('locale').textContent).toBe('ja'))
+    await waitFor(() => expect(electronSetLocale).toHaveBeenLastCalledWith('ja'))
+    expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('ja')
+  })
+
+  it('does not overwrite cached locale or clobber Electron when config loading fails', async () => {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, 'zh')
+    const electronSetLocale = vi.fn()
+    ;(window as { hermesDesktop?: unknown }).hermesDesktop = { setLocale: electronSetLocale }
+
+    const configClient: I18nConfigClient = {
+      getConfig: vi.fn().mockRejectedValue(new Error('offline')),
+      saveConfig: vi.fn()
+    }
+
+    render(
+      <I18nProvider configClient={configClient}>
+        <LanguageProbe />
+      </I18nProvider>
+    )
+
+    await waitFor(() => expect(screen.getByTestId('loading').textContent).toBe('false'))
+
+    expect(screen.getByTestId('locale').textContent).toBe('en')
+    expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('zh')
+    expect(electronSetLocale).not.toHaveBeenCalledWith('en')
   })
 })

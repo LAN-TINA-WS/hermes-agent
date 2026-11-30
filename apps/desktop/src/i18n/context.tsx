@@ -3,11 +3,13 @@ import { createContext, type ReactNode, useCallback, useContext, useEffect, useM
 import { getHermesConfigRecord, type HermesConfigRecord, saveHermesConfig } from '@/hermes'
 
 import { TRANSLATIONS } from './catalog'
-import { DEFAULT_LOCALE, localeConfigValue, normalizeLocale } from './languages'
+import { DEFAULT_LOCALE, isSupportedLocaleValue, localeConfigValue, normalizeLocale } from './languages'
 import { setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
 
 export { LOCALE_META } from './languages'
+
+export const LOCALE_STORAGE_KEY = 'hermes.desktop.locale.v1'
 
 export interface I18nConfigClient {
   getConfig: () => Promise<HermesConfigRecord>
@@ -66,6 +68,60 @@ function applyDocumentLocale(locale: Locale) {
   document.documentElement.dir = RTL_LOCALES.has(locale) ? 'rtl' : 'ltr'
 }
 
+function readCachedLocale(): Locale | null {
+  if (typeof window === 'undefined') {
+    return null
+  }
+
+  try {
+    const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY)
+
+    return isSupportedLocaleValue(stored) ? normalizeLocale(stored) : null
+  } catch {
+    return null
+  }
+}
+
+function writeCachedLocale(locale: Locale) {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  try {
+    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
+  } catch {
+    // Ignore storage quota or restricted-storage errors.
+  }
+}
+
+function clearCachedLocale() {
+  if (typeof window === 'undefined') {
+    return
+  }
+
+  try {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY)
+  } catch {
+    // Ignore storage quota or restricted-storage errors.
+  }
+}
+
+function resolveInitialLocale(initialLocale: unknown, useCache: boolean): { authoritative: boolean; locale: Locale } {
+  if (initialLocale !== undefined) {
+    return { authoritative: true, locale: normalizeLocale(initialLocale) }
+  }
+
+  if (useCache) {
+    const cached = readCachedLocale()
+
+    if (cached) {
+      return { authoritative: true, locale: cached }
+    }
+  }
+
+  return { authoritative: !useCache, locale: DEFAULT_LOCALE }
+}
+
 export interface I18nContextValue {
   configLoadError: Error | null
   isLoadingConfig: boolean
@@ -93,23 +149,33 @@ export interface I18nProviderProps {
 }
 
 export function I18nProvider({ children, configClient = defaultConfigClient, initialLocale }: I18nProviderProps) {
-  const [locale, setLocaleState] = useState<Locale>(() => normalizeLocale(initialLocale))
+  const [{ authoritative: initialAuthoritative, locale: initialResolvedLocale }] = useState(() =>
+    resolveInitialLocale(initialLocale, configClient != null)
+  )
+
+  const [locale, setLocaleState] = useState<Locale>(initialResolvedLocale)
+  const [hasAuthoritativeLocale, setHasAuthoritativeLocale] = useState<boolean>(initialAuthoritative)
   const [isLoadingConfig, setIsLoadingConfig] = useState(false)
   const [isSavingLocale, setIsSavingLocale] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<Error | null>(null)
   const [saveError, setSaveError] = useState<Error | null>(null)
   const localeRef = useRef(locale)
+  const authoritativeRef = useRef(hasAuthoritativeLocale)
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     localeRef.current = locale
+    authoritativeRef.current = hasAuthoritativeLocale
     setRuntimeI18nLocale(locale)
     applyDocumentLocale(locale)
 
-    if (typeof window !== 'undefined') {
+    // Never push the unhydrated cold-start fallback ('en') to Electron before
+    // persisted config hydrates; doing so transiently clobbers main-process
+    // currentLocale and locale.json mid-boot.
+    if (hasAuthoritativeLocale && typeof window !== 'undefined') {
       ;(window.hermesDesktop as { setLocale?: (l: string) => void } | undefined)?.setLocale?.(locale)
     }
-  }, [locale])
+  }, [hasAuthoritativeLocale, locale])
 
   useEffect(() => {
     if (!configClient) {
@@ -125,12 +191,16 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
       .getConfig()
       .then(config => {
         if (!cancelled) {
-          setLocaleState(normalizeLocale(getConfigDisplayLanguage(config)))
+          const next = normalizeLocale(getConfigDisplayLanguage(config))
+          writeCachedLocale(next)
+          setLocaleState(next)
+          setHasAuthoritativeLocale(true)
         }
       })
       .catch(error => {
         if (!cancelled) {
           setConfigLoadError(toError(error))
+          setHasAuthoritativeLocale(false)
           setLocaleState(DEFAULT_LOCALE)
         }
       })
@@ -148,14 +218,17 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
   const setLocale = useCallback(
     async (next: Locale) => {
       const previousLocale = localeRef.current
+      const previousAuthoritative = authoritativeRef.current
 
       setSaveError(null)
       setLocaleState(next)
+      setHasAuthoritativeLocale(true)
 
       if (!configClient) {
         return
       }
 
+      writeCachedLocale(next)
       setIsSavingLocale(true)
 
       try {
@@ -169,6 +242,14 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
         const nextError = toError(error)
 
         setLocaleState(previousLocale)
+        setHasAuthoritativeLocale(previousAuthoritative)
+
+        if (previousAuthoritative) {
+          writeCachedLocale(previousLocale)
+        } else {
+          clearCachedLocale()
+        }
+
         setSaveError(nextError)
 
         throw nextError

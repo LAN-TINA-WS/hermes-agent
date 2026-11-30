@@ -10,7 +10,12 @@ import type { ReadableAtom } from 'nanostores'
 import type { ReactElement, ReactNode, PointerEvent as ReactPointerEvent } from 'react'
 
 import type { DoubleTapContext } from '@/components/pane-shell/tree/renderer/drag-session'
-import { registerPaneCloser, removeTreePane, treePanesWithPrefix } from '@/components/pane-shell/tree/store'
+import {
+  invalidateStripTools,
+  registerPaneCloser,
+  removeTreePane,
+  treePanesWithPrefix
+} from '@/components/pane-shell/tree/store'
 import type { PaneStripTool } from '@/components/ui/pane-tab'
 import { registry } from '@/contrib/registry'
 import type { TileDock } from '@/store/session-states'
@@ -54,6 +59,30 @@ export interface PaneMirror<T> {
   ) => boolean
   /** Wired as the pane's closer (tab Close). */
   close: (key: string) => void
+}
+
+function observeDocumentLocale(onChange: () => void): void {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+    return
+  }
+
+  const root = document.documentElement
+
+  if (!root) {
+    return
+  }
+
+  let lastLang = root.lang
+  const observer = new MutationObserver(() => {
+    if (root.lang === lastLang) {
+      return
+    }
+
+    lastLang = root.lang
+    onChange()
+  })
+
+  observer.observe(root, { attributeFilter: ['lang'], attributes: true })
 }
 
 /** Build a `watch*` fn: syncs once, then re-syncs on every source/also change.
@@ -133,5 +162,12 @@ export function paneMirror<T>(cfg: PaneMirror<T>): () => void {
     sync()
     cfg.source.listen(sync)
     cfg.also?.forEach(atom => atom.listen(sync))
+    observeDocumentLocale(() => {
+      sync()
+
+      if (cfg.stripTools && registered.size > 0) {
+        invalidateStripTools()
+      }
+    })
   }
 }

@@ -459,7 +459,11 @@ const upsertSession = (rows: SessionInfo[], session: SessionInfo): SessionInfo[]
  * main checkout -> branch lane, `.worktrees/t_<hex>` -> kanban, any other
  * `.worktrees/<slug>` -> that worktree's own lane.
  */
-function liveLaneForRepo(repoRoot: string, session: SessionInfo): null | SidebarSessionGroup {
+function liveLaneForRepo(
+  repoRoot: string,
+  session: SessionInfo,
+  kanbanLabel = translateNow('chatExtras.kanbanGroup')
+): null | SidebarSessionGroup {
   const cwd = (session.cwd || '').trim()
 
   if (!cwd || !isPathUnder(repoRoot, cwd)) {
@@ -476,7 +480,7 @@ function liveLaneForRepo(repoRoot: string, session: SessionInfo): null | Sidebar
           id: `${repoRoot}::kanban`,
           isKanban: true,
           isMain: false,
-          label: translateNow('chatExtras.kanbanGroup'),
+          label: kanbanLabel,
           path: worktreesDir,
           sessions: []
         }
@@ -501,7 +505,8 @@ const NO_REMOVED: ReadonlySet<string> = new Set()
 export function overlayRepoLanes(
   repo: SidebarWorkspaceTree,
   live: SessionInfo[],
-  removed: ReadonlySet<string> = NO_REMOVED
+  removed: ReadonlySet<string> = NO_REMOVED,
+  kanbanLabel?: string
 ): SidebarWorkspaceTree {
   const repoRootKey = pathKey(repo.path)
   let changed = false
@@ -558,7 +563,7 @@ export function overlayRepoLanes(
     // key a worktree lane off the git-probed root OR a branch-style id), then
     // the main-lane label; create it when the snapshot lacked it.
     if (!lane) {
-      const placed = repo.path ? liveLaneForRepo(repo.path, session) : null
+      const placed = repo.path ? liveLaneForRepo(repo.path, session, kanbanLabel) : null
 
       if (!placed) {
         continue
@@ -685,7 +690,8 @@ export function excludeProjectSessions(
 export function overlayLiveLanes(
   project: SidebarProjectTree,
   live: SessionInfo[],
-  removed: ReadonlySet<string> = NO_REMOVED
+  removed: ReadonlySet<string> = NO_REMOVED,
+  kanbanLabel?: string
 ): SidebarProjectTree {
   if (project.isNoProject) {
     return overlayHomeLane(project, live, removed)
@@ -694,7 +700,7 @@ export function overlayLiveLanes(
   let changed = false
 
   const repos = project.repos.map(repo => {
-    const next = overlayRepoLanes(repo, live, removed)
+    const next = overlayRepoLanes(repo, live, removed, kanbanLabel)
 
     changed ||= next !== repo
 

@@ -31,6 +31,7 @@ import { isSecondaryWindow } from '@/store/windows'
 import { MessageRenderBoundary } from '../message-render-boundary'
 
 import { resolveShowEarlierAction, useTranscriptWindow } from './transcript-window'
+import { bottomScrollTop, createViewportResizePin } from './viewport-resize-pin'
 
 type ThreadMessageComponents = ComponentProps<typeof ThreadPrimitive.MessageByIndex>['components']
 
@@ -261,7 +262,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   // spring can't tell live-token growth from a session-switch bulk relayout, and
   // chasing the latter reads as the view scrolling to random spots before
   // settling. Its refs hang off our own DOM so the sticky human bubbles survive.
-  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll } = useStickToBottom({
+  const { scrollRef, contentRef, isAtBottom, scrollToBottom, stopScroll, state: stickState } = useStickToBottom({
     initial: 'instant',
     resize: 'instant',
     targetScrollTop: resolveThreadScrollTarget
@@ -309,6 +310,37 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   // Session the settle loop last armed for, so a re-arm within the same load
   // is distinguishable from a switch to a different transcript.
   const settleKeyRef = useRef(sessionKey)
+
+  const isAtBottomRef = useRef(isAtBottom)
+  isAtBottomRef.current = isAtBottom
+
+  const resizePin = useMemo(
+    () =>
+      createViewportResizePin({
+        isAtBottom: () => isAtBottomRef.current,
+        isEditing: () => Boolean(scrollRef.current?.hasAttribute('data-editing')),
+        isLoadSettled: () => loadSettledRef.current,
+        scrollToBottom: () => void scrollToBottom('instant'),
+        state: stickState
+      }),
+    [scrollRef, scrollToBottom, stickState]
+  )
+
+  const attachScrollRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      scrollRef(node)
+      resizePin.attachScroll(node)
+    },
+    [resizePin, scrollRef]
+  )
+
+  const attachContentRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      contentRef(node)
+      resizePin.attachContent(node)
+    },
+    [contentRef, resizePin]
+  )
 
   // Record where the view should land once a prepend has grown the content,
   // measured from the BOTTOM so the added height doesn't invalidate it. Only a
@@ -399,9 +431,19 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
 
   useEffect(() => setThreadAtBottom(renderEmpty || isAtBottom, scrollScope), [isAtBottom, renderEmpty, scrollScope])
   useEffect(() => () => resetThreadScroll(scrollScope), [scrollScope])
+  useEffect(() => resizePin.connectTransitions(), [resizePin])
+  useEffect(() => resizePin.syncStickState(isAtBottom), [isAtBottom, resizePin])
 
   // Floating jump button (outside this subtree) → return to the bottom.
-  useEffect(() => onScrollToBottomRequest(() => void scrollToBottom(), scrollScope), [scrollScope, scrollToBottom])
+  useEffect(
+    () =>
+      onScrollToBottomRequest(() => {
+        resizePin.markPinned()
+        stickState.escapedFromLock = false
+        void scrollToBottom()
+      }, scrollScope),
+    [resizePin, scrollScope, scrollToBottom, stickState]
+  )
 
   const endEditHold = useCallback(() => {
     scrollRef.current?.removeAttribute('data-editing')
@@ -417,15 +459,20 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
     }
 
     endEditHold()
+    resizePin.markUnpinned()
     stopScroll()
     el.setAttribute('data-editing', 'true')
-  }, [endEditHold, scrollRef, stopScroll])
+  }, [endEditHold, resizePin, scrollRef, stopScroll])
 
   useEffect(() => onThreadEditOpen(beginEditHold, scrollScope), [beginEditHold, scrollScope])
   useEffect(() => onThreadEditClose(endEditHold, scrollScope), [endEditHold, scrollScope])
   useEffect(() => () => endEditHold(), [endEditHold])
   // New run → snap to the latest turn.
-  useAuiEvent('thread.runStart', () => void scrollToBottom())
+  useAuiEvent('thread.runStart', () => {
+    resizePin.markPinned()
+    stickState.escapedFromLock = false
+    void scrollToBottom()
+  })
 
   // Reset the cap and pin to bottom on mount + every session switch (messages
   // swap in place on a long-lived runtime, so sessionKey is the only signal).
@@ -491,8 +538,14 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
       const maxFrames = backfillPending ? 45 : 15
 
       if ((!backfillPending && stableFrames >= 2) || ++frame > maxFrames) {
+        const target = bottomScrollTop(node)
+        node.scrollTop = target
+        stickState.ignoreScrollToTop = node.scrollTop
+        stickState.lastScrollTop = node.scrollTop
+        stickState.escapedFromLock = false
         void scrollToBottom('instant')
         loadSettledRef.current = true
+        resizePin.markPinned()
 
         return
       }
@@ -503,7 +556,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
     let rafId = requestAnimationFrame(settle)
 
     return () => cancelAnimationFrame(rafId)
-  }, [hasGroups, renderEmpty, scrollRef, scrollToBottom, sessionKey, stopScroll])
+  }, [hasGroups, renderEmpty, resizePin, scrollRef, scrollToBottom, sessionKey, stickState, stopScroll])
 
   // Prepend an older page while preserving the on-screen position. The user is
   // scrolled up (reading history) so the stick-to-bottom lock is escaped and
@@ -517,6 +570,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
       return
     }
 
+    resizePin.markUnpinned()
     anchorBeforePrepend()
 
     if (action === 'dom') {
@@ -526,7 +580,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
     }
 
     expandWindow()
-  }, [anchorBeforePrepend, expandWindow, hiddenCount, olderAvailable])
+  }, [anchorBeforePrepend, expandWindow, hiddenCount, olderAvailable, resizePin])
 
   useLayoutEffect(() => {
     const el = scrollRef.current
@@ -614,7 +668,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
         data-clamp-fade={clampToComposer && !renderEmpty ? 'true' : undefined}
         data-following={isAtBottom ? 'true' : 'false'}
         data-slot="aui_thread-viewport"
-        ref={scrollRef as React.RefCallback<HTMLDivElement>}
+        ref={attachScrollRef}
       >
         {renderEmpty ? (
           <div
@@ -627,7 +681,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
           <div
             className={cn('mx-auto flex w-full max-w-(--composer-width) min-w-0 flex-col px-6', threadContentTopPad)}
             data-slot="aui_thread-content"
-            ref={contentRef as React.RefCallback<HTMLDivElement>}
+            ref={attachContentRef}
           >
             {(hiddenCount > 0 || olderAvailable) && (
               <button

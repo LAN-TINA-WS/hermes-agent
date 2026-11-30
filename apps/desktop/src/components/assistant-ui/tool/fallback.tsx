@@ -59,6 +59,7 @@ import {
   isFileEditTool,
   isPreviewableTarget,
   looksRedundant,
+  MAX_TOOL_RENDER_CHARS,
   type SearchResultRow,
   selectMessageRunning,
   stripInlineDiffChrome,
@@ -184,7 +185,7 @@ export function technicalTrace(args: unknown, result: unknown, locale?: Locale):
     .filter(([, value]) => value !== undefined && value !== null)
     .map(([label, value]) => `${label}:\n${prettyTechnicalValue(value)}`)
 
-  return clampForDisplay(parts.join('\n\n'))
+  return clampForDisplay(parts.join('\n\n'), MAX_TOOL_RENDER_CHARS, locale)
 }
 
 function statusGlyph(status: ToolStatus, copy: ToolStatusCopy): ReactNode {
@@ -342,7 +343,7 @@ function toolEntryDisclosureId(messageId: string, part: ToolPart): string {
 }
 
 function ToolEntry({ part }: ToolEntryProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.assistant.tool
   const statusCopy = t.statusStack
   const messageId = useAuiState(s => s.message.id)
@@ -381,12 +382,12 @@ function ToolEntry({ part }: ToolEntryProps) {
 
   // Stale parts (no result, but message stopped running) get a synthetic empty
   // result so buildToolView treats them as completed-no-output. Keyed on
-  // stablePart so it recomputes only when this tool's data changes.
+  // stablePart + locale so it recomputes when tool data or UI language changes.
   const view = useMemo(() => {
     const p = !isPending && result === undefined ? { ...stablePart, result: {} } : stablePart
 
-    return buildToolView(p, inlineDiff)
-  }, [inlineDiff, isPending, result, stablePart])
+    return buildToolView(p, inlineDiff, locale)
+  }, [inlineDiff, isPending, locale, result, stablePart])
 
   // Surface a previewable artifact (HTML file / localhost URL) as a compact link
   // in the composer status stack rather than a bulky inline card. Uses the same
@@ -481,8 +482,8 @@ function ToolEntry({ part }: ToolEntryProps) {
   // copyAction reads the uncapped view.detail and may call JSON.stringify; only
   // compute it once the row is actually expanded so collapsed rows stay cheap.
   const copyAction = useMemo(
-    () => (open ? toolCopyPayload(stablePart, view) : { label: '', text: '' }),
-    [open, stablePart, view]
+    () => (open ? toolCopyPayload(stablePart, view, locale) : { label: '', text: '' }),
+    [locale, open, stablePart, view]
   )
 
   const diffStats = useMemo(
@@ -663,7 +664,7 @@ function ToolEntry({ part }: ToolEntryProps) {
                           detailSections.summary && 'mt-1.5'
                         )}
                       >
-                        {clampForDisplay(detailSections.body)}
+                        {clampForDisplay(detailSections.body, MAX_TOOL_RENDER_CHARS, locale)}
                       </pre>
                     )}
                   </div>
@@ -679,9 +680,9 @@ function ToolEntry({ part }: ToolEntryProps) {
                       {view.stderr && <p className={TOOL_SECTION_LABEL_CLASS}>{t.assistantExtras.tool.stdout}</p>}
                       <pre className={cn(TOOL_SECTION_PRE_CLASS, 'whitespace-pre-wrap wrap-anywhere')}>
                         {view.rendersAnsi ? (
-                          <AnsiText text={clampForDisplay(view.stdout)} />
+                          <AnsiText text={clampForDisplay(view.stdout, MAX_TOOL_RENDER_CHARS, locale)} />
                         ) : (
-                          clampForDisplay(view.stdout)
+                          clampForDisplay(view.stdout, MAX_TOOL_RENDER_CHARS, locale)
                         )}
                       </pre>
                     </div>
@@ -696,9 +697,9 @@ function ToolEntry({ part }: ToolEntryProps) {
                         )}
                       >
                         {view.rendersAnsi ? (
-                          <AnsiText text={clampForDisplay(view.stderr)} />
+                          <AnsiText text={clampForDisplay(view.stderr, MAX_TOOL_RENDER_CHARS, locale)} />
                         ) : (
-                          clampForDisplay(view.stderr)
+                          clampForDisplay(view.stderr, MAX_TOOL_RENDER_CHARS, locale)
                         )}
                       </pre>
                     </div>
@@ -709,12 +710,16 @@ function ToolEntry({ part }: ToolEntryProps) {
                   {view.detailLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{view.detailLabel}</p>}
                   {renderDetailAsCode ? (
                     <pre className={cn(TOOL_SECTION_PRE_CLASS, 'whitespace-pre-wrap wrap-anywhere')}>
-                      {view.rendersAnsi ? <AnsiText text={clampForDisplay(view.detail)} /> : clampForDisplay(view.detail)}
+                      {view.rendersAnsi ? (
+                        <AnsiText text={clampForDisplay(view.detail, MAX_TOOL_RENDER_CHARS, locale)} />
+                      ) : (
+                        clampForDisplay(view.detail, MAX_TOOL_RENDER_CHARS, locale)
+                      )}
                     </pre>
                   ) : (
                     <CompactMarkdown
                       className={cn(TOOL_SECTION_SURFACE_CLASS, 'wrap-anywhere')}
-                      text={clampForDisplay(view.detail)}
+                      text={clampForDisplay(view.detail, MAX_TOOL_RENDER_CHARS, locale)}
                     />
                   )}
                 </div>
@@ -911,6 +916,7 @@ interface ToolRunState {
 // re-render the group on every text delta in the turn. The run only changes
 // when a call arrives or one finishes; cache on exactly that.
 function useToolRun(startIndex: number, endIndex: number): ToolRunState {
+  const { locale } = useI18n()
   const cache = useRef<null | { signature: string; value: ToolRunState }>(null)
 
   return useAuiState(state => {
@@ -929,7 +935,7 @@ function useToolRun(startIndex: number, endIndex: number): ToolRunState {
 
     const signature = tools
       .map(tool => `${tool.toolCallId}:${tool.result === undefined ? 0 : 1}`)
-      .concat(String(live))
+      .concat(String(live), locale)
       .join('|')
 
     if (cache.current?.signature !== signature) {
@@ -942,7 +948,7 @@ function useToolRun(startIndex: number, endIndex: number): ToolRunState {
           key: tools[0]?.toolCallId ?? '',
           live,
           pendingApprovalTool: tools.some(tool => tool.result === undefined && APPROVAL_TOOLS.has(tool.toolName)),
-          summary: summarizeToolRun(tools, live)
+          summary: summarizeToolRun(tools, live, locale)
         }
       }
     }

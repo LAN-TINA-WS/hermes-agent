@@ -1,4 +1,6 @@
-import { translateNow } from '@/i18n/runtime'
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale, translateFrom } from '@/i18n/runtime'
+import type { Locale } from '@/i18n/types'
 import { intlLocaleTag } from '@/lib/time'
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -51,20 +53,27 @@ export function contextValue(value: unknown): string {
 // Copy button still reads the uncapped `view.detail` for the full output.
 export const MAX_TOOL_RENDER_CHARS = 20_000
 
-export function clampForDisplay(value: string, max = MAX_TOOL_RENDER_CHARS): string {
+export function clampForDisplay(value: string, max = MAX_TOOL_RENDER_CHARS, locale?: Locale): string {
   if (value.length <= max) {
     return value
   }
 
-  const omitted = (value.length - max).toLocaleString(intlLocaleTag())
+  const activeLocale = locale ?? getRuntimeI18nLocale()
+  const omitted = (value.length - max).toLocaleString(intlLocaleTag(activeLocale))
+  const notice = translateFrom(
+    resolvedLocale => TRANSLATIONS[resolvedLocale],
+    activeLocale,
+    'assistantExtras.tool.truncatedNotice',
+    [omitted]
+  )
 
-  return `${value.slice(0, max)}\n\n${translateNow('assistantExtras.tool.truncatedNotice', omitted)}`
+  return `${value.slice(0, max)}\n\n${notice}`
 }
 
-export function prettyJson(value: unknown): string {
+export function prettyJson(value: unknown, locale?: Locale): string {
   const raw = typeof value === 'string' ? value : JSON.stringify(value, null, 2)
 
-  return clampForDisplay(raw ?? '')
+  return clampForDisplay(raw ?? '', MAX_TOOL_RENDER_CHARS, locale)
 }
 
 export function parseMaybeObject(value: unknown): Record<string, unknown> {

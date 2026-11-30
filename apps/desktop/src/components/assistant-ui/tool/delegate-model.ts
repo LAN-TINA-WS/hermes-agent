@@ -1,8 +1,19 @@
-import { translateNow } from '@/i18n/runtime'
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale, translateFrom } from '@/i18n/runtime'
+import type { Locale } from '@/i18n/types'
 import { normalize } from '@/lib/text'
 import type { SubagentProgress, SubagentStatus } from '@/store/subagents'
 
 import { firstStringField, numberValue, parseMaybeObject } from './fallback-model'
+
+function translateDelegate(locale: Locale | undefined, key: string, ...args: unknown[]): string {
+  return translateFrom(
+    resolvedLocale => TRANSLATIONS[resolvedLocale],
+    locale ?? getRuntimeI18nLocale(),
+    key,
+    args
+  )
+}
 
 /**
  * A delegation runs somewhere the transcript can't see: the tool call carries
@@ -33,13 +44,14 @@ export type DelegateRowStatus = SubagentStatus | 'dispatched'
 const field = (record: Record<string, unknown>, key: string): string => firstStringField(record, [key])
 
 /** The goals a `delegate_task` call dispatched, in task order. */
-export function delegateGoals(args: unknown): string[] {
+export function delegateGoals(args: unknown, locale?: Locale): string[] {
   const record = parseMaybeObject(args)
   const tasks = Array.isArray(record.tasks) ? record.tasks : []
 
   if (tasks.length > 0) {
     return tasks.map(
-      (task, index) => field(parseMaybeObject(task), 'goal') || translateNow('chatExtras.delegatedTaskIndexed', index + 1)
+      (task, index) =>
+        field(parseMaybeObject(task), 'goal') || translateDelegate(locale, 'chatExtras.delegatedTaskIndexed', index + 1)
     )
   }
 
@@ -73,8 +85,13 @@ function dispatchedGoals(result: unknown): string[] {
  * A call with no result yet is still being placed, so its rows read as
  * running; the moment a background dispatch answers, they drop to parked.
  */
-export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId = ''): DelegateRow[] {
-  const goals = delegateGoals(args)
+export function delegateRowsFromCall(
+  args: unknown,
+  result: unknown,
+  toolCallId = '',
+  locale?: Locale
+): DelegateRow[] {
+  const goals = delegateGoals(args, locale)
   const finished = resultRows(result)
   const dispatched = dispatchedGoals(result)
   const titles =
@@ -82,7 +99,7 @@ export function delegateRowsFromCall(args: unknown, result: unknown, toolCallId 
       ? goals
       : dispatched.length > 0
         ? dispatched
-        : finished.map(() => translateNow('chatExtras.delegatedTask'))
+        : finished.map(() => translateDelegate(locale, 'chatExtras.delegatedTask'))
   const idle: DelegateRowStatus = result === undefined ? 'running' : 'dispatched'
 
   return titles.map((goal, index) => {

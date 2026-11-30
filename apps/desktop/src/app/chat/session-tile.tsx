@@ -480,6 +480,8 @@ export function stackSessionTilesIntoMain(): void {
  *  Same class as the TreeGroup fix (#72245): derive narrowly, bail out unless
  *  the derived values change. */
 function useTileMenuRow(storedSessionId: string): { pinId: string; profile?: string; title: string } {
+  const { t } = useI18n()
+  const fallbackTitle = t.chatExtras.newSession
   const cache = useRef<{ key: string; value: { pinId: string; profile?: string; title: string } } | null>(null)
 
   const subscribe = useCallback((onChange: () => void) => {
@@ -495,7 +497,7 @@ function useTileMenuRow(storedSessionId: string): { pinId: string; profile?: str
   return useSyncExternalStore(subscribe, () => {
     const stored = tileStoredRow(storedSessionId)
     const pinId = stored ? sessionPinId(stored) : storedSessionId
-    const title = tileTitle(storedSessionId)
+    const title = stored ? sessionTitle(stored) : fallbackTitle
     const profile = stored?.profile
     const key = `${pinId}\u0000${title}\u0000${profile ?? ''}`
 

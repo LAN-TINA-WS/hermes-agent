@@ -112,15 +112,22 @@ function RepoFlatSection({
   // git-worktree lanes) so out-of-tree/sibling worktrees — which exist as visual
   // lanes before the snapshot carries their sessions — get the new row. The
   // overlay drops lanes it empties, so re-merge to restore still-real worktrees.
+  const kanbanGroupLabel = t.chatExtras.kanbanGroup
+
   const overlaidGroups = useMemo(() => {
     if (!(liveSessions?.length || removedSessionIds?.size)) {
       return mergedGroups
     }
 
-    const { groups } = overlayRepoLanes({ ...repo, groups: mergedGroups }, liveSessions ?? [], removedSessionIds)
+    const { groups } = overlayRepoLanes(
+      { ...repo, groups: mergedGroups },
+      liveSessions ?? [],
+      removedSessionIds,
+      kanbanGroupLabel
+    )
 
     return mergeRepoWorktreeGroups({ id: repo.id, path: repo.path, groups }, discoveredWorktrees)
-  }, [repo, mergedGroups, discoveredWorktrees, liveSessions, removedSessionIds])
+  }, [repo, mergedGroups, discoveredWorktrees, liveSessions, removedSessionIds, kanbanGroupLabel])
 
   const discoveredWorktreePaths = useMemo(
     () =>

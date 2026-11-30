@@ -57,15 +57,19 @@ export function applyZoomLevel(webContents, level) {
   return clamped
 }
 
-// Chromium can drop webContents zoom when a BrowserWindow is resized, minimized
-// and restored, or crosses onto a monitor with different display scaling. macOS
-// and Windows provide trailing `resized`/`moved` events; Linux only provides the
-// noisy `resize`/`move` pair, so debounce those fallbacks before re-applying the
-// persisted level.
+// Chromium can drop webContents zoom when a BrowserWindow is resized,
+// maximized/unmaximized, minimized and restored, refocused after OS occlusion
+// (switching to another maximized app and back only fires blur -> focus, not
+// show/restore), or crosses onto a monitor with different display scaling.
+// macOS and Windows provide trailing `resized`/`moved` events; Linux only
+// provides the noisy `resize`/`move` pair, so debounce those fallbacks before
+// re-applying the persisted level.
 export const ZOOM_RESIZE_REASSERT_DELAY_MS = 100
 
 export function zoomReassertWindowEvents(platform = process.platform) {
-  return platform === 'linux' ? ['show', 'restore', 'resize', 'move'] : ['show', 'restore', 'resized', 'moved']
+  return platform === 'linux'
+    ? ['show', 'restore', 'focus', 'maximize', 'unmaximize', 'resize', 'move']
+    : ['show', 'restore', 'focus', 'maximize', 'unmaximize', 'resized', 'moved']
 }
 
 export function installZoomReassertOnWindowEvents(win, reassert, platform = process.platform) {
@@ -95,6 +99,79 @@ export function installZoomReassertOnWindowEvents(win, reassert, platform = proc
       }, ZOOM_RESIZE_REASSERT_DELAY_MS)
     })
   }
+}
+
+// Packaged builds load the SPA over `file:///.../dist/index.html#/...` using
+// React HashRouter. Because `file://` URLs have an empty host, Chromium's
+// HostZoomMap keys zoom levels by the full URL spec including `#hash` and
+// `?query` (`Preferences` -> `partition.per_host_zoom_levels`). Every in-page
+// hash navigation therefore switches Chromium's browser-side zoom lookup to
+// that route's entry (missing -> 0.0 / 100%, or a stale zoom from an earlier
+// session), which then flushes to Blink on the next SynchronizeVisualProperties
+// (e.g. un-occlusion when returning from another app, or resize). Re-asserting
+// the persisted zoom on `did-navigate`, main-frame `did-navigate-in-page`, and
+// `did-finish-load` keeps HostZoomMap and Blink locked to the user's scale
+// across every SPA route transition and reload.
+export const ZOOM_REASSERT_WEB_CONTENTS_EVENTS = ['did-navigate', 'did-navigate-in-page', 'did-finish-load'] as const
+
+export function installZoomReassertOnWebContentsEvents(webContents, reassert) {
+  if (!webContents?.on) {
+    return
+  }
+
+  const runIfAlive = () => {
+    if (!webContents.isDestroyed?.()) {
+      reassert()
+    }
+  }
+
+  webContents.on('did-navigate', runIfAlive)
+  webContents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+    if (isMainFrame === false) {
+      return
+    }
+
+    runIfAlive()
+  })
+  webContents.on('did-finish-load', runIfAlive)
+}
+
+// Mixed-DPI / multi-monitor changes (e.g. changing Windows display scaling,
+// plugging/unplugging a monitor, or virtual display updates) can cause
+// Chromium to re-sync visual properties and drop webContents zoom. Re-assert
+// for every live chat window and clean up on window close to prevent leaks.
+export function installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, reassert) {
+  if (!win || !screenEmitter?.on) {
+    return () => {}
+  }
+
+  const onDisplayMetricsChanged = () => {
+    if (win.isDestroyed?.()) {
+      return
+    }
+
+    reassert()
+  }
+
+  screenEmitter.on('display-metrics-changed', onDisplayMetricsChanged)
+
+  let cleanedUp = false
+  const cleanup = () => {
+    if (cleanedUp) {
+      return
+    }
+
+    cleanedUp = true
+    screenEmitter.removeListener?.('display-metrics-changed', onDisplayMetricsChanged)
+  }
+
+  if (win.once) {
+    win.once('closed', cleanup)
+  } else {
+    win.on?.('closed', cleanup)
+  }
+
+  return cleanup
 }
 
 /**

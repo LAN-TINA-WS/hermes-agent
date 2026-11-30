@@ -751,9 +751,11 @@ export function ChatSidebar({
   // renders immediately — same optimistic layer as the overview previews. The
   // backend now seeds each project folder as an (empty) repo, so the overlay
   // always has a lane to place a new in-project session into.
+  const kanbanGroupLabel = t.chatExtras.kanbanGroup
   const enteredProjectContent = useMemo(
-    () => (enteredProject ? overlayLiveLanes(enteredProject, agentSessions, removedSessionIds) : undefined),
-    [enteredProject, agentSessions, removedSessionIds]
+    () =>
+      enteredProject ? overlayLiveLanes(enteredProject, agentSessions, removedSessionIds, kanbanGroupLabel) : undefined,
+    [enteredProject, agentSessions, removedSessionIds, kanbanGroupLabel]
   )
 
   const scopedRepoPaths = useMemo(

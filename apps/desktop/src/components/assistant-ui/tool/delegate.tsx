@@ -136,12 +136,13 @@ function DelegateRowView({ row }: { row: DelegateRow }) {
  * them nothing.
  */
 export const DelegateTool: FC<Pick<ToolPart, 'args' | 'result' | 'toolCallId'>> = ({ args, result, toolCallId }) => {
+  const { locale } = useI18n()
   const sessionId = useStore(useSessionView().$runtimeId)
   const live = useSessionSlice($subagentsBySession, sessionId)
 
   const rows = useMemo(
-    () => mergeDelegateRows(delegateRowsFromCall(args, result, toolCallId), live, toolCallId),
-    [args, live, result, toolCallId]
+    () => mergeDelegateRows(delegateRowsFromCall(args, result, toolCallId, locale), live, toolCallId),
+    [args, live, locale, result, toolCallId]
   )
 
   if (rows.length === 0) {

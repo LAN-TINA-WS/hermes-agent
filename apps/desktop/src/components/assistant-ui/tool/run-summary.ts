@@ -1,5 +1,6 @@
 import { TRANSLATIONS } from '@/i18n/catalog'
 import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import type { Locale } from '@/i18n/types'
 import { summarizeShellCommand } from '@/lib/summarize-command'
 
 import { fileEditBasename, firstStringField, isFileEditTool, parseMaybeObject } from './fallback-model'
@@ -68,8 +69,8 @@ function isPending(tool: ToolCallLike): boolean {
   return tool.result === undefined
 }
 
-function runSummaryCopy() {
-  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.runSummary
+function runSummaryCopy(locale?: Locale) {
+  return TRANSLATIONS[locale ?? getRuntimeI18nLocale()].assistantExtras.runSummary
 }
 
 /**
@@ -77,10 +78,10 @@ function runSummaryCopy() {
  * the status line that covers the gap before a tool starts, so the same run is
  * described in the same words from the moment the model drafts it.
  */
-export function toolPresentVerb(toolName: string): string {
+export function toolPresentVerb(toolName: string, locale?: Locale): string {
   const category = toolCategory(toolName)
 
-  return runSummaryCopy().categories[CATEGORY_TRANSLATION_KEY[category]].active
+  return runSummaryCopy(locale).categories[CATEGORY_TRANSLATION_KEY[category]].active
 }
 
 /** The thing a tool acted on, as the header should name it. */
@@ -102,9 +103,9 @@ function toolTarget(tool: ToolCallLike): string {
  * command is the exception — "ran 5 commands" is the useful reading, and a
  * command line only earns its space while it's the thing you're waiting on.
  */
-function clause(category: RunCategory, tools: ToolCallLike[], live: boolean): string {
+function clause(category: RunCategory, tools: ToolCallLike[], live: boolean, locale?: Locale): string {
   const target = tools.length === 1 ? toolTarget(tools[0]) : ''
-  const copy = runSummaryCopy().categories[CATEGORY_TRANSLATION_KEY[category]]
+  const copy = runSummaryCopy(locale).categories[CATEGORY_TRANSLATION_KEY[category]]
   const verb = live ? copy.active : copy.past
 
   if (target && (live || category !== 'run')) {
@@ -135,7 +136,7 @@ function lowerFirst(text: string): string {
  * split out before this sees them (`splitRunItems`), so there is no aggregate
  * diff to report here; each edit carries its own +N/−M on its card.
  */
-export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean): string {
+export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean, locale?: Locale): string {
   // Which clause narrates in the present tense: normally the outstanding call,
   // but sequential calls leave gaps where the run is still going and nothing is
   // pending. The most recent call covers those, and it's the one the ticker is
@@ -159,8 +160,8 @@ export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean):
   const clauses = CATEGORY_ORDER.flatMap(category => {
     const group = byCategory.get(category)
 
-    return group ? [clause(category, group, category === liveCategory)] : []
+    return group ? [clause(category, group, category === liveCategory, locale)] : []
   })
 
-  return clauses.map((text, index) => (index === 0 ? text : lowerFirst(text))).join(runSummaryCopy().listSeparator)
+  return clauses.map((text, index) => (index === 0 ? text : lowerFirst(text))).join(runSummaryCopy(locale).listSeparator)
 }

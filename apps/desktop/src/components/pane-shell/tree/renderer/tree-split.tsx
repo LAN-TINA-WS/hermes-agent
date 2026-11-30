@@ -937,7 +937,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     const entering = Boolean(anim && (anim.phase === 'entering' || anim.phase === 'entering-active')) || pendingEntering
     const effectivelyCollapsed = t.collapsed && !leaving && !frozenByParent
 
-    return { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingLeaving }
+    return { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingEntering, pendingLeaving }
   }
 
   const isEffectiveCollapsed = (index: number) => childMotionState(index).effectivelyCollapsed
@@ -993,7 +993,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
       ref={containerRef}
     >
       {tracks.map(({ child, minimized, narrowCollapsed, sizing, track }, i) => {
-        const { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingLeaving } =
+        const { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingEntering, pendingLeaving } =
           childMotionState(i)
 
         const partner = effectivelyCollapsed ? -1 : seamPartner(i)
@@ -1030,6 +1030,16 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
             transition: isActivePhase
               ? `flex-basis ${anim.durationMs}ms ${ease}, opacity ${opacityMs}ms ${entering ? 'ease-out' : 'ease-in'}`
               : 'none'
+          } as CSSProperties
+        } else if (pendingEntering) {
+          wrapperStyle = {
+            '--pane-anim-size': `${knownPx > 32 ? knownPx : DEFAULT_FALLBACK_ENTER_PX}px`,
+            flex: '0 0 0px',
+            minHeight: 0,
+            minWidth: 0,
+            opacity: 0,
+            overflow: 'hidden',
+            pointerEvents: 'none'
           } as CSSProperties
         } else if (pendingLeaving) {
           wrapperStyle = {
@@ -1073,7 +1083,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         return (
           <div
             className="relative flex min-h-0 min-w-0"
-            data-pane-anim={anim || pendingLeaving ? (horizontal ? 'row' : 'column') : undefined}
+            data-pane-anim={anim || pendingLeaving || pendingEntering ? (horizontal ? 'row' : 'column') : undefined}
             data-split-child-id={child.id}
             key={child.id}
             style={wrapperStyle}

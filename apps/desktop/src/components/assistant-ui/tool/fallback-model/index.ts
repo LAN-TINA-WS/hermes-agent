@@ -1,5 +1,5 @@
-import { type ToolTitleKey, translateNow, TRANSLATIONS } from '@/i18n'
-import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import { type Locale, type ToolTitleKey, TRANSLATIONS } from '@/i18n'
+import { getRuntimeI18nLocale, translateFrom } from '@/i18n/runtime'
 import { normalizeExternalUrl } from '@/lib/external-link'
 import { summarizeShellCommand } from '@/lib/summarize-command'
 import { capitalize, normalize } from '@/lib/text'
@@ -226,8 +226,33 @@ const BACKTICK_NOISE_RE = /`{3,}/g
 export const selectMessageRunning = (state: MessageRunningStateSlice) =>
   state.thread.isRunning && state.message.status?.type === 'running'
 
+let activeLocaleOverride: Locale | null = null
+
+function activeLocale(): Locale {
+  return activeLocaleOverride ?? getRuntimeI18nLocale()
+}
+
+function withLocale<T>(locale: Locale | undefined, fn: () => T): T {
+  if (!locale) {
+    return fn()
+  }
+
+  const previous = activeLocaleOverride
+  activeLocaleOverride = locale
+
+  try {
+    return fn()
+  } finally {
+    activeLocaleOverride = previous
+  }
+}
+
+function translateNow(key: string, ...args: unknown[]): string {
+  return translateFrom(resolvedLocale => TRANSLATIONS[resolvedLocale], activeLocale(), key, args)
+}
+
 function toolExtras() {
-  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.tool
+  return TRANSLATIONS[activeLocale()].assistantExtras.tool
 }
 
 function titleForTool(name: string): string {
@@ -605,7 +630,7 @@ export function cleanVisibleText(text: string): string {
 function summarizeBrowserSnapshot(snapshot: string): string {
   const count = (re: RegExp) => snapshot.match(re)?.length ?? 0
   const copy = toolExtras()
-  const listSep = TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.runSummary.listSeparator
+  const listSep = TRANSLATIONS[activeLocale()].assistantExtras.runSummary.listSeparator
 
   const stats = [
     copy.buttonsCount(count(/button\s+"[^"]+"/g)),
@@ -917,7 +942,7 @@ function formatCronTime(iso: string): string {
     return iso
   }
 
-  return new Date(ts).toLocaleString(intlLocaleTag(), {
+  return new Date(ts).toLocaleString(intlLocaleTag(activeLocale()), {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -1240,7 +1265,11 @@ function toolDetailText(
   return fallbackDetailText(argsRecord, resultRecord)
 }
 
-export function toolCopyPayload(part: ToolPart, view: ToolView): { label: string; text: string } {
+export function toolCopyPayload(part: ToolPart, view: ToolView, locale?: Locale): { label: string; text: string } {
+  return withLocale(locale, () => toolCopyPayloadResolved(part, view))
+}
+
+function toolCopyPayloadResolved(part: ToolPart, view: ToolView): { label: string; text: string } {
   const copy = {
     command: translateNow('assistant.tool.copyCommand'),
     content: translateNow('assistant.tool.copyContent'),
@@ -1461,7 +1490,11 @@ function dynamicTitle(
   return fallback
 }
 
-export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
+export function buildToolView(part: ToolPart, inlineDiff: string, locale?: Locale): ToolView {
+  return withLocale(locale, () => buildToolViewResolved(part, inlineDiff))
+}
+
+function buildToolViewResolved(part: ToolPart, inlineDiff: string): ToolView {
   const argsRecord = parseMaybeObject(part.args)
   const resultRecord = parseMaybeObject(part.result)
   const meta = toolMeta(part.toolName)

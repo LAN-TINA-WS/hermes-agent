@@ -2593,20 +2593,38 @@ const schedulePersistWindowState = debounce(persistWindowState, 250)
 // can move or recreate — wiping the zoom setting exactly when the user just
 // recovered from a crash (#56726). JSON survives; localStorage is kept as a
 // secondary mirror so pre-JSON installs migrate transparently on first read.
+// Cache the loaded level in memory so frequent SPA `did-navigate-in-page` and
+// `focus` zoom re-assertions never incur synchronous main-thread disk I/O.
 const DESKTOP_ZOOM_STATE_PATH = path.join(app.getPath('userData'), 'zoom-state.json')
+let cachedZoomState: number | undefined
+let legacyZoomMigrationInFlight = false
 
 function readZoomState() {
+  if (cachedZoomState !== undefined) {
+    return cachedZoomState
+  }
+
   try {
     const raw = JSON.parse(fs.readFileSync(DESKTOP_ZOOM_STATE_PATH, 'utf8'))
     const level = Number(raw?.zoomLevel)
 
-    return Number.isFinite(level) ? level : null
+    if (Number.isFinite(level)) {
+      cachedZoomState = level
+
+      return level
+    }
+
+    return null
   } catch {
     return null
   }
 }
 
 function writeZoomState(zoomLevel) {
+  if (Number.isFinite(zoomLevel)) {
+    cachedZoomState = zoomLevel
+  }
+
   try {
     fs.mkdirSync(path.dirname(DESKTOP_ZOOM_STATE_PATH), { recursive: true })
     writeFileAtomic(DESKTOP_ZOOM_STATE_PATH, JSON.stringify({ zoomLevel }, null, 2))
@@ -5885,6 +5903,8 @@ function installPreviewShortcut(window) {
 import {
   applyZoomLevel,
   DEFAULT_ZOOM_LEVEL,
+  installZoomReassertOnDisplayMetricsChanged,
+  installZoomReassertOnWebContentsEvents,
   installZoomReassertOnWindowEvents,
   percentToZoomLevel,
   ZOOM_STEP,
@@ -5894,7 +5914,7 @@ import {
 } from './zoom'
 
 function setAndPersistZoomLevel(window, zoomLevel) {
-  if (!window || window.isDestroyed()) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
     return
   }
 
@@ -5916,7 +5936,7 @@ function setAndPersistZoomLevel(window, zoomLevel) {
 }
 
 function restorePersistedZoomLevel(window) {
-  if (!window || window.isDestroyed()) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
     return
   }
 
@@ -5933,15 +5953,24 @@ function restorePersistedZoomLevel(window) {
 
   // No JSON yet: paint the shipped default immediately so a fresh install
   // doesn't flash Chromium 100%, then try localStorage for pre-JSON installs
-  // and overwrite if a legacy value is there.
+  // and overwrite if a legacy value is there. Coalesce concurrent re-asserts
+  // during cold boot and bail if the user already persisted a zoom level
+  // before the async localStorage probe resolved.
   applyZoomLevel(window.webContents, DEFAULT_ZOOM_LEVEL)
 
+  if (legacyZoomMigrationInFlight) {
+    return
+  }
+
+  legacyZoomMigrationInFlight = true
   window.webContents
     .executeJavaScript(
       `(() => { try { return localStorage.getItem(${JSON.stringify(ZOOM_STORAGE_KEY)}) } catch { return null } })()`
     )
     .then(stored => {
-      if (!window || window.isDestroyed()) {
+      legacyZoomMigrationInFlight = false
+
+      if (cachedZoomState !== undefined || !window || window.isDestroyed() || window.webContents.isDestroyed()) {
         return
       }
 
@@ -5949,7 +5978,10 @@ function restorePersistedZoomLevel(window) {
       const applied = applyZoomLevel(window.webContents, level)
       writeZoomState(applied)
     })
-    .catch(error => rememberLog(`[zoom] restore failed: ${error?.message || error}`))
+    .catch(error => {
+      legacyZoomMigrationInFlight = false
+      rememberLog(`[zoom] restore failed: ${error?.message || error}`)
+    })
 }
 
 function installZoomShortcuts(window) {
@@ -9151,14 +9183,18 @@ function wireCommonWindowHandlers(win, { zoom = true }: { zoom?: boolean } = {})
 
   if (zoom) {
     installZoomShortcuts(win)
-    // Re-apply persisted zoom on show/restore/resize/cross-display move
-    // (Chromium can drop webContents zoom after these window transitions) and
-    // on EVERY full load — not once. The crash-recovery path calls
-    // webContents.reload(), which fires did-finish-load again after a `once`
-    // listener is spent, so zoom was silently lost on renderer crash
-    // recovery and any in-place reload/navigation (#46429).
-    installZoomReassertOnWindowEvents(win, () => restorePersistedZoomLevel(win))
-    win.webContents.on('did-finish-load', () => restorePersistedZoomLevel(win))
+    // Re-apply persisted zoom on window lifecycle transitions (including focus
+    // after switching away to another maximized app, maximize/unmaximize,
+    // show/restore/resize/move), on display-metrics changes (mixed-DPI Windows
+    // monitors), and on every top-level navigation — crucially including
+    // main-frame `did-navigate-in-page`. Packaged `file://` URLs with React
+    // HashRouter fragments cause Chromium's HostZoomMap to key each hash route
+    // separately, which otherwise flushes a default 100% or stale per-route
+    // zoom back to Blink whenever the window is un-occluded or resized.
+    const reassertZoom = () => restorePersistedZoomLevel(win)
+    installZoomReassertOnWindowEvents(win, reassertZoom)
+    installZoomReassertOnWebContentsEvents(win.webContents, reassertZoom)
+    installZoomReassertOnDisplayMetricsChanged(win, screen, reassertZoom)
   }
 
   installContextMenu(win)

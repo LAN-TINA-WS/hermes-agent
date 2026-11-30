@@ -2,7 +2,11 @@ import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { beginLayoutTransition, endLayoutTransition, isLayoutTransitioning } from '@/components/pane-shell/geometry'
+import { $collapsedTreeSides, $hiddenTreePanes } from '@/components/pane-shell/tree/store'
 import { $paneStates } from '@/store/panes'
+
+import { $terminalTakeover } from '../store'
 
 import { PersistentTerminal, TerminalSlot } from './persistent'
 
@@ -164,6 +168,12 @@ describe('PersistentTerminal rect tracking', () => {
 
   afterEach(() => {
     cleanup()
+    while (isLayoutTransitioning()) {
+      endLayoutTransition()
+    }
+    $collapsedTreeSides.set(new Set())
+    $hiddenTreePanes.set(new Set())
+    $terminalTakeover.set(false)
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
     setVisibility(false)
@@ -332,5 +342,267 @@ describe('PersistentTerminal rect tracking', () => {
     act(() => window.dispatchEvent(new Event('focus')))
 
     expect(raf.pending()).toBe(1)
+  })
+
+  it('tracks, clips, fades, and hides in lockstep during right-sidebar pull-collapse without unmounting the terminal', () => {
+    const raf = installRaf()
+    $terminalTakeover.set(true)
+
+    let wrapperRect = rect(36, 720, 280, 560)
+    let slotRect = rect(68, 720, 240, 480)
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-split-child-id')) {
+        return wrapperRect
+      }
+
+      if (this.hasAttribute('data-terminal-slot')) {
+        return slotRect
+      }
+
+      return rect(0, 0, 1000, 768)
+    })
+
+    render(
+      <>
+        <div
+          data-split-child-id="spl-right"
+          style={{ display: 'flex', opacity: '1', overflow: 'hidden', pointerEvents: 'auto' }}
+        >
+          <div data-tree-group="grp-terminal" style={{ overflow: 'hidden' }}>
+            <div data-pane-id="terminal">
+              <TerminalSlot className="slot" />
+            </div>
+          </div>
+        </div>
+        <PersistentTerminal onAddSelectionToChat={() => undefined} />
+      </>
+    )
+
+    const wrapper = container!.querySelector<HTMLElement>('[data-split-child-id="spl-right"]')!
+    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+
+    // Confirm MutationObserver never walks up to document.body / documentElement or enables subtree.
+    expect(mutationObserveCalls.every(call => call.target !== document.body && call.target !== document.documentElement)).toBe(true)
+    expect(mutationObserveCalls.every(call => call.options?.subtree === false && call.options?.childList === false)).toBe(true)
+
+    // Initial settle at rest: visible, unclipped, workspace mounted.
+    act(() => raf.runNext())
+    expect(raf.pending()).toBe(0)
+    expect(overlay.style.left).toBe('720px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('')
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.getAttribute('aria-hidden')).toBe('false')
+    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+
+    // Begin right-sidebar pull-collapse: wrapper locks inner width via --pane-anim-size
+    // (so ResizeObserver on the slot NEVER fires), fades opacity, disables pointer-events.
+    wrapper.setAttribute('data-pane-anim', 'row')
+    wrapper.style.pointerEvents = 'none'
+    act(() => {
+      beginLayoutTransition()
+    })
+    expect(raf.pending()).toBe(1)
+
+    // Frame 1 (pre-movement warmup frame — double-rAF hasn't started CSS transition yet):
+    // must keep rAF alive while layout is transitioning instead of stopping early.
+    act(() => raf.runNext())
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(raf.pending()).toBe(1)
+
+    // Mid-collapse: wrapper shrinks to 140px at right edge (860..1000), opacity 0.45.
+    // Slot stays locked at width 240px (860..1100) so xterm never reflows.
+    wrapperRect = rect(36, 860, 140, 560)
+    slotRect = rect(68, 860, 240, 480)
+    wrapper.style.opacity = '0.45'
+    act(() => raf.runNext())
+
+    expect(overlay.style.left).toBe('860px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('inset(0px 100px 0px 0px)')
+    expect(overlay.style.opacity).toBe('0.45')
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(raf.pending()).toBe(1)
+
+    // Collapsed to 0px BEFORE endLayoutTransition timeout fires:
+    // overlay must ALREADY be hidden (never lingering over expanded chat).
+    wrapperRect = rect(36, 1000, 0, 560)
+    slotRect = rect(68, 1000, 240, 480)
+    wrapper.style.opacity = '0'
+    act(() => raf.runNext())
+
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.style.opacity).toBe('0')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+    // VS Code parity: TerminalWorkspace stays mounted (PTY kept alive).
+    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+
+    // Settle timeout fires: wrapper flips to display:none and transition ends.
+    wrapper.style.display = 'none'
+    wrapper.removeAttribute('data-pane-anim')
+    act(() => {
+      endLayoutTransition()
+    })
+
+    // Drain settle frames and confirm loop stops completely (0 idle RAFs).
+    while (raf.pending() > 0) {
+      act(() => raf.runNext())
+    }
+
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.height).toBe('480px')
+    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+  })
+
+  it('tracks smooth right-sidebar push-expand from frame 1 without staying blank until transition end', () => {
+    const raf = installRaf()
+    $terminalTakeover.set(true)
+
+    let wrapperRect = rect(0, 0, 0, 0)
+    let slotRect = rect(0, 0, 0, 0)
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-split-child-id')) {
+        return wrapperRect
+      }
+
+      if (this.hasAttribute('data-terminal-slot')) {
+        return slotRect
+      }
+
+      return rect(0, 0, 1000, 768)
+    })
+
+    render(
+      <>
+        <div data-split-child-id="spl-right" style={{ display: 'none', overflow: 'hidden' }}>
+          <TerminalSlot className="slot" />
+        </div>
+        <PersistentTerminal onAddSelectionToChat={() => undefined} />
+      </>
+    )
+
+    const wrapper = container!.querySelector<HTMLElement>('[data-split-child-id="spl-right"]')!
+    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+
+    // Boot while collapsed: hidden and TerminalWorkspace NOT prematurely mounted at 0x0.
+    while (raf.pending() > 0) {
+      act(() => raf.runNext())
+    }
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(container!.querySelector('[data-testid="terminal-workspace"]')).toBeNull()
+
+    // Start open animation (`entering` phase): wrapper is 0px at right edge, opacity 0,
+    // inner slot is already locked at 240x480.
+    wrapper.style.display = 'flex'
+    wrapper.style.opacity = '0'
+    wrapper.setAttribute('data-pane-anim', 'row')
+    wrapperRect = rect(36, 1000, 0, 560)
+    slotRect = rect(68, 1000, 240, 480)
+    act(() => {
+      beginLayoutTransition()
+    })
+
+    // Two warmup frames while entering (no movement yet): stays hidden and keeps tracking.
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(raf.pending()).toBe(1)
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(raf.pending()).toBe(1)
+
+    // Mid-open (`entering-active`): wrapper slid open to 120px (880..1000), opacity 0.6.
+    // Overlay must be visibly sliding in IMMEDIATELY (not waiting for endLayoutTransition!).
+    wrapperRect = rect(36, 880, 120, 560)
+    slotRect = rect(68, 880, 240, 480)
+    wrapper.style.opacity = '0.6'
+    act(() => raf.runNext())
+
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.left).toBe('880px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('inset(0px 120px 0px 0px)')
+    expect(overlay.style.opacity).toBe('0.6')
+    expect(overlay.getAttribute('aria-hidden')).toBe('false')
+    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+
+    // Finish open animation: full 280px width, opacity 1, clip cleared, RAFs stop.
+    wrapperRect = rect(36, 720, 280, 560)
+    slotRect = rect(68, 720, 240, 480)
+    wrapper.style.opacity = '1'
+    wrapper.removeAttribute('data-pane-anim')
+    act(() => {
+      endLayoutTransition()
+    })
+
+    while (raf.pending() > 0) {
+      act(() => raf.runNext())
+    }
+
+    expect(overlay.style.left).toBe('720px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('')
+    expect(overlay.style.opacity).toBe('')
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.pointerEvents).toBe('auto')
+  })
+
+  it('clips a left-docked collapsing sidebar and ignores fractional-zoom zero-width ghosts', () => {
+    const raf = installRaf()
+    let wrapperRect = rect(36, 0, 280.4, 560)
+    let slotRect = rect(68.2, 0.3, 240.1, 480.3)
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-split-child-id')) {
+        return wrapperRect
+      }
+
+      if (this.hasAttribute('data-terminal-slot')) {
+        return slotRect
+      }
+
+      return rect(0, 0, 1000, 768)
+    })
+
+    render(
+      <>
+        <div data-split-child-id="spl-left" style={{ display: 'flex', overflow: 'hidden' }}>
+          <TerminalSlot className="slot" />
+        </div>
+        <PersistentTerminal onAddSelectionToChat={() => undefined} />
+      </>
+    )
+
+    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+
+    // At rest with fractional coordinates: no spurious clip-path.
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.clipPath).toBe('')
+
+    // Left sidebar collapses to 140px while slot stays locked at 240px: clipped on the right edge.
+    wrapperRect = rect(36, 0, 140.4, 560)
+    act(() => {
+      $collapsedTreeSides.set(new Set(['left']))
+    })
+    expect(raf.pending()).toBe(1)
+
+    act(() => raf.runNext())
+    expect(overlay.style.left).toBe('0px')
+    expect(overlay.style.width).toBe('241px')
+    expect(overlay.style.clipPath).toBe('inset(0px 101px 0px 0px)')
+
+    // Fractional 0-width collapsed wrapper (e.g. 85% zoom) must hide cleanly without a 1px ghost.
+    wrapperRect = rect(36, 0.4, 0, 560)
+    act(() => {
+      $hiddenTreePanes.set(new Set(['terminal']))
+    })
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
   })
 })

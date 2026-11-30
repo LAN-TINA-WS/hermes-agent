@@ -12,8 +12,11 @@ import {
   applyZoomLevel,
   clampZoomLevel,
   DEFAULT_ZOOM_LEVEL,
+  installZoomReassertOnDisplayMetricsChanged,
+  installZoomReassertOnWebContentsEvents,
   installZoomReassertOnWindowEvents,
   percentToZoomLevel,
+  ZOOM_REASSERT_WEB_CONTENTS_EVENTS,
   ZOOM_RESIZE_REASSERT_DELAY_MS,
   ZOOM_STEP,
   ZOOM_STORAGE_KEY,
@@ -73,7 +76,7 @@ test('extreme percentages clamp to the level bounds', () => {
   assert.equal(percentToZoomLevel(1_000_000), 9)
 })
 
-test('installZoomReassertOnWindowEvents wires show, restore, resize, and cross-display moves on macOS and Windows', () => {
+test('installZoomReassertOnWindowEvents wires show, restore, focus, maximize, unmaximize, resize, and cross-display moves on macOS and Windows', () => {
   const handlers = new Map()
 
   const win = {
@@ -95,9 +98,12 @@ test('installZoomReassertOnWindowEvents wires show, restore, resize, and cross-d
   assert.deepEqual([...handlers.keys()], zoomReassertWindowEvents('win32'))
   handlers.get('show')()
   handlers.get('restore')()
+  handlers.get('focus')()
+  handlers.get('maximize')()
+  handlers.get('unmaximize')()
   handlers.get('resized')()
   handlers.get('moved')()
-  assert.equal(calls, 4)
+  assert.equal(calls, 7)
 })
 
 test('installZoomReassertOnWindowEvents debounces Linux resize and move events at the trailing edge', () => {
@@ -218,4 +224,88 @@ test('applyZoomLevel clamps garbage before applying and notifying', () => {
     ['setZoomLevel', clamped],
     ['send', 'hermes:zoom:changed', { level: clamped, percent: zoomLevelToPercent(clamped) }]
   ])
+})
+
+test('installZoomReassertOnWebContentsEvents re-asserts on top-level navigations and main-frame hash routes only', () => {
+  const handlers = new Map()
+  let destroyed = false
+
+  const wc = {
+    isDestroyed: () => destroyed,
+    on(event, listener) {
+      handlers.set(event, listener)
+    }
+  }
+
+  let calls = 0
+  installZoomReassertOnWebContentsEvents(wc, () => {
+    calls += 1
+  })
+
+  assert.deepEqual([...handlers.keys()], [...ZOOM_REASSERT_WEB_CONTENTS_EVENTS])
+
+  handlers.get('did-navigate')({}, 'file:///app/dist/index.html')
+  assert.equal(calls, 1)
+
+  // Main-frame HashRouter transition (file:// + #/command-center -> HostZoomMap drift)
+  handlers.get('did-navigate-in-page')({}, 'file:///app/dist/index.html#/command-center', true)
+  assert.equal(calls, 2)
+
+  // Subframe in-page navigation must be ignored
+  handlers.get('did-navigate-in-page')({}, 'https://example.com/#section', false)
+  assert.equal(calls, 2)
+
+  handlers.get('did-finish-load')()
+  assert.equal(calls, 3)
+
+  destroyed = true
+  handlers.get('did-navigate-in-page')({}, 'file:///app/dist/index.html#/', true)
+  handlers.get('did-finish-load')()
+  assert.equal(calls, 3)
+})
+
+test('installZoomReassertOnDisplayMetricsChanged re-asserts on DPI/display changes and cleans up on close', () => {
+  const screenHandlers = new Set<() => void>()
+  let closedListener: (() => void) | null = null
+  let destroyed = false
+
+  const screenEmitter = {
+    on(event: string, listener: () => void) {
+      assert.equal(event, 'display-metrics-changed')
+      screenHandlers.add(listener)
+    },
+    removeListener(event: string, listener: () => void) {
+      assert.equal(event, 'display-metrics-changed')
+      screenHandlers.delete(listener)
+    }
+  }
+
+  const win = {
+    isDestroyed: () => destroyed,
+    once(event: string, listener: () => void) {
+      assert.equal(event, 'closed')
+      closedListener = listener
+    }
+  }
+
+  let calls = 0
+  installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, () => {
+    calls += 1
+  })
+
+  assert.equal(screenHandlers.size, 1)
+  for (const listener of screenHandlers) {
+    listener()
+  }
+  assert.equal(calls, 1)
+
+  destroyed = true
+  for (const listener of screenHandlers) {
+    listener()
+  }
+  assert.equal(calls, 1)
+
+  assert.ok(closedListener)
+  closedListener()
+  assert.equal(screenHandlers.size, 0)
 })

@@ -80,7 +80,7 @@ const DRAFTING_REVEAL_MS = 200
  * notice (429 backoff / slow response / failover), which outranks a tool draft.
  */
 function useStatusHint(compacting: boolean, drafting: DraftingTool | null, waitStatus: WaitStatus | null): string {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const [revealed, setRevealed] = useState(false)
   const name = drafting?.name ?? ''
 
@@ -104,7 +104,7 @@ function useStatusHint(compacting: boolean, drafting: DraftingTool | null, waitS
     return waitStatus.text
   }
 
-  return revealed && name ? toolPresentVerb(name) : ''
+  return revealed && name ? toolPresentVerb(name, locale) : ''
 }
 
 export const CenteredThreadSpinner: FC = () => {

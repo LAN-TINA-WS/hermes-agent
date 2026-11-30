@@ -171,7 +171,12 @@ function sameRect(a: Rect | null, b: Rect | null) {
 let sashDragDepth = 0
 let onSashDragEnd: null | (() => void) = null
 let layoutTransitionDepth = 0
+const layoutTransitionStartListeners = new Set<() => void>()
 const layoutTransitionEndListeners = new Set<() => void>()
+
+function notifyLayoutTransitionStart() {
+  layoutTransitionStartListeners.forEach(cb => cb())
+}
 
 function flushLayoutTransitionEnd() {
   if (sashDragDepth > 0 || layoutTransitionDepth > 0) {
@@ -183,7 +188,12 @@ function flushLayoutTransitionEnd() {
 }
 
 export function beginSashDrag() {
+  const wasIdle = sashDragDepth === 0 && layoutTransitionDepth === 0
   sashDragDepth += 1
+
+  if (wasIdle) {
+    notifyLayoutTransitionStart()
+  }
 }
 
 export function endSashDrag() {
@@ -201,7 +211,12 @@ export function endSashDrag() {
  * once when every in-flight pane animation or sash drag settles.
  */
 export function beginLayoutTransition() {
+  const wasIdle = sashDragDepth === 0 && layoutTransitionDepth === 0
   layoutTransitionDepth += 1
+
+  if (wasIdle) {
+    notifyLayoutTransitionStart()
+  }
 }
 
 export function endLayoutTransition() {
@@ -215,6 +230,14 @@ export function endLayoutTransition() {
 
 export function isLayoutTransitioning(): boolean {
   return layoutTransitionDepth > 0 || sashDragDepth > 0
+}
+
+export function subscribeLayoutTransitionStart(cb: () => void): () => void {
+  layoutTransitionStartListeners.add(cb)
+
+  return () => {
+    layoutTransitionStartListeners.delete(cb)
+  }
 }
 
 export function subscribeLayoutTransitionEnd(cb: () => void): () => void {
