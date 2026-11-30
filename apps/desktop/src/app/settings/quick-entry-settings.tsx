@@ -87,7 +87,7 @@ export function QuickEntrySettings() {
             <div
               className={
                 state.error
-                  ? 'mt-1 text-[length:var(--conversation-caption-font-size)] text-amber-500/90'
+                  ? 'mt-1 text-[length:var(--conversation-caption-font-size)] text-amber-700 dark:text-amber-400'
                   : 'mt-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)'
               }
             >

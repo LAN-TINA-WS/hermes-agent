@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
+import { Tip } from '@/components/ui/tooltip'
 import {
   activateCustomEndpoint,
   deleteCustomEndpoint,
@@ -10,11 +11,14 @@ import {
   saveCustomEndpoint,
   validateCustomEndpoint
 } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { Check, Globe, Loader2, Plus, Save, Trash2, Zap } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { notify, notifyError } from '@/store/notifications'
 import type { CustomEndpoint, CustomEndpointUpdate } from '@/types/hermes'
+
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 
 import { EmptyState, Pill, SectionHeading, SettingsContent, SettingsSkeleton } from './primitives'
 
@@ -75,6 +79,8 @@ function toPayload(form: EndpointForm, models?: string[]): CustomEndpointUpdate 
 }
 
 export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: CustomEndpointsSettingsProps) {
+  const { t } = useI18n()
+  const ce = t.settings.customEndpoints
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
@@ -83,20 +89,39 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
   const [endpoints, setEndpoints] = useState<CustomEndpoint[]>([])
   const [form, setForm] = useState<EndpointForm>(EMPTY_FORM)
   const [discoveredModels, setDiscoveredModels] = useState<string[]>([])
+  const profileEpochRef = useRef(0)
+  const [profileTick, setProfileTick] = useState(0)
 
-  async function refresh() {
+  useOnProfileSwitch(() => {
+    profileEpochRef.current += 1
+    setLoading(true)
+    setSaving(false)
+    setTesting(false)
+    setActivating(null)
+    setDeleting(null)
+    setEndpoints([])
+    setForm(EMPTY_FORM)
+    setDiscoveredModels([])
+    setProfileTick(tick => tick + 1)
+  })
+
+  async function refresh(epoch: number) {
     const data = await getCustomEndpoints()
-    setEndpoints(data.endpoints)
+
+    if (profileEpochRef.current === epoch) {
+      setEndpoints(data.endpoints)
+    }
   }
 
   useEffect(() => {
     let cancelled = false
+    const epoch = profileEpochRef.current
 
     async function load() {
       try {
         const data = await getCustomEndpoints()
 
-        if (cancelled) {
+        if (cancelled || profileEpochRef.current !== epoch) {
           return
         }
 
@@ -106,11 +131,16 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
         if (current) {
           setForm(formFromEndpoint(current))
           setDiscoveredModels(current.models)
+        } else {
+          setForm(EMPTY_FORM)
+          setDiscoveredModels([])
         }
       } catch (err) {
-        notifyError(err, 'Could not load custom endpoints')
+        if (!cancelled && profileEpochRef.current === epoch) {
+          notifyError(err, ce.loadFailed)
+        }
       } finally {
-        if (!cancelled) {
+        if (!cancelled && profileEpochRef.current === epoch) {
           setLoading(false)
         }
       }
@@ -121,12 +151,20 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
     return () => {
       cancelled = true
     }
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload on mount and profile switch; copy is stable
+  }, [profileTick])
 
   async function handleSave() {
+    const epoch = profileEpochRef.current
+
     try {
       setSaving(true)
       const response = await saveCustomEndpoint(toPayload(form, discoveredModels))
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       setEndpoints(response.endpoints)
       const saved = response.endpoints.find(endpoint => endpoint.id === response.id)
 
@@ -141,18 +179,29 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
 
       triggerHaptic('success')
       onConfigSaved?.()
-      notify({ kind: 'success', message: 'Custom endpoint saved.' })
+      notify({ kind: 'success', message: ce.saved })
     } catch (err) {
-      notifyError(err, 'Save failed')
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, ce.saveFailed)
+      }
     } finally {
-      setSaving(false)
+      if (profileEpochRef.current === epoch) {
+        setSaving(false)
+      }
     }
   }
 
   async function handleValidate() {
+    const epoch = profileEpochRef.current
+
     try {
       setTesting(true)
       const response = await validateCustomEndpoint(toPayload(form))
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       setDiscoveredModels(response.models)
 
       if (response.ok) {
@@ -162,46 +211,71 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
 
         notify({
           kind: 'success',
-          message: response.models.length
-            ? `Endpoint is reachable. Found ${response.models.length} models.`
-            : 'Endpoint is reachable.'
+          message: response.models.length ? ce.reachableWithCount(response.models.length) : ce.reachable
         })
       } else {
         notify({
           kind: response.reachable ? 'warning' : 'error',
-          message: response.message || 'Endpoint validation failed.'
+          message: response.message || ce.validationFailedMessage
         })
       }
     } catch (err) {
-      notifyError(err, 'Validation failed')
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, ce.validationFailed)
+      }
     } finally {
-      setTesting(false)
+      if (profileEpochRef.current === epoch) {
+        setTesting(false)
+      }
     }
   }
 
   async function handleActivate(endpoint: CustomEndpoint) {
+    const epoch = profileEpochRef.current
+
     try {
       setActivating(endpoint.id)
       const response = await activateCustomEndpoint(endpoint.id)
-      await refresh()
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
+      await refresh(epoch)
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       onConfigSaved?.()
       onMainModelChanged?.(response.provider, response.model)
       triggerHaptic('success')
     } catch (err) {
-      notifyError(err, 'Activation failed')
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, ce.activationFailed)
+      }
     } finally {
-      setActivating(null)
+      if (profileEpochRef.current === epoch) {
+        setActivating(null)
+      }
     }
   }
 
   async function handleDelete(endpoint: CustomEndpoint) {
-    if (!window.confirm(`Delete ${endpoint.name}?`)) {
+    if (!window.confirm(ce.deleteConfirm(endpoint.name))) {
       return
     }
+
+    const epoch = profileEpochRef.current
 
     try {
       setDeleting(endpoint.id)
       const response = await deleteCustomEndpoint(endpoint.id)
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       setEndpoints(response.endpoints)
 
       if (form.id === endpoint.id) {
@@ -212,9 +286,13 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
       onConfigSaved?.()
       triggerHaptic('success')
     } catch (err) {
-      notifyError(err, 'Delete failed')
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, ce.deleteFailed)
+      }
     } finally {
-      setDeleting(null)
+      if (profileEpochRef.current === epoch) {
+        setDeleting(null)
+      }
     }
   }
 
@@ -229,7 +307,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
     <SettingsContent>
       <div className="space-y-6">
         <section>
-          <SectionHeading icon={Globe} meta={`${endpoints.length}`} title="Custom Endpoints" />
+          <SectionHeading icon={Globe} meta={`${endpoints.length}`} title={ce.title} />
           <div className="divide-y divide-border/40 rounded-md border border-border/50">
             {endpoints.length ? (
               endpoints.map(endpoint => (
@@ -247,7 +325,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                       {endpoint.is_current && (
                         <Pill tone="primary">
                           <Check className="size-3" />
-                          Active
+                          {ce.active}
                         </Pill>
                       )}
                       {endpoint.source === 'direct-config' && <Pill>config.yaml</Pill>}
@@ -257,7 +335,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                     </div>
                     <div className="mt-1 flex flex-wrap gap-2 text-xs text-muted-foreground">
                       <span>{endpoint.model}</span>
-                      {endpoint.has_api_key && <span>{endpoint.api_key_preview ?? 'API key set'}</span>}
+                      {endpoint.has_api_key && <span>{endpoint.api_key_preview ?? ce.apiKeySet}</span>}
                     </div>
                   </button>
                   <div className="flex items-center gap-2 sm:justify-end">
@@ -268,52 +346,54 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                       variant="outline"
                     >
                       {activating === endpoint.id ? <Loader2 className="animate-spin" /> : <Zap />}
-                      Use
+                      {ce.use}
                     </Button>
                     {endpoint.source !== 'direct-config' && (
-                      <Button
-                        className="hover:text-destructive"
-                        disabled={deleting === endpoint.id}
-                        onClick={() => void handleDelete(endpoint)}
-                        size="icon-sm"
-                        title="Delete endpoint"
-                        variant="ghost"
-                      >
-                        {deleting === endpoint.id ? <Loader2 className="animate-spin" /> : <Trash2 />}
-                      </Button>
+                      <Tip label={ce.deleteEndpoint}>
+                        <Button
+                          aria-label={ce.deleteEndpoint}
+                          className="hover:text-destructive"
+                          disabled={deleting === endpoint.id}
+                          onClick={() => void handleDelete(endpoint)}
+                          size="icon-sm"
+                          variant="ghost"
+                        >
+                          {deleting === endpoint.id ? <Loader2 className="animate-spin" /> : <Trash2 />}
+                        </Button>
+                      </Tip>
                     )}
                   </div>
                 </div>
               ))
             ) : (
-              <EmptyState description="Add an OpenAI-compatible endpoint below." title="No custom endpoints" />
+              <EmptyState description={ce.emptyDesc} title={ce.emptyTitle} />
             )}
           </div>
         </section>
 
         <section>
-          <SectionHeading icon={Plus} title={form.id ? 'Edit Endpoint' : 'Add Endpoint'} />
+          <SectionHeading icon={Plus} title={form.id ? ce.editTitle : ce.addTitle} />
           <div className="grid gap-3 rounded-md border border-border/50 p-3">
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="grid gap-1.5 text-xs text-muted-foreground">
-                Name
+                {ce.nameLabel}
                 <Input
                   onChange={event => setForm(current => ({ ...current, name: event.target.value }))}
-                  placeholder="Axet Proxy"
+                  placeholder={ce.namePlaceholder}
                   value={form.name}
                 />
               </label>
               <label className="grid gap-1.5 text-xs text-muted-foreground">
-                Provider ID
+                {ce.providerIdLabel}
                 <Input
                   onChange={event => setForm(current => ({ ...current, id: event.target.value }))}
-                  placeholder="axet-proxy"
+                  placeholder={ce.providerIdPlaceholder}
                   value={form.id}
                 />
               </label>
             </div>
             <label className="grid gap-1.5 text-xs text-muted-foreground">
-              Endpoint URL
+              {ce.endpointUrlLabel}
               <Input
                 onChange={event => setForm(current => ({ ...current, baseUrl: event.target.value }))}
                 placeholder="http://127.0.0.1:8081/v1"
@@ -322,7 +402,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
             </label>
             <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_12rem]">
               <label className="grid gap-1.5 text-xs text-muted-foreground">
-                Default Model
+                {ce.defaultModelLabel}
                 <Input
                   list="custom-endpoint-models"
                   onChange={event => setForm(current => ({ ...current, model: event.target.value }))}
@@ -336,20 +416,20 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                 </datalist>
               </label>
               <label className="grid gap-1.5 text-xs text-muted-foreground">
-                Context
+                {ce.contextLabel}
                 <Input
                   inputMode="numeric"
                   onChange={event => setForm(current => ({ ...current, contextLength: event.target.value }))}
-                  placeholder="Auto"
+                  placeholder={ce.contextPlaceholder}
                   value={form.contextLength}
                 />
               </label>
             </div>
             <label className="grid gap-1.5 text-xs text-muted-foreground">
-              API Key
+              {ce.apiKeyLabel}
               <Input
                 onChange={event => setForm(current => ({ ...current, apiKey: event.target.value }))}
-                placeholder={form.id ? 'Leave blank to keep current key' : 'Optional'}
+                placeholder={form.id ? ce.apiKeyKeepPlaceholder : ce.apiKeyOptionalPlaceholder}
                 type="password"
                 value={form.apiKey}
               />
@@ -360,14 +440,14 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                   checked={form.makeDefault}
                   onCheckedChange={checked => setForm(current => ({ ...current, makeDefault: checked === true }))}
                 />
-                Use for new chats
+                {ce.useForNewChats}
               </label>
               <label className="flex items-center gap-2">
                 <Checkbox
                   checked={form.discoverModels}
                   onCheckedChange={checked => setForm(current => ({ ...current, discoverModels: checked === true }))}
                 />
-                Discover models
+                {ce.discoverModels}
               </label>
             </div>
             <div className="flex flex-wrap gap-2">
@@ -377,11 +457,11 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                 variant="outline"
               >
                 {testing ? <Loader2 className="animate-spin" /> : <Zap />}
-                Test
+                {ce.test}
               </Button>
               <Button disabled={saving || !canSave} onClick={() => void handleSave()}>
                 {saving ? <Loader2 className="animate-spin" /> : <Save />}
-                Save
+                {ce.save}
               </Button>
               <Button
                 className={cn(!form.id && 'hidden')}
@@ -392,7 +472,7 @@ export function CustomEndpointsSettings({ onConfigSaved, onMainModelChanged }: C
                 type="button"
                 variant="ghost"
               >
-                New endpoint
+                {ce.newEndpoint}
               </Button>
             </div>
           </div>

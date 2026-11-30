@@ -43,6 +43,8 @@ const LIVE_SESSION_STATUS_BACKSTOP_INTERVAL_MS = 30_000
 // full list refresh is heavier than the active_list snapshot. Trailing-edge
 // scheduled, so the burst's last write always lands.
 const SESSIONS_LIST_TICK_GAP_MS = 10_000
+const LIVE_STATUS_TICK_GAP_MS = 10_000
+const VISIBILITY_RESTORE_MIN_GAP_MS = 15_000
 
 interface LiveSessionStatusItem {
   id?: string
@@ -203,26 +205,48 @@ interface BackgroundSyncParams {
  *  safety-net refreshes, not the live path, so they're the right thing to slow
  *  when the machine is spending its charge. Returns nothing — meant to live
  *  inside an effect. */
-function visiblePoll(intervalMs: number, tick: () => void): () => void {
-  const run = () => {
+function visiblePoll(
+  intervalMs: number,
+  tick: () => void,
+  minGapMs = VISIBILITY_RESTORE_MIN_GAP_MS
+): () => void {
+  let lastRunAt = Date.now()
+
+  const runInterval = () => {
     if (document.visibilityState === 'visible') {
+      lastRunAt = Date.now()
       tick()
     }
   }
 
-  let intervalId = window.setInterval(run, batteryPollInterval(intervalMs, $onBattery.get()))
+  const onVisibilityChange = () => {
+    if (document.visibilityState !== 'visible') {
+      return
+    }
+
+    const now = Date.now()
+
+    if (now - lastRunAt < minGapMs) {
+      return
+    }
+
+    lastRunAt = now
+    tick()
+  }
+
+  let intervalId = window.setInterval(runInterval, batteryPollInterval(intervalMs, $onBattery.get()))
 
   const unsubscribeBattery = $onBattery.listen(onBattery => {
     window.clearInterval(intervalId)
-    intervalId = window.setInterval(run, batteryPollInterval(intervalMs, onBattery))
+    intervalId = window.setInterval(runInterval, batteryPollInterval(intervalMs, onBattery))
   })
 
-  document.addEventListener('visibilitychange', run)
+  document.addEventListener('visibilitychange', onVisibilityChange)
 
   return () => {
     unsubscribeBattery()
     window.clearInterval(intervalId)
-    document.removeEventListener('visibilitychange', run)
+    document.removeEventListener('visibilitychange', onVisibilityChange)
   }
 }
 
@@ -247,7 +271,6 @@ export function useBackgroundSync({
   requestGateway
 }: BackgroundSyncParams): void {
   const changeEventsAvailable = useStore($changeEventsAvailable)
-  const cronChangeTick = useStore($cronChangeTick)
 
   useEffect(() => {
     if (gatewayState !== 'open') {
@@ -277,9 +300,9 @@ export function useBackgroundSync({
 
   // A reconnect loses renderer-only working/attention atoms while the backend
   // keeps the actual turns alive. Re-seed from the gateway's in-memory session
-  // registry immediately, then re-pull on every sessions.changed broadcast; a
-  // slow visible poll remains as the backstop for the degraded-socket edge the
-  // stream cannot replay (legacy cadence against older backends).
+  // registry immediately, then re-pull on sessions.changed (throttled to >=10s
+  // between ticks so 2s streaming DB writes don't hammer session.active_list);
+  // a slow visible poll remains as the backstop for degraded-socket edges.
   useEffect(() => {
     if (gatewayState !== 'open') {
       return
@@ -288,6 +311,8 @@ export function useBackgroundSync({
     let cancelled = false
     let inFlight = false
     let pending = false
+    let lastLiveStatusAt = 0
+    let tickTimer: null | number = null
 
     const refreshLiveStatuses = async () => {
       if (inFlight) {
@@ -312,6 +337,36 @@ export function useBackgroundSync({
         // still work as before; leave the current sidebar state untouched.
       } finally {
         inFlight = false
+        lastLiveStatusAt = Date.now()
+      }
+    }
+
+    const scheduleTickRefresh = () => {
+      if (inFlight) {
+        // Queue a single trailing drain on the already-running RPC without
+        // waiting for a new timer — preserves coalescing under slow RPCs.
+        void refreshLiveStatuses()
+
+        return
+      }
+
+      const since = Date.now() - lastLiveStatusAt
+
+      if (since >= LIVE_STATUS_TICK_GAP_MS) {
+        if (tickTimer !== null) {
+          window.clearTimeout(tickTimer)
+          tickTimer = null
+        }
+
+        void refreshLiveStatuses()
+      } else if (tickTimer === null) {
+        tickTimer = window.setTimeout(() => {
+          tickTimer = null
+
+          if (!cancelled) {
+            void refreshLiveStatuses()
+          }
+        }, LIVE_STATUS_TICK_GAP_MS - since)
       }
     }
 
@@ -320,13 +375,18 @@ export function useBackgroundSync({
       () => void refreshLiveStatuses()
     )
 
-    const unsubscribeTick = $sessionsChangeTick.listen(() => void refreshLiveStatuses())
+    const unsubscribeTick = $sessionsChangeTick.listen(scheduleTickRefresh)
 
     void refreshLiveStatuses()
 
     return () => {
       cancelled = true
       unsubscribeTick()
+
+      if (tickTimer !== null) {
+        window.clearTimeout(tickTimer)
+      }
+
       dispose()
     }
   }, [activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway])
@@ -347,7 +407,6 @@ export function useBackgroundSync({
     const run = () => {
       lastRunAt = Date.now()
       void refreshSessions()
-      void refreshMessagingSessions()
     }
 
     const unsubscribe = $sessionsChangeTick.listen(() => {
@@ -370,25 +429,28 @@ export function useBackgroundSync({
         window.clearTimeout(timer)
       }
     }
-  }, [changeEventsAvailable, gatewayState, refreshMessagingSessions, refreshSessions])
+  }, [changeEventsAvailable, gatewayState, refreshSessions])
 
   // Keep the cron-jobs section live without a user action (scheduler ticks in
-  // the background). cron.changed (jobs.json moved: CRUD or a scheduler tick's
-  // bookkeeping) drives the refresh; the visible poll is the backstop.
+  // the background). Subscribe to $cronChangeTick inside the effect so cron
+  // ticks never tear down and recreate the visiblePoll interval.
   useEffect(() => {
     if (gatewayState !== 'open') {
       return
     }
 
-    if (cronChangeTick > 0) {
-      void refreshCronJobs()
-    }
-
-    return visiblePoll(
+    const dispose = visiblePoll(
       changeEventsAvailable ? CRON_BACKSTOP_INTERVAL_MS : CRON_POLL_INTERVAL_MS,
       () => void refreshCronJobs()
     )
-  }, [changeEventsAvailable, cronChangeTick, gatewayState, refreshCronJobs])
+
+    const unsubscribeCron = $cronChangeTick.listen(() => void refreshCronJobs())
+
+    return () => {
+      unsubscribeCron()
+      dispose()
+    }
+  }, [changeEventsAvailable, gatewayState, refreshCronJobs])
 
   // Only the open messaging transcript needs its own cadence — local chats are
   // live over the websocket already. sessions.changed re-pulls it via an

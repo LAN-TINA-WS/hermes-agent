@@ -9,6 +9,7 @@ import assert from 'node:assert/strict'
 import { test, vi } from 'vitest'
 
 import {
+  clampBoundsToWorkArea,
   computeWindowOptions,
   debounce,
   DEFAULT_HEIGHT,
@@ -154,4 +155,33 @@ test('debounce.flush runs now and cancels the pending timer', () => {
   assert.equal(calls, 1)
 
   vi.useRealTimers()
+})
+
+test('onScreen rejects a window whose titlebar strip is off-top even when the body overlaps', () => {
+  // Window starts at y = -100 with height 800: body overlaps primary workArea,
+  // but the top 34px titlebar strip is completely above y = 0.
+  assert.equal(onScreen({ x: 100, y: -100, width: 1220, height: 800 }, PRIMARY), false)
+})
+
+test('computeWindowOptions clamps to the target secondary display rather than the largest display', () => {
+  const dual = [
+    { workArea: { x: 0, y: 0, width: 2560, height: 1400 } },
+    { workArea: { x: 2560, y: 0, width: 1280, height: 720 } }
+  ]
+  const saved = sanitizeWindowState({ x: 2600, y: 40, width: 1800, height: 1000 })
+  const opts = computeWindowOptions(saved, dual)
+
+  assert.equal(opts.width, 1280)
+  assert.equal(opts.height, 720)
+  assert.equal(opts.x, 2560)
+  assert.equal(opts.y, 0)
+})
+
+test('clampBoundsToWorkArea keeps shifted child windows inside the display work area', () => {
+  const clamped = clampBoundsToWorkArea(
+    { x: 1850, y: 980, width: 1200, height: 800 },
+    { x: 0, y: 0, width: 1920, height: 1040 }
+  )
+
+  assert.deepEqual(clamped, { x: 720, y: 240, width: 1200, height: 800 })
 })

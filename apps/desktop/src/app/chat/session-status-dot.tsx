@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 
 import { StatusPulse } from '@/components/ui/status-pulse'
+import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
@@ -34,7 +35,7 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
   // pulsing) reads as "your turn", distinct from the accent pulse of a turn.
   'needs-input': {
     ariaLabel: r => r.needsInput,
-    className: `${DOT_BASE} quest-glow bg-amber-500`,
+    className: `${DOT_BASE} quest-glow bg-(--ui-yellow)`,
     role: 'status',
     title: r => r.waitingForAnswer
   },
@@ -77,12 +78,13 @@ const DOT_VARIANTS: Record<SessionDotState, DotVariant> = {
   // opened it since. "Something new here, go look."
   unread: {
     ariaLabel: r => r.finishedUnread,
-    className: `${DOT_BASE} bg-emerald-500`,
+    className: `${DOT_BASE} bg-(--ui-green)`,
     role: 'status',
     title: r => r.finishedUnread
   },
   idle: {
-    className: 'size-1 rounded-full bg-(--ui-text-quaternary) opacity-80'
+    className:
+      'size-1.5 rounded-full bg-(--ui-text-quaternary) opacity-0 transition-opacity group-hover/row:opacity-45'
   }
 }
 
@@ -119,9 +121,10 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
   const r = t.sidebar.row
 
   // Subscribe to the shared color map for reactivity; sessionColorFor falls
-  // back to the resolver for a session outside the recents page.
-  useStore($sessionColorById)
-  const color = sessionColorFor(session) ?? null
+  // back to the resolver for a session outside the recents page, and direct
+  // lookup by storedSessionId lets lightweight surfaces skip passing SessionInfo.
+  const colorById = useStore($sessionColorById)
+  const color = sessionColorFor(session) ?? colorById[storedSessionId] ?? null
 
   // Per-session membership as booleans via useStoreSelector: these arrays tick
   // on every stream delta (any session working/stalled/etc changes the array
@@ -135,6 +138,20 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
 
   const dotState = sessionDotState({ hasBackground, isStalled, isUnread, isWorking, needsInput })
   const variant = DOT_VARIANTS[dotState]
+  const dotTip = variant.title?.(r)
+
+  const dot = (
+    <span aria-label={variant.ariaLabel?.(r)} className={variant.className} role={variant.role}>
+      {variant.pulse ? (
+        <StatusPulse
+          aria-hidden="true"
+          className={variant.pulse.className}
+          kind="ping"
+          opacity={variant.pulse.opacity}
+        />
+      ) : null}
+    </span>
+  )
 
   return (
     <span className={cn('flex items-center gap-0.5', className)}>
@@ -144,23 +161,11 @@ export function SessionStatusDot({ storedSessionId, session, branchStem, classNa
         </span>
       ) : null}
       {dotState === 'idle' && color ? (
-        <span aria-hidden="true" className="size-1 rounded-full" style={{ backgroundColor: color }} />
+        <span aria-hidden="true" className="size-1.5 rounded-full" style={{ backgroundColor: color }} />
+      ) : dotTip ? (
+        <Tip label={dotTip}>{dot}</Tip>
       ) : (
-        <span
-          aria-label={variant.ariaLabel?.(r)}
-          className={variant.className}
-          role={variant.role}
-          title={variant.title?.(r)}
-        >
-          {variant.pulse ? (
-            <StatusPulse
-              aria-hidden="true"
-              className={variant.pulse.className}
-              kind="ping"
-              opacity={variant.pulse.opacity}
-            />
-          ) : null}
-        </span>
+        dot
       )}
     </span>
   )

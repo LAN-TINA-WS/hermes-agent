@@ -1473,7 +1473,7 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
     state = {"owner": None, "callback": None, "paused": False}
     voice_callbacks = {}
 
-    def start_listening(callback, *, owner, config, external_audio=False):
+    def start_listening(callback, *, owner, config, external_audio=False, restart=False):
         if state["owner"] is not None and state["owner"] is not owner:
             raise wake_word.WakeWordInUse
         state.update(
@@ -1552,24 +1552,31 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
         ),
     )
     server._wake_owner_transport = None
+    def _call(req, transport):
+        token = server.bind_transport(transport)
+        try:
+            return server.handle_request(req)
+        finally:
+            server.reset_transport(token)
+
     server._wake_owner_surface = ""
     try:
-        started = server.dispatch({
+        started = _call({
             "id": "wake-1",
             "method": "wake.start",
             "params": {"surface": "gui", "session_id": "first-session"},
         }, transport=first)
-        denied = server.dispatch({
+        denied = _call({
             "id": "wake-2",
             "method": "wake.start",
             "params": {"surface": "tui", "session_id": "second-session"},
         }, transport=second)
-        denied_stop = server.dispatch({
+        denied_stop = _call({
             "id": "wake-stop-2",
             "method": "wake.stop",
             "params": {},
         }, transport=second)
-        denied_voice_stop = server.dispatch({
+        denied_voice_stop = _call({
             "id": "voice-stop-2",
             "method": "voice.record",
             "params": {"action": "stop"},
@@ -1600,7 +1607,7 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
         )]
         assert state["paused"] is True
 
-        voice_started = server.dispatch({
+        voice_started = _call({
             "id": "voice-start-1",
             "method": "voice.record",
             "params": {"action": "start", "session_id": "first-session"},
@@ -1609,7 +1616,7 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
         voice_callbacks["on_status"]("idle")
         assert state["paused"] is False
 
-        stopped = server.dispatch({
+        stopped = _call({
             "id": "wake-stop-1",
             "method": "wake.stop",
             "params": {},
@@ -1620,7 +1627,7 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
             "disabled_persisted": False,
         }
 
-        reclaimed = server.dispatch({
+        reclaimed = _call({
             "id": "wake-reclaim-2",
             "method": "wake.start",
             "params": {"surface": "tui", "session_id": "second-session"},
@@ -1636,7 +1643,7 @@ def test_wake_owner_is_sticky_and_routes_detection_to_first_transport(monkeypatc
             second,
         )
 
-        stopped_again = server.dispatch({
+        stopped_again = _call({
             "id": "wake-stop-2-after-reclaim",
             "method": "wake.stop",
             "params": {},
@@ -1675,7 +1682,7 @@ def test_wake_toggle_persists_enabled_flag_only_on_explicit_gesture(monkeypatch)
     listener = {"owner": None}
     monkeypatch.setattr(
         wake_word, "start_listening",
-        lambda callback, *, owner, config, external_audio=False: listener.update(
+        lambda callback, *, owner, config, external_audio=False, restart=False: listener.update(
             owner=owner, external_audio=bool(external_audio)
         ),
     )
@@ -1688,43 +1695,50 @@ def test_wake_toggle_persists_enabled_flag_only_on_explicit_gesture(monkeypatch)
     transport = types.SimpleNamespace(_closed=False)
     server._wake_owner_transport = None
     server._wake_owner_surface = ""
+    def _call(req):
+        token = server.bind_transport(transport)
+        try:
+            return server.handle_request(req)
+        finally:
+            server.reset_transport(token)
+
     try:
         # Passive auto-arm (no persist): refused, config untouched.
-        passive = server.dispatch({
+        passive = _call({
             "id": "wake-passive",
             "method": "wake.start",
             "params": {"surface": "gui"},
-        }, transport=transport)
+        })
         assert passive["result"] == {"started": False, "reason": "disabled"}
         assert persisted == []
 
         # Explicit gesture: enables in config AND arms.
-        clicked = server.dispatch({
+        clicked = _call({
             "id": "wake-click",
             "method": "wake.start",
             "params": {"surface": "gui", "persist": True},
-        }, transport=transport)
+        })
         assert clicked["result"]["started"] is True
         assert clicked["result"]["enabled_persisted"] is True
         assert persisted == [True]
 
         # Explicit stop: disables in config.
-        stopped = server.dispatch({
+        stopped = _call({
             "id": "wake-click-off",
             "method": "wake.stop",
             "params": {"persist": True},
-        }, transport=transport)
+        })
         assert stopped["result"]["stopped"] is True
         assert stopped["result"]["disabled_persisted"] is True
         assert persisted == [True, False]
 
         # persist does NOT override an explicit surface scoping.
         config.update(enabled=True, surface="tui")
-        scoped = server.dispatch({
+        scoped = _call({
             "id": "wake-scoped",
             "method": "wake.start",
             "params": {"surface": "gui", "persist": True},
-        }, transport=transport)
+        })
         assert scoped["result"] == {"started": False, "reason": "disabled_for_surface"}
         assert persisted == [True, False]
     finally:
@@ -2150,7 +2164,7 @@ def test_history_to_messages_preserves_tool_calls_for_resume_display():
 
     assert server._history_to_messages(history) == [
         {"role": "user", "text": "first prompt"},
-        {"context": "resume", "name": "search_files", "role": "tool"},
+        {"context": "resume", "name": "search_files", "role": "tool", "tool_call_id": "call_1"},
         {"role": "assistant", "text": "first answer"},
         {"role": "user", "text": "second prompt"},
     ]
@@ -2930,7 +2944,7 @@ def test_session_resume_profile_uses_profile_db_cwd(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_clear_session_context", lambda tokens: None)
     monkeypatch.setattr(server, "_make_agent", fake_make_agent)
     monkeypatch.setattr(server, "_SlashWorker", FakeWorker)
-    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
+    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid, **_kwargs: None)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         server,
@@ -3996,7 +4010,7 @@ def test_init_session_fires_reset_hook(monkeypatch):
             return None
 
     monkeypatch.setattr(server, "_SlashWorker", _FakeWorker)
-    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
+    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid, **_kwargs: None)
     monkeypatch.setattr(server, "_emit", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         server,
@@ -4640,6 +4654,8 @@ def test_notification_poller_drops_orphaned_events(monkeypatch, routing):
         assert delivered == []
     finally:
         server._sessions.pop("sid_a", None)
+        with server._PARKED_NOTIFICATIONS_LOCK:
+            server._PARKED_NOTIFICATIONS.clear()
         while not process_registry.completion_queue.empty():
             process_registry.completion_queue.get_nowait()
 
@@ -4709,6 +4725,8 @@ def test_notification_poller_delivers_owned_events(
         assert "proc_mine" in delivered[0]
     finally:
         server._sessions.pop("sid_a", None)
+        with server._PARKED_NOTIFICATIONS_LOCK:
+            server._PARKED_NOTIFICATIONS.clear()
         while not process_registry.completion_queue.empty():
             process_registry.completion_queue.get_nowait()
 
@@ -6189,6 +6207,7 @@ def test_setup_runtime_check_rejects_empty_runtime_key(monkeypatch):
         "model": None,
         "source": "env/config",
         "error": "No usable credentials found for openrouter.",
+        "provider_configured": True,
     }
 
 
@@ -10823,7 +10842,7 @@ def test_session_create_continues_when_state_db_is_unavailable(monkeypatch):
     monkeypatch.setattr(server, "_get_db", lambda: None)
     monkeypatch.setattr(server, "_session_info", lambda _a, *a2: {"model": "x"})
     monkeypatch.setattr(server, "_probe_credentials", lambda _a: None)
-    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid: None)
+    monkeypatch.setattr(server, "_wire_callbacks", lambda _sid, **_kwargs: None)
     monkeypatch.setattr(server, "_emit", lambda *a, **kw: emits.append(a))
 
     import tools.approval as _approval
@@ -12293,7 +12312,7 @@ def test_session_activate_returns_inflight_stream_before_completion(monkeypatch)
     monkeypatch.setattr(server, "make_stream_renderer", lambda cols: None)
     monkeypatch.setattr(server, "render_message", lambda raw, cols: None)
     monkeypatch.setattr(server, "_get_db", lambda: None)
-    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+    monkeypatch.setattr(server, "_session_info", lambda agent, *_args: {"model": agent.model})
 
     def _emit(event, sid, payload=None):
         if event == "message.complete":
@@ -12356,7 +12375,7 @@ def test_session_activate_returns_prompt_queued_during_busy_turn(monkeypatch):
     that copy without leaking the transport object.
     """
     monkeypatch.setattr(server, "_load_busy_input_mode", lambda: "queue")
-    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+    monkeypatch.setattr(server, "_session_info", lambda agent, *_args: {"model": agent.model})
     agent = types.SimpleNamespace(model="model-live")
     session = _session(
         agent=agent,
@@ -12389,7 +12408,7 @@ def test_session_activate_returns_prompt_queued_during_busy_turn(monkeypatch):
 
 
 def test_session_activate_switches_live_session_without_closing_siblings(monkeypatch):
-    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+    monkeypatch.setattr(server, "_session_info", lambda agent, *_args: {"model": agent.model})
     server._sessions["sid-a"] = _session(
         agent=types.SimpleNamespace(model="model-a"),
         history=[{"role": "user", "content": "old"}],
@@ -12426,7 +12445,7 @@ def test_session_activate_switches_live_session_without_closing_siblings(monkeyp
 
 
 def test_session_activate_can_omit_duplicate_desktop_transcript(monkeypatch):
-    monkeypatch.setattr(server, "_session_info", lambda agent: {"model": agent.model})
+    monkeypatch.setattr(server, "_session_info", lambda agent, *_args: {"model": agent.model})
     server._sessions["sid-large"] = _session(
         agent=types.SimpleNamespace(model="model-large"),
         history=[
@@ -14429,7 +14448,10 @@ def test_close_sessions_for_transport_closes_flagged_repoints_rest(monkeypatch):
     seen = []
     monkeypatch.setattr(
         server, "_close_session_by_id",
-        lambda sid, *, end_reason: bool(seen.append((sid, end_reason))) or True,
+        lambda sid, *, end_reason, predicate=None: (
+            (predicate is None or predicate(server._sessions.get(sid) or {}))
+            and (bool(seen.append((sid, end_reason))) or True)
+        ),
     )
     # Detached session "b" would schedule a real grace-reap threading.Timer that
     # outlives the test; grace=0 short-circuits it so no thread lingers.

@@ -152,6 +152,8 @@ export interface Translations {
       signInWithProvider: (provider: string) => string
       identityProvider: string
     }
+    phases: Record<string, string>
+    gatewayUnavailable: string
   }
 
   notifications: {
@@ -304,6 +306,12 @@ export interface Translations {
       notifications: string
       plugins: string
     }
+    navGroups: {
+      general: string
+      intelligence: string
+      connections: string
+      system: string
+    }
     plugins: {
       title: string
       blurb: string
@@ -421,6 +429,366 @@ export interface Translations {
     }
     fieldLabels: Record<string, string>
     fieldDescriptions: Record<string, string>
+    fieldOptionLabels: Record<string, Record<string, string>>
+    providerDescriptions: Record<string, string>
+    providerGroupNames: Record<string, string>
+    soundNames: Record<string, string>
+    appearanceExtras: {
+      fromMarketplace: string
+      chatWidthTitle: string
+      chatWidthDesc: string
+      chatWidthAria: string
+      chatWidthPresets: Record<'1136' | '720' | '832' | '976' | 'full', string>
+      fontSizeTitle: string
+      fontSizeDesc: string
+      fontSizeAria: string
+      reset: string
+      titlebarAlignTitle: string
+      titlebarAlignDesc: string
+      titlebarAlignOptions: Record<'center' | 'left' | 'right', string>
+      searchThemesPlaceholder: string
+      noMatchingThemes: (query: string) => string
+      active: string
+      themeDescriptions: Record<string, string>
+    }
+    computerUse: {
+      platformNotes: Record<string, string>
+      granted: string
+      notGranted: string
+      unknown: string
+      readStatusFailed: string
+      spawnFailed: string
+      requestPermissionsFailed: string
+      approveTitle: string
+      approveMessage: string
+      checkingStatus: string
+      platformUnsupported: (platform: string) => string
+      installDriverHint: string
+      grantPermissionsHint: string
+      macIdentityNote: string
+      recheck: string
+      accessibilityLabel: string
+      accessibilityHint: string
+      screenRecordingLabel: string
+      screenRecordingHint: string
+      driverHealth: string
+      ready: string
+      notReady: string
+      readyHint: string
+      waitingApproval: string
+      grantPermissions: string
+    }
+    uninstall: {
+      dangerZone: string
+      checkingInstalled: string
+      confirmTitle: string
+      confirmConsequence: (consequence: string) => string
+      appPathPrefix: string
+      uninstalling: string
+      confirmButton: string
+      cancel: string
+      title: string
+      description: string
+      couldNotStart: string
+      modes: Record<'full' | 'gui' | 'lite', { title: string; description: string; consequence: string }>
+    }
+    customEndpoints: {
+      title: string
+      loadFailed: string
+      saved: string
+      saveFailed: string
+      reachableWithCount: (count: number) => string
+      reachable: string
+      validationFailedMessage: string
+      validationFailed: string
+      activationFailed: string
+      deleteConfirm: (name: string) => string
+      deleteFailed: string
+      active: string
+      apiKeySet: string
+      use: string
+      deleteEndpoint: string
+      emptyTitle: string
+      emptyDesc: string
+      editTitle: string
+      addTitle: string
+      nameLabel: string
+      namePlaceholder: string
+      providerIdLabel: string
+      providerIdPlaceholder: string
+      endpointUrlLabel: string
+      defaultModelLabel: string
+      contextLabel: string
+      contextPlaceholder: string
+      apiKeyLabel: string
+      apiKeyKeepPlaceholder: string
+      apiKeyOptionalPlaceholder: string
+      useForNewChats: string
+      discoverModels: string
+      test: string
+      save: string
+      newEndpoint: string
+    }
+    memoryConfig: {
+      loadFailed: string
+      loadFailedWithError: (err: string) => string
+      saveFieldFailed: (label: string) => string
+      retry: string
+      loading: string
+      providerSettingsTitle: (label: string) => string
+      fieldSet: (label: string) => string
+      fieldNotSet: (label: string) => string
+      fullConfig: string
+      otherGroup: string
+      savedTitle: (label: string) => string
+      savedMessage: string
+      saveFailed: (label: string) => string
+      fullConfigTitle: (label: string) => string
+      fullConfigDesc: (label: string, profile: string) => string
+      configReference: (label: string) => string
+      cancel: string
+      saveChanges: string
+      startConnectFailed: string
+      startConnectFailedTitle: string
+      connectTimedOut: string
+      connectFailed: string
+      connectViaOAuth: string
+      reconnect: string
+      connect: string
+      apiKeySet: string
+      oauthSet: string
+      waitingBrowserConsent: string
+      aboutFieldAria: (label: string) => string
+      secretKeepPlaceholder: string
+      secretSetBadge: string
+      groups: Record<string, string>
+      fields: Record<
+        string,
+        {
+          label?: string
+          description?: string
+          info?: string
+          placeholder?: string
+          options?: Record<string, { label: string; description?: string }>
+        }
+      >
+    }
+    billing: {
+      pageTitle: string
+      sections: {
+        plan: string
+        paymentAndCredits: string
+        usage: string
+        invoices: string
+      }
+      summary: {
+        balance: string
+        plan: string
+        autoRefill: string
+        enabled: string
+        off: string
+      }
+      loggedOut: {
+        title: string
+        description: string
+        openPortal: string
+      }
+      noCard: {
+        title: string
+        description: string
+        addCard: string
+      }
+      plan: {
+        free: string
+        perMonth: string
+        creditsPerMonth: (credits: string) => string
+        unavailableCaption: string
+        changesTo: (tier: string, when: string) => string
+        cancelsOn: (when: string) => string
+        renewsOn: (when: string) => string
+        noActiveSubscription: string
+        changePlan: string
+        viewPlans: string
+        adjustPlan: string
+        choose: string
+        undo: string
+        undoing: string
+      }
+      payment: {
+        addPaymentMethod: string
+        paymentMethod: string
+        update: string
+        description: string
+      }
+      buy: {
+        title: string
+        description: string
+        button: string
+        customAmountAria: string
+        processingSettlement: string
+        addedRefreshing: (amount: string) => string
+      }
+      autoRefill: {
+        title: string
+        description: string
+        manage: string
+        manageFromPortal: string
+        turnOnFromPortal: string
+        off: string
+        enabled: string
+        differentCard: string
+        reconcile: string
+        chargesOtherCard: (cardLabel: string) => string
+        chargesAutomatically: (reloadTo: string, threshold: string) => string
+        updated: string
+        turnedOff: string
+        thresholdLabel: string
+        thresholdAria: string
+        reloadToLabel: string
+        reloadToAria: string
+        turnOffConfirm: string
+        turnOff: string
+        disable: string
+        cancel: string
+        save: string
+        saving: string
+      }
+      usage: {
+        subscriptionRemainingOver: (zero: string, monthly: string, over: string) => string
+        subscriptionRemaining: (remaining: string, monthly: string) => string
+        subscriptionCreditsRemaining: string
+        resetsOn: (when: string) => string
+        subscriptionCredits: string
+        doesNotExpire: string
+        topUpCredits: string
+        spentOfLimit: (spent: string, limit: string) => string
+        monthlySpendCapUsed: string
+        defaultCeiling: string
+        monthlyRemoteSpending: string
+        monthlySpendCap: string
+        progressAria: (label: string) => string
+      }
+      cardProvenance: {
+        autoRefillCard: string
+        customerDefault: string
+        subscriptionCard: string
+      }
+      actions: {
+        openPortal: string
+        openPortalExternal: string
+        retry: string
+        dismiss: string
+      }
+      plansView: {
+        backAria: string
+        title: string
+        empty: string
+        checkingChange: string
+        cannotMakeChangeHere: string
+        alreadyOnPlan: (tier: string) => string
+        changePreview: (tier: string, effectiveAt: string) => string
+        monthlyCreditsChange: (delta: string) => string
+        cannotScheduleHere: string
+        tryAgain: string
+        scheduling: string
+        confirmDowngrade: string
+        cancel: string
+        currentPlan: string
+        scheduled: string
+        downgrade: string
+      }
+      poller: {
+        amountAdded: (amount: string) => string
+        creditsAdded: string
+        chargeFailed: string
+        outcomeUnconfirmedTitle: string
+        outcomeUnconfirmedBody: (message: string) => string
+        couldNotCheckTitle: string
+        couldNotCheckBody: string
+        untrackedTitle: string
+        untrackedBody: string
+        stillProcessingTitle: string
+        stillProcessingBody: string
+        bankVerificationRequired: string
+        cardExpired: string
+        cardDeclined: string
+        didNotGoThrough: (reason: string) => string
+      }
+      feedback: {
+        openVerificationPage: string
+        waitingVerificationLink: string
+        verifyToContinue: string
+      }
+      amounts: {
+        threshold: string
+        reloadTo: string
+        reloadMustExceedThreshold: string
+        maxTwoDecimals: (label: string) => string
+        mustExceedZero: (label: string) => string
+        minimumIs: (label: string, min: string) => string
+        maximumIs: (label: string, max: string) => string
+      }
+      stepUp: {
+        notApprovedTitle: string
+        notApprovedBody: string
+        completeTitle: string
+        completeBody: string
+      }
+      errors: {
+        tryAgainInMins: (mins: number) => string
+        tooManyChargesTitle: string
+        tooManyChargesBody: (suffix: string) => string
+        stripeTroubleTitle: string
+        stripeTroubleBody: (suffix: string) => string
+        cardConfirmationTitle: string
+        cardConfirmationBody: string
+        remoteSpendingApprovalTitle: string
+        remoteSpendingApprovalBody: string
+        adminStoppedRemote: string
+        youStoppedRemote: string
+        remoteStoppedTitle: string
+        remoteStoppedBody: (who: string) => string
+        sessionLoggedOutTitle: string
+        sessionLoggedOutBody: string
+        remoteSpendingOffTitle: string
+        remoteSpendingOffBody: string
+        adminRoleRequiredTitle: string
+        adminRoleRequiredBody: string
+        freshTopUpTitle: string
+        freshTopUpBody: string
+        noSavedCardTitle: string
+        noSavedCardBody: string
+        orgAccessDeniedTitle: string
+        orgAccessDeniedBody: string
+        spendCapReachedTitle: string
+        spendCapReachedWithHeadroom: (remaining: string) => string
+        spendCapReachedBody: string
+        dailyPlanLimitTitle: string
+        dailyPlanLimitBody: string
+        endpointUnavailableTitle: string
+        endpointUnavailableBody: string
+        timedOutTitle: string
+        timedOutBody: string
+        connectionFailedTitle: string
+        connectionFailedBody: string
+        requestFailedTitle: string
+        requestFailedBody: string
+      }
+    }
+    misc: {
+      pluginsUnavailable: string
+      resolvePluginsFolderFailed: string
+      openPluginsFolderFailed: string
+      unknownError: string
+      showOptionsAria: string
+      searchDefaultPlaceholder: string
+      searchEmptyDefault: string
+      unknownValue: string
+      unexpectedFlow: (flow: string) => string
+      signInStatus: (status: string) => string
+      getUserMediaUnavailable: string
+      spawnFailed: string
+    }
     about: {
       heading: string
       version: (value: string) => string
@@ -479,6 +847,62 @@ export interface Translations {
       active: string
       takenBy: string
       invalidShortcut: string
+    }
+    voiceStudio: {
+      micSectionTitle: string
+      refreshDevices: string
+      browserMicTitle: string
+      browserMicDesc: string
+      systemDefaultMic: string
+      grantMicLabel: string
+      testMic: string
+      stopTestMic: string
+      micTestFailed: string
+      wakeMicTitle: string
+      wakeMicDesc: string
+      wakeMicAuto: string
+      wakeMicRecommended16k: string
+      wakeMicDefaultTag: string
+      wakeMicVirtualWarning: (deviceName: string) => string
+      wakeMicFallbackPlaceholder: string
+      wakeMicCurrentLabel: (label: string) => string
+      wakeSectionTitle: string
+      statusListening: string
+      statusSilent: string
+      statusOff: string
+      statusPending: string
+      applyRestart: string
+      restarting: string
+      enableWakeTitle: string
+      enableWakeDesc: string
+      providerTitle: string
+      providerDesc: string
+      providerOpenWakeWord: string
+      providerSherpa: string
+      providerPorcupine: string
+      owwModelTitle: string
+      owwModelDesc: string
+      owwModelCustomOption: string
+      owwCustomPathPlaceholder: string
+      phraseTitle: string
+      phraseDescSherpa: string
+      phraseDescLabel: string
+      phrasePlaceholder: string
+      sherpaLangTitle: string
+      sherpaLangDesc: string
+      sherpaLangAuto: string
+      sherpaLangZh: string
+      sherpaLangEn: string
+      porcupineKeywordTitle: string
+      porcupineKeywordDesc: string
+      porcupineModelPathTitle: string
+      porcupineModelPathDesc: string
+      sensitivityTitle: string
+      sensitivityDesc: string
+      sensitivityLoose: string
+      sensitivityStrict: string
+      startNewSessionTitle: string
+      startNewSessionDesc: string
     }
     credentials: {
       pasteKey: string
@@ -718,6 +1142,29 @@ export interface Translations {
       fallbackEmpty: string
       notInCatalog: string
       tasks: Record<string, AuxTaskCopy>
+      staleAuxWarning: (count: number, names: string, providerLabel: string) => string
+      otherProviders: string
+      pasteKeyPlaceholder: (keyEnv: string) => string
+      activate: string
+      activating: string
+      setUpProvider: (name: string) => string
+      needsApiKeyHint: (name: string) => string
+      browserSignInHint: (name: string) => string
+      fallbackProviderName: string
+      moa: {
+        title: string
+        description: string
+        presetPlaceholder: string
+        enabled: string
+        setDefault: string
+        newPresetPlaceholder: string
+        addPreset: string
+        defaultLabel: string
+        referenceTitle: (index: number) => string
+        toggleReferenceAria: (enabled: boolean, index: number) => string
+        addReferenceModel: string
+        aggregator: string
+      }
     }
     providers: {
       connectAccount: string
@@ -905,6 +1352,8 @@ export interface Translations {
     archive: string
     skillArchivedTitle: string
     skillArchivedMessage: string
+    showFullDocument: (sizeLabel: string) => string
+    collapseDocument: string
     hub: {
       searchPlaceholder: string
       search: string
@@ -948,6 +1397,23 @@ export interface Translations {
       scanFailed: string
       searchFailed: string
     }
+    categories: Record<string, string>
+    detailExtras: {
+      toolsCount: (count: number) => string
+      usedTimes: (formatted: string) => string
+      enabled: string
+      disabled: string
+      clickToCopyPath: string
+      copied: string
+      copyPath: string
+      instructionsHeading: string
+      noInstructions: string
+      mcpLogTabs: Record<'agent' | 'stdio', string>
+      mcpApiKey: string
+      mcpOAuth: string
+      mcpInvalidObject: string
+      mcpWrapServer: string
+    }
   }
 
   starmap: {
@@ -976,6 +1442,31 @@ export interface Translations {
     importSuccess: (nodes: number) => string
     importedBadge: string
     resetToMine: string
+    skill: string
+    memoryNoun: string
+    editItem: (noun: string) => string
+    archiveSkill: string
+    deleteMemory: string
+    editDialogTitle: (label: string) => string
+    deleteDialogTitle: (label: string) => string
+    deleteMemoryDesc: string
+    deleteConfirm: string
+    cancel: string
+    save: string
+    saving: string
+    invalidMapCode: string
+    mapCodeNoun: string
+    legendSkill: string
+    legendMemory: string
+    legendCaption: string
+    unknownDate: string
+    badgeProfileMemory: string
+    badgeMemory: string
+    badgeLearned: string
+    badgePinned: string
+    timelinePauseAria: string
+    timelinePlayAria: string
+    timelineScrubberAria: string
   }
   agents: {
     close: string
@@ -1128,14 +1619,22 @@ export interface Translations {
     statSessions: string
     statApiCalls: string
     statTokens: string
+    statCached: string
+    cacheHitRate: (percent: string) => string
+    uncachedInputHint: (count: string) => string
     statCost: string
     actualCost: (cost: string) => string
     loadingUsage: string
+    refreshingUsage: string
     noUsage: (period: number) => string
     retry: string
     dailyTokens: string
     input: string
+    uncachedInput: string
+    cachedTokens: string
     output: string
+    totalTokensLabel: string
+    cachedShare: (percent: string) => string
     noDailyActivity: string
     topModels: string
     noModelUsage: string
@@ -1189,6 +1688,8 @@ export interface Translations {
       running: string
       viewLog: string
     }
+    logFiles: Record<'agent' | 'desktop' | 'errors' | 'gateway', string>
+    logLevels: Record<'ALL' | 'ERROR' | 'INFO' | 'WARNING', string>
   }
 
   messaging: {
@@ -1248,6 +1749,8 @@ export interface Translations {
     waitingSince: (minutes: number) => string
     fieldCopy: Record<string, { label?: string; help?: string; placeholder?: string }>
     platformIntro: Record<string, string>
+    platformDescriptions: Record<string, string>
+    platformNames: Record<string, string>
   }
 
   webhooks: {
@@ -1712,6 +2215,12 @@ export interface Translations {
     wakeWordListening: (phrase: string) => string
     wakeWordOff: (phrase: string) => string
     wakeWordPausedVoice: (phrase: string) => string
+    wakeWordReasonDisabled: string
+    wakeWordReasonDisabledForSurface: string
+    wakeWordReasonOwned: string
+    wakeWordReasonUnavailable: string
+    wakeWordArming: string
+    wakeWordClientMicFailed: string
     lookupLoading: string
     lookupNoMatches: string
     lookupTry: string
@@ -2145,6 +2654,9 @@ export interface Translations {
         loading: string
         pendingTurn: string
         percentFull: (percent: number) => string
+        sessionCacheHit: string
+        sessionTokenBreakdown: (uncached: string, output: string) => string
+        sessionTokens: string
         title: string
         tokenSummary: (used: string, max: string) => string
         vertexRegion: string
@@ -2512,6 +3024,16 @@ export interface Translations {
     openImage: string
     downloadImage: string
     savingImage: string
+    copyImage: string
+    imageCopied: string
+    copyImageFailed: string
+    copyImagePath: string
+    imagePathCopied: string
+    revealImageLocation: string
+    revealImageLocationFailed: string
+    enterFullscreen: string
+    exitFullscreen: string
+    resetZoom: string
     imagePreviewFailed: string
     imageAttach: string
     imageWriteFailed: string
@@ -2585,5 +3107,527 @@ export interface Translations {
     tool: {
       searchLabel: string
     }
+  }
+
+  quickEntry: {
+    placeholder: string
+    disconnectedPlaceholder: string
+    sendTo: string
+    currentChat: string
+    newSession: string
+    ariaLabel: string
+    targetSessionAria: string
+  }
+
+  pet: {
+    generateUnavailable: {
+      title: string
+      description: string
+      setupButton: string
+      grabKeyFrom: string
+    }
+    emptyHint: {
+      examples: readonly string[]
+      promptPrefix: (example: string) => string
+    }
+    referenceChip: {
+      fallbackName: string
+      removeAria: string
+    }
+    addReference: string
+    overlay: {
+      placeholder: string
+      openInHermes: string
+    }
+    eggHatch: {
+      progressAria: string
+      cancel: string
+    }
+    sprite: {
+      ariaWithName: (name: string) => string
+      ariaFallback: string
+    }
+    bubbles: {
+      run: readonly string[]
+      review: readonly string[]
+      failed: readonly string[]
+      waiting: readonly string[]
+    }
+    toasts: {
+      fallbackName: string
+      viewAction: string
+      noDraftsError: string
+      customPetFallback: string
+      draftsReadyTitle: string
+      draftsReadyMessage: string
+      generateFailedError: string
+      generateFailedTitle: string
+      generateFailedMessage: string
+      noHatchPreviewError: string
+      hatchedTitle: string
+      hatchedMessage: string
+      hatchFailedError: string
+      hatchFailedTitle: string
+      hatchFailedMessage: string
+      adoptFailedError: string
+      adoptFailedMessage: string
+      galleryUnreachable: string
+    }
+  }
+
+  chatExtras: {
+    newSession: string
+    untitledSession: string
+    addContext: string
+    preview: string
+    browser: string
+    artifacts: string
+    messaging: string
+    capabilities: string
+    kanbanGroup: string
+    noPageAt: (path: string) => string
+    splitDirections: Record<'down' | 'left' | 'right' | 'up', string>
+    reorderSessionAria: (title: string) => string
+    voiceStop: string
+    consoleLevels: Record<'error' | 'info' | 'log' | 'warn', string>
+    intro: {
+      fallbackPairs: readonly { headline: string; body: string }[]
+      personalityTemplates: readonly {
+        headline: (label: string) => string
+        body: (label: string) => string
+      }[]
+      quickStarters: readonly { label: string; prompt: string }[]
+    }
+    previewErrors: {
+      openTargetFailed: (target: string) => string
+      bridgeUnavailable: string
+      writeArtifactFailed: string
+      invalidPdfUrl: string
+      invalidPdfType: string
+      invalidPdfPayload: string
+      invalidPdfHeader: string
+      pdfRequiresObjectUrl: string
+      fetchImageFailed: (status: number) => string
+      imageClipboardUnavailable: string
+      clipboardUnavailable: string
+      jsonFormattingDisabled: string
+    }
+    generatedImageAlt: string
+    defaultImagePrompt: string
+    noActiveSessionRestore: string
+    restoreUnavailable: string
+    restoreFailed: string
+    rewindQueued: string
+    rewindMessageNotFound: string
+    rewindEmptyMessage: string
+    noActiveSessionRestart: string
+    restartNoTaskId: string
+    hermesReportedError: string
+    hermesErrorTitle: string
+    dangerousCommandFallback: string
+    delegatedTask: string
+    delegatedTaskIndexed: (index: number) => string
+    moaReferenceIndexed: (index: number, total: number, label: string) => string
+    moaReference: (label: string) => string
+    moaReferenceFallback: string
+    moaRefsProgressWithLabel: (done: number, total: number, label: string) => string
+    moaRefsProgress: (done: number, total: number) => string
+    moaAggregating: string
+    systemEvents: {
+      resumedInterruptedTurn: string
+      backgroundWorkFinished: string
+      backgroundAgentsFinished: (count: number) => string
+    }
+    mediaPrefixes: {
+      image: string
+      audio: string
+      video: string
+      file: string
+      preview: string
+    }
+    gatewayNoFileData: string
+    speechOmittedCode: string
+    speechLink: string
+    projectIdeaTemplates: Record<string, { label: string; idea: string }>
+  }
+
+  assistantExtras: {
+    status: {
+      summarizingThread: string
+      thinking: string
+    }
+    reactions: {
+      searchPlaceholder: string
+      loadingEmoji: string
+      noEmojiFound: string
+    }
+    userMessage: {
+      outputSummary: string
+    }
+    runSummary: {
+      categories: Record<
+        'command' | 'delegate' | 'edit' | 'explore' | 'tool',
+        { past: string; active: string; singular: string; plural: string }
+      >
+      listSeparator: string
+    }
+    tool: {
+      payload: string
+      argumentsLabel: string
+      resultLabel: string
+      searchResults: string
+      exitCode: (code: number) => string
+      stdout: string
+      stderr: string
+      toolCall: string
+      errorDetails: string
+      details: string
+      snapshotSummary: string
+      durationLine: (duration: string) => string
+      durationPrefix: string
+      truncatedNotice: (omitted: string) => string
+      returnedError: string
+      returnedSuccessFalse: string
+      returnedStatus: (status: string) => string
+      commandFailedExit: (code: number) => string
+      buttonsCount: (count: number) => string
+      linksCount: (count: number) => string
+      inputsCount: (count: number) => string
+      topControls: (stats: string, controls: string) => string
+      noCronJobs: string
+      cronJobCount: (count: number) => string
+      cronManageFallback: string
+      cronAction: (action: string) => string
+      noCronJobsScheduled: string
+      cronJobFallback: string
+      cronSchedule: string
+      cronRepeat: string
+      cronDelivery: string
+      cronNextRun: string
+      navigatedInBrowser: string
+      capturedSnapshot: string
+      clickedOnPage: string
+      clickedInternalRef: (ref: string) => string
+      clickedTarget: (target: string) => string
+      fieldLabel: (field: string) => string
+      valueLabel: (value: string) => string
+      filledPageInput: string
+      queryLabel: (query: string) => string
+      queriedWebSources: string
+      executedCommand: string
+      changedFile: string
+      fetchedWebpage: string
+      countNouns: Record<string, { singular: string; plural: string }>
+      summaryItemsCount: (n: number) => string
+      summaryFieldsCount: (n: number) => string
+      summaryMoreItems: (n: number) => string
+      summaryMoreFields: (n: number) => string
+      moreCommands: (first: string, extra: number) => string
+    }
+    markdown: {
+      fetchMediaFailed: (name: string) => string
+      openMediaFile: (kind: string) => string
+      mediaKinds: { audio: string; video: string }
+      openItem: (name: string) => string
+      loadingItem: (name: string) => string
+      imageFallback: string
+      loadImageFailed: (name: string) => string
+      openImage: string
+    }
+    embeds: {
+      alerts: Record<'caution' | 'important' | 'note' | 'tip' | 'warning', string>
+      loadEmbed: (label: string) => string
+      alwaysAllowEmbed: (label: string) => string
+      failedToLoad: (label: string) => string
+      holdToZoom: (modifier: string) => string
+      embedFrameTitle: (label: string) => string
+    }
+    uiFallbacks: {
+      actionsMenu: string
+      loading: string
+      moreActions: string
+      openFullView: string
+      clipboardApiUnavailable: string
+    }
+  }
+
+  composerExtras: {
+    atCompletions: Record<'file' | 'folder' | 'git' | 'image' | 'tool' | 'url', string>
+    dialogAddFiles: string
+    dialogAddFolders: string
+    attachFolderFailed: (path: string) => string
+    attachPathFailed: (path: string) => string
+    attachItemFailed: (name: string) => string
+    readItemFailed: (label: string) => string
+    fileFallback: string
+    imageFallback: string
+    uploadTooLarge: (label: string, maxMb?: number) => string
+    browseAllSessions: string
+    desktopSlashCommands: Record<string, string>
+    slashUnavailable: {
+      notInPalette: (cmd: string) => string
+      messagingOnly: (cmd: string) => string
+      sidebarManaged: (cmd: string) => string
+      terminalOnly: (cmd: string) => string
+      useModelPicker: (cmd: string) => string
+      useSessionPicker: (cmd: string) => string
+    }
+    skinCompletions: {
+      showThemes: string
+      cycleTheme: string
+      currentSuffix: string
+    }
+    modelStatusLabels: {
+      fast: string
+      thinking: string
+      preview: string
+      latest: string
+      noModel: string
+    }
+    reasoningEffortLabels: Record<'high' | 'low' | 'max' | 'medium' | 'minimal' | 'off' | 'ultra' | 'xhigh', string>
+  }
+
+  slashOutputs: {
+    systemDefault: string
+    wakeTitle: string
+    wakeState: (listening: boolean) => string
+    wakePhrase: (phrase: string) => string
+    wakeProvider: (provider: string) => string
+    wakeSurface: (surface: string) => string
+    wakeInput: (input: string) => string
+    wakeAudioSilent: string
+    wakeInputError: (err: string) => string
+    wakeHint: (hint: string) => string
+    unknownValue: string
+    autoValue: string
+    notAvailableDesktop: (name: string) => string
+    noOutputParen: string
+    skillMissingMessage: string
+    emptyMessage: string
+    busyQueued: string
+    busyInterruptFirst: string
+    commandNoOutput: (name: string) => string
+    warningPrefix: (warning: string, body: string) => string
+    invalidDispatchResponse: string
+    commandFailed: (name: string, err: string) => string
+    errorPrefix: (msg: string) => string
+    compressingFor: (topic: string) => string
+    compressingContext: string
+    compressedMessages: (count: number) => string
+    nothingToCompress: string
+    wakeUsage: string
+    wakeStartFailed: (err: string) => string
+    sessionTitleSet: (title: string, queued: boolean) => string
+    sessionTitleCleared: string
+    petScaleUsage: string
+    browserLocalOnly: string
+    browserUsage: string
+    browserChecking: (url: string) => string
+    browserConnected: (url: string) => string
+    browserUrlUnavailable: string
+    browserNotConnected: string
+    browserDisconnected: string
+    browserConnectedTitle: string
+    browserEndpointLine: (url: string) => string
+    browserNextCallHint: string
+    noDesktopCommands: string
+    steeredQueued: (text: string) => string
+    steeredNext: string
+    steerRejected: string
+    stoppedProcesses: (count: number) => string
+    noBackgroundProcesses: string
+    savedTranscript: (file: string) => string
+    usageSummary: (calls: string, input: string, output: string, total: string) => string
+    noBackgroundTasks: string
+  }
+
+  rightSidebarExtras: {
+    noBridge: string
+    loadingTree: string
+    unableToRead: (err: string) => string
+    readErrorFallback: string
+    terminalSelection: (shellName: string, lines: number) => string
+    terminalDefaultTitle: string
+    agentTerminalTitle: string
+    shellFallback: string
+    selectionFallback: string
+    terminalStartFailed: (err: string) => string
+    desktopFsBridgeUnavailable: string
+    saveNotAvailable: string
+    renameNotAvailable: string
+    deleteNotAvailable: string
+    localPreview: {
+      browserBridgeUnavailable: string
+      remoteHtmlLoadFailed: string
+      bufferBridgeUnavailable: string
+      stageRemoteHtmlFailed: string
+    }
+  }
+
+  shellExtras: {
+    cacheReadSuffix: (formatted: string) => string
+    cacheHitBadge: (percent: number) => string
+    titlebarAlignTips: Record<'center' | 'left' | 'right', string>
+    paletteToggleState: { on: string; off: string }
+    cronJobFallback: string
+    archiveSkill: {
+      title: (name: string) => string
+      description: string
+      confirm: string
+      failed: string
+    }
+    paneTitles: Record<string, string>
+    logsPane: {
+      heading: string
+      unavailable: (err: string) => string
+      empty: string
+      noRecentLines: string
+      blankLine: string
+    }
+    chromeContributions: {
+      toggleLayoutEditMode: string
+      reloadDesktopPlugins: string
+      resetLayout: string
+      toggleStatusBar: string
+      keyboardShortcuts: string
+      exportProfile: string
+      importProfile: string
+      toggleTerminal: string
+      toggleLogs: string
+      toggleYolo: string
+      presets: Record<'default' | 'focus' | 'quad' | 'terminalDeck', string>
+    }
+    resumeNoSessionId: string
+    sessionSources: Record<string, string>
+    commitChangelog: {
+      whatsNew: string
+      fixed: string
+      faster: string
+      improved: string
+      otherImprovements: string
+      fallbackItem: string
+      fallbackLabel: string
+    }
+    loadout: {
+      truncated: string
+      defaultNoun: string
+      doesNotLookLike: (noun: string) => string
+      tooShort: (noun: string) => string
+      versionMismatch: (noun: string, version: number, supported: number) => string
+      corrupted: (noun: string) => string
+      malformedWithDetail: (noun: string, detail: string) => string
+      malformed: (noun: string) => string
+    }
+    gatewayPillStates: Record<string, string>
+    gatewayPillName: string
+    examplePlugin: {
+      name: string
+      statusTip: (gateway: string, events: number) => string
+      clicksToast: (count: number) => string
+      clickMe: string
+      clickedCount: (count: number) => string
+      counterResetToast: string
+      resetCommand: string
+    }
+  }
+
+  onboardingExtras: {
+    localCustomEndpoint: string
+    directApiAccess: (name: string) => string
+    providerTitles: Record<string, string>
+    defaultReason: string
+    defaultManualReason: string
+    readyTitle: string
+    readyMessage: (provider: string) => string
+    gatewayToolLabels: Record<'browser' | 'image_gen' | 'tts' | 'video_gen' | 'web', string>
+    listAndJoiner: string
+    toolGatewayEnabledTitle: string
+    toolGatewayEnabledMessage: (list: string) => string
+    cannotResolveProviderWithDetail: (detail: string) => string
+    cannotResolveProvider: string
+    runtimeNotReadyTitle: string
+    runtimeNotReadyMessage: string
+    startSignInFailed: (err: string) => string
+    signInStatus: (status: string) => string
+    pollingFailed: (err: string) => string
+    tokenExchangeFailed: string
+    cannotReachCliProvider: (name: string, cmd: string) => string
+    enterValueFirst: string
+    saveFieldFailed: (label: string) => string
+    enterEndpointUrlFirst: string
+    couldNotReachEndpoint: string
+    couldNotReachUrl: (url: string) => string
+    noModelsAdvertised: (url: string) => string
+    savedButUnreachable: (url: string) => string
+    saveLocalEndpointFailed: string
+    changeModelFailed: string
+    runtimeReadiness: {
+      addProviderFirst: string
+      credentialsStillFailed: (reason: string) => string
+    }
+  }
+
+  storeNotices: {
+    activity: {
+      sessionTask: string
+      agentTaskRunning: string
+      previewRestart: string
+      running: string
+      completed: string
+      failed: (code: string) => string
+    }
+    composerStatus: {
+      backgroundProcess: string
+      stopProcessFailed: string
+    }
+    maxAttachmentSaveFailed: string
+    standingGoalFallback: string
+    profileShareFilterName: string
+    projects: {
+      gatewayNotConnected: string
+      profileChangedWhileConnecting: string
+    }
+    reactions: {
+      noActiveSession: string
+      gatewayNotConnected: string
+      couldNotReact: string
+    }
+    subagentFallback: string
+    updates: {
+      bridgeUnavailable: string
+      startingUpdate: string
+      backendApplied: string
+      backendOffline: string
+      backendFailed: string
+    }
+    wakeWord: {
+      openMicFailed: string
+      gatewayUnavailable: string
+      clickToEnable: string
+      scopedOtherSurface: string
+      ownedByOtherSurface: string
+      unavailable: string
+      armingInstall: string
+    }
+    windows: {
+      unknownError: string
+      openChatWindowFailed: string
+      openNewWindowFailed: string
+    }
+    mcpOAuth: {
+      failedStart: string
+      missingAuthUrl: string
+      failedAuth: string
+    }
+    voicePlayback: {
+      stalled: string
+      failed: string
+    }
+    wakeCapture: {
+      audioContextUnavailable: string
+      getUserMediaUnavailable: string
+    }
+    oneshotGatewayDisconnected: string
+    identityProviderFallback: string
   }
 }

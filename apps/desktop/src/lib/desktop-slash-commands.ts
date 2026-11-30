@@ -1,3 +1,6 @@
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 export interface CommandsCatalogSection {
   name: string
   pairs: [string, string][]
@@ -379,17 +382,20 @@ const ALIAS_TO_CANONICAL = new Map<string, string>(
   ALL_SPECS.flatMap(spec => (spec.aliases ?? []).map(alias => [alias, spec.name] as const))
 )
 
+function composerExtras() {
+  return TRANSLATIONS[getRuntimeI18nLocale()].composerExtras
+}
+
 const UNAVAILABLE_MESSAGE: Record<DesktopUnavailableReason, (command: string) => string> = {
-  advanced: command =>
-    `${command} is not shown in the desktop slash palette. Use the relevant desktop control or terminal interface instead.`,
-  messaging: command => `${command} is only used from messaging platforms.`,
-  settings: command => `${command} is managed from the desktop sidebar.`,
-  terminal: command => `${command} is only available in the terminal interface.`
+  advanced: command => composerExtras().slashUnavailable.notInPalette(command),
+  messaging: command => composerExtras().slashUnavailable.messagingOnly(command),
+  settings: command => composerExtras().slashUnavailable.sidebarManaged(command),
+  terminal: command => composerExtras().slashUnavailable.terminalOnly(command)
 }
 
 const PICKER_UNAVAILABLE_MESSAGE: Record<DesktopPickerId, (command: string) => string> = {
-  model: command => `${command} uses the desktop model picker instead of a slash command.`,
-  session: command => `${command} uses the desktop session picker instead of a slash command.`
+  model: command => composerExtras().slashUnavailable.useModelPicker(command),
+  session: command => composerExtras().slashUnavailable.useSessionPicker(command)
 }
 
 function normalizeCommand(command: string): string {
@@ -501,7 +507,10 @@ export function desktopSlashUnavailableMessage(command: string): string | null {
 }
 
 export function desktopSlashDescription(command: string, fallback = ''): string {
-  return SPEC_BY_NAME.get(canonicalDesktopSlashCommand(command))?.description || fallback
+  const canonical = canonicalDesktopSlashCommand(command)
+  const key = canonical.startsWith('/') ? canonical.slice(1) : canonical
+
+  return composerExtras().desktopSlashCommands[key] || SPEC_BY_NAME.get(canonical)?.description || fallback
 }
 
 export function desktopSlashCommandArgumentMode(command: string): DesktopSlashArgumentMode | null {
@@ -514,22 +523,23 @@ export function desktopSkinSlashCompletions(
   argPrefix: string
 ): DesktopSlashCompletion[] {
   const prefix = argPrefix.trim().toLowerCase()
+  const skinCopy = composerExtras().skinCompletions
 
   const commands: DesktopSlashCompletion[] = [
     {
       text: '/skin list',
       display: '/skin list',
-      meta: 'Show available desktop themes'
+      meta: skinCopy.showThemes
     },
     {
       text: '/skin next',
       display: '/skin next',
-      meta: 'Cycle to the next desktop theme'
+      meta: skinCopy.cycleTheme
     },
     ...themes.map(theme => ({
       text: `/skin ${theme.name}`,
       display: `/skin ${theme.name}`,
-      meta: `${theme.label}${theme.name === activeThemeName ? ' (current)' : ''} - ${theme.description}`
+      meta: `${theme.label}${theme.name === activeThemeName ? skinCopy.currentSuffix : ''} - ${theme.description}`
     }))
   ]
 

@@ -13,17 +13,26 @@ import {
   profileColor,
   profileColorSoft,
   relativeTime,
+  Tip,
   useQuery
 } from '@hermes/plugin-sdk'
 import { type ReactNode, useEffect, useState } from 'react'
 
 import { fetchOrchestration, ORCHESTRATION_KEY } from './api'
-import { columnLabel, useKanban } from './i18n'
+import { columnLabel, type KanbanText, useKanban } from './i18n'
 import { columnMeta, type KanbanTask } from './types'
 
 // Plugin-scoped i18n lives in ./i18n; re-exported so components import strings
 // and chrome from one place (./ui).
-export { columnHelp, columnLabel, type KanbanText, lockedReason, useKanban } from './i18n'
+export {
+  columnHelp,
+  columnLabel,
+  type KanbanText,
+  lockedReason,
+  runOutcomeLabel,
+  useKanban,
+  workspaceKindLabel
+} from './i18n'
 
 /** One-shot "open the new-task dialog in this lane" request, so a command that
  *  fires from ANYWHERE (keybind, palette) can reach the board page without the
@@ -74,23 +83,30 @@ export function errText(err: unknown): string {
 /** Backend timestamps are epoch SECONDS; the canonical formatter takes ms. */
 export const ago = (seconds?: null | number): null | string => (seconds ? relativeTime(seconds * 1000) : null)
 
-const ELAPSED_SUFFIX = { day: 'd', hour: 'h', minute: 'm', second: 's' } as const
+const DEFAULT_ELAPSED_SUFFIX = { day: 'd', hour: 'h', minute: 'm', second: 's' } as const
 
 /** Compact run duration ("42s", "3m") off the canonical elapsed bucketing. */
-export function duration(start?: null | number, end?: null | number): null | string {
+export function duration(
+  start?: null | number,
+  end?: null | number,
+  suffix: KanbanText['elapsedSuffix'] = DEFAULT_ELAPSED_SUFFIX
+): null | string {
   if (!start || !end || end < start) {
     return null
   }
 
   const { unit, value } = coarseElapsed((end - start) * 1000)
 
-  return `${value}${ELAPSED_SUFFIX[unit]}`
+  return `${value}${suffix[unit]}`
 }
 
 // ── liveness ─────────────────────────────────────────────────────────────────
 
 /** Live elapsed label ("34s", "2m") that keeps ticking while mounted. */
-function useTicking(start?: null | number): null | string {
+function useTicking(
+  start?: null | number,
+  suffix: KanbanText['elapsedSuffix'] = DEFAULT_ELAPSED_SUFFIX
+): null | string {
   const [, force] = useState(0)
 
   useEffect(() => {
@@ -109,7 +125,7 @@ function useTicking(start?: null | number): null | string {
 
   const { unit, value } = coarseElapsed(Math.max(0, Date.now() - start * 1000))
 
-  return `${value}${ELAPSED_SUFFIX[unit]}`
+  return `${value}${suffix[unit]}`
 }
 
 export type ArcState = 'queued' | 'running' | 'stale'
@@ -141,7 +157,7 @@ export function arcState(task: KanbanTask, fallbackAssignee: string): ArcState |
 /** Ticking "working · 34s" line for running cards (elapsed since claim). */
 export function RunClock({ task }: { task: KanbanTask }) {
   const k = useKanban()
-  const elapsed = useTicking(task.started_at)
+  const elapsed = useTicking(task.started_at, k.elapsedSuffix)
 
   if (!elapsed) {
     return null
@@ -169,19 +185,20 @@ export function Avatar({ name, size = '1.25rem' }: { name: string; size?: string
   const color = profileColor(name)
 
   return (
-    <span
-      className="grid shrink-0 place-items-center rounded-full font-semibold"
-      style={{
-        backgroundColor: color ? profileColorSoft(color, 22) : 'var(--ui-bg-quaternary)',
-        color: color ?? 'var(--ui-text-secondary)',
-        fontSize: '0.5625rem',
-        height: size,
-        width: size
-      }}
-      title={name}
-    >
-      {initials(name)}
-    </span>
+    <Tip label={name}>
+      <span
+        className="grid shrink-0 place-items-center rounded-full font-semibold"
+        style={{
+          backgroundColor: color ? profileColorSoft(color, 22) : 'var(--ui-bg-quaternary)',
+          color: color ?? 'var(--ui-text-secondary)',
+          fontSize: '0.5625rem',
+          height: size,
+          width: size
+        }}
+      >
+        {initials(name)}
+      </span>
+    </Tip>
   )
 }
 

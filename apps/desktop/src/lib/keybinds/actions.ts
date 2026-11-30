@@ -43,13 +43,15 @@ const PROFILE_SWITCH_ACTIONS: KeybindActionMeta[] = Array.from({ length: PROFILE
   defaults: [comboForSlot(i + 1)]
 }))
 
-// Positional jumps — ^1…^9, mirroring profiles' ⌘1…⌘9.
+// Positional jumps — ^1…^9, mirroring profiles' ⌘1…⌘9 on macOS. Off macOS
+// `ctrl` folds to `mod`, which collides 100% with profile.switch.1..9, so ship
+// them unbound there (matching `composer.voice` below).
 export const SESSION_SLOT_COUNT = 9
 
 const SESSION_SLOT_ACTIONS: KeybindActionMeta[] = Array.from({ length: SESSION_SLOT_COUNT }, (_, i) => ({
   id: `session.slot.${i + 1}`,
   category: 'session' as const,
-  defaults: [`ctrl+${i + 1}`]
+  defaults: IS_MAC ? [`ctrl+${i + 1}`] : []
 }))
 
 export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [

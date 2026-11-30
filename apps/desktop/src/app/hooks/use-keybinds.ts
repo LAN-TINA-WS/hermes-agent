@@ -396,7 +396,15 @@ export function useKeybinds(deps: KeybindRuntimeDeps): void {
       }
     }
 
-    const onBlur = () => switcherActive() && closeSwitcher()
+    const onBlur = () => {
+      if (switcherActive()) {
+        closeSwitcher()
+      }
+
+      if ($capture.get()) {
+        endCapture()
+      }
+    }
 
     // Swallow trailing contextmenu after Ctrl+click commit (Electron main menu).
     const onContextMenu = (event: MouseEvent) => {

@@ -1,6 +1,5 @@
 import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
-import type { ChangeEvent } from 'react'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router'
 
@@ -9,6 +8,7 @@ import { Input } from '@/components/ui/input'
 import { getElevenLabsVoices, getHermesConfigSchema, saveHermesConfig } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
+import { queryClient } from '@/lib/query-client'
 import {
   $dataUrlReadMaxMb,
   clampDataUrlReadMaxMb,
@@ -19,21 +19,23 @@ import {
   setDataUrlReadMaxMb
 } from '@/store/data-url-read-max'
 import { $keepAwake, setKeepAwake } from '@/store/keep-awake'
-import { notify, notifyError } from '@/store/notifications'
+import { notifyError } from '@/store/notifications'
 import { repoDiscoveryPolicyFromConfig, repoDiscoveryPolicySignature, scanAndRecordRepos } from '@/store/projects'
 import type { ConfigFieldSchema, HermesConfigRecord } from '@/types/hermes'
 
-import { setHermesConfigCache, useHermesConfigRecord } from '../hooks/use-config-record'
+import { HERMES_CONFIG_KEY, setHermesConfigCache, useHermesConfigRecord } from '../hooks/use-config-record'
 import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 import { PanelEmpty } from '../overlays/panel'
 
 import { ConfigField } from './config-field'
+import { SECTIONS } from './constants'
 import { enumOptionsFor, getNested, isExternalMemoryProvider, sectionFieldEntries, setNested } from './helpers'
 import { MemoryConnect } from './memory/connect'
 import { ProviderConfigPanel } from './memory/provider-config-panel'
 import { ModelSettings, ModelSettingsSkeleton } from './model-settings'
-import { EmptyState, ListRow, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
+import { EmptyState, ListRow, SectionHeading, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
 import { QuickEntrySettings } from './quick-entry-settings'
+import { VoiceWakeSettings } from './voice-wake-settings'
 
 // On the Voice page, only surface the sub-fields of the *selected* TTS/STT
 // provider — otherwise every provider's options render at once (the "totally
@@ -58,22 +60,36 @@ export function voiceFieldVisible(key: string, config: HermesConfigRecord): bool
 export function ConfigSettings({
   activeSectionId,
   onConfigSaved,
-  onMainModelChanged,
-  importInputRef
+  onMainModelChanged
 }: {
   activeSectionId: string
   onConfigSaved?: () => void
   onMainModelChanged?: (provider: string, model: string) => void
-  importInputRef: React.RefObject<HTMLInputElement | null>
 }) {
   const { t } = useI18n()
   const c = t.settings.config
   const keepAwake = useStore($keepAwake)
+
   // The editable draft is local (debounced autosave watches it), but it's seeded
   // from — and saved back through — the shared config cache, so edits are visible
   // in the MCP/model surfaces and reopening the page doesn't reload-flash.
-  const [config, setConfig] = useState<HermesConfigRecord | null>(null)
-  const { data: loadedConfig, isError: configLoadFailed, refetch: refetchConfig } = useHermesConfigRecord()
+  const {
+    data: loadedConfig,
+    isError: configLoadFailed,
+    refetch: refetchConfig,
+    dataUpdatedAt: configUpdatedAt,
+    errorUpdatedAt: configErroredAt
+  } = useHermesConfigRecord()
+
+  const [config, setConfig] = useState<HermesConfigRecord | null>(() => loadedConfig ?? null)
+
+  // True from a profile switch until the config query resettles for the new
+  // profile. Mirrors McpTab's stamp guard so Profile A's stale cache can never
+  // re-seed or autosave over Profile B while the refetch is in flight.
+  const [profilePending, setProfilePending] = useState(false)
+  const staleConfigStamp = useRef<null | number>(null)
+  const staleErrorStamp = useRef<null | number>(null)
+  const profileEpochRef = useRef(0)
 
   const {
     data: schemaResponse,
@@ -89,35 +105,176 @@ export function ConfigSettings({
   const [elevenLabsVoiceOptions, setElevenLabsVoiceOptions] = useState<string[] | null>(null)
   const [elevenLabsVoiceLabels, setElevenLabsVoiceLabels] = useState<Record<string, string>>({})
   const saveVersionRef = useRef(0)
-  const savedDiscoverySignatureRef = useRef<string | undefined>(undefined)
-  const [saveVersion, setSaveVersion] = useState(0)
+  const dirtyRef = useRef(false)
+  const saveTimerRef = useRef<null | number>(null)
 
-  // Seed the local draft once, the first time the shared record lands.
-  // Background refetches thereafter must not clobber in-progress edits.
-  const configSeeded = useRef(false)
+  const pendingSaveRef = useRef<{
+    baseUpdatedAt: number
+    config: HermesConfigRecord
+    epoch: number
+    version: number
+  } | null>(null)
+
+  const configUpdatedAtRef = useRef(configUpdatedAt)
+  configUpdatedAtRef.current = configUpdatedAt
+  const onConfigSavedRef = useRef(onConfigSaved)
+  onConfigSavedRef.current = onConfigSaved
+  const autosaveFailedRef = useRef(c.autosaveFailed)
+  autosaveFailedRef.current = c.autosaveFailed
+
+  const savedDiscoverySignatureRef = useRef<string | undefined>(
+    loadedConfig ? repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(loadedConfig)) : undefined
+  )
+
+  // Seed the local draft once the shared record lands, and resync whenever the
+  // cache advances from another surface (e.g. ModelSettings) while not locally
+  // dirty so edits never clobber sibling tabs.
+  const configSeeded = useRef(Boolean(loadedConfig))
+  const lastSyncedUpdatedAtRef = useRef(loadedConfig ? configUpdatedAt : 0)
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    if (loadedConfig && !configSeeded.current) {
+    if (
+      profilePending &&
+      staleConfigStamp.current !== null &&
+      (configUpdatedAt !== staleConfigStamp.current || configErroredAt !== staleErrorStamp.current)
+    ) {
+      setProfilePending(false)
+      staleConfigStamp.current = null
+      staleErrorStamp.current = null
+    }
+  }, [profilePending, configUpdatedAt, configErroredAt])
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    if (profilePending || !loadedConfig) {
+      return
+    }
+
+    if (!configSeeded.current || config === null) {
       configSeeded.current = true
+      lastSyncedUpdatedAtRef.current = configUpdatedAt
       savedDiscoverySignatureRef.current = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(loadedConfig))
       setConfig(loadedConfig)
+
+      return
     }
-  }, [loadedConfig])
+
+    if (!dirtyRef.current && configUpdatedAt > lastSyncedUpdatedAtRef.current) {
+      lastSyncedUpdatedAtRef.current = configUpdatedAt
+      savedDiscoverySignatureRef.current = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(loadedConfig))
+
+      if (loadedConfig !== config) {
+        setConfig(loadedConfig)
+      }
+    }
+  }, [config, configUpdatedAt, loadedConfig, profilePending])
+
+  const commitSave = (snapshot: {
+    baseUpdatedAt: number
+    config: HermesConfigRecord
+    epoch: number
+    version: number
+  }) => {
+    const { config: record, epoch, version: v } = snapshot
+
+    if (pendingSaveRef.current?.version === v) {
+      pendingSaveRef.current = null
+    }
+    void (async () => {
+      try {
+        const result = await saveHermesConfig(record)
+
+        if (profileEpochRef.current !== epoch) {
+          return
+        }
+
+        if (!result.ok) {
+          throw new Error(autosaveFailedRef.current)
+        }
+
+        // Mirror the saved record into the shared cache so MCP/model surfaces
+        // reflect the edit without their own refetch. Guard on profile epoch +
+        // latest version so a stale autosave can't clobber newer edits.
+        if (saveVersionRef.current === v) {
+          dirtyRef.current = false
+          setHermesConfigCache(record)
+
+          const discoverySignature = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(record))
+
+          if (savedDiscoverySignatureRef.current !== discoverySignature) {
+            savedDiscoverySignatureRef.current = discoverySignature
+            await scanAndRecordRepos(true)
+          }
+
+          if (profileEpochRef.current === epoch && saveVersionRef.current === v) {
+            onConfigSavedRef.current?.()
+          }
+        }
+      } catch (err) {
+        if (profileEpochRef.current === epoch && saveVersionRef.current === v) {
+          dirtyRef.current = false
+          notifyError(err, autosaveFailedRef.current)
+        }
+      }
+    })()
+  }
 
   // A profile switch invalidates (but doesn't clear) the shared config query, so
   // the local draft would otherwise keep profile A's data and autosave it into
-  // B. Drop the seed + draft (re-seeds from B's refetch) and zero saveVersion so
-  // the pending debounced autosave is cancelled by its effect cleanup.
+  // B. Cancel any pending autosave without flushing, drop the seed + draft, and
+  // record the current query stamps so seeding stays blocked until B settles.
   useOnProfileSwitch(() => {
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+      saveTimerRef.current = null
+    }
+
+    pendingSaveRef.current = null
+    dirtyRef.current = false
+    profileEpochRef.current += 1
     configSeeded.current = false
+    lastSyncedUpdatedAtRef.current = 0
     savedDiscoverySignatureRef.current = undefined
     setConfig(null)
     saveVersionRef.current = 0
-    setSaveVersion(0)
+    staleConfigStamp.current = configUpdatedAt
+    staleErrorStamp.current = configErroredAt
+    setProfilePending(true)
   })
 
+  // Flush any pending debounced autosave on unmount so closing Settings or
+  // switching tabs inside the 550ms debounce window doesn't silently drop edits.
+  // Skip if a newer cache write already superseded this edit (e.g. Import/Reset).
+  // eslint-disable-next-line no-restricted-syntax -- unmount flush ref bookkeeping, not an atom mirror
   useEffect(() => {
+    return () => {
+      if (saveTimerRef.current !== null) {
+        window.clearTimeout(saveTimerRef.current)
+        saveTimerRef.current = null
+      }
+
+      const pending = pendingSaveRef.current
+
+      if (!pending) {
+        return
+      }
+
+      const latestCacheUpdatedAt = queryClient.getQueryState(HERMES_CONFIG_KEY)?.dataUpdatedAt ?? 0
+
+      if (latestCacheUpdatedAt <= pending.baseUpdatedAt) {
+        commitSave(pending)
+      } else {
+        pendingSaveRef.current = null
+      }
+    }
+  }, [])
+
+  useEffect(() => {
+    if (activeSectionId !== 'voice') {
+      return
+    }
+
     let cancelled = false
 
     getElevenLabsVoices()
@@ -137,55 +294,35 @@ export function ConfigSettings({
       })
 
     return () => void (cancelled = true)
-  }, [])
+  }, [activeSectionId])
 
-  // eslint-disable-next-line no-restricted-syntax -- autosave bookkeeping refs, not an atom mirror
-  useEffect(() => {
-    if (!config || saveVersion === 0) {
+  const updateConfig = (next: HermesConfigRecord) => {
+    if (profilePending) {
       return
     }
 
-    const v = saveVersion
-
-    const t = window.setTimeout(() => {
-      void (async () => {
-        try {
-          const result = await saveHermesConfig(config)
-
-          if (!result.ok) {
-            throw new Error(c.autosaveFailed)
-          }
-
-          // Mirror the saved record into the shared cache so MCP/model surfaces
-          // reflect the edit without their own refetch.
-          setHermesConfigCache(config)
-
-          if (saveVersionRef.current === v) {
-            const discoverySignature = repoDiscoveryPolicySignature(repoDiscoveryPolicyFromConfig(config))
-
-            if (savedDiscoverySignatureRef.current !== discoverySignature) {
-              savedDiscoverySignatureRef.current = discoverySignature
-              await scanAndRecordRepos(true)
-            }
-
-            onConfigSaved?.()
-          }
-        } catch (err) {
-          if (saveVersionRef.current === v) {
-            notifyError(err, c.autosaveFailed)
-          }
-        }
-      })()
-    }, 550)
-
-    return () => window.clearTimeout(t)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- copy is stable; avoid re-scheduling autosave on locale change
-  }, [config, onConfigSaved, saveVersion])
-
-  const updateConfig = (next: HermesConfigRecord) => {
     saveVersionRef.current += 1
+    const v = saveVersionRef.current
+
+    const snapshot = {
+      baseUpdatedAt: configUpdatedAtRef.current,
+      config: next,
+      epoch: profileEpochRef.current,
+      version: v
+    }
+
+    dirtyRef.current = true
+    pendingSaveRef.current = snapshot
     setConfig(next)
-    setSaveVersion(saveVersionRef.current)
+
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current)
+    }
+
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null
+      commitSave(snapshot)
+    }, 550)
   }
 
   const sectionFields = useMemo(() => {
@@ -232,31 +369,11 @@ export function ConfigSettings({
     return () => window.clearTimeout(timeout)
   }, [config, schema, setSearchParams, targetField])
 
-  function handleImport(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0]
+  const needsSchema = activeSectionId !== 'model'
 
-    if (!file) {
-      return
-    }
-
-    const reader = new FileReader()
-
-    reader.onload = () => {
-      try {
-        updateConfig(JSON.parse(String(reader.result)))
-        notify({ kind: 'success', title: c.imported, message: t.common.saving })
-      } catch (err) {
-        notifyError(err, c.invalidJson)
-      }
-    }
-
-    reader.readAsText(file)
-    e.target.value = ''
-  }
-
-  if (!config || !schema) {
+  if (!config || (needsSchema && !schema)) {
     // A failed config/schema fetch must surface a retry, not spin forever.
-    if ((configLoadFailed && !config) || (schemaFailed && !schema)) {
+    if (!profilePending && ((configLoadFailed && !config) || (needsSchema && schemaFailed && !schema))) {
       return (
         <div className="flex h-full min-h-0 flex-1">
           <PanelEmpty
@@ -290,13 +407,20 @@ export function ConfigSettings({
       )
     }
 
-    return <SettingsSkeleton sections={[{ rows: 6 }]} />
+    return <SettingsSkeleton sections={[{ heading: true, rows: 6 }]} />
   }
 
+  const activeSection = SECTIONS.find(s => s.id === activeSectionId)
   const visibleFields = activeSectionId === 'voice' ? fields.filter(([key]) => voiceFieldVisible(key, config)) : fields
 
   return (
     <SettingsContent revealKey={activeSectionId}>
+      {activeSection && activeSectionId !== 'model' && (
+        <SectionHeading
+          icon={activeSection.icon}
+          title={t.settings.sections[activeSection.id] ?? activeSection.label}
+        />
+      )}
       {activeSectionId === 'model' && (
         <div className="mb-6">
           <ModelSettings onMainModelChanged={onMainModelChanged} />
@@ -320,6 +444,7 @@ export function ConfigSettings({
           where image-attachment behavior already lives, so this sits above the
           schema fields for that section. */}
       {activeSectionId === 'chat' ? <AttachmentSizeSetting /> : null}
+      {activeSectionId === 'voice' ? <VoiceWakeSettings config={config} onUpdateConfig={updateConfig} /> : null}
       {visibleFields.length === 0 && activeSectionId !== 'chat' ? (
         <EmptyState description={c.emptyDesc} title={c.emptyTitle} />
       ) : visibleFields.length === 0 ? null : (
@@ -350,13 +475,6 @@ export function ConfigSettings({
           ))}
         </div>
       )}
-      <input
-        accept=".json,application/json"
-        className="hidden"
-        onChange={handleImport}
-        ref={importInputRef}
-        type="file"
-      />
     </SettingsContent>
   )
 }

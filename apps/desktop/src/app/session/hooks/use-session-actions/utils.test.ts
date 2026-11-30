@@ -5,7 +5,7 @@ import { type ChatMessage, type ChatMessagePart, chatMessageText } from '@/lib/c
 import { $approvalModes, approvalModeForProfile } from '@/store/approval-mode'
 import { $desktopOnboarding } from '@/store/onboarding'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $currentBranch, $currentCwd, setCurrentBranch, setCurrentCwd } from '@/store/session'
+import { $currentBranch, $currentCwd, $currentUsage, setCurrentBranch, setCurrentCwd, setCurrentUsage } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
 import {
@@ -102,13 +102,28 @@ describe('applyRuntimeInfo foreground scoping', () => {
   })
 
   it('keeps a background runtime out of the composer atoms but still returns its patch', () => {
-    const patch = applyRuntimeInfo({ branch: 'bb/tile', cwd: '/other-worktree' }, { foreground: false })
+    setCurrentUsage({ calls: 1, input: 100, output: 50, total: 150 })
 
-    // The main pane's rail must stay on its own tree.
+    const patch = applyRuntimeInfo(
+      {
+        branch: 'bb/tile',
+        cwd: '/other-worktree',
+        usage: { calls: 4, context_used: 9_000, input: 6_000, output: 3_000, total: 9_000 }
+      },
+      { foreground: false }
+    )
+
+    // The main pane's rail must stay on its own tree and usage.
     expect($currentCwd.get()).toBe('/main-repo')
     expect($currentBranch.get()).toBe('main')
-    // ...while the caller still gets everything it needs for its own session.
-    expect(patch).toMatchObject({ branch: 'bb/tile', cwd: '/other-worktree' })
+    expect($currentUsage.get().total).toBe(150)
+    // ...while the caller still gets everything (including usage) for its own session.
+    expect(patch).toMatchObject({
+      branch: 'bb/tile',
+      cwd: '/other-worktree',
+      usage: expect.objectContaining({ calls: 4, context_used: 9_000, total: 9_000 })
+    })
+    setCurrentUsage({ calls: 0, input: 0, output: 0, total: 0 })
   })
 })
 

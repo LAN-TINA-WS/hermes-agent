@@ -88,7 +88,7 @@ export function readClarifyResult(result: unknown): ClarifyResult {
 const letterFor = (index: number): string => String.fromCharCode(65 + index)
 
 const OPTION_ROW_CLASS =
-  'flex w-full items-start gap-2 rounded-[0.25rem] px-1.5 py-1 text-left disabled:cursor-not-allowed disabled:opacity-50'
+  'flex w-full items-start gap-2 rounded-md px-1.5 py-1 text-left disabled:cursor-not-allowed disabled:opacity-50'
 
 // field-sizing on top of Textarea's shared chrome; kill min-h-16 for one-liners.
 const CLARIFY_TEXTAREA_CLASS = 'field-sizing-content max-h-40 min-h-0 resize-none'
@@ -124,7 +124,7 @@ function KeyBadge({ char, preview, selected }: { char: string; preview?: boolean
     <Kbd
       className={cn(
         'mt-px',
-        selected && 'border-primary bg-primary text-white shadow-none',
+        selected && 'border-primary bg-primary text-primary-foreground shadow-none',
         !selected && preview && 'border-primary text-primary shadow-none'
       )}
       size="sm"
@@ -240,14 +240,14 @@ function ClarifyToolSettled({ args, result }: ToolCallMessagePartProps) {
     <ClarifyShell className="my-1.5 grid gap-1.5" data-clarify-settled="">
       {question ? (
         <ClarifyLine icon={MessageQuestion}>
-          <span className="whitespace-pre-wrap font-medium leading-(--conversation-line-height)">{question}</span>
+          <span className="whitespace-pre-wrap font-medium leading-(--dt-line-height)">{question}</span>
         </ClarifyLine>
       ) : null}
       {answerText ? (
         <ClarifyLine icon={CircleLetterA}>
           <p
             className={cn(
-              'whitespace-pre-wrap leading-(--conversation-line-height)',
+              'whitespace-pre-wrap leading-(--dt-line-height)',
               error ? 'text-destructive' : 'text-(--ui-text-secondary)',
               skipped && 'italic text-(--ui-text-tertiary)'
             )}
@@ -554,7 +554,7 @@ function ClarifyToolPending({ args }: ToolCallMessagePartProps) {
     >
       <ClarifyShell className="grid gap-2">
         <div className="flex items-start gap-2">
-          <span className="flex-1 whitespace-pre-wrap font-medium leading-(--conversation-line-height)">
+          <span className="flex-1 whitespace-pre-wrap font-medium leading-(--dt-line-height)">
             {question}
           </span>
           <MessageQuestion aria-hidden className="mt-px size-4 shrink-0 text-(--ui-text-tertiary)" />

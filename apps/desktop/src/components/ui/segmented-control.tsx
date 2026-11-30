@@ -38,11 +38,11 @@ export function SegmentedControl<T extends string>({
   return (
     <div
       className={cn(
-        'inline-grid w-fit auto-cols-fr grid-flow-col gap-0.5 rounded-[5px] bg-(--ui-bg-tertiary) p-0.5',
+        'inline-grid w-fit auto-cols-fr grid-flow-col gap-0.5 rounded-md bg-(--ui-bg-tertiary) p-0.5',
         disabled && 'opacity-50',
         className
       )}
-      data-native-motion="segmented"
+      data-native-motion={animatePill ? 'segmented' : undefined}
     >
       {options.map(({ id, label, icon: Icon }) => {
         const active = value === id
@@ -51,7 +51,7 @@ export function SegmentedControl<T extends string>({
           <button
             aria-pressed={active}
             className={cn(
-              'relative flex items-center justify-center gap-1 rounded-[3px] px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-default',
+              'relative flex items-center justify-center gap-1 rounded-sm px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-default',
               active
                 ? animatePill
                   ? 'text-foreground'
@@ -66,7 +66,7 @@ export function SegmentedControl<T extends string>({
             {active && animatePill && (
               <motion.span
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 rounded-[3px] bg-background shadow-sm"
+                className="pointer-events-none absolute inset-0 rounded-sm bg-background shadow-sm"
                 data-slot="segmented-pill"
                 layoutId={pillId}
                 transition={MOTION_SPRING_SNAPPY}

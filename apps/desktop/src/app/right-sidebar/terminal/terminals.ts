@@ -1,5 +1,7 @@
 import { atom, computed } from 'nanostores'
 
+import { translateNow } from '@/i18n'
+import { normalizePathKey } from '@/lib/path-url'
 import { readKey, writeKey } from '@/lib/storage'
 import { $currentCwd } from '@/store/session'
 
@@ -78,7 +80,7 @@ function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | nul
     id,
     ...(restoreCwd ? { restoreCwd } : {}),
     ...(reviveBuffer ? { reviveBuffer } : {}),
-    title: title || 'Terminal'
+    title: title || translateNow('rightSidebarExtras.terminalDefaultTitle')
   }
 }
 
@@ -179,7 +181,10 @@ const newId = () =>
  *  tie to session/project state); pass an explicit cwd to override. Returns the id. */
 export function createTerminal(cwd: string = $currentCwd.get()): string {
   const id = newId()
-  $terminals.set([...$terminals.get(), { id, title: 'Terminal', auto: true, cwd, kind: 'user' }])
+  $terminals.set([
+    ...$terminals.get(),
+    { id, title: translateNow('rightSidebarExtras.terminalDefaultTitle'), auto: true, cwd, kind: 'user' }
+  ])
   $activeTerminalId.set(id)
 
   return id
@@ -206,7 +211,17 @@ export function ensureAgentTerminal(procId: string, title: string): string | nul
 
   surfacedProcs.add(procId)
   const id = newId()
-  $terminals.set([...$terminals.get(), { id, title: title || 'agent', auto: false, cwd: '', kind: 'agent', procId }])
+  $terminals.set([
+    ...$terminals.get(),
+    {
+      id,
+      title: title || translateNow('rightSidebarExtras.agentTerminalTitle'),
+      auto: false,
+      cwd: '',
+      kind: 'agent',
+      procId
+    }
+  ])
 
   return id
 }
@@ -220,7 +235,17 @@ export function openAgentTerminal(procId: string, title: string): void {
 
   if (!id) {
     id = newId()
-    $terminals.set([...$terminals.get(), { id, title: title || 'agent', auto: false, cwd: '', kind: 'agent', procId }])
+    $terminals.set([
+      ...$terminals.get(),
+      {
+        id,
+        title: title || translateNow('rightSidebarExtras.agentTerminalTitle'),
+        auto: false,
+        cwd: '',
+        kind: 'agent',
+        procId
+      }
+    ])
   }
 
   $activeTerminalId.set(id)
@@ -242,12 +267,13 @@ export function selectTerminal(id: string): void {
   }
 }
 
-// Compare-ready form of a directory path: trimmed, trailing separators dropped
-// (keeping a bare root intact) so `/repo/` and `/repo` are the same place.
+// Compare-ready form of a directory path: unified separators, trailing slashes
+// dropped (keeping roots intact), and Windows drive/UNC casing folded so
+// `C:\Repo\` and `c:/repo` match reliably across OSC 7 and session cwd updates.
 const normalizePath = (value: string) => {
   const trimmed = value.trim()
 
-  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') || trimmed : trimmed
+  return trimmed ? normalizePathKey(trimmed) : ''
 }
 
 /** The directory a tab points at right now — the live shell cwd once observed
@@ -377,6 +403,33 @@ export function closeOtherTerminals(id: string): void {
   }
 }
 
+// Trim oversized scrollback from the front without splitting an ANSI CSI/OSC
+// escape sequence or leaving an orphaned UTF-16 low surrogate at index 0.
+function trimReviveBufferTail(reviveBuffer: string): string {
+  if (reviveBuffer.length <= MAX_REVIVE_BUFFER_CHARS) {
+    return reviveBuffer
+  }
+
+  let tail = reviveBuffer.slice(-MAX_REVIVE_BUFFER_CHARS)
+  const firstNewline = tail.indexOf('\n')
+
+  if (firstNewline >= 0 && firstNewline + 1 < tail.length) {
+    tail = tail.slice(firstNewline + 1)
+  }
+
+  while (tail.length > 0) {
+    const code = tail.charCodeAt(0)
+
+    if (code >= 0xdc00 && code <= 0xdfff) {
+      tail = tail.slice(1)
+    } else {
+      break
+    }
+  }
+
+  return tail
+}
+
 /** Record the latest serialized scrollback for a tab so it can be replayed on
  *  the next launch. Oversized buffers are tail-trimmed to stay under the storage
  *  budget; only user tabs ever carry one. Kept out of `$terminals` with an
@@ -389,8 +442,7 @@ export function updateTerminalReviveBuffer(id: string, reviveBuffer: string): vo
     return
   }
 
-  const capped =
-    reviveBuffer.length > MAX_REVIVE_BUFFER_CHARS ? reviveBuffer.slice(-MAX_REVIVE_BUFFER_CHARS) : reviveBuffer
+  const capped = trimReviveBufferTail(reviveBuffer)
   const previous = reviveBuffers.get(id) ?? ''
 
   if (previous === capped) {

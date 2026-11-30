@@ -172,6 +172,7 @@
     --ui-base: var(--theme-foreground);
     --ui-accent: var(--theme-midground);
     --ui-accent-secondary: var(--theme-primary);
+    --ui-accent-ink: color-mix(in srgb, var(--theme-primary) 68%, var(--ui-base));
     --ui-warm: var(--theme-warm);
     --ui-red: #cf2d56;
     --ui-orange: #db704b;
@@ -291,9 +292,9 @@
       color-mix(in srgb, var(--ui-base) 5%, transparent)
     );
     --ui-text-primary: color-mix(in srgb, var(--ui-base) 94%, transparent);
-    --ui-text-secondary: color-mix(in srgb, var(--ui-base) 74%, transparent);
-    --ui-text-tertiary: color-mix(in srgb, var(--ui-base) 54%, transparent);
-    --ui-text-quaternary: color-mix(in srgb, var(--ui-base) 36%, transparent);
+    --ui-text-secondary: color-mix(in srgb, var(--ui-base) 80%, transparent);
+    --ui-text-tertiary: color-mix(in srgb, var(--ui-base) 66%, transparent);
+    --ui-text-quaternary: color-mix(in srgb, var(--ui-base) 50%, transparent);
     /* Transcript scaffolding — thinking headers, settled tool runs, the live
        activity ticker. One colour for all of them (see `ScaffoldRow`), pitched
        between the secondary and tertiary greys those lines used to pick
@@ -321,7 +322,7 @@
       var(--ui-accent) var(--theme-stroke-quaternary-accent-mix),
       color-mix(in srgb, var(--ui-base) 3%, transparent)
     );
-    --ui-sash-hover-border: color-mix(in srgb, var(--ui-accent) 18%, var(--ui-stroke-tertiary));
+    --ui-sash-hover-border: color-mix(in srgb, var(--ui-accent) 55%, var(--ui-stroke-primary));
     --ui-sash-hover-background: color-mix(in srgb, var(--ui-accent) 6%, transparent);
     --ui-surface-background: var(--ui-bg-editor);
     --ui-sidebar-surface-background: var(--ui-bg-sidebar);
@@ -399,34 +400,32 @@
       Menlo, Monaco, 'SF Mono', 'Courier Prime', monospace, 'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol',
       'Noto Color Emoji', emoji;
     --dt-base-size: 1rem;
-    --dt-line-height: 1.5;
+    --dt-line-height: 1.68;
     --dt-letter-spacing: 0;
     --dt-spacing-mul: 1;
 
     --radius: 0.75rem;
-    /* Effective value everywhere: the chat backdrop used to force 0.2 onto the
-       root element at runtime (an ungated leva slider default), so this 0.6
-       only ever applied to the windows that don't mount the backdrop. Pinned
-       to the value the app actually renders at. */
-    --radius-scalar: 0.2;
+    /* Harmonized corner scale (md≈7.8px, lg≈9.4px, xl≈12.5px, 2xl≈18.7px)
+       matching modern floating desktop surfaces and custom themes. */
+    --radius-scalar: 0.78;
 
     /* Space under last message vs overlay composer — driven by the measured composer DOCK height (see
        composer/index.tsx), which covers the micro-action strip, the status stack, the composer, and the
        underside strip in one number.
        This is the default; each chat surface re-declares the calc against its own measurement (see below). */
-    --thread-last-message-clearance: calc(var(--composer-measured-height) + 2rem);
+    --thread-last-message-clearance: calc(var(--composer-measured-height) + 2.5rem);
 
-    --composer-shell-pad-block-end: 0.625rem;
-    --message-text-indent: 0.75rem;
-    --conversation-text-font-size: 0.8125rem;
-    --conversation-tool-font-size: 0.6875rem;
+    --composer-shell-pad-block-end: 0.875rem;
+    --message-text-indent: 0.25rem;
+    --conversation-text-font-size: var(--app-font-size, 0.875rem);
+    --conversation-tool-font-size: var(--app-tool-font-size, 0.75rem);
     --conversation-caption-font-size: 0.75rem;
-    --conversation-line-height: 1.125rem;
-    --conversation-caption-line-height: 1rem;
-    --conversation-turn-gap: 0.375rem;
+    --conversation-line-height: max(1.25rem, calc(var(--conversation-tool-font-size) * 1.45));
+    --conversation-caption-line-height: 1.05rem;
+    --conversation-turn-gap: 0.75rem;
     /* Gap between top-level turn blocks (prose ↔ tools ↔ thinking) — enough air
        that scaffolding reads as separate from the reply, not crammed into it. */
-    --turn-block-gap: 0.75rem;
+    --turn-block-gap: 1.05rem;
     /* Between adjacent scaffolding, though: a back-to-back run of thinking
        headers and tool rows is one sequence, not blocks to hold apart. Derived
        so retuning the block gap carries it along. */
@@ -434,28 +433,27 @@
     /* Tight gap between tool rows inside a single action group, so a back-to-back
        run still reads as one cohesive sequence. */
     --tool-row-gap: 0.375rem;
-    /* Resting opacity of a disclosure caret — invisible until hover, except
-       where a surface opts into a faint hint of the affordance. */
-    --disclosure-caret-rest: 0;
+    /* Resting opacity of a disclosure caret — clearly discoverable at rest. */
+    --disclosure-caret-rest: 0.55;
     /* Paragraph spacing — vertical gap between prose paragraphs, both inside a
        markdown block and between consecutive prose parts. Single knob; tweak
        freely. */
-    --paragraph-gap: 0.7rem;
+    --paragraph-gap: 0.82rem;
     --sticky-human-top: 0px;
-    --file-tree-row-height: 1.375rem;
+    --file-tree-row-height: 1.625rem;
 
-    --composer-width: min(100% - 4rem, 68rem);
-    --composer-control-size: 1.5rem;
-    --composer-control-primary-size: 1.625rem;
-    --composer-control-gap: 0.25rem;
-    --composer-row-gap: 0.25rem;
+    --composer-width: min(100% - 4rem, var(--chat-max-width, 52rem));
+    --composer-control-size: 1.75rem;
+    --composer-control-primary-size: 2rem;
+    --composer-control-gap: 0.375rem;
+    --composer-row-gap: 0.5rem;
     --composer-ring-strength: 1;
-    --composer-surface-pad-x: 0.5rem;
-    --composer-surface-pad-y: 0.3125rem;
-    --composer-input-min-height: 1.625rem;
-    --composer-input-max-height: 9.375rem;
+    --composer-surface-pad-x: 0.875rem;
+    --composer-surface-pad-y: 0.625rem;
+    --composer-input-min-height: 2.35rem;
+    --composer-input-max-height: 11rem;
     --composer-input-inline-min-width: 8rem;
-    --composer-fallback-height: 2.75rem;
+    --composer-fallback-height: 5.5rem;
     --composer-measured-height: calc(0.5rem + var(--composer-shell-pad-block-end) + var(--composer-fallback-height));
     --composer-surface-measured-height: var(--composer-fallback-height);
     --thread-viewport-height: max(
@@ -493,7 +491,21 @@
     --backdrop-invert-mul: 1;
   }
 
+  @media (max-width: 768px) {
+    :root {
+      --composer-width: min(100% - 1.5rem, var(--chat-max-width, 52rem));
+    }
+  }
+
   :root.dark {
+    color-scheme: dark;
+    --ui-accent-ink: var(--theme-primary);
+
+    /* Preserve Dark-mode ink ramp while Light mode uses stronger contrast. */
+    --ui-text-secondary: color-mix(in srgb, var(--ui-base) 74%, transparent);
+    --ui-text-tertiary: color-mix(in srgb, var(--ui-base) 54%, transparent);
+    --ui-text-quaternary: color-mix(in srgb, var(--ui-base) 36%, transparent);
+
     /* Per-mode mix knobs — overridden inline by `applyTheme()` per skin. */
     --theme-mix-chrome: 74%;
     --theme-mix-card: 38%;
@@ -532,6 +544,11 @@
   * {
     box-sizing: border-box;
     border-color: var(--dt-border);
+  }
+
+  select option {
+    background-color: var(--dt-popover);
+    color: var(--dt-popover-foreground);
   }
 
   html,
@@ -582,6 +599,53 @@
   *::selection {
     background: var(--ui-selection-background);
     color: inherit;
+  }
+
+  /* Crisp jewel thumb for appearance-none hairline range sliders (ChatWidth,
+     FontSize, Translucency, Pet scale) in Chromium/Electron. */
+  input[type='range']::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 0.875rem;
+    height: 0.875rem;
+    border-radius: 9999px;
+    border: 1.5px solid var(--dt-background);
+    background: var(--dt-primary);
+    box-shadow:
+      0 1px 2px color-mix(in srgb, #000 24%, transparent),
+      0 0 0 1px color-mix(in srgb, var(--dt-primary) 28%, transparent);
+    cursor: pointer;
+    transition:
+      transform 120ms ease-out,
+      box-shadow 120ms ease-out,
+      filter 120ms ease-out;
+  }
+
+  input[type='range']:hover::-webkit-slider-thumb {
+    transform: scale(1.1);
+    filter: brightness(1.06);
+    box-shadow:
+      0 1px 4px color-mix(in srgb, #000 28%, transparent),
+      0 0 0 3px color-mix(in srgb, var(--dt-primary) 18%, transparent);
+  }
+
+  input[type='range']:active::-webkit-slider-thumb {
+    transform: scale(0.98);
+    box-shadow:
+      0 1px 2px color-mix(in srgb, #000 28%, transparent),
+      0 0 0 4px color-mix(in srgb, var(--dt-primary) 24%, transparent);
+  }
+
+  input[type='range']:focus-visible::-webkit-slider-thumb {
+    box-shadow:
+      0 0 0 2px var(--dt-background),
+      0 0 0 4px color-mix(in srgb, var(--dt-primary) 55%, transparent);
+  }
+
+  input[type='range']:disabled::-webkit-slider-thumb {
+    cursor: default;
+    opacity: 0.5;
+    transform: none;
   }
 }
 
@@ -887,8 +951,8 @@
 
 .quest-glow {
   box-shadow:
-    0 0 0.25rem color-mix(in srgb, var(--color-amber-500, #f59e0b) 80%, transparent),
-    0 0 0.625rem color-mix(in srgb, var(--color-amber-500, #f59e0b) 55%, transparent);
+    0 0 0.25rem color-mix(in srgb, var(--ui-yellow) 80%, transparent),
+    0 0 0.625rem color-mix(in srgb, var(--ui-yellow) 55%, transparent);
   animation: quest-glow 1.8s ease-in-out infinite;
 }
 
@@ -981,22 +1045,21 @@
   }
 }
 
-/* No focus rings, anywhere. Kills the native outline plus Tailwind's
-   `focus-visible:ring-*` (a box-shadow driven by --tw-ring-*). Unlayered so it
-   beats the utilities layer without !important on the outline. The composer /
-   .desktop-input-chrome focus glow is untouched — those set `box-shadow`
-   directly rather than through the ring vars. */
-*:focus,
-*:focus-visible {
+/* Suppress browser default focus outlines on pointer clicks while preserving
+   keyboard-only Tailwind `focus-visible:ring-*` indicators. */
+*:focus {
   outline: none;
 }
 
-*:focus-visible {
-  --tw-ring-shadow: 0 0 #0000 !important;
-  --tw-ring-offset-shadow: 0 0 #0000 !important;
-}
-
-button {
+button,
+input,
+select,
+textarea,
+a,
+[role='button'],
+[role='tab'],
+[role='switch'],
+[role='combobox'] {
   -webkit-app-region: no-drag;
 }
 
@@ -1126,11 +1189,9 @@ code {
      https://developer.chrome.com/docs/css-ui/scrollbar-styling
      https://syntackle.com/blog/changes-to-scrollbar-styling-in-chrome-121/
 
-     Any author rule on ::-webkit-scrollbar switches that scroller from
-     platform overlay (fade in on scroll, zero gutter) to classic always-on
-     gutters. `.scrollbar-overlay` opts a surface out of the themed rules so
-     Electron keeps native overlay — used by conversation code blocks where a
-     permanent 4px track eats the card and always draws a bar. */
+     `.scrollbar-overlay` uses its own slim transparent-track WebKit rules below
+     whose thumb stays invisible at rest and reveals on hover — avoiding chunky
+     Win32 classic bars while keeping code cards and expandable panels clean. */
 
   .scrollbar-dt::-webkit-scrollbar,
   .scrollbar-dt *:not(.scrollbar-overlay)::-webkit-scrollbar {
@@ -1160,6 +1221,39 @@ code {
 
   .scrollbar-dt::-webkit-scrollbar-button,
   .scrollbar-dt *:not(.scrollbar-overlay)::-webkit-scrollbar-button {
+    display: none;
+  }
+
+  /* Slim transparent-track WebKit scrollbar for `.scrollbar-overlay` surfaces
+     (code blocks, expandable panels, thinking cards). Avoids chunky 16px Win32
+     classic bars while staying invisible at rest and revealing on hover. */
+  .scrollbar-dt .scrollbar-overlay::-webkit-scrollbar {
+    width: 0.25rem;
+    height: 0.25rem;
+  }
+
+  .scrollbar-dt .scrollbar-overlay::-webkit-scrollbar-track,
+  .scrollbar-dt .scrollbar-overlay::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+
+  .scrollbar-dt .scrollbar-overlay::-webkit-scrollbar-thumb {
+    background: transparent;
+    border-radius: 9999rem;
+    background-clip: padding-box;
+  }
+
+  .scrollbar-dt .scrollbar-overlay:hover::-webkit-scrollbar-thumb {
+    background: color-mix(in srgb, var(--dt-midground) 28%, transparent);
+    background-clip: padding-box;
+  }
+
+  .scrollbar-dt .scrollbar-overlay:hover::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in srgb, var(--dt-midground) 48%, transparent);
+    background-clip: padding-box;
+  }
+
+  .scrollbar-dt .scrollbar-overlay::-webkit-scrollbar-button {
     display: none;
   }
 
@@ -1219,7 +1313,7 @@ code {
 [data-slot='aui_assistant-message-content'] {
   padding-left: var(--message-text-indent);
   font-size: var(--conversation-text-font-size);
-  line-height: 1.5;
+  line-height: var(--dt-line-height);
 }
 
 [data-slot='aui_assistant-message-root'] {
@@ -1244,7 +1338,7 @@ code {
    against the block above. Top-owned + bottom snug; the first-child reset
    below still flushes a leading heading. */
 [data-slot='aui_assistant-message-content'] .aui-md :where(h1, h2, h3, h4) {
-  margin-block: 1rem 0.25rem;
+  margin-block: 1.25rem 0.4rem;
 }
 
 /* First rendered element of a prose block is flush — the block-level gap above
@@ -1253,6 +1347,18 @@ code {
    first child's first child. */
 [data-slot='aui_assistant-message-content'] .aui-md > :first-child,
 [data-slot='aui_assistant-message-content'] .aui-md > :first-child > :first-child {
+  margin-top: 0;
+}
+
+/* Suppress Tailwind Typography's decorative curly quotes on blockquotes, and
+   keep the first paragraph flush inside blockquotes, list items, and alerts. */
+[data-slot='aui_assistant-message-content'] .aui-md blockquote p:first-of-type::before,
+[data-slot='aui_assistant-message-content'] .aui-md blockquote p:last-of-type::after {
+  content: none;
+}
+
+[data-slot='aui_assistant-message-content'] .aui-md :where(blockquote, li, [data-slot='aui_markdown-alert']) > p:first-child,
+[data-slot='aui_assistant-message-content'] .aui-md [data-slot='aui_markdown-alert'] > div:first-child + p {
   margin-top: 0;
 }
 
@@ -1297,7 +1403,7 @@ code {
 
 [data-slot='aui_user-message-root'],
 [data-slot='aui_edit-composer-root'] {
-  --human-msg-line-height: 1.3;
+  --human-msg-line-height: 1.55;
   font-size: var(--conversation-text-font-size);
 }
 
@@ -1332,6 +1438,69 @@ code {
   scrollbar-gutter: stable;
 }
 
+[data-slot='aui_thread-viewport'][data-clamp-fade='true'] {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 0.75rem,
+    #000 calc(100% - var(--composer-surface-measured-height, 5.5rem) - 1.75rem),
+    transparent calc(100% - var(--composer-surface-measured-height, 5.5rem) - 0.125rem)
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0%,
+    #000 0.75rem,
+    #000 calc(100% - var(--composer-surface-measured-height, 5.5rem) - 1.75rem),
+    transparent calc(100% - var(--composer-surface-measured-height, 5.5rem) - 0.125rem)
+  );
+}
+
+.sidebar-scroll-fade {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 1.375rem), transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 1.375rem), transparent 100%);
+}
+
+.sidebar-scroll-fade[data-scrolled-top='true'] {
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 0.75rem, #000 calc(100% - 1.375rem), transparent 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 0.75rem, #000 calc(100% - 1.375rem), transparent 100%);
+}
+
+/* Prevent Markdown tables inside wrap-anywhere prose from breaking short words
+   mid-character; keep headers crisp and scroll wide tables horizontally. */
+.aui-md-table :where(th, td) {
+  overflow-wrap: normal;
+  word-break: normal;
+}
+
+.aui-md-table th {
+  white-space: nowrap;
+}
+
+.aui-md-table td {
+  min-width: 4.5rem;
+}
+
+/* Inline code subtle jewel border for crisper reading rhythm. */
+[data-slot='aui_assistant-message-content'] .aui-md :where(:not(pre) > code) {
+  border: 1px solid color-mix(in srgb, var(--ui-stroke-tertiary) 65%, transparent);
+}
+
+/* Collapse duplicate horizontal rules when consecutive model switches stack. */
+.system-divider-pill + .system-divider-pill,
+[data-slot='aui_system-message-root']:has(> .system-divider-pill)
+  + [data-slot='aui_system-message-root']
+  > .system-divider-pill {
+  margin-top: 0.25rem;
+}
+
+.system-divider-pill + .system-divider-pill > span[aria-hidden],
+[data-slot='aui_system-message-root']:has(> .system-divider-pill)
+  + [data-slot='aui_system-message-root']
+  > .system-divider-pill
+  > span[aria-hidden] {
+  opacity: 0;
+}
+
 [data-slot='aui_thread-viewport'][data-following='false'],
 [data-slot='aui_thread-viewport'][data-editing='true'] {
   overflow-anchor: auto;
@@ -1345,15 +1514,21 @@ code {
 [data-slot='aui_intro'] {
   align-items: center;
   justify-content: center;
-  padding-bottom: var(--composer-measured-height);
+  padding-bottom: min(26vh, 12.5rem);
   text-align: center;
+}
+
+@media (height < 760px) {
+  [data-slot='aui_intro'] {
+    padding-bottom: var(--composer-measured-height);
+  }
 }
 
 [data-slot='aui_intro'] > div {
   max-width: min(var(--composer-width), 82vw);
 }
 
-[data-slot='aui_intro'] p:last-child {
+[data-slot='aui_intro'] p:last-of-type {
   max-width: 34rem;
   margin-inline: auto;
   color: var(--ui-text-tertiary);
@@ -1415,6 +1590,20 @@ code {
   padding-bottom: var(--composer-shell-pad-block-end);
 }
 
+[data-slot='composer-dock']:not([data-popped-out]) {
+  transition: translate calc(280ms * var(--hermes-motion-scale, 1)) cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+:root[data-hm-motion='off'] [data-slot='composer-dock']:not([data-popped-out]) {
+  transition: none;
+}
+
+@media (height >= 760px) {
+  [data-slot='composer-dock'][data-welcome-centered]:not([data-popped-out]) {
+    translate: -50% calc(-1 * min(24vh, 11.5rem));
+  }
+}
+
 [data-slot='composer-root'] {
   width: 100%;
   padding-inline: 5px;
@@ -1447,8 +1636,7 @@ code {
    the transparent grab margin on hover (and stays while dragging) to signal the
    composer is draggable. Inherits the root radius so it clips to the corners. */
 [data-slot='composer-drag-region'] {
-  /* Hatch frame radius (tuned by hand). */
-  border-radius: 0.4rem;
+  border-radius: inherit;
   opacity: 0;
   transition: opacity 150ms ease;
   background-image: repeating-linear-gradient(
@@ -1474,7 +1662,15 @@ code {
 }
 
 [data-slot='composer-surface'] {
-  border-color: var(--ui-stroke-secondary) !important;
+  border-color: var(--ui-stroke-secondary);
+  transition:
+    border-color 160ms ease-out,
+    box-shadow 160ms ease-out;
+}
+
+[data-slot='composer-surface']:focus-within {
+  border-color: color-mix(in srgb, var(--ui-accent) 44%, var(--ui-stroke-primary));
+  box-shadow: 0 0 0 0.125rem color-mix(in srgb, var(--ui-accent) 14%, transparent);
 }
 
 [data-slot='composer-fade'] {
@@ -1483,7 +1679,8 @@ code {
 
 [data-slot='composer-rich-input'] {
   color: var(--ui-text-primary);
-  font-size: 0.8125rem;
+  font-size: var(--conversation-text-font-size);
+  line-height: 1.55;
 }
 
 [data-slot='composer-rich-input']:is(:empty, [data-empty])::before {
@@ -1644,8 +1841,8 @@ code {
    the tool group wrapper carries no mark and each row inside it carries its
    own — no two marked elements nest, so the fade never compounds. */
 [data-slot='aui_assistant-message-content'] [data-conversation-scaffold] {
-  opacity: 0.67;
-  transition: opacity 120ms ease-out;
+  opacity: 0.94;
+  transition: opacity 140ms ease-out;
 }
 
 /* Lift on hover or *keyboard* focus only. `:focus-within` also matches the
@@ -1697,13 +1894,9 @@ code {
   white-space: pre;
 }
 
-/* The github-dark token palette reads candy-bright at our small code size.
-   `github-dark-dimmed` only dims the *background* (which we strip), so soften
-   the token *foregrounds* directly — a small saturation + brightness pullback,
-   hues preserved — for both code blocks and inline diffs. Dark mode only. */
-.dark .shiki {
-  filter: saturate(0.82) brightness(0.92);
-}
+/* Avoid full-subtree CSS `filter` on `.dark .shiki`: applying a filter across
+   every highlighted code block breaks GPU layer compositing during scroll.
+   Rely directly on Shiki's dark theme token colors instead. */
 
 /* File edits (write_file / edit_file / patch) are the deliverable, not
    scaffolding — the diff is what the user reviews, like a PR. An *expanded*
@@ -1761,7 +1954,7 @@ code {
    a row you're already reaching for. The scaffold fade multiplies this, so the
    painted value lands well under the number here. */
 [data-slot='aui_thinking-disclosure'] {
-  --disclosure-caret-rest: 0.4;
+  --disclosure-caret-rest: 0.6;
 }
 
 /* A streaming turn is sealed into several assistant bubbles as it goes
@@ -1797,10 +1990,10 @@ code {
 [data-slot='aui_msg-actions'] button,
 button[data-slot='aui_msg-reactions'] {
   border: 0;
-  border-radius: 0;
+  border-radius: 0.375rem;
   background: transparent;
   box-shadow: none;
-  padding: 0;
+  padding: 0.25rem;
   gap: 0;
   height: auto;
   width: auto;
@@ -1809,7 +2002,8 @@ button[data-slot='aui_msg-reactions'] {
   flex-shrink: 0;
   cursor: pointer;
   color: var(--color-muted-foreground);
-  opacity: 0.5;
+  opacity: 0.62;
+  transition: background-color 140ms ease, color 140ms ease, opacity 140ms ease;
 }
 
 /* A landed reaction is content, not a dimmed affordance — emoji render at
@@ -1854,7 +2048,7 @@ span[data-slot='aui_msg-reactions'] {
 
 [data-slot='aui_msg-actions'] button:hover,
 button[data-slot='aui_msg-reactions']:hover {
-  background: transparent;
+  background: var(--chrome-action-hover);
   color: var(--color-foreground);
   opacity: 1;
 }
@@ -1882,7 +2076,7 @@ button[data-slot='aui_msg-reactions'] svg {
    root default until this surface publishes its first measurement. See
    surface-vars.ts. */
 [data-chat-surface] {
-  --thread-last-message-clearance: calc(var(--composer-measured-height) + 2rem);
+  --thread-last-message-clearance: calc(var(--composer-measured-height) + 2.5rem);
   --thread-viewport-height: max(
     0rem,
     calc(100% - var(--composer-measured-height) + var(--composer-surface-measured-height))
@@ -1896,18 +2090,21 @@ button[data-slot='aui_msg-reactions'] svg {
    Rows are clipped to a uniform line box so the offset stays exact whatever a
    row contains. */
 .tool-ticker {
-  height: var(--conversation-line-height);
+  --tool-ticker-row-height: calc(var(--conversation-line-height) + 0.25rem);
+  height: var(--tool-ticker-row-height);
   overflow: hidden;
 }
 
 .tool-ticker__reel {
-  transform: translateY(calc(var(--tool-ticker-index, 0) * var(--conversation-line-height) * -1));
+  transform: translateY(
+    calc(var(--tool-ticker-index, 0) * var(--tool-ticker-row-height, calc(var(--conversation-line-height) + 0.25rem)) * -1)
+  );
   transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .tool-ticker__row {
   display: flex;
-  height: var(--conversation-line-height);
+  height: var(--tool-ticker-row-height, calc(var(--conversation-line-height) + 0.25rem));
   align-items: center;
   overflow: hidden;
 }
@@ -1984,6 +2181,18 @@ button[data-slot='aui_msg-reactions'] svg {
     opacity: 1;
     transform: translateX(-50%) translateY(0) scale(1);
   }
+}
+
+:root[data-hm-motion='off'] .thread-jump-button,
+:root[data-hm-motion='off'] .thread-jump-button[data-state='in'],
+:root[data-hm-motion='off'] .thread-jump-button[data-state='out'] {
+  animation: none;
+  transition: none;
+}
+
+:root[data-hm-motion='off'] .thread-jump-button[data-state='in'] {
+  opacity: 1;
+  transform: translateX(-50%) translateY(0) scale(1);
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -2349,6 +2558,14 @@ button[data-slot='aui_msg-reactions'] svg {
   --tw-exit-scale: 0.95;
 }
 
+@utility zoom-in-100 {
+  --tw-enter-scale: 1;
+}
+
+@utility zoom-out-100 {
+  --tw-exit-scale: 1;
+}
+
 @utility zoom-in-90 {
   --tw-enter-scale: 0.9;
 }
@@ -2475,8 +2692,37 @@ button[data-slot='aui_msg-reactions'] svg {
   transition: max-height calc(200ms * var(--hermes-motion-scale, 1)) cubic-bezier(0.16, 1, 0.3, 1);
 }
 
-:root[data-hm-motion='off'] :is([class*='animate-in'], [class*='animate-out'], .hermes-tab-reveal, .hermes-float-reveal) {
+:root[data-hm-motion='off']
+  :is(
+    [class*='animate-in'],
+    [class*='animate-out'],
+    .hermes-tab-reveal,
+    .hermes-float-reveal,
+    .hermes-overlay-backdrop,
+    .hermes-overlay-card,
+    .reaction-pop,
+    [data-slot='code-card'][data-streaming='true']
+  ),
+:root[data-hm-motion='off'] .arc-border::before {
   animation: none !important;
+}
+
+:root[data-hm-motion='off'] :is(.hermes-expandable-body, .tool-ticker__reel) {
+  transition: none !important;
+}
+
+:root[data-hm-motion='off'] .quest-glow {
+  animation: none !important;
+  opacity: 1;
+  transform: none;
+}
+
+:root[data-hm-motion='off'] .progress-slide {
+  animation: none !important;
+  transform: none;
+  left: 0;
+  width: 100%;
+  opacity: 0.4;
 }
 
 @media (prefers-reduced-motion: reduce) {

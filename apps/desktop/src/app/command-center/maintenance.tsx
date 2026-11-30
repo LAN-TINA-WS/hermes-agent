@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { PageLoader } from '@/components/page-loader'
 import { Badge } from '@/components/ui/badge'
@@ -25,6 +25,8 @@ import { cn } from '@/lib/utils'
 import { upsertDesktopActionTask } from '@/store/activity'
 import { notify, notifyError } from '@/store/notifications'
 import type { ActionStatusResponse } from '@/types/hermes'
+
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 
 const ACTION_POLL_MS = 1200
 const ACTION_POLL_LIMIT = 240 // ~5 minutes of polling before giving up.
@@ -53,32 +55,80 @@ export function MaintenancePanel() {
   const { t } = useI18n()
   const mm = t.commandCenter.maintenance
 
-  const [actionName, setActionName] = useState<null | string>(null)
+  const [actionTarget, setActionTarget] = useState<null | { name: string; runId: number }>(null)
+  const actionRunIdRef = useRef(0)
   const [actionStatus, setActionStatus] = useState<ActionStatusResponse | null>(null)
   const [curator, setCurator] = useState<CuratorStatusResponse | null>(null)
+  const [curatorError, setCuratorError] = useState('')
   const [curatorBusy, setCuratorBusy] = useState(false)
   const [memory, setMemory] = useState<MemoryStatusResponse | null>(null)
+  const [memoryError, setMemoryError] = useState('')
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [share, setShare] = useState<DebugShareResponse | null>(null)
   const [sharing, setSharing] = useState(false)
   const [error, setError] = useState('')
+  const [profileEpoch, setProfileEpoch] = useState(0)
+  const curatorReqRef = useRef(0)
+  const memoryReqRef = useRef(0)
 
-  useEffect(() => {
-    let cancelled = false
+  const loadCurator = useCallback(async () => {
+    const reqId = ++curatorReqRef.current
+    setCuratorError('')
 
-    getCuratorStatus()
-      .then(next => !cancelled && setCurator(next))
-      .catch(() => {})
-    getMemoryStatus()
-      .then(next => !cancelled && setMemory(next))
-      .catch(() => {})
+    try {
+      const next = await getCuratorStatus()
 
-    return () => void (cancelled = true)
+      if (curatorReqRef.current === reqId) {
+        setCurator(next)
+      }
+    } catch (err) {
+      if (curatorReqRef.current === reqId) {
+        setCuratorError(err instanceof Error ? err.message : String(err))
+      }
+    }
   }, [])
 
-  // Tail the most recently launched spawn action.
+  const loadMemory = useCallback(async () => {
+    const reqId = ++memoryReqRef.current
+    setMemoryError('')
+
+    try {
+      const next = await getMemoryStatus()
+
+      if (memoryReqRef.current === reqId) {
+        setMemory(next)
+      }
+    } catch (err) {
+      if (memoryReqRef.current === reqId) {
+        setMemoryError(err instanceof Error ? err.message : String(err))
+      }
+    }
+  }, [])
+
+  useOnProfileSwitch(() => {
+    curatorReqRef.current += 1
+    memoryReqRef.current += 1
+    actionRunIdRef.current += 1
+    setActionTarget(null)
+    setActionStatus(null)
+    setCurator(null)
+    setCuratorError('')
+    setMemory(null)
+    setMemoryError('')
+    setShare(null)
+    setError('')
+    setProfileEpoch(epoch => epoch + 1)
+  })
+
   useEffect(() => {
-    if (!actionName) {
+    void loadCurator()
+    void loadMemory()
+  }, [loadCurator, loadMemory, profileEpoch])
+
+  // Tail the most recently launched spawn action (keyed by runId so running the
+  // same action name back-to-back always starts a fresh tail loop).
+  useEffect(() => {
+    if (!actionTarget) {
       return
     }
 
@@ -88,7 +138,7 @@ export function MaintenancePanel() {
 
     const poll = async () => {
       try {
-        const status = await getActionStatus(actionName, 200)
+        const status = await getActionStatus(actionTarget.name, 200)
 
         if (cancelled) {
           return
@@ -115,7 +165,7 @@ export function MaintenancePanel() {
         window.clearTimeout(timer)
       }
     }
-  }, [actionName])
+  }, [actionTarget])
 
   const launch = useCallback(
     async (label: string, start: () => Promise<ActionResponse>) => {
@@ -123,8 +173,9 @@ export function MaintenancePanel() {
 
       try {
         const started = await start()
+        const runId = ++actionRunIdRef.current
         setActionStatus(null)
-        setActionName(started.name)
+        setActionTarget({ name: started.name, runId })
         notify({ kind: 'success', title: mm.actionStarted(label), message: '' })
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
@@ -268,7 +319,19 @@ export function MaintenancePanel() {
       <section>
         <SectionLabel>{mm.curator}</SectionLabel>
         {!curator ? (
-          <PageLoader className="min-h-16" label={mm.curator} />
+          curatorError ? (
+            <div className="flex items-center justify-between gap-3 py-2 text-[length:var(--conversation-caption-font-size)] text-destructive">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span className="truncate">{curatorError}</span>
+              </span>
+              <Button onClick={() => void loadCurator()} size="xs" variant="text">
+                {t.commandCenter.retry}
+              </Button>
+            </div>
+          ) : (
+            <PageLoader className="min-h-16" label={mm.curator} />
+          )
         ) : (
           <div className="flex items-center justify-between gap-3 py-2">
             <div className="min-w-0">
@@ -279,8 +342,8 @@ export function MaintenancePanel() {
                     !curator.enabled
                       ? 'bg-(--ui-bg-quinary) text-(--ui-text-tertiary)'
                       : curator.paused
-                        ? 'bg-amber-500/15 text-amber-400'
-                        : 'bg-emerald-500/15 text-emerald-400'
+                        ? 'bg-(--ui-yellow)/15 text-(--ui-yellow)'
+                        : 'bg-(--ui-green)/15 text-(--ui-green)'
                   )}
                 >
                   {!curator.enabled ? mm.curatorDisabled : curator.paused ? mm.curatorPaused : mm.curatorActive}
@@ -314,7 +377,19 @@ export function MaintenancePanel() {
       <section>
         <SectionLabel>{mm.memoryData}</SectionLabel>
         {!memory ? (
-          <PageLoader className="min-h-16" label={mm.memoryData} />
+          memoryError ? (
+            <div className="flex items-center justify-between gap-3 py-2 text-[length:var(--conversation-caption-font-size)] text-destructive">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <AlertCircle className="size-3.5 shrink-0" />
+                <span className="truncate">{memoryError}</span>
+              </span>
+              <Button onClick={() => void loadMemory()} size="xs" variant="text">
+                {t.commandCenter.retry}
+              </Button>
+            </div>
+          ) : (
+            <PageLoader className="min-h-16" label={mm.memoryData} />
+          )
         ) : (
           <div>
             <div className="py-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">

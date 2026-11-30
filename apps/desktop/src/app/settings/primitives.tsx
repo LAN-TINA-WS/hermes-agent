@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -9,6 +9,8 @@ import type { IconComponent } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
 import { PAGE_INSET_X } from '../layout-constants'
+
+const TOP_SCROLL_MASK = 'linear-gradient(to bottom, transparent 0%, #000 1.25rem, #000 100%)'
 
 // `bare` drops the page gutters + tall bottom pad for embedding in a tighter
 // surface (e.g. the boot-failure recovery card owns its own padding).
@@ -21,9 +23,37 @@ export function SettingsContent({
   bare?: boolean
   revealKey?: string
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+  const [scrolledTop, setScrolledTop] = useState(false)
+
+  useEffect(() => {
+    const el = scrollRef.current
+
+    if (!el) {
+      return
+    }
+
+    const sync = () => {
+      const next = el.scrollTop > 4
+      setScrolledTop(prev => (prev === next ? prev : next))
+    }
+
+    sync()
+    el.addEventListener('scroll', sync, { passive: true })
+
+    return () => {
+      el.removeEventListener('scroll', sync)
+    }
+  }, [revealKey])
+
   return (
     <section className="min-h-0 overflow-hidden">
-      <div className={cn('h-full min-h-0 overflow-y-auto', bare ? 'px-5 pb-6' : cn('pb-20', PAGE_INSET_X))}>
+      <div
+        className={cn('h-full min-h-0 overflow-y-auto', bare ? 'px-5 pb-6' : cn('pb-20', PAGE_INSET_X))}
+        data-scrolled-top={scrolledTop ? 'true' : undefined}
+        ref={scrollRef}
+        style={scrolledTop ? { maskImage: TOP_SCROLL_MASK, WebkitMaskImage: TOP_SCROLL_MASK } : undefined}
+      >
         {revealKey ? (
           <div className="hermes-tab-reveal" key={revealKey}>
             {children}
@@ -103,7 +133,7 @@ export function NavLink({
   return (
     <Button
       className={cn(
-        'flex min-h-7 w-full justify-start gap-2 rounded-md px-2 text-left text-[length:var(--conversation-text-font-size)] transition',
+        'flex min-h-7 w-full justify-start gap-2 rounded-md pl-3 pr-2.5 text-left text-[length:var(--conversation-text-font-size)] transition',
         active
           ? 'bg-(--ui-bg-tertiary) text-foreground'
           : 'text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'

@@ -27,6 +27,7 @@ import { sessionShowsRunningArc } from './session-row-state'
 import { useProfilePrewarm } from './use-profile-prewarm'
 
 interface SidebarSessionRowProps extends React.ComponentProps<'div'> {
+  'data-index'?: number
   session: SessionInfo
   /** TUI-style tree stem for branched sessions (`└─ ` / `├─ `). */
   branchStem?: string
@@ -81,7 +82,7 @@ function SidebarSessionRowImpl({
   const { cancelPrewarm, startPrewarm } = useProfilePrewarm(session.profile)
   const title = sessionTitle(session)
   const age = formatAge(session.last_active || session.started_at, r)
-  const handleLabel = `Reorder ${title}`
+  const handleLabel = t.chatExtras?.reorderSessionAria?.(title) ?? `Reorder ${title}`
   // A handed-off session's live source is local, but it originated on a
   // messaging platform — surface that origin as a small badge so e.g. a
   // Telegram thread continued here still reads as Telegram.
@@ -121,7 +122,7 @@ function SidebarSessionRowImpl({
             >
               <Button
                 aria-label={r.sessionActions}
-                className="size-5 rounded-[4px] bg-transparent text-transparent transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground focus-visible:ring-0 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground group-hover:text-(--ui-text-tertiary) [&_svg]:size-3.5!"
+                className="size-5 rounded-sm bg-transparent text-transparent transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:bg-(--ui-control-active-background) focus-visible:text-foreground focus-visible:ring-0 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground group-hover:text-(--ui-text-tertiary) [&_svg]:size-3.5!"
                 size="icon"
                 variant="ghost"
               >
@@ -136,7 +137,7 @@ function SidebarSessionRowImpl({
           isWorking && 'text-foreground',
           // Opaque surface while lifted so the dragged row erases what's under
           // it (translucency let the rows below bleed through).
-          dragging && 'z-10 cursor-grabbing bg-(--ui-sidebar-surface-background)',
+          dragging && 'z-10 cursor-grabbing bg-(--dt-popover) shadow-sm',
           className
         )}
         data-working={isWorking ? 'true' : undefined}
@@ -235,6 +236,7 @@ function SidebarSessionRowImpl({
                 className="size-4 rounded-[4px] text-[0.5rem] [&_svg]:size-2.5"
                 platformId={handoffSource}
                 platformName={handoffLabel}
+                tone="theme"
               />
             </Tip>
           ) : null}
@@ -270,6 +272,7 @@ function rowPropsEqual(a: SidebarSessionRowProps, b: SidebarSessionRowProps): bo
     a.dragging === b.dragging &&
     a.showProfile === b.showProfile &&
     a.dragHandleProps === b.dragHandleProps &&
+    a['data-index'] === b['data-index'] &&
     a.className === b.className &&
     a.style === b.style
   )

@@ -1,18 +1,21 @@
 import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
+import { useVirtualizer } from '@tanstack/react-virtual'
 import type * as React from 'react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 
 import { ArchiveSkillConfirmDialog } from '@/app/learning/archive-skill-confirm-dialog'
-import { CodeEditor } from '@/components/chat/code-editor'
 import { PageLoader } from '@/components/page-loader'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Codicon } from '@/components/ui/codicon'
 import { CountSkeleton } from '@/components/ui/skeleton'
+import { Switch } from '@/components/ui/switch'
+import { Tip } from '@/components/ui/tooltip'
 import {
   editLearningNode,
   getLearningNode,
+  getSkillContent,
   getSkills,
   getToolsets,
   getUsageAnalytics,
@@ -20,7 +23,10 @@ import {
   setToolsetEnabled
 } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { localizeToolset } from '@/i18n/catalogs'
+import type { Locale } from '@/i18n/types'
 import { isDesktopToolsetVisible } from '@/lib/desktop-toolsets'
+import { normalizeDisplayPath } from '@/lib/display-path'
 import { compactNumber } from '@/lib/format'
 import { queryClient, writeCache } from '@/lib/query-client'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
@@ -49,15 +55,29 @@ import {
 import { PanelEmpty, PanelPill } from '../overlays/panel'
 import { PageSearchShell } from '../page-search-shell'
 import { SETTINGS_ROUTE } from '../routes'
-import { ComputerUsePanel } from '../settings/computer-use-panel'
 import { asText, includesQuery, prettyName, toolNames, toolsetDisplayLabel } from '../settings/helpers'
-import { TerminalBackendPanel } from '../settings/terminal-backend-panel'
-import { ToolsetConfigPanel } from '../settings/toolset-config-panel'
 import type { SetStatusbarItemGroup } from '../shell/statusbar-controls'
 
-import { SkillsHub } from './hub'
-import { McpTab } from './mcp-tab'
 import { $skillsSortDesc, $toolsetsSortDesc } from './store'
+
+const LazyCodeEditor = lazy(() =>
+  import('@/components/chat/code-editor').then(module => ({ default: module.CodeEditor }))
+)
+
+const LazyMcpTab = lazy(() => import('./mcp-tab').then(module => ({ default: module.McpTab })))
+const LazySkillsHub = lazy(() => import('./hub').then(module => ({ default: module.SkillsHub })))
+
+const LazyComputerUsePanel = lazy(() =>
+  import('../settings/computer-use-panel').then(module => ({ default: module.ComputerUsePanel }))
+)
+
+const LazyTerminalBackendPanel = lazy(() =>
+  import('../settings/terminal-backend-panel').then(module => ({ default: module.TerminalBackendPanel }))
+)
+
+const LazyToolsetConfigPanel = lazy(() =>
+  import('../settings/toolset-config-panel').then(module => ({ default: module.ToolsetConfigPanel }))
+)
 
 const SKILLS_MODES = ['skills', 'toolsets', 'mcp', 'hub'] as const
 
@@ -106,36 +126,35 @@ const usageOf = (skill: SkillInfo): number => (typeof skill.usage === 'number' ?
 
 const categoryFor = (skill: SkillInfo): string => asText(skill.category) || 'general'
 
-// Row subtitle: category, with non-default origins badged.
-function skillSubtitle(skill: SkillInfo): React.ReactNode {
-  const category = prettyName(categoryFor(skill))
-  const provenance = skill.provenance
+function categoryLabel(category: string, categories: Record<string, string>): string {
+  return categories[category.trim().toLowerCase()] ?? prettyName(category)
+}
 
-  return (
-    <>
-      <span className="truncate">{category}</span>
-      {provenance === 'agent' && (
-        <Badge className="shrink-0 normal-case" variant="default">
-          learned
-        </Badge>
-      )}
-      {provenance === 'hub' && (
-        <Badge className="shrink-0 normal-case" variant="muted">
-          hub
-        </Badge>
-      )}
-    </>
+function localizedToolsetCopy(toolset: ToolsetInfo, locale: Locale): { description: string; label: string } {
+  return localizeToolset(
+    toolset.name,
+    { description: asText(toolset.description), label: toolsetDisplayLabel(toolset) },
+    locale
   )
 }
 
-function filteredSkills(skills: SkillInfo[], query: string, desc: boolean): SkillInfo[] {
+function filteredSkills(
+  skills: SkillInfo[],
+  query: string,
+  desc: boolean,
+  categories: Record<string, string>
+): SkillInfo[] {
   const q = normalize(query)
   const sign = desc ? 1 : -1
 
   return skills
     .filter(
       skill =>
-        !q || includesQuery(skill.name, q) || includesQuery(skill.description, q) || includesQuery(skill.category, q)
+        !q ||
+        includesQuery(skill.name, q) ||
+        includesQuery(skill.description, q) ||
+        includesQuery(skill.category, q) ||
+        includesQuery(categoryLabel(categoryFor(skill), categories), q)
     )
     .sort((a, b) => sign * (usageOf(b) - usageOf(a)) || asText(a.name).localeCompare(asText(b.name)))
 }
@@ -147,7 +166,8 @@ function filteredToolsets(
   toolsets: ToolsetInfo[],
   query: string,
   toolCalls: Record<string, number>,
-  desc: boolean
+  desc: boolean,
+  locale: Locale
 ): ToolsetInfo[] {
   const q = normalize(query)
   const sign = desc ? 1 : -1
@@ -162,17 +182,21 @@ function filteredToolsets(
         return true
       }
 
+      const localized = localizedToolsetCopy(toolset, locale)
+
       return (
         includesQuery(toolset.name, q) ||
         includesQuery(toolsetDisplayLabel(toolset), q) ||
+        includesQuery(localized.label, q) ||
         includesQuery(toolset.description, q) ||
+        includesQuery(localized.description, q) ||
         toolNames(toolset).some(name => includesQuery(name, q))
       )
     })
     .sort(
       (a, b) =>
         sign * (toolsetCalls(b, toolCalls) - toolsetCalls(a, toolCalls)) ||
-        toolsetDisplayLabel(a).localeCompare(toolsetDisplayLabel(b))
+        localizedToolsetCopy(a, locale).label.localeCompare(localizedToolsetCopy(b, locale).label)
     )
 }
 
@@ -183,7 +207,7 @@ interface SkillsViewProps extends React.ComponentProps<'section'> {
 }
 
 export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...props }: SkillsViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const [mode, setMode] = useRouteEnumParam('tab', SKILLS_MODES, 'skills')
   // $gateway only feeds the MCP tab — gate the subscription so Skills/Toolsets/Hub
   // tabs don't re-render on connect/disconnect/reconnect.
@@ -198,13 +222,17 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
   } = useQuery({
     queryKey: SKILLS_QUERY_KEY,
     queryFn: getSkills,
-    staleTime: 0
+    staleTime: 60_000
   })
 
-  const { data: toolsets, isError: toolsetsFailed } = useQuery({
+  const {
+    data: toolsets,
+    isError: toolsetsFailed,
+    error: toolsetsError
+  } = useQuery({
     queryKey: TOOLSETS_QUERY_KEY,
     queryFn: getToolsets,
-    staleTime: 0
+    staleTime: 60_000
   })
 
   // tool name -> call count over the analytics window. null = still loading
@@ -222,7 +250,8 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
   const refreshCapabilities = useCallback(async () => {
     await Promise.all([
       queryClient.invalidateQueries({ queryKey: SKILLS_QUERY_KEY }),
-      queryClient.invalidateQueries({ queryKey: TOOLSETS_QUERY_KEY })
+      queryClient.invalidateQueries({ queryKey: TOOLSETS_QUERY_KEY }),
+      queryClient.invalidateQueries({ queryKey: ['skill-doc'] })
     ])
 
     invalidateSlashCompletions()
@@ -279,13 +308,13 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
   })
 
   const visibleSkills = useMemo(
-    () => (skills ? filteredSkills(skills, query, skillsSortDesc) : []),
-    [query, skills, skillsSortDesc]
+    () => (skills ? filteredSkills(skills, query, skillsSortDesc, t.skills.categories) : []),
+    [query, skills, skillsSortDesc, t.skills.categories]
   )
 
   const visibleToolsets = useMemo(
-    () => (toolsets ? filteredToolsets(toolsets, query, toolCalls ?? {}, toolsetsSortDesc) : []),
-    [query, toolCalls, toolsets, toolsetsSortDesc]
+    () => (toolsets ? filteredToolsets(toolsets, query, toolCalls ?? {}, toolsetsSortDesc, locale) : []),
+    [locale, query, toolCalls, toolsets, toolsetsSortDesc]
   )
 
   // Bulk actions ("All" master switch, "Disable unused") and the master-switch
@@ -308,7 +337,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
       return [...counts.entries()]
         .sort(([, a], [, b]) => b - a)
         .slice(0, 5)
-        .map(([category]) => t.common.tryHint(category.toLowerCase()))
+        .map(([category]) => t.common.tryHint(categoryLabel(category, t.skills.categories)))
     }
 
     if (mode === 'toolsets' && toolsets?.length) {
@@ -335,40 +364,50 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
 
   // Single toggles are optimistic and silent on success (the row repaints
   // immediately — a toast per flip would spam rapid customization). Errors
-  // revert and notify.
-  async function handleToggleSkill(skill: SkillInfo, enabled: boolean) {
-    setSkills(current => current?.map(row => (row.name === skill.name ? { ...row, enabled } : row)) ?? current)
+  // revert and notify. Stable callbacks keep React.memo(CapRow) effective.
+  const handleSelectSkill = useCallback((name: string) => setSelectedSkill(name), [])
+  const handleSelectToolset = useCallback((name: string) => setSelectedToolset(name), [])
 
-    try {
-      await setSkillEnabled(skill.name, enabled)
-      // A disabled skill loses its `/name` command, so the composer's cached
-      // `/` list has to be dropped along with the row repaint.
-      invalidateSlashCompletions()
-    } catch (err) {
-      setSkills(
-        current => current?.map(row => (row.name === skill.name ? { ...row, enabled: !enabled } : row)) ?? current
-      )
-      notifyError(err, t.skills.failedToUpdate(skill.name))
-    }
-  }
+  const handleToggleSkill = useCallback(
+    async (skillName: string, enabled: boolean) => {
+      setSkills(current => current?.map(row => (row.name === skillName ? { ...row, enabled } : row)) ?? current)
 
-  async function handleToggleToolset(toolset: ToolsetInfo, enabled: boolean) {
-    setToolsets(
-      current =>
-        current?.map(row => (row.name === toolset.name ? { ...row, enabled, available: enabled } : row)) ?? current
-    )
+      try {
+        await setSkillEnabled(skillName, enabled)
+        // A disabled skill loses its `/name` command, so the composer's cached
+        // `/` list has to be dropped along with the row repaint.
+        invalidateSlashCompletions()
+      } catch (err) {
+        setSkills(
+          current => current?.map(row => (row.name === skillName ? { ...row, enabled: !enabled } : row)) ?? current
+        )
+        notifyError(err, t.skills.failedToUpdate(skillName))
+      }
+    },
+    [t.skills]
+  )
 
-    try {
-      await setToolsetEnabled(toolset.name, enabled)
-    } catch (err) {
+  const handleToggleToolset = useCallback(
+    async (toolsetName: string, enabled: boolean) => {
       setToolsets(
         current =>
-          current?.map(row => (row.name === toolset.name ? { ...row, enabled: !enabled, available: !enabled } : row)) ??
-          current
+          current?.map(row => (row.name === toolsetName ? { ...row, enabled, available: enabled } : row)) ?? current
       )
-      notifyError(err, t.skills.failedToUpdate(toolsetDisplayLabel(toolset)))
-    }
-  }
+
+      try {
+        await setToolsetEnabled(toolsetName, enabled)
+      } catch (err) {
+        setToolsets(
+          current =>
+            current?.map(row => (row.name === toolsetName ? { ...row, enabled: !enabled, available: !enabled } : row)) ??
+            current
+        )
+        const target = queryClient.getQueryData<ToolsetInfo[]>(TOOLSETS_QUERY_KEY)?.find(ts => ts.name === toolsetName)
+        notifyError(err, t.skills.failedToUpdate(target ? localizedToolsetCopy(target, locale).label : toolsetName))
+      }
+    },
+    [locale, t.skills]
+  )
 
   // Sequential on purpose: each toggle is a config read-modify-write on the
   // backend; parallel calls would race the disabled-list save.
@@ -509,7 +548,9 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
         title: t.skills.skillUpdated,
         message: t.skills.appliesToNewSessions(skillEditor.name)
       })
+      const editedName = skillEditor.name
       setSkillEditor(null)
+      void queryClient.invalidateQueries({ queryKey: ['skill-doc', editedName] })
       void refreshCapabilities()
     } catch (err) {
       notifyError(err, skillEditor.name)
@@ -529,14 +570,16 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
       onClose={() => setSkillEditor(null)}
       title={<span className="text-[0.68rem] font-normal text-muted-foreground/60">{skillEditor.name}/SKILL.md</span>}
     >
-      <CodeEditor
-        filePath="SKILL.md"
-        initialValue={skillEditor.content}
-        key={skillEditor.name}
-        onCancel={() => setSkillEditor(null)}
-        onChange={setSkillDraft}
-        onSave={() => void saveSkillEdit()}
-      />
+      <Suspense fallback={<PageLoader className="min-h-32" />}>
+        <LazyCodeEditor
+          filePath="SKILL.md"
+          initialValue={skillEditor.content}
+          key={skillEditor.name}
+          onCancel={() => setSkillEditor(null)}
+          onChange={setSkillDraft}
+          onSave={() => void saveSkillEdit()}
+        />
+      </Suspense>
     </DetailPane>
   )
 
@@ -566,28 +609,37 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
       ]}
     >
       {mode === 'hub' ? (
-        <SkillsHub query={query} />
+        <Suspense fallback={<PageLoader label={t.skills.loading} />}>
+          <LazySkillsHub query={query} />
+        </Suspense>
       ) : mode === 'mcp' ? (
-        <McpTab gateway={gateway} />
-      ) : (skillsFailed || toolsetsFailed) && (!skills || !toolsets) ? (
-        <PanelEmpty
-          action={
-            <Button onClick={() => void refreshCapabilities()} size="sm">
-              {t.skills.refresh}
-            </Button>
-          }
-          description={skillsError instanceof Error ? skillsError.message : undefined}
-          icon="error"
-          title={t.skills.skillsLoadFailed}
-        />
-      ) : !skills || !toolsets ? (
-        <PageLoader label={t.skills.loading} />
+        <Suspense fallback={<PageLoader label={t.skills.loading} />}>
+          <LazyMcpTab gateway={gateway} />
+        </Suspense>
       ) : mode === 'skills' ? (
-        visibleSkills.length === 0 ? (
-          capabilityEmpty('skills')
+        skillsFailed && !skills ? (
+          <div className="flex h-full min-h-0 flex-1">
+            <PanelEmpty
+              action={
+                <Button onClick={() => void refreshCapabilities()} size="sm">
+                  {t.skills.refresh}
+                </Button>
+              }
+              description={skillsError?.message}
+              icon="error"
+              title={t.skills.skillsLoadFailed}
+            />
+          </div>
+        ) : !skills ? (
+          <PageLoader label={t.skills.loading} />
+        ) : visibleSkills.length === 0 ? (
+          capabilityEmpty(t.skills.tabSkills)
         ) : (
           <MasterDetail pane={skillEditorPane} split="wide">
-            <ListColumn
+            <VirtualizedSkillsList
+              activeSkillName={activeSkill?.name ?? null}
+              bulkBusy={bulkBusy}
+              categories={t.skills.categories}
               header={
                 <ListStrip
                   left={sortButton(skillsSortDesc, () => $skillsSortDesc.set(!$skillsSortDesc.get()))}
@@ -602,35 +654,41 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
                   }
                 />
               }
-            >
-              {visibleSkills.map(skill => (
-                <CapRow
-                  active={activeSkill?.name === skill.name}
-                  busy={bulkBusy}
-                  enabled={skill.enabled}
-                  key={skill.name}
-                  meta={usageOf(skill) > 0 ? `×${compactNumber(usageOf(skill))}` : undefined}
-                  onSelect={() => setSelectedSkill(skill.name)}
-                  onToggle={enabled => void handleToggleSkill(skill, enabled)}
-                  subtitle={skillSubtitle(skill)}
-                  title={skill.name}
-                  toggleLabel={skill.name}
-                />
-              ))}
-            </ListColumn>
+              onSelect={handleSelectSkill}
+              onToggle={handleToggleSkill}
+              provenanceLabels={t.skills.provenance}
+              skills={visibleSkills}
+            />
             <DetailColumn footer={t.skills.changesApplyNewSessions} revealKey={activeSkill?.name}>
               {activeSkill && (
                 <SkillDetail
+                  busy={bulkBusy}
                   onArchive={() => setArchiveTarget(activeSkill.name)}
                   onEdit={() => void openSkillEditor(activeSkill.name)}
+                  onToggle={enabled => void handleToggleSkill(activeSkill.name, enabled)}
                   skill={activeSkill}
                 />
               )}
             </DetailColumn>
           </MasterDetail>
         )
+      ) : toolsetsFailed && !toolsets ? (
+        <div className="flex h-full min-h-0 flex-1">
+          <PanelEmpty
+            action={
+              <Button onClick={() => void refreshCapabilities()} size="sm">
+                {t.skills.refresh}
+              </Button>
+            }
+            description={toolsetsError?.message}
+            icon="error"
+            title={t.skills.skillsLoadFailed}
+          />
+        </div>
+      ) : !toolsets ? (
+        <PageLoader label={t.skills.loading} />
       ) : visibleToolsets.length === 0 ? (
-        capabilityEmpty('tools')
+        capabilityEmpty(t.skills.tabToolsets)
       ) : (
         <MasterDetail split="wide">
           <ListColumn
@@ -642,7 +700,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
             }
           >
             {visibleToolsets.map(toolset => {
-              const label = toolsetDisplayLabel(toolset)
+              const { description, label } = localizedToolsetCopy(toolset, locale)
               const calls = toolCalls ? toolsetCalls(toolset, toolCalls) : null
 
               return (
@@ -650,6 +708,7 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
                   active={activeToolset?.name === toolset.name}
                   busy={bulkBusy}
                   enabled={toolset.enabled}
+                  itemId={toolset.name}
                   key={toolset.name}
                   meta={
                     calls === null ? (
@@ -657,12 +716,12 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
                     ) : calls > 0 ? (
                       `×${compactNumber(calls)}`
                     ) : (
-                      `${toolNames(toolset).length} tools`
+                      t.skills.detailExtras.toolsCount(toolNames(toolset).length)
                     )
                   }
-                  onSelect={() => setSelectedToolset(toolset.name)}
-                  onToggle={checked => void handleToggleToolset(toolset, checked)}
-                  subtitle={asText(toolset.description)}
+                  onSelect={handleSelectToolset}
+                  onToggle={handleToggleToolset}
+                  subtitle={description}
                   title={label}
                   toggleLabel={t.skills.toggleToolset(label, !toolset.enabled)}
                 />
@@ -702,6 +761,86 @@ export function SkillsView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...p
   )
 }
 
+function VirtualizedSkillsList({
+  activeSkillName,
+  bulkBusy,
+  categories,
+  header,
+  onSelect,
+  onToggle,
+  provenanceLabels,
+  skills
+}: {
+  activeSkillName: null | string
+  bulkBusy: boolean
+  categories: Record<string, string>
+  header: React.ReactNode
+  onSelect: (name: string) => void
+  onToggle: (name: string, enabled: boolean) => void
+  provenanceLabels: { agent: string; bundled: string; hub: string }
+  skills: SkillInfo[]
+}) {
+  const scrollRef = useRef<HTMLDivElement | null>(null)
+
+  const virtualizer = useVirtualizer({
+    count: skills.length,
+    estimateSize: () => 56,
+    getScrollElement: () => scrollRef.current,
+    initialRect: { height: 600, width: 320 },
+    overscan: 8
+  })
+
+  return (
+    <ListColumn header={header} scrollRef={scrollRef}>
+      <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+        {virtualizer.getVirtualItems().map(virtualRow => {
+          const skill = skills[virtualRow.index]
+
+          if (!skill) {
+            return null
+          }
+
+          const provenance = skill.provenance
+
+          const badgeLabel =
+            provenance === 'agent'
+              ? provenanceLabels.agent
+              : provenance === 'hub'
+                ? provenanceLabels.hub
+                : undefined
+
+          const badgeVariant = provenance === 'agent' ? 'default' : 'muted'
+
+          return (
+            <div
+              className="absolute inset-x-0 top-0 pb-0.5"
+              data-index={virtualRow.index}
+              key={skill.name}
+              ref={virtualizer.measureElement}
+              style={{ transform: `translateY(${virtualRow.start}px)` }}
+            >
+              <CapRow
+                active={activeSkillName === skill.name}
+                badgeLabel={badgeLabel}
+                badgeVariant={badgeVariant}
+                busy={bulkBusy}
+                enabled={skill.enabled}
+                itemId={skill.name}
+                meta={usageOf(skill) > 0 ? `×${compactNumber(usageOf(skill))}` : undefined}
+                onSelect={onSelect}
+                onToggle={onToggle}
+                subtitle={categoryLabel(categoryFor(skill), categories)}
+                title={skill.name}
+                toggleLabel={skill.name}
+              />
+            </div>
+          )
+        })}
+      </div>
+    </ListColumn>
+  )
+}
+
 // Shared inspector header — mirrors Messaging's PlatformDetail so Skills and
 // Tools share one title/description block and tab switches don't jump.
 function DetailHeader({
@@ -726,39 +865,342 @@ function DetailHeader({
   )
 }
 
-function SkillDetail({ onArchive, onEdit, skill }: { onArchive: () => void; onEdit: () => void; skill: SkillInfo }) {
+const LazyCompactMarkdown = lazy(() =>
+  import('@/components/chat/compact-markdown').then(module => ({ default: module.CompactMarkdown }))
+)
+
+interface ParsedSkillDoc {
+  body: string
+  tags: string[]
+  version?: string
+}
+
+function parseYamlListField(frontmatter: string, field: string): string[] {
+  const inline = frontmatter.match(new RegExp(`^${field}:\\s*\\[([^\\]]+)\\]`, 'm'))
+
+  if (inline) {
+    return inline[1]
+      .split(',')
+      .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean)
+  }
+
+  const block = frontmatter.match(new RegExp(`^${field}:\\s*\\n((?:[ \\t]+-[^\\n]+\\n?)+)`, 'm'))
+
+  if (block) {
+    return block[1]
+      .split(/\r?\n/)
+      .map(line => line.replace(/^\s*-\s*/, '').trim().replace(/^['"]|['"]$/g, ''))
+      .filter(Boolean)
+  }
+
+  const scalar = frontmatter.match(new RegExp(`^${field}:\\s*(.+)$`, 'm'))
+
+  if (scalar) {
+    const val = scalar[1].trim().replace(/^['"]|['"]$/g, '')
+
+    return val ? [val] : []
+  }
+
+  return []
+}
+
+function parseSkillMarkdown(raw: string): ParsedSkillDoc {
+  const trimmed = raw.trim()
+  const fmMatch = trimmed.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n?([\s\S]*)$/)
+
+  if (!fmMatch) {
+    return { body: trimmed, tags: [] }
+  }
+
+  const fm = fmMatch[1]
+  const body = fmMatch[2].trim()
+  const versionMatch = fm.match(/^version:\s*(.+)$/m)
+
+  return {
+    body,
+    tags: parseYamlListField(fm, 'tags').slice(0, 8),
+    version: versionMatch?.[1]?.trim().replace(/^['"]|['"]$/g, '') || undefined
+  }
+}
+
+const SKILL_DOC_PREVIEW_LIMIT = 10_000
+const SKILL_DOC_PREVIEW_TARGET = 8_000
+
+function sliceSkillMarkdownPreview(body: string): string {
+  if (body.length <= SKILL_DOC_PREVIEW_LIMIT) {
+    return body
+  }
+
+  let cut = -1
+  const minCut = Math.max(2_000, SKILL_DOC_PREVIEW_TARGET - 1_500)
+  const headingIdx = body.lastIndexOf('\n#', SKILL_DOC_PREVIEW_TARGET)
+
+  if (headingIdx >= minCut) {
+    cut = headingIdx
+  }
+
+  if (cut < 0) {
+    const paraIdx = body.lastIndexOf('\n\n', SKILL_DOC_PREVIEW_TARGET)
+
+    if (paraIdx >= minCut) {
+      cut = paraIdx
+    }
+  }
+
+  if (cut < 0) {
+    const nextPara = body.indexOf('\n\n', SKILL_DOC_PREVIEW_TARGET)
+
+    if (nextPara > 0 && nextPara <= SKILL_DOC_PREVIEW_TARGET + 1_200) {
+      cut = nextPara
+    }
+  }
+
+  if (cut < 0) {
+    const lineIdx = body.lastIndexOf('\n', SKILL_DOC_PREVIEW_TARGET)
+    cut = lineIdx >= minCut ? lineIdx : SKILL_DOC_PREVIEW_TARGET
+  }
+
+  let preview = body.slice(0, cut).trimEnd()
+  const fenceMatches = preview.match(/^\s*```/gm)
+
+  // Avoid slicing inside an open fenced code block — close it cleanly.
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    preview = `${preview}\n\`\`\``
+  }
+
+  return preview
+}
+
+function formatDocumentSize(text: string): string {
+  const bytes = new TextEncoder().encode(text).length
+  const kb = Math.max(1, Math.round(bytes / 1024))
+
+  return `${kb} KB`
+}
+
+function SkillDetail({
+  busy,
+  onArchive,
+  onEdit,
+  onToggle,
+  skill
+}: {
+  busy: boolean
+  onArchive: () => void
+  onEdit: () => void
+  onToggle: (enabled: boolean) => void
+  skill: SkillInfo
+}) {
   const { t } = useI18n()
+  const extras = t.skills.detailExtras
   // Only learned/local skills are the user's to rewrite or archive — bundled
   // and hub skills are managed by their sources.
   const editable = skill.provenance === 'agent'
+  const usage = usageOf(skill)
+  const [copiedSkill, setCopiedSkill] = useState<string | null>(null)
+  const [expandedDocSkill, setExpandedDocSkill] = useState<string | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const copiedPath = copiedSkill === skill.name
+  const docExpanded = expandedDocSkill === skill.name
+
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+      }
+    },
+    []
+  )
+
+  const docQuery = useQuery({
+    queryKey: ['skill-doc', skill.name],
+    queryFn: async () => {
+      try {
+        const res = await getSkillContent(skill.name)
+
+        if (res?.content) {
+          return res
+        }
+      } catch {
+        // Fallback to learning node endpoint for older gateways.
+      }
+
+      const node = await getLearningNode(skill.name)
+
+      return { content: node?.content ?? '', name: skill.name, path: undefined }
+    },
+    staleTime: 60_000,
+    retry: false
+  })
+
+  const parsed = useMemo(() => parseSkillMarkdown(docQuery.data?.content ?? ''), [docQuery.data?.content])
+  const isLargeDoc = parsed.body.length > SKILL_DOC_PREVIEW_LIMIT
+
+  const previewBody = useMemo(
+    () => (isLargeDoc ? sliceSkillMarkdownPreview(parsed.body) : parsed.body),
+    [isLargeDoc, parsed.body]
+  )
+
+  const docSizeLabel = useMemo(() => (isLargeDoc ? formatDocumentSize(parsed.body) : ''), [isLargeDoc, parsed.body])
+  const markdownToRender = useDeferredValue(isLargeDoc && !docExpanded ? previewBody : parsed.body)
+  const displayPath = docQuery.data?.path ? normalizeDisplayPath(docQuery.data.path) : ''
+
+  const copyPath = () => {
+    const rawPath = docQuery.data?.path
+
+    if (!rawPath) {
+      return
+    }
+
+    void navigator.clipboard
+      .writeText(rawPath)
+      .then(() => {
+        setCopiedSkill(skill.name)
+
+        if (copyTimerRef.current !== null) {
+          window.clearTimeout(copyTimerRef.current)
+        }
+
+        copyTimerRef.current = window.setTimeout(() => {
+          setCopiedSkill(null)
+          copyTimerRef.current = null
+        }, 1600)
+      })
+      .catch(() => {})
+  }
 
   return (
-    <>
-      <DetailHeader
-        description={asText(skill.description) || t.skills.noDescription}
-        pills={
-          <>
-            <PanelPill>{prettyName(categoryFor(skill))}</PanelPill>
-            {skill.provenance && skill.provenance !== 'bundled' && (
-              <PanelPill tone={skill.provenance === 'agent' ? 'good' : 'muted'}>
-                {t.skills.provenance[skill.provenance]}
-              </PanelPill>
-            )}
-          </>
-        }
-        title={skill.name}
-      />
-      {editable && (
-        <div className="flex items-center gap-2">
-          <Button onClick={onEdit} size="xs" variant="text">
-            {t.skills.edit}
-          </Button>
-          <Button className="text-destructive hover:text-destructive" onClick={onArchive} size="xs" variant="text">
-            {t.skills.archive}
-          </Button>
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1">
+          <DetailHeader
+            description={asText(skill.description) || t.skills.noDescription}
+            pills={
+              <>
+                <PanelPill>{categoryLabel(categoryFor(skill), t.skills.categories)}</PanelPill>
+                {skill.provenance && skill.provenance !== 'bundled' && (
+                  <PanelPill tone={skill.provenance === 'agent' ? 'good' : 'muted'}>
+                    {t.skills.provenance[skill.provenance]}
+                  </PanelPill>
+                )}
+                {parsed.version && <PanelPill tone="muted">v{parsed.version}</PanelPill>}
+                {usage > 0 && <PanelPill tone="muted">{extras.usedTimes(compactNumber(usage))}</PanelPill>}
+              </>
+            }
+            title={skill.name}
+          />
+        </div>
+        <div className="flex shrink-0 items-center gap-2 pt-0.5">
+          {editable && (
+            <>
+              <Button className="h-7 gap-1.5 rounded-lg px-2.5 text-xs" onClick={onEdit} size="xs" variant="outline">
+                <Codicon name="edit" size="0.75rem" />
+                {t.skills.edit}
+              </Button>
+              <Button
+                className="h-7 gap-1.5 rounded-lg border border-destructive/25 bg-destructive/5 px-2.5 text-xs text-destructive hover:bg-destructive/12 hover:text-destructive"
+                onClick={onArchive}
+                size="xs"
+                variant="ghost"
+              >
+                <Codicon name="archive" size="0.75rem" />
+                {t.skills.archive}
+              </Button>
+            </>
+          )}
+          <div className="flex h-7 items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary)/70 bg-(--ui-bg-tertiary)/40 px-2.5">
+            <span className="text-xs font-medium text-(--ui-text-secondary)">
+              {skill.enabled ? extras.enabled : extras.disabled}
+            </span>
+            <Switch
+              aria-label={skill.name}
+              checked={skill.enabled}
+              disabled={busy}
+              onCheckedChange={onToggle}
+              size="xs"
+            />
+          </div>
+        </div>
+      </div>
+
+      {(displayPath || parsed.tags.length > 0) && (
+        <div className="space-y-2 border-y border-(--ui-stroke-tertiary)/55 py-2.5">
+          {displayPath && (
+            <Tip label={extras.clickToCopyPath}>
+              <button
+                className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-(--ui-stroke-tertiary)/65 bg-(--ui-bg-tertiary)/35 px-3 py-1.5 font-mono text-[0.72rem] text-(--ui-text-secondary) transition-colors hover:border-(--ui-stroke-secondary) hover:text-foreground"
+                onClick={copyPath}
+                type="button"
+              >
+                <span className="flex min-w-0 items-center gap-2">
+                  <Codicon className="shrink-0 opacity-75" name="file-code" size="0.78rem" />
+                  <span className="truncate">{displayPath}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-1 font-sans text-[0.6875rem] text-(--ui-text-tertiary)">
+                  <Codicon name={copiedPath ? 'check' : 'copy'} size="0.72rem" />
+                  <span>{copiedPath ? extras.copied : extras.copyPath}</span>
+                </span>
+              </button>
+            </Tip>
+          )}
+          {parsed.tags.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {parsed.tags.map(tag => (
+                <span
+                  className="rounded-full border border-(--ui-stroke-tertiary)/70 bg-(--ui-bg-secondary)/50 px-2 py-0.5 text-[0.6875rem] text-(--ui-text-secondary)"
+                  key={tag}
+                >
+                  #{tag}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
-    </>
+
+      <div className="rounded-xl border border-(--ui-stroke-secondary)/75 bg-(--ui-bg-elevated)/65 p-5">
+        <div className="mb-3 flex items-center justify-between border-b border-(--ui-stroke-tertiary)/50 pb-2">
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground/90">
+            <Codicon className="opacity-75" name="book" size="0.8125rem" />
+            {extras.instructionsHeading}
+          </span>
+        </div>
+        {docQuery.isLoading ? (
+          <div className="space-y-2.5 py-2">
+            <div className="h-3.5 w-2/5 animate-pulse rounded bg-(--ui-bg-tertiary)/85" />
+            <div className="h-3 w-full animate-pulse rounded bg-(--ui-bg-tertiary)/70" />
+            <div className="h-3 w-5/6 animate-pulse rounded bg-(--ui-bg-tertiary)/70" />
+            <div className="h-3 w-3/4 animate-pulse rounded bg-(--ui-bg-tertiary)/60" />
+          </div>
+        ) : parsed.body ? (
+          <Suspense
+            fallback={
+              <div className="space-y-2.5 py-2">
+                <div className="h-3 w-full animate-pulse rounded bg-(--ui-bg-tertiary)/70" />
+                <div className="h-3 w-5/6 animate-pulse rounded bg-(--ui-bg-tertiary)/60" />
+              </div>
+            }
+          >
+            <LazyCompactMarkdown className="text-[0.8125rem] leading-[1.68]" text={markdownToRender} />
+            {isLargeDoc && (
+              <div className="mt-4 flex justify-center border-t border-(--ui-stroke-tertiary)/50 pt-3">
+                <Button
+                  onClick={() => setExpandedDocSkill(docExpanded ? null : skill.name)}
+                  size="xs"
+                  type="button"
+                  variant="outline"
+                >
+                  {docExpanded ? t.skills.collapseDocument : t.skills.showFullDocument(docSizeLabel)}
+                </Button>
+              </div>
+            )}
+          </Suspense>
+        ) : (
+          <p className="py-2 text-xs text-(--ui-text-tertiary)">{extras.noInstructions}</p>
+        )}
+      </div>
+    </div>
   )
 }
 
@@ -771,16 +1213,16 @@ function ToolsetDetail({
   toolCalls: Record<string, number>
   onConfiguredChange: () => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const navigate = useNavigate()
   const tools = toolNames(toolset)
-  const label = toolsetDisplayLabel(toolset)
+  const { description, label } = localizedToolsetCopy(toolset, locale)
 
   return (
     <>
       {/* "Configured" as a resting state is noise — only the warn state earns a pill. */}
       <DetailHeader
-        description={asText(toolset.description) || t.skills.noDescription}
+        description={description || t.skills.noDescription}
         pills={!toolset.configured && <PanelPill tone="warn">{t.skills.needsKeys}</PanelPill>}
         title={label}
       />
@@ -816,9 +1258,19 @@ function ToolsetDetail({
           </div>
         </div>
       )}
-      {toolset.name === 'computer_use' && <ComputerUsePanel onConfiguredChange={onConfiguredChange} />}
-      {toolset.name === 'terminal' && <TerminalBackendPanel onConfiguredChange={onConfiguredChange} />}
-      <ToolsetConfigPanel key={toolset.name} onConfiguredChange={onConfiguredChange} toolset={toolset.name} />
+      {toolset.name === 'computer_use' && (
+        <Suspense fallback={<PageLoader className="min-h-16" />}>
+          <LazyComputerUsePanel onConfiguredChange={onConfiguredChange} />
+        </Suspense>
+      )}
+      {toolset.name === 'terminal' && (
+        <Suspense fallback={<PageLoader className="min-h-16" />}>
+          <LazyTerminalBackendPanel onConfiguredChange={onConfiguredChange} />
+        </Suspense>
+      )}
+      <Suspense fallback={<PageLoader className="min-h-16" />}>
+        <LazyToolsetConfigPanel key={toolset.name} onConfiguredChange={onConfiguredChange} toolset={toolset.name} />
+      </Suspense>
     </>
   )
 }

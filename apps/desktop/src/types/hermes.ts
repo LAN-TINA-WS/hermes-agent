@@ -480,6 +480,9 @@ export interface SessionInfo {
    *  continuation tip. Stable across compressions — used as the durable id for
    *  pins so a pinned conversation survives auto-compression. */
   _lineage_root_id?: null | string
+  api_call_count?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
   input_tokens: number
   is_active: boolean
   last_active: number
@@ -612,6 +615,7 @@ export interface SessionResumeResponse {
   message_count: number
   messages: SessionMessage[]
   messages_omitted?: boolean
+  pending_prompts?: Array<{ event: string; payload: Record<string, unknown> }>
   resumed: string
   running?: boolean
   session_id: string
@@ -660,6 +664,8 @@ export interface UsageStats {
   last_prompt_tokens?: number
   last_tps?: number
   output: number
+  prompt?: number
+  session_cache_hit_percent?: number
   total: number
   vertex_region?: string
   vertex_region_failover?: boolean
@@ -726,25 +732,47 @@ export interface AnalyticsDailyEntry {
   actual_cost: number
   api_calls: number
   cache_read_tokens: number
+  cache_write_tokens?: number
   day: string
   estimated_cost: number
   input_tokens: number
   output_tokens: number
+  prompt_tokens?: number
   reasoning_tokens: number
   sessions: number
+  total_tokens?: number
 }
 
 export interface AnalyticsModelEntry {
   api_calls: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
   estimated_cost: number
   input_tokens: number
   model: string
   output_tokens: number
+  prompt_tokens?: number
+  reasoning_tokens?: number
   sessions: number
+  total_tokens?: number
+}
+
+export interface AnalyticsTaskEntry {
+  api_calls: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+  estimated_cost: number
+  input_tokens: number
+  models?: string[]
+  output_tokens: number
+  prompt_tokens?: number
+  task: string
+  total_tokens?: number
 }
 
 export interface AnalyticsResponse {
   by_model: AnalyticsModelEntry[]
+  by_task?: AnalyticsTaskEntry[]
   daily: AnalyticsDailyEntry[]
   period_days: number
   skills: {
@@ -782,11 +810,36 @@ export interface AnalyticsTotals {
   total_actual_cost: number
   total_api_calls: null | number
   total_cache_read: null | number
+  total_cache_write?: null | number
   total_estimated_cost: number
   total_input: null | number
   total_output: null | number
+  total_prompt?: null | number
   total_reasoning: null | number
   total_sessions: number
+  total_tokens?: null | number
+}
+
+export interface ArtifactApiItem {
+  href?: string
+  id?: string
+  kind: 'file' | 'image' | 'link'
+  label?: string
+  profile?: null | string
+  session_id?: string
+  session_title?: string
+  sessionId?: string
+  sessionTitle?: string
+  timestamp?: number
+  value: string
+}
+
+export interface ArtifactsResponse {
+  artifacts?: ArtifactApiItem[]
+  items?: ArtifactApiItem[]
+  sessions_scanned?: number
+  total?: number
+  total_sessions_scanned?: number
 }
 
 export interface CronJob {

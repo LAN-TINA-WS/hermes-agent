@@ -28,6 +28,7 @@
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 
+import { getElectronLocale, htmlDirForLocale, tElectron } from './i18n'
 import {
   buildNativeAuthorizeUrl,
   generatePkcePair,
@@ -42,15 +43,31 @@ import {
 // authenticates, gets redirected back). Matches the server-side pending TTL.
 const DEFAULT_LOGIN_TIMEOUT_MS = 5 * 60 * 1000
 
+function escapeHtml(text: string): string {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+}
+
 // The minimal page the browser lands on after the gateway redirect. No tokens,
-// no secrets — just a close affordance. Served for any loopback request so a
-// favicon probe doesn't look like a failure.
-const DONE_HTML =
-  '<!doctype html><meta charset="utf-8"><title>Signed in</title>' +
-  '<body style="font:15px system-ui;margin:3rem;text-align:center">' +
-  '<h2>&#10003; Signed in to Hermes</h2>' +
-  '<p>You can close this window and return to the app.</p>' +
-  '<script>setTimeout(()=>window.close(),800)</script>'
+// no secrets — just a close affordance. Rendered dynamically per active locale.
+export function buildNativeLoginDoneHtml(): string {
+  const locale = getElectronLocale()
+  const dir = htmlDirForLocale(locale)
+  const title = escapeHtml(tElectron('oauth.doneTitle', undefined, locale))
+  const heading = escapeHtml(tElectron('oauth.doneHeading', undefined, locale))
+  const body = escapeHtml(tElectron('oauth.doneBody', undefined, locale))
+
+  return (
+    `<!doctype html><html lang="${locale}" dir="${dir}"><meta charset="utf-8"><title>${title}</title>` +
+    '<body style="font:15px system-ui;margin:3rem;text-align:center">' +
+    `<h2>&#10003; ${heading}</h2>` +
+    `<p>${body}</p>` +
+    '<script>setTimeout(()=>window.close(),800)</script></body></html>'
+  )
+}
 
 export interface NativeLoginDeps {
   /** Open a URL in the user's system browser (shell.openExternal). */
@@ -99,7 +116,7 @@ export async function runNativeLogin(
       // Always answer the browser with the close page — we never surface the
       // outcome to the browser, only to the app.
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
-      res.end(DONE_HTML)
+      res.end(buildNativeLoginDoneHtml())
 
       if (settled) {
         return
@@ -189,12 +206,7 @@ export async function runNativeLogin(
       })
 
       timer = setTimeout(() => {
-        fail(
-          new Error(
-            'Native sign-in timed out. The browser window may not have completed ' +
-              'sign-in; open Settings → Gateway and try again.'
-          )
-        )
+        fail(new Error(tElectron('oauth.timedOut')))
       }, timeoutMs)
 
       log(`[native-oauth] loopback listening on 127.0.0.1:${addr.port}; opening system browser`)
@@ -202,9 +214,9 @@ export async function runNativeLogin(
       deps.openExternal(authorizeUrl).catch(error => {
         fail(
           new Error(
-            `Could not open the system browser for native sign-in: ${
-              error instanceof Error ? error.message : String(error)
-            }`
+            tElectron('oauth.openBrowserFailed', {
+              error: error instanceof Error ? error.message : String(error)
+            })
           )
         )
       })

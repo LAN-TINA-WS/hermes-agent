@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 
+import { translateNow } from '@/i18n'
 import { persistBoolean, persistString, storedBoolean, storedString } from '@/lib/storage'
 import { capitalize } from '@/lib/text'
 import { $gateway } from '@/store/gateway'
@@ -70,7 +71,7 @@ export function cleanPetName(prompt: string): string {
 
   const name = picked.map(capitalize).join(' ').slice(0, 28).trim()
 
-  return name || 'Pet'
+  return name || translateNow('pet.toasts.fallbackName')
 }
 
 export interface PetDraft {
@@ -225,7 +226,7 @@ function notifyPetGenDone(title: string, message: string, kind: 'error' | 'succe
     return
   }
 
-  notify({ kind, title, message, action: { label: 'View', onClick: openPetGenerate } })
+  notify({ kind, title, message, action: { label: translateNow('pet.toasts.viewAction'), onClick: openPetGenerate } })
   // Pet generation isn't tied to a chat session — mark it global so the OS
   // notification fires whenever the user is away, even with no active session
   // (the common case: generating from the command center with no conversation).
@@ -422,16 +423,20 @@ export async function generateDrafts(request: GatewayRequest, options: GenerateO
     }
 
     if (!result?.ok || !result.drafts?.length) {
-      throw new Error('generation produced no drafts')
+      throw new Error(translateNow('pet.toasts.noDraftsError'))
     }
 
     $petGenToken.set(result.token)
     // Keep a concept for the hatch row prompts even on an image-only generate.
-    $petGenPrompt.set(prompt || 'a custom pet')
+    $petGenPrompt.set(prompt || translateNow('pet.toasts.customPetFallback'))
     $petGenDrafts.set(result.drafts)
     $petGenSelected.set(result.drafts[0]?.index ?? 0)
     $petGenStatus.set('ready')
-    notifyPetGenDone('Pet drafts ready', 'Your pet looks finished — pick one to hatch.', 'success')
+    notifyPetGenDone(
+      translateNow('pet.toasts.draftsReadyTitle'),
+      translateNow('pet.toasts.draftsReadyMessage'),
+      'success'
+    )
 
     return true
   } catch (e) {
@@ -443,8 +448,12 @@ export async function generateDrafts(request: GatewayRequest, options: GenerateO
       $petGenStatus.set('stale')
     } else {
       $petGenStatus.set('error')
-      $petGenError.set(e instanceof Error ? e.message : 'Could not generate pet drafts.')
-      notifyPetGenDone('Pet generation failed', 'Reopen to try again.', 'error')
+      $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.generateFailedError'))
+      notifyPetGenDone(
+        translateNow('pet.toasts.generateFailedTitle'),
+        translateNow('pet.toasts.generateFailedMessage'),
+        'error'
+      )
     }
 
     return false
@@ -545,12 +554,12 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
     }
 
     if (!result?.ok || !result.pet?.spritesheetBase64) {
-      throw new Error('hatch produced no preview')
+      throw new Error(translateNow('pet.toasts.noHatchPreviewError'))
     }
 
     $petGenPreview.set({ ...result.pet, enabled: true })
     $petGenStatus.set('preview')
-    notifyPetGenDone('Your pet hatched', 'Reopen to name and adopt it.', 'success')
+    notifyPetGenDone(translateNow('pet.toasts.hatchedTitle'), translateNow('pet.toasts.hatchedMessage'), 'success')
 
     return true
   } catch (e) {
@@ -559,8 +568,8 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
     }
 
     $petGenStatus.set('error')
-    $petGenError.set(e instanceof Error ? e.message : 'Could not hatch the pet.')
-    notifyPetGenDone('Hatching failed', 'Reopen to try again.', 'error')
+    $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.hatchFailedError'))
+    notifyPetGenDone(translateNow('pet.toasts.hatchFailedTitle'), translateNow('pet.toasts.hatchFailedMessage'), 'error')
 
     return false
   } finally {
@@ -618,7 +627,7 @@ export async function adoptHatched(request: GatewayRequest, name?: string): Prom
     })
 
     if (!result?.ok) {
-      throw new Error('adopt failed')
+      throw new Error(translateNow('pet.toasts.adoptFailedMessage'))
     }
 
     // pet.select already set the active mascot (disk + config). Reflect it
@@ -629,7 +638,7 @@ export async function adoptHatched(request: GatewayRequest, name?: string): Prom
     return { ok: true, slug: result.slug, displayName: result.displayName }
   } catch (e) {
     $petGenStatus.set('preview')
-    $petGenError.set(e instanceof Error ? e.message : 'Could not adopt the pet.')
+    $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.adoptFailedError'))
 
     return { ok: false }
   }

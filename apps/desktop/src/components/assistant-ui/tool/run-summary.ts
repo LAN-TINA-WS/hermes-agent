@@ -1,3 +1,5 @@
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { summarizeShellCommand } from '@/lib/summarize-command'
 
 import { fileEditBasename, firstStringField, isFileEditTool, parseMaybeObject } from './fallback-model'
@@ -24,12 +26,12 @@ type RunCategory = 'delegate' | 'edit' | 'explore' | 'other' | 'run'
 // category happens to be live.
 const CATEGORY_ORDER: readonly RunCategory[] = ['edit', 'explore', 'run', 'delegate', 'other']
 
-const CATEGORY_COPY: Record<RunCategory, { noun: [string, string]; past: string; present: string }> = {
-  delegate: { noun: ['task', 'tasks'], past: 'Delegated', present: 'Delegating' },
-  edit: { noun: ['file', 'files'], past: 'Edited', present: 'Editing' },
-  explore: { noun: ['file', 'files'], past: 'Explored', present: 'Exploring' },
-  other: { noun: ['tool', 'tools'], past: 'Used', present: 'Using' },
-  run: { noun: ['command', 'commands'], past: 'Ran', present: 'Running' }
+const CATEGORY_TRANSLATION_KEY: Record<RunCategory, 'command' | 'delegate' | 'edit' | 'explore' | 'tool'> = {
+  delegate: 'delegate',
+  edit: 'edit',
+  explore: 'explore',
+  other: 'tool',
+  run: 'command'
 }
 
 const EXPLORE_TOOLS = new Set([
@@ -66,13 +68,19 @@ function isPending(tool: ToolCallLike): boolean {
   return tool.result === undefined
 }
 
+function runSummaryCopy() {
+  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.runSummary
+}
+
 /**
  * How a tool reads while it is happening — "Editing", "Exploring". Shared with
  * the status line that covers the gap before a tool starts, so the same run is
  * described in the same words from the moment the model drafts it.
  */
 export function toolPresentVerb(toolName: string): string {
-  return CATEGORY_COPY[toolCategory(toolName)].present
+  const category = toolCategory(toolName)
+
+  return runSummaryCopy().categories[CATEGORY_TRANSLATION_KEY[category]].active
 }
 
 /** The thing a tool acted on, as the header should name it. */
@@ -95,15 +103,17 @@ function toolTarget(tool: ToolCallLike): string {
  * command line only earns its space while it's the thing you're waiting on.
  */
 function clause(category: RunCategory, tools: ToolCallLike[], live: boolean): string {
-  const copy = CATEGORY_COPY[category]
-  const verb = live ? copy.present : copy.past
   const target = tools.length === 1 ? toolTarget(tools[0]) : ''
+  const copy = runSummaryCopy().categories[CATEGORY_TRANSLATION_KEY[category]]
+  const verb = live ? copy.active : copy.past
 
   if (target && (live || category !== 'run')) {
     return `${verb} ${target}`
   }
 
-  return `${verb} ${tools.length} ${copy.noun[tools.length === 1 ? 0 : 1]}`
+  const noun = tools.length === 1 ? copy.singular : copy.plural
+
+  return `${verb} ${tools.length} ${noun}`
 }
 
 function lowerFirst(text: string): string {
@@ -152,5 +162,5 @@ export function summarizeToolRun(tools: readonly ToolCallLike[], live: boolean):
     return group ? [clause(category, group, category === liveCategory)] : []
   })
 
-  return clauses.map((text, index) => (index === 0 ? text : lowerFirst(text))).join(', ')
+  return clauses.map((text, index) => (index === 0 ? text : lowerFirst(text))).join(runSummaryCopy().listSeparator)
 }

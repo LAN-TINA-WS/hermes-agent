@@ -21,9 +21,11 @@ const STORE_VERSION = 1
 const MAX_ENTRIES = 24
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 /** Streaming repaints arrive every ~33ms; localStorage writes are synchronous.
- *  Trailing-edge throttle keeps the journal off the hot path — a crash costs at
- *  most this much of the newest tail. */
+ *  Trailing-edge throttle updates the in-memory journal snapshot, while actual
+ *  localStorage serialization is further rate-limited to STORAGE_FLUSH_INTERVAL_MS
+ *  (plus immediate flush on beforeunload/visibilitychange). */
 const PERSIST_THROTTLE_MS = 400
+const STORAGE_FLUSH_INTERVAL_MS = 1_500
 
 export interface InFlightTurnSnapshot {
   messages: ChatMessage[]
@@ -68,20 +70,19 @@ function emptyStore(): JournalStore {
   return { entries: {}, version: STORE_VERSION }
 }
 
-function loadStore(): JournalStore {
-  const store = storage()
+let cachedStore: JournalStore | null = null
+let lastSavedRaw: string | null = null
+let storageFlushTimer: ReturnType<typeof setTimeout> | null = null
+let storageFlushDirty = false
+let lastStorageFlushAt = 0
+let flushListenersBound = false
 
-  if (!store) {
+function parseStoreRaw(raw: string | null): JournalStore {
+  if (!raw) {
     return emptyStore()
   }
 
   try {
-    const raw = store.getItem(STORAGE_KEY)
-
-    if (!raw) {
-      return emptyStore()
-    }
-
     const parsed = JSON.parse(raw)
 
     if (
@@ -102,7 +103,69 @@ function loadStore(): JournalStore {
   }
 }
 
-function saveStore(journal: JournalStore): void {
+function flushAllPending(): void {
+  flushPendingPersists()
+  flushDirtyStore()
+}
+
+function bindFlushListeners(): void {
+  if (flushListenersBound || typeof window === 'undefined') {
+    return
+  }
+
+  flushListenersBound = true
+  window.addEventListener('beforeunload', flushAllPending)
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') {
+        flushAllPending()
+      }
+    })
+  }
+
+  window.addEventListener('storage', event => {
+    if ((event.key === null || event.key === STORAGE_KEY) && !storageFlushDirty) {
+      cachedStore = null
+      lastSavedRaw = null
+    }
+  })
+}
+
+function ensureCachedStore(forceSyncCheck = false): JournalStore {
+  bindFlushListeners()
+
+  if (cachedStore !== null && !forceSyncCheck) {
+    return cachedStore
+  }
+
+  const store = storage()
+
+  if (!store) {
+    cachedStore ??= emptyStore()
+
+    return cachedStore
+  }
+
+  try {
+    const raw = store.getItem(STORAGE_KEY)
+
+    if (cachedStore !== null && raw === lastSavedRaw) {
+      return cachedStore
+    }
+
+    lastSavedRaw = raw
+    cachedStore = parseStoreRaw(raw)
+
+    return cachedStore
+  } catch {
+    cachedStore ??= emptyStore()
+
+    return cachedStore
+  }
+}
+
+function saveStoreNow(journal: JournalStore): void {
   const store = storage()
 
   if (!store) {
@@ -117,28 +180,77 @@ function saveStore(journal: JournalStore): void {
         .slice(0, MAX_ENTRIES)
     )
 
+    journal.entries = entries
+
     if (Object.keys(entries).length === 0) {
       store.removeItem(STORAGE_KEY)
+      lastSavedRaw = null
+      lastStorageFlushAt = 0
 
       return
     }
 
-    store.setItem(STORAGE_KEY, JSON.stringify({ entries, version: STORE_VERSION }))
+    const raw = JSON.stringify({ entries, version: STORE_VERSION })
+    store.setItem(STORAGE_KEY, raw)
+    lastSavedRaw = raw
+    lastStorageFlushAt = Date.now()
   } catch {
     // Quota/private-mode failures: the journal is a recovery aid, not truth.
   }
+}
+
+function flushDirtyStore(): void {
+  if (storageFlushTimer !== null) {
+    clearTimeout(storageFlushTimer)
+    storageFlushTimer = null
+  }
+
+  if (!storageFlushDirty || !cachedStore) {
+    return
+  }
+
+  storageFlushDirty = false
+  saveStoreNow(cachedStore)
+}
+
+function scheduleStorageFlush(immediate = false): void {
+  storageFlushDirty = true
+
+  if (immediate) {
+    flushDirtyStore()
+
+    return
+  }
+
+  const now = Date.now()
+  const elapsed = now - lastStorageFlushAt
+
+  if (lastStorageFlushAt === 0 || elapsed >= STORAGE_FLUSH_INTERVAL_MS) {
+    flushDirtyStore()
+
+    return
+  }
+
+  if (storageFlushTimer !== null) {
+    return
+  }
+
+  storageFlushTimer = setTimeout(() => {
+    storageFlushTimer = null
+    flushDirtyStore()
+  }, STORAGE_FLUSH_INTERVAL_MS - elapsed)
 }
 
 function isExpired(entry: InFlightTurnSnapshot, now = Date.now()): boolean {
   return now - entry.updatedAt > MAX_AGE_MS
 }
 
-function cloneMessages(messages: ChatMessage[]): ChatMessage[] {
-  try {
-    return JSON.parse(JSON.stringify(messages)) as ChatMessage[]
-  } catch {
-    return []
-  }
+function snapshotMessages(messages: ChatMessage[]): ChatMessage[] {
+  return messages.map(message => ({
+    ...message,
+    parts: message.parts.map(part => ({ ...part })),
+    ...(message.attachmentRefs ? { attachmentRefs: [...message.attachmentRefs] } : {})
+  }))
 }
 
 function normalizedText(value: string): string {
@@ -238,11 +350,11 @@ function recoverableTail(messages: ChatMessage[], streamId: null | string): Chat
     }
   }
 
-  return cloneMessages(visible.slice(start))
+  return snapshotMessages(visible.slice(start))
 }
 
 function normalizeRecoveredTail(tail: ChatMessage[], keepPending: boolean): ChatMessage[] {
-  return cloneMessages(tail).map(message =>
+  return snapshotMessages(tail).map(message =>
     message.role === 'assistant'
       ? {
           ...message,
@@ -349,7 +461,11 @@ export function mergeInFlightMessages(
 
   const tailUserIndex = tail.findIndex(message => message.role === 'user')
   const tailLastUserIndex = tail.findLastIndex(message => message.role === 'user')
-  const tailUser = tailUserIndex >= 0 ? tail[tailUserIndex] : null
+
+  const tailUsers =
+    tailUserIndex >= 0 ? tail.slice(tailUserIndex, tailLastUserIndex + 1).filter(message => message.role === 'user') : []
+
+  const tailUser = tailUsers[0] ?? null
   const tailAssistants = tail.slice(tailLastUserIndex + 1).filter(message => message.role !== 'user')
   const lastJournalRow = tailAssistants.findLast(assistantHasRecoverableContent) ?? null
   const matchingUserIndex = tailUser ? baseMessages.findLastIndex(message => userMessagesMatch(message, tailUser)) : -1
@@ -368,7 +484,31 @@ export function mergeInFlightMessages(
     }
   }
 
-  const afterUser = baseMessages.slice(matchingUserIndex + 1)
+  // A redirected turn can open with a run of user messages (the initial prompt
+  // plus mid-turn steering/corrections). Advance across all consecutive visible
+  // user rows in `baseMessages` that match `tailUsers` so persisted redirect
+  // rows are not mistaken for a newer turn, while any unpersisted redirect user
+  // rows are preserved in front of the recovered assistants.
+  let matchedUserCount = 1
+  let lastMatchedUserIndex = matchingUserIndex
+
+  for (let index = matchingUserIndex + 1; index < baseMessages.length && matchedUserCount < tailUsers.length; index += 1) {
+    const candidate = baseMessages[index]
+
+    if (candidate.hidden) {
+      continue
+    }
+
+    if (candidate.role === 'user' && userMessagesMatch(candidate, tailUsers[matchedUserCount])) {
+      matchedUserCount += 1
+      lastMatchedUserIndex = index
+    } else {
+      break
+    }
+  }
+
+  const missingTailUsers = tailUsers.slice(matchedUserCount)
+  const afterUser = baseMessages.slice(lastMatchedUserIndex + 1)
 
   const completedReply = afterUser.find(
     message => assistantHasRecoverableContent(message) && !isLiveProjectionRow(message)
@@ -388,7 +528,7 @@ export function mergeInFlightMessages(
   }
 
   const projectionIndex = baseMessages.findIndex(
-    (message, index) => index > matchingUserIndex && message.role === 'assistant' && isLiveProjectionRow(message)
+    (message, index) => index > lastMatchedUserIndex && message.role === 'assistant' && isLiveProjectionRow(message)
   )
 
   if (projectionIndex < 0) {
@@ -401,7 +541,11 @@ export function mergeInFlightMessages(
     return {
       applied: true,
       caughtUp: false,
-      messages: [...baseMessages, ...withoutBaseIds(tailAssistants, baseMessages)],
+      messages: [
+        ...baseMessages,
+        ...withoutBaseIds(missingTailUsers, baseMessages),
+        ...withoutBaseIds(tailAssistants, baseMessages)
+      ],
       streamId,
       turnStartedAt: null
     }
@@ -420,6 +564,7 @@ export function mergeInFlightMessages(
 
   const messages = [
     ...baseMessages.slice(0, projectionIndex),
+    ...withoutBaseIds(missingTailUsers, baseMessages),
     ...sealedRows,
     merged,
     ...baseMessages.slice(projectionIndex + 1)
@@ -431,6 +576,26 @@ export function mergeInFlightMessages(
 const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const persistLatest = new Map<string, JournalableSessionState>()
 
+function flushPendingPersists(): void {
+  if (persistLatest.size === 0 && persistTimers.size === 0) {
+    return
+  }
+
+  for (const timer of persistTimers.values()) {
+    clearTimeout(timer)
+  }
+
+  persistTimers.clear()
+
+  const pending = [...persistLatest.entries()]
+
+  persistLatest.clear()
+
+  for (const [storedSessionId, state] of pending) {
+    writeSnapshot(storedSessionId, state)
+  }
+}
+
 function writeSnapshot(storedSessionId: string, state: JournalableSessionState): void {
   const tail = recoverableTail(state.messages, state.streamId)
 
@@ -438,7 +603,7 @@ function writeSnapshot(storedSessionId: string, state: JournalableSessionState):
     return
   }
 
-  const journal = loadStore()
+  const journal = ensureCachedStore()
 
   journal.entries[storedSessionId] = {
     messages: tail,
@@ -446,7 +611,7 @@ function writeSnapshot(storedSessionId: string, state: JournalableSessionState):
     turnStartedAt: state.turnStartedAt,
     updatedAt: Date.now()
   }
-  saveStore(journal)
+  scheduleStorageFlush()
 }
 
 /** Persist the running turn's visible tail (throttled), or clear the entry the
@@ -490,7 +655,9 @@ export function readInFlightTurnJournal(storedSessionId: null | string): InFligh
     return null
   }
 
-  const journal = loadStore()
+  // Only check storage for external modifications when we have no pending
+  // in-memory writes; otherwise memory is strictly newer.
+  const journal = ensureCachedStore(!storageFlushDirty)
   const entry = journal.entries[storedSessionId]
 
   if (!entry) {
@@ -499,7 +666,7 @@ export function readInFlightTurnJournal(storedSessionId: null | string): InFligh
 
   if (isExpired(entry)) {
     delete journal.entries[storedSessionId]
-    saveStore(journal)
+    scheduleStorageFlush(true)
 
     return null
   }
@@ -553,12 +720,12 @@ export function clearInFlightTurnJournal(storedSessionId: null | string): void {
 
   persistLatest.delete(storedSessionId)
 
-  const journal = loadStore()
+  const journal = ensureCachedStore()
 
   if (!(storedSessionId in journal.entries)) {
     return
   }
 
   delete journal.entries[storedSessionId]
-  saveStore(journal)
+  scheduleStorageFlush(true)
 }

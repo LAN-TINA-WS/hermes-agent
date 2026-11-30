@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 
+import { buildMicAudioConstraints } from '@/store/microphone'
+
 type BrowserAudioContext = typeof AudioContext
 
 export interface MicRecorderOptions {
@@ -71,30 +73,70 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
   const streamRef = useRef<MediaStream | null>(null)
   const chunksRef = useRef<Blob[]>([])
   const audioContextRef = useRef<AudioContext | null>(null)
-  const animationRef = useRef<number | null>(null)
+  const meterIntervalRef = useRef<number | null>(null)
   const startedAtRef = useRef(0)
   const heardSpeechRef = useRef(false)
   const silenceTriggeredRef = useRef(false)
   const silenceStartedAtRef = useRef<number | null>(null)
   const stopResolverRef = useRef<((recording: MicRecording | null) => void) | null>(null)
+  const mountedRef = useRef(true)
+  const startGenRef = useRef(0)
+  const startingRef = useRef(false)
 
   const cleanup = () => {
-    if (animationRef.current) {
-      window.cancelAnimationFrame(animationRef.current)
-      animationRef.current = null
+    if (meterIntervalRef.current !== null) {
+      window.clearInterval(meterIntervalRef.current)
+      meterIntervalRef.current = null
     }
 
-    void audioContextRef.current?.close()
+    const audioContext = audioContextRef.current
     audioContextRef.current = null
+
+    if (audioContext) {
+      void audioContext.close().catch(() => undefined)
+    }
+
+    const recorder = recorderRef.current
+    recorderRef.current = null
+
+    if (recorder) {
+      recorder.ondataavailable = null
+      recorder.onerror = null
+      recorder.onstop = null
+
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop()
+        } catch {
+          // Ignore stop errors during teardown.
+        }
+      }
+    }
+
     streamRef.current?.getTracks().forEach(track => track.stop())
     streamRef.current = null
-    recorderRef.current = null
-    setLevel(0)
-    setRecording(false)
     silenceTriggeredRef.current = false
+
+    if (mountedRef.current) {
+      setLevel(0)
+      setRecording(false)
+    }
   }
 
-  useEffect(() => () => cleanup(), [])
+  // eslint-disable-next-line no-restricted-syntax -- lifecycle mounted flag, not an atom mirror
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+      startGenRef.current += 1
+      startingRef.current = false
+      const resolver = stopResolverRef.current
+      stopResolverRef.current = null
+      cleanup()
+      resolver?.(null)
+    }
+  }, [])
 
   const startMeter = (stream: MediaStream, options: MicRecorderOptions) => {
     const audioWindow = window as Window & { webkitAudioContext?: BrowserAudioContext }
@@ -104,8 +146,15 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       return
     }
 
+    let audioContext: AudioContext | null = null
+
     try {
-      const audioContext = new AudioContextCtor()
+      audioContext = new AudioContextCtor()
+
+      if (audioContext.state === 'suspended') {
+        void audioContext.resume().catch(() => undefined)
+      }
+
       const analyser = audioContext.createAnalyser()
       const source = audioContext.createMediaStreamSource(stream)
 
@@ -116,6 +165,15 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       audioContextRef.current = audioContext
 
       const tick = () => {
+        if (!mountedRef.current || audioContextRef.current !== audioContext) {
+          if (meterIntervalRef.current !== null) {
+            window.clearInterval(meterIntervalRef.current)
+            meterIntervalRef.current = null
+          }
+
+          return
+        }
+
         analyser.getByteTimeDomainData(data)
 
         let sum = 0
@@ -145,29 +203,53 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
 
             if (now - silenceStartedAtRef.current >= silenceMs) {
               silenceTriggeredRef.current = true
+
+              if (meterIntervalRef.current !== null) {
+                window.clearInterval(meterIntervalRef.current)
+                meterIntervalRef.current = null
+              }
+
               options.onSilence()
 
               return
             }
           } else if (!heardSpeechRef.current && idleSilenceMs > 0 && now - startedAtRef.current >= idleSilenceMs) {
             silenceTriggeredRef.current = true
+
+            if (meterIntervalRef.current !== null) {
+              window.clearInterval(meterIntervalRef.current)
+              meterIntervalRef.current = null
+            }
+
             options.onSilence()
 
             return
           }
         }
-
-        animationRef.current = window.requestAnimationFrame(tick)
       }
 
       tick()
+
+      if (mountedRef.current && !silenceTriggeredRef.current && audioContextRef.current === audioContext) {
+        meterIntervalRef.current = window.setInterval(tick, 50)
+      }
     } catch {
-      setLevel(0)
+      if (audioContext) {
+        void audioContext.close().catch(() => undefined)
+
+        if (audioContextRef.current === audioContext) {
+          audioContextRef.current = null
+        }
+      }
+
+      if (mountedRef.current) {
+        setLevel(0)
+      }
     }
   }
 
   const start: MicRecorderHandle['start'] = async (options = {}) => {
-    if (recorderRef.current) {
+    if (recorderRef.current || startingRef.current) {
       return
     }
 
@@ -175,91 +257,126 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
       throw new Error(copy.microphoneUnsupported)
     }
 
-    const permitted = await window.hermesDesktop?.requestMicrophoneAccess?.()
-
-    if (permitted === false) {
-      throw new Error(copy.microphoneAccessDenied)
-    }
-
-    let stream: MediaStream
+    const gen = ++startGenRef.current
+    startingRef.current = true
+    const isStale = () => !mountedRef.current || gen !== startGenRef.current
 
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true }
-      })
-    } catch (error) {
-      throw micError(error, copy)
-    }
+      const permitted = await window.hermesDesktop?.requestMicrophoneAccess?.()
 
-    const mimeType =
-      ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg', 'audio/wav'].find(
-        type => MediaRecorder.isTypeSupported(type)
-      ) ?? ''
-
-    let recorder: MediaRecorder
-
-    try {
-      recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
-    } catch (error) {
-      stream.getTracks().forEach(track => track.stop())
-      throw micError(error, copy)
-    }
-
-    chunksRef.current = []
-    streamRef.current = stream
-    recorderRef.current = recorder
-    heardSpeechRef.current = false
-    silenceTriggeredRef.current = false
-    silenceStartedAtRef.current = null
-    startedAtRef.current = Date.now()
-
-    recorder.ondataavailable = event => {
-      if (event.data.size > 0) {
-        chunksRef.current.push(event.data)
+      if (isStale()) {
+        return
       }
-    }
 
-    recorder.onstop = () => {
-      const chunks = chunksRef.current
-      const recordingType = recorder.mimeType || mimeType || 'audio/webm'
-      const durationMs = Date.now() - startedAtRef.current
-      const heardSpeech = heardSpeechRef.current
+      if (permitted === false) {
+        throw new Error(copy.microphoneAccessDenied)
+      }
 
-      chunksRef.current = []
-      cleanup()
+      let stream: MediaStream
 
-      const resolver = stopResolverRef.current
-      stopResolverRef.current = null
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: buildMicAudioConstraints({ echoCancellation: true, noiseSuppression: true })
+        })
+      } catch (error) {
+        if (isStale()) {
+          return
+        }
 
-      if (!chunks.length) {
-        resolver?.(null)
+        throw micError(error, copy)
+      }
+
+      if (isStale()) {
+        stream.getTracks().forEach(track => track.stop())
 
         return
       }
 
-      resolver?.({
-        audio: new Blob(chunks, { type: recordingType }),
-        durationMs,
-        heardSpeech
-      })
-    }
+      const mimeType =
+        ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg;codecs=opus', 'audio/ogg', 'audio/wav'].find(
+          type => MediaRecorder.isTypeSupported(type)
+        ) ?? ''
 
-    recorder.onerror = event => {
-      const error = micError((event as Event & { error?: unknown }).error, copy)
-      const resolver = stopResolverRef.current
-      stopResolverRef.current = null
-      cleanup()
-      options.onError?.(error)
-      resolver?.(null)
-    }
+      let recorder: MediaRecorder
 
-    recorder.start()
-    setRecording(true)
-    startMeter(stream, options)
+      try {
+        recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined)
+      } catch (error) {
+        stream.getTracks().forEach(track => track.stop())
+        throw micError(error, copy)
+      }
+
+      chunksRef.current = []
+      streamRef.current = stream
+      recorderRef.current = recorder
+      heardSpeechRef.current = false
+      silenceTriggeredRef.current = false
+      silenceStartedAtRef.current = null
+      startedAtRef.current = Date.now()
+
+      recorder.ondataavailable = event => {
+        if (event.data.size > 0) {
+          chunksRef.current.push(event.data)
+        }
+      }
+
+      recorder.onstop = () => {
+        const chunks = chunksRef.current
+        const recordingType = recorder.mimeType || mimeType || 'audio/webm'
+        const durationMs = Date.now() - startedAtRef.current
+        const heardSpeech = heardSpeechRef.current
+
+        chunksRef.current = []
+        cleanup()
+
+        const resolver = stopResolverRef.current
+        stopResolverRef.current = null
+
+        if (!chunks.length) {
+          resolver?.(null)
+
+          return
+        }
+
+        resolver?.({
+          audio: new Blob(chunks, { type: recordingType }),
+          durationMs,
+          heardSpeech
+        })
+      }
+
+      recorder.onerror = event => {
+        const error = micError((event as Event & { error?: unknown }).error, copy)
+        const resolver = stopResolverRef.current
+        stopResolverRef.current = null
+        cleanup()
+        options.onError?.(error)
+        resolver?.(null)
+      }
+
+      try {
+        recorder.start()
+      } catch (error) {
+        cleanup()
+        throw micError(error, copy)
+      }
+
+      if (mountedRef.current) {
+        setRecording(true)
+      }
+
+      startMeter(stream, options)
+    } finally {
+      if (gen === startGenRef.current) {
+        startingRef.current = false
+      }
+    }
   }
 
   const stop: MicRecorderHandle['stop'] = () =>
     new Promise<MicRecording | null>(resolve => {
+      startGenRef.current += 1
+      startingRef.current = false
       const recorder = recorderRef.current
 
       if (!recorder || recorder.state === 'inactive') {
@@ -274,16 +391,10 @@ export function useMicRecorder(copy: MicRecorderErrorCopy): {
     })
 
   const cancel: MicRecorderHandle['cancel'] = () => {
-    const recorder = recorderRef.current
+    startGenRef.current += 1
+    startingRef.current = false
     const resolver = stopResolverRef.current
     stopResolverRef.current = null
-
-    if (recorder && recorder.state !== 'inactive') {
-      recorder.ondataavailable = null
-      recorder.onerror = null
-      recorder.onstop = null
-      recorder.stop()
-    }
 
     cleanup()
     resolver?.(null)

@@ -23,17 +23,30 @@ the macOS permission detail into one payload for the desktop card, the
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional
+import threading
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_cli._subprocess_compat import windows_hide_flags
 
 # Platforms with a cua-driver runtime backend (mirrors the toolset platform_gate).
 _RUNTIME_PLATFORMS = frozenset({"darwin", "win32", "linux"})
 _BOOLS = ("accessibility", "screen_recording", "screen_recording_capturable")
+
+_COMPUTER_USE_STATUS_TTL_SECONDS: float = 60.0
+_computer_use_status_lock = threading.Lock()
+_computer_use_status_cache: Dict[Tuple[str, str, str, str], Tuple[float, Dict[str, Any]]] = {}
+
+
+def invalidate_computer_use_status_cache() -> None:
+    """Clear the cached :func:`computer_use_status` probe results."""
+    with _computer_use_status_lock:
+        _computer_use_status_cache.clear()
 
 
 def _resolve_driver_cmd(override: Optional[str]) -> Optional[str]:
@@ -118,15 +131,36 @@ def _mac_permissions(binary: str, out: Dict[str, Any]) -> None:
             out["source"] = data["source"]
 
 
-def computer_use_status(driver_cmd: Optional[str] = None) -> Dict[str, Any]:
+def computer_use_status(
+    driver_cmd: Optional[str] = None,
+    *,
+    force_refresh: bool = False,
+) -> Dict[str, Any]:
     """Unified, OS-aware Computer Use readiness for the desktop card.
 
     ``ready`` is the single signal the UI keys off: on macOS it's both TCC
     grants; elsewhere it's driver health (no TCC model). ``None`` means
     unknown (binary missing / probe failed). ``can_grant`` is macOS-only.
+
+    Results are cached in memory for 60s keyed by platform + resolved binary
+    path; pass ``force_refresh=True`` or call
+    :func:`invalidate_computer_use_status_cache` to bypass.
     """
     plat = sys.platform
     binary = _resolve_driver_cmd(driver_cmd)
+    cache_key = (
+        plat,
+        binary or "",
+        driver_cmd or "",
+        os.environ.get("HERMES_CUA_DRIVER_CMD", ""),
+    )
+    if not force_refresh:
+        now = time.monotonic()
+        with _computer_use_status_lock:
+            cached = _computer_use_status_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _COMPUTER_USE_STATUS_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+
     out: Dict[str, Any] = {
         "platform": plat,
         "platform_supported": plat in _RUNTIME_PLATFORMS,
@@ -140,6 +174,8 @@ def computer_use_status(driver_cmd: Optional[str] = None) -> Dict[str, Any]:
         **{k: None for k in _BOOLS},
     }
     if not binary:
+        with _computer_use_status_lock:
+            _computer_use_status_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
         return out
 
     try:
@@ -158,6 +194,9 @@ def computer_use_status(driver_cmd: Optional[str] = None) -> Dict[str, Any]:
     elif doctor is not None:
         # No TCC model off macOS — readiness is driver health.
         out["ready"] = doctor["ok"]
+
+    with _computer_use_status_lock:
+        _computer_use_status_cache[cache_key] = (time.monotonic(), copy.deepcopy(out))
     return out
 
 
@@ -196,3 +235,5 @@ def request_permissions_grant(driver_cmd: Optional[str] = None) -> int:
     except Exception as exc:  # pragma: no cover - defensive
         print(f"cua-driver permissions grant failed: {exc}", file=sys.stderr)
         return 2
+    finally:
+        invalidate_computer_use_status_cache()

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { Link } from "react-router";
 import {
   ArrowDown,
   ArrowUp,
@@ -33,7 +34,57 @@ const PERIODS = [
 
 const CHART_HEIGHT_PX = 160;
 
+type ExtendedDailyEntry = AnalyticsDailyEntry & {
+  cache_write_tokens?: number;
+  prompt_tokens?: number;
+  total_tokens?: number;
+};
+
+type ExtendedModelEntry = AnalyticsModelEntry & {
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  prompt_tokens?: number;
+  total_tokens?: number;
+};
+
+type ExtendedTotals = AnalyticsResponse["totals"] & {
+  total_cache_write?: number;
+  total_prompt?: number;
+  total_tokens?: number;
+};
+
+function dailyCachedTokens(d: ExtendedDailyEntry): number {
+  return (d.cache_read_tokens ?? 0) + (d.cache_write_tokens ?? 0);
+}
+
+function dailyPromptTokens(d: ExtendedDailyEntry): number {
+  return d.prompt_tokens ?? d.input_tokens + dailyCachedTokens(d);
+}
+
+function dailyTotalTokens(d: ExtendedDailyEntry): number {
+  return d.total_tokens ?? dailyPromptTokens(d) + d.output_tokens;
+}
+
+function modelCachedTokens(m: ExtendedModelEntry): number {
+  return (m.cache_read_tokens ?? 0) + (m.cache_write_tokens ?? 0);
+}
+
+function modelPromptTokens(m: ExtendedModelEntry): number {
+  return m.prompt_tokens ?? m.input_tokens + modelCachedTokens(m);
+}
+
+function modelTotalTokens(m: ExtendedModelEntry): number {
+  return m.total_tokens ?? modelPromptTokens(m) + m.output_tokens;
+}
+
 function formatTokens(n: number): string {
+  if (n >= 999_950_000) {
+    const billions = n / 1_000_000_000;
+    const formatted = (billions < 10 ? billions.toFixed(2) : billions.toFixed(1))
+      .replace(/\.0+$/, "")
+      .replace(/(\.\d*[1-9])0+$/, "$1");
+    return `${formatted}B`;
+  }
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
@@ -131,10 +182,15 @@ function TokenBarChart({ daily }: { daily: AnalyticsDailyEntry[] }) {
   const { t } = useI18n();
   if (daily.length === 0) return null;
 
-  const maxTokens = Math.max(
-    ...daily.map((d) => d.input_tokens + d.output_tokens),
-    1,
-  );
+  const entries = (daily as ExtendedDailyEntry[]).map((d) => {
+    const uncached = d.input_tokens || 0;
+    const cached = dailyCachedTokens(d);
+    const output = d.output_tokens || 0;
+    const total = dailyTotalTokens(d);
+    return { ...d, uncached, cached, output, total };
+  });
+
+  const maxTokens = Math.max(...entries.map((d) => d.total), 1);
 
   return (
     <Card>
@@ -145,13 +201,20 @@ function TokenBarChart({ daily }: { daily: AnalyticsDailyEntry[] }) {
             {t.analytics.dailyTokenUsage}
           </CardTitle>
         </div>
-        <div className="flex items-center gap-4 font-mondwest normal-case text-xs text-muted-foreground">
+        <div className="flex flex-wrap items-center gap-4 font-mondwest normal-case text-xs text-muted-foreground">
           <div className="flex items-center gap-1.5">
             <div
               className="h-2.5 w-2.5"
               style={{ backgroundColor: "var(--series-input-token)" }}
             />
             {t.analytics.input}
+          </div>
+          <div className="flex items-center gap-1.5">
+            <div
+              className="h-2.5 w-2.5"
+              style={{ backgroundColor: "#60a5fa" }}
+            />
+            Cache
           </div>
           <div className="flex items-center gap-1.5">
             <div
@@ -167,14 +230,10 @@ function TokenBarChart({ daily }: { daily: AnalyticsDailyEntry[] }) {
           className="flex items-end gap-[2px]"
           style={{ height: CHART_HEIGHT_PX }}
         >
-          {daily.map((d) => {
-            const total = d.input_tokens + d.output_tokens;
-            const inputH = Math.round(
-              (d.input_tokens / maxTokens) * CHART_HEIGHT_PX,
-            );
-            const outputH = Math.round(
-              (d.output_tokens / maxTokens) * CHART_HEIGHT_PX,
-            );
+          {entries.map((d) => {
+            const inputH = Math.round((d.uncached / maxTokens) * CHART_HEIGHT_PX);
+            const cacheH = Math.round((d.cached / maxTokens) * CHART_HEIGHT_PX);
+            const outputH = Math.round((d.output / maxTokens) * CHART_HEIGHT_PX);
             return (
               <div
                 key={d.day}
@@ -185,34 +244,51 @@ function TokenBarChart({ daily }: { daily: AnalyticsDailyEntry[] }) {
                   <div className="font-mondwest normal-case bg-card border border-border px-2.5 py-1.5 text-xs text-foreground shadow-lg whitespace-nowrap">
                     <div className="font-medium">{formatDate(d.day)}</div>
                     <div>
-                      {t.analytics.input}: {formatTokens(d.input_tokens)}
+                      {t.analytics.input}: {formatTokens(d.uncached)}
+                    </div>
+                    {d.cached > 0 && (
+                      <div>Cache: {formatTokens(d.cached)}</div>
+                    )}
+                    <div>
+                      {t.analytics.output}: {formatTokens(d.output)}
                     </div>
                     <div>
-                      {t.analytics.output}: {formatTokens(d.output_tokens)}
-                    </div>
-                    <div>
-                      {t.analytics.total}: {formatTokens(total)}
+                      {t.analytics.total}: {formatTokens(d.total)}
                     </div>
                   </div>
                 </div>
 
-                <div
-                  className="w-full"
-                  style={{
-                    backgroundColor:
-                      "color-mix(in srgb, var(--series-input-token) 70%, transparent)",
-                    height: Math.max(inputH, total > 0 ? 1 : 0),
-                  }}
-                />
+                {d.uncached > 0 && (
+                  <div
+                    className="w-full"
+                    style={{
+                      backgroundColor:
+                        "color-mix(in srgb, var(--series-input-token) 70%, transparent)",
+                      height: Math.max(inputH, 1),
+                    }}
+                  />
+                )}
 
-                <div
-                  className="w-full"
-                  style={{
-                    backgroundColor:
-                      "color-mix(in srgb, var(--series-output-token) 70%, transparent)",
-                    height: Math.max(outputH, d.output_tokens > 0 ? 1 : 0),
-                  }}
-                />
+                {d.cached > 0 && (
+                  <div
+                    className="w-full"
+                    style={{
+                      backgroundColor: "color-mix(in srgb, #60a5fa 70%, transparent)",
+                      height: Math.max(cacheH, 1),
+                    }}
+                  />
+                )}
+
+                {d.output > 0 && (
+                  <div
+                    className="w-full"
+                    style={{
+                      backgroundColor:
+                        "color-mix(in srgb, var(--series-output-token) 70%, transparent)",
+                      height: Math.max(outputH, 1),
+                    }}
+                  />
+                )}
               </div>
             );
           })}
@@ -234,7 +310,16 @@ function TokenBarChart({ daily }: { daily: AnalyticsDailyEntry[] }) {
 
 function DailyTable({ daily }: { daily: AnalyticsDailyEntry[] }) {
   const { t } = useI18n();
-  const { sorted, sortKey, sortDir, toggle } = useTableSort(daily, "day", "desc");
+  const rows = useMemo(
+    () =>
+      (daily as ExtendedDailyEntry[]).map((d) => ({
+        ...d,
+        prompt_tokens_total: dailyPromptTokens(d),
+        cached_tokens_total: dailyCachedTokens(d),
+      })),
+    [daily],
+  );
+  const { sorted, sortKey, sortDir, toggle } = useTableSort(rows, "day", "desc");
 
   if (daily.length === 0) return null;
 
@@ -255,7 +340,7 @@ function DailyTable({ daily }: { daily: AnalyticsDailyEntry[] }) {
               <tr className="border-b border-border text-muted-foreground text-xs">
                 <SortHeader label={t.analytics.date} col="day" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-left py-2 pr-4 font-medium" />
                 <SortHeader label={t.sessions.title} col="sessions" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 px-4 font-medium" />
-                <SortHeader label={t.analytics.input} col="input_tokens" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 px-4 font-medium" />
+                <SortHeader label={t.analytics.input} col="prompt_tokens_total" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 px-4 font-medium" />
                 <SortHeader label={t.analytics.output} col="output_tokens" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 pl-4 font-medium" />
               </tr>
             </thead>
@@ -273,8 +358,13 @@ function DailyTable({ daily }: { daily: AnalyticsDailyEntry[] }) {
                     </td>
                   <td className="text-right py-2 px-4">
                     <span style={{ color: "var(--series-input-token)" }}>
-                        {formatTokens(d.input_tokens)}
+                        {formatTokens(d.prompt_tokens_total)}
                       </span>
+                    {d.cached_tokens_total > 0 && (
+                      <span className="ml-1.5 text-xs text-muted-foreground">
+                        ({formatTokens(d.cached_tokens_total)} cache)
+                      </span>
+                    )}
                   </td>
                   <td className="text-right py-2 pl-4">
                     <span style={{ color: "var(--series-output-token)" }}>
@@ -293,7 +383,17 @@ function DailyTable({ daily }: { daily: AnalyticsDailyEntry[] }) {
 
 function ModelTable({ models }: { models: AnalyticsModelEntry[] }) {
   const { t } = useI18n();
-  const { sorted, sortKey, sortDir, toggle } = useTableSort(models, "input_tokens", "desc");
+  const rows = useMemo(
+    () =>
+      (models as ExtendedModelEntry[]).map((m) => ({
+        ...m,
+        cached_tokens_total: modelCachedTokens(m),
+        prompt_tokens_total: modelPromptTokens(m),
+        total_tokens_computed: modelTotalTokens(m),
+      })),
+    [models],
+  );
+  const { sorted, sortKey, sortDir, toggle } = useTableSort(rows, "total_tokens_computed", "desc");
 
   if (models.length === 0) return null;
 
@@ -314,7 +414,7 @@ function ModelTable({ models }: { models: AnalyticsModelEntry[] }) {
               <tr className="border-b border-border text-muted-foreground text-xs">
                 <SortHeader label={t.analytics.model} col="model" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-left py-2 pr-4 font-medium" />
                 <SortHeader label={t.sessions.title} col="sessions" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 px-4 font-medium" />
-                <SortHeader label={t.analytics.tokens} col="input_tokens" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 pl-4 font-medium" />
+                <SortHeader label={t.analytics.tokens} col="total_tokens_computed" sortKey={sortKey} sortDir={sortDir} toggle={toggle} className="text-right py-2 pl-4 font-medium" />
               </tr>
             </thead>
             <tbody>
@@ -331,12 +431,17 @@ function ModelTable({ models }: { models: AnalyticsModelEntry[] }) {
                   </td>
                   <td className="text-right py-2 pl-4">
                     <span style={{ color: "var(--series-input-token)" }}>
-                      {formatTokens(m.input_tokens)}
+                      {formatTokens(m.prompt_tokens_total)}
                     </span>
                     {" / "}
                     <span style={{ color: "var(--series-output-token)" }}>
                       {formatTokens(m.output_tokens)}
                     </span>
+                    {m.cached_tokens_total > 0 && (
+                      <span className="ml-1.5 text-xs text-muted-foreground">
+                        ({formatTokens(m.cached_tokens_total)} cache)
+                      </span>
+                    )}
                   </td>
                 </tr>
               ))}
@@ -515,7 +620,7 @@ export default function AnalyticsPage() {
                 <span className="font-mono">
                   dashboard.show_token_analytics: true
                 </span>{" "}
-                in <a href="/config" className="underline">Config</a>.
+                in <Link to="/config" className="underline">Config</Link>.
               </p>
             </div>
           </CardContent>
@@ -536,7 +641,13 @@ export default function AnalyticsPage() {
         </Card>
       )}
 
-      {showTokens && data && (
+      {showTokens && data && (() => {
+        const totals = data.totals as ExtendedTotals;
+        const totalCache = (totals.total_cache_read ?? 0) + (totals.total_cache_write ?? 0);
+        const totalPrompt = totals.total_prompt ?? (totals.total_input ?? 0) + totalCache;
+        const totalOutput = totals.total_output ?? 0;
+        const totalTokens = totals.total_tokens ?? totalPrompt + totalOutput;
+        return (
         <>
           <div className="grid gap-6 lg:grid-cols-2">
             <Card>
@@ -545,26 +656,32 @@ export default function AnalyticsPage() {
                   items={[
                     {
                       label: t.analytics.totalTokens,
-                      value: formatTokens(
-                        data.totals.total_input + data.totals.total_output,
-                      ),
+                      value: formatTokens(totalTokens),
                     },
                     {
                       label: t.analytics.input,
-                      value: formatTokens(data.totals.total_input),
+                      value: formatTokens(totalPrompt),
                     },
                     {
                       label: t.analytics.output,
-                      value: formatTokens(data.totals.total_output),
+                      value: formatTokens(totalOutput),
                     },
+                    ...(totalCache > 0
+                      ? [
+                          {
+                            label: "Cache",
+                            value: `${formatTokens(totalCache)}${totalPrompt > 0 ? ` (${Math.round((totalCache / totalPrompt) * 100)}%)` : ""}`,
+                          },
+                        ]
+                      : []),
                     {
                       label: t.analytics.totalSessions,
-                      value: `${data.totals.total_sessions} (~${(data.totals.total_sessions / days).toFixed(1)}${t.analytics.perDayAvg})`,
+                      value: `${totals.total_sessions} (~${(totals.total_sessions / days).toFixed(1)}${t.analytics.perDayAvg})`,
                     },
                     {
                       label: t.analytics.apiCalls,
                       value: String(
-                        data.totals.total_api_calls ??
+                        totals.total_api_calls ??
                           data.daily.reduce((sum, d) => sum + d.sessions, 0),
                       ),
                     },
@@ -580,7 +697,8 @@ export default function AnalyticsPage() {
           <ModelTable models={data.by_model} />
           <SkillTable skills={data.skills.top_skills} />
         </>
-      )}
+        );
+      })()}
 
       {data &&
         data.daily.length === 0 &&

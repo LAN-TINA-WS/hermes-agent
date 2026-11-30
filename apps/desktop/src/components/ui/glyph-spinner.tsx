@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import spinners, { type BrailleSpinnerName as SpinnerName } from 'unicode-animations'
 
 import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
+import { useI18n } from '@/i18n'
 import { createRendererLoopPauseController } from '@/lib/renderer-loop-pause'
 import { cn } from '@/lib/utils'
 
@@ -42,7 +43,9 @@ interface GlyphSpinnerProps {
  * an `inline-flex` cell with `leading-none` and `items-center` so it sits
  * vertically centred inside its parent's line-box.
  */
-export function GlyphSpinner({ ariaLabel = 'Loading', className, spinner = 'braille' }: GlyphSpinnerProps) {
+export function GlyphSpinner({ ariaLabel, className, spinner = 'braille' }: GlyphSpinnerProps) {
+  const { t } = useI18n()
+  const resolvedAriaLabel = ariaLabel ?? t.assistantExtras.uiFallbacks.loading
   const spin = FRAMES_BY_NAME[spinner] ?? FRAMES_BY_NAME.braille!
   const glyphRef = useRef<HTMLSpanElement>(null)
   // Pause when this surface is a hidden (kept-alive) tab: N mounted tabs each
@@ -98,7 +101,7 @@ export function GlyphSpinner({ ariaLabel = 'Loading', className, spinner = 'brai
 
   return (
     <span
-      aria-label={ariaLabel}
+      aria-label={resolvedAriaLabel}
       className={cn('inline-flex items-center justify-center font-mono leading-none tabular-nums', className)}
       ref={glyphRef}
       role="status"

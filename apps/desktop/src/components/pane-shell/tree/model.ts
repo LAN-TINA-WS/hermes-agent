@@ -237,15 +237,14 @@ export function insertAtGroup(
         const at = before ? n.panes.indexOf(before) : -1
         const panes = at >= 0 ? [...n.panes.slice(0, at), paneId, ...n.panes.slice(at)] : [...n.panes, paneId]
 
-        // Gaining a pane pins the header EXPLICITLY shown (not just cleared):
-        // a stack you can't see is a trap, and once a zone has ever stacked
-        // the bar STAYS when it drops back to one tab — the auto-hide flicker
-        // while dragging tabs around felt broken. Hiding is the user's call
-        // (double-click / zone menu). Active moves only on a gesture; an empty
-        // target has no prior tab, so the newcomer takes it regardless.
+        // Gaining a pane clears any prior explicit `headerHidden: true` so a
+        // newly stacked tab bar is immediately visible, while leaving
+        // `headerHidden` unset lets a single uncloseable workspace auto-hide
+        // again cleanly once extra tabs are dragged out or closed.
         const active = activate || n.panes.length === 0 ? paneId : n.active
+        const { headerHidden: _cleared, ...rest } = n
 
-        return { ...n, panes, active, headerHidden: false }
+        return { ...rest, panes, active }
       }
 
       const orientation: Orientation = pos === 'left' || pos === 'right' ? 'row' : 'column'

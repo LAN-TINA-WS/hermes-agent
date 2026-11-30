@@ -16,11 +16,13 @@ import {
   canImportHermesCli,
   DEFAULT_PROBE_TIMEOUT_MS,
   hermesRuntimeImportProbe,
+  isTransientProbeError,
   PROBE_TIMEOUT_MS,
   resolveProbeTimeoutMs,
   shouldTrustHermesOverride,
   verifyHermesCli
 } from './backend-probes'
+import { shouldLatchBackendStartFailure } from './backend-start-failure'
 
 // Resolve the host's own Node binary -- guaranteed to be on disk and
 // runnable. We use it as both a stand-in for "a python that doesn't
@@ -124,4 +126,40 @@ test('resolveProbeTimeoutMs honours HERMES_PROBE_TIMEOUT_MS', () => {
   assert.equal(resolveProbeTimeoutMs({ HERMES_PROBE_TIMEOUT_MS: 'nope' }), DEFAULT_PROBE_TIMEOUT_MS)
   // Cap runaway values
   assert.equal(resolveProbeTimeoutMs({ HERMES_PROBE_TIMEOUT_MS: '999999' }), 120_000)
+})
+
+test('isTransientProbeError classifies timeouts, signal kills, and Windows shutdown codes as transient', () => {
+  assert.equal(isTransientProbeError({ code: 'ETIMEDOUT' }), true)
+  assert.equal(isTransientProbeError({ killed: true }), true)
+  assert.equal(isTransientProbeError({ signal: 'SIGTERM' }), true)
+  assert.equal(isTransientProbeError({ signal: 'SIGKILL' }), true)
+  assert.equal(isTransientProbeError({ status: 1073807364 }), true)
+  assert.equal(isTransientProbeError({ status: 0xc000013a }), true)
+
+  // Missing binaries or genuine Python import failures are NOT transient.
+  assert.equal(isTransientProbeError({ code: 'ENOENT' }), false)
+  assert.equal(isTransientProbeError({ status: 1 }), false)
+  assert.equal(isTransientProbeError(null), false)
+})
+
+test('shouldLatchBackendStartFailure keeps transient local probe failures retryable', () => {
+  assert.equal(shouldLatchBackendStartFailure({ attemptedRemote: false }), true)
+  assert.equal(shouldLatchBackendStartFailure({ attemptedRemote: false, isTransientProbeFailure: true }), false)
+  assert.equal(shouldLatchBackendStartFailure({ attemptedRemote: true }), false)
+})
+
+test('verifyHermesCli handles Windows .cmd shim paths containing spaces when shell: true', () => {
+  if (process.platform !== 'win32') {
+    return
+  }
+
+  const spacedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes probe spaced '))
+  const cmdPath = path.join(spacedDir, 'hermes shim.cmd')
+
+  try {
+    fs.writeFileSync(cmdPath, '@echo off\r\nif "%~1"=="--version" exit /b 0\r\nexit /b 1\r\n', 'utf8')
+    assert.equal(verifyHermesCli(cmdPath, { shell: true }), true)
+  } finally {
+    fs.rmSync(spacedDir, { force: true, recursive: true })
+  }
 })

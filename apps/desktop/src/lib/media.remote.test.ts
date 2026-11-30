@@ -11,6 +11,9 @@ import {
   isInlineMediaSrc,
   isRemoteGateway,
   mediaExternalUrl,
+  mediaKind,
+  mediaName,
+  mediaThumbUrl,
   resolveMediaDisplaySrc,
   resolveMediaPlaybackSrc
 } from './media'
@@ -127,16 +130,73 @@ describe('resolveMediaDisplaySrc', () => {
     })
   })
 
-  it('reads local desktop file paths from the local desktop shell', async () => {
+  it('streams local desktop raster images over hermes-media:// instead of base64 IPC', async () => {
     const readFileDataUrl = vi.fn(async () => 'data:image/png;base64,bG9jYWw=')
 
     vi.stubGlobal('window', { hermesDesktop: { readFileDataUrl } })
     $connection.set({ mode: 'local' } as never)
 
     await expect(resolveMediaDisplaySrc('file:///Users/me/project/a%20b.png')).resolves.toBe(
-      'data:image/png;base64,bG9jYWw='
+      'hermes-media://stream/%2FUsers%2Fme%2Fproject%2Fa%20b.png'
     )
-    expect(readFileDataUrl).toHaveBeenCalledWith('/Users/me/project/a b.png')
+    await expect(resolveMediaDisplaySrc('C:\\shots\\photo.webp')).resolves.toBe(
+      'hermes-media://stream/C%3A%5Cshots%5Cphoto.webp'
+    )
+    expect(readFileDataUrl).not.toHaveBeenCalled()
+  })
+
+  it('keeps readFileDataUrl fallback for local non-raster files like svg', async () => {
+    const readFileDataUrl = vi.fn(async () => 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=')
+
+    vi.stubGlobal('window', { hermesDesktop: { readFileDataUrl } })
+    $connection.set({ mode: 'local' } as never)
+
+    await expect(resolveMediaDisplaySrc('file:///Users/me/project/diagram.svg')).resolves.toBe(
+      'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4='
+    )
+    expect(readFileDataUrl).toHaveBeenCalledWith('/Users/me/project/diagram.svg')
+  })
+
+  it('falls back to mediaExternalUrl outside Electron', async () => {
+    vi.stubGlobal('window', {})
+    $connection.set({ mode: 'local' } as never)
+
+    await expect(resolveMediaDisplaySrc('/Users/me/project/a.png')).resolves.toBe('file:///Users/me/project/a.png')
+  })
+})
+
+describe('mediaThumbUrl', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    $connection.set(null)
+  })
+
+  it('appends clamped thumb query parameter for local desktop raster images', () => {
+    vi.stubGlobal('window', { hermesDesktop: { api: vi.fn() } })
+    $connection.set({ mode: 'local' } as never)
+
+    expect(mediaThumbUrl('C:\\shots\\demo.png')).toBe('hermes-media://stream/C%3A%5Cshots%5Cdemo.png?thumb=480')
+    expect(mediaThumbUrl('/Users/me/a b.jpg', 320)).toBe('hermes-media://stream/%2FUsers%2Fme%2Fa%20b.jpg?thumb=320')
+    expect(mediaThumbUrl('/Users/me/small.webp', 10)).toBe('hermes-media://stream/%2FUsers%2Fme%2Fsmall.webp?thumb=64')
+    expect(mediaThumbUrl('/Users/me/huge.bmp', 9999)).toBe('hermes-media://stream/%2FUsers%2Fme%2Fhuge.bmp?thumb=1200')
+  })
+
+  it('returns null for remote mode, non-Electron, non-local, and non-raster paths', () => {
+    vi.stubGlobal('window', { hermesDesktop: { api: vi.fn() } })
+    $connection.set({ mode: 'local' } as never)
+
+    expect(mediaThumbUrl('https://example.com/a.png')).toBeNull()
+    expect(mediaThumbUrl('data:image/png;base64,AAAA')).toBeNull()
+    expect(mediaThumbUrl('relative/a.png')).toBeNull()
+    expect(mediaThumbUrl('/Users/me/vector.svg')).toBeNull()
+    expect(mediaThumbUrl('/Users/me/clip.mp4')).toBeNull()
+
+    $connection.set({ mode: 'remote' } as never)
+    expect(mediaThumbUrl('/Users/me/a.png')).toBeNull()
+
+    vi.stubGlobal('window', {})
+    $connection.set({ mode: 'local' } as never)
+    expect(mediaThumbUrl('/Users/me/a.png')).toBeNull()
   })
 })
 
@@ -249,5 +309,39 @@ describe('downloadGatewayMediaFile', () => {
 
     await expect(downloadGatewayMediaFile('/Users/me/project/report.md')).rejects.toThrow('403')
     expect(clickSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('media path hardening and parsing', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    $connection.set(null)
+  })
+
+  it('rejects non-WSL UNC paths while preserving WSL UNC roots', () => {
+    vi.stubGlobal('window', { hermesDesktop: { api: vi.fn() } })
+    $connection.set({ mode: 'local' } as never)
+
+    expect(mediaThumbUrl('//evil.example/share/a.png')).toBeNull()
+    expect(mediaThumbUrl('\\\\evil.example\\share\\a.png')).toBeNull()
+    expect(mediaThumbUrl('file://evil.example/share/a.png')).toBeNull()
+
+    expect(mediaThumbUrl('//wsl.localhost/Ubuntu/home/me/a.png')).toContain('hermes-media://stream/')
+    expect(mediaThumbUrl('\\\\wsl.localhost\\Ubuntu\\home\\me\\a.png')).toContain('hermes-media://stream/')
+    expect(mediaThumbUrl('//wsl$/Ubuntu/home/me/a.png')).toContain('hermes-media://stream/')
+    expect(mediaThumbUrl('\\\\wsl$\\Ubuntu\\home\\me\\a.png')).toContain('hermes-media://stream/')
+    expect(mediaThumbUrl('file://localhost/tmp/a.png')).toContain('hermes-media://stream/')
+  })
+
+  it('preserves hash characters in local paths and ignores extensionless filenames', () => {
+    expect(mediaKind('C:\\C#\\photo.png')).toBe('image')
+    expect(mediaKind('D:\\Music\\Track #1.mp3')).toBe('audio')
+    expect(mediaKind('/tmp/png')).toBe('file')
+    expect(mediaKind('https://example.com/pic.webp?thumb=480#hero')).toBe('image')
+  })
+
+  it('decodes hermes-media:// stream URLs cleanly in mediaName', () => {
+    expect(mediaName('hermes-media://stream/C%3A%5Cshots%5Cdemo%20image.png?thumb=480')).toBe('demo image.png')
+    expect(mediaName('hermes-media://stream/%2FUsers%2Fme%2Fclip.mp4')).toBe('clip.mp4')
   })
 })

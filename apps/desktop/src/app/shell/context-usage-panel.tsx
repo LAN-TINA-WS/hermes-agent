@@ -84,6 +84,25 @@ export function ContextUsagePanel({
   const segmentTotal = categories.reduce((sum, category) => sum + category.tokens, 0)
   const barCapacity = Math.max(contextMax, segmentTotal, 1)
 
+  const cumulativeUncachedInput = Math.max(0, currentUsage.input ?? 0)
+  const cumulativeCacheRead = Math.max(0, currentUsage.cache_read ?? 0)
+  const cumulativeCacheWrite = Math.max(0, currentUsage.cache_write ?? 0)
+  const cumulativeOutput = Math.max(0, currentUsage.output ?? 0)
+
+  const cumulativePrompt = Math.max(
+    currentUsage.prompt ?? 0,
+    cumulativeUncachedInput + cumulativeCacheRead + cumulativeCacheWrite
+  )
+
+  const cumulativeTotal = Math.max(currentUsage.total ?? 0, cumulativePrompt + cumulativeOutput)
+
+  const sessionCacheHitPercent =
+    typeof currentUsage.session_cache_hit_percent === 'number'
+      ? Math.max(0, Math.min(100, Math.round(currentUsage.session_cache_hit_percent)))
+      : cumulativePrompt > 0 && (cumulativeCacheRead > 0 || (currentUsage.calls ?? 0) > 0)
+        ? Math.max(0, Math.min(100, Math.round((cumulativeCacheRead / cumulativePrompt) * 100)))
+        : null
+
   return (
     <div className="flex w-72 flex-col gap-3 p-3 text-[0.75rem]" data-slot="context-usage-panel">
       <div className="flex items-baseline justify-between gap-2">
@@ -128,15 +147,33 @@ export function ContextUsagePanel({
               {typeof currentUsage.last_prompt_tokens === 'number' && currentUsage.last_prompt_tokens > 0
                 ? ` (${compactNumber(currentUsage.last_cache_read ?? 0)} / ${compactNumber(currentUsage.last_prompt_tokens)})`
                 : currentUsage.last_cache_read
-                  ? ` (${compactNumber(currentUsage.last_cache_read)} read)`
-                  : currentUsage.cache_read
-                    ? ` (${compactNumber(currentUsage.cache_read)} total)`
+                  ? t.shellExtras.cacheReadSuffix(compactNumber(currentUsage.last_cache_read))
+                  : cumulativeCacheRead > 0 && cumulativePrompt > 0
+                    ? ` (${compactNumber(cumulativeCacheRead)} / ${compactNumber(cumulativePrompt)})`
                     : ''}
             </span>
           ) : (
             <span className="text-muted-foreground">{copy.pendingTurn}</span>
           )}
         </div>
+
+        {sessionCacheHitPercent !== null && cumulativePrompt > 0 && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">{copy.sessionCacheHit}</span>
+            <span className="tabular-nums text-foreground">
+              {sessionCacheHitPercent}% ({compactNumber(cumulativeCacheRead)} / {compactNumber(cumulativePrompt)})
+            </span>
+          </div>
+        )}
+
+        {cumulativeTotal > 0 && (
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-muted-foreground">{copy.sessionTokens}</span>
+            <span className="tabular-nums text-foreground">
+              {copy.sessionTokenBreakdown(compactNumber(cumulativeUncachedInput), compactNumber(cumulativeOutput))}
+            </span>
+          </div>
+        )}
 
         <div className="flex items-center justify-between gap-2">
           <span className="text-muted-foreground">{copy.lastTurnTps}</span>

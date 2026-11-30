@@ -3,7 +3,9 @@ import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef } from 'react'
 
 import type { HermesGateway } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { $gateway, ensureActiveGatewayOpen, isActivePrimary } from '@/store/gateway'
+import { $gatewaySwitching } from '@/store/gateway-switch'
 import { $activeGatewayProfile } from '@/store/profile'
 import { setConnection } from '@/store/session'
 
@@ -14,6 +16,7 @@ async function waitForConnectingToSettle(gateway: HermesGateway): Promise<void> 
 
   await new Promise<void>(resolve => {
     let settled = false
+
     const off = gateway.onState(next => {
       if (next !== 'connecting' && !settled) {
         settled = true
@@ -97,7 +100,16 @@ export function useGatewayRequest() {
         // Reconnect to whichever profile the gateway is currently routed to (not
         // always the primary), so a sleep/wake reconnect keeps the user on the
         // profile they were chatting in.
+        if ($gatewaySwitching.get()) {
+          return null
+        }
+
         const conn = await desktop.getConnection($activeGatewayProfile.get())
+
+        if ($gatewaySwitching.get()) {
+          return null
+        }
+
         connectionRef.current = conn
         setConnection(conn)
         // Re-mint the WS URL before reconnecting. OAuth tickets are single-use
@@ -107,6 +119,11 @@ export function useGatewayRequest() {
         // retryable. Stash only the former so requestGateway can show the
         // actionable "sign in again" message.
         const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+
+        if ($gatewaySwitching.get()) {
+          return null
+        }
+
         await existing.connect(wsUrl)
 
         if ((existing.connectionState as string) === 'connecting') {
@@ -118,9 +135,6 @@ export function useGatewayRequest() {
         if (isGatewayReauthRequired(error)) {
           reauthErrorRef.current = error
         }
-
-        connectionRef.current = null
-        setConnection(null)
 
         return null
       } finally {
@@ -136,7 +150,7 @@ export function useGatewayRequest() {
       const gateway = gatewayRef.current ?? ($gateway.get() as HermesGateway | null)
 
       if (!gateway) {
-        throw new Error('Hermes gateway unavailable')
+        throw new Error(translateNow('boot.gatewayUnavailable'))
       }
 
       try {

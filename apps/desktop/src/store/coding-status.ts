@@ -27,6 +27,7 @@ import { $workspaceChangeTick } from './workspace-events'
 // touching the conversation/system-prompt cache.
 
 const REPO_STATUS_REFRESH_DEBOUNCE_MS = 100
+const FOCUS_REFRESH_COOLDOWN_MS = 5_000
 
 const normalizeCwd = (cwd?: null | string): null | string => cwd?.trim() || null
 
@@ -58,10 +59,65 @@ export const $repoWorktrees: ReadableAtom<HermesGitWorktree[]> = computed(
 
 // Reference-stable per-cwd slices, so any number of rails can each subscribe
 // to their own worktree's status without re-deriving atoms per render.
+const MAX_CACHED_CWDS = 32
 const statusAtomByCwd = new Map<string, ReadableAtom<HermesRepoStatus | null>>()
 const worktreesAtomByCwd = new Map<string, ReadableAtom<HermesGitWorktree[]>>()
+const cwdTouchOrder = new Set<string>()
 const $noRepoStatus = atom<HermesRepoStatus | null>(null)
 const $noWorktrees = atom<HermesGitWorktree[]>(EMPTY_WORKTREES)
+
+/** Evict cached git status, worktrees, and derived atoms for a removed/idle cwd. */
+export function evictCodingStatusCwd(cwd?: null | string): void {
+  const key = normalizeCwd(cwd)
+
+  if (!key) {
+    return
+  }
+
+  cwdTouchOrder.delete(key)
+  statusAtomByCwd.delete(key)
+  worktreesAtomByCwd.delete(key)
+  seqByCwd.delete(key)
+  pendingByCwd.delete(key)
+  scheduledCwds.delete(key)
+
+  const statuses = $repoStatusByCwd.get()
+
+  if (key in statuses) {
+    const { [key]: _dropStatus, ...rest } = statuses
+    $repoStatusByCwd.set(rest)
+  }
+
+  const worktrees = $repoWorktreesByCwd.get()
+
+  if (key in worktrees) {
+    const { [key]: _dropWorktrees, ...rest } = worktrees
+    $repoWorktreesByCwd.set(rest)
+  }
+}
+
+function touchCwdCache(key: string): void {
+  cwdTouchOrder.delete(key)
+  cwdTouchOrder.add(key)
+
+  if (cwdTouchOrder.size <= MAX_CACHED_CWDS) {
+    return
+  }
+
+  const activePrimary = normalizeCwd($currentCwd.get())
+
+  for (const candidate of cwdTouchOrder) {
+    if (cwdTouchOrder.size <= MAX_CACHED_CWDS) {
+      break
+    }
+
+    if (candidate === key || candidate === activePrimary || registeredCwds.has(candidate)) {
+      continue
+    }
+
+    evictCodingStatusCwd(candidate)
+  }
+}
 
 /** Reactive status for one repo cwd (a tile's worktree). Stable per cwd. */
 export function repoStatusForCwd(cwd?: null | string): ReadableAtom<HermesRepoStatus | null> {
@@ -71,6 +127,7 @@ export function repoStatusForCwd(cwd?: null | string): ReadableAtom<HermesRepoSt
     return $noRepoStatus
   }
 
+  touchCwdCache(key)
   let $slice = statusAtomByCwd.get(key)
 
   if (!$slice) {
@@ -134,7 +191,8 @@ export type RepoChangeKind = 'added' | 'conflicted' | 'modified'
 // appear — the file is gone from disk, so there's no tree row to tint.
 export const $repoChangeByPath = computed([$repoStatus, $currentCwd], (status, cwd) => {
   const map = new Map<string, RepoChangeKind>()
-  const root = (cwd || '').replace(/[/\\]+$/, '')
+  const repoRoot = (status as (HermesRepoStatus & { repoRoot?: string }) | null)?.repoRoot
+  const root = (repoRoot || cwd || '').replace(/[/\\]+$/, '')
 
   if (!status || !root) {
     return map
@@ -195,6 +253,7 @@ export function registerRepoStatusCwd(cwd?: null | string): (() => void) | undef
 }
 
 function setRepoStatusEntry(target: string, status: HermesRepoStatus | null): void {
+  touchCwdCache(target)
   const byCwd = $repoStatusByCwd.get()
 
   // Skip the no-op null→null write so a repeated failed probe doesn't churn
@@ -207,6 +266,7 @@ function setRepoStatusEntry(target: string, status: HermesRepoStatus | null): vo
 }
 
 function setRepoWorktreesEntry(target: string, worktrees: HermesGitWorktree[]): void {
+  touchCwdCache(target)
   const byCwd = $repoWorktreesByCwd.get()
 
   if (target in byCwd && byCwd[target] === worktrees) {
@@ -217,6 +277,7 @@ function setRepoWorktreesEntry(target: string, worktrees: HermesGitWorktree[]): 
 }
 
 interface RepoStatusRefreshRequest {
+  includeWorktrees: boolean
   probe: (cwd: string) => Promise<HermesRepoStatus | null>
   seq: number
   target: string
@@ -233,6 +294,8 @@ let repoStatusRefreshInFlight: Promise<void> | null = null
 let repoStatusRefreshTimer: ReturnType<typeof setTimeout> | null = null
 const scheduledCwds = new Set<string>()
 let scheduledAllTargets = false
+let scheduledIncludeWorktrees = false
+let lastFocusRefreshAt = 0
 
 // A result only lands while it is still the newest request for ITS cwd. The
 // debounce below deliberately delays the next probe; without this live check,
@@ -267,7 +330,12 @@ async function loadWorktrees(target: string, seq: number): Promise<void> {
  * backend, or a missing probe clears that cwd's entry so its rail hides
  * rather than showing stale data.
  */
-async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshRequest): Promise<void> {
+async function runRepoStatusRefresh({
+  includeWorktrees,
+  probe,
+  seq,
+  target
+}: RepoStatusRefreshRequest): Promise<void> {
   try {
     const status = await probe(target)
 
@@ -279,9 +347,13 @@ async function runRepoStatusRefresh({ probe, seq, target }: RepoStatusRefreshReq
 
     setRepoStatusEntry(target, status)
 
-    // Worktrees only matter inside a repo; clear them otherwise.
+    // Worktrees only matter inside a repo; clear them otherwise. Skip redundant
+    // `git worktree list` spawns on file-edit ticks when worktrees are already
+    // loaded — editing a file never adds or removes a git worktree.
     if (status) {
-      void loadWorktrees(target, seq)
+      if (includeWorktrees || !(target in $repoWorktreesByCwd.get())) {
+        void loadWorktrees(target, seq)
+      }
     } else {
       setRepoWorktreesEntry(target, EMPTY_WORKTREES)
     }
@@ -308,7 +380,10 @@ async function drainRepoStatusRefreshes(): Promise<void> {
   $repoStatusLoading.set(false)
 }
 
-export function refreshRepoStatus(cwd?: null | string): Promise<void> {
+export function refreshRepoStatus(
+  cwd?: null | string,
+  options: { includeWorktrees?: boolean } = {}
+): Promise<void> {
   const target = normalizeCwd(cwd ?? $currentCwd.get())
   const probe = desktopGit()?.repoStatus
 
@@ -332,9 +407,11 @@ export function refreshRepoStatus(cwd?: null | string): Promise<void> {
   }
 
   const seq = (seqByCwd.get(target) ?? 0) + 1
+  const prevPending = pendingByCwd.get(target)
+  const includeWorktrees = (options.includeWorktrees ?? true) || Boolean(prevPending?.includeWorktrees)
 
   seqByCwd.set(target, seq)
-  pendingByCwd.set(target, { probe, seq, target })
+  pendingByCwd.set(target, { includeWorktrees, probe, seq, target })
   $repoStatusLoading.set(true)
 
   if (!repoStatusRefreshInFlight) {
@@ -377,7 +454,7 @@ export async function refreshAllRepoStatuses(): Promise<void> {
 // `cwd` scopes the refresh to one worktree; omit it to re-probe every
 // on-screen worktree (turn settle, window focus — the tree may have changed
 // under any of them).
-function scheduleRepoStatusRefresh(cwd?: null | string): void {
+function scheduleRepoStatusRefresh(cwd?: null | string, options: { includeWorktrees?: boolean } = {}): void {
   if (cwd === undefined) {
     scheduledAllTargets = true
   } else {
@@ -386,6 +463,10 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
     if (key) {
       scheduledCwds.add(key)
     }
+  }
+
+  if (options.includeWorktrees ?? true) {
+    scheduledIncludeWorktrees = true
   }
 
   if (repoStatusRefreshTimer) {
@@ -402,11 +483,13 @@ function scheduleRepoStatusRefresh(cwd?: null | string): void {
       }
     }
 
+    const includeWorktrees = scheduledIncludeWorktrees
     scheduledCwds.clear()
     scheduledAllTargets = false
+    scheduledIncludeWorktrees = false
 
     for (const target of targets) {
-      void refreshRepoStatus(target)
+      void refreshRepoStatus(target, { includeWorktrees })
     }
   }, REPO_STATUS_REFRESH_DEBOUNCE_MS)
 }
@@ -435,8 +518,9 @@ $worktreeRefreshToken.subscribe(() => scheduleRepoStatusRefresh())
 // A file-mutating tool finished (event-driven, not polled) → re-probe so the
 // rails' branch/+/- move exactly when an agent touches a tree. Unscoped on
 // purpose: the tool may belong to a background tile's session, so every
-// on-screen worktree re-probes, not just the primary.
-$workspaceChangeTick.subscribe(() => scheduleRepoStatusRefresh())
+// on-screen worktree re-probes, not just the primary. File writes do not alter
+// worktrees, so skip redundant `git worktree list` spawns here.
+$workspaceChangeTick.subscribe(() => scheduleRepoStatusRefresh(undefined, { includeWorktrees: false }))
 
 // A turn settling is the backstop for changes no tool diff announced (e.g. a
 // raw `git` in the terminal): one final refresh when the agent goes idle.
@@ -451,8 +535,18 @@ $busy.subscribe(busy => {
 })
 
 // Window focus: external changes while we were away (an outside terminal).
+// Cooldown prevents rapid Alt-Tab focus churn from spawning git subprocesses.
 if (typeof window !== 'undefined') {
-  window.addEventListener('focus', () => scheduleRepoStatusRefresh())
+  window.addEventListener('focus', () => {
+    const now = Date.now()
+
+    if (now - lastFocusRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) {
+      return
+    }
+
+    lastFocusRefreshAt = now
+    scheduleRepoStatusRefresh()
+  })
 }
 
 /** Test-only: drop in-flight / pending / registered state so cases don't leak. */
@@ -464,9 +558,14 @@ export function _resetCodingStatusForTests(): void {
 
   scheduledCwds.clear()
   scheduledAllTargets = false
+  scheduledIncludeWorktrees = false
+  lastFocusRefreshAt = 0
   pendingByCwd.clear()
   seqByCwd.clear()
   registeredCwds.clear()
+  cwdTouchOrder.clear()
+  statusAtomByCwd.clear()
+  worktreesAtomByCwd.clear()
   repoStatusRefreshInFlight = null
   $repoStatusByCwd.set({})
   $repoWorktreesByCwd.set({})

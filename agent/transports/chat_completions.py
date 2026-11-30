@@ -924,6 +924,10 @@ class ChatCompletionsTransport(ProviderTransport):
         if reasoning_content is not None:
             provider_data["reasoning_content"] = reasoning_content
         rd = getattr(msg, "reasoning_details", None)
+        if rd is None and hasattr(msg, "model_extra"):
+            model_extra = getattr(msg, "model_extra", None) or {}
+            if isinstance(model_extra, dict) and "reasoning_details" in model_extra:
+                rd = model_extra["reasoning_details"]
         if rd:
             provider_data["reasoning_details"] = rd
 

@@ -1,6 +1,7 @@
 import { resolveGatewayWsUrl } from '@hermes/shared'
 
 import { getApiRequestProfile, speakText } from '@/hermes'
+import { translateNow } from '@/i18n/runtime'
 import {
   $voicePlayback,
   setVoicePlaybackState,
@@ -159,9 +160,26 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
   let started = false
   let settled = false
   let finished = false
+  let stallTimer: number | null = null
+  let drainTimer: number | null = null
   const pendingSends: string[] = []
 
+  const clearStallTimer = () => {
+    if (stallTimer !== null) {
+      window.clearTimeout(stallTimer)
+      stallTimer = null
+    }
+  }
+
+  const clearDrainTimer = () => {
+    if (drainTimer !== null) {
+      window.clearTimeout(drainTimer)
+      drainTimer = null
+    }
+  }
+
   let settle: (value: 'done' | 'fallback') => void = () => undefined
+  const ownStop = () => settle('done')
 
   const done = new Promise<'done' | 'fallback'>(resolve => {
     settle = value => {
@@ -170,7 +188,12 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
       }
 
       settled = true
-      currentStop = null
+      clearStallTimer()
+      clearDrainTimer()
+
+      if (currentStop === ownStop) {
+        currentStop = null
+      }
 
       try {
         ws.close()
@@ -184,6 +207,18 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
     }
   })
 
+  const armStallTimer = () => {
+    clearStallTimer()
+
+    if (settled) {
+      return
+    }
+
+    stallTimer = window.setTimeout(() => {
+      settle(started ? 'done' : 'fallback')
+    }, PLAYBACK_STALL_MS)
+  }
+
   const send = (frame: object) => {
     const data = JSON.stringify(frame)
 
@@ -196,15 +231,24 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
 
   // stopVoicePlayback() → immediate barge-in: kill the socket (the server
   // aborts synthesis on disconnect) and the audio context (cuts sound now).
-  currentStop = () => settle('done')
+  currentStop = ownStop
+  armStallTimer()
 
   const finishWhenDrained = () => {
+    if (settled || drainTimer !== null) {
+      return
+    }
+
+    clearStallTimer()
     const remainingMs = context ? Math.max(0, nextStartAt - context.currentTime) * 1_000 : 0
-    window.setTimeout(() => settle('done'), remainingMs + 100)
+    drainTimer = window.setTimeout(() => {
+      drainTimer = null
+      settle('done')
+    }, remainingMs + 100)
   }
 
   const schedule = (data: ArrayBuffer) => {
-    if (!context) {
+    if (settled || !context) {
       return
     }
 
@@ -252,10 +296,21 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
   }
 
   ws.onopen = () => {
+    if (settled) {
+      return
+    }
+
+    armStallTimer()
     pendingSends.splice(0).forEach(data => ws.send(data))
   }
 
   ws.onmessage = event => {
+    if (settled) {
+      return
+    }
+
+    armStallTimer()
+
     if (typeof event.data !== 'string') {
       schedule(event.data as ArrayBuffer)
 
@@ -272,6 +327,7 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
 
     if (frame.type === 'start') {
       streamRate = frame.sample_rate || 24_000
+      void context?.close().catch(() => undefined)
       context = new AudioContext()
 
       // Autoplay policy can hand back a suspended context when playback wasn't
@@ -285,7 +341,11 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
 
       nextStartAt = 0
     } else if (frame.type === 'end') {
-      finishWhenDrained()
+      if (started) {
+        finishWhenDrained()
+      } else {
+        settle('fallback')
+      }
     } else if (frame.type === 'fallback') {
       settle(started ? 'done' : 'fallback')
     }
@@ -302,12 +362,14 @@ function openSpeechStream(wsUrl: string, options: VoicePlaybackOptions): SpeechS
     // the only safe granularity when constructs span delta boundaries.
     append: text => {
       if (text && !finished && !settled) {
+        armStallTimer()
         send({ text })
       }
     },
     finish: () => {
       if (!finished && !settled) {
         finished = true
+        armStallTimer()
         send({ done: true })
       }
     },
@@ -329,12 +391,13 @@ export async function startSpeechStream(options: VoicePlaybackOptions): Promise<
   }
 
   stopVoicePlayback()
+  const ownSequence = sequence
   setVoicePlaybackState(currentState('preparing', options))
 
   const session = openSpeechStream(wsUrl, options)
 
   void session.done.then(outcome => {
-    if (outcome === 'done') {
+    if (outcome === 'done' && ownSequence === sequence) {
       setVoicePlaybackState(currentState('idle'))
     }
   })
@@ -368,8 +431,21 @@ async function playSpeechDataUrl(
 
   await new Promise<void>((resolve, reject) => {
     let stall: number | null = null
+    let settled = false
 
-    const cleanup = () => {
+    const stopAudioElement = () => {
+      try {
+        audio.pause()
+        audio.src = ''
+        audio.load()
+      } catch {
+        // ignore teardown errors on detached elements
+      }
+    }
+
+    let ownStop: (() => void) | null = null
+
+    const cleanup = (abortAudio = false) => {
       if (stall !== null) {
         window.clearTimeout(stall)
         stall = null
@@ -378,7 +454,38 @@ async function playSpeechDataUrl(
       audio.removeEventListener('ended', onEnded)
       audio.removeEventListener('error', onError)
       audio.removeEventListener('timeupdate', armStall)
-      currentStop = null
+
+      if (abortAudio) {
+        stopAudioElement()
+      }
+
+      if (currentStop === ownStop) {
+        currentStop = null
+      }
+
+      if (currentAudio === audio) {
+        currentAudio = null
+      }
+    }
+
+    const settleResolve = (abortAudio = false) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      cleanup(abortAudio)
+      resolve()
+    }
+
+    const settleReject = (error: Error) => {
+      if (settled) {
+        return
+      }
+
+      settled = true
+      cleanup(true)
+      reject(error)
     }
 
     const armStall = () => {
@@ -387,25 +494,23 @@ async function playSpeechDataUrl(
       }
 
       stall = window.setTimeout(() => {
-        cleanup()
-        reject(new Error('Playback stalled'))
+        settleReject(new Error(translateNow('storeNotices.voicePlayback.stalled')))
       }, PLAYBACK_STALL_MS)
     }
 
     const onEnded = () => {
-      cleanup()
-      resolve()
+      settleResolve(false)
     }
 
     const onError = () => {
-      cleanup()
-      reject(new Error('Playback failed'))
+      settleReject(new Error(translateNow('storeNotices.voicePlayback.failed')))
     }
 
-    currentStop = () => {
-      cleanup()
-      resolve()
+    ownStop = () => {
+      settleResolve(true)
     }
+
+    currentStop = ownStop
 
     audio.addEventListener('ended', onEnded, { once: true })
     audio.addEventListener('error', onError, { once: true })
@@ -417,10 +522,29 @@ async function playSpeechDataUrl(
     // after resuming a shared AudioContext as a fallback for other surfaces
     // (dashboard-embedded) so the first reply isn't silently dropped.
     void audio.play().catch(async () => {
+      if (settled || !isCurrent()) {
+        settleResolve(true)
+
+        return
+      }
+
       try {
         await unlockAutoplay()
+
+        if (settled || !isCurrent()) {
+          settleResolve(true)
+
+          return
+        }
+
         await audio.play()
       } catch {
+        if (settled || !isCurrent()) {
+          settleResolve(true)
+
+          return
+        }
+
         onError()
       }
     })
@@ -430,7 +554,9 @@ async function playSpeechDataUrl(
     return false
   }
 
-  currentAudio = null
+  if (currentAudio === audio) {
+    currentAudio = null
+  }
 
   return true
 }

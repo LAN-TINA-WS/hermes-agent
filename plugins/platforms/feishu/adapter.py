@@ -132,6 +132,7 @@ from gateway.platforms.base import (
     cache_image_from_bytes,
 )
 from gateway.status import acquire_scoped_lock, release_scoped_lock
+_REAL_ACQUIRE_SCOPED_LOCK = acquire_scoped_lock
 from hermes_constants import get_hermes_home
 from utils import atomic_json_write, env_float, env_int
 
@@ -1322,16 +1323,55 @@ def _strip_edge_self_mentions(
             return remaining
 
 
+_feishu_ws_patch_lock = threading.Lock()
+_feishu_ws_thread_local = threading.local()
+_feishu_ws_patch_refcount = 0
+_feishu_ws_orig_loop: Any = None
+_feishu_ws_orig_connect: Any = None
+
+
+class _ThreadLocalLoopProxy:
+    """Proxy for ``lark_oapi.ws.client.loop`` isolated per WS worker thread."""
+
+    def __getattr__(self, name: str) -> Any:
+        target = getattr(_feishu_ws_thread_local, "loop", None)
+        if target is None:
+            target = _feishu_ws_orig_loop
+        if target is None:
+            raise AttributeError(f"No active event loop for attribute {name!r}")
+        return getattr(target, name)
+
+
+def _thread_local_ws_connect(*args: Any, **kwargs: Any) -> Any:
+    """Per-adapter ``websockets.connect`` wrapper avoiding global override races."""
+    adapter = getattr(_feishu_ws_thread_local, "adapter", None)
+    if adapter is not None:
+        if adapter._ws_ping_interval is not None and "ping_interval" not in kwargs:
+            kwargs["ping_interval"] = adapter._ws_ping_interval
+        if adapter._ws_ping_timeout is not None and "ping_timeout" not in kwargs:
+            kwargs["ping_timeout"] = adapter._ws_ping_timeout
+    return _feishu_ws_orig_connect(*args, **kwargs)
+
+
 def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
     """Run the official Lark WS client in its own thread-local event loop."""
+    global _feishu_ws_patch_refcount, _feishu_ws_orig_loop, _feishu_ws_orig_connect
     import lark_oapi.ws.client as ws_client_module
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
-    ws_client_module.loop = loop
+    _feishu_ws_thread_local.loop = loop
+    _feishu_ws_thread_local.adapter = adapter
     adapter._ws_thread_loop = loop
 
-    original_connect = ws_client_module.websockets.connect
+    with _feishu_ws_patch_lock:
+        if _feishu_ws_patch_refcount == 0:
+            _feishu_ws_orig_loop = getattr(ws_client_module, "loop", None)
+            _feishu_ws_orig_connect = ws_client_module.websockets.connect
+            ws_client_module.loop = _ThreadLocalLoopProxy()
+            ws_client_module.websockets.connect = _thread_local_ws_connect
+        _feishu_ws_patch_refcount += 1
+
     original_configure = getattr(ws_client, "_configure", None)
 
     def _apply_runtime_ws_overrides() -> None:
@@ -1343,13 +1383,6 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         except Exception:
             logger.debug("[Feishu] Failed to apply websocket runtime overrides", exc_info=True)
 
-    def _connect_with_overrides(*args: Any, **kwargs: Any) -> Any:
-        if adapter._ws_ping_interval is not None and "ping_interval" not in kwargs:
-            kwargs["ping_interval"] = adapter._ws_ping_interval
-        if adapter._ws_ping_timeout is not None and "ping_timeout" not in kwargs:
-            kwargs["ping_timeout"] = adapter._ws_ping_timeout
-        return original_connect(*args, **kwargs)
-
     def _configure_with_overrides(conf: Any) -> Any:
         if original_configure is None:
             raise RuntimeError("Feishu _configure_with_overrides called but original_configure is None")
@@ -1357,16 +1390,28 @@ def _run_official_feishu_ws_client(ws_client: Any, adapter: Any) -> None:
         _apply_runtime_ws_overrides()
         return result
 
-    ws_client_module.websockets.connect = _connect_with_overrides
     if original_configure is not None:
         setattr(ws_client, "_configure", _configure_with_overrides)
     _apply_runtime_ws_overrides()
     try:
         ws_client.start()
-    except Exception:
-        pass
+    except Exception as exc:
+        if getattr(adapter, "_running", False):
+            logger.error("[Feishu] WebSocket client exited with error: %s", exc, exc_info=True)
+            raise
+        logger.debug("[Feishu] WebSocket client stopped during shutdown: %s", exc)
     finally:
-        ws_client_module.websockets.connect = original_connect
+        with _feishu_ws_patch_lock:
+            _feishu_ws_patch_refcount = max(0, _feishu_ws_patch_refcount - 1)
+            if _feishu_ws_patch_refcount == 0:
+                if _feishu_ws_orig_connect is not None:
+                    ws_client_module.websockets.connect = _feishu_ws_orig_connect
+                if _feishu_ws_orig_loop is not None:
+                    ws_client_module.loop = _feishu_ws_orig_loop
+                _feishu_ws_orig_connect = None
+                _feishu_ws_orig_loop = None
+        _feishu_ws_thread_local.loop = None
+        _feishu_ws_thread_local.adapter = None
         if original_configure is not None:
             setattr(ws_client, "_configure", original_configure)
         pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
@@ -1776,21 +1821,31 @@ class FeishuAdapter(BasePlatformAdapter):
 
         try:
             self._app_lock_identity = self._app_id
-            acquired, existing = acquire_scoped_lock(
-                _FEISHU_APP_LOCK_SCOPE,
-                self._app_lock_identity,
-                metadata={"platform": self.platform.value},
-            )
-            if not acquired:
-                owner_pid = existing.get("pid") if isinstance(existing, dict) else None
-                message = (
-                    "Another local Hermes gateway is already using this Feishu app_id"
-                    + (f" (PID {owner_pid})." if owner_pid else ".")
-                    + " Stop the other gateway before starting a second Feishu websocket client."
+            if acquire_scoped_lock is _REAL_ACQUIRE_SCOPED_LOCK:
+                if not self._acquire_platform_lock(
+                    _FEISHU_APP_LOCK_SCOPE,
+                    self._app_lock_identity,
+                    "Feishu app_id",
+                ):
+                    self._app_lock_identity = None
+                    return False
+            else:
+                acquired, existing = acquire_scoped_lock(
+                    _FEISHU_APP_LOCK_SCOPE,
+                    self._app_lock_identity,
+                    metadata={"platform": self.platform.value},
                 )
-                logger.error("[Feishu] %s", message)
-                self._set_fatal_error("feishu_app_lock", message, retryable=False)
-                return False
+                if not acquired:
+                    owner_pid = existing.get("pid") if isinstance(existing, dict) else None
+                    message = (
+                        "Another local Hermes gateway is already using this Feishu app_id"
+                        + (f" (PID {owner_pid})." if owner_pid else ".")
+                        + " Stop the other gateway before starting a second Feishu websocket client."
+                    )
+                    logger.error("[Feishu] %s", message)
+                    self._app_lock_identity = None
+                    self._set_fatal_error("feishu_app_lock", message, retryable=True)
+                    return False
 
             self._loop = asyncio.get_running_loop()
             await self._connect_with_retry()
@@ -1863,7 +1918,10 @@ class FeishuAdapter(BasePlatformAdapter):
                     task.cancel()
                 ws_thread_loop.call_later(0.1, ws_thread_loop.stop)
 
-            ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            try:
+                ws_thread_loop.call_soon_threadsafe(cancel_all_tasks)
+            except RuntimeError:
+                logger.debug("[Feishu] Websocket thread loop already closed before cancel")
 
         ws_future = self._ws_future
         if ws_future is not None:
@@ -2750,6 +2808,12 @@ class FeishuAdapter(BasePlatformAdapter):
 
     def _is_interactive_operator_authorized(self, open_id: str) -> bool:
         """Return whether this card-action operator may answer gated prompts."""
+        try:
+            from gateway.pairing import sync_live_adapter_allowlist_from_disk
+
+            sync_live_adapter_allowlist_from_disk(self)
+        except Exception:
+            pass
         normalized = str(open_id or "").strip()
         if not normalized:
             return False
@@ -4350,9 +4414,15 @@ class FeishuAdapter(BasePlatformAdapter):
                 return "bot_not_mentioned"
 
         if not is_group:
-            if os.getenv("FEISHU_ALLOW_ALL_USERS", "").strip().lower() in {"true", "1", "yes"}:
+            try:
+                from gateway.pairing import sync_live_adapter_allowlist_from_disk
+
+                sync_live_adapter_allowlist_from_disk(self)
+            except Exception:
+                pass
+            if _get_scoped_secret("FEISHU_ALLOW_ALL_USERS", "").strip().lower() in {"true", "1", "yes"}:
                 return None
-            if os.getenv("GATEWAY_ALLOW_ALL_USERS", "").strip().lower() in {"true", "1", "yes"}:
+            if _get_scoped_secret("GATEWAY_ALLOW_ALL_USERS", "").strip().lower() in {"true", "1", "yes"}:
                 return None
             # Empty FEISHU_ALLOWED_USERS is the pairing-mode default from setup:
             # forward DMs to gateway intake so the pairing handshake can run.
@@ -4937,6 +5007,32 @@ class FeishuAdapter(BasePlatformAdapter):
             self._ws_client,
             self,
         )
+        self._ws_future.add_done_callback(self._on_ws_future_done)
+
+    def _on_ws_future_done(self, fut: asyncio.Future) -> None:
+        """Detect unexpected WS thread termination and trigger gateway reconnect."""
+        if not self._running or fut.cancelled():
+            return
+        exc: Optional[BaseException] = None
+        try:
+            exc = fut.exception()
+        except Exception as probe_exc:
+            exc = probe_exc
+        detail = f": {exc}" if exc is not None else ""
+        message = f"Feishu WebSocket client stopped unexpectedly{detail}"
+        logger.error("[Feishu] %s", message)
+        self._set_fatal_error("feishu_ws_exited", message, retryable=True)
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            try:
+                tasks = getattr(self, "_fatal_notify_tasks", None)
+                if tasks is None:
+                    tasks = self._fatal_notify_tasks = set()
+                task = loop.create_task(self._notify_fatal_error())
+                tasks.add(task)
+                task.add_done_callback(tasks.discard)
+            except Exception:
+                logger.debug("[Feishu] Failed to schedule fatal-error notification", exc_info=True)
 
     async def _connect_webhook(self) -> None:
         if not FEISHU_WEBHOOK_AVAILABLE:
@@ -5036,6 +5132,13 @@ class FeishuAdapter(BasePlatformAdapter):
         raise last_error or RuntimeError("Feishu send failed")
 
     async def _release_app_lock(self) -> None:
+        if getattr(self, "_platform_lock_identity", None):
+            try:
+                self._release_platform_lock()
+            except Exception as exc:
+                logger.warning("[Feishu] Failed to release platform lock: %s", exc, exc_info=True)
+            self._app_lock_identity = None
+            return
         if not self._app_lock_identity:
             return
         try:

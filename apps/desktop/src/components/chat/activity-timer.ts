@@ -84,10 +84,44 @@ export function useElapsedSeconds(active = true, timerKey?: string, since?: numb
     }
 
     const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - start.current) / 1000)))
-    tick()
-    const id = window.setInterval(tick, 1000)
+    let id: number | null = null
 
-    return () => window.clearInterval(id)
+    const stop = () => {
+      if (id !== null) {
+        window.clearInterval(id)
+        id = null
+      }
+    }
+
+    const syncAndStart = () => {
+      tick()
+
+      if (id === null && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+        id = window.setInterval(tick, 1000)
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        syncAndStart()
+      } else {
+        stop()
+      }
+    }
+
+    syncAndStart()
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      stop()
+
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [active, since, timerKey])
 
   return elapsed
@@ -119,8 +153,10 @@ export function useMeasuredDuration(active: boolean, timerKey: string): null | n
       setWatching(true)
     } else if (watching) {
       setWatching(false)
-      setBounded(durationByKey, timerKey, elapsed)
-      setMeasured(elapsed)
+      const origin = startedAtByKey.get(timerKey)
+      const finalSeconds = origin !== undefined ? Math.max(elapsed, Math.floor((Date.now() - origin) / 1000)) : elapsed
+      setBounded(durationByKey, timerKey, finalSeconds)
+      setMeasured(finalSeconds)
     }
   }, [active, elapsed, timerKey, watching])
 

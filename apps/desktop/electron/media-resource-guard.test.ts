@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
+
 import { test } from 'vitest'
 
 import { fetchHttpResourceBuffer, pruneComposerImagesDir } from './media-resource-guard'
@@ -78,12 +79,51 @@ test('fetchHttpResourceBuffer follows bounded redirects and enforces byte cap', 
   const baseUrl = `http://127.0.0.1:${addr.port}`
 
   try {
-    const ok = await fetchHttpResourceBuffer(`${baseUrl}/redirect`, { maxBytes: 1024, maxRedirects: 2 })
+    const ok = await fetchHttpResourceBuffer(`${baseUrl}/redirect`, {
+      allowedOrigins: [baseUrl],
+      maxBytes: 1024,
+      maxRedirects: 2
+    })
     assert.equal(ok.mimeType, 'image/png')
     assert.equal(ok.buffer.toString('utf8'), 'png-bytes')
 
-    await assert.rejects(fetchHttpResourceBuffer(`${baseUrl}/big`, { maxBytes: 512 }), /maximum allowed size/)
+    await assert.rejects(
+      fetchHttpResourceBuffer(`${baseUrl}/big`, { allowedOrigins: [baseUrl], maxBytes: 512 }),
+      /maximum allowed size/
+    )
+    await assert.rejects(fetchHttpResourceBuffer(`${baseUrl}/final`), /Blocked resource URL/)
+    await assert.rejects(
+      fetchHttpResourceBuffer('http://169.254.169.254/latest/meta-data/'),
+      /Blocked resource URL/
+    )
     await assert.rejects(fetchHttpResourceBuffer('ftp://example.com/a.png'), /Unsupported resource URL protocol/)
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()))
+  }
+})
+
+test('fetchHttpResourceBuffer blocks redirects from an allowlisted origin to an unallowlisted private host', async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/ssrf') {
+      res.writeHead(302, { Location: 'http://169.254.169.254/latest/meta-data/' })
+      res.end()
+
+      return
+    }
+
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as any
+  const baseUrl = `http://127.0.0.1:${addr.port}`
+
+  try {
+    await assert.rejects(
+      fetchHttpResourceBuffer(`${baseUrl}/ssrf`, { allowedOrigins: [baseUrl] }),
+      /Blocked resource URL/
+    )
   } finally {
     await new Promise<void>(resolve => server.close(() => resolve()))
   }

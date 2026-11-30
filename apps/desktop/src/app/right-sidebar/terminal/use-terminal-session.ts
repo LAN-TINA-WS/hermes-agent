@@ -6,8 +6,10 @@ import { Terminal } from '@xterm/xterm'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CSSProperties } from 'react'
 
+import { isLayoutTransitioning } from '@/components/pane-shell/geometry'
 import { writeClipboardText } from '@/components/ui/copy-button'
 import { markRightPanePerf } from '@/debug/right-pane-events'
+import { translateNow } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { $previewTarget } from '@/store/preview'
 import { useTheme } from '@/themes/context'
@@ -16,7 +18,7 @@ import { $terminalInjection } from '../store'
 
 import { observeActiveTerminalResize } from './active-resize'
 import { makeTerminalReader, registerTerminalReader } from './buffer'
-import { mirrorSelection, terminalClipboardIntent } from './clipboard'
+import { mirrorSelection, observeTerminalComposition, terminalClipboardIntent } from './clipboard'
 import { terminalLinkHandler, terminalWebLinksAddon } from './links'
 import {
   isAddSelectionShortcut,
@@ -416,7 +418,7 @@ export function useTerminalSession({
   // persistSnapshot so an untouched tab never re-saves an accumulating snapshot.
   const hasSessionActivityRef = useRef(false)
   const initialActiveRef = useRef(active)
-  const shellNameRef = useRef('shell')
+  const shellNameRef = useRef(translateNow('rightSidebarExtras.shellFallback'))
   const selectionLabelRef = useRef('')
   const selectionRef = useRef('')
   const onAddSelectionToChatRef = useRef(onAddSelectionToChat)
@@ -429,7 +431,7 @@ export function useTerminalSession({
   const [status, setStatus] = useState<TerminalStatus>('starting')
   const [selection, setSelection] = useState('')
   const [selectionStyle, setSelectionStyle] = useState<CSSProperties | null>(null)
-  const [shellName, setShellName] = useState('shell')
+  const [shellName, setShellName] = useState(() => translateNow('rightSidebarExtras.shellFallback'))
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -454,12 +456,16 @@ export function useTerminalSession({
       return
     }
 
+    const selectionFallback = translateNow('rightSidebarExtras.selectionFallback')
+
     // Terminal selection → shell-anchored label; anything else came from the
     // preview pane sharing this global shortcut → label it with the file.
     const label = termSelection
       ? selectionLabelRef.current ||
-        (termRef.current ? terminalSelectionLabel(termRef.current, shellNameRef.current, selectedText) : 'selection')
-      : previewSelectionLabel() || 'selection'
+        (termRef.current
+          ? terminalSelectionLabel(termRef.current, shellNameRef.current, selectedText)
+          : selectionFallback)
+      : previewSelectionLabel() || selectionFallback
 
     onAddSelectionToChatRef.current(trimmed, label)
     termRef.current?.clearSelection()
@@ -535,7 +541,9 @@ export function useTerminalSession({
       // reads soft on every platform; VS Code keeps it off and our surface
       // (--ui-bg-chrome) is opaque anyway, so withSurface paints it solid.
       allowTransparency: false,
-      convertEol: true,
+      // Real PTYs (ConPTY / POSIX) perform cooked ONLCR themselves; forcing
+      // convertEol here corrupts bare `\n` cursor positioning in full-screen TUIs.
+      convertEol: false,
       cursorBlink: true,
       fontFamily: latestFontFamilyRef.current,
       fontSize: 11,
@@ -809,6 +817,8 @@ export function useTerminalSession({
 
     cleanup.push(() => dataDisposable.dispose())
 
+    cleanup.push(observeTerminalComposition(host))
+
     const selectionDisposable = term.onSelectionChange(() => {
       const next = term.getSelection()
       selectionRef.current = next
@@ -865,16 +875,73 @@ export function useTerminalSession({
     const startSession = () => {
       const startSize = { cols: term.cols, rows: term.rows }
 
-      void terminalApi
+      const requestedSessionId =
+        globalThis.crypto?.randomUUID?.() ?? `term-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+
+      let exited = false
+      let unsubData: (() => void) | null = null
+      let unsubExit: (() => void) | null = null
+
+      const unsubscribeSession = () => {
+        unsubData?.()
+        unsubData = null
+        unsubExit?.()
+        unsubExit = null
+      }
+
+      const subscribeSession = (sessionId: string) => {
+        unsubscribeSession()
+        unsubData = terminalApi.onData(sessionId, data => {
+          armedWrite(data)
+          scheduleSnapshot()
+        })
+        unsubExit = terminalApi.onExit(sessionId, () => {
+          exited = true
+
+          // Shell exited (`exit` / Ctrl-D / crash) — drop the tab like a real
+          // terminal. closeTerminal hides the pane when it's the last one.
+          // Skip if we're tearing down (cleanup disposes the PTY) OR the app
+          // is quitting/reloading: on quit the main process kills every PTY,
+          // firing this exit, but React skips the cleanup so `disposed` stays
+          // false — running closeTerminal here would wipe the persisted tabs
+          // right before relaunch restores them.
+          if (!disposed && !appTearingDown) {
+            closeTerminal(id)
+          }
+        })
+      }
+
+      // Subscribe before starting the PTY so early output and fast exits cannot
+      // race ahead of the IPC promise resolution.
+      subscribeSession(requestedSessionId)
+      cleanup.push(unsubscribeSession)
+
+      const startTerminal = terminalApi.start as (options?: {
+        cols?: number
+        cwd?: string
+        id?: string
+        rows?: number
+      }) => Promise<{ id: string; shell?: string }>
+
+      void startTerminal({
         // Prefer the prior session's last cwd so a reopened tab lands where the
         // user last `cd`'d; the main side falls back to the launch cwd (then
         // home) if that dir no longer exists.
-        .start({ cols: startSize.cols, cwd: initialRestoreCwdRef.current || cwd, rows: startSize.rows })
+        cols: startSize.cols,
+        cwd: initialRestoreCwdRef.current || cwd,
+        id: requestedSessionId,
+        rows: startSize.rows
+      })
         .then(session => {
-          if (disposed) {
+          if (disposed || exited) {
+            unsubscribeSession()
             void terminalApi.dispose(session.id)
 
             return
+          }
+
+          if (session.id !== requestedSessionId) {
+            subscribeSession(session.id)
           }
 
           sessionIdRef.current = session.id
@@ -883,35 +950,17 @@ export function useTerminalSession({
             void terminalApi.resize(session.id, { cols: term.cols, rows: term.rows })
           }
 
+          const resolvedShell = session.shell || translateNow('rightSidebarExtras.shellFallback')
           lastSentSize = { cols: term.cols, rows: term.rows }
-          shellNameRef.current = session.shell || 'shell'
-          setShellName(session.shell || 'shell')
-          onShellRef.current?.(session.shell || 'shell')
+          shellNameRef.current = resolvedShell
+          setShellName(resolvedShell)
+          onShellRef.current?.(resolvedShell)
 
           const initial = term.hasSelection() ? term.getSelection() : ''
           selectionRef.current = initial
           selectionLabelRef.current = initial ? terminalSelectionLabel(term, shellNameRef.current, initial) : ''
 
           setStatus('open')
-
-          cleanup.push(
-            terminalApi.onData(session.id, data => {
-              armedWrite(data)
-              scheduleSnapshot()
-            }),
-            terminalApi.onExit(session.id, () => {
-              // Shell exited (`exit` / Ctrl-D / crash) — drop the tab like a real
-              // terminal. closeTerminal hides the pane when it's the last one.
-              // Skip if we're tearing down (cleanup disposes the PTY) OR the app
-              // is quitting/reloading: on quit the main process kills every PTY,
-              // firing this exit, but React skips the cleanup so `disposed` stays
-              // false — running closeTerminal here would wipe the persisted tabs
-              // right before relaunch restores them.
-              if (!disposed && !appTearingDown) {
-                closeTerminal(id)
-              }
-            })
-          )
 
           let bootClearRaf = window.requestAnimationFrame(() => {
             bootClearRaf = 0
@@ -929,8 +978,14 @@ export function useTerminalSession({
           })
         })
         .catch(error => {
+          unsubscribeSession()
           setStatus('closed')
-          term.write(`Terminal failed to start: ${error instanceof Error ? error.message : String(error)}\r\n`)
+          term.write(
+            translateNow(
+              'rightSidebarExtras.terminalStartFailed',
+              error instanceof Error ? error.message : String(error)
+            )
+          )
         })
     }
 
@@ -962,7 +1017,7 @@ export function useTerminalSession({
       }
 
       const didInitialFit = fitAndResize(initialActiveRef.current)
-      initialActiveFitRef.current = initialActiveRef.current && didInitialFit
+      initialActiveFitRef.current = initialActiveRef.current && didInitialFit && !isLayoutTransitioning()
       startSession()
     }
 
@@ -998,7 +1053,7 @@ export function useTerminalSession({
       term.dispose()
       termRef.current = null
       webglRef.current = null
-      shellNameRef.current = 'shell'
+      shellNameRef.current = translateNow('rightSidebarExtras.shellFallback')
       selectionRef.current = ''
       selectionLabelRef.current = ''
     }

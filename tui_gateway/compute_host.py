@@ -293,6 +293,8 @@ class ComputeHost:
             self._handle_control(frame)
         elif kind == "respond":
             self._handle_respond(frame)
+        elif kind == "session.close":
+            self._handle_session_close(frame)
         elif kind == "shutdown":
             self.emit({"type": "shutdown.ack", "request_id": frame.get("request_id")})
             # Explicit supervisor/test shutdown is a clean child-process close;
@@ -405,6 +407,65 @@ class ComputeHost:
             self.emit({"type": "interrupt.ack", "sid": sid, "request_id": frame.get("request_id"), "applied": True, "applied_ns": now_ns()})
         except Exception as exc:
             self.emit({"type": "interrupt.ack", "sid": sid, "request_id": frame.get("request_id"), "applied": False, "message": str(exc)})
+
+    def _handle_session_close(self, frame: dict[str, Any]) -> None:
+        """Evict and tear down a closed/reaped session inside the compute host.
+
+        Without this, every session that ran a turn in the compute host kept
+        its AIAgent, per-profile SessionDB handle, and slash worker alive in
+        ``server._sessions`` until the host process exited.
+        """
+        sid = str(frame.get("sid") or "")
+        request_id = frame.get("request_id")
+        end_reason = str(frame.get("end_reason") or "compute_host_close")
+        if not sid:
+            self.emit(
+                {
+                    "type": "session.close.ack",
+                    "sid": sid,
+                    "request_id": request_id,
+                    "closed": False,
+                    "message": "sid required",
+                }
+            )
+            return
+        spike = self._sessions.pop(sid, None)
+        if spike is not None:
+            try:
+                request_hard_interrupt(spike.agent)
+            except Exception:
+                pass
+            self.emit(
+                {
+                    "type": "session.close.ack",
+                    "sid": sid,
+                    "request_id": request_id,
+                    "closed": True,
+                }
+            )
+            return
+        try:
+            from tui_gateway import server
+
+            closed = bool(server._close_session_by_id(sid, end_reason=end_reason))
+            self.emit(
+                {
+                    "type": "session.close.ack",
+                    "sid": sid,
+                    "request_id": request_id,
+                    "closed": closed,
+                }
+            )
+        except Exception as exc:
+            self.emit(
+                {
+                    "type": "session.close.ack",
+                    "sid": sid,
+                    "request_id": request_id,
+                    "closed": False,
+                    "message": str(exc),
+                }
+            )
 
     def _handle_respond(self, frame: dict[str, Any]) -> None:
         """Resolve a prompt answer forwarded from the parent process.
@@ -575,8 +636,9 @@ class ComputeHost:
             if run_thread is not None and hasattr(run_thread, "join"):
                 run_thread.join()
             with session["history_lock"]:
+                history_snapshot = list(session.get("history") or [])
                 history_version = int(session.get("history_version", 0))
-                message_count = len(session.get("history") or [])
+                message_count = len(history_snapshot)
                 interrupted = bool(session.get("_turn_cancel_requested"))
                 session_key = str(session.get("session_key") or "")
             session_info = server._session_info(session.get("agent"), session)
@@ -586,6 +648,7 @@ class ComputeHost:
                     "type": "turn.end",
                     "sid": sid,
                     "request_id": request_id,
+                    "history": history_snapshot,
                     "history_version": history_version,
                     "session_key": session_key,
                     "message_count": message_count,
@@ -622,6 +685,13 @@ class ComputeHost:
                 session["profile_home"] = str(frame.get("profile_home"))
             if isinstance(frame.get("attached_images"), list):
                 session["attached_images"] = list(frame.get("attached_images") or [])
+            if frame.get("history_reset") and isinstance(frame.get("history"), list):
+                with session["history_lock"]:
+                    session["history"] = list(frame["history"])
+                    if frame.get("history_version") is not None:
+                        session["history_version"] = int(frame.get("history_version") or 0)
+                if hasattr(server, "_reset_agent_state_after_rewind"):
+                    server._reset_agent_state_after_rewind(session, session["history"])
             return session
 
         history = frame.get("history") if isinstance(frame.get("history"), list) else []
@@ -699,7 +769,11 @@ class ComputeHost:
                 "edit_snapshots": {},
                 "tool_started_at": {},
                 "model_override": frame.get("model_override"),
-                "source": server._sanitize_client_source(frame.get("source")),
+                "source": (
+                    server._resolve_session_source(frame.get("source"))
+                    if hasattr(server, "_resolve_session_source")
+                    else str(frame.get("source") or "tui")
+                ),
                 "transport": self._transport,
             }
         session = server._sessions[sid]
@@ -709,6 +783,21 @@ class ComputeHost:
             session["attached_images"] = list(frame.get("attached_images") or [])
         if frame.get("model_override") is not None:
             session["model_override"] = frame.get("model_override")
+        if session.get("persisted_usage_baseline") is None:
+            baseline = None
+            frame_baseline = frame.get("persisted_usage_baseline")
+            if isinstance(frame_baseline, dict) and frame_baseline:
+                baseline = dict(frame_baseline)
+            else:
+                try:
+                    db_handle = session_db or server._get_db()
+                    if db_handle is not None and hasattr(db_handle, "get_session"):
+                        row = db_handle.get_session(key)
+                        baseline = server._persisted_usage_from_session_row(row)
+                except Exception:
+                    baseline = None
+            if baseline is not None:
+                session["persisted_usage_baseline"] = baseline
         return session
 
     def _handle_reload_mcp(self, frame: dict[str, Any]) -> None:

@@ -4261,23 +4261,23 @@ class TestPerformancePragmasEndToEnd:
             ro.close()
 
     def test_defaults_unchanged_without_config(self, tmp_path, monkeypatch):
-        """No database: keys in config.yaml → SQLite defaults untouched."""
+        """No database: keys in config.yaml → built-in performance defaults apply."""
         from hermes_state import SessionDB
 
-        defaults = self._sqlite_defaults(tmp_path)
+        expected = {"cache_size": -65536, "mmap_size": 268435456, "temp_store": 2}
         home = self._fresh_home(tmp_path, monkeypatch, config_text=None)
         db_path = home / "state.db"
         db = SessionDB(db_path=db_path)
         try:
-            assert self._read(db._conn) == defaults
+            assert self._read(db._conn) == expected
             rconn = db._get_read_conn()
             if rconn is not None:
-                assert self._read(rconn) == defaults
+                assert self._read(rconn) == expected
         finally:
             db.close()
 
         ro = SessionDB(db_path=db_path, read_only=True)
         try:
-            assert self._read(ro._conn) == defaults
+            assert self._read(ro._conn) == expected
         finally:
             ro.close()

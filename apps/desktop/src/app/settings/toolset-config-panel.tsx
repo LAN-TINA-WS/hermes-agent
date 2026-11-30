@@ -1,8 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
+import { lazy, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 
 import { SETTINGS_ROUTE } from '@/app/routes'
+import {
+  type ActionItemSpec,
+  ActionsContextMenu,
+  ActionsMenu,
+  type MenuKit,
+  renderActionItem
+} from '@/components/ui/actions-menu'
 import { Button } from '@/components/ui/button'
+import { Codicon } from '@/components/ui/codicon'
 import { Input } from '@/components/ui/input'
 import {
   deleteEnvVar,
@@ -18,9 +27,10 @@ import {
   startOAuthLogin
 } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { Check, Loader2, Save, Terminal } from '@/lib/icons'
+import { localizeToolsetEnvPrompt, localizeToolsetProvider } from '@/i18n/catalogs'
+import { triggerHaptic } from '@/lib/haptics'
+import { Check, ExternalLink, Eye, EyeOff, KeyRound, Loader2, Save, Terminal, Trash2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
-import { upsertDesktopActionTask } from '@/store/activity'
 import { notify, notifyError } from '@/store/notifications'
 import type {
   ActionStatusResponse,
@@ -31,9 +41,29 @@ import type {
   ToolsetModelsResponse
 } from '@/types/hermes'
 
-import { EnvVarActionsMenu, EnvVarActionsTrigger, EnvVarContextMenu } from './env-var-actions-menu'
 import { Pill } from './primitives'
-import { VoiceProviderFields } from './voice-provider-fields'
+
+const LazyVoiceProviderFields = lazy(() =>
+  import('./voice-provider-fields').then(module => ({ default: module.VoiceProviderFields }))
+)
+
+function openExternalUrl(rawUrl: string): void {
+  const url = rawUrl.trim()
+
+  if (!/^https?:\/\//i.test(url)) {
+    return
+  }
+
+  if (window.hermesDesktop?.openExternal) {
+    void window.hermesDesktop.openExternal(url).catch(() => {
+      window.open(url, '_blank', 'noopener,noreferrer')
+    })
+
+    return
+  }
+
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
 
 interface ToolsetConfigPanelProps {
   toolset: string
@@ -45,6 +75,20 @@ interface ToolsetConfigPanelProps {
 /** Toolsets whose backends expose a selectable model catalog (mirrors the
  *  backend's _MODEL_CATALOG_TOOLSETS map). */
 const MODEL_CATALOG_TOOLSETS = new Set(['image_gen', 'video_gen'])
+const TOOLSET_PANEL_STALE_TIME_MS = 60_000
+
+function useActiveQueryClient(): QueryClient {
+  const contextClient = useContext(QueryClientContext)
+
+  const [fallbackClient] = useState<QueryClient | null>(() =>
+    contextClient ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  )
+
+  return useMemo(
+    () => contextClient ?? fallbackClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    [contextClient, fallbackClient]
+  )
+}
 
 function providerConfigured(provider: ToolProvider, envState: Record<string, boolean>): boolean {
   if (provider.env_vars.length === 0) {
@@ -62,18 +106,26 @@ function providerConfigured(provider: ToolProvider, envState: Record<string, boo
  * `needs_keys`), so the pill still renders against an outdated runtime.
  */
 function providerStatus(provider: ToolProvider, envState: Record<string, boolean>): ToolProviderStatus {
+  const hasEnvVars = provider.env_vars.length > 0
+  const allKeysSet = providerConfigured(provider, envState)
+
   if (provider.status) {
-    // Env-var edits patch envState locally without a refetch — a stale
-    // server `status` must not keep saying "needs keys" (or "ready") after
-    // the user just saved (or cleared) a key in this panel.
-    if (provider.env_vars.length > 0) {
-      return provider.env_vars.every(ev => envState[ev.key]) ? 'ready' : 'needs_keys'
+    // Env-var edits patch envState locally without a refetch — immediately flip
+    // to `needs_keys` if a required key was cleared, or from `needs_keys` to
+    // `ready` once all keys are saved, without ever clobbering `needs_setup`
+    // or `needs_auth` states when keys are present.
+    if (hasEnvVars && !allKeysSet) {
+      return 'needs_keys'
+    }
+
+    if (provider.status === 'needs_keys' && hasEnvVars && allKeysSet) {
+      return 'ready'
     }
 
     return provider.status
   }
 
-  return providerConfigured(provider, envState) ? 'ready' : 'needs_keys'
+  return allKeysSet ? 'ready' : 'needs_keys'
 }
 
 interface EnvVarFieldProps {
@@ -84,8 +136,9 @@ interface EnvVarFieldProps {
 }
 
 function EnvVarField({ envVar, isSet, onSaved, onCleared }: EnvVarFieldProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.settings.toolsets
+  const localizedPrompt = envVar.prompt ? localizeToolsetEnvPrompt(envVar.key, envVar.prompt, locale) : ''
   const navigate = useNavigate()
   const [editing, setEditing] = useState(false)
   const [value, setValue] = useState('')
@@ -150,20 +203,86 @@ function EnvVarField({ envVar, isSet, onSaved, onCleared }: EnvVarFieldProps) {
     }
   }
 
-  const actionProps = {
-    clearDisabled: busy,
-    docsUrl: envVar.url,
-    isRevealed: revealed !== null,
-    isSet,
-    label: envVar.key,
-    onClear: () => void handleClear(),
-    onEdit: () => setEditing(true),
-    onManageKeys: openInKeys,
-    onReveal: () => void handleReveal()
+  const envActions = t.settings.envActions
+  const hasDocs = Boolean(envVar.url?.trim())
+
+  const renderEnvMenuItems = (kit: MenuKit) => {
+    const rows: ActionItemSpec[] = []
+
+    if (hasDocs && envVar.url) {
+      const docsUrl = envVar.url
+
+      rows.push({
+        iconNode: <ExternalLink className="size-3.5" />,
+        key: 'docs',
+        label: envActions.docs,
+        onSelect: event => {
+          event.preventDefault()
+          triggerHaptic('selection')
+          openExternalUrl(docsUrl)
+        }
+      })
+    }
+
+    if (isSet) {
+      rows.push({
+        iconNode: revealed !== null ? <EyeOff className="size-3.5" /> : <Eye className="size-3.5" />,
+        key: 'reveal',
+        label: revealed !== null ? envActions.hideValue : envActions.revealValue,
+        onSelect: () => {
+          triggerHaptic('selection')
+          void handleReveal()
+        }
+      })
+    }
+
+    rows.push({
+      icon: 'edit',
+      key: 'edit',
+      label: isSet ? envActions.replace : envActions.set,
+      onSelect: () => {
+        triggerHaptic('selection')
+        setEditing(true)
+      }
+    })
+
+    if (isSet) {
+      rows.push({
+        iconNode: <KeyRound className="size-3.5" />,
+        key: 'manage-keys',
+        label: envActions.manageInKeys,
+        onSelect: () => {
+          triggerHaptic('selection')
+          openInKeys()
+        }
+      })
+    }
+
+    return (
+      <>
+        {rows.map(row => renderActionItem(kit, row))}
+        {isSet && (
+          <>
+            <kit.Separator />
+            {renderActionItem(kit, {
+              disabled: busy,
+              iconNode: <Trash2 className="size-3.5" />,
+              key: 'clear',
+              label: envActions.clear,
+              onSelect: () => {
+                triggerHaptic('warning')
+                void handleClear()
+              },
+              variant: 'destructive'
+            })}
+          </>
+        )}
+      </>
+    )
   }
 
   return (
-    <EnvVarContextMenu {...actionProps}>
+    <ActionsContextMenu ariaLabel={envActions.actions} contentClassName="w-44" items={renderEnvMenuItems}>
       <div className="grid gap-2 rounded-lg bg-background/55 p-2.5">
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0">
@@ -174,14 +293,28 @@ function EnvVarField({ envVar, isSet, onSaved, onCleared }: EnvVarFieldProps) {
                 {isSet ? copy.set : copy.notSet}
               </Pill>
             </div>
-            {envVar.prompt && envVar.prompt !== envVar.key && (
-              <p className="mt-0.5 text-[0.7rem] text-muted-foreground">{envVar.prompt}</p>
+            {localizedPrompt && localizedPrompt !== envVar.key && (
+              <p className="mt-0.5 text-[0.7rem] text-muted-foreground">{localizedPrompt}</p>
             )}
           </div>
           {!editing && (
-            <EnvVarActionsMenu {...actionProps}>
-              <EnvVarActionsTrigger onClick={event => event.stopPropagation()} />
-            </EnvVarActionsMenu>
+            <ActionsMenu
+              align="end"
+              ariaLabel={envActions.actions}
+              contentClassName="w-44"
+              items={renderEnvMenuItems}
+              sideOffset={6}
+            >
+              <Button
+                aria-label={envActions.actions}
+                className="text-muted-foreground hover:text-foreground"
+                onClick={event => event.stopPropagation()}
+                size="icon-sm"
+                variant="ghost"
+              >
+                <Codicon name="ellipsis" size="0.875rem" />
+              </Button>
+            </ActionsMenu>
           )}
         </div>
 
@@ -197,7 +330,7 @@ function EnvVarField({ envVar, isSet, onSaved, onCleared }: EnvVarFieldProps) {
               autoFocus
               className="min-w-52 flex-1 font-mono"
               onChange={e => setValue(e.target.value)}
-              placeholder={envVar.prompt || envVar.key}
+              placeholder={localizedPrompt || envVar.key}
               type={envVar.default ? 'text' : 'password'}
               value={value}
             />
@@ -211,7 +344,7 @@ function EnvVarField({ envVar, isSet, onSaved, onCleared }: EnvVarFieldProps) {
           </div>
         )}
       </div>
-    </EnvVarContextMenu>
+    </ActionsContextMenu>
   )
 }
 
@@ -266,7 +399,7 @@ function PostSetupRunner({ toolset, postSetupKey, installed = false, onComplete 
       // (e.g. unknown key, server-side spawn failure). Don't poll a status
       // that will never exist — surface the failure and stop.
       if (!started.ok) {
-        notifyError(new Error('spawn failed'), copy.postSetupFailed(postSetupKey))
+        notifyError(new Error(t.settings.misc.spawnFailed), copy.postSetupFailed(postSetupKey))
 
         return
       }
@@ -286,6 +419,7 @@ function PostSetupRunner({ toolset, postSetupKey, installed = false, onComplete 
         const polled = await getActionStatus(started.name, 300)
         last = polled
         setStatus(polled)
+        const { upsertDesktopActionTask } = await import('@/store/activity')
         upsertDesktopActionTask(polled)
 
         if (!polled.running) {
@@ -316,7 +450,7 @@ function PostSetupRunner({ toolset, postSetupKey, installed = false, onComplete 
         setRunning(false)
       }
     }
-  }, [toolset, postSetupKey, onComplete, copy])
+  }, [toolset, postSetupKey, onComplete, copy, t.settings.misc.spawnFailed])
 
   return (
     <div className="grid gap-2 rounded-lg bg-background/55 p-2.5">
@@ -376,42 +510,36 @@ interface ModelCatalogPickerProps {
 function ModelCatalogPicker({ toolset, providerName, isActiveBackend }: ModelCatalogPickerProps) {
   const { t } = useI18n()
   const copy = t.settings.toolsets
-  const [catalog, setCatalog] = useState<ToolsetModelsResponse | null>(null)
-  const [loading, setLoading] = useState(true)
+  const activeQueryClient = useActiveQueryClient()
+  const modelsQueryKey = useMemo(() => ['toolset-models', toolset, providerName] as const, [providerName, toolset])
   const [saving, setSaving] = useState<string | null>(null)
 
-  useEffect(() => {
-    let cancelled = false
-
-    setLoading(true)
-    getToolsetModels(toolset, providerName)
-      .then(next => {
-        if (!cancelled) {
-          setCatalog(next)
+  const { data: catalog = null, isLoading: loading } = useQuery(
+    {
+      queryFn: async () => {
+        try {
+          return await getToolsetModels(toolset, providerName)
+        } catch {
+          // Backend predates the models endpoint or the provider has no
+          // catalog — hide the section entirely rather than erroring.
+          return null
         }
-      })
-      .catch(() => {
-        // Backend predates the models endpoint or the provider has no
-        // catalog — hide the section entirely rather than erroring.
-        if (!cancelled) {
-          setCatalog(null)
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      })
-
-    return () => void (cancelled = true)
-  }, [toolset, providerName])
+      },
+      queryKey: modelsQueryKey,
+      retry: false,
+      staleTime: TOOLSET_PANEL_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
 
   const pick = async (modelId: string) => {
     setSaving(modelId)
 
     try {
       await selectToolsetModel(toolset, modelId, providerName)
-      setCatalog(current => (current ? { ...current, current: modelId } : current))
+      activeQueryClient.setQueryData<ToolsetModelsResponse | null>(modelsQueryKey, current =>
+        current ? { ...current, current: modelId } : current
+      )
       notify({ kind: 'success', title: copy.modelSelectedTitle, message: copy.modelSelectedMessage(modelId) })
     } catch (err) {
       notifyError(err, copy.failedSelectModel(modelId))
@@ -487,16 +615,14 @@ function ModelCatalogPicker({ toolset, providerName, isActiveBackend }: ModelCat
 }
 
 export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfigPanelProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.settings.toolsets
-  const [cfg, setCfg] = useState<ToolsetConfig | null>(null)
-  const [loading, setLoading] = useState(true)
+  const activeQueryClient = useActiveQueryClient()
+  const configQueryKey = useMemo(() => ['toolset-config', toolset] as const, [toolset])
   const [selecting, setSelecting] = useState<string | null>(null)
   // Which provider row is EXPANDED in the panel (purely presentational —
   // distinct from the backend-active provider in cfg.active_provider).
   const [expandedProvider, setExpandedProvider] = useState<string | null>(null)
-  // Live per-key set/unset state, seeded from the endpoint then patched locally.
-  const [envState, setEnvState] = useState<Record<string, boolean>>({})
   // Default-provider selection and a user click race just after config arrives:
   // a stale initialization effect must never replace an explicit choice.
   const providerChoiceClaimedRef = useRef(false)
@@ -512,31 +638,42 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
     }
   }, [])
 
-  const refresh = useCallback(async () => {
-    setLoading(true)
-
-    try {
-      const next = await getToolsetConfig(toolset)
-      setCfg(next)
-      const seeded: Record<string, boolean> = {}
-
-      for (const provider of next.providers) {
-        for (const ev of provider.env_vars) {
-          seeded[ev.key] = ev.is_set
+  const {
+    data: cfg = null,
+    isLoading: loading,
+    refetch: refetchConfig
+  } = useQuery(
+    {
+      queryFn: async () => {
+        try {
+          return await getToolsetConfig(toolset)
+        } catch (err) {
+          notifyError(err, copy.failedLoad)
+          throw err
         }
+      },
+      queryKey: configQueryKey,
+      retry: false,
+      staleTime: TOOLSET_PANEL_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
+
+  const refresh = useCallback(async () => {
+    await refetchConfig()
+  }, [refetchConfig])
+
+  const envState = useMemo(() => {
+    const seeded: Record<string, boolean> = {}
+
+    for (const provider of cfg?.providers ?? []) {
+      for (const ev of provider.env_vars) {
+        seeded[ev.key] = ev.is_set
       }
-
-      setEnvState(seeded)
-    } catch (err) {
-      notifyError(err, copy.failedLoad)
-    } finally {
-      setLoading(false)
     }
-  }, [copy.failedLoad, toolset])
 
-  useEffect(() => {
-    void refresh()
-  }, [refresh])
+    return seeded
+  }, [cfg])
 
   const providers = useMemo(() => cfg?.providers ?? [], [cfg])
 
@@ -569,15 +706,21 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
       return
     }
 
+    const displayName = localizeToolsetProvider(
+      provider.name,
+      { name: provider.name, tag: provider.tag, badge: provider.badge },
+      locale
+    ).name
+
     providerChoiceClaimedRef.current = true
     setExpandedProvider(provider.name)
     setSelecting(provider.name)
 
     try {
       const result = await selectToolsetProvider(toolset, provider.name)
-      // Mirror the backend write locally so dependent UI (model catalog
-      // enablement) tracks the new active backend without a refetch.
-      setCfg(current =>
+      // Mirror the backend write locally in the query cache so dependent UI
+      // (model catalog enablement) tracks the new active backend without a refetch.
+      activeQueryClient.setQueryData<ToolsetConfig>(configQueryKey, current =>
         current
           ? {
               ...current,
@@ -595,17 +738,17 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
         notify({
           kind: 'warning',
           title: copy.nousAuthNeededTitle,
-          message: copy.nousAuthNeededMessage(provider.name),
+          message: copy.nousAuthNeededMessage(displayName),
           action: { label: copy.nousAuthSignIn, onClick: () => void signInToNousPortal() }
         })
 
         return
       }
 
-      notify({ kind: 'success', title: copy.selectedTitle, message: copy.selectedMessage(provider.name) })
+      notify({ kind: 'success', title: copy.selectedTitle, message: copy.selectedMessage(displayName) })
       onConfiguredChange?.()
     } catch (err) {
-      notifyError(err, copy.failedSelect(provider.name))
+      notifyError(err, copy.failedSelect(displayName))
     } finally {
       setSelecting(null)
     }
@@ -614,12 +757,14 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
   // Drive the existing Nous Portal OAuth device-code flow (the same session
   // machinery onboarding uses: start → open verification URL → poll), then
   // refetch the toolset config so is_active / status flip once entitled.
+  // Intentionally decoupled from `mountedRef` for polling: the sign-in button
+  // lives inside a global toast that can be clicked after switching toolsets.
   async function signInToNousPortal() {
     try {
       const start = await startOAuthLogin('nous')
 
       if (start.flow !== 'device_code') {
-        notifyError(new Error(`unexpected flow: ${start.flow}`), copy.nousAuthFailed)
+        notifyError(new Error(t.settings.misc.unexpectedFlow(start.flow)), copy.nousAuthFailed)
 
         return
       }
@@ -637,49 +782,66 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
       }
 
       // Poll until the device-code session resolves (~5s cadence, bounded).
-      for (let attempt = 0; attempt < 120 && mountedRef.current; attempt += 1) {
+      for (let attempt = 0; attempt < 120; attempt += 1) {
         await new Promise(resolve => window.setTimeout(resolve, 5000))
-
-        if (!mountedRef.current) {
-          return
-        }
 
         const polled = await pollOAuthSession('nous', start.session_id)
 
         if (polled.status === 'approved') {
           notify({ kind: 'success', title: copy.nousAuthDoneTitle, message: copy.nousAuthDoneMessage })
-          await refresh()
-          onConfiguredChange?.()
+          await activeQueryClient.invalidateQueries({ queryKey: configQueryKey })
+
+          if (mountedRef.current) {
+            await refresh()
+            onConfiguredChange?.()
+          }
 
           return
         }
 
         if (polled.status !== 'pending') {
-          notifyError(new Error(polled.error_message || `Sign-in ${polled.status}`), copy.nousAuthFailed)
+          notifyError(
+            new Error(polled.error_message || t.settings.misc.signInStatus(polled.status)),
+            copy.nousAuthFailed
+          )
 
           return
         }
       }
     } catch (err) {
-      if (mountedRef.current) {
-        notifyError(err, copy.nousAuthFailed)
-      }
+      notifyError(err, copy.nousAuthFailed)
     }
   }
 
   function patchEnv(key: string, isSet: boolean) {
-    setEnvState(c => ({ ...c, [key]: isSet }))
+    activeQueryClient.setQueryData<ToolsetConfig>(configQueryKey, current =>
+      current
+        ? {
+            ...current,
+            providers: current.providers.map(provider => ({
+              ...provider,
+              env_vars: provider.env_vars.map(ev => (ev.key === key ? { ...ev, is_set: isSet } : ev))
+            }))
+          }
+        : current
+    )
     onConfiguredChange?.()
   }
 
   async function handleSelectCapability(provider: ToolProvider, capability: 'search' | 'extract') {
+    const displayName = localizeToolsetProvider(
+      provider.name,
+      { name: provider.name, tag: provider.tag, badge: provider.badge },
+      locale
+    ).name
+
     setSelecting(provider.name)
 
     try {
       await selectToolsetProvider(toolset, provider.name, capability)
-      // Mirror the backend write locally so the Search:/Extract: badges track
-      // the new per-capability backend without a refetch.
-      setCfg(current =>
+      // Mirror the backend write locally in the query cache so the
+      // Search:/Extract: badges track the new per-capability backend without a refetch.
+      activeQueryClient.setQueryData<ToolsetConfig>(configQueryKey, current =>
         current
           ? {
               ...current,
@@ -692,11 +854,11 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
       notify({
         kind: 'success',
         title: copy.selectedTitle,
-        message: copy.webCapabilitySelectedMessage(provider.name, capability)
+        message: copy.webCapabilitySelectedMessage(displayName, capability)
       })
       onConfiguredChange?.()
     } catch (err) {
-      notifyError(err, copy.failedSelectCapability(provider.name))
+      notifyError(err, copy.failedSelectCapability(displayName))
     } finally {
       setSelecting(null)
     }
@@ -744,6 +906,12 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
         const isSearchBackend = Boolean(provider.web_backend && cfg.active_search_backend === provider.web_backend)
         const isExtractBackend = Boolean(provider.web_backend && cfg.active_extract_backend === provider.web_backend)
 
+        const localizedProvider = localizeToolsetProvider(
+          provider.name,
+          { name: provider.name, tag: provider.tag, badge: provider.badge },
+          locale
+        )
+
         return (
           <div className="overflow-hidden rounded-xl bg-background/60" key={provider.name}>
             <button
@@ -762,8 +930,8 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
               type="button"
             >
               <span className="flex min-w-0 items-center gap-2">
-                <span className="truncate text-sm font-medium">{provider.name}</span>
-                {provider.badge && <Pill>{provider.badge}</Pill>}
+                <span className="truncate text-sm font-medium">{localizedProvider.name}</span>
+                {localizedProvider.badge && <Pill>{localizedProvider.badge}</Pill>}
                 {isBackendActive && (
                   <Pill tone="primary">
                     <Check className="size-3" />
@@ -786,7 +954,7 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
 
             {isExpanded && (
               <div className="grid gap-2 bg-muted/20 p-3">
-                {provider.tag && <p className="text-[0.72rem] text-muted-foreground">{provider.tag}</p>}
+                {localizedProvider.tag && <p className="text-[0.72rem] text-muted-foreground">{localizedProvider.tag}</p>}
                 {(toolset !== 'web' || webCaps.length === 0) && (
                   // Explicit activation — the old row-click-selects UX gave no
                   // signal about which backend was actually in use and made
@@ -861,7 +1029,9 @@ export function ToolsetConfigPanel({ toolset, onConfiguredChange }: ToolsetConfi
                   // Voice/model settings for this backend (tts.<key>.*) —
                   // the same fields Settings → Voice renders, inline so the
                   // Capabilities panel is a complete setup surface.
-                  <VoiceProviderFields providerKey={provider.tts_provider} section="tts" />
+                  <Suspense fallback={null}>
+                    <LazyVoiceProviderFields providerKey={provider.tts_provider} section="tts" />
+                  </Suspense>
                 )}
                 {MODEL_CATALOG_TOOLSETS.has(toolset) && (
                   <ModelCatalogPicker

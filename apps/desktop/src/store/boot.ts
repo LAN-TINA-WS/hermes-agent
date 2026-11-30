@@ -28,6 +28,17 @@ function clampProgress(value: number) {
   return Math.max(0, Math.min(100, Math.round(value)))
 }
 
+function localizeBootPhaseMessage(phase: string, message: string, hasError: boolean): string {
+  if (!phase || (hasError && message.trim().length > 0)) {
+    return message
+  }
+
+  const key = `boot.phases.${phase}`
+  const translated = translateNow(key)
+
+  return translated !== key ? translated : message
+}
+
 export function applyDesktopBootProgress(progress: DesktopBootProgress) {
   const current = $desktopBoot.get()
   const nextProgress = clampProgress(progress.progress)
@@ -36,11 +47,13 @@ export function applyDesktopBootProgress(progress: DesktopBootProgress) {
   // Don't let a late progress event (error: null) clobber a previously-set
   // boot failure — failDesktopBoot is terminal for this boot cycle.
   const error = progress.error ?? (current.running ? null : current.error)
+  const message = localizeBootPhaseMessage(progress.phase, progress.message, Boolean(progress.error))
 
   $desktopBoot.set({
     ...current,
     ...progress,
     error,
+    message,
     progress: mergedProgress,
     visible: progress.running || mergedProgress < 100 || Boolean(error)
   })

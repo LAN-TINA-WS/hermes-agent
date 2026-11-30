@@ -10,6 +10,8 @@
  * header is a small regex.
  */
 
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { capitalize } from '@/lib/text'
 
 export type CommitGroupId = 'new' | 'fixed' | 'faster' | 'improved' | 'other'
@@ -37,12 +39,33 @@ interface BuildOptions {
   maxTotal?: number
 }
 
-const GROUP_META: Record<CommitGroupId, { label: string; order: number }> = {
-  new: { label: "What's new", order: 0 },
-  fixed: { label: 'Fixed', order: 1 },
-  faster: { label: 'Faster', order: 2 },
-  improved: { label: 'Improved', order: 3 },
-  other: { label: 'Other improvements', order: 4 }
+const GROUP_ORDER: Record<CommitGroupId, number> = {
+  new: 0,
+  fixed: 1,
+  faster: 2,
+  improved: 3,
+  other: 4
+}
+
+function groupLabel(id: CommitGroupId): string {
+  const copy = TRANSLATIONS[getRuntimeI18nLocale()].shellExtras.commitChangelog
+
+  switch (id) {
+    case 'new':
+      return copy.whatsNew
+
+    case 'fixed':
+      return copy.fixed
+
+    case 'faster':
+      return copy.faster
+
+    case 'improved':
+      return copy.improved
+
+    case 'other':
+      return copy.otherImprovements
+  }
 }
 
 const TYPE_TO_GROUP: Record<string, CommitGroupId> = {
@@ -75,8 +98,6 @@ const HIDDEN_TYPES = new Set([
   'tests',
   'wip'
 ])
-
-const FALLBACK_GROUP: CommitGroup = { id: 'other', items: ['Improvements and fixes'], label: 'In this update' }
 
 const CONVENTIONAL_HEADER = /^(?<type>[a-zA-Z][a-zA-Z0-9_-]*)(?:\((?<scope>[^)]+)\))?(?<bang>!)?:\s+(?<subject>.+)$/
 
@@ -166,13 +187,15 @@ export function buildCommitChangelog(
   }
 
   const result = Array.from(groups.entries())
-    .map(([id, items]) => ({ id, items, label: GROUP_META[id].label, order: GROUP_META[id].order }))
+    .map(([id, items]) => ({ id, items, label: groupLabel(id), order: GROUP_ORDER[id] }))
     .sort((a, b) => a.order - b.order)
     .slice(0, maxGroups)
     .map(({ id, items, label }): CommitGroup => ({ id, items, label }))
 
   if (result.length === 0) {
-    return [FALLBACK_GROUP]
+    const copy = TRANSLATIONS[getRuntimeI18nLocale()].shellExtras.commitChangelog
+
+    return [{ id: 'other', items: [copy.fallbackItem], label: copy.fallbackLabel }]
   }
 
   return result

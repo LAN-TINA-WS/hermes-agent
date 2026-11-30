@@ -25,6 +25,7 @@ import {
   PaneTabLabel,
   PaneTabStrip
 } from '@/components/ui/pane-tab'
+import { Tip } from '@/components/ui/tooltip'
 import { ContribBoundary } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { useI18n } from '@/i18n'
@@ -72,6 +73,7 @@ import { type DoubleTapContext, startPaneDrag } from './drag-session'
 import { forceLoneHeaderForPanes } from './lone-header'
 import { useActiveTabVisible } from './tab-strip-scroll'
 import { paneChrome } from './track-model'
+import { useTreeLeaving } from './tree-node'
 
 /** Right-click zone menu: the tab verbs (close this / others / to the right /
  *  all) plus the strip's own chrome toggles. Same items and icons as a session
@@ -152,15 +154,19 @@ function ZoneMenu({
 }
 
 export function TreeGroup({
+  leaving,
   node,
   parentAxis,
   railSide = 'left'
 }: {
+  leaving?: boolean
   node: GroupNode
   parentAxis?: 'column' | 'row'
   railSide?: 'left' | 'right'
 }) {
   const { t } = useI18n()
+  const contextLeaving = useTreeLeaving()
+  const isLeaving = Boolean(leaving || contextLeaving)
   const ref = useRef<HTMLDivElement>(null)
   const stripRef = useRef<HTMLDivElement>(null)
   // The scrolling tab list inside the header (the strip also holds the
@@ -198,6 +204,12 @@ export function TreeGroup({
 
   const paneFor = (id: string) => panes.find(p => p.id === id)
 
+  const paneTitleFor = (id: string) => {
+    const rawTitle = paneFor(id)?.title ?? id
+
+    return t.shellExtras.paneTitles[rawTitle] ?? rawTitle
+  }
+
   // Unregistered (plugin not loaded), chrome-toggled-off, and narrow-collapsed
   // panes drop out of the header; the active pane falls back to the first
   // shown one (render-side — the tree keeps `active`).
@@ -207,7 +219,25 @@ export function TreeGroup({
     Boolean(paneFor(id)) && (editMode || !hiddenPanes.has(id)) && !(narrow && paneChrome(paneFor(id)).collapsible)
 
   const shown = node.panes.filter(paneShown)
-  const activeId = shown.includes(node.active) ? node.active : (shown[0] ?? node.active)
+  const rawActiveId = shown.includes(node.active) ? node.active : (shown[0] ?? node.active)
+
+  // Remember the last visibly active pane so when a split pull-collapse hides
+  // this zone's panes at the same instant, we keep the last active keep-alive
+  // pane frozen inside the fading/shrinking container instead of blanking out
+  // on frame 0.
+  const lastShownActiveRef = useRef<string | null>(null)
+
+  if (shown.length > 0) {
+    lastShownActiveRef.current = rawActiveId
+  }
+
+  const frozenLeavingPane =
+    isLeaving && shown.length === 0 && lastShownActiveRef.current && paneFor(lastShownActiveRef.current)
+      ? lastShownActiveRef.current
+      : null
+
+  const effectiveShown = frozenLeavingPane ? [frozenLeavingPane] : shown
+  const activeId = frozenLeavingPane ?? rawActiveId
   const active = paneFor(activeId)
   const isEmpty = node.panes.length === 0
 
@@ -220,8 +250,8 @@ export function TreeGroup({
   const everActivePanesRef = useRef<Set<string>>(new Set())
 
   useEffect(() => {
-    if (!node.minimized && !isEmpty) {
-      everActivePanesRef.current.add(activeId)
+    if (!node.minimized && !isEmpty && shown.length > 0) {
+      everActivePanesRef.current.add(rawActiveId)
     }
 
     // Prune panes that left the zone (closed / moved to another group), so a
@@ -233,7 +263,9 @@ export function TreeGroup({
     }
   })
 
-  const keptPanes = shown.filter(id => id === activeId || everActivePanesRef.current.has(id))
+  const keptPanes = frozenLeavingPane
+    ? [frozenLeavingPane]
+    : shown.filter(id => id === activeId || everActivePanesRef.current.has(id))
 
   // ONE header style: the app's compact pane-header. DEFAULT is contextual —
   // a single pane isn't a "tab", so its header auto-hides; a stack shows its
@@ -247,11 +279,12 @@ export function TreeGroup({
   // always shows its header (it IS the header).
   // Session-tile ids force the header even before chrome registers — cycling
   // onto a freshly-split tile used to land headerless ("name card missing").
-  const forceLoneHeader = forceLoneHeaderForPanes(shown, id => paneChrome(paneFor(id)), isCollapsePane)
+  const forceLoneHeader = forceLoneHeaderForPanes(effectiveShown, id => paneChrome(paneFor(id)), isCollapsePane)
 
   // A full-page view (headerVeto) suppresses the strip while it's the active
   // pane — a page is not a tab-able surface; the bar returns with the chat.
-  const headerHidden = paneChrome(active).headerVeto || (node.headerHidden ?? (shown.length <= 1 && !forceLoneHeader))
+  const headerHidden =
+    paneChrome(active).headerVeto || (node.headerHidden ?? (effectiveShown.length <= 1 && !forceLoneHeader))
 
   // A group collapses ALONG its parent split's axis. In a row that means the
   // WIDTH collapses — a full-width horizontal header would strand a tall
@@ -364,43 +397,45 @@ export function TreeGroup({
       {verticalCollapse && (
         <ZoneMenu {...zoneMenu}>
           <div
+            aria-label={t.zones.restore}
             className={cn(
-              'flex h-full w-7 shrink-0 cursor-pointer select-none flex-col items-stretch bg-(--ui-sidebar-surface-background)',
+              'flex h-full w-8 shrink-0 cursor-pointer select-none flex-col items-stretch bg-(--ui-sidebar-surface-background)',
               // Strip line faces the content the zone collapsed away from.
               railSide === 'right' ? PANE_TAB_STRIP_LINE_LEFT : PANE_TAB_STRIP_LINE_RIGHT
             )}
             onClick={() => restoreTreePane(activeId)}
-            title={t.zones.restore}
           >
-            <div
-              className="flex min-h-0 flex-col overflow-y-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              role="tablist"
-            >
-              {shown.map(paneId => {
-                const closeable = closeableTab(paneId)
-                const title = paneFor(paneId)?.title ?? paneId
+            <Tip label={t.zones.restore}>
+              <div
+                className="flex min-h-0 flex-1 flex-col overflow-y-auto [-ms-overflow-style:none] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                role="tablist"
+              >
+                {effectiveShown.map(paneId => {
+                  const closeable = closeableTab(paneId)
+                  const title = paneTitleFor(paneId)
 
-                return (
-                  <PaneTab
-                    // Match the horizontal minimized strip: no tab is "active"
-                    // while collapsed (there's no content surface to merge into).
-                    aria-selected={paneId === activeId}
-                    data-tree-tab={paneId}
-                    key={paneId}
-                    onClick={event => {
-                      event.stopPropagation()
-                      restoreTreePane(paneId)
-                    }}
-                    onClose={closeable ? () => closeTab(paneId) : undefined}
-                    role="tab"
-                    side={railSide}
-                    vertical
-                  >
-                    <PaneTabLabel>{title}</PaneTabLabel>
-                  </PaneTab>
-                )
-              })}
-            </div>
+                  return (
+                    <PaneTab
+                      // Match the horizontal minimized strip: no tab is "active"
+                      // while collapsed (there's no content surface to merge into).
+                      aria-selected={paneId === activeId}
+                      data-tree-tab={paneId}
+                      key={paneId}
+                      onClick={event => {
+                        event.stopPropagation()
+                        restoreTreePane(paneId)
+                      }}
+                      onClose={closeable ? () => closeTab(paneId) : undefined}
+                      role="tab"
+                      side={railSide}
+                      vertical
+                    >
+                      <PaneTabLabel>{title}</PaneTabLabel>
+                    </PaneTab>
+                  )
+                })}
+              </div>
+            </Tip>
           </div>
         </ZoneMenu>
       )}
@@ -410,6 +445,7 @@ export function TreeGroup({
         <ZoneMenu {...zoneMenu}>
           <PaneTabStrip
             // data-zone-tabstrip: a drop over here STACKS (drag-session reads it).
+            data-minimized={node.minimized ? '' : undefined}
             data-zone-tabstrip={node.id}
             listRef={tabsRef}
             onPointerDown={e =>
@@ -422,7 +458,7 @@ export function TreeGroup({
                 () => minimizable && toggleCollapse(),
                 undefined,
                 hideHeaderDoubleTap,
-                active?.title ?? activeId
+                paneTitleFor(activeId)
               )
             }
             ref={stripRef}
@@ -430,25 +466,28 @@ export function TreeGroup({
             trailing={
               <>
                 {minimizable && (
-                  <button
-                    aria-label={node.minimized ? t.zones.restore : t.zones.minimize}
-                    className="mx-1 grid size-5 shrink-0 place-items-center self-center rounded-md text-(--ui-text-tertiary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground focus-visible:opacity-100 group-hover/pane-header:opacity-100"
-                    onClick={toggleCollapse}
-                    onPointerDown={e => e.stopPropagation()}
-                    type="button"
-                  >
-                    <Codicon name={node.minimized ? 'chevron-down' : 'chevron-up'} size="0.75rem" />
-                  </button>
+                  <Tip label={node.minimized ? t.zones.restore : t.zones.minimize}>
+                    <button
+                      aria-label={node.minimized ? t.zones.restore : t.zones.minimize}
+                      className="mx-1.5 grid size-5 shrink-0 place-items-center self-center rounded-md text-(--ui-text-secondary) opacity-85 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground hover:opacity-100 focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring group-hover/pane-header:opacity-100"
+                      onClick={toggleCollapse}
+                      onPointerDown={e => e.stopPropagation()}
+                      type="button"
+                    >
+                      <Codicon name={node.minimized ? 'chevron-up' : 'chevron-down'} size="0.75rem" />
+                    </button>
+                  </Tip>
                 )}
                 <StripDropCaret groupId={node.id} stripRef={stripRef} />
               </>
             }
           >
-            {shown.map(paneId => {
+            {effectiveShown.map(paneId => {
               const isActive = paneId === activeId && !node.minimized
               const chrome = paneChrome(paneFor(paneId))
               const closeable = closeableTab(paneId)
-              const title = paneFor(paneId)?.title ?? paneId
+              const title = paneTitleFor(paneId)
+
               const isSelected = tabSelection?.groupId === node.id && tabSelection.ids.has(paneId)
 
               const tab = (
@@ -612,6 +651,7 @@ export function TreeGroup({
                 <div
                   aria-hidden={!isActive || undefined}
                   className={cn('absolute inset-0 overflow-auto', !isActive && 'pointer-events-none invisible')}
+                  data-pane-id={paneId}
                   key={paneId}
                   {...hiddenPaneProps(!isActive)}
                 >
@@ -657,9 +697,9 @@ export function TreeGroup({
             // barely-tinted wash; the light blur reads as "edit mode" the same
             // way the zone editor's backdrop does.
             className="absolute inset-x-0 bottom-0 z-50 flex cursor-grab items-center justify-center outline-1 -outline-offset-2 outline-dashed backdrop-blur-[2px]"
-            onPointerDown={e => startPaneDrag(activeId, e, undefined, undefined, undefined, active?.title ?? activeId)}
+            onPointerDown={e => startPaneDrag(activeId, e, undefined, undefined, undefined, paneTitleFor(activeId))}
             style={{
-              top: headerVisible ? 28 : 0,
+              top: headerVisible ? 32 : 0,
               background:
                 'color-mix(in srgb, var(--ui-accent) 6%, color-mix(in srgb, var(--ui-bg-chrome) 55%, transparent))',
               outlineColor: 'color-mix(in srgb, var(--ui-accent) 55%, transparent)'
@@ -667,7 +707,7 @@ export function TreeGroup({
           >
             <span className="flex max-w-[calc(100%-1rem)] items-center gap-1.5 rounded-md border border-(--ui-stroke-secondary) bg-popover px-2 py-1 text-[0.64rem] font-semibold uppercase tracking-[0.16em] text-(--ui-text-secondary)">
               <Codicon className="shrink-0" name="gripper" size="0.8125rem" />
-              <span className="min-w-0 truncate">{active?.title ?? activeId}</span>
+              <span className="min-w-0 truncate">{paneTitleFor(activeId)}</span>
             </span>
           </div>
         </ZoneMenu>
@@ -717,7 +757,7 @@ function StripDropCaret({ groupId, stripRef }: { groupId: string; stripRef: RefO
   return (
     <span
       aria-hidden
-      className="pointer-events-none absolute z-50 w-px -translate-x-1/2 bg-black dark:bg-white"
+      className="pointer-events-none absolute z-50 w-px -translate-x-1/2 bg-primary"
       style={{
         height: targetRect.height * 0.6,
         left: x,

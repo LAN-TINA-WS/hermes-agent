@@ -1,5 +1,6 @@
 import { type ComponentProps, useEffect, useRef } from 'react'
 
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 export const LOADER_TYPES = [
@@ -320,13 +321,15 @@ const LOADER_CURVES: Record<LoaderType, LoaderCurve> = {
 
 export function Loader({
   className,
-  label = 'Loading',
+  label,
   pathSteps = DEFAULT_PATH_STEPS,
   role = 'status',
   strokeScale = 1,
   type = 'rose-curve',
   ...props
 }: LoaderProps) {
+  const { t } = useI18n()
+  const resolvedLabel = label ?? t.assistantExtras.uiFallbacks.loading
   const config = LOADER_CURVES[type]
   const effectivePathSteps = Math.max(24, Math.min(pathSteps, MAX_PATH_STEPS))
   const groupRef = useRef<SVGGElement | null>(null)
@@ -380,6 +383,7 @@ export function Loader({
 
     const tick = (now: number) => {
       animationFrame = 0
+
       if (shouldPause()) {
         return
       }
@@ -395,6 +399,7 @@ export function Loader({
     const syncLoop = () => {
       if (shouldPause()) {
         stopLoop()
+
         return
       }
 
@@ -415,6 +420,7 @@ export function Loader({
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', syncLoop)
     }
+
     if (motionQuery && typeof motionQuery.addEventListener === 'function') {
       motionQuery.addEventListener('change', syncLoop)
     }
@@ -422,9 +428,11 @@ export function Loader({
     return () => {
       disposed = true
       stopLoop()
+
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', syncLoop)
       }
+
       if (motionQuery && typeof motionQuery.removeEventListener === 'function') {
         motionQuery.removeEventListener('change', syncLoop)
       }
@@ -434,7 +442,7 @@ export function Loader({
   return (
     <div
       {...props}
-      aria-label={props['aria-label'] ?? label}
+      aria-label={props['aria-label'] ?? resolvedLabel}
       className={cn('inline-grid size-10 place-items-center text-primary', className)}
       role={role}
     >

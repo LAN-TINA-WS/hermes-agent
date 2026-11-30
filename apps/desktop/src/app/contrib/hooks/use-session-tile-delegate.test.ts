@@ -2,6 +2,7 @@ import { renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesModule from '@/hermes'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { setSessions } from '@/store/session'
 import { sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
@@ -98,5 +99,50 @@ describe('useSessionTileDelegate resumeTile', () => {
       profile: 'default',
       omit_messages: true
     })
+  })
+
+  it('hydrates per-session state.usage immediately when resuming a split/tiled pane', async () => {
+    setSessions([row({ id: 'stored-usage', profile: 'default' })])
+
+    let capturedState = createClientSessionState('stored-usage')
+
+    const requestGateway = vi.fn(async (method: string) =>
+      method === 'session.resume'
+        ? ({
+            info: {
+              cwd: '/tile/repo',
+              model: 'claude-sonnet',
+              usage: { calls: 3, context_used: 15_000, input: 10_000, output: 5_000, total: 15_000 }
+            },
+            session_id: 'runtime-usage'
+          } as never)
+        : ({} as never)
+    )
+
+    renderHook(() =>
+      useSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchStoredSession: vi.fn(async () => undefined),
+        executeSlashCommand: vi.fn(async () => undefined) as never,
+        removeSession: vi.fn(async () => undefined),
+        requestGateway: requestGateway as never,
+        runtimeIdByStoredSessionIdRef: { current: new Map() },
+        sessionStateByRuntimeIdRef: { current: new Map() },
+        updateSessionState: (_rid, updater) => {
+          capturedState = updater(capturedState)
+
+          return capturedState
+        }
+      })
+    )
+
+    await sessionTileDelegate()!.resumeTile('stored-usage')
+
+    expect(capturedState.usage).toMatchObject({
+      calls: 3,
+      context_used: 15_000,
+      total: 15_000
+    })
+    expect(capturedState.cwd).toBe('/tile/repo')
   })
 })

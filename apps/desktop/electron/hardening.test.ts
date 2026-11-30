@@ -352,3 +352,43 @@ test('resolveDirectoryForIpc accepts directory symlinks or junctions', async () 
     fs.rmSync(tempDir, { recursive: true, force: true })
   }
 })
+
+test('resolveRequestedPathForIpc blocks Windows UNC paths and NTFS alternate data streams (::$DATA)', () => {
+  assert.throws(
+    () => resolveRequestedPathForIpc('\\\\attacker.evil\\share\\secret.txt'),
+    (error: any) => error?.code === 'unc-path'
+  )
+  assert.throws(
+    () => resolveRequestedPathForIpc('//attacker.evil/share/secret.txt'),
+    (error: any) => error?.code === 'unc-path'
+  )
+  assert.throws(
+    () => resolveRequestedPathForIpc('file://attacker.evil/share/secret.txt'),
+    (error: any) => error?.code === 'unc-path'
+  )
+  assert.throws(
+    () => resolveRequestedPathForIpc('C:\\proj\\.env::$DATA'),
+    (error: any) => error?.code === 'invalid-path' && /alternate data streams/i.test(String(error?.message))
+  )
+  assert.throws(
+    () => resolveRequestedPathForIpc('C:\\proj\\notes.txt:hidden'),
+    (error: any) => error?.code === 'invalid-path' && /alternate data streams/i.test(String(error?.message))
+  )
+
+  // Explicit WSL UNC paths are allowed only when allowWslUnc is opted in.
+  assert.throws(
+    () => resolveRequestedPathForIpc('\\\\wsl.localhost\\Ubuntu\\home\\u\\file.txt'),
+    (error: any) => error?.code === 'unc-path'
+  )
+  assert.equal(
+    resolveRequestedPathForIpc('\\\\wsl.localhost\\Ubuntu\\home\\u\\file.txt', { allowWslUnc: true }),
+    '\\\\wsl.localhost\\Ubuntu\\home\\u\\file.txt'
+  )
+})
+
+test('sensitiveFileBlockReason blocks NTFS ADS suffixes and trailing dots/spaces', () => {
+  assert.ok(sensitiveFileBlockReason('C:\\proj\\.env::$DATA'))
+  assert.ok(sensitiveFileBlockReason('C:\\proj\\.env.'))
+  assert.ok(sensitiveFileBlockReason('C:\\Users\\me\\.ssh\\id_rsa::$DATA'))
+  assert.ok(sensitiveFileBlockReason('C:\\proj\\cert.pem '))
+})

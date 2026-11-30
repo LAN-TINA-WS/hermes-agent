@@ -6,7 +6,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { RowButton } from '@/components/ui/row-button'
 import { SearchField } from '@/components/ui/search-field'
 import { Tip } from '@/components/ui/tooltip'
-import { translateNow } from '@/i18n'
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 import { OVERLAY_TOP_CLEARANCE, OverlayView } from './overlay-view'
@@ -37,16 +37,12 @@ interface PanelProps {
   onClose: () => void
 }
 
-export function Panel({
-  children,
-  className,
-  closeLabel = translateNow('common.close'),
-  contentClassName,
-  onClose
-}: PanelProps) {
+export function Panel({ children, className, closeLabel, contentClassName, onClose }: PanelProps) {
+  const { t } = useI18n()
+
   return (
     <OverlayView
-      closeLabel={closeLabel}
+      closeLabel={closeLabel ?? t.common.close}
       // Header title rides up next to the floating close button — see
       // OVERLAY_TOP_CLEARANCE, the shared clearance every overlay column uses.
       contentClassName={cn('flex h-full min-h-0 flex-col px-4 pb-4 sm:px-5', OVERLAY_TOP_CLEARANCE, contentClassName)}
@@ -71,12 +67,14 @@ export function PanelHeader({ actions, subtitle, title }: PanelHeaderProps) {
     // layout space, so header actions would otherwise slide right up against it.
     // Reserve clearance (button footprint from the card edge + a small gap) on
     // the right whenever actions are present.
-    <header className={cn('mb-3 flex shrink-0 items-start justify-between gap-3', actions ? 'pr-8' : undefined)}>
+    <header className={cn('relative z-20 mb-3 flex shrink-0 items-start justify-between gap-3', actions ? 'pr-8' : undefined)}>
       <div className="min-w-0">
         <h2 className="text-sm font-semibold text-foreground">{title}</h2>
         {subtitle ? <p className="truncate text-xs text-muted-foreground/80">{subtitle}</p> : null}
       </div>
-      {actions ? <div className="flex shrink-0 items-center gap-1.5">{actions}</div> : null}
+      {actions ? (
+        <div className="flex shrink-0 items-center gap-1.5 [-webkit-app-region:no-drag]">{actions}</div>
+      ) : null}
     </header>
   )
 }
@@ -189,7 +187,7 @@ export function PanelListRow({
       data-panel-row={rowKey}
     >
       <RowButton
-        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md pl-2 pr-1 text-left"
+        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-md pl-3.5 pr-1 text-left"
         onClick={onSelect}
       >
         {lead ??
@@ -255,15 +253,18 @@ function renderPanelMenuItems(items: PanelMenuItem[]) {
 // (size-5 ghost trigger + kebab-vertical codicon + w-40 content). Hidden until
 // the row is hovered/focused (or the menu is open). Returns null with no items
 // (e.g. the default profile, which can't be renamed/deleted).
-export function PanelRowMenu({ items, label = 'Actions' }: { items: PanelMenuItem[]; label?: string }) {
+export function PanelRowMenu({ items, label }: { items: PanelMenuItem[]; label?: string }) {
+  const { t } = useI18n()
+  const resolvedLabel = label ?? t.assistantExtras.uiFallbacks.actionsMenu
+
   if (items.length === 0) {
     return null
   }
 
   return (
-    <ActionsMenu ariaLabel={label} contentClassName="w-40" items={renderPanelMenuItems(items)}>
+    <ActionsMenu ariaLabel={resolvedLabel} contentClassName="w-40" items={renderPanelMenuItems(items)}>
       <Button
-        aria-label={label}
+        aria-label={resolvedLabel}
         className="size-5 rounded-[4px] bg-transparent text-(--ui-text-tertiary) opacity-0 transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:opacity-100 focus-visible:ring-0 group-hover/row:opacity-100 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground data-[state=open]:opacity-100 [&_svg]:size-3.5!"
         size="icon"
         variant="ghost"
@@ -355,7 +356,7 @@ const PILL_TONE: Record<PanelPillTone, string> = {
   bad: 'bg-destructive/10 text-destructive',
   good: 'bg-primary/10 text-primary',
   muted: 'bg-foreground/10 text-muted-foreground',
-  warn: 'bg-amber-500/10 text-amber-600 dark:text-amber-300'
+  warn: 'bg-(--ui-yellow)/12 text-(--ui-yellow)'
 }
 
 export function PanelPill({ children, tone = 'muted' }: { children: ReactNode; tone?: PanelPillTone }) {

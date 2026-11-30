@@ -209,10 +209,13 @@ export function FloatingPet() {
     }
 
     void pull()
-    window.addEventListener('focus', pull)
+
+    if (!changeEventsAvailable) {
+      window.addEventListener('focus', pull)
+    }
 
     // Event-capable backend: pet.changed re-runs this effect (petChange dep),
-    // so no timer. Legacy backend: the historical poll.
+    // so no timer and no focus pull. Legacy backend: the historical poll.
     const timer = changeEventsAvailable
       ? null
       : window.setInterval(
@@ -226,7 +229,10 @@ export function FloatingPet() {
 
     return () => {
       cancelled = true
-      window.removeEventListener('focus', pull)
+
+      if (!changeEventsAvailable) {
+        window.removeEventListener('focus', pull)
+      }
 
       if (timer !== null) {
         window.clearInterval(timer)
@@ -431,6 +437,8 @@ export function FloatingPet() {
 
   return (
     <div
+      onLostPointerCapture={onPointerUp}
+      onPointerCancel={onPointerUp}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
       onPointerUp={onPointerUp}

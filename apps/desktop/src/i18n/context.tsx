@@ -105,6 +105,10 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
     localeRef.current = locale
     setRuntimeI18nLocale(locale)
     applyDocumentLocale(locale)
+
+    if (typeof window !== 'undefined') {
+      ;(window.hermesDesktop as { setLocale?: (l: string) => void } | undefined)?.setLocale?.(locale)
+    }
   }, [locale])
 
   useEffect(() => {

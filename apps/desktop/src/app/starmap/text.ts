@@ -1,34 +1,41 @@
+import { TRANSLATIONS } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { fmtDate } from '@/lib/time'
 import type { StarmapNode } from '@/types/hermes'
 
 export function formatDate(ts?: null | number): string {
+  const unknown = TRANSLATIONS[getRuntimeI18nLocale()].starmap.unknownDate
+
   if (!ts) {
-    return 'unknown'
+    return unknown
   }
 
   try {
     return fmtDate.format(new Date(ts * 1000))
   } catch {
-    return 'unknown'
+    return unknown
   }
 }
 
 // Tag-style badge items for the hover tooltip — date first. Use-count is NOT a
 // badge (rendered separately, right-aligned) so it's excluded here.
 export function metaBadges(n: StarmapNode): string[] {
+  const tr = TRANSLATIONS[getRuntimeI18nLocale()]
+  const sm = tr.starmap
   const out: string[] = [formatDate(n.timestamp)]
 
   if (n.kind === 'memory') {
-    out.push(n.memorySource === 'profile' ? 'profile memory' : 'memory')
+    out.push(n.memorySource === 'profile' ? sm.badgeProfileMemory : sm.badgeMemory)
   } else {
-    out.push(n.category)
+    const categoryKey = (n.category || '').trim().toLowerCase()
+    out.push(tr.skills.categories[categoryKey] ?? n.category)
 
     if (n.createdBy === 'agent') {
-      out.push('learned')
+      out.push(sm.badgeLearned)
     }
 
     if (n.pinned) {
-      out.push('pinned')
+      out.push(sm.badgePinned)
     }
   }
 

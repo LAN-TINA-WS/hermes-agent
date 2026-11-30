@@ -6,6 +6,7 @@ import { preserveLocalAssistantErrors } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearInFlightTurnJournal, persistInFlightTurnState } from '@/lib/inflight-turn-journal'
 import { setMutableRef } from '@/lib/mutable-ref'
+import { primaryGatewayProfile } from '@/store/gateway'
 import { normalizeProfileKey } from '@/store/profile'
 import {
   $activeSessionId,
@@ -21,7 +22,7 @@ import {
   setTurnStartedAt,
   setYoloActive
 } from '@/store/session'
-import { clearTileRuntimeBinding, dropSessionState, publishSessionState } from '@/store/session-states'
+import { clearAllSessionStates, clearTileRuntimeBinding, dropSessionState, publishSessionState } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../types'
 import { cleanupSessionResources } from '../cleanup-session-resources'
@@ -182,61 +183,94 @@ export function useSessionStateCache({
     }
   }, [])
 
-  const clearSessionStateCache = useCallback(() => {
-    const runtimeIds = [...sessionStateByRuntimeIdRef.current.keys()]
-    const storedIds = [...runtimeIdByStoredSessionIdRef.current.keys()]
+  const evictSessionRuntime = useCallback(
+    (runtimeId: string, options?: { preserveStoredResources?: boolean }) => {
+      const existing = sessionStateByRuntimeIdRef.current.get(runtimeId)
+      const droppedStoredIds: string[] = []
+      sessionStateByRuntimeIdRef.current.delete(runtimeId)
 
-    resetViewSync()
-    sessionStateByRuntimeIdRef.current.clear()
-    runtimeIdByStoredSessionIdRef.current.clear()
-    cleanupSessionResources({ runtimeIds })
-
-    for (const runtimeId of runtimeIds) {
-      onEvictSessionRuntimeRef.current?.(runtimeId, undefined)
-    }
-
-    for (const storedId of storedIds) {
-      onEvictSessionRuntimeRef.current?.('', storedId)
-    }
-  }, [resetViewSync])
-
-  const evictSessionRuntime = useCallback((runtimeId: string) => {
-    const existing = sessionStateByRuntimeIdRef.current.get(runtimeId)
-    const droppedStoredIds: string[] = []
-    sessionStateByRuntimeIdRef.current.delete(runtimeId)
-
-    if (existing?.storedSessionId) {
-      droppedStoredIds.push(existing.storedSessionId)
-
-      if (runtimeIdByStoredSessionIdRef.current.get(existing.storedSessionId) === runtimeId) {
-        runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
+      if (existing?.storedSessionId) {
+        if (runtimeIdByStoredSessionIdRef.current.get(existing.storedSessionId) === runtimeId) {
+          runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
+          droppedStoredIds.push(existing.storedSessionId)
+        }
       }
-    }
 
-    for (const [storedId, mappedRuntimeId] of runtimeIdByStoredSessionIdRef.current.entries()) {
-      if (mappedRuntimeId === runtimeId) {
-        runtimeIdByStoredSessionIdRef.current.delete(storedId)
-        droppedStoredIds.push(storedId)
+      for (const [storedId, mappedRuntimeId] of runtimeIdByStoredSessionIdRef.current.entries()) {
+        if (mappedRuntimeId === runtimeId) {
+          runtimeIdByStoredSessionIdRef.current.delete(storedId)
+          droppedStoredIds.push(storedId)
+        }
       }
-    }
 
-    if (pendingViewStateRef.current?.sessionId === runtimeId) {
-      pendingViewStateRef.current = null
-    }
+      if (pendingViewStateRef.current?.sessionId === runtimeId) {
+        pendingViewStateRef.current = null
+      }
 
-    if (viewSessionIdRef.current === runtimeId) {
-      viewSessionIdRef.current = null
-    }
+      if (viewSessionIdRef.current === runtimeId) {
+        viewSessionIdRef.current = null
+      }
 
-    dropSessionState(runtimeId)
-    clearTileRuntimeBinding(runtimeId)
-    cleanupSessionResources({
-      clearQueuesAndDrafts: false,
-      runtimeIds: [runtimeId],
-      storedIds: droppedStoredIds
-    })
-    onEvictSessionRuntimeRef.current?.(runtimeId, existing?.storedSessionId)
-  }, [])
+      dropSessionState(runtimeId)
+      clearTileRuntimeBinding(runtimeId)
+      const preservedStoredIds = options?.preserveStoredResources ? [] : droppedStoredIds
+      const evictedStoredId = preservedStoredIds[0]
+
+      cleanupSessionResources({
+        clearQueuesAndDrafts: false,
+        runtimeIds: [runtimeId],
+        storedIds: preservedStoredIds
+      })
+      onEvictSessionRuntimeRef.current?.(runtimeId, evictedStoredId)
+    },
+    []
+  )
+
+  const clearSessionStateCache = useCallback(
+    (profile?: string | null) => {
+      if (profile) {
+        const targetProfile = normalizeProfileKey(profile)
+        const primaryProfile = normalizeProfileKey(primaryGatewayProfile())
+        const matchingRuntimeIds: string[] = []
+
+        for (const [runtimeId, state] of sessionStateByRuntimeIdRef.current.entries()) {
+          const stateProfile = state.profile ? normalizeProfileKey(state.profile) : primaryProfile
+
+          if (stateProfile === targetProfile) {
+            matchingRuntimeIds.push(runtimeId)
+          }
+        }
+
+        if (activeSessionIdRef.current && matchingRuntimeIds.includes(activeSessionIdRef.current)) {
+          resetViewSync()
+        }
+
+        for (const runtimeId of matchingRuntimeIds) {
+          evictSessionRuntime(runtimeId)
+        }
+
+        return
+      }
+
+      const runtimeIds = [...sessionStateByRuntimeIdRef.current.keys()]
+      const storedIds = [...runtimeIdByStoredSessionIdRef.current.keys()]
+
+      resetViewSync()
+      sessionStateByRuntimeIdRef.current.clear()
+      runtimeIdByStoredSessionIdRef.current.clear()
+      clearAllSessionStates()
+      cleanupSessionResources({ runtimeIds })
+
+      for (const runtimeId of runtimeIds) {
+        onEvictSessionRuntimeRef.current?.(runtimeId, undefined)
+      }
+
+      for (const storedId of storedIds) {
+        onEvictSessionRuntimeRef.current?.('', storedId)
+      }
+    },
+    [evictSessionRuntime, resetViewSync]
+  )
 
   const flushPendingViewState = useCallback(() => {
     const pending = pendingViewStateRef.current

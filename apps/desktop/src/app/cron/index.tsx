@@ -44,6 +44,14 @@ import {
   updateCronJob
 } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import {
+  localizeCanonicalProvider,
+  localizeCronBlueprint,
+  localizeCronOption,
+  localizeCronScheduleHuman,
+  localizeCronSlot
+} from '@/i18n/catalogs'
+import type { Locale } from '@/i18n/types'
 import { AlertTriangle } from '@/lib/icons'
 import { requestModelOptions } from '@/lib/model-options'
 import { asText } from '@/lib/text'
@@ -284,7 +292,7 @@ interface CronViewProps extends React.ComponentProps<'section'> {
 }
 
 export function CronView({ onClose, onOpenSession, setStatusbarItemGroup: _setStatusbarItemGroup }: CronViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const c = t.cron
   // Source of truth is the shared atom (also fed by the controller poll), so the
   // sidebar and this overlay never drift — a delete here clears the sidebar row
@@ -427,13 +435,18 @@ export function CronView({ onClose, onOpenSession, setStatusbarItemGroup: _setSt
 
   async function handleEditorSave(values: EditorValues) {
     if (editor.mode === 'create') {
-      const created = await createCronJob({
-        prompt: values.prompt,
-        schedule: values.schedule,
-        name: values.name || undefined,
-        deliver: values.deliver || DEFAULT_DELIVER,
-        ...(values.model.trim() ? { model: values.model.trim(), provider: values.provider.trim() || undefined } : {})
-      })
+      const profile = profileScope === ALL_PROFILES ? undefined : profileScope
+
+      const created = await createCronJob(
+        {
+          prompt: values.prompt,
+          schedule: values.schedule,
+          name: values.name || undefined,
+          deliver: values.deliver || DEFAULT_DELIVER,
+          ...(values.model.trim() ? { model: values.model.trim(), provider: values.provider.trim() || undefined } : {})
+        },
+        profile
+      )
 
       updateCronJobs(rows => [...rows, created])
       notify({ kind: 'success', title: c.created, message: truncate(jobTitle(created), 60) })
@@ -463,7 +476,19 @@ export function CronView({ onClose, onOpenSession, setStatusbarItemGroup: _setSt
 
       return [...rest, job]
     })
-    notify({ kind: 'success', title: c.blueprints.scheduled, message: asText(job.schedule_display) || blueprint.title })
+
+    const localizedBp = localizeCronBlueprint(
+      blueprint.key,
+      { title: blueprint.title, description: blueprint.description },
+      locale
+    )
+
+    const scheduleLabel = asText(job.schedule_display)
+    notify({
+      kind: 'success',
+      title: c.blueprints.scheduled,
+      message: scheduleLabel ? localizeCronScheduleHuman(scheduleLabel, locale) : localizedBp.title
+    })
     setEditor({ mode: 'closed' })
   }
 
@@ -609,6 +634,7 @@ function CronJobDetail({
   onPauseResume: () => void
   onTrigger: () => void
 }) {
+  const { locale } = useI18n()
   const state = jobState(job)
   const isPaused = state === 'paused'
   const deliver = jobDeliver(job)
@@ -635,10 +661,10 @@ function CronJobDetail({
 
         <PanelMeta
           rows={[
-            { label: c.frequencyLabel, value: jobScheduleDisplay(job) },
-            { label: c.last.replace(/:$/, ''), value: formatTime(job.last_run_at) },
-            { label: c.next.replace(/:$/, ''), value: formatTime(job.next_run_at) },
-            { label: c.deliverLabel, value: c.deliveryLabels[deliver] ?? deliver },
+            { label: c.frequencyLabel, value: localizeCronScheduleHuman(jobScheduleDisplay(job), locale) },
+            { label: c.last.replace(/[:：]\s*$/, ''), value: formatTime(job.last_run_at) },
+            { label: c.next.replace(/[:：]\s*$/, ''), value: formatTime(job.next_run_at) },
+            { label: c.deliverLabel, value: c.deliveryLabels[deliver] ?? localizeCronOption('deliver', deliver, locale) },
             ...(modelOverride ? [{ label: c.modelLabel, value: modelOverride }] : [])
           ]}
         />
@@ -772,15 +798,19 @@ function CronJobRuns({
 // Label a cron delivery target: 'local' → localized "This desktop", known
 // platforms → their delivery label, anything else → the backend name. Configured
 // platforms without a cron home channel get a "set a home channel first" hint.
-function deliverTargetLabel(target: CronDeliveryTarget, c: Translations['cron']): string {
-  const base = target.id === 'local' ? c.deliveryLabels.local : (c.deliveryLabels[target.id] ?? target.name)
+function deliverTargetLabel(target: CronDeliveryTarget, c: Translations['cron'], locale: Locale): string {
+  const base =
+    target.id === 'local'
+      ? c.deliveryLabels.local
+      : (c.deliveryLabels[target.id] ?? localizeCronOption('deliver', target.name, locale))
 
   return target.id !== 'local' && !target.home_target_set ? `${base} — ${c.deliverNeedsHomeChannel}` : base
 }
 
 // The delivery-target dropdown, shared by the manual cron editor and the
 // blueprint form so both offer exactly the connected platforms (never a
-// hardcoded list). While the targets load, keep the current value selectable.
+// hardcoded list). Keep any unknown/legacy stored value selectable so Radix
+// never renders a blank trigger.
 function DeliverSelect({
   c,
   id,
@@ -794,7 +824,19 @@ function DeliverSelect({
   targets: CronDeliveryTarget[]
   value: string
 }) {
-  const options = targets.length > 0 ? targets : [{ home_env_var: null, home_target_set: true, id: value, name: value }]
+  const { locale } = useI18n()
+
+  const fallbackTarget: CronDeliveryTarget = {
+    home_env_var: null,
+    home_target_set: true,
+    id: value,
+    name: value
+  }
+
+  const hasCurrent = targets.some(target => target.id === value)
+
+  const options =
+    targets.length === 0 ? [fallbackTarget] : hasCurrent || !value ? targets : [...targets, fallbackTarget]
 
   return (
     <Select onValueChange={onChange} value={value}>
@@ -804,7 +846,7 @@ function DeliverSelect({
       <SelectContent>
         {options.map(target => (
           <SelectItem key={target.id} value={target.id}>
-            {deliverTargetLabel(target, c)}
+            {deliverTargetLabel(target, c, locale)}
           </SelectItem>
         ))}
       </SelectContent>
@@ -823,7 +865,7 @@ function CronEditorDialog({
   onClose: () => void
   onSave: (values: EditorValues) => Promise<void>
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const c = t.cron
   const open = editor.mode !== 'closed'
   const isEdit = editor.mode === 'edit'
@@ -901,9 +943,9 @@ function CronEditorDialog({
   // Seed the typed slots with the blueprint's defaults whenever a blueprint is
   // picked from "Start from" (and reset them when switching back to Custom).
   useEffect(() => {
-    setSlotValues(blueprint ? initialBlueprintValues(blueprint) : {})
+    setSlotValues(blueprint ? initialBlueprintValues(blueprint, locale) : {})
     setError(null)
-  }, [blueprint])
+  }, [blueprint, locale])
 
   const selectedScheduleOption =
     SCHEDULE_OPTIONS.find(candidate => candidate.value === schedulePreset) ?? SCHEDULE_OPTIONS[0]
@@ -1020,12 +1062,22 @@ function CronEditorDialog({
                 <SelectItem value={CUSTOM_TEMPLATE}>{c.blueprints.custom}</SelectItem>
                 {blueprintList.map(item => (
                   <SelectItem key={item.key} value={item.key}>
-                    {item.title}
+                    {localizeCronBlueprint(item.key, { title: item.title, description: item.description }, locale).title}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-            {blueprint?.description && <FieldHint>{blueprint.description}</FieldHint>}
+            {blueprint?.description && (
+              <FieldHint>
+                {
+                  localizeCronBlueprint(
+                    blueprint.key,
+                    { title: blueprint.title, description: blueprint.description },
+                    locale
+                  ).description
+                }
+              </FieldHint>
+            )}
           </Field>
         )}
 
@@ -1033,10 +1085,18 @@ function CronEditorDialog({
           <form className="grid gap-4" onSubmit={handleBlueprintSubmit}>
             {blueprint.fields.map(field => {
               const fieldId = `blueprint-${blueprint.key}-${field.name}`
-              const help = blueprintSlotHelp(field)
+
+              const localizedSlot = localizeCronSlot(
+                blueprint.key,
+                field.name,
+                { label: field.label, help: field.help },
+                locale
+              )
+
+              const help = blueprintSlotHelp(field, blueprint.key, locale)
 
               return (
-                <Field htmlFor={fieldId} key={field.name} label={field.label}>
+                <Field htmlFor={fieldId} key={field.name} label={localizedSlot.label}>
                   {field.name === 'deliver' ? (
                     // Use the shared, backend-sourced delivery targets (same as the
                     // manual editor) rather than the blueprint's static field.options,
@@ -1050,6 +1110,7 @@ function CronEditorDialog({
                     />
                   ) : (
                     <BlueprintSlotControl
+                      blueprintKey={blueprint.key}
                       field={field}
                       id={fieldId}
                       onChange={next => setSlotValues(prev => ({ ...prev, [field.name]: next }))}
@@ -1147,7 +1208,9 @@ function CronEditorDialog({
                     )}
                     {modelProviders.map(provider => (
                       <SelectGroup key={provider.slug}>
-                        <SelectLabel>{provider.name}</SelectLabel>
+                        <SelectLabel>
+                          {localizeCanonicalProvider(provider.slug, { label: provider.name }, locale).label}
+                        </SelectLabel>
                         {(provider.models ?? []).map(model => (
                           <SelectItem
                             className="font-mono"

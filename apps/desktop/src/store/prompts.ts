@@ -158,6 +158,16 @@ export function sessionAwaitingInput(sessionId: string | null) {
   })
 }
 
+/** Imperative snapshot: true when `sessionId` still has any unresolved clarify,
+ *  approval, sudo, or secret prompt parked on it. */
+export function hasPendingPromptForSession(sessionId: string | null | undefined): boolean {
+  const key = keyFor(sessionId)
+
+  return Boolean(
+    $clarifyRequests.get()[key] || approval.$all.get()[key] || sudo.$all.get()[key] || secret.$all.get()[key]
+  )
+}
+
 // Drop in-flight prompts for `sessionId` (a turn ended) across all three kinds —
 // or every parked prompt when no session is given (global reset / tests).
 export function clearAllPrompts(sessionId?: string | null): void {

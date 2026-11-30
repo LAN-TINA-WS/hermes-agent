@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { referenceRe, WIRE_REFERENCE_KINDS } from '@/components/assistant-ui/reference-kinds'
@@ -18,7 +18,12 @@ describe('a sent reference renders as the chip the composer showed', () => {
       <UserMessageText text="@url:`https://github.com/NousResearch/hermes-agent/pull/74790` urls lose formatting" />
     )
 
-    expect(screen.queryByTitle('https://github.com/NousResearch/hermes-agent/pull/74790')).not.toBeNull()
+    const chip = document.querySelector(
+      '[data-directive-id="https://github.com/NousResearch/hermes-agent/pull/74790"]'
+    )
+
+    expect(chip).not.toBeNull()
+    expect(chip?.getAttribute('title')).toBeNull()
     // The whole reference is one node — no bare `@url:` text left behind.
     expect(document.body.textContent).not.toContain('@url:')
   })
@@ -26,7 +31,10 @@ describe('a sent reference renders as the chip the composer showed', () => {
   it('chips a backtick-quoted @file: path with spaces', () => {
     render(<UserMessageText text="see @file:`apps/desktop/my notes.md` please" />)
 
-    expect(screen.queryByTitle('apps/desktop/my notes.md')).not.toBeNull()
+    const chip = document.querySelector('[data-directive-id="apps/desktop/my notes.md"]')
+
+    expect(chip).not.toBeNull()
+    expect(chip?.getAttribute('title')).toBeNull()
     expect(document.body.textContent).not.toContain('@file:')
   })
 
@@ -50,7 +58,10 @@ describe('a sent reference renders as the chip the composer showed', () => {
     render(<UserMessageText text="run `npm test` on @file:`apps/desktop/a b.ts` now" />)
 
     expect(document.querySelector('[data-slot="aui_user-inline-code"]')?.textContent).toBe('npm test')
-    expect(screen.queryByTitle('apps/desktop/a b.ts')).not.toBeNull()
+    const chip = document.querySelector('[data-directive-id="apps/desktop/a b.ts"]')
+
+    expect(chip).not.toBeNull()
+    expect(chip?.getAttribute('title')).toBeNull()
   })
 
   it('leaves a fenced block alone', () => {

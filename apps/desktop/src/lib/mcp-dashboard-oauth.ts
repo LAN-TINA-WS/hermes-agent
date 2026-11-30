@@ -1,3 +1,5 @@
+import { translateNow } from '@/i18n/runtime'
+
 export interface McpOAuthFlow {
   flow_id: string
   server_name: string
@@ -29,11 +31,11 @@ export async function completeMcpDesktopOAuth({
   const started = await start(serverName)
 
   if (started.status === 'error') {
-    throw new Error(started.error || 'OAuth failed to start')
+    throw new Error(started.error || translateNow('storeNotices.mcpOAuth.failedStart'))
   }
 
   if (!started.authorization_url) {
-    throw new Error('OAuth server did not provide an authorization URL')
+    throw new Error(translateNow('storeNotices.mcpOAuth.missingAuthUrl'))
   }
 
   await openExternal(started.authorization_url)
@@ -63,7 +65,7 @@ export async function completeMcpDesktopOAuth({
     }
 
     if (current.status === 'error') {
-      throw new Error(current.error || 'OAuth authorization failed')
+      throw new Error(current.error || translateNow('storeNotices.mcpOAuth.failedAuth'))
     }
 
     await sleep(1000)

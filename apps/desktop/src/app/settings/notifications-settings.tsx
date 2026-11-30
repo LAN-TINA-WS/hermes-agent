@@ -82,7 +82,7 @@ export function NotificationsSettings() {
               <SelectContent>
                 {COMPLETION_SOUND_VARIANTS.map(variant => (
                   <SelectItem key={variant.id} value={String(variant.id)}>
-                    {variant.name}
+                    {t.settings.soundNames[String(variant.id)] ?? variant.name}
                   </SelectItem>
                 ))}
               </SelectContent>

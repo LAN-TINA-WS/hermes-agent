@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { resolveDirectoryForIpc } from './hardening'
-import { resolveLocalReadPath } from './wsl-path-bridge'
+import { isWslUncPath, resolveLocalReadPath } from './wsl-path-bridge'
 
 const FS_READDIR_STAT_CONCURRENCY = 16
 
@@ -88,6 +88,7 @@ async function readDirForIpc(dirPath, options: any = {}) {
 
   try {
     ;({ resolvedPath: resolved } = await resolveDirectoryForIpc(readPath, {
+      allowWslUnc: isWslUncPath(readPath),
       fs: fsImpl,
       purpose: 'Directory read'
     }))

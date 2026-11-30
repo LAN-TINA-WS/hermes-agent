@@ -1,3 +1,6 @@
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 // Fun starter ideas for the new-project dialog. Pills prefill IDEA.md; the set
 // shown is a random handful from this pool (reshuffled on open / via the dice),
 // so creating a project always feels a little playful. Pure content — edit
@@ -104,7 +107,13 @@ export const PROJECT_IDEA_TEMPLATES: ProjectIdeaTemplate[] = [
 
 // A shuffled slice of the pool — the pills shown at any moment.
 export function randomIdeaTemplates(count = 6): ProjectIdeaTemplate[] {
-  const pool = [...PROJECT_IDEA_TEMPLATES]
+  const localized = TRANSLATIONS[getRuntimeI18nLocale()].chatExtras.projectIdeaTemplates
+
+  const pool = PROJECT_IDEA_TEMPLATES.map(template => {
+    const entry = localized[template.label]
+
+    return entry ? { emoji: template.emoji, idea: entry.idea, label: entry.label } : template
+  })
 
   for (let i = pool.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1))

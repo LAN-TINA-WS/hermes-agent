@@ -54,23 +54,41 @@ test('readWindowsUserEnvVar returns null off Windows without spawning', () => {
   assert.equal(spawned, false)
 })
 
-test('readWindowsUserEnvVar queries HKCU\\Environment and expands the value', () => {
+test('readWindowsUserEnvVar queries HKCU\\Environment via UTF-8 codepage and expands the value', () => {
   const calls = []
 
   const exec = (cmd, args) => {
     calls.push([cmd, args])
 
-    return 'HKEY_CURRENT_USER\\Environment\r\n    HERMES_HOME    REG_EXPAND_SZ    %DRIVE%\\Hermes\r\n'
+    return 'HKEY_CURRENT_USER\\Environment\r\n    HERMES_HOME    REG_EXPAND_SZ    %DRIVE%\\Hermes\\用户\r\n'
   }
 
   const value = readWindowsUserEnvVar('HERMES_HOME', {
     platform: 'win32',
-    env: { DRIVE: 'F:' },
+    env: { ComSpec: 'C:\\Windows\\System32\\cmd.exe', DRIVE: 'F:' },
     exec
   })
 
-  assert.equal(value, 'F:\\Hermes')
-  assert.deepEqual(calls, [['reg', ['query', 'HKCU\\Environment', '/v', 'HERMES_HOME']]])
+  assert.equal(value, 'F:\\Hermes\\用户')
+  assert.deepEqual(calls, [
+    [
+      'C:\\Windows\\System32\\cmd.exe',
+      ['/d', '/s', '/c', 'chcp 65001 >nul && reg query HKCU\\Environment /v HERMES_HOME']
+    ]
+  ])
+})
+
+test('readWindowsUserEnvVar bypasses cmd.exe for unsafe variable names (no shell injection)', () => {
+  const calls = []
+
+  const exec = (cmd, args) => {
+    calls.push([cmd, args])
+
+    return ''
+  }
+
+  assert.equal(readWindowsUserEnvVar('HERMES_HOME & calc', { platform: 'win32', exec }), null)
+  assert.deepEqual(calls, [['reg', ['query', 'HKCU\\Environment', '/v', 'HERMES_HOME & calc']]])
 })
 
 test('readWindowsUserEnvVar returns null when reg exits non-zero (value missing)', () => {

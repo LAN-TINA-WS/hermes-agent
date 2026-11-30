@@ -1235,20 +1235,27 @@ def _pricing_entry_from_metadata(
         else:
             return None
     pricing = metadata[resolved_id].get("pricing") or {}
-    prompt = _to_decimal(pricing.get("prompt"))
-    completion = _to_decimal(pricing.get("completion"))
-    request = _to_decimal(pricing.get("request"))
-    cache_read = _to_decimal(
+
+    def _non_negative_decimal(raw: Any) -> Optional[Decimal]:
+        val = _to_decimal(raw)
+        if val is None or val < _ZERO:
+            return None
+        return val
+
+    prompt = _non_negative_decimal(pricing.get("prompt"))
+    completion = _non_negative_decimal(pricing.get("completion"))
+    request = _non_negative_decimal(pricing.get("request"))
+    cache_read = _non_negative_decimal(
         pricing.get("cache_read")
         or pricing.get("cached_prompt")
         or pricing.get("input_cache_read")
     )
-    cache_write = _to_decimal(
+    cache_write = _non_negative_decimal(
         pricing.get("cache_write")
         or pricing.get("cache_creation")
         or pricing.get("input_cache_write")
     )
-    if prompt is None and completion is None and request is None:
+    if prompt is None and completion is None and (request is None or request == _ZERO):
         return None
 
     def _per_token_to_per_million(value: Optional[Decimal]) -> Optional[Decimal]:
@@ -1299,6 +1306,24 @@ def get_pricing_entry(
     return _lookup_official_docs_pricing(route)
 
 
+def _usage_get(obj: Any, key: str, default: Any = None) -> Any:
+    """Read a field from either an SDK usage object (attribute) or a dict."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        val = obj.get(key)
+        return default if val is None else val
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        val = extra.get(key)
+        if val is not None:
+            return val
+    return default
+
+
 def normalize_usage(
     response_usage: Any,
     *,
@@ -1323,12 +1348,12 @@ def normalize_usage(
     mode = (api_mode or "").strip().lower()
 
     _has_anthropic_fields = (
-        getattr(response_usage, "input_tokens", None) is not None
-        or getattr(response_usage, "output_tokens", None) is not None
+        _usage_get(response_usage, "input_tokens") is not None
+        or _usage_get(response_usage, "output_tokens") is not None
     )
     _has_openai_fields = (
-        getattr(response_usage, "prompt_tokens", None) is not None
-        or getattr(response_usage, "completion_tokens", None) is not None
+        _usage_get(response_usage, "prompt_tokens") is not None
+        or _usage_get(response_usage, "completion_tokens") is not None
     )
 
     if mode == "anthropic_messages" or (
@@ -1336,32 +1361,30 @@ def normalize_usage(
         and mode != "chat_completions"
         and (not _has_openai_fields or _has_anthropic_fields)
     ):
-        input_tokens = _to_int(getattr(response_usage, "input_tokens", 0))
-        output_tokens = _to_int(getattr(response_usage, "output_tokens", 0))
-        cache_read_tokens = _to_int(getattr(response_usage, "cache_read_input_tokens", 0))
-        cache_write_tokens = _to_int(getattr(response_usage, "cache_creation_input_tokens", 0))
+        input_tokens = _to_int(_usage_get(response_usage, "input_tokens", 0))
+        output_tokens = _to_int(_usage_get(response_usage, "output_tokens", 0))
+        cache_read_tokens = _to_int(_usage_get(response_usage, "cache_read_input_tokens", 0))
+        cache_write_tokens = _to_int(_usage_get(response_usage, "cache_creation_input_tokens", 0))
     elif mode == "codex_responses":
-        input_total = _to_int(getattr(response_usage, "input_tokens", 0))
-        output_tokens = _to_int(getattr(response_usage, "output_tokens", 0))
-        details = getattr(response_usage, "input_tokens_details", None)
-        cache_read_tokens = _to_int(getattr(details, "cached_tokens", 0) if details else 0)
-        cache_write_tokens = _to_int(
-            getattr(details, "cache_creation_tokens", 0) if details else 0
-        )
+        input_total = _to_int(_usage_get(response_usage, "input_tokens", 0))
+        output_tokens = _to_int(_usage_get(response_usage, "output_tokens", 0))
+        details = _usage_get(response_usage, "input_tokens_details")
+        cache_read_tokens = _to_int(_usage_get(details, "cached_tokens", 0))
+        cache_write_tokens = _to_int(_usage_get(details, "cache_creation_tokens", 0))
         input_tokens = max(0, input_total - cache_read_tokens - cache_write_tokens)
     else:
-        prompt_total = _to_int(getattr(response_usage, "prompt_tokens", 0))
-        output_tokens = _to_int(getattr(response_usage, "completion_tokens", 0))
-        details = getattr(response_usage, "prompt_tokens_details", None)
+        prompt_total = _to_int(_usage_get(response_usage, "prompt_tokens", 0))
+        output_tokens = _to_int(_usage_get(response_usage, "completion_tokens", 0))
+        details = _usage_get(response_usage, "prompt_tokens_details")
         # Primary: OpenAI-style prompt_tokens_details. Fallback: Anthropic-style
         # top-level fields that some OpenAI-compatible proxies (OpenRouter, Vercel
         # AI Gateway, Cline) expose when routing Claude models — without this
         # fallback, cache writes are undercounted as 0 and cache reads can be
         # missed when the proxy only surfaces them at the top level.
         # Port of cline/cline#10266.
-        cache_read_tokens = _to_int(getattr(details, "cached_tokens", 0) if details else 0)
+        cache_read_tokens = _to_int(_usage_get(details, "cached_tokens", 0))
         if not cache_read_tokens:
-            cache_read_tokens = _to_int(getattr(response_usage, "cache_read_input_tokens", 0))
+            cache_read_tokens = _to_int(_usage_get(response_usage, "cache_read_input_tokens", 0))
         if not cache_read_tokens:
             # DeepSeek's native API (api.deepseek.com) reports context-cache
             # hits as top-level prompt_cache_hit_tokens (+ the complementary
@@ -1369,14 +1392,16 @@ def normalize_usage(
             # OpenAI nested shape. Without this, direct DeepSeek sessions
             # always showed 0 cache-hit tokens (#61871).
             cache_read_tokens = _to_int(
-                getattr(response_usage, "prompt_cache_hit_tokens", 0)
+                _usage_get(response_usage, "prompt_cache_hit_tokens", 0)
             )
-        cache_write_tokens = _to_int(
-            getattr(details, "cache_write_tokens", 0) if details else 0
-        )
+        cache_write_tokens = _to_int(_usage_get(details, "cache_write_tokens", 0))
+        if not cache_write_tokens:
+            cache_write_tokens = _to_int(_usage_get(details, "cache_creation_tokens", 0))
+        if not cache_write_tokens:
+            cache_write_tokens = _to_int(_usage_get(details, "cache_creation_input_tokens", 0))
         if not cache_write_tokens:
             cache_write_tokens = _to_int(
-                getattr(response_usage, "cache_creation_input_tokens", 0)
+                _usage_get(response_usage, "cache_creation_input_tokens", 0)
             )
         input_tokens = max(0, prompt_total - cache_read_tokens - cache_write_tokens)
 
@@ -1388,24 +1413,18 @@ def normalize_usage(
     # hidden thinking was invisible in session accounting even though it
     # dominates output spend on models like deepseek-v4-flash (measured:
     # single calls burning 21K reasoning tokens to emit 500 visible tokens).
-    output_details = getattr(response_usage, "output_tokens_details", None)
+    output_details = _usage_get(response_usage, "output_tokens_details")
     if output_details:
-        reasoning_tokens = _to_int(getattr(output_details, "reasoning_tokens", 0))
+        reasoning_tokens = _to_int(_usage_get(output_details, "reasoning_tokens", 0))
     if not reasoning_tokens:
-        completion_details = getattr(response_usage, "completion_tokens_details", None)
+        completion_details = _usage_get(response_usage, "completion_tokens_details")
         if completion_details:
             reasoning_tokens = _to_int(
-                getattr(completion_details, "reasoning_tokens", 0)
+                _usage_get(completion_details, "reasoning_tokens", 0)
             )
 
     actual_cost_usd: Optional[float] = None
-    raw_cost = getattr(response_usage, "cost", None)
-    if raw_cost is None and isinstance(response_usage, dict):
-        raw_cost = response_usage.get("cost")
-    if raw_cost is None:
-        _model_extra = getattr(response_usage, "model_extra", None)
-        if isinstance(_model_extra, dict):
-            raw_cost = _model_extra.get("cost")
+    raw_cost = _usage_get(response_usage, "cost")
     if raw_cost is not None and not isinstance(raw_cost, bool):
         try:
             _parsed_cost = float(raw_cost)

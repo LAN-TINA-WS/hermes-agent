@@ -13,6 +13,7 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
 import { DiffCount } from '@/components/ui/diff-count'
+import { Tip } from '@/components/ui/tooltip'
 import type { HermesGitBranch } from '@/global'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
@@ -208,9 +209,9 @@ export const CodingStatusRow = memo(function CodingStatusRow({
                 so the button lays out nothing of its own: the label stays the
                 same flex child it always was, and the hit area is the text. */}
             <button className="contents" onClick={onOpen} type="button">
-              <span className="min-w-0 truncate text-xs font-normal text-muted-foreground/92" title={branchLabel}>
-                {branchLabel}
-              </span>
+              <Tip label={branchLabel}>
+                <span className="min-w-0 truncate text-xs font-normal text-muted-foreground/92">{branchLabel}</span>
+              </Tip>
             </button>
 
             {/* Worktree path + copy — plain muted text, not a chip. Always in the
@@ -275,16 +276,20 @@ export const CodingStatusRow = memo(function CodingStatusRow({
               {(status.ahead > 0 || status.behind > 0) && (
                 <span className="ml-auto flex shrink-0 items-center gap-1.5 text-[0.68rem] leading-4 text-muted-foreground/75 tabular-nums">
                   {status.ahead > 0 && (
-                    <span className="flex items-center gap-0.5" title={s.ahead(status.ahead)}>
-                      <span aria-hidden>↑</span>
-                      {status.ahead}
-                    </span>
+                    <Tip label={s.ahead(status.ahead)}>
+                      <span className="flex items-center gap-0.5">
+                        <span aria-hidden>↑</span>
+                        {status.ahead}
+                      </span>
+                    </Tip>
                   )}
                   {status.behind > 0 && (
-                    <span className="flex items-center gap-0.5" title={s.behind(status.behind)}>
-                      <span aria-hidden>↓</span>
-                      {status.behind}
-                    </span>
+                    <Tip label={s.behind(status.behind)}>
+                      <span className="flex items-center gap-0.5">
+                        <span aria-hidden>↓</span>
+                        {status.behind}
+                      </span>
+                    </Tip>
                   )}
                 </span>
               )}
@@ -297,7 +302,7 @@ export const CodingStatusRow = memo(function CodingStatusRow({
                 />
               ) : untrackedOnly ? (
                 <span
-                  className={`shrink-0 text-[0.72rem] leading-4 text-amber-500/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
+                  className={`shrink-0 text-[0.72rem] leading-4 text-(--ui-yellow)/90 ${status.ahead === 0 && status.behind === 0 ? 'ml-auto' : ''}`}
                 >
                   {s.changed(status.untracked)}
                 </span>

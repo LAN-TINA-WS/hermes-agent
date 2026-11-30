@@ -1,3 +1,5 @@
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { normalize } from '@/lib/text'
 
 const SOURCE_LABELS: Record<string, string> = {
@@ -115,7 +117,14 @@ export function sessionSourceLabel(source: null | string | undefined): string | 
     return null
   }
 
-  return SOURCE_LABELS[id] || id.replace(/[_-]+/g, ' ').replace(/\b\w/g, char => char.toUpperCase())
+  const catalog = TRANSLATIONS[getRuntimeI18nLocale()]
+
+  return (
+    catalog.shellExtras.sessionSources[id] ||
+    catalog.messaging.platformNames[id] ||
+    SOURCE_LABELS[id] ||
+    id.replace(/[_-]+/g, ' ').replace(/\b\w/g, char => char.toUpperCase())
+  )
 }
 
 export function sessionSourceSearchTerms(source: null | string | undefined): string[] {
@@ -126,5 +135,5 @@ export function sessionSourceSearchTerms(source: null | string | undefined): str
     return []
   }
 
-  return [id, label ?? '', ...(SOURCE_ALIASES[id] ?? [])].filter(Boolean)
+  return [...new Set([id, label ?? '', SOURCE_LABELS[id] ?? '', ...(SOURCE_ALIASES[id] ?? [])].filter(Boolean))]
 }

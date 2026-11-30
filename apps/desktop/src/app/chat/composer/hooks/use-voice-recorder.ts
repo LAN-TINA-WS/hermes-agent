@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 
 import { useI18n } from '@/i18n'
+import { $gateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
+import { $wakeWord, resumeWakeAfterVoice, stopClientCapture } from '@/store/wake-word'
 
 import type { VoiceActivityState, VoiceStatus } from '../types'
 
@@ -28,6 +30,12 @@ export function useVoiceRecorder({
   const startedAtRef = useRef(0)
   const intervalRef = useRef<number | null>(null)
   const timeoutRef = useRef<number | null>(null)
+  const wakePausedRef = useRef(false)
+  const mountedRef = useRef(true)
+  const startGenRef = useRef(0)
+  const startingRef = useRef(false)
+  const handleRef = useRef(handle)
+  handleRef.current = handle
 
   const clearTimers = () => {
     if (intervalRef.current) {
@@ -41,11 +49,40 @@ export function useVoiceRecorder({
     }
   }
 
-  useEffect(() => () => clearTimers(), [])
+  const releaseWakePause = () => {
+    if (!wakePausedRef.current) {
+      return
+    }
+
+    wakePausedRef.current = false
+    void resumeWakeAfterVoice()
+  }
+
+  // eslint-disable-next-line no-restricted-syntax -- lifecycle mounted flag, not an atom mirror
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+      startGenRef.current += 1
+      startingRef.current = false
+      clearTimers()
+      handleRef.current.cancel()
+      releaseWakePause()
+    }
+  }, [])
 
   const stop = async () => {
+    startGenRef.current += 1
+    startingRef.current = false
     clearTimers()
     const result = await handle.stop()
+
+    releaseWakePause()
+
+    if (!mountedRef.current) {
+      return
+    }
 
     if (!result) {
       setVoiceStatus('idle')
@@ -64,28 +101,69 @@ export function useVoiceRecorder({
     try {
       const transcript = (await onTranscribeAudio(result.audio)).trim()
 
+      if (!mountedRef.current) {
+        return
+      }
+
       if (!transcript) {
         notify({ kind: 'warning', title: voiceCopy.noSpeechDetected, message: voiceCopy.tryRecordingAgain })
       } else {
         onTranscript(transcript)
       }
     } catch (error) {
-      notifyError(error, voiceCopy.transcriptionFailed)
+      if (mountedRef.current) {
+        notifyError(error, voiceCopy.transcriptionFailed)
+      }
     } finally {
-      setVoiceStatus('idle')
-      focusInput()
+      if (mountedRef.current) {
+        setVoiceStatus('idle')
+        focusInput()
+      }
     }
   }
 
   const start = async () => {
+    if (startingRef.current || recording || voiceStatus !== 'idle') {
+      return
+    }
+
     if (!onTranscribeAudio) {
       notify({ kind: 'warning', title: voiceCopy.unavailable, message: voiceCopy.transcriptionUnavailable })
 
       return
     }
 
+    const gen = ++startGenRef.current
+    startingRef.current = true
+    const isStale = () => !mountedRef.current || gen !== startGenRef.current
+
     try {
+      if ($wakeWord.get().listening) {
+        wakePausedRef.current = true
+        stopClientCapture()
+
+        try {
+          await $gateway.get()?.request('wake.pause', {})
+        } catch {
+          // Best-effort mic yield before opening dictation capture.
+        }
+      }
+
+      if (isStale()) {
+        releaseWakePause()
+
+        return
+      }
+
       await handle.start({ onError: error => notifyError(error, voiceCopy.recordingFailed) })
+
+      if (isStale()) {
+        handle.cancel()
+        releaseWakePause()
+
+        return
+      }
+
       startedAtRef.current = Date.now()
       setElapsedSeconds(0)
       setVoiceStatus('recording')
@@ -93,13 +171,28 @@ export function useVoiceRecorder({
       const cap = Math.max(1, Math.min(Math.trunc(maxRecordingSeconds), 600))
       timeoutRef.current = window.setTimeout(() => void stop(), cap * 1000)
     } catch (error) {
-      setVoiceStatus('idle')
-      notifyError(error, voiceCopy.recordingFailed)
+      releaseWakePause()
+
+      if (!isStale()) {
+        setVoiceStatus('idle')
+        notifyError(error, voiceCopy.recordingFailed)
+      }
+    } finally {
+      if (gen === startGenRef.current) {
+        startingRef.current = false
+      }
     }
   }
 
   const dictate = () => {
-    if (recording) {
+    if (startingRef.current) {
+      startGenRef.current += 1
+      startingRef.current = false
+      clearTimers()
+      handle.cancel()
+      releaseWakePause()
+      setVoiceStatus('idle')
+    } else if (recording) {
       void stop()
     } else if (voiceStatus === 'idle') {
       void start()

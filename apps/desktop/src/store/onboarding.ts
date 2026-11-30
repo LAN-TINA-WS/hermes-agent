@@ -12,6 +12,7 @@ import {
   submitOAuthCode,
   validateProviderCredential
 } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { evaluateRuntimeReadiness, type RuntimeReadinessResult } from '@/lib/runtime-readiness'
 import { notify, notifyError } from '@/store/notifications'
@@ -159,6 +160,8 @@ const INITIAL: DesktopOnboardingState = {
 export const $desktopOnboarding = atom<DesktopOnboardingState>(INITIAL)
 
 let pollTimer: number | null = null
+let oauthFlowGen = 0
+let pollInFlight = false
 let providersRefreshPromise: null | Promise<void> = null
 
 const errMessage = (e: unknown) => (e instanceof Error ? e.message : String(e))
@@ -171,15 +174,23 @@ const setFlow = (flow: OnboardingFlow) => patch(flow.status === 'idle' ? { flow 
 const sessionIdFor = (flow: OnboardingFlow) => ('start' in flow && flow.start ? flow.start.session_id : undefined)
 
 function clearPoll() {
+  oauthFlowGen += 1
+  pollInFlight = false
+
   if (pollTimer !== null) {
     window.clearInterval(pollTimer)
     pollTimer = null
   }
 }
 
-async function checkRuntime(ctx: OnboardingContext, requestedProvider?: string): Promise<RuntimeReadinessResult> {
+async function checkRuntime(
+  ctx: OnboardingContext,
+  requestedProvider?: string,
+  force = false
+): Promise<RuntimeReadinessResult> {
   return evaluateRuntimeReadiness(ctx.requestGateway, {
-    defaultReason: DEFAULT_ONBOARDING_REASON,
+    defaultReason: translateNow('onboardingExtras.defaultReason'),
+    force,
     requestedProvider,
     unknownReady: false
   })
@@ -192,19 +203,17 @@ function shouldPreserveConfiguredOnFallback(runtime: RuntimeReadinessResult, sta
 }
 
 function notifyReady(provider: string) {
-  notify({ kind: 'success', title: 'Hermes is ready', message: `${provider} connected.` })
+  notify({
+    kind: 'success',
+    title: translateNow('onboardingExtras.readyTitle'),
+    message: translateNow('onboardingExtras.readyMessage', provider)
+  })
 }
 
 // Human-friendly labels for tools auto-routed through the Nous Tool Gateway,
 // mirroring hermes_cli/nous_subscription._GATEWAY_TOOL_LABELS so the GUI and
 // CLI describe the same thing.
-const GATEWAY_TOOL_LABELS: Record<string, string> = {
-  browser: 'browser automation',
-  image_gen: 'image generation',
-  tts: 'text-to-speech',
-  video_gen: 'video generation',
-  web: 'web search & extract'
-}
+const GATEWAY_TOOL_KEYS = new Set(['browser', 'image_gen', 'tts', 'video_gen', 'web'])
 
 // When switching to Nous auto-routes unconfigured tools through the Tool
 // Gateway, tell the user which ones — same information the CLI prints. Silent
@@ -214,14 +223,15 @@ function notifyGatewayTools(tools: string[] | undefined) {
     return
   }
 
-  const labels = tools.map(t => GATEWAY_TOOL_LABELS[t] ?? t)
-  const list = labels.length === 1 ? labels[0] : `${labels.slice(0, -1).join(', ')} and ${labels[labels.length - 1]}`
+  const labels = tools.map(t => (GATEWAY_TOOL_KEYS.has(t) ? translateNow(`onboardingExtras.gatewayToolLabels.${t}`) : t))
+  const joiner = translateNow('onboardingExtras.listAndJoiner')
+  const list = labels.length === 1 ? labels[0] : `${labels.slice(0, -1).join(', ')}${joiner}${labels[labels.length - 1]}`
 
   notify({
     durationMs: 8000,
     kind: 'info',
-    message: `${list} now run through your Nous subscription — no separate API keys needed.`,
-    title: 'Tool Gateway enabled'
+    message: translateNow('onboardingExtras.toolGatewayEnabledMessage', list),
+    title: translateNow('onboardingExtras.toolGatewayEnabledTitle')
   })
 }
 
@@ -331,7 +341,7 @@ async function completeWithModelConfirm(
     }
   }
 
-  const runtime = await checkRuntime(ctx, preferredSlugs[0])
+  const runtime = await checkRuntime(ctx, preferredSlugs[0], true)
 
   if (!runtime.ready && !ignoreRuntimeGate) {
     onFail(runtime.reason)
@@ -361,8 +371,8 @@ function providerResolutionFailure(reason: null | string) {
   const detail = reason?.trim()
 
   return detail
-    ? `Connected, but Hermes still cannot resolve a usable provider. ${detail}`
-    : 'Connected, but Hermes still cannot resolve a usable provider.'
+    ? translateNow('onboardingExtras.cannotResolveProviderWithDetail', detail)
+    : translateNow('onboardingExtras.cannotResolveProvider')
 }
 
 async function refreshProviders() {
@@ -386,8 +396,9 @@ async function refreshProviders() {
   await providersRefreshPromise
 }
 
-export function requestDesktopOnboarding(reason = DEFAULT_ONBOARDING_REASON) {
-  patch({ reason: reason.trim() || DEFAULT_ONBOARDING_REASON, requested: true })
+export function requestDesktopOnboarding(reason?: string) {
+  const fallback = translateNow('onboardingExtras.defaultReason')
+  patch({ reason: reason?.trim() || fallback, requested: true })
 }
 
 export function requestDesktopOnboardingForCredentialWarning(reason: null | string | undefined) {
@@ -405,14 +416,15 @@ export function requestDesktopOnboardingForCredentialWarning(reason: null | stri
 // onboarding flow (OAuth rows, API-key form, model-confirm) instead of
 // duplicating provider UI. Sets manual=true so the overlay shows the picker
 // even though configured===true, and refreshes the provider list.
-export function startManualOnboarding(reason: null | string = DEFAULT_MANUAL_ONBOARDING_REASON) {
+export function startManualOnboarding(reason: null | string = translateNow('onboardingExtras.defaultManualReason')) {
+  clearPoll()
   patch({
     manual: true,
     requested: true,
     localEndpoint: false,
     // `null` opts out of the prompt banner entirely (e.g. when the user already
     // picked a specific provider and we auto-start its sign-in).
-    reason: reason ? reason.trim() || DEFAULT_ONBOARDING_REASON : null,
+    reason: reason ? reason.trim() || translateNow('onboardingExtras.defaultReason') : null,
     flow: { status: 'idle' }
   })
   void refreshProviders()
@@ -425,13 +437,14 @@ export function startManualOnboarding(reason: null | string = DEFAULT_MANUAL_ONB
 // (`custom` is not an OAuth provider, so the generic manual flow would just
 // re-show the picker — the original "booted back to the first screen" loop).
 export function startManualLocalEndpoint(reason: null | string = null) {
+  clearPoll()
   pendingProviderOAuthId = null
   patch({
     manual: true,
     requested: true,
     localEndpoint: true,
     mode: 'apikey',
-    reason: reason ? reason.trim() || DEFAULT_ONBOARDING_REASON : null,
+    reason: reason ? reason.trim() || translateNow('onboardingExtras.defaultReason') : null,
     flow: { status: 'idle' }
   })
 }
@@ -465,6 +478,7 @@ export function clearPendingProviderOAuth() {
 // (working) configuration. Only valid in the manual path — the unconfigured
 // first-run flow has no close affordance because the app can't run yet.
 export function closeManualOnboarding() {
+  clearPoll()
   pendingProviderOAuthId = null
 
   patch({ manual: false, requested: false, localEndpoint: false, flow: { status: 'idle' } })
@@ -516,11 +530,15 @@ export async function refreshOnboarding(ctx: OnboardingContext) {
     return false
   }
 
+  const wasConfigured = $desktopOnboarding.get().configured === true
   const runtime = await checkRuntime(ctx)
 
   if (runtime.ready) {
     completeDesktopOnboarding()
-    ctx.onCompleted?.()
+
+    if (!wasConfigured) {
+      ctx.onCompleted?.()
+    }
 
     return true
   }
@@ -535,15 +553,14 @@ export async function refreshOnboarding(ctx: OnboardingContext) {
     notify({
       id: 'runtime-not-ready',
       kind: 'error',
-      title: 'Runtime not ready',
-      message:
-        'Hermes Desktop could not verify the running backend on startup. Some features may be unavailable until the gateway is reachable.'
+      title: translateNow('onboardingExtras.runtimeNotReadyTitle'),
+      message: translateNow('onboardingExtras.runtimeNotReadyMessage')
     })
 
     return false
   }
 
-  const reason = runtime.reason || state.reason || DEFAULT_ONBOARDING_REASON
+  const reason = runtime.reason || state.reason || translateNow('onboardingExtras.defaultReason')
 
   writeCachedConfigured(false)
   patch({ configured: false, reason })
@@ -579,6 +596,7 @@ async function openSignInUrl(url: string) {
 
 export async function startProviderOAuth(provider: OAuthProvider, ctx: OnboardingContext) {
   clearPoll()
+  const gen = oauthFlowGen
 
   if (provider.flow === 'external') {
     setFlow({ status: 'external_pending', provider, copied: false })
@@ -590,8 +608,21 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
 
   try {
     const start = await startOAuthLogin(provider.id)
+
+    if (gen !== oauthFlowGen) {
+      cancelOAuthSession(start.session_id).catch(() => undefined)
+
+      return
+    }
+
     const browserUrl = start.flow === 'device_code' ? start.verification_url : start.auth_url
     await openSignInUrl(browserUrl)
+
+    if (gen !== oauthFlowGen) {
+      cancelOAuthSession(start.session_id).catch(() => undefined)
+
+      return
+    }
 
     if (start.flow === 'pkce') {
       setFlow({ status: 'awaiting_user', provider, start, code: '' })
@@ -600,16 +631,39 @@ export async function startProviderOAuth(provider: OAuthProvider, ctx: Onboardin
     }
 
     setFlow({ status: 'polling', provider, start, copied: false })
-    pollTimer = window.setInterval(() => void pollSession(provider, start, ctx), POLL_MS)
+
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer)
+    }
+
+    pollTimer = window.setInterval(() => void pollSession(provider, start, ctx, gen), POLL_MS)
   } catch (error) {
-    setFlow({ status: 'error', provider, message: `Could not start sign-in: ${errMessage(error)}` })
+    if (gen !== oauthFlowGen) {
+      return
+    }
+
+    setFlow({
+      status: 'error',
+      provider,
+      message: translateNow('onboardingExtras.startSignInFailed', errMessage(error))
+    })
   }
 }
 
 // Poll a session-backed device-code flow until it resolves.
-async function pollSession(provider: OAuthProvider, start: DeviceStart, ctx: OnboardingContext) {
+async function pollSession(provider: OAuthProvider, start: DeviceStart, ctx: OnboardingContext, gen: number) {
+  if (gen !== oauthFlowGen || pollInFlight) {
+    return
+  }
+
+  pollInFlight = true
+
   try {
     const { error_message, status } = await pollOAuthSession(provider.id, start.session_id)
+
+    if (gen !== oauthFlowGen) {
+      return
+    }
 
     if (status === 'approved') {
       clearPoll()
@@ -623,11 +677,29 @@ async function pollSession(provider: OAuthProvider, start: DeviceStart, ctx: Onb
       )
     } else if (status !== 'pending') {
       clearPoll()
-      setFlow({ status: 'error', provider, start, message: error_message || `Sign-in ${status}.` })
+      setFlow({
+        status: 'error',
+        provider,
+        start,
+        message: error_message || translateNow('onboardingExtras.signInStatus', status)
+      })
     }
   } catch (error) {
+    if (gen !== oauthFlowGen) {
+      return
+    }
+
     clearPoll()
-    setFlow({ status: 'error', provider, start, message: `Polling failed: ${errMessage(error)}` })
+    setFlow({
+      status: 'error',
+      provider,
+      start,
+      message: translateNow('onboardingExtras.pollingFailed', errMessage(error))
+    })
+  } finally {
+    if (gen === oauthFlowGen) {
+      pollInFlight = false
+    }
   }
 }
 
@@ -662,7 +734,12 @@ export async function submitOnboardingCode(ctx: OnboardingContext) {
         })
       )
     } else {
-      setFlow({ status: 'error', provider, start, message: resp.message || 'Token exchange failed.' })
+      setFlow({
+        status: 'error',
+        provider,
+        start,
+        message: resp.message || translateNow('onboardingExtras.tokenExchangeFailed')
+      })
     }
   } catch (error) {
     setFlow({ status: 'error', provider, start, message: errMessage(error) })
@@ -738,8 +815,7 @@ export async function recheckExternalSignin(ctx: OnboardingContext) {
       status: 'error',
       provider,
       message:
-        reason?.trim() ||
-        `Hermes still cannot reach ${provider.name}. Run \`${provider.cli_command}\` in a terminal first.`
+        reason?.trim() || translateNow('onboardingExtras.cannotReachCliProvider', provider.name, provider.cli_command)
     })
   )
 }
@@ -757,7 +833,7 @@ export async function saveOnboardingApiKey(
   const trimmed = value.trim()
 
   if (!trimmed) {
-    return { ok: false, message: 'Enter a value first.' }
+    return { ok: false, message: translateNow('onboardingExtras.enterValueFirst') }
   }
 
   // The "Local / custom endpoint" option carries a base URL (in `value`) plus
@@ -787,7 +863,7 @@ export async function saveOnboardingApiKey(
 
     return { ok: true }
   } catch (error) {
-    notifyError(error, `Could not save ${label}`)
+    notifyError(error, translateNow('onboardingExtras.saveFieldFailed', label))
 
     return { ok: false, message: errMessage(error) }
   }
@@ -814,7 +890,7 @@ export async function saveOnboardingLocalEndpoint(baseUrl: string, apiKey: strin
   const key = apiKey.trim()
 
   if (!url) {
-    return { ok: false, message: 'Enter the endpoint URL first.' }
+    return { ok: false, message: translateNow('onboardingExtras.enterEndpointUrlFirst') }
   }
 
   // Probe connectivity + discover the served models. Any HTTP response proves
@@ -826,22 +902,22 @@ export async function saveOnboardingLocalEndpoint(baseUrl: string, apiKey: strin
     const probe = await validateProviderCredential('OPENAI_BASE_URL', url, key)
 
     if (!probe.ok && probe.reachable) {
-      return { ok: false, message: probe.message || 'Could not reach that endpoint.' }
+      return { ok: false, message: probe.message || translateNow('onboardingExtras.couldNotReachEndpoint') }
     }
 
     if (!probe.reachable) {
-      return { ok: false, message: probe.message || `Could not reach ${url}.` }
+      return { ok: false, message: probe.message || translateNow('onboardingExtras.couldNotReachUrl', url) }
     }
 
     model = (probe.models?.[0] ?? '').trim()
   } catch {
-    return { ok: false, message: `Could not reach ${url}.` }
+    return { ok: false, message: translateNow('onboardingExtras.couldNotReachUrl', url) }
   }
 
   if (!model) {
     return {
       ok: false,
-      message: `Connected to ${url}, but it advertised no models at /v1/models. Start a model on that endpoint and try again.`
+      message: translateNow('onboardingExtras.noModelsAdvertised', url)
     }
   }
 
@@ -849,21 +925,21 @@ export async function saveOnboardingLocalEndpoint(baseUrl: string, apiKey: strin
     await setModelAssignment({ scope: 'main', provider: 'custom', model, base_url: url, api_key: key })
     await ctx.requestGateway('reload.env').catch(() => undefined)
 
-    const runtime = await checkRuntime(ctx)
+    const runtime = await checkRuntime(ctx, undefined, true)
 
     if (!runtime.ready) {
       const detail = (runtime.reason ?? '').trim()
 
-      return { ok: false, message: detail || `Saved, but Hermes still cannot reach ${url}.` }
+      return { ok: false, message: detail || translateNow('onboardingExtras.savedButUnreachable', url) }
     }
 
-    notifyReady('Local / custom endpoint')
+    notifyReady(translateNow('onboardingExtras.localCustomEndpoint'))
     completeDesktopOnboarding()
     ctx.onCompleted?.()
 
     return { ok: true }
   } catch (error) {
-    notifyError(error, 'Could not save local endpoint')
+    notifyError(error, translateNow('onboardingExtras.saveLocalEndpointFailed'))
 
     return { ok: false, message: errMessage(error) }
   }
@@ -894,7 +970,7 @@ export async function setOnboardingModel(model: string) {
       setFlow({ ...current, currentModel: model, saving: false })
     }
   } catch (error) {
-    notifyError(error, 'Could not change model')
+    notifyError(error, translateNow('onboardingExtras.changeModelFailed'))
     const current = $desktopOnboarding.get().flow
 
     if (current.status === 'confirming_model') {

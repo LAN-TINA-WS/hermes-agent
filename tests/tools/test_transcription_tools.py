@@ -618,12 +618,12 @@ class TestTranscribeMistral:
 class TestGetProviderMistral:
     """Mistral-specific provider selection tests."""
 
-    def test_mistral_explicit_no_sdk_returns_none(self, monkeypatch):
-        """Explicit mistral with key but no SDK returns none."""
+    def test_mistral_explicit_no_sdk_allows_lazy_install(self, monkeypatch):
+        """Explicit mistral with key stays routable so lazy install can run."""
         monkeypatch.setenv("MISTRAL_API_KEY", "test-key")
         with patch("tools.transcription_tools._HAS_MISTRAL", False):
             from tools.transcription_tools import _get_provider
-            assert _get_provider({"provider": "mistral"}) == "none"
+            assert _get_provider({"provider": "mistral"}) == "mistral"
 
     def test_auto_detect_mistral_after_openai(self, monkeypatch):
         """Auto-detect: mistral is tried after openai when both are unavailable."""
@@ -1107,13 +1107,14 @@ class TestCafConversion:
     """Tests for _convert_caf_to_wav and CAF dispatch in transcribe_audio."""
 
     def test_convert_caf_with_ffmpeg(self, tmp_path, monkeypatch):
-        """_convert_caf_to_wav uses ffmpeg when available."""
+        """_convert_caf_to_wav uses ffmpeg and writes to a temp WAV without clobbering siblings."""
         caf_path = tmp_path / "voice.caf"
         caf_path.write_bytes(b"caff\x00" * 20)
-        wav_path = str(tmp_path / "voice.wav")
+        sibling_wav = tmp_path / "voice.wav"
+        sibling_wav.write_bytes(b"ORIGINAL")
 
         def fake_run(cmd, **kwargs):
-            Path(wav_path).write_bytes(b"RIFF\x00\x00\x00\x00")
+            Path(cmd[-1]).write_bytes(b"RIFF\x00\x00\x00\x00")
             return MagicMock(returncode=0)
 
         monkeypatch.setattr(
@@ -1124,8 +1125,15 @@ class TestCafConversion:
 
         from tools.transcription_tools import _convert_caf_to_wav
         result = _convert_caf_to_wav(str(caf_path))
-        assert result == wav_path
-        assert Path(result).exists()
+        try:
+            assert result is not None
+            assert Path(result).suffix == ".wav"
+            assert Path(result) != sibling_wav
+            assert Path(result).exists()
+            assert sibling_wav.read_bytes() == b"ORIGINAL"
+        finally:
+            if result and Path(result).exists():
+                Path(result).unlink()
 
 
     def test_transcribe_caf_not_converted_for_local(self, tmp_path, monkeypatch):

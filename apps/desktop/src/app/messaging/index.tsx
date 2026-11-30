@@ -1,8 +1,10 @@
 import { useStore } from '@nanostores/react'
+import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
 import type * as React from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useContext, useEffect, useMemo, useState } from 'react'
 
 import { PageLoader } from '@/components/page-loader'
+import { usePaneVisible } from '@/components/pane-shell'
 import { StatusDot, type StatusTone } from '@/components/status-dot'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
@@ -30,9 +32,11 @@ import { $changeEventsAvailable, $pairingChangeTick, $platformsChangeTick } from
 import { notify, notifyError } from '@/store/notifications'
 import { runGatewayRestart } from '@/store/system-actions'
 
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
 import { useRouteEnumParam } from '../hooks/use-route-enum-param'
 import { DetailColumn, ListColumn, MasterDetail } from '../master-detail'
+import { PanelEmpty } from '../overlays/panel'
 import { PageSearchShell } from '../page-search-shell'
 import { CREDENTIAL_CONTROL_CLASS } from '../settings/credential-key-ui'
 import { ListRow } from '../settings/primitives'
@@ -49,12 +53,18 @@ type EditMap = Record<string, Record<string, string>>
 const PILL_TONE: Record<StatusTone, string> = {
   good: 'bg-primary/10 text-primary',
   muted: 'bg-muted text-muted-foreground',
-  warn: 'bg-amber-500/10 text-amber-600 dark:text-amber-300',
+  warn: 'bg-(--ui-yellow)/12 text-(--ui-yellow)',
   bad: 'bg-destructive/10 text-destructive'
 }
 
 const stateLabel = (state: null | string | undefined, m: Translations['messaging']) =>
   state ? m.states[state] || state.replace(/_/g, ' ') : m.unknown
+
+const platformDisplayName = (platform: MessagingPlatformInfo, m: Translations['messaging']) =>
+  m.platformNames[platform.id] || platform.name
+
+const platformDisplayDesc = (platform: MessagingPlatformInfo, m: Translations['messaging']) =>
+  m.platformDescriptions[platform.id] || platform.description
 
 function stateTone({ enabled, state }: MessagingPlatformInfo): StatusTone {
   if (!enabled) {
@@ -123,47 +133,100 @@ function fieldCopy(field: MessagingEnvVarInfo, m: Translations['messaging']) {
   }
 }
 
+const MESSAGING_PLATFORMS_KEY = ['messaging-platforms'] as const
+const MESSAGING_PAIRING_KEY = ['messaging-pairing'] as const
+const MESSAGING_STALE_TIME_MS = 60_000
+
+const EMPTY_PAIRING: { approved: PairingUser[]; pending: PairingUser[] } = {
+  approved: [],
+  pending: []
+}
+
 export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, ...props }: MessagingViewProps) {
   const { t } = useI18n()
   const m = t.messaging
+  const contextClient = useContext(QueryClientContext)
+
+  const [fallbackClient] = useState<QueryClient | null>(() =>
+    contextClient ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  )
+
+  const activeQueryClient = useMemo(
+    () => contextClient ?? fallbackClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    [contextClient, fallbackClient]
+  )
+
   // Both save/toggle toasts offer the same one-click restart.
   const restartGatewayAction = { label: t.commandCenter.restartGateway, onClick: () => void runGatewayRestart() }
-  const [platforms, setPlatforms] = useState<MessagingPlatformInfo[] | null>(null)
 
-  const [pairing, setPairing] = useState<{ approved: PairingUser[]; pending: PairingUser[] }>({
-    approved: [],
-    pending: []
-  })
+  const platformsQuery = useQuery(
+    {
+      queryFn: async () => (await getMessagingPlatforms()).platforms,
+      queryKey: MESSAGING_PLATFORMS_KEY,
+      retry: false,
+      staleTime: MESSAGING_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
+
+  const pairingQuery = useQuery(
+    {
+      queryFn: async () => {
+        try {
+          const result = await getPairing()
+
+          return { approved: result.approved ?? [], pending: result.pending ?? [] }
+        } catch {
+          // Older backends without the pairing endpoint should leave last known
+          // rows intact (or empty) rather than blanking a working page.
+          return (
+            activeQueryClient.getQueryData<{ approved: PairingUser[]; pending: PairingUser[] }>(
+              MESSAGING_PAIRING_KEY
+            ) ?? EMPTY_PAIRING
+          )
+        }
+      },
+      queryKey: MESSAGING_PAIRING_KEY,
+      retry: false,
+      staleTime: MESSAGING_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
+
+  const platforms = platformsQuery.data ?? null
+  const pairing = pairingQuery.data ?? EMPTY_PAIRING
+
+  const loadError = platformsQuery.error
+    ? platformsQuery.error instanceof Error
+      ? platformsQuery.error.message
+      : String(platformsQuery.error)
+    : null
+
+  const refreshing = platformsQuery.isFetching
 
   const [approving, setApproving] = useState<null | string>(null)
   const [pendingRevoke, setPendingRevoke] = useState<null | PairingUser>(null)
   const [edits, setEdits] = useState<EditMap>({})
   const [query, setQuery] = useState('')
-  const [refreshing, setRefreshing] = useState(false)
   const [saving, setSaving] = useState<string | null>(null)
   const platformIds = useMemo(() => platforms?.map(p => p.id) ?? [], [platforms])
   const [selectedId, setSelectedId] = useRouteEnumParam('platform', platformIds, platformIds[0] ?? '')
 
   const refreshPlatforms = useCallback(
     async (silent = false) => {
-      if (!silent) {
-        setRefreshing(true)
-      }
-
       try {
-        const result = await getMessagingPlatforms()
-        setPlatforms(result.platforms)
+        await activeQueryClient.fetchQuery({
+          queryFn: async () => (await getMessagingPlatforms()).platforms,
+          queryKey: MESSAGING_PLATFORMS_KEY,
+          staleTime: 0
+        })
       } catch (err) {
         if (!silent) {
           notifyError(err, m.loadFailed)
         }
-      } finally {
-        if (!silent) {
-          setRefreshing(false)
-        }
       }
     },
-    [m]
+    [activeQueryClient, m]
   )
 
   // Pairing has its own signal. platforms.changed tracks connect/disconnect
@@ -174,11 +237,14 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   const refreshPairing = useCallback(async () => {
     try {
       const result = await getPairing()
-      setPairing({ approved: result.approved ?? [], pending: result.pending ?? [] })
+      activeQueryClient.setQueryData(MESSAGING_PAIRING_KEY, {
+        approved: result.approved ?? [],
+        pending: result.pending ?? []
+      })
     } catch {
       // Leave the last known rows in place rather than blanking them.
     }
-  }, [])
+  }, [activeQueryClient])
 
   const refreshAll = useCallback(
     async (silent = false) => {
@@ -189,10 +255,12 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
 
   useRefreshHotkey(() => void refreshAll())
 
-  useEffect(() => {
-    void refreshAll()
-  }, [refreshAll])
+  useOnProfileSwitch(() => {
+    setEdits({})
+    setPendingRevoke(null)
+  })
 
+  const paneVisible = usePaneVisible()
   const changeEventsAvailable = useStore($changeEventsAvailable)
   const platformsChangeTick = useStore($platformsChangeTick)
   const pairingChangeTick = useStore($pairingChangeTick)
@@ -200,27 +268,27 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   // A new pending request (or a grant from another surface) moves the pairing
   // store on disk; the change watcher turns that into pairing.changed.
   useEffect(() => {
-    if (!changeEventsAvailable || pairingChangeTick === 0 || document.hidden) {
+    if (!paneVisible || !changeEventsAvailable || pairingChangeTick === 0 || document.hidden) {
       return
     }
 
     void refreshPairing()
-  }, [changeEventsAvailable, pairingChangeTick, refreshPairing])
+  }, [changeEventsAvailable, pairingChangeTick, paneVisible, refreshPairing])
 
   // Connection status updates without a manual "check" click. platforms.changed
   // (the gateway persisting connect/disconnect/health to gateway_state.json)
   // drives the refresh on event-capable backends — no timer; older backends
   // keep the legacy visible-tab poll.
   useEffect(() => {
-    if (!changeEventsAvailable || platformsChangeTick === 0 || document.hidden) {
+    if (!paneVisible || !changeEventsAvailable || platformsChangeTick === 0 || document.hidden) {
       return
     }
 
     void refreshPlatforms(true)
-  }, [changeEventsAvailable, platformsChangeTick, refreshPlatforms])
+  }, [changeEventsAvailable, paneVisible, platformsChangeTick, refreshPlatforms])
 
   useEffect(() => {
-    if (changeEventsAvailable) {
+    if (!paneVisible || changeEventsAvailable) {
       return
     }
 
@@ -240,7 +308,7 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       cancelled = true
       window.clearInterval(id)
     }
-  }, [changeEventsAvailable, refreshAll])
+  }, [changeEventsAvailable, paneVisible, refreshAll])
 
   const selected = useMemo(() => {
     if (!platforms) {
@@ -265,18 +333,27 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
     }
 
     return platforms.filter(platform =>
-      [platform.id, platform.name, platform.description, platform.state]
+      [
+        platform.id,
+        platform.name,
+        platformDisplayName(platform, m),
+        platform.description,
+        platformDisplayDesc(platform, m),
+        platform.state
+      ]
         .filter(Boolean)
         .some(value => String(value).toLowerCase().includes(q))
     )
-  }, [platforms, query])
+  }, [m, platforms, query])
 
   async function handleToggle(platform: MessagingPlatformInfo, enabled: boolean) {
+    const displayName = platformDisplayName(platform, m)
     setSaving(`enabled:${platform.id}`)
 
     try {
       await updateMessagingPlatform(platform.id, { enabled })
-      setPlatforms(
+      activeQueryClient.setQueryData<MessagingPlatformInfo[]>(
+        MESSAGING_PLATFORMS_KEY,
         current =>
           current?.map(row =>
             row.id === platform.id
@@ -288,14 +365,15 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
               : row
           ) ?? current
       )
+      void activeQueryClient.invalidateQueries({ queryKey: MESSAGING_PLATFORMS_KEY, refetchType: 'none' })
       notify({
         kind: 'success',
-        title: enabled ? m.platformEnabled(platform.name) : m.platformDisabled(platform.name),
+        title: enabled ? m.platformEnabled(displayName) : m.platformDisabled(displayName),
         message: m.restartToApply,
         action: restartGatewayAction
       })
     } catch (err) {
-      notifyError(err, m.failedUpdate(platform.name))
+      notifyError(err, m.failedUpdate(displayName))
     } finally {
       setSaving(null)
     }
@@ -308,26 +386,28 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       return
     }
 
+    const displayName = platformDisplayName(platform, m)
     setSaving(`env:${platform.id}`)
 
     try {
       await updateMessagingPlatform(platform.id, { env })
       setEdits(current => ({ ...current, [platform.id]: {} }))
-      await refreshPlatforms()
+      await activeQueryClient.invalidateQueries({ queryKey: MESSAGING_PLATFORMS_KEY })
       notify({
         kind: 'success',
-        title: m.setupSaved(platform.name),
+        title: m.setupSaved(displayName),
         message: m.restartToReconnect,
         action: restartGatewayAction
       })
     } catch (err) {
-      notifyError(err, m.failedSave(platform.name))
+      notifyError(err, m.failedSave(displayName))
     } finally {
       setSaving(null)
     }
   }
 
   async function handleClear(platform: MessagingPlatformInfo, key: string) {
+    const displayName = platformDisplayName(platform, m)
     setSaving(`clear:${key}`)
 
     try {
@@ -339,8 +419,8 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
           [key]: ''
         }
       }))
-      await refreshPlatforms()
-      notify({ kind: 'success', title: m.keyCleared(key), message: m.setupUpdated(platform.name) })
+      await activeQueryClient.invalidateQueries({ queryKey: MESSAGING_PLATFORMS_KEY })
+      notify({ kind: 'success', title: m.keyCleared(key), message: m.setupUpdated(displayName) })
     } catch (err) {
       notifyError(err, m.failedClear(key))
     } finally {
@@ -359,17 +439,20 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
     const key = pairingKey(user)
     const snapshot = pairing
     setApproving(key)
-    setPairing(current => ({
-      approved: current.approved,
-      pending: current.pending.filter(row => pairingKey(row) !== key)
-    }))
+    activeQueryClient.setQueryData<{ approved: PairingUser[]; pending: PairingUser[] }>(
+      MESSAGING_PAIRING_KEY,
+      current => ({
+        approved: (current ?? snapshot).approved,
+        pending: (current ?? snapshot).pending.filter(row => pairingKey(row) !== key)
+      })
+    )
 
     try {
       await approvePairing(user.platform, user.request_id)
       notify({ kind: 'success', title: m.approvedUser(pairingLabel(user)), message: m.approvedHint })
-      await refreshPairing()
+      await activeQueryClient.invalidateQueries({ queryKey: MESSAGING_PAIRING_KEY })
     } catch (err) {
-      setPairing(snapshot)
+      activeQueryClient.setQueryData(MESSAGING_PAIRING_KEY, snapshot)
       // 429 is the code path's brute-force lockout — a distinct condition the
       // operator can only wait out, so it gets its own message.
       const lockedOut = err instanceof Error && err.message.includes('429')
@@ -384,17 +467,20 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   async function handleRevoke(user: PairingUser) {
     const key = pairingKey(user)
     const snapshot = pairing
-    setPairing(current => ({
-      approved: current.approved.filter(row => pairingKey(row) !== key),
-      pending: current.pending
-    }))
+    activeQueryClient.setQueryData<{ approved: PairingUser[]; pending: PairingUser[] }>(
+      MESSAGING_PAIRING_KEY,
+      current => ({
+        approved: (current ?? snapshot).approved.filter(row => pairingKey(row) !== key),
+        pending: (current ?? snapshot).pending
+      })
+    )
 
     try {
       await revokePairing(user.platform, user.user_id)
       notify({ kind: 'success', title: m.revokedUser(pairingLabel(user)), message: user.platform })
-      await refreshPairing()
+      await activeQueryClient.invalidateQueries({ queryKey: MESSAGING_PAIRING_KEY })
     } catch (err) {
-      setPairing(snapshot)
+      activeQueryClient.setQueryData(MESSAGING_PAIRING_KEY, snapshot)
       throw err
     }
   }
@@ -403,28 +489,49 @@ export function MessagingView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
     <PageSearchShell
       {...props}
       onSearchChange={setQuery}
-      searchHidden={(platforms?.length ?? 0) === 0}
-      searchHints={platforms?.slice(0, 5).map(platform => t.common.tryHint(platform.name.toLowerCase()))}
+      searchHidden={platforms !== null && platforms.length === 0}
+      searchHints={platforms?.slice(0, 5).map(platform => t.common.tryHint(platformDisplayName(platform, m).toLowerCase()))}
       searchPlaceholder={m.search}
       searchValue={query}
     >
       {!platforms ? (
-        <PageLoader label={m.loading} />
+        loadError ? (
+          <div className="flex h-full min-h-0 flex-1">
+            <PanelEmpty
+              action={
+                <Button disabled={refreshing} onClick={() => void refreshAll()} size="sm">
+                  {t.common.retry}
+                </Button>
+              }
+              description={loadError}
+              icon="error"
+              title={m.loadFailed}
+            />
+          </div>
+        ) : (
+          <PageLoader label={m.loading} />
+        )
       ) : (
         <MasterDetail>
           <ListColumn>
-            <ul className="space-y-1">
-              {visiblePlatforms.map(platform => (
-                <li key={platform.id}>
-                  <PlatformRow
-                    active={selected?.id === platform.id}
-                    onSelect={() => setSelectedId(platform.id)}
-                    pendingCount={pendingByPlatform[platform.id]?.length ?? 0}
-                    platform={platform}
-                  />
-                </li>
-              ))}
-            </ul>
+            {visiblePlatforms.length === 0 ? (
+              <p className="px-2 py-6 text-center text-xs text-(--ui-text-tertiary)">
+                {query.trim() ? t.skills.emptyNothingMatches(query.trim()) : t.commandCenter.noResults}
+              </p>
+            ) : (
+              <ul className="space-y-1">
+                {visiblePlatforms.map(platform => (
+                  <li key={platform.id}>
+                    <PlatformRow
+                      active={selected?.id === platform.id}
+                      onSelect={() => setSelectedId(platform.id)}
+                      pendingCount={pendingByPlatform[platform.id]?.length ?? 0}
+                      platform={platform}
+                    />
+                  </li>
+                ))}
+              </ul>
+            )}
           </ListColumn>
 
           <DetailColumn
@@ -494,19 +601,20 @@ function PlatformRow({
   platform: MessagingPlatformInfo
 }) {
   const { t } = useI18n()
+  const displayName = platformDisplayName(platform, t.messaging)
 
   return (
     <button
       className={cn(
-        'row-hover flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left hover:text-foreground',
+        'row-hover flex w-full items-center gap-2 rounded-md pl-3.5 pr-2 py-1.5 text-left hover:text-foreground',
         active ? 'bg-(--ui-row-active-background) text-foreground' : 'text-(--ui-text-secondary)'
       )}
       onClick={onSelect}
       type="button"
     >
-      <PlatformAvatar platformId={platform.id} platformName={platform.name} />
+      <PlatformAvatar platformId={platform.id} platformName={displayName} />
       <span className="flex min-w-0 flex-1 items-center justify-between gap-2">
-        <span className="truncate text-[length:var(--conversation-text-font-size)] font-normal">{platform.name}</span>
+        <span className="truncate text-[length:var(--conversation-text-font-size)] font-normal">{displayName}</span>
         <span className="flex shrink-0 items-center gap-1.5">
           {/* Someone is waiting to be let in — the only way this page tells
               you so before you open the platform. */}
@@ -553,27 +661,31 @@ function PlatformDetail({
 }) {
   const { t } = useI18n()
   const m = t.messaging
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [advancedForPlatform, setAdvancedForPlatform] = useState<string | null>(null)
+  const showAdvanced = advancedForPlatform === platform.id
 
   const requiredFields = platform.env_vars.filter(field => field.required)
   const optionalFields = platform.env_vars.filter(field => !field.required && !fieldCopy(field, m).advanced)
   const advancedFields = platform.env_vars.filter(field => !field.required && fieldCopy(field, m).advanced)
   const hiddenCount = advancedFields.length
 
+  const displayName = platformDisplayName(platform, m)
+  const displayDesc = platformDisplayDesc(platform, m)
+
   return (
     <>
       <header className="flex items-start gap-3">
-        <PlatformAvatar platformId={platform.id} platformName={platform.name} />
+        <PlatformAvatar platformId={platform.id} platformName={displayName} />
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="min-w-0 truncate text-[0.9375rem] font-semibold tracking-tight">{platform.name}</h3>
+            <h3 className="min-w-0 truncate text-[0.9375rem] font-semibold tracking-tight">{displayName}</h3>
             <StatePill tone={stateTone(platform)}>{stateLabel(platform.state, m)}</StatePill>
             {/* Resting states earn no pill — only actionable ones. */}
             {!platform.configured && <SetupPill active={false}>{m.needsSetup}</SetupPill>}
             {!platform.gateway_running && <SetupPill active={false}>{m.gatewayStopped}</SetupPill>}
           </div>
           <p className="mt-1 text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) text-(--ui-text-tertiary)">
-            {platform.description}
+            {displayDesc}
           </p>
           <PlatformHint platform={platform} />
         </div>
@@ -717,7 +829,7 @@ function PlatformDetail({
         <section>
           <button
             className="flex w-full items-center justify-between gap-2 py-0.5 text-left text-[0.7rem] font-semibold uppercase tracking-[0.14em] text-muted-foreground transition-colors hover:text-foreground"
-            onClick={() => setShowAdvanced(value => !value)}
+            onClick={() => setAdvancedForPlatform(current => (current === platform.id ? null : platform.id))}
             type="button"
           >
             <span>{m.advanced(hiddenCount)}</span>
@@ -759,11 +871,12 @@ function PlatformActionBar({
   const { t } = useI18n()
   const m = t.messaging
   const isSavingEnv = saving === `env:${platform.id}`
+  const displayName = platformDisplayName(platform, m)
 
   return (
     <>
       <Switch
-        aria-label={platform.enabled ? m.disableAria(platform.name) : m.enableAria(platform.name)}
+        aria-label={platform.enabled ? m.disableAria(displayName) : m.enableAria(displayName)}
         checked={platform.enabled}
         disabled={saving === `enabled:${platform.id}`}
         onCheckedChange={onToggle}
@@ -819,7 +932,7 @@ const PLATFORM_INTRO: Record<string, string> = {
 }
 
 const introCopy = (platform: MessagingPlatformInfo, m: Translations['messaging']) =>
-  m.platformIntro[platform.id] || PLATFORM_INTRO[platform.id] || platform.description
+  m.platformIntro[platform.id] || PLATFORM_INTRO[platform.id] || platformDisplayDesc(platform, m)
 
 function MessagingField({
   edits,
@@ -854,7 +967,16 @@ function MessagingField({
           {field.url && (
             <Tip label={m.openDocs}>
               <Button asChild className="size-8 shrink-0" variant="ghost">
-                <a href={field.url} rel="noreferrer" target="_blank">
+                <a
+                  aria-label={m.openDocs}
+                  href={field.url}
+                  onClick={event => {
+                    event.preventDefault()
+                    openExternalLink(field.url!)
+                  }}
+                  rel="noreferrer"
+                  target="_blank"
+                >
                   <ExternalLink className="size-3.5" />
                 </a>
               </Button>
@@ -863,6 +985,7 @@ function MessagingField({
           {field.is_set && (
             <Tip label={m.clearField(field.key)}>
               <Button
+                aria-label={m.clearField(field.key)}
                 className="size-8 shrink-0"
                 disabled={saving === `clear:${field.key}`}
                 onClick={() => onClear(field.key)}

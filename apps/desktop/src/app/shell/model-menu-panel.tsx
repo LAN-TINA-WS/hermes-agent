@@ -213,7 +213,7 @@ export function ModelMenuPanel({ gateway, onSelectModel, profile = 'default', re
         void patchReasoning(patch.effort, currentReasoningEffort, row.provider, row.model)
       }
 
-      if (patch.fast !== undefined) {
+      if (patch.fast !== undefined && !row.variantFast) {
         void patchFast(patch.fast, row.provider, row.model)
       }
     }

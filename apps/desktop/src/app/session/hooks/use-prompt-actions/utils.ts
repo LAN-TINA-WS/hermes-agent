@@ -99,6 +99,10 @@ export const SESSION_BUSY_RETRY_TIMEOUT_MS = 6_000
 export const SESSION_BUSY_RETRY_INTERVAL_MS = 150
 
 export function isSessionBusyError(error: unknown): boolean {
+  if (error && typeof error === 'object' && (error as { isSessionBusy?: boolean }).isSessionBusy === true) {
+    return true
+  }
+
   return /session busy/i.test(error instanceof Error ? error.message : String(error))
 }
 
@@ -131,6 +135,18 @@ export async function withSessionBusyRetry<T>(call: () => Promise<T>): Promise<T
 // at once (the "message stacked 5×" bug). Keyed by stored/active session id.
 export const _submitInFlight = new Set<string>()
 
+/** Canonical lock key shared by submit, reload, restore, and edit so concurrent
+ *  sends, queue drains, and destructive rewinds mutually exclude one another. */
+export function canonicalSubmitLockKey(
+  storedSessionId?: null | string,
+  runtimeSessionId?: null | string,
+  fallback?: null | string
+): string {
+  return storedSessionId || runtimeSessionId || fallback || '__pending_new__'
+}
+
+const REMOTE_IMAGE_ATTACH_MAX_BYTES = 25 * 1024 * 1024
+
 export function base64FromDataUrl(dataUrl: string): string {
   const comma = dataUrl.indexOf(',')
 
@@ -143,14 +159,27 @@ export function imageFilenameFromPath(filePath: string): string {
 
 // Remote gateway: the local composer-image file lives on THIS machine's disk,
 // not the gateway's, so read the bytes here and upload them via
-// image.attach_bytes. Returns null when the file can't be read.
+// image.attach_bytes. Uses the attach IPC (256 MiB) and enforces the gateway's
+// 25 MiB image byte limit so 16–25 MiB images are not needlessly blocked by the
+// preview reader cap. Returns null when the file can't be read.
 export async function readImageForRemoteAttach(
   filePath: string
 ): Promise<{ contentBase64: string; filename: string } | null> {
-  const dataUrl = await window.hermesDesktop?.readFileDataUrl(filePath)
+  const dataUrl = await readFileDataUrlForAttach(filePath)
   const contentBase64 = dataUrl ? base64FromDataUrl(dataUrl) : ''
 
-  return contentBase64 ? { contentBase64, filename: imageFilenameFromPath(filePath) } : null
+  if (!contentBase64) {
+    return null
+  }
+
+  const padding = contentBase64.endsWith('==') ? 2 : contentBase64.endsWith('=') ? 1 : 0
+  const decodedBytes = Math.floor((contentBase64.length * 3) / 4) - padding
+
+  if (decodedBytes > REMOTE_IMAGE_ATTACH_MAX_BYTES) {
+    throw new Error(`file is too large (${decodedBytes} bytes; limit ${REMOTE_IMAGE_ATTACH_MAX_BYTES} bytes)`)
+  }
+
+  return { contentBase64, filename: imageFilenameFromPath(filePath) }
 }
 
 // Read a non-image file as a data URL for upload via file.attach. Returns null
@@ -184,9 +213,9 @@ export function friendlyRemoteAttachError(err: unknown, label: string): Error {
   }
 
   const limitBytes = Number(message.match(/limit (\d+) bytes/)?.[1])
-  const cap = Number.isFinite(limitBytes) && limitBytes > 0 ? ` (max ${Math.floor(limitBytes / (1024 * 1024))} MB)` : ''
+  const maxMb = Number.isFinite(limitBytes) && limitBytes > 0 ? Math.floor(limitBytes / (1024 * 1024)) : undefined
 
-  return new Error(`${label} is too large to upload to the remote gateway${cap}.`)
+  return new Error(translateNow('composerExtras.uploadTooLarge', label, maxMb))
 }
 
 export function renderCommandsCatalog(catalog: CommandsCatalogLike, copy: Translations['desktop']): string {
@@ -212,7 +241,7 @@ export function renderCommandsCatalog(catalog: CommandsCatalogLike, copy: Transl
     .filter(Boolean)
     .join('\n')
 
-  return [body || 'No desktop commands available.', tail].filter(Boolean).join('\n\n')
+  return [body || translateNow('slashOutputs.noDesktopCommands'), tail].filter(Boolean).join('\n\n')
 }
 
 export function slashStatusText(command: string, output: string): string {
@@ -267,22 +296,22 @@ export function renderRpcResult(response: unknown, name: string): string {
     const text = typeof r.text === 'string' ? r.text : ''
 
     if (r.status === 'queued') {
-      return text ? `Steered · "${text}" queued for next tool call` : 'Steered next tool call'
+      return text ? translateNow('slashOutputs.steeredQueued', text) : translateNow('slashOutputs.steeredNext')
     }
 
-    return 'Steer rejected — agent declined input'
+    return translateNow('slashOutputs.steerRejected')
   }
 
   // process.stop — { killed: number }
   if ('killed' in r && typeof r.killed === 'number') {
     return r.killed > 0
-      ? `Stopped ${r.killed} background process${r.killed === 1 ? '' : 'es'}.`
-      : 'No background processes to stop.'
+      ? translateNow('slashOutputs.stoppedProcesses', r.killed)
+      : translateNow('slashOutputs.noBackgroundProcesses')
   }
 
   // session.save — { file }
   if (typeof r.file === 'string' && r.file) {
-    return `Saved transcript to ${r.file}`
+    return translateNow('slashOutputs.savedTranscript', r.file)
   }
 
   // session.status — { output }
@@ -298,7 +327,13 @@ export function renderRpcResult(response: unknown, name: string): string {
     const total = Number(r.total ?? 0)
 
     const lines: string[] = [
-      `Usage: ${calls.toLocaleString()} calls · ${input.toLocaleString()} in / ${output.toLocaleString()} out · ${total.toLocaleString()} total`
+      translateNow(
+        'slashOutputs.usageSummary',
+        calls.toLocaleString(),
+        input.toLocaleString(),
+        output.toLocaleString(),
+        total.toLocaleString()
+      )
     ]
 
     if (Array.isArray(r.credits_lines)) {
@@ -315,7 +350,7 @@ export function renderRpcResult(response: unknown, name: string): string {
   // agents.list — { processes: [{ session_id, command, status, uptime }] }
   if (Array.isArray(r.processes)) {
     if (r.processes.length === 0) {
-      return 'No background tasks running.'
+      return translateNow('slashOutputs.noBackgroundTasks')
     }
 
     return r.processes
@@ -325,7 +360,7 @@ export function renderRpcResult(response: unknown, name: string): string {
         }
 
         const proc = p as Record<string, unknown>
-        const status = typeof proc.status === 'string' ? proc.status : 'unknown'
+        const status = typeof proc.status === 'string' ? proc.status : translateNow('slashOutputs.unknownValue')
         const command = typeof proc.command === 'string' ? proc.command : ''
         const sessionId = typeof proc.session_id === 'string' ? proc.session_id : ''
         const uptime = proc.uptime

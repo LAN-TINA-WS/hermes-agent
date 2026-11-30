@@ -1,6 +1,6 @@
 // THE compact-number formatter — every user-facing count/token figure goes
 // through here. 999 → "999", 1000 → "1k", 1230 → "1.2k", 10000 → "10k",
-// 1_500_000 → "1.5M". Do not hand-roll `/ 1000` display math elsewhere.
+// 1_500_000 → "1.5M", 3_484_300_000 → "3.48B". Do not hand-roll `/ 1000` display math elsewhere.
 export function compactNumber(value: null | number | undefined): string {
   const num = Number(value ?? 0)
 
@@ -8,10 +8,17 @@ export function compactNumber(value: null | number | undefined): string {
     return '0'
   }
 
-  const scaled = (v: number, suffix: string) => `${v.toFixed(1).replace(/\.0$/, '')}${suffix}`
+  const scaled = (v: number, suffix: string, decimals = 1) =>
+    `${v.toFixed(decimals).replace(/\.0+$/, '').replace(/(\.\d*[1-9])0+$/, '$1')}${suffix}`
 
   // Thresholds sit just under the unit boundary so rounding can't produce
-  // "1000k" or "1000" — those promote to the next unit instead.
+  // "1000M", "1000k", or "1000" — those promote to the next unit instead.
+  if (num >= 999_950_000) {
+    const billions = num / 1_000_000_000
+
+    return scaled(billions, 'B', billions < 10 ? 2 : 1)
+  }
+
   if (num >= 999_950) {
     return scaled(num / 1_000_000, 'M')
   }

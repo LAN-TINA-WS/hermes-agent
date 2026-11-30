@@ -10,7 +10,7 @@ import { resetBrowseState } from '@/store/composer-input-history'
 import { $gateway } from '@/store/gateway'
 import { notify, notifyError } from '@/store/notifications'
 import { $autoSpeakReplies, $voiceStopPhrase, setAutoSpeakReplies } from '@/store/voice-prefs'
-import { resumeWakeAfterVoice } from '@/store/wake-word'
+import { resumeWakeAfterVoice, stopClientCapture } from '@/store/wake-word'
 
 import type { ComposerTarget } from '../focus'
 import { onComposerVoiceToggleRequest } from '../focus'
@@ -215,6 +215,7 @@ export function useComposerVoice({
   // it guards resumeWakeIfPaused from resuming a detector another surface owns.
   const pauseWakeForVoice = useCallback(() => {
     wakePausedRef.current = true
+    stopClientCapture()
 
     const barrier = (async () => {
       try {

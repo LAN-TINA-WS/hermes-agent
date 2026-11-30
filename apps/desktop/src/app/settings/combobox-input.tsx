@@ -4,6 +4,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { Command, CommandGroup, CommandItem, CommandList } from '@/components/ui/command'
 import { Input } from '@/components/ui/input'
 import { Popover, PopoverAnchor, PopoverContent } from '@/components/ui/popover'
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 /**
@@ -34,6 +35,7 @@ export function ComboboxInput({
   placeholder?: string
   className?: string
 }) {
+  const { t } = useI18n()
   const [open, setOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
@@ -41,9 +43,10 @@ export function ComboboxInput({
   const isExact = options.some(option => option.toLowerCase() === query)
 
   const visible = query && !isExact ? options.filter(option => option.toLowerCase().includes(query)) : options
+  const popoverOpen = open && visible.length > 0
 
   return (
-    <Popover onOpenChange={setOpen} open={open}>
+    <Popover onOpenChange={setOpen} open={popoverOpen}>
       <PopoverAnchor asChild>
         <div className={cn('relative', className)}>
           <Input
@@ -57,7 +60,21 @@ export function ComboboxInput({
             }}
             onFocus={() => setOpen(true)}
             onKeyDown={e => {
-              if (e.key === 'Escape' || e.key === 'Enter' || e.key === 'Tab') {
+              if (e.nativeEvent.isComposing || e.keyCode === 229) {
+                return
+              }
+
+              if (e.key === 'Escape') {
+                if (popoverOpen) {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setOpen(false)
+                }
+
+                return
+              }
+
+              if (e.key === 'Enter' || e.key === 'Tab') {
                 setOpen(false)
               }
             }}
@@ -66,7 +83,7 @@ export function ComboboxInput({
             value={value}
           />
           <button
-            aria-label="Show options"
+            aria-label={t.settings.misc.showOptionsAria}
             className="absolute inset-y-0 right-1.5 flex items-center text-muted-foreground"
             onClick={() => {
               setOpen(current => !current)
@@ -75,7 +92,7 @@ export function ComboboxInput({
             tabIndex={-1}
             type="button"
           >
-            <Codicon name={open ? 'chevron-up' : 'chevron-down'} size="1rem" />
+            <Codicon name={popoverOpen ? 'chevron-up' : 'chevron-down'} size="1rem" />
           </button>
         </div>
       </PopoverAnchor>

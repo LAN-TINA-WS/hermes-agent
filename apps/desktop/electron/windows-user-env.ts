@@ -53,9 +53,15 @@ function expandWindowsEnvRefs(value, env = process.env) {
   })
 }
 
+const SAFE_REG_VALUE_NAME_RE = /^[A-Za-z0-9_.-]+$/
+
 // Read a User-scoped env var from HKCU\Environment. Windows-only: returns null
 // off-Windows (without spawning), on any spawn error, when `reg` exits non-zero
 // (the value doesn't exist), or when the value is empty.
+//
+// Switches the console codepage to UTF-8 (`chcp 65001 >nul`) before invoking
+// `reg query` so non-ASCII/Chinese paths on CP936/OEM Windows systems are not
+// corrupted into replacement characters when decoded as UTF-8.
 function readWindowsUserEnvVar(
   name,
   {
@@ -65,7 +71,7 @@ function readWindowsUserEnvVar(
   }: {
     platform?: NodeJS.Platform
     env?: NodeJS.ProcessEnv
-    exec?: typeof execFileSync | ((file?: string, args?: any) => string)
+    exec?: typeof execFileSync | ((file?: string, args?: any, options?: any) => string)
   } = {}
 ) {
   if (platform !== 'win32' || !name) {
@@ -75,11 +81,21 @@ function readWindowsUserEnvVar(
   let stdout
 
   try {
-    stdout = exec('reg', ['query', 'HKCU\\Environment', '/v', name], {
-      encoding: 'utf8',
-      windowsHide: true,
-      timeout: 5000
-    })
+    if (SAFE_REG_VALUE_NAME_RE.test(String(name))) {
+      const comSpec = env.ComSpec || process.env.ComSpec || 'cmd.exe'
+
+      stdout = exec(comSpec, ['/d', '/s', '/c', `chcp 65001 >nul && reg query HKCU\\Environment /v ${name}`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000
+      })
+    } else {
+      stdout = exec('reg', ['query', 'HKCU\\Environment', '/v', name], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: 5000
+      })
+    }
   } catch {
     // `reg` missing, or value absent (reg exits 1) — caller falls back.
     return null

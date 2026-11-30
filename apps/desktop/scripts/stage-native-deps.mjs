@@ -240,7 +240,18 @@ function validateStagedBinaries(destRoot, targetPlatform) {
 export function stageNodePtyInto(srcRoot, destRoot, { platform = process.platform, arch = process.arch } = {}) {
   const hostMatch = platform === process.platform && arch === process.arch
 
-  rmSync(destRoot, { recursive: true, force: true })
+  try {
+    rmSync(destRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
+  } catch (err) {
+    if (err && (err.code === 'EPERM' || err.code === 'EBUSY')) {
+      throw new Error(
+        `[stage-native-deps] failed to clean ${destRoot} (${err.code}). ` +
+          `A running electron.exe or Hermes.exe process may be locking staged native binaries — close it and retry.`,
+        { cause: err }
+      )
+    }
+    throw err
+  }
   mkdirSync(destRoot, { recursive: true })
 
   // package.json — needed so `require('node-pty')` resolves the package

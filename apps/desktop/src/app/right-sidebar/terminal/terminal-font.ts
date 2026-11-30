@@ -1,6 +1,7 @@
 import { atom } from 'nanostores'
 
-export const DEFAULT_TERMINAL_FONT_FAMILY = "'JetBrains Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, monospace"
+export const DEFAULT_TERMINAL_FONT_FAMILY =
+  "'JetBrains Mono', 'Cascadia Code', 'SF Mono', Menlo, Consolas, 'Sarasa Mono SC', 'Microsoft YaHei UI', 'PingFang SC', monospace"
 
 export const TERMINAL_FONT_SUGGESTIONS = [
   'MesloLGS NF',

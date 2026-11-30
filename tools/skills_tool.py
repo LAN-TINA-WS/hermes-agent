@@ -101,9 +101,16 @@ logger = logging.getLogger(__name__)
 # skip_disabled True/False are cached separately.
 _SKILLS_CACHE: dict = {}          # {(base_key, skills_dir): (signature, timestamp, skills_list)}
 _SKILLS_CACHE_LOCK = threading.Lock()
-_SKILLS_CACHE_TTL_SECONDS = 30.0
+_SKILLS_CACHE_TTL_SECONDS = 120.0
+_SKILLS_CACHE_MAX_ENTRIES = 32
 _SKILLS_CACHE_KEY_DISABLED = "with_disabled"
 _SKILLS_CACHE_KEY_FILTERED = "filtered"
+
+
+def invalidate_skills_cache() -> None:
+    """Clear the in-memory skill discovery cache after skill mutations."""
+    with _SKILLS_CACHE_LOCK:
+        _SKILLS_CACHE.clear()
 
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
@@ -589,13 +596,27 @@ def _parse_frontmatter(content: str) -> Tuple[Dict[str, Any], str]:
     return parse_frontmatter(content)
 
 
-def _get_category_from_path(skill_path: Path) -> Optional[str]:
+def _get_category_from_path(
+    skill_path: Path, *, scan_dir: Optional[Path] = None
+) -> Optional[str]:
     """
     Extract category from skill path based on directory structure.
 
     For paths like: ~/.hermes/skills/mlops/axolotl/SKILL.md -> "mlops"
     Also works for external skill dirs configured via skills.external_dirs.
+    When *scan_dir* is provided (e.g. from ``_find_all_skills``), avoids
+    re-querying ``get_external_skills_dirs()`` on every skill in the loop.
     """
+    if scan_dir is not None:
+        try:
+            rel_path = skill_path.relative_to(scan_dir)
+            parts = rel_path.parts
+            if len(parts) >= 3:
+                return parts[0]
+            return None
+        except ValueError:
+            pass
+
     # Try the active profile skills dir first (respects monkeypatching in tests),
     # then fall back to external dirs from config.
     dirs_to_check = [_skills_dir()]
@@ -783,7 +804,7 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
                 if len(description) > MAX_DESCRIPTION_LENGTH:
                     description = description[:MAX_DESCRIPTION_LENGTH - 3] + "..."
 
-                category = _get_category_from_path(skill_md)
+                category = _get_category_from_path(skill_md, scan_dir=scan_dir)
 
                 seen_names.add(name)
                 skills.append({
@@ -806,6 +827,15 @@ def _find_all_skills(*, skip_disabled: bool = False) -> List[Dict[str, Any]]:
     # re-scans rather than serving the torn result past the TTL). Same
     # shallow-copy contract as the hit path — the caller may mutate.
     with _SKILLS_CACHE_LOCK:
+        if len(_SKILLS_CACHE) >= _SKILLS_CACHE_MAX_ENTRIES:
+            expired = [
+                k for k, v in _SKILLS_CACHE.items()
+                if (now - v[1]) >= _SKILLS_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                _SKILLS_CACHE.pop(k, None)
+            while len(_SKILLS_CACHE) >= _SKILLS_CACHE_MAX_ENTRIES:
+                _SKILLS_CACHE.pop(next(iter(_SKILLS_CACHE)), None)
         _SKILLS_CACHE[cache_key] = (signature, now, skills)
     return [dict(s) for s in skills]
 
@@ -1363,7 +1393,7 @@ def skill_view(
                 # Scan for all readable files
                 for f in skill_dir.rglob("*"):
                     if f.is_file() and f.name != "SKILL.md":
-                        rel = str(f.relative_to(skill_dir))
+                        rel = f.relative_to(skill_dir).as_posix()
                         if rel.startswith("references/"):
                             available_files["references"].append(rel)
                         elif rel.startswith("templates/"):
@@ -1450,7 +1480,7 @@ def skill_view(
             references_dir = skill_dir / "references"
             if references_dir.exists():
                 reference_files = [
-                    str(f.relative_to(skill_dir)) for f in references_dir.glob("*.md")
+                    f.relative_to(skill_dir).as_posix() for f in references_dir.glob("*.md")
                 ]
 
             templates_dir = skill_dir / "templates"
@@ -1466,7 +1496,7 @@ def skill_view(
                 ]:
                     template_files.extend(
                         [
-                            str(f.relative_to(skill_dir))
+                            f.relative_to(skill_dir).as_posix()
                             for f in templates_dir.rglob(ext)
                         ]
                     )
@@ -1476,13 +1506,13 @@ def skill_view(
             if assets_dir.exists():
                 for f in assets_dir.rglob("*"):
                     if f.is_file():
-                        asset_files.append(str(f.relative_to(skill_dir)))
+                        asset_files.append(f.relative_to(skill_dir).as_posix())
 
             scripts_dir = skill_dir / "scripts"
             if scripts_dir.exists():
                 for ext in ["*.py", "*.sh", "*.bash", "*.js", "*.ts", "*.rb"]:
                     script_files.extend(
-                        [str(f.relative_to(skill_dir)) for f in scripts_dir.glob(ext)]
+                        [f.relative_to(skill_dir).as_posix() for f in scripts_dir.glob(ext)]
                     )
 
         # Read tags/related_skills with backward compat:
@@ -1509,10 +1539,10 @@ def skill_view(
             linked_files["scripts"] = script_files
 
         try:
-            rel_path = str(skill_md.relative_to(active_skills_dir))
+            rel_path = skill_md.relative_to(active_skills_dir).as_posix()
         except ValueError:
             # External skill — use path relative to the skill's own parent dir
-            rel_path = str(skill_md.relative_to(skill_md.parent.parent)) if skill_md.parent.parent else skill_md.name
+            rel_path = skill_md.relative_to(skill_md.parent.parent).as_posix() if skill_md.parent.parent else skill_md.name
         skill_name = frontmatter.get(
             "name", skill_md.stem if not skill_dir else skill_dir.name
         )

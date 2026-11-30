@@ -53,20 +53,58 @@ function isPinnedCommit(commit) {
 type ExecGitFn = (args: string[], cwd: string) => string
 type ResolveHeadFn = (activeRoot: string | null | undefined) => string | null
 
+function resolveBootstrapGitBinary(): string {
+  if (!IS_WINDOWS) {
+    return 'git'
+  }
+
+  const localAppData = process.env.LOCALAPPDATA || ''
+  const candidates: string[] = []
+
+  if (localAppData) {
+    candidates.push(path.join(localAppData, 'hermes', 'git', 'cmd', 'git.exe'))
+    candidates.push(path.join(localAppData, 'hermes', 'git', 'bin', 'git.exe'))
+  }
+
+  candidates.push(path.join(process.env['ProgramFiles'] || 'C:\\Program Files', 'Git', 'cmd', 'git.exe'))
+  candidates.push(path.join(process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)', 'Git', 'cmd', 'git.exe'))
+
+  if (localAppData) {
+    candidates.push(path.join(localAppData, 'Programs', 'Git', 'cmd', 'git.exe'))
+  }
+
+  for (const candidate of candidates) {
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        return candidate
+      }
+    } catch {
+      // Candidate not present; try next.
+    }
+  }
+
+  return 'git'
+}
+
 /**
  * Read HEAD from a managed checkout. Used after bootstrap so fallback
  * (all-zero) install stamps still produce a marker that
  * isBootstrapComplete() accepts (pinnedCommit length >= 7).
  */
-function resolveCheckoutHead(activeRoot: string | null | undefined, opts: { execGit?: ExecGitFn } = {}): string | null {
+function resolveCheckoutHead(
+  activeRoot: string | null | undefined,
+  opts: { execGit?: ExecGitFn; gitBin?: string } = {}
+): string | null {
   if (!activeRoot) {
     return null
   }
 
+  const gitBin = opts.gitBin || resolveBootstrapGitBinary()
+
   const run: ExecGitFn =
     opts.execGit ||
     ((args, cwd) =>
-      execFileSync('git', args, {
+      execFileSync(gitBin, args, {
         cwd,
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'ignore'],

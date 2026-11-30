@@ -12,7 +12,7 @@ import { useI18n } from '@/i18n'
 import { displayPath, pathLeaf } from '@/lib/display-path'
 import { Activity, AlertCircle, Clock, Command, FolderOpen, Globe, Hash, Loader2, Terminal } from '@/lib/icons'
 import type { RuntimeReadinessResult } from '@/lib/runtime-readiness'
-import { contextBarLabel, LiveDuration, usageContextLabel } from '@/lib/statusbar'
+import { LiveDuration, usageContextLabel } from '@/lib/statusbar'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { cn } from '@/lib/utils'
 import { resolveVersionStatus } from '@/lib/version-status'
@@ -34,7 +34,12 @@ import {
   sessionMatchesStoredId,
   setCurrentUsage
 } from '@/store/session'
-import { $focusedRuntimeId, $focusedSessionState, $focusedStoredSessionId } from '@/store/session-states'
+import {
+  $focusedRuntimeId,
+  $focusedSessionState,
+  $focusedStoredSessionId,
+  sessionTileDelegate
+} from '@/store/session-states'
 import { $subagentsBySession, activeSubagentCount, failedSubagentCount } from '@/store/subagents'
 import { $gatewayRestarting } from '@/store/system-actions'
 import {
@@ -60,11 +65,11 @@ interface StatusbarItemsOptions {
   extraRightItems: readonly StatusbarItem[]
   gatewayState: string
   inferenceStatus: RuntimeReadinessResult | null
-  openAgents: () => void
   openCommandCenterSection: (section: CommandCenterSection) => void
   freshDraftReady: boolean
   requestGateway: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
   statusSnapshot: StatusResponse | null
+  toggleAgents: () => void
   toggleCommandCenter: () => void
 }
 
@@ -76,10 +81,10 @@ export function useStatusbarItems({
   extraRightItems,
   gatewayState,
   inferenceStatus,
-  openAgents,
   openCommandCenterSection,
   requestGateway,
   statusSnapshot,
+  toggleAgents,
   toggleCommandCenter
 }: StatusbarItemsOptions) {
   const { t } = useI18n()
@@ -215,7 +220,11 @@ export function useStatusbarItems({
   // a second per-session copy of the same fact. Re-derives whenever the cwd or
   // the tree changes; null (no named project) falls back to the cwd leaf below.
   const projectTree = useStore($projectTree)
-  const projectName = useMemo(() => projectNameForCwd(currentCwd), [currentCwd, projectTree])
+
+  const projectName = useMemo(
+    () => (projectTree.length > 0 ? projectNameForCwd(currentCwd) : null),
+    [currentCwd, projectTree]
+  )
 
   const sessionStartedAt = primaryFocused
     ? primarySessionStartedAt
@@ -224,30 +233,71 @@ export function useStatusbarItems({
       : null
 
   const contextUsage = useMemo(() => usageContextLabel(currentUsage), [currentUsage])
-  const contextBar = useMemo(() => contextBarLabel(currentUsage), [currentUsage])
+
+  const contextPercent = currentUsage.context_max
+    ? Math.max(0, Math.min(100, Math.round(currentUsage.context_percent ?? 0)))
+    : null
+
+  const cacheHitPercent =
+    typeof currentUsage.cache_hit_percent === 'number'
+      ? Math.max(0, Math.min(100, Math.round(currentUsage.cache_hit_percent)))
+      : null
+
+  const lastTps = typeof currentUsage.last_tps === 'number' && currentUsage.last_tps > 0 ? currentUsage.last_tps : null
+
   const contextDetail = useMemo(() => {
-    const parts: string[] = []
-
-    if (contextBar) {
-      parts.push(contextBar)
+    if (contextPercent === null && cacheHitPercent === null && lastTps === null) {
+      return undefined
     }
 
-    if (typeof currentUsage.cache_hit_percent === 'number') {
-      parts.push(`cache ${Math.max(0, Math.min(100, Math.round(currentUsage.cache_hit_percent)))}%`)
+    const metaParts: string[] = []
+
+    if (cacheHitPercent !== null) {
+      metaParts.push(t.shellExtras.cacheHitBadge(cacheHitPercent))
     }
 
-    if (typeof currentUsage.last_tps === 'number' && currentUsage.last_tps > 0) {
-      parts.push(`${currentUsage.last_tps.toFixed(1)} tok/s`)
+    if (lastTps !== null) {
+      metaParts.push(`${lastTps.toFixed(1)} tok/s`)
     }
 
-    return parts.length ? parts.join(' · ') : undefined
-  }, [contextBar, currentUsage.cache_hit_percent, currentUsage.last_tps])
+    return (
+      <span className="flex items-center gap-1.5 tabular-nums">
+        {contextPercent !== null && (
+          <>
+            <span
+              aria-hidden="true"
+              className="inline-flex h-1.5 w-12 overflow-hidden rounded-full bg-(--ui-stroke-secondary)/70"
+            >
+              <span
+                className="h-full rounded-full bg-(--theme-primary)/85 transition-[width] duration-200"
+                style={{ width: `${contextPercent}%` }}
+              />
+            </span>
+            <span>{contextPercent}%</span>
+          </>
+        )}
+        {metaParts.length > 0 && (
+          <span>
+            {contextPercent !== null ? '· ' : ''}
+            {metaParts.join(' · ')}
+          </span>
+        )}
+      </span>
+    )
+  }, [cacheHitPercent, contextPercent, lastTps, t.shellExtras])
 
   const publishContextUsage = useCallback(
     (snapshot: Pick<UsageStats, 'context_max' | 'context_percent' | 'context_used'>) => {
-      setCurrentUsage(current => ({ ...current, ...snapshot }))
+      if (primaryFocused) {
+        setCurrentUsage(current => ({ ...current, ...snapshot }))
+      } else if (activeSessionId) {
+        sessionTileDelegate()?.updateSession(activeSessionId, state => ({
+          ...state,
+          usage: { ...(state.usage ?? EMPTY_USAGE), ...snapshot }
+        }))
+      }
     },
-    []
+    [activeSessionId, primaryFocused]
   )
 
   const approvalModeItem = useApprovalModeStatusbarItem(activeGatewayProfile, requestGateway)
@@ -283,7 +333,7 @@ export function useStatusbarItems({
   const gatewayClassName = inferenceReady
     ? undefined
     : gatewayDegraded
-      ? 'text-amber-600 hover:text-amber-600'
+      ? 'text-(--ui-yellow) hover:text-(--ui-yellow)'
       : 'text-destructive hover:text-destructive'
 
   const clientVersionItem = useMemo<StatusbarItem>(() => {
@@ -485,7 +535,7 @@ export function useStatusbarItems({
           ),
         id: 'agents',
         label: copy.agents,
-        onSelect: openAgents,
+        onSelect: toggleAgents,
         title: agentsOpen ? copy.closeAgents : copy.openAgents,
         toggleLabel: copy.agents,
         variant: 'action'
@@ -522,10 +572,10 @@ export function useStatusbarItems({
       gatewayRestarting,
       inferenceReady,
       inferenceStatus?.reason,
-      openAgents,
       projectName,
       subagentsFailed,
       subagentsRunning,
+      toggleAgents,
       toggleCommandCenter
     ]
   )

@@ -1,4 +1,5 @@
 import { FIELD_DESCRIPTIONS, FIELD_LABELS } from '@/app/settings/constants'
+import { defineFieldCopy } from '@/app/settings/field-copy'
 
 import type { Translations } from './types'
 
@@ -108,7 +109,24 @@ export const en: Translations = {
       signInToRemoteGateway: 'Sign in to remote gateway',
       signInWithProvider: provider => `Sign in with ${provider}`,
       identityProvider: 'your identity provider'
-    }
+    },
+    phases: {
+      'backend.resolve': 'Resolving Hermes backend',
+      'backend.remote': 'Connecting to remote Hermes backend',
+      'backend.runtime': 'Resolving Hermes runtime',
+      'backend.spawn': 'Starting Hermes backend',
+      'backend.port': 'Waiting for Hermes backend to launch',
+      'backend.wait': 'Waiting for Hermes backend to become ready',
+      'backend.ready': 'Hermes backend is ready. Finalizing desktop startup',
+      'backend.update-wait': 'An update is finishing — Hermes will start automatically when it completes…',
+      'backend.error': 'Hermes backend encountered an error',
+      'bootstrap.choice': 'Waiting for first-run setup choice',
+      'runtime.external': 'Using existing Hermes runtime',
+      'runtime.ready': 'Hermes runtime is ready',
+      waiting: 'Waiting to start Hermes backend',
+      restarting: 'Restarting desktop connection'
+    },
+    gatewayUnavailable: 'Hermes gateway unavailable'
   },
 
   notifications: {
@@ -352,6 +370,12 @@ export const en: Translations = {
       notifications: 'Notifications',
       plugins: 'Plugins'
     },
+    navGroups: {
+      general: 'General',
+      intelligence: 'Intelligence & Safety',
+      connections: 'Connections & Extensions',
+      system: 'System'
+    },
     plugins: {
       title: 'Desktop plugins',
       blurb: 'Bundled or dropped into the desktop-plugins folder. Disable to unload live.',
@@ -520,7 +544,783 @@ export const en: Translations = {
       }
     },
     fieldLabels: FIELD_LABELS,
-    fieldDescriptions: FIELD_DESCRIPTIONS,
+    fieldDescriptions: {
+      ...FIELD_DESCRIPTIONS,
+      ...defineFieldCopy({
+        memory: {
+          provider: 'Memory provider plugin'
+        },
+        tts: {
+          provider: 'Text-to-speech provider'
+        },
+        stt: {
+          provider: 'Speech-to-text provider',
+          local: {
+            model: 'Local faster-whisper model size'
+          },
+          openai: {
+            model: 'OpenAI transcription model'
+          },
+          groq: {
+            model: 'Groq Whisper model'
+          },
+          elevenlabs: {
+            modelId: 'ElevenLabs Scribe model'
+          }
+        },
+        terminal: {
+          backend: 'Terminal execution backend'
+        },
+        agent: {
+          serviceTier: 'API service tier (OpenAI/Anthropic)'
+        },
+        delegation: {
+          reasoningEffort: 'Reasoning effort for delegated subagents'
+        }
+      })
+    },
+    fieldOptionLabels: {
+      'display.personality': {
+        helpful: 'Helpful',
+        concise: 'Concise',
+        technical: 'Technical',
+        creative: 'Creative',
+        teacher: 'Teacher',
+        kawaii: 'Kawaii',
+        catgirl: 'Catgirl',
+        pirate: 'Pirate',
+        shakespeare: 'Shakespeare',
+        surfer: 'Surfer',
+        noir: 'Noir',
+        uwu: 'UwU',
+        philosopher: 'Philosopher',
+        hype: 'Hype'
+      },
+      'agent.image_input_mode': {
+        auto: 'Auto',
+        native: 'Native',
+        text: 'Text'
+      },
+      'code_execution.mode': {
+        project: 'Project',
+        strict: 'Strict'
+      },
+      'approvals.mode': {
+        manual: 'Manual',
+        smart: 'Smart',
+        off: 'Off'
+      },
+      'context.engine': {
+        compressor: 'Compressor',
+        default: 'Default',
+        custom: 'Custom'
+      },
+      'stt.provider': {
+        local: 'Local',
+        openai: 'OpenAI',
+        groq: 'Groq',
+        xai: 'xAI',
+        elevenlabs: 'ElevenLabs',
+        mistral: 'Mistral',
+        deepinfra: 'DeepInfra'
+      },
+      'tts.provider': {
+        edge: 'Microsoft Edge',
+        openai: 'OpenAI',
+        xai: 'xAI',
+        elevenlabs: 'ElevenLabs',
+        minimax: 'MiniMax',
+        mistral: 'Mistral',
+        gemini: 'Gemini',
+        neutts: 'NeuTTS',
+        kittentts: 'KittenTTS',
+        piper: 'Piper',
+        deepinfra: 'DeepInfra'
+      },
+      'stt.local.model': {
+        tiny: 'Tiny',
+        base: 'Base',
+        small: 'Small',
+        medium: 'Medium',
+        'large-v3': 'Large v3'
+      },
+      'tts.neutts.device': {
+        cpu: 'CPU',
+        cuda: 'CUDA',
+        mps: 'MPS'
+      },
+      'terminal.backend': {
+        local: 'Local',
+        docker: 'Docker',
+        singularity: 'Singularity',
+        modal: 'Modal',
+        daytona: 'Daytona',
+        ssh: 'SSH'
+      },
+      'agent.service_tier': {
+        auto: 'Auto',
+        default: 'Default',
+        flex: 'Flex'
+      },
+      'delegation.reasoning_effort': {
+        minimal: 'Minimal',
+        low: 'Low',
+        medium: 'Medium',
+        high: 'High',
+        xhigh: 'Extra high',
+        max: 'Max',
+        ultra: 'Ultra'
+      },
+      'updates.non_interactive_local_changes': {
+        stash: 'Stash',
+        discard: 'Discard'
+      },
+      'memory.provider': {
+        byterover: 'ByteRover',
+        hindsight: 'Hindsight',
+        holographic: 'Holographic',
+        honcho: 'Honcho',
+        mem0: 'Mem0',
+        openviking: 'OpenViking',
+        retaindb: 'RetainDB',
+        supermemory: 'Supermemory'
+      }
+    },
+    providerDescriptions: {
+      NOUS_: 'Hosted Hermes & Nous-trained models',
+      FIREWORKS_: 'OpenAI-compatible direct model API',
+      OPENROUTER_: 'Aggregator for hundreds of frontier models',
+      ANTHROPIC_: 'Claude API access (Sonnet, Opus, Haiku)',
+      XAI_: 'Grok models (use OAuth for SuperGrok / Premium+)',
+      GOOGLE_: 'Google AI Studio (Gemini 1.5 / 2.0 / 2.5)',
+      DEEPSEEK_: 'Direct DeepSeek API (V3.x, R1)',
+      DASHSCOPE_: 'Alibaba Cloud DashScope — Qwen and multi-vendor models',
+      GLM_: 'Zhipu GLM-4.6 and Z.AI hosted endpoints',
+      KIMI_: 'Moonshot Kimi K2 / coding endpoints',
+      KIMI_CN_: 'Moonshot China endpoint',
+      MINIMAX_: 'MiniMax-M2 and Hailuo international endpoints',
+      MINIMAX_CN_: 'MiniMax mainland China endpoint',
+      HF_: 'Inference Providers — 20+ open models via router.huggingface.co',
+      OPENCODE_ZEN_: 'Pay-as-you-go access to curated coding models',
+      OPENCODE_GO_: '$10/month subscription for open coding models',
+      NVIDIA_: 'build.nvidia.com or your own local NIM endpoint',
+      OLLAMA_: 'Cloud-hosted open models from ollama.com',
+      LM_: 'Local LM Studio server (OpenAI-compatible)',
+      STEPFUN_: 'StepFun Step Plan coding models',
+      XIAOMI_: 'MiMo-V2.5 and Xiaomi proprietary models',
+      ARCEEAI_: 'Arcee-hosted small + medium models',
+      GMI_: 'GMI Cloud GPU + model serving',
+      AZURE_FOUNDRY_: 'Azure AI Foundry custom endpoints (OpenAI / Anthropic-compatible)',
+      AWS_: 'Authenticate via AWS profile + region'
+    },
+    providerGroupNames: {
+      KIMI_CN_: 'Kimi (China)',
+      MINIMAX_CN_: 'MiniMax (China)'
+    },
+    soundNames: {
+      '1': 'Two-note comfort',
+      '2': 'Glass ping',
+      '3': 'Soft marimba',
+      '4': 'Tri-tone message',
+      '5': 'Airy whoosh',
+      '6': 'Discovery cluster',
+      '7': 'Systems online',
+      '8': 'IBM terminal',
+      '9': 'Modem chirp',
+      '10': 'Wind chimes',
+      '11': 'Singing bowl',
+      '12': 'Harp lift',
+      '13': 'Sonar ping',
+      '14': 'Music box'
+    },
+    appearanceExtras: {
+      fromMarketplace: 'From the VS Code Marketplace',
+      chatWidthTitle: 'Chat width',
+      chatWidthDesc: 'Customize the max width of the chat reading column and composer.',
+      chatWidthAria: 'Custom chat width',
+      chatWidthPresets: {
+        '720': 'Compact',
+        '832': 'Standard',
+        '976': 'Wide',
+        '1136': 'Extra',
+        full: 'Full'
+      },
+      fontSizeTitle: 'Font size',
+      fontSizeDesc: 'Synchronously adjust sidebar session, chat prose, and composer font size (default 14px).',
+      fontSizeAria: 'Custom font size',
+      reset: 'Reset',
+      titlebarAlignTitle: 'Topbar title position',
+      titlebarAlignDesc: 'Position the active session & workspace pill in the top bar (or click its quick toggle icon).',
+      titlebarAlignOptions: {
+        left: 'Left',
+        center: 'Center',
+        right: 'Right'
+      },
+      searchThemesPlaceholder: 'Search your themes or the VS Code Marketplace…',
+      noMatchingThemes: query => `No installed themes match "${query}".`,
+      active: 'Active',
+      themeDescriptions: {
+        cyberpunk: 'Neon green on black — matrix terminal',
+        ember: 'Warm crimson and bronze — forge vibes',
+        midnight: 'Deep blue-violet with cool accents',
+        mono: 'Clean grayscale — minimal and focused',
+        nous: 'Glass neutrals with Nous blue accents',
+        slate: 'Cool slate blue — focused developer theme'
+      }
+    },
+    computerUse: {
+      platformNotes: {
+        linux: 'Drives your desktop via the X11/XWayland accessibility stack — no permission prompt.',
+        win32: 'First run may trigger a Windows SmartScreen prompt for the cua-driver UIAccess worker — allow it.'
+      },
+      granted: 'Granted',
+      notGranted: 'Not granted',
+      unknown: 'Unknown',
+      readStatusFailed: 'Could not read Computer Use status',
+      spawnFailed: 'Could not launch the permission helper',
+      requestPermissionsFailed: 'Could not request permissions',
+      approveTitle: 'Approve in System Settings',
+      approveMessage: 'macOS will show a permission dialog attributed to CuaDriver. Approve it, then return here.',
+      checkingStatus: 'Checking Computer Use status…',
+      platformUnsupported: platform => `Computer Use isn't supported on this platform (${platform}).`,
+      installDriverHint: 'Install the cua-driver backend below to drive this machine.',
+      grantPermissionsHint: ' Then grant Accessibility and Screen Recording here.',
+      macIdentityNote:
+        "Grants attach to CuaDriver's own identity (com.trycua.driver), not Hermes — so the dialog is attributed to the process that drives your Mac.",
+      recheck: 'Recheck',
+      accessibilityLabel: 'Accessibility',
+      accessibilityHint: 'Lets cua-driver post clicks, keystrokes, and read the accessibility tree.',
+      screenRecordingLabel: 'Screen Recording',
+      screenRecordingHint: 'Lets cua-driver capture screenshots of app windows.',
+      driverHealth: 'Driver health',
+      ready: 'Ready',
+      notReady: 'Not ready',
+      readyHint: 'Computer Use is ready. Ask the agent to capture an app and click around.',
+      waitingApproval: 'Waiting for approval…',
+      grantPermissions: 'Grant permissions'
+    },
+    uninstall: {
+      dangerZone: 'Danger zone',
+      checkingInstalled: "Checking what's installed…",
+      confirmTitle: 'Confirm uninstall',
+      confirmConsequence: consequence => `This removes ${consequence}. This can't be undone.`,
+      appPathPrefix: 'App: ',
+      uninstalling: 'Uninstalling…',
+      confirmButton: 'Yes, uninstall',
+      cancel: 'Cancel',
+      title: 'Uninstall Hermes',
+      description: 'Choose how much to remove. The app closes to finish the job; reopen the installer any time to come back.',
+      couldNotStart: 'Uninstall could not start.',
+      modes: {
+        gui: {
+          title: 'Uninstall Chat GUI only',
+          description: 'Remove this desktop app. The Hermes agent, your config, and chats all stay.',
+          consequence: 'the desktop Chat GUI (this app and its data)'
+        },
+        lite: {
+          title: 'Uninstall GUI + agent, keep my data',
+          description: 'Remove the app and the Hermes agent, but keep config, chats, and secrets for a future reinstall.',
+          consequence: 'the Chat GUI and the Hermes agent (config, chats, and secrets are kept)'
+        },
+        full: {
+          title: 'Uninstall everything',
+          description: 'Remove the app, the agent, and all user data — config, chats, scheduled jobs, secrets, logs.',
+          consequence: 'EVERYTHING — the Chat GUI, the Hermes agent, and all of your config, chats, secrets, and logs'
+        }
+      }
+    },
+    customEndpoints: {
+      title: 'Custom Endpoints',
+      loadFailed: 'Could not load custom endpoints',
+      saved: 'Custom endpoint saved.',
+      saveFailed: 'Save failed',
+      reachableWithCount: count => `Endpoint is reachable. Found ${count} models.`,
+      reachable: 'Endpoint is reachable.',
+      validationFailedMessage: 'Endpoint validation failed.',
+      validationFailed: 'Validation failed',
+      activationFailed: 'Activation failed',
+      deleteConfirm: name => `Delete ${name}?`,
+      deleteFailed: 'Delete failed',
+      active: 'Active',
+      apiKeySet: 'API key set',
+      use: 'Use',
+      deleteEndpoint: 'Delete endpoint',
+      emptyTitle: 'No custom endpoints',
+      emptyDesc: 'Add an OpenAI-compatible endpoint below.',
+      editTitle: 'Edit Endpoint',
+      addTitle: 'Add Endpoint',
+      nameLabel: 'Name',
+      namePlaceholder: 'Axet Proxy',
+      providerIdLabel: 'Provider ID',
+      providerIdPlaceholder: 'axet-proxy',
+      endpointUrlLabel: 'Endpoint URL',
+      defaultModelLabel: 'Default Model',
+      contextLabel: 'Context',
+      contextPlaceholder: 'Auto',
+      apiKeyLabel: 'API Key',
+      apiKeyKeepPlaceholder: 'Leave blank to keep current key',
+      apiKeyOptionalPlaceholder: 'Optional',
+      useForNewChats: 'Use for new chats',
+      discoverModels: 'Discover models',
+      test: 'Test',
+      save: 'Save',
+      newEndpoint: 'New endpoint'
+    },
+    memoryConfig: {
+      loadFailed: 'Memory provider settings failed to load',
+      loadFailedWithError: err => `Memory provider settings failed to load: ${err}`,
+      saveFieldFailed: label => `Failed to save ${label}`,
+      retry: 'Retry',
+      loading: 'Loading memory provider settings…',
+      providerSettingsTitle: label => `${label} settings`,
+      fieldSet: label => `${label} set`,
+      fieldNotSet: label => `${label} not set`,
+      fullConfig: 'Full config…',
+      otherGroup: 'Other',
+      savedTitle: label => `${label} saved`,
+      savedMessage: 'Memory provider configuration updated.',
+      saveFailed: label => `Failed to save ${label} settings`,
+      fullConfigTitle: label => `${label} — full configuration`,
+      fullConfigDesc: (label, profile) =>
+        `Every ${label} option for the ${profile} profile. Blank fields fall back to the resolved host or built-in default.`,
+      configReference: label => `${label} configuration reference`,
+      cancel: 'Cancel',
+      saveChanges: 'Save changes',
+      startConnectFailed: 'Could not start the connection.',
+      startConnectFailedTitle: 'Failed to start connection',
+      connectTimedOut: 'Timed out — try again.',
+      connectFailed: 'Connection failed.',
+      connectViaOAuth: 'Connect via OAuth',
+      reconnect: 'Reconnect',
+      connect: 'Connect',
+      apiKeySet: 'API key set',
+      oauthSet: 'OAuth set',
+      waitingBrowserConsent: 'Waiting for browser consent…',
+      aboutFieldAria: label => `About ${label}`,
+      secretKeepPlaceholder: 'Leave blank to keep current value',
+      secretSetBadge: 'set',
+      groups: {
+        Connection: 'Connection',
+        Identity: 'Identity',
+        Session: 'Session',
+        'Message writing': 'Message writing',
+        Dialectic: 'Dialectic',
+        Reasoning: 'Reasoning',
+        Recall: 'Recall',
+        Limits: 'Limits',
+        Observation: 'Observation'
+      },
+      fields: {
+        'hindsight.mode': {
+          label: 'Mode',
+          description: 'How Hermes connects to Hindsight.',
+          options: {
+            cloud: { label: 'Cloud', description: 'Hindsight Cloud API (lightweight, just needs an API key)' },
+            local_external: { label: 'Local External', description: 'Connect to an existing Hindsight instance' }
+          }
+        },
+        'hindsight.api_key': {
+          label: 'API key',
+          description: 'Used to authenticate with the Hindsight API.',
+          placeholder: 'Enter Hindsight API key'
+        },
+        'hindsight.api_url': { label: 'API URL' },
+        'hindsight.bank_id': { label: 'Bank ID' },
+        'hindsight.recall_budget': {
+          label: 'Recall budget',
+          options: {
+            low: { label: 'Low' },
+            mid: { label: 'Medium' },
+            high: { label: 'High' }
+          }
+        },
+        'honcho.apiKey': {
+          label: 'API key',
+          description: 'Authenticate with Honcho Cloud. Not needed for a self-hosted base URL.',
+          placeholder: 'Enter Honcho API key'
+        },
+        'honcho.baseUrl': {
+          label: 'Base URL',
+          description: 'Self-hosted Honcho URL. Overrides the environment when set.',
+          placeholder: 'https://… (self-hosted)'
+        },
+        'honcho.environment': {
+          label: 'Environment',
+          description: 'Honcho environment. Ignored when a base URL is set.',
+          options: {
+            production: { label: 'Cloud' },
+            local: { label: 'Local' }
+          }
+        },
+        'honcho.workspace': {
+          label: 'Workspace',
+          description: 'Honcho workspace ID. Defaults to the profile host.'
+        },
+        'honcho.timeout': {
+          label: 'Request timeout',
+          description: 'Request timeout in seconds for Honcho HTTP calls. Blank uses the default.',
+          placeholder: '30'
+        },
+        'honcho.peerName': {
+          label: 'Peer name',
+          description: 'Your stable user peer. Unifies memory across platforms for single-user setups.',
+          placeholder: 'e.g. eri'
+        },
+        'honcho.aiPeer': {
+          label: 'AI peer',
+          description: 'The AI-side peer name. Defaults to the profile host.'
+        },
+        'honcho.pinUserPeer': {
+          label: 'Pin user peer',
+          description:
+            'Pin the user peer to the peer name, ignoring gateway runtime identity. Unifies memory for single-user setups.'
+        },
+        'honcho.runtimePeerPrefix': {
+          label: 'Runtime peer prefix',
+          description: 'Prefix applied to unknown gateway runtime user IDs.',
+          placeholder: 'e.g. telegram_'
+        },
+        'honcho.userPeerAliases': {
+          label: 'User peer aliases',
+          description: 'Map gateway runtime user IDs to stable Honcho peers.',
+          placeholder: '{"telegram_123": "eri"}'
+        },
+        'honcho.sessionStrategy': {
+          label: 'Session strategy',
+          description: 'How conversations map to Honcho sessions.',
+          info: 'Per session: every conversation gets its own Honcho session. Per directory: conversations from the same working directory share one. Per repo: conversations from the same git repo share one. Global: everything shares a single session.',
+          options: {
+            'per-session': { label: 'Per session' },
+            'per-directory': { label: 'Per directory' },
+            'per-repo': { label: 'Per repo' },
+            global: { label: 'Global' }
+          }
+        },
+        'honcho.sessionPeerPrefix': {
+          label: 'Session peer prefix',
+          description: 'Prefix session peer names with the host.'
+        },
+        'honcho.sessions': {
+          label: 'Session overrides',
+          description: 'Explicit session ID overrides keyed by resolver.',
+          placeholder: '{"key": "session-id"}'
+        },
+        'honcho.saveMessages': {
+          label: 'Save messages',
+          description: 'Persist conversation messages to Honcho.'
+        },
+        'honcho.writeFrequency': {
+          label: 'Write frequency',
+          description: 'When to flush messages: async, turn, session, or every N turns.',
+          info: 'async: write in the background as messages arrive. turn: flush after each turn. session: flush when the session ends. A number N flushes every N turns.',
+          placeholder: 'async | turn | session | N'
+        },
+        'honcho.dialecticReasoningLevel': {
+          label: 'Reasoning level',
+          description: 'Reasoning effort for dialectic (peer.chat) calls.',
+          options: {
+            minimal: { label: 'Minimal' },
+            low: { label: 'Low' },
+            medium: { label: 'Medium' },
+            high: { label: 'High' },
+            max: { label: 'Max' }
+          }
+        },
+        'honcho.dialecticDynamic': {
+          label: 'Dynamic reasoning',
+          description: 'Let the model override the reasoning level per call.'
+        },
+        'honcho.dialecticMaxChars': {
+          label: 'Max result chars',
+          description: 'Max chars of dialectic result injected into the system prompt.',
+          placeholder: '1200'
+        },
+        'honcho.dialecticDepth': {
+          label: 'Depth',
+          description: 'Dialectic passes per cycle (1–3).',
+          placeholder: '1'
+        },
+        'honcho.dialecticDepthLevels': {
+          label: 'Per-pass levels',
+          description: 'Reasoning level per pass; array length matches depth.',
+          placeholder: '["low", "medium"]'
+        },
+        'honcho.dialecticMaxInputChars': {
+          label: 'Max input chars',
+          description: 'Max chars of query input sent to peer.chat().',
+          placeholder: '10000'
+        },
+        'honcho.reasoningHeuristic': {
+          label: 'Reasoning heuristic',
+          description: 'Scale the reasoning level up on longer queries.'
+        },
+        'honcho.reasoningLevelCap': {
+          label: 'Reasoning level cap',
+          description: 'Ceiling for the heuristic-selected reasoning level.',
+          options: {
+            minimal: { label: 'Minimal' },
+            low: { label: 'Low' },
+            medium: { label: 'Medium' },
+            high: { label: 'High' },
+            max: { label: 'Max' }
+          }
+        },
+        'honcho.recallMode': {
+          label: 'Recall mode',
+          description: 'How memory retrieval works: hybrid, context-only, or tools-only.',
+          info: 'Hybrid: auto-injected context plus on-demand memory tools. Context only: injection without tools. Tools only: the model queries memory explicitly, nothing is injected.',
+          options: {
+            hybrid: { label: 'Hybrid' },
+            context: { label: 'Context only' },
+            tools: { label: 'Tools only' }
+          }
+        },
+        'honcho.contextTokens': {
+          label: 'Context token cap',
+          description: 'Cap on auto-injected context tokens. Blank leaves it uncapped.',
+          placeholder: '(uncapped)'
+        },
+        'honcho.initOnSessionStart': {
+          label: 'Eager init',
+          description: 'Initialize the session eagerly in tools mode instead of on first tool call.'
+        },
+        'honcho.messageMaxChars': {
+          label: 'Message max chars',
+          description: 'Max chars per message sent to Honcho.',
+          placeholder: '25000'
+        },
+        'honcho.observationMode': {
+          label: 'Observation mode',
+          description: 'Per-peer observation preset. Directional observes all directions; unified shares one view.',
+          options: {
+            directional: { label: 'Directional' },
+            unified: { label: 'Unified' }
+          }
+        }
+      }
+    },
+    billing: {
+      pageTitle: 'Billing',
+      sections: {
+        plan: 'Plan',
+        paymentAndCredits: 'Payment & credits',
+        usage: 'Usage',
+        invoices: 'Invoices'
+      },
+      summary: {
+        balance: 'Balance',
+        plan: 'Plan',
+        autoRefill: 'Auto-refill',
+        enabled: 'Enabled',
+        off: 'Off'
+      },
+      loggedOut: {
+        title: 'Connect your Nous account',
+        description: 'Run /portal in the TUI or open the Nous portal to connect your account.',
+        openPortal: 'Open portal ↗'
+      },
+      noCard: {
+        title: 'No payment method on file',
+        description: 'Buying top-up credits and auto-refill stay disabled until a card is on file. Add one on the portal.',
+        addCard: 'Add card ↗'
+      },
+      plan: {
+        free: 'Free',
+        perMonth: '/mo',
+        creditsPerMonth: credits => `$${credits} credits/mo`,
+        unavailableCaption: 'Subscription details are unavailable; opening the portal is still available.',
+        changesTo: (tier, when) => `Changes to ${tier} on ${when}.`,
+        cancelsOn: when => `Cancels on ${when}.`,
+        renewsOn: when => `Renews ${when}`,
+        noActiveSubscription: 'No active subscription — paid models draw down top-up credits.',
+        changePlan: 'Change plan',
+        viewPlans: 'View plans',
+        adjustPlan: 'Adjust plan ↗',
+        choose: 'Choose ↗',
+        undo: 'Undo',
+        undoing: 'Undoing…'
+      },
+      payment: {
+        addPaymentMethod: 'Add payment method',
+        paymentMethod: 'Payment method',
+        update: 'Update',
+        description: 'Manage the card used for top-ups and subscription renewals.'
+      },
+      buy: {
+        title: 'Buy credits now',
+        description: 'A single charge on your card, added to your balance today.',
+        button: 'Buy',
+        customAmountAria: 'Custom credit amount',
+        processingSettlement: 'Processing… checking settlement',
+        addedRefreshing: amount => `${amount} added. Balance is refreshing.`
+      },
+      autoRefill: {
+        title: 'Refill when low',
+        description: 'Keep your balance topped up when it drops below your threshold.',
+        manage: 'Manage',
+        manageFromPortal: 'Manage auto-refill from the portal.',
+        turnOnFromPortal: 'Turn on auto-refill from the portal',
+        off: 'Off',
+        enabled: 'Enabled',
+        differentCard: 'a different card',
+        reconcile: 'Reconcile ↗',
+        chargesOtherCard: cardLabel => `Auto-refill charges ${cardLabel} — reconcile on the portal`,
+        chargesAutomatically: (reloadTo, threshold) =>
+          `Charges ${reloadTo} automatically when your balance falls below ${threshold}.`,
+        updated: 'Auto-refill updated.',
+        turnedOff: 'Auto-refill turned off.',
+        thresholdLabel: 'Threshold',
+        thresholdAria: 'Auto-refill threshold',
+        reloadToLabel: 'Reload to',
+        reloadToAria: 'Auto-refill reload-to amount',
+        turnOffConfirm: 'Turn off auto-refill?',
+        turnOff: 'Turn off',
+        disable: 'Disable',
+        cancel: 'Cancel',
+        save: 'Save',
+        saving: 'Saving…'
+      },
+      usage: {
+        subscriptionRemainingOver: (zero, monthly, over) => `${zero} of ${monthly} left · ${over} over`,
+        subscriptionRemaining: (remaining, monthly) => `${remaining} of ${monthly} left`,
+        subscriptionCreditsRemaining: 'Subscription credits remaining',
+        resetsOn: when => `Resets ${when}`,
+        subscriptionCredits: 'Subscription credits',
+        doesNotExpire: 'Does not expire',
+        topUpCredits: 'Top-up credits',
+        spentOfLimit: (spent, limit) => `${spent} of ${limit} used`,
+        monthlySpendCapUsed: 'Monthly spend cap used',
+        defaultCeiling: 'Default ceiling',
+        monthlyRemoteSpending: 'Monthly remote spending',
+        monthlySpendCap: 'Monthly spend cap',
+        progressAria: label => `${label} usage`
+      },
+      cardProvenance: {
+        autoRefillCard: 'auto-refill card',
+        customerDefault: 'customer default',
+        subscriptionCard: 'subscription card'
+      },
+      actions: {
+        openPortal: 'Open portal',
+        openPortalExternal: 'Open portal ↗',
+        retry: 'Retry',
+        dismiss: 'Dismiss'
+      },
+      plansView: {
+        backAria: 'Back to billing',
+        title: 'Plans',
+        empty: 'No plans are available to change to right now.',
+        checkingChange: 'Checking this change…',
+        cannotMakeChangeHere: 'That change cannot be made here.',
+        alreadyOnPlan: tier => `You are already on ${tier} — nothing to change.`,
+        changePreview: (tier, effectiveAt) =>
+          `Change to ${tier} — takes effect ${effectiveAt}. No charge now; you keep your current plan until then.`,
+        monthlyCreditsChange: delta => ` Monthly credits change: ${delta}.`,
+        cannotScheduleHere: 'This change cannot be scheduled here.',
+        tryAgain: 'Try again',
+        scheduling: 'Scheduling…',
+        confirmDowngrade: 'Confirm downgrade',
+        cancel: 'Cancel',
+        currentPlan: 'Current plan',
+        scheduled: 'Scheduled',
+        downgrade: 'Downgrade'
+      },
+      poller: {
+        amountAdded: amount => `$${amount} added.`,
+        creditsAdded: 'Credits added.',
+        chargeFailed: 'Charge failed',
+        outcomeUnconfirmedTitle: 'Charge outcome unconfirmed',
+        outcomeUnconfirmedBody: message =>
+          `${message} Your last charge's outcome is unconfirmed — check your balance/history before retrying.`,
+        couldNotCheckTitle: 'Could not check charge',
+        couldNotCheckBody: 'Could not check the charge.',
+        untrackedTitle: 'Charge could not be tracked',
+        untrackedBody: 'The billing service accepted the request but did not return a charge id.',
+        stillProcessingTitle: 'Still processing after 5 minutes',
+        stillProcessingBody: 'Charge may still settle. Check the portal before retrying.',
+        bankVerificationRequired: 'Your bank requires verification (3DS). Complete it on the portal to finish this purchase.',
+        cardExpired: 'Your card has expired. Update it on the portal.',
+        cardDeclined: 'Your card was declined. Try another card on the portal.',
+        didNotGoThrough: reason => `The charge didn't go through (${reason || 'processing_error'}).`
+      },
+      feedback: {
+        openVerificationPage: 'Open verification page',
+        waitingVerificationLink: 'Waiting for verification link…',
+        verifyToContinue: 'Verify to continue'
+      },
+      amounts: {
+        threshold: 'Threshold',
+        reloadTo: 'Reload-to',
+        reloadMustExceedThreshold: 'Reload-to amount must be greater than the threshold.',
+        maxTwoDecimals: label => `${label}: enter a dollar amount with at most 2 decimal places.`,
+        mustExceedZero: label => `${label}: amount must be greater than $0.`,
+        minimumIs: (label, min) => `${label}: minimum is ${min}.`,
+        maximumIs: (label, max) => `${label}: maximum is ${max}.`
+      },
+      stepUp: {
+        notApprovedTitle: 'Verification was not approved',
+        notApprovedBody: 'Verification finished without allowing Remote Spending for this terminal.',
+        completeTitle: 'Verification complete',
+        completeBody: 'Remote Spending is allowed for this terminal.'
+      },
+      errors: {
+        tryAgainInMins: mins => ` (try again in ~${mins} min)`,
+        tooManyChargesTitle: 'Too many charges right now',
+        tooManyChargesBody: suffix => `Too many charges right now${suffix}. This isn't a payment failure.`,
+        stripeTroubleTitle: 'Stripe is having trouble',
+        stripeTroubleBody: suffix => `Stripe is having trouble — try again shortly${suffix}`,
+        cardConfirmationTitle: 'Card confirmation needed',
+        cardConfirmationBody: 'Confirm this card for terminal charges in the portal',
+        remoteSpendingApprovalTitle: 'Remote Spending needs approval',
+        remoteSpendingApprovalBody: 'This needs Remote Spending allowed. Start a top-up to allow it, then retry.',
+        adminStoppedRemote: 'An admin stopped remote spending for this terminal.',
+        youStoppedRemote: 'You stopped remote spending for this terminal.',
+        remoteStoppedTitle: 'Remote spending was stopped',
+        remoteStoppedBody: who => `${who} Reconnect from Settings → Gateway to re-authorize this device.`,
+        sessionLoggedOutTitle: 'Session logged out',
+        sessionLoggedOutBody: 'Your session was logged out. Sign in again from Settings → Gateway.',
+        remoteSpendingOffTitle: 'Remote spending is off',
+        remoteSpendingOffBody:
+          "Remote spending is off for this account — a billing admin can turn it on from the portal's Hermes Agent page.",
+        adminRoleRequiredTitle: 'Admin role required',
+        adminRoleRequiredBody: 'Adding funds needs an org admin/owner. Ask an admin, or manage on the portal.',
+        freshTopUpTitle: 'Start a fresh top-up',
+        freshTopUpBody: 'That charge key was already used for a different amount. Start a fresh top-up.',
+        noSavedCardTitle: 'No saved card',
+        noSavedCardBody:
+          "No saved card for terminal charges yet. Set one up on the portal (one-time credit buys don't save a reusable card).",
+        orgAccessDeniedTitle: 'Org access denied',
+        orgAccessDeniedBody: "This token isn't bound to an org you can manage",
+        spendCapReachedTitle: 'Monthly spend cap reached',
+        spendCapReachedWithHeadroom: remaining => `Monthly spend cap reached — $${remaining} headroom left.`,
+        spendCapReachedBody: 'Monthly spend cap reached.',
+        dailyPlanLimitTitle: 'Daily plan-change limit reached',
+        dailyPlanLimitBody: 'Daily plan-change limit reached — try again tomorrow',
+        endpointUnavailableTitle: 'Billing endpoint unavailable',
+        endpointUnavailableBody:
+          'Billing endpoint returned a non-JSON response (it may not be available on this deployment).',
+        timedOutTitle: 'Billing request timed out',
+        timedOutBody: 'Billing request timed out.',
+        connectionFailedTitle: 'Billing connection failed',
+        connectionFailedBody: 'Billing request failed before reaching the gateway.',
+        requestFailedTitle: 'Billing request failed',
+        requestFailedBody: 'Billing request failed.'
+      }
+    },
+    misc: {
+      pluginsUnavailable: 'Desktop plugins are unavailable',
+      resolvePluginsFolderFailed: 'Could not resolve the plugins folder',
+      openPluginsFolderFailed: 'Could not open the plugins folder',
+      unknownError: 'unknown error',
+      showOptionsAria: 'Show options',
+      searchDefaultPlaceholder: 'Search…',
+      searchEmptyDefault: 'No results found.',
+      unknownValue: 'unknown',
+      unexpectedFlow: flow => `unexpected flow: ${flow}`,
+      signInStatus: status => `Sign-in ${status}`,
+      getUserMediaUnavailable: 'getUserMedia unavailable',
+      spawnFailed: 'spawn failed'
+    },
     about: {
       heading: 'Hermes Desktop',
       version: value => `Version ${value}`,
@@ -582,6 +1382,69 @@ export const en: Translations = {
       active: 'Shortcut is active.',
       takenBy: 'Another app already uses this shortcut — pick a different one.',
       invalidShortcut: 'Not a valid shortcut. Include at least one modifier key.'
+    },
+    voiceStudio: {
+      micSectionTitle: 'Microphone',
+      refreshDevices: 'Refresh devices',
+      browserMicTitle: 'Dictation & voice chat microphone',
+      browserMicDesc:
+        'Used for push-to-talk dictation, hands-free voice chat, and barge-in. Falls back to system default if unplugged.',
+      systemDefaultMic: 'Follow system default',
+      grantMicLabel: 'Unlock names',
+      testMic: 'Test mic',
+      stopTestMic: 'Stop test',
+      micTestFailed: 'Could not open microphone for level test',
+      wakeMicTitle: 'Wake-word microphone (PortAudio)',
+      wakeMicDesc:
+        'Dedicated backend audio device for offline wake-word detection. Prefer a 16 kHz WASAPI / real headset device.',
+      wakeMicAuto: 'System default (PortAudio)',
+      wakeMicRecommended16k: '16 kHz · Recommended',
+      wakeMicDefaultTag: 'Default',
+      wakeMicVirtualWarning: deviceName =>
+        `Currently using "${deviceName}", which looks like a virtual audio device — select your real headset above.`,
+      wakeMicFallbackPlaceholder: 'e.g. Headset (P3 PRO), Windows WASAPI (empty = default)',
+      wakeMicCurrentLabel: label => `Active device: ${label}`,
+      wakeSectionTitle: 'Wake Word',
+      statusListening: 'Listening',
+      statusSilent: 'Silent mic',
+      statusOff: 'Off',
+      statusPending: 'Starting…',
+      applyRestart: 'Apply & restart',
+      restarting: 'Restarting…',
+      enableWakeTitle: 'Enable wake word',
+      enableWakeDesc:
+        'Listen locally offline and start a voice chat hands-free when you speak the wake phrase (requires STT & TTS).',
+      providerTitle: 'Detection engine',
+      providerDesc: 'All engines run locally on-device with zero cloud token cost.',
+      providerOpenWakeWord: 'openWakeWord (local ONNX · default)',
+      providerSherpa: 'Sherpa-ONNX (free · custom EN / ZH phrases)',
+      providerPorcupine: 'Porcupine (Picovoice · requires Access Key)',
+      owwModelTitle: 'Wake model',
+      owwModelDesc:
+        'openWakeWord detects the model’s built-in phrase. Switch engine to Sherpa-ONNX for arbitrary custom Chinese or English phrases.',
+      owwModelCustomOption: 'Custom .onnx model path…',
+      owwCustomPathPlaceholder: 'Absolute path to custom .onnx model',
+      phraseTitle: 'Wake phrase',
+      phraseDescSherpa:
+        'Type any Chinese or English phrase (no training needed), e.g. "hey star cat" or "你好星猫".',
+      phraseDescLabel: 'Display label shown in the tooltip and status.',
+      phrasePlaceholder: 'e.g. hey hermes or 你好星猫',
+      sherpaLangTitle: 'Sherpa language model',
+      sherpaLangDesc:
+        'Auto picks Chinese WenetSpeech (ppinyin) for Chinese phrases and English GigaSpeech for English (~13 MB one-time download).',
+      sherpaLangAuto: 'Auto-detect (ZH / EN)',
+      sherpaLangZh: 'Chinese (WenetSpeech ppinyin)',
+      sherpaLangEn: 'English (GigaSpeech BPE)',
+      porcupineKeywordTitle: 'Porcupine keyword or .ppn path',
+      porcupineKeywordDesc: 'Built-in name (e.g. jarvis) or path to a custom .ppn file. Requires PORCUPINE_ACCESS_KEY.',
+      porcupineModelPathTitle: 'Language model .pv path (optional)',
+      porcupineModelPathDesc: 'Required only for non-English Porcupine .ppn models (e.g. porcupine_params_zh.pv).',
+      sensitivityTitle: 'Strictness threshold',
+      sensitivityDesc: 'Lower triggers more easily; higher is stricter against false activations (default 0.60).',
+      sensitivityLoose: 'More sensitive',
+      sensitivityStrict: 'Stricter',
+      startNewSessionTitle: 'Start new session on wake',
+      startNewSessionDesc: 'Open a fresh chat automatically when triggered by the wake word.'
     },
     credentials: {
       pasteKey: 'Paste key',
@@ -843,6 +1706,31 @@ export const en: Translations = {
         mcp: { label: 'MCP', hint: 'MCP tool routing' },
         title_generation: { label: 'Title gen', hint: 'Session titles' },
         curator: { label: 'Curator', hint: 'Skill-usage review' }
+      },
+      staleAuxWarning: (count, names, providerLabel) =>
+        `${count} auxiliary task${count === 1 ? '' : 's'} (${names}) still run on ${providerLabel}, not your main model.`,
+      otherProviders: 'other providers',
+      pasteKeyPlaceholder: keyEnv => `Paste ${keyEnv}`,
+      activate: 'Activate',
+      activating: 'Activating…',
+      setUpProvider: name => `Set up ${name}`,
+      needsApiKeyHint: name => `${name} needs an API key — set it up to choose a model.`,
+      browserSignInHint: name => `${name} signs in through your browser — Hermes runs the flow for you.`,
+      fallbackProviderName: 'provider',
+      moa: {
+        title: 'Mixture of Agents',
+        description:
+          'Configure named presets that appear as models under the Mixture of Agents provider. The aggregator is the acting model.',
+        presetPlaceholder: 'Preset',
+        enabled: 'Enabled',
+        setDefault: 'Set default',
+        newPresetPlaceholder: 'new preset',
+        addPreset: 'Add preset',
+        defaultLabel: 'Default:',
+        referenceTitle: index => `Reference ${index}`,
+        toggleReferenceAria: (enabled, index) => `${enabled ? 'Disable' : 'Enable'} reference ${index}`,
+        addReferenceModel: 'Add reference model',
+        aggregator: 'Aggregator'
       }
     },
     providers: {
@@ -1042,6 +1930,8 @@ export const en: Translations = {
     archive: 'Archive',
     skillArchivedTitle: 'Skill archived',
     skillArchivedMessage: 'Restorable via hermes curator restore.',
+    showFullDocument: sizeLabel => `Show full document (${sizeLabel})`,
+    collapseDocument: 'Show preview',
     hub: {
       searchPlaceholder: 'Search the skill hub',
       search: 'Search',
@@ -1089,6 +1979,61 @@ export const en: Translations = {
       previewFailed: 'Skill preview failed',
       scanFailed: 'Security scan failed',
       searchFailed: 'Hub search failed'
+    },
+    categories: {
+      general: 'General',
+      apple: 'Apple',
+      'autonomous-ai-agents': 'Autonomous AI Agents',
+      blockchain: 'Blockchain',
+      communication: 'Communication',
+      creative: 'Creative',
+      'data-science': 'Data Science',
+      devops: 'DevOps',
+      diagramming: 'Diagramming',
+      documentation: 'Documentation',
+      dogfood: 'Dogfooding',
+      email: 'Email',
+      finance: 'Finance',
+      gaming: 'Gaming',
+      github: 'GitHub',
+      health: 'Health',
+      'index-cache': 'Index Cache',
+      mcp: 'MCP',
+      media: 'Media',
+      migration: 'Migration',
+      mlops: 'MLOps',
+      'note-taking': 'Note-Taking',
+      payments: 'Payments',
+      productivity: 'Productivity',
+      'red-teaming': 'Red Teaming',
+      research: 'Research',
+      security: 'Security',
+      'smart-home': 'Smart Home',
+      'social-media': 'Social Media',
+      'software-development': 'Software Development',
+      testing: 'Testing',
+      'web-development': 'Web Development',
+      writing: 'Writing',
+      yuanbao: 'Yuanbao'
+    },
+    detailExtras: {
+      toolsCount: count => `${count} ${count === 1 ? 'tool' : 'tools'}`,
+      usedTimes: formatted => `${formatted}×`,
+      enabled: 'Enabled',
+      disabled: 'Disabled',
+      clickToCopyPath: 'Click to copy path',
+      copied: 'Copied',
+      copyPath: 'Copy',
+      instructionsHeading: 'Skill Instructions (SKILL.md)',
+      noInstructions: 'No Markdown instructions found for this skill.',
+      mcpLogTabs: {
+        stdio: 'stdio',
+        agent: 'agent'
+      },
+      mcpApiKey: 'API key',
+      mcpOAuth: 'OAuth',
+      mcpInvalidObject: 'Expected a JSON object',
+      mcpWrapServer: 'Wrap the server in {"mcpServers": {"name": …}} so it has a name'
     }
   },
 
@@ -1118,7 +2063,32 @@ export const en: Translations = {
     importEmpty: 'Paste a map code to load it.',
     importSuccess: nodes => `Loaded a map with ${nodes} ${nodes === 1 ? 'node' : 'nodes'}.`,
     importedBadge: 'imported map',
-    resetToMine: 'Back to my map'
+    resetToMine: 'Back to my map',
+    skill: 'skill',
+    memoryNoun: 'memory',
+    editItem: noun => `Edit ${noun}…`,
+    archiveSkill: 'Archive skill',
+    deleteMemory: 'Delete memory',
+    editDialogTitle: label => `Edit ${label}`,
+    deleteDialogTitle: label => `Delete ${label}?`,
+    deleteMemoryDesc: 'This memory is removed permanently.',
+    deleteConfirm: 'Delete',
+    cancel: 'Cancel',
+    save: 'Save',
+    saving: 'Saving…',
+    invalidMapCode: 'Could not read that map code.',
+    mapCodeNoun: 'map code',
+    legendSkill: 'skill',
+    legendMemory: 'memory',
+    legendCaption: 'core = oldest · outer = newer',
+    unknownDate: 'unknown',
+    badgeProfileMemory: 'profile memory',
+    badgeMemory: 'memory',
+    badgeLearned: 'learned',
+    badgePinned: 'pinned',
+    timelinePauseAria: 'Pause',
+    timelinePlayAria: 'Play timeline',
+    timelineScrubberAria: 'Timeline scrubber'
   },
   agents: {
     close: 'Close agents',
@@ -1292,15 +2262,23 @@ export const en: Translations = {
     days: count => `${count}d`,
     statSessions: 'Sessions',
     statApiCalls: 'API calls',
-    statTokens: 'Tokens in/out',
+    statTokens: 'Prompt / output tokens',
+    statCached: 'Cache hits',
+    cacheHitRate: percent => `${percent}% hit rate`,
+    uncachedInputHint: count => `uncached ${count}`,
     statCost: 'Est. cost',
     actualCost: cost => `actual ${cost}`,
     loadingUsage: 'Loading usage...',
+    refreshingUsage: 'Updating...',
     noUsage: period => `No usage in the last ${period} days.`,
     retry: 'Retry',
     dailyTokens: 'Daily tokens',
     input: 'input',
+    uncachedInput: 'uncached input',
+    cachedTokens: 'cached',
     output: 'output',
+    totalTokensLabel: 'Total',
+    cachedShare: percent => `${percent}% cached`,
     noDailyActivity: 'No daily activity.',
     topModels: 'Top models',
     noModelUsage: 'No model usage yet.',
@@ -1353,6 +2331,18 @@ export const en: Translations = {
       actionFailed: name => `${name} failed to start`,
       running: 'Running...',
       viewLog: 'Action log'
+    },
+    logFiles: {
+      agent: 'Agent',
+      errors: 'Errors',
+      gateway: 'Gateway',
+      desktop: 'Desktop'
+    },
+    logLevels: {
+      ALL: 'all',
+      INFO: 'info',
+      WARNING: 'warning',
+      ERROR: 'error'
     }
   },
 
@@ -1498,12 +2488,357 @@ export const en: Translations = {
         help: 'Set automatically by the toggle below. Leave alone unless you know you need it.'
       },
       WHATSAPP_MODE: { label: 'Bridge mode' },
+      WHATSAPP_DM_POLICY: { label: 'DM policy', help: 'How WhatsApp direct messages are authorized.' },
       WHATSAPP_ALLOWED_USERS: {
         label: 'Allowed WhatsApp users',
         help: 'Recommended. Comma-separated phone numbers or WhatsApp IDs.'
-      }
+      },
+      WHATSAPP_ALLOW_ALL_USERS: {
+        label: 'Allow all WhatsApp users',
+        help: 'Development only. When true, any WhatsApp user can trigger the bot.'
+      },
+      WHATSAPP_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat ID for cron / notification delivery.' },
+      WHATSAPP_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the WhatsApp home channel.' },
+      TELEGRAM_ALLOW_ALL_USERS: {
+        label: 'Allow all Telegram users',
+        help: 'Development only. When true, any Telegram user can trigger the bot.'
+      },
+      TELEGRAM_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat ID for cron / notification delivery.' },
+      TELEGRAM_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the Telegram home channel.' },
+      BLUEBUBBLES_SERVER_URL: {
+        label: 'BlueBubbles server URL',
+        help: 'URL of the BlueBubbles server running on your Mac.',
+        placeholder: 'http://127.0.0.1:1234'
+      },
+      BLUEBUBBLES_PASSWORD: { label: 'Server password', help: 'BlueBubbles server API password.' },
+      BLUEBUBBLES_ALLOWED_USERS: { label: 'Allowed iMessage users', help: 'Comma-separated phone numbers or Apple IDs.' },
+      MATTERMOST_ALLOWED_CHANNELS: {
+        label: 'Allowed channel IDs',
+        help: 'Comma-separated channel whitelist. If set, the bot only responds in these channels.'
+      },
+      MATTERMOST_FREE_RESPONSE_CHANNELS: {
+        label: 'Free-response channel IDs',
+        help: 'Comma-separated channel IDs where @mention is not required.'
+      },
+      MATTERMOST_REPLY_MODE: { label: 'Reply mode', help: 'thread (nested) or off (flat). Default: off.' },
+      MATTERMOST_REQUIRE_MENTION: {
+        label: 'Require @mention in channels',
+        help: 'Default true. Set false for free-response everywhere.'
+      },
+      QQ_APP_ID: { label: 'QQ App ID', help: 'App ID registered on the QQ Open Platform.' },
+      QQ_CLIENT_SECRET: { label: 'QQ Client Secret', help: 'Client Secret from the QQ Open Platform.' },
+      QQ_ALLOWED_USERS: { label: 'Allowed QQ users', help: 'Comma-separated QQ user IDs allowed to talk to the bot.' },
+      SLACK_ALLOW_ALL_USERS: {
+        label: 'Allow all Slack users',
+        help: 'Development only. When true, any Slack user can trigger the bot.'
+      },
+      SLACK_HOME_CHANNEL: {
+        label: 'Home channel ID',
+        help: 'Default channel ID for cron / notification delivery (starts with C).'
+      },
+      SLACK_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the Slack home channel.' },
+      SLACK_THREAD_REQUIRE_MENTION: {
+        label: 'Require @mention in threads',
+        help: 'Require an explicit @mention for Slack thread replies.'
+      },
+      MATRIX_PASSWORD: { label: 'Matrix password', help: 'Matrix account password (alternative to access token).' },
+      MATRIX_ALLOW_ALL_USERS: {
+        label: 'Allow all Matrix users',
+        help: 'Development only. When true, any Matrix user can trigger the bot.'
+      },
+      MATRIX_HOME_CHANNEL: { label: 'Home room ID', help: 'Default room ID for cron / notification delivery.' },
+      MATRIX_HOME_CHANNEL_NAME: { label: 'Home room name', help: 'Display name for the Matrix home room.' },
+      HASS_URL: {
+        label: 'Home Assistant URL',
+        help: 'Home Assistant base URL (e.g. https://homeassistant.local:8123).',
+        placeholder: 'http://homeassistant.local:8123'
+      },
+      HASS_TOKEN: {
+        label: 'Home Assistant access token',
+        help: 'Long-lived access token from Home Assistant (Profile → Security).'
+      },
+      EMAIL_ADDRESS: { label: 'Email address', help: 'Email address to send and receive from.' },
+      EMAIL_PASSWORD: { label: 'Email password', help: 'Email account password or app password.' },
+      EMAIL_IMAP_HOST: { label: 'IMAP host', help: 'IMAP server host (e.g. imap.gmail.com).', placeholder: 'imap.gmail.com' },
+      EMAIL_SMTP_HOST: { label: 'SMTP host', help: 'SMTP server host (e.g. smtp.gmail.com).', placeholder: 'smtp.gmail.com' },
+      EMAIL_SMTP_PORT: { label: 'SMTP port', help: 'SMTP port (default 587).', placeholder: '587' },
+      EMAIL_ALLOWED_USERS: {
+        label: 'Allowed email addresses',
+        help: 'Comma-separated email addresses allowed to talk to the bot.'
+      },
+      EMAIL_HOME_ADDRESS: { label: 'Home address', help: 'Default address for cron / notification delivery.' },
+      TWILIO_ACCOUNT_SID: { label: 'Twilio Account SID', help: 'Twilio Account SID from the Twilio console.' },
+      TWILIO_AUTH_TOKEN: { label: 'Twilio Auth Token', help: 'Twilio Auth Token from the Twilio console.' },
+      TWILIO_PHONE_NUMBER: { label: 'Twilio phone number', help: 'SMS-capable Twilio phone number (E.164 format).' },
+      SMS_ALLOWED_USERS: { label: 'Allowed phone numbers', help: 'Comma-separated phone numbers allowed to talk to the bot.' },
+      SMS_HOME_CHANNEL: { label: 'Home number', help: 'Default phone number for cron / notification delivery.' },
+      DINGTALK_CLIENT_ID: { label: 'DingTalk Client ID (App key)', help: 'DingTalk app key (Client ID).' },
+      DINGTALK_CLIENT_SECRET: { label: 'DingTalk Client Secret', help: 'DingTalk app secret (Client Secret).' },
+      DINGTALK_WEBHOOK_URL: {
+        label: 'DingTalk robot webhook URL',
+        help: 'Optional static robot webhook URL for cross-platform / cron delivery.'
+      },
+      DINGTALK_ALLOWED_USERS: {
+        label: 'Allowed DingTalk users',
+        help: 'Comma-separated staff/sender IDs allowed to talk to the bot (* = any).'
+      },
+      DINGTALK_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default conversation ID for cron / notification delivery.' },
+      DINGTALK_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the DingTalk home channel.' },
+      FEISHU_APP_ID: { label: 'Feishu App ID', help: 'Feishu / Lark app ID.' },
+      FEISHU_APP_SECRET: { label: 'Feishu App Secret', help: 'Feishu / Lark app secret.' },
+      FEISHU_ENCRYPT_KEY: { label: 'Encrypt key', help: 'Feishu / Lark event encryption key.' },
+      FEISHU_VERIFICATION_TOKEN: { label: 'Verification token', help: 'Feishu / Lark event verification token.' },
+      FEISHU_DOMAIN: { label: 'Domain (feishu / lark)', help: "'feishu' (China) or 'lark' (International).", placeholder: 'feishu' },
+      FEISHU_ALLOWED_USERS: { label: 'Allowed Feishu users', help: 'Comma-separated Feishu user IDs allowed to talk to the bot.' },
+      FEISHU_ALLOW_ALL_USERS: {
+        label: 'Allow all Feishu users',
+        help: 'Development only. When true, any Feishu user can trigger the bot.'
+      },
+      FEISHU_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat ID for cron / notification delivery.' },
+      FEISHU_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the Feishu home channel.' },
+      WECOM_BOT_ID: { label: 'WeCom Bot ID', help: 'WeCom group bot key or Smart Robot bot ID.' },
+      WECOM_SECRET: { label: 'WeCom Secret', help: 'WeCom bot secret.' },
+      WECOM_WEBSOCKET_URL: { label: 'WeCom WebSocket URL', help: 'WeCom Smart Robot WebSocket URL.' },
+      WECOM_ALLOWED_USERS: { label: 'Allowed WeCom users', help: 'Comma-separated WeCom user IDs allowed to talk to the bot.' },
+      WECOM_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat ID for cron / notification delivery.' },
+      WECOM_CALLBACK_CORP_ID: { label: 'WeCom Corp ID', help: 'WeCom self-built app corp ID.' },
+      WECOM_CALLBACK_CORP_SECRET: { label: 'WeCom Corp Secret', help: 'WeCom self-built app corp secret.' },
+      WECOM_CALLBACK_AGENT_ID: { label: 'WeCom Agent ID', help: 'WeCom self-built app agent ID.' },
+      WECOM_CALLBACK_TOKEN: { label: 'WeCom Token', help: 'WeCom callback verification token.' },
+      WECOM_CALLBACK_ENCODING_AES_KEY: { label: 'WeCom AES Key', help: 'WeCom callback EncodingAESKey for message crypto.' },
+      WEIXIN_ACCOUNT_ID: {
+        label: 'iLink Bot account ID',
+        help: 'Obtained through QR login in `hermes gateway setup`.'
+      },
+      WEIXIN_TOKEN: { label: 'iLink Bot token', help: 'Obtained through QR login in `hermes gateway setup`.' },
+      WEIXIN_BASE_URL: {
+        label: 'iLink API base URL',
+        help: 'API base URL saved by QR login (default: https://ilinkai.weixin.qq.com).',
+        placeholder: 'https://ilinkai.weixin.qq.com'
+      },
+      API_SERVER_ENABLED: { label: 'Enable API server', help: 'Expose Hermes as an OpenAI-compatible HTTP API.' },
+      API_SERVER_KEY: { label: 'API auth key', help: 'Bearer key required to call the local API server.' },
+      API_SERVER_HOST: { label: 'Bind host', help: 'Host interface for the API server (default 127.0.0.1).', placeholder: '127.0.0.1' },
+      API_SERVER_PORT: { label: 'Listen port', help: 'Port for the API server.' },
+      API_SERVER_MODEL_NAME: { label: 'Advertised model name', help: 'Model identifier exposed by the OpenAI-compatible API.' },
+      WEBHOOK_ENABLED: { label: 'Enable webhook receiver', help: 'Start the HTTP webhook receiver.' },
+      WEBHOOK_PORT: { label: 'Webhook port', help: 'Port for incoming webhook requests.' },
+      WEBHOOK_SECRET: { label: 'Webhook secret', help: 'Secret used to verify incoming webhook signatures.' },
+      GOOGLE_CHAT_SERVICE_ACCOUNT_JSON: {
+        label: 'Service account JSON path',
+        help: 'Path to Service Account JSON key (or inline JSON). Leave empty for ADC on Cloud Run / GCE.'
+      },
+      GOOGLE_CHAT_HTTP_EVENTS_URL: { label: 'HTTP events callback URL', help: 'Authenticated HTTP endpoint for Chat message events.' },
+      GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE: {
+        label: 'HTTP events token audience',
+        help: 'Expected audience for Google-signed HTTP event bearer tokens.'
+      },
+      GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL: {
+        label: 'HTTP events service account email',
+        help: 'Expected Google service account email for HTTP event bearer tokens.'
+      },
+      GOOGLE_CHAT_PROJECT_ID: { label: 'GCP project ID', help: 'GCP project ID for optional Pub/Sub inbound mode.' },
+      GOOGLE_CHAT_SUBSCRIPTION_NAME: { label: 'Pub/Sub subscription name', help: 'Optional Pub/Sub subscription path for pull-mode inbound events.' },
+      GOOGLE_CHAT_ALLOWED_USERS: { label: 'Allowed user emails', help: 'Comma-separated user emails allowed to interact with the bot.' },
+      GOOGLE_CHAT_HOME_CHANNEL: { label: 'Home space ID', help: 'Default space for cron / notification delivery (e.g. spaces/AAAA...).' },
+      TEAMS_CLIENT_ID: { label: 'Teams / Azure AD client ID', help: 'Azure AD Bot Framework application client ID.' },
+      TEAMS_CLIENT_SECRET: { label: 'Teams / Azure AD client secret', help: 'Azure AD application client secret.' },
+      TEAMS_TENANT_ID: { label: 'Teams / Azure AD tenant ID', help: 'Azure AD tenant ID hosting the bot application.' },
+      TEAMS_HOST: { label: 'Webhook host', help: 'Webhook bind host (default: all interfaces).' },
+      TEAMS_PORT: { label: 'Webhook port', help: 'Webhook listen port (default: 3978).', placeholder: '3978' },
+      TEAMS_ALLOWED_USERS: { label: 'Allowed Teams users', help: 'Comma-separated Teams user IDs / UPNs allowed to talk to the bot.' },
+      TEAMS_ALLOW_ALL_USERS: {
+        label: 'Allow all Teams users',
+        help: 'Development only. When true, any Teams user can trigger the bot.'
+      },
+      TEAMS_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat/channel ID for cron / notification delivery.' },
+      TEAMS_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the Teams home channel.' },
+      IRC_SERVER: { label: 'IRC server', help: 'IRC server hostname (e.g. irc.libera.chat).', placeholder: 'irc.libera.chat' },
+      IRC_CHANNEL: { label: 'IRC channel', help: 'Channel to join (e.g. #hermes — comma-separate for multiple).', placeholder: '#hermes' },
+      IRC_NICKNAME: { label: 'Bot nickname', help: 'Bot nickname on IRC (default: hermes-bot).', placeholder: 'hermes-bot' },
+      IRC_PORT: { label: 'IRC port', help: 'Server port (default: 6697 with TLS, 6667 without).', placeholder: '6697' },
+      IRC_USE_TLS: { label: 'Use TLS', help: 'Enable TLS for the IRC connection (default: true on port 6697).' },
+      IRC_SERVER_PASSWORD: { label: 'Server password (optional)', help: 'Server password for the IRC PASS command.' },
+      IRC_NICKSERV_PASSWORD: { label: 'NickServ password (optional)', help: 'NickServ password for automatic IDENTIFY on connect.' },
+      IRC_ALLOWED_USERS: { label: 'Allowed IRC nicks', help: 'Comma-separated IRC nicks allowed to talk to the bot.' },
+      IRC_ALLOW_ALL_USERS: { label: 'Allow all channel users', help: 'Development only. Allow anyone in the channel to talk to the bot.' },
+      IRC_HOME_CHANNEL: { label: 'Home channel', help: 'Channel for cron / notification delivery (defaults to IRC_CHANNEL).' },
+      LINE_CHANNEL_ACCESS_TOKEN: { label: 'LINE channel access token', help: 'Long-lived channel access token from LINE Developers Console.' },
+      LINE_CHANNEL_SECRET: { label: 'LINE channel secret', help: 'Channel secret used for HMAC-SHA256 webhook signature verification.' },
+      LINE_HOST: { label: 'Webhook host', help: 'Webhook bind host.' },
+      LINE_PORT: { label: 'Webhook port', help: 'Webhook listen port (default: 8646).', placeholder: '8646' },
+      LINE_PUBLIC_URL: { label: 'Public HTTPS base URL', help: 'Public HTTPS URL for serving media to LINE.' },
+      LINE_ALLOWED_USERS: { label: 'Allowed LINE user IDs', help: 'Comma-separated user IDs allowed to DM the bot (U-prefixed).' },
+      LINE_ALLOWED_GROUPS: { label: 'Allowed LINE group IDs', help: 'Comma-separated group IDs (C-prefixed).' },
+      LINE_ALLOWED_ROOMS: { label: 'Allowed LINE room IDs', help: 'Comma-separated room IDs (R-prefixed).' },
+      LINE_ALLOW_ALL_USERS: { label: 'Allow all LINE users', help: 'Development only — disables allowlist.' },
+      LINE_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default user/group/room ID for cron / notification delivery.' },
+      LINE_SLOW_RESPONSE_THRESHOLD: {
+        label: 'Slow response threshold (seconds)',
+        help: 'Seconds before the slow-LLM postback button fires (default: 45).'
+      },
+      NTFY_SERVER_URL: { label: 'ntfy server URL', help: 'ntfy server URL (default: https://ntfy.sh).', placeholder: 'https://ntfy.sh' },
+      NTFY_TOPIC: { label: 'Subscribe topic', help: 'Topic name to subscribe to (e.g. hermes-in).' },
+      NTFY_PUBLISH_TOPIC: { label: 'Publish topic (optional)', help: 'Topic to publish replies to (defaults to NTFY_TOPIC).' },
+      NTFY_TOKEN: { label: 'Auth token (optional)', help: "Bearer token or 'user:pass' for Basic auth." },
+      NTFY_ALLOWED_USERS: { label: 'Allowed topics', help: 'Comma-separated topic names allowed.' },
+      NTFY_ALLOW_ALL_USERS: { label: 'Allow all topics', help: 'Development only — disables allowlist.' },
+      NTFY_HOME_CHANNEL: { label: 'Home topic', help: 'Default topic for cron / notification delivery.' },
+      NTFY_HOME_CHANNEL_NAME: { label: 'Home topic name', help: 'Human label for the home channel.' },
+      NTFY_MARKDOWN: { label: 'Enable markdown', help: 'Send replies with X-Markdown: true header.' },
+      PHOTON_PROJECT_ID: { label: 'Photon Spectrum project ID', help: 'Spectrum project ID set by `hermes photon setup`.' },
+      PHOTON_PROJECT_SECRET: { label: 'Photon project secret', help: 'Project secret paired with the Spectrum project ID.' },
+      PHOTON_ALLOWED_USERS: { label: 'Allowed phone numbers', help: 'Comma-separated E.164 phone numbers allowed to talk to the bot.' },
+      PHOTON_ALLOW_ALL_USERS: { label: 'Allow all senders', help: 'Development only — disables allowlist.' },
+      PHOTON_HOME_CHANNEL: { label: 'Home Photon target', help: 'Spectrum space ID, DM GUID, or E.164 phone number.' },
+      PHOTON_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Human label for the home channel.' },
+      RAFT_PROFILE: { label: 'Raft agent profile', help: 'Raft agent profile slug — auto-enables the adapter when set.' },
+      SIMPLEX_WS_URL: {
+        label: 'SimpleX daemon WebSocket URL',
+        help: 'WebSocket URL of the simplex-chat daemon (e.g. ws://127.0.0.1:5225).',
+        placeholder: 'ws://127.0.0.1:5225'
+      },
+      SIMPLEX_ALLOWED_USERS: { label: 'Allowed contact IDs', help: 'Comma-separated SimpleX contact IDs allowed to talk to the bot.' },
+      SIMPLEX_ALLOW_ALL_USERS: { label: 'Allow all contacts', help: 'Development only — disables allowlist.' },
+      SIMPLEX_AUTO_ACCEPT: { label: 'Auto-accept contacts', help: 'Auto-accept incoming contact requests (default: true).' },
+      SIMPLEX_GROUP_ALLOWED: { label: 'Allowed group IDs', help: "Comma-separated group IDs (or '*' for any)." },
+      SIMPLEX_HOME_CHANNEL: { label: 'Home contact / group ID', help: 'Default contact/group ID for cron / notification delivery.' },
+      SIMPLEX_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Human label for the home channel.' },
+      A2A_PEER_TOKENS: { label: 'A2A per-peer tokens', help: "Comma-separated per-peer bearer tokens ('alice:tok1,bob:tok2')." },
+      A2A_BEARER_TOKEN: { label: 'A2A shared bearer token', help: 'Shared bearer token for inbound A2A calls (empty = localhost only).' },
+      A2A_HOST: { label: 'A2A bind host', help: 'Inbound bind host (default 127.0.0.1).' },
+      A2A_PORT: { label: 'A2A port', help: 'Inbound A2A server port (default 9900).', placeholder: '9900' },
+      A2A_AGENT_NAME: { label: 'A2A agent name', help: "Name advertised on this agent's Agent Card." },
+      A2A_ALLOW_ALL_USERS: { label: 'Allow all A2A peers', help: 'Development only. Allow any authenticated A2A peer.' },
+      A2A_HOME_CHANNEL: { label: 'A2A home channel', help: 'Task/context ID used as the cron delivery target.' },
+      BUZZ_RELAY_URL: { label: 'Buzz relay URL', help: 'Base URL of the Buzz community relay.' },
+      BUZZ_PRIVATE_KEY: { label: 'Nostr private key', help: "Nostr private key (nsec or hex) for the agent's Buzz identity." },
+      BUZZ_ALLOWED_USERS: { label: 'Allowed Buzz users', help: 'Comma-separated npubs or hex pubkeys.' },
+      BUZZ_ALLOW_ALL_USERS: { label: 'Allow all community members', help: 'Allow any community member to talk to the agent.' },
+      BUZZ_HOME_CHANNEL: { label: 'Home channel UUID', help: 'Channel UUID for cron / notification delivery.' }
     },
-    platformIntro: {}
+    platformIntro: {
+      telegram:
+        'In Telegram, talk to @BotFather, run /newbot, and copy the token it gives you. Then grab your numeric user ID from @userinfobot.',
+      discord:
+        'Open the Discord Developer Portal, create an application, add a Bot, then copy its token. Invite the bot to your server with the right scopes.',
+      slack:
+        'Create a Slack app, enable Socket Mode, install it to your workspace, then copy the bot token and app-level token.',
+      mattermost:
+        'On your Mattermost server, create a bot account or personal access token, then paste the server URL and token here.',
+      matrix: 'Sign in to your homeserver with the bot account, then copy the access token, user ID, and homeserver URL.',
+      signal:
+        'Run a signal-cli REST bridge somewhere reachable, then point Hermes at the URL and the registered phone number.',
+      whatsapp: 'Start the WhatsApp bridge that ships with Hermes, scan the QR code on first run, then enable the platform.',
+      bluebubbles:
+        'Run BlueBubbles Server on a Mac with iMessage, expose its API, then point Hermes at the URL with the server password.',
+      homeassistant:
+        'In Home Assistant, open your profile and create a long-lived access token. Paste it here along with your HA URL.',
+      email:
+        'Use a dedicated mailbox. For Gmail/Workspace, create an app password and use imap.gmail.com / smtp.gmail.com.',
+      sms: 'Get your Twilio Account SID and Auth Token from the Twilio console, plus a phone number that can send SMS.',
+      dingtalk:
+        'Create a DingTalk app in the developer console, then copy the Client ID (App key) and Client Secret here.',
+      feishu:
+        'Create a Feishu / Lark app, configure the bot capability, and copy the App ID, App secret, and event encryption keys.',
+      wecom:
+        'Add a group robot in WeCom and copy its webhook key as WECOM_BOT_ID. Send-only — use the WeCom (app) option for two-way.',
+      wecom_callback:
+        'Set up a WeCom self-built app, expose its callback URL, and provide the corp ID, secret, agent ID, and AES key.',
+      weixin:
+        "Run `hermes gateway setup`, select Weixin, then scan and confirm the QR code with a personal WeChat account. Hermes connects through Tencent's iLink Bot API and saves the credentials.",
+      qqbot: 'Register an app on the QQ Open Platform (q.qq.com) and copy the App ID and Client Secret.',
+      api_server:
+        'Expose Hermes as an OpenAI-compatible API. Set an auth key, then point Open WebUI / LobeChat / etc. at the host:port.',
+      webhook:
+        'Run an HTTP server that other tools (GitHub, GitLab, custom apps) can POST to. Use the secret to verify signatures.',
+      google_chat:
+        'Configure a Google Service Account key and HTTP callback or Cloud Pub/Sub subscription to connect Google Chat spaces to Hermes.',
+      teams:
+        'Register a Bot Framework app in Azure Portal, provide the client ID, secret, and tenant ID, and configure the webhook port.',
+      irc: 'Provide the IRC server, channel, and bot nickname. Hermes connects directly over standard asyncio IRC.',
+      line: 'Create a Messaging API channel in LINE Developers Console, copy the channel access token and secret, and point the webhook here.',
+      ntfy: 'Provide your ntfy server URL and subscribe topic (ntfy.sh or self-hosted) to chat over push topics.',
+      photon: 'Run `hermes photon setup` to obtain your Spectrum project ID and secret for managed iMessage access.',
+      raft: 'Enter your Raft agent profile slug to connect Hermes to your Raft workspace.',
+      simplex: 'Run a local simplex-chat WebSocket daemon and point Hermes at its WebSocket URL.',
+      yuanbao: 'Complete Tencent Yuanbao authorization setup, then enable the platform below.',
+      msgraph_webhook: 'Configure Microsoft Graph change notification webhooks for Teams meetings, Outlook, and more.',
+      whatsapp_cloud: "Connect via Meta's hosted WhatsApp Cloud API without running a local bridge.",
+      relay: 'Configure the experimental Hermes Relay connector.',
+      a2a: 'Configure A2A peer tokens or local bind settings to connect Hermes with other A2A-compliant agents.',
+      buzz: 'Provide your Buzz community relay URL and Nostr private key to bridge channels and DMs via the buzz CLI.'
+    },
+    platformDescriptions: {
+      telegram: 'Run Hermes from Telegram DMs, groups, and topics.',
+      discord: 'Connect Hermes to Discord DMs, channels, and threads.',
+      slack: 'Use Hermes from Slack via Socket Mode. Add allowed Slack member IDs so connected bots can respond.',
+      mattermost: 'Connect Hermes to Mattermost channels and direct messages.',
+      matrix: 'Use Hermes in Matrix rooms and direct messages.',
+      signal: 'Connect through a signal-cli REST bridge.',
+      whatsapp: 'Use Hermes through the bundled WhatsApp bridge with QR-based auth.',
+      bluebubbles: 'Use Hermes through iMessage via a BlueBubbles server.',
+      homeassistant: 'Control your smart home from Hermes via Home Assistant.',
+      email: 'Talk to Hermes through an IMAP/SMTP mailbox.',
+      sms: 'Send and receive text messages via Twilio.',
+      dingtalk: 'Connect Hermes to DingTalk groups and chats.',
+      feishu: 'Use Hermes inside Feishu / Lark.',
+      google_chat: 'Connect Hermes to Google Chat via HTTP callbacks or Cloud Pub/Sub.',
+      wecom: 'Send-only WeCom group bot via webhook.',
+      wecom_callback: 'Two-way WeCom integration via callback app.',
+      weixin: "Connect a personal WeChat account through Tencent's iLink Bot API.",
+      qqbot: 'Connect Hermes to a QQ Bot from the QQ Open Platform.',
+      teams: 'Connect Hermes to Microsoft Teams chats via the Bot Framework.',
+      irc: 'Relay messages between an IRC channel (or DMs) and Hermes.',
+      line: 'Use Hermes from LINE via the LINE Messaging API webhook.',
+      ntfy: 'Chat with Hermes over ntfy push topics (ntfy.sh or self-hosted).',
+      photon: "Use Hermes through iMessage via Photon's managed Spectrum platform.",
+      raft: 'Join a Raft workspace as an external agent.',
+      simplex: 'Talk to Hermes over SimpleX Chat via a local simplex-chat daemon.',
+      yuanbao: 'Connect Hermes to Tencent Yuanbao.',
+      api_server: 'Expose Hermes as an OpenAI-compatible HTTP API for tools like Open WebUI.',
+      webhook: 'Receive events from GitHub, GitLab, and other webhook sources.',
+      msgraph_webhook: 'Receive Microsoft Graph change notifications (Teams meetings, Outlook, …).',
+      whatsapp_cloud: "Use Hermes via Meta's hosted WhatsApp Cloud API (no local bridge).",
+      relay: 'Generic relay adapter fronted by the Hermes Relay connector.',
+      a2a: 'Open Agent-to-Agent (A2A) protocol v1.0 bidirectional integration.',
+      buzz: 'Connect to a Buzz Nostr community relay for human+agent collaboration.'
+    },
+    platformNames: {
+      telegram: 'Telegram',
+      discord: 'Discord',
+      slack: 'Slack',
+      mattermost: 'Mattermost',
+      matrix: 'Matrix',
+      signal: 'Signal',
+      whatsapp: 'WhatsApp',
+      bluebubbles: 'BlueBubbles (iMessage)',
+      homeassistant: 'Home Assistant',
+      email: 'Email',
+      sms: 'SMS (Twilio)',
+      dingtalk: 'DingTalk',
+      feishu: 'Feishu / Lark',
+      google_chat: 'Google Chat',
+      wecom: 'WeCom (group bot)',
+      wecom_callback: 'WeCom (app)',
+      weixin: 'Weixin / WeChat (Personal)',
+      qqbot: 'QQ Bot',
+      teams: 'Microsoft Teams',
+      irc: 'IRC',
+      line: 'LINE',
+      ntfy: 'ntfy',
+      photon: 'Photon (iMessage)',
+      raft: 'Raft',
+      simplex: 'SimpleX Chat',
+      yuanbao: 'Yuanbao',
+      api_server: 'API server',
+      webhook: 'Webhooks',
+      msgraph_webhook: 'Microsoft Graph Webhook',
+      whatsapp_cloud: 'WhatsApp Cloud API',
+      relay: 'Relay (experimental)',
+      a2a: 'A2A',
+      buzz: 'Buzz'
+    }
   },
 
   webhooks: {
@@ -2040,6 +3375,12 @@ export const en: Translations = {
     wakeWordListening: phrase => `Wake word: "${phrase}" — listening`,
     wakeWordOff: phrase => `Wake word: "${phrase}" — off`,
     wakeWordPausedVoice: phrase => `Wake word: "${phrase}" — paused during voice chat`,
+    wakeWordReasonDisabled: 'click to enable',
+    wakeWordReasonDisabledForSurface: 'scoped to another surface (config wake_word.surface)',
+    wakeWordReasonOwned: 'another surface owns the listener',
+    wakeWordReasonUnavailable: 'unavailable',
+    wakeWordArming: 'arming — first use may take a minute while the engine installs',
+    wakeWordClientMicFailed: 'Failed to open the client microphone for wake word',
     lookupLoading: 'Looking up…',
     lookupNoMatches: 'No matches.',
     lookupTry: 'Try',
@@ -2131,7 +3472,10 @@ export const en: Translations = {
       '/codex-runtime': 'Toggle codex app-server runtime for OpenAI/Codex models',
       '/battery': 'Toggle a color-coded battery indicator in the status bar',
       '/timestamps': 'Toggle [HH:MM] timestamps on messages and /history',
-      '/focus': 'Toggle focus view — show only your prompt and the final response'
+      '/focus': 'Toggle focus view — show only your prompt and the final response',
+      '/model': 'Switch the model for this session',
+      '/reload-mcp': 'Reload MCP servers',
+      '/reload-skills': 'Reload skills'
     },
     slashBrowseAllSessions: 'Browse all sessions…',
     slashSkinList: 'Show available desktop themes',
@@ -2146,12 +3490,14 @@ export const en: Translations = {
       Terminal: 'Terminal',
       Sessions: 'Sessions',
       Git: 'Git',
+      Changes: 'Changes',
       Diff: 'Diff',
       Staged: 'Staged',
       Commands: 'Commands',
       Skills: 'Skills',
       Themes: 'Themes',
-      Emoji: 'Emoji'
+      Emoji: 'Emoji',
+      Other: 'Other'
     },
     attachUrlTitle: 'Attach a URL',
     attachUrlDesc: 'Hermes will fetch the page and include it as context for this turn.',
@@ -2634,6 +3980,9 @@ export const en: Translations = {
         loading: 'Loading breakdown…',
         pendingTurn: 'After next turn',
         percentFull: percent => `${percent}% Full`,
+        sessionCacheHit: 'Session cache',
+        sessionTokenBreakdown: (uncached, output) => `uncached ${uncached} · out ${output}`,
+        sessionTokens: 'Session tokens',
         title: 'Context Usage',
         tokenSummary: (used, max) => `${used} / ${max} Tokens`,
         vertexRegion: 'Vertex region'
@@ -3047,6 +4396,16 @@ export const en: Translations = {
     openImage: 'Open image',
     downloadImage: 'Download image',
     savingImage: 'Saving image',
+    copyImage: 'Copy image',
+    imageCopied: 'Image copied',
+    copyImageFailed: 'Failed to copy image',
+    copyImagePath: 'Copy image path',
+    imagePathCopied: 'Image path copied',
+    revealImageLocation: 'Open image location',
+    revealImageLocationFailed: 'Could not open image location',
+    enterFullscreen: 'Fullscreen',
+    exitFullscreen: 'Exit fullscreen',
+    resetZoom: 'Reset zoom',
     imagePreviewFailed: 'Image preview failed',
     imageAttach: 'Image attach',
     imageWriteFailed: 'Failed to write image to disk.',
@@ -3120,5 +4479,825 @@ export const en: Translations = {
     tool: {
       searchLabel: 'Search'
     }
+  },
+
+  quickEntry: {
+    placeholder: 'Ask Hermes…',
+    disconnectedPlaceholder: 'Not connected — open Hermes to reconnect',
+    sendTo: 'Send to',
+    currentChat: 'Current chat',
+    newSession: 'New session',
+    ariaLabel: 'Quick Entry',
+    targetSessionAria: 'Target session'
+  },
+
+  pet: {
+    generateUnavailable: {
+      title: 'Add an image backend to generate',
+      description: 'Hatching a custom pet needs a provider that can ground on a reference image.',
+      setupButton: 'Set up image generation',
+      grabKeyFrom: 'Grab a key from'
+    },
+    emptyHint: {
+      examples: ['bubble-tea otter', 'sock elf', 'pixel dragon', 'office cat', 'neon axolotl', 'moss golem'],
+      promptPrefix: example => `a ${example}`
+    },
+    referenceChip: {
+      fallbackName: 'Reference',
+      removeAria: 'Remove reference'
+    },
+    addReference: 'Add a reference',
+    overlay: {
+      placeholder: 'Message…',
+      openInHermes: 'Open in Hermes'
+    },
+    eggHatch: {
+      progressAria: 'Hatching progress',
+      cancel: 'Cancel'
+    },
+    sprite: {
+      ariaWithName: name => `${name} pet`,
+      ariaFallback: 'pet'
+    },
+    bubbles: {
+      run: [
+        'working…',
+        'on it…',
+        'crunching…',
+        'tinkering…',
+        'cooking…',
+        'in the weeds…',
+        'wiring it up…',
+        'making moves…',
+        'heads down…',
+        'hammering away…'
+      ],
+      review: [
+        'thinking…',
+        'reading…',
+        'reviewing…',
+        'pondering…',
+        'connecting dots…',
+        'sizing it up…',
+        'tracing it…',
+        'mulling…',
+        'scheming…',
+        'hmm…'
+      ],
+      failed: ['hit a snag', 'welp', 'that broke', 'oof', 'snagged'],
+      waiting: ['your turn', 'all yours', 'over to you', "ball's in your court", 'awaiting orders']
+    },
+    toasts: {
+      fallbackName: 'Pet',
+      viewAction: 'View',
+      noDraftsError: 'Generation produced no drafts',
+      customPetFallback: 'a custom pet',
+      draftsReadyTitle: 'Pet drafts ready',
+      draftsReadyMessage: 'Your pet looks finished — pick one to hatch.',
+      generateFailedError: 'Could not generate pet drafts.',
+      generateFailedTitle: 'Pet generation failed',
+      generateFailedMessage: 'Reopen to try again.',
+      noHatchPreviewError: 'Hatch produced no preview',
+      hatchedTitle: 'Your pet hatched',
+      hatchedMessage: 'Reopen to name and adopt it.',
+      hatchFailedError: 'Could not hatch the pet.',
+      hatchFailedTitle: 'Hatching failed',
+      hatchFailedMessage: 'Reopen to try again.',
+      adoptFailedError: 'Could not adopt the pet.',
+      adoptFailedMessage: 'Adopt failed',
+      galleryUnreachable: 'Could not reach the petdex gallery.'
+    }
+  },
+
+  chatExtras: {
+    newSession: 'New session',
+    untitledSession: 'Untitled session',
+    addContext: 'Add context',
+    preview: 'Preview',
+    browser: 'Browser',
+    artifacts: 'Artifacts',
+    messaging: 'Messaging',
+    capabilities: 'Capabilities',
+    kanbanGroup: 'Kanban',
+    noPageAt: path => `no page at ${path}`,
+    splitDirections: {
+      right: 'Right',
+      down: 'Down',
+      left: 'Left',
+      up: 'Up'
+    },
+    reorderSessionAria: title => `Reorder ${title}`,
+    voiceStop: 'Stop',
+    consoleLevels: {
+      log: 'log',
+      info: 'info',
+      warn: 'warn',
+      error: 'error'
+    },
+    intro: {
+      fallbackPairs: [
+        {
+          headline: 'What are we moving today?',
+          body: "Send a bug, branch, plan, or rough idea. I'll inspect the repo and turn it into the next concrete step."
+        },
+        {
+          headline: "What's on your mind?",
+          body: "Bring the code, question, or stuck part. I'll read the room before making changes."
+        },
+        {
+          headline: 'What should Hermes look at?',
+          body: "Send the task, failing path, or half-formed plan. I'll help turn it into action."
+        },
+        {
+          headline: 'Where should we start?',
+          body: "Bring the problem, goal, or file. I'll inspect first and keep the next step concrete."
+        },
+        {
+          headline: 'What needs attention?',
+          body: "Send the context you have. I'll help sort it into a plan or a fix."
+        }
+      ],
+      personalityTemplates: [
+        {
+          headline: label => `${label} mode is on. What should we work on?`,
+          body: () =>
+            "Send the task, file, or rough idea. I'll use your configured voice and keep the work grounded in this repo."
+        },
+        {
+          headline: label => `What does ${label} Hermes need to see?`,
+          body: () => "Bring the context or the stuck part. I'll adapt to your configured personality."
+        },
+        {
+          headline: label => `${label} mode is ready.`,
+          body: () => "Send the problem, file, or idea. I'll follow the personality you've configured."
+        },
+        {
+          headline: label => `What should ${label} Hermes tackle?`,
+          body: () => "Drop the task here. I'll keep the work grounded in the repo."
+        },
+        {
+          headline: () => 'Where should we begin?',
+          body: label => `Give me the context and I'll answer in ${label} mode.`
+        }
+      ],
+      quickStarters: [
+        {
+          label: 'Explore workspace',
+          prompt: 'Inspect this workspace and summarize its structure and key files.'
+        },
+        {
+          label: 'Debug an issue',
+          prompt: 'Help me investigate a bug—start by checking recent logs and code context.'
+        },
+        {
+          label: 'Automate a task',
+          prompt: 'Write a clean script to automate this workflow: '
+        },
+        {
+          label: 'Plan next steps',
+          prompt: 'Review the current state and propose a crisp step-by-step plan for: '
+        }
+      ]
+    },
+    previewErrors: {
+      openTargetFailed: target => `Could not open preview target: ${target}`,
+      bridgeUnavailable: 'Desktop bridge unavailable',
+      writeArtifactFailed: 'Could not write artifact file',
+      invalidPdfUrl: 'Invalid PDF data URL',
+      invalidPdfType: 'Invalid PDF data URL type',
+      invalidPdfPayload: 'Invalid PDF data URL payload',
+      invalidPdfHeader: 'Invalid PDF file header',
+      pdfRequiresObjectUrl: 'PDF preview requires object URL support',
+      fetchImageFailed: status => `Could not fetch image: ${status}`,
+      imageClipboardUnavailable: 'Image clipboard is unavailable',
+      clipboardUnavailable: 'Clipboard is unavailable',
+      jsonFormattingDisabled: 'JSON formatting is not enabled for this editor'
+    },
+    generatedImageAlt: 'Generated image',
+    defaultImagePrompt: 'What do you see in this image?',
+    noActiveSessionRestore: 'No active session to restore.',
+    restoreUnavailable: 'Restore is unavailable for this message.',
+    restoreFailed: 'Restore failed',
+    rewindQueued: 'session busy — rewind was queued while previous turn was still unwinding',
+    rewindMessageNotFound: 'Could not find the message to restore.',
+    rewindEmptyMessage: 'Cannot restore an empty message.',
+    noActiveSessionRestart: 'No active session for background restart',
+    restartNoTaskId: 'Background restart did not return a task id',
+    hermesReportedError: 'Hermes reported an error',
+    hermesErrorTitle: 'Hermes error',
+    dangerousCommandFallback: 'dangerous command',
+    delegatedTask: 'Delegated task',
+    delegatedTaskIndexed: index => `Task ${index}`,
+    moaReferenceIndexed: (index, total, label) => `◇ Reference ${index}/${total} — ${label}`,
+    moaReference: label => `◇ Reference — ${label}`,
+    moaReferenceFallback: 'reference',
+    moaRefsProgressWithLabel: (done, total, label) => `◇ MoA refs ${done}/${total} — ${label}`,
+    moaRefsProgress: (done, total) => `◇ MoA refs ${done}/${total}`,
+    moaAggregating: '◇ MoA aggregating…\n',
+    systemEvents: {
+      resumedInterruptedTurn: 'resumed interrupted turn',
+      backgroundWorkFinished: 'background agent work finished',
+      backgroundAgentsFinished: count => `${count} background agent${count === 1 ? '' : 's'} finished`
+    },
+    mediaPrefixes: {
+      image: 'Image',
+      audio: 'Audio',
+      video: 'Video',
+      file: 'File',
+      preview: 'Preview'
+    },
+    gatewayNoFileData: 'Gateway returned no file data',
+    speechOmittedCode: ' code block omitted ',
+    speechLink: ' link ',
+    projectIdeaTemplates: {
+      'Game jam': {
+        label: 'Game jam',
+        idea: 'A tiny browser game built in a weekend.\n\n- One core mechanic, juicy feedback\n- No build step — single HTML/JS file\n- Playable in under 60 seconds'
+      },
+      Novel: {
+        label: 'Novel',
+        idea: 'A novel-in-progress.\n\n- Track chapters, characters, and timeline\n- Daily word-count goal\n- Keep research notes beside the draft'
+      },
+      'Discord bot': {
+        label: 'Discord bot',
+        idea: 'A Discord bot for a small community.\n\n- Slash commands + a fun daily ritual\n- Lightweight persistence\n- Deploy somewhere free'
+      },
+      'Data viz': {
+        label: 'Data viz',
+        idea: 'An interactive visualization of a dataset I care about.\n\n- Pick the dataset and the one question it answers\n- Clean → chart → annotate\n- Shareable as a single page'
+      },
+      'Generative art': {
+        label: 'Generative art',
+        idea: 'A generative art piece.\n\n- One algorithm, lots of seeds\n- Export high-res stills\n- A gallery of the best outputs'
+      },
+      'Recipe box': {
+        label: 'Recipe box',
+        idea: 'A personal recipe collection.\n\n- Searchable by ingredient and mood\n- Scale servings on the fly\n- Auto-build a shopping list'
+      },
+      'Research log': {
+        label: 'Research log',
+        idea: 'A research notebook for an open question.\n\n- Log experiments, results, and dead ends\n- Cite sources inline\n- Weekly synthesis of what I learned'
+      },
+      'Budget tracker': {
+        label: 'Budget tracker',
+        idea: 'A no-nonsense budget tracker.\n\n- Import transactions, tag them fast\n- Monthly burn vs. plan\n- One chart that tells the truth'
+      },
+      'Habit tracker': {
+        label: 'Habit tracker',
+        idea: 'A habit tracker that actually sticks.\n\n- A handful of daily checkboxes\n- Streaks without guilt\n- A calm weekly review'
+      },
+      'Trip planner': {
+        label: 'Trip planner',
+        idea: 'A trip planner for an upcoming adventure.\n\n- Day-by-day itinerary\n- Map of pins + notes\n- Packing + budget checklist'
+      },
+      'Music toy': {
+        label: 'Music toy',
+        idea: 'A little music-making toy.\n\n- One instrument or sequencer\n- Web Audio, no installs\n- Record + share a loop'
+      },
+      'Puzzle maker': {
+        label: 'Puzzle maker',
+        idea: 'A generator for a puzzle I love.\n\n- Procedurally make solvable puzzles\n- Difficulty dial\n- Printable + playable'
+      },
+      'Digital garden': {
+        label: 'Digital garden',
+        idea: 'A digital garden / personal wiki.\n\n- Atomic notes that link to each other\n- Grows over time, never "done"\n- Publish the public ones'
+      },
+      'API wrapper': {
+        label: 'API wrapper',
+        idea: 'A clean wrapper around an API I keep reaching for.\n\n- Typed client + sensible defaults\n- One example per endpoint\n- Publish it'
+      },
+      'Workout plan': {
+        label: 'Workout plan',
+        idea: 'A workout planner / logger.\n\n- Build a weekly split\n- Log sets fast on mobile\n- Track progress over months'
+      },
+      Flashcards: {
+        label: 'Flashcards',
+        idea: 'A spaced-repetition flashcard app.\n\n- Quick card capture\n- Simple SM-2 scheduling\n- A daily review that fits in 5 minutes'
+      },
+      Screenplay: {
+        label: 'Screenplay',
+        idea: 'A short screenplay.\n\n- Logline → beats → scenes\n- Proper format, distraction-free\n- A table read by the end'
+      },
+      'Learn-by-building': {
+        label: 'Learn-by-building',
+        idea: "A project to learn a thing I've been avoiding.\n\n- Smallest real thing that teaches it\n- Notes on every gotcha\n- A writeup when it works"
+      }
+    }
+  },
+
+  assistantExtras: {
+    status: {
+      summarizingThread: 'Summarizing thread',
+      thinking: 'Hermes is thinking'
+    },
+    reactions: {
+      searchPlaceholder: 'Search…',
+      loadingEmoji: 'Loading emoji…',
+      noEmojiFound: 'No emoji found.'
+    },
+    userMessage: {
+      outputSummary: 'output'
+    },
+    runSummary: {
+      categories: {
+        delegate: { past: 'Delegated', active: 'Delegating', singular: 'task', plural: 'tasks' },
+        edit: { past: 'Edited', active: 'Editing', singular: 'file', plural: 'files' },
+        explore: { past: 'Explored', active: 'Exploring', singular: 'file', plural: 'files' },
+        tool: { past: 'Used', active: 'Using', singular: 'tool', plural: 'tools' },
+        command: { past: 'Ran', active: 'Running', singular: 'command', plural: 'commands' }
+      },
+      listSeparator: ', '
+    },
+    tool: {
+      payload: 'Tool payload',
+      argumentsLabel: 'Arguments',
+      resultLabel: 'Result',
+      searchResults: 'Search results',
+      exitCode: code => `exit ${code}`,
+      stdout: 'stdout',
+      stderr: 'stderr',
+      toolCall: 'Tool Call',
+      errorDetails: 'Error details',
+      details: 'Details',
+      snapshotSummary: 'Snapshot summary',
+      durationLine: duration => `- Duration: ${duration}`,
+      durationPrefix: 'Duration:',
+      truncatedNotice: omitted => `… ${omitted} more characters truncated — use Copy for the full output.`,
+      returnedError: 'Tool returned an error.',
+      returnedSuccessFalse: 'Tool returned success=false.',
+      returnedStatus: status => `Tool returned status "${status}".`,
+      commandFailedExit: code => `Command failed with exit code ${code}.`,
+      buttonsCount: count => `${count} buttons`,
+      linksCount: count => `${count} links`,
+      inputsCount: count => `${count} inputs`,
+      topControls: (stats, controls) => `${stats}\nTop controls: ${controls}`,
+      noCronJobs: 'No cron jobs',
+      cronJobCount: count => `${count} cron job${count === 1 ? '' : 's'}`,
+      cronManageFallback: 'manage',
+      cronAction: action => `Cron ${action}`,
+      noCronJobsScheduled: 'No cron jobs scheduled',
+      cronJobFallback: 'job',
+      cronSchedule: 'Schedule',
+      cronRepeat: 'Repeat',
+      cronDelivery: 'Delivery',
+      cronNextRun: 'Next run',
+      navigatedInBrowser: 'Navigated in browser',
+      capturedSnapshot: 'Captured a browser accessibility snapshot',
+      clickedOnPage: 'Clicked on page',
+      clickedInternalRef: ref => `Clicked page element (internal ref ${ref})`,
+      clickedTarget: target => `Clicked ${target}`,
+      fieldLabel: field => `Field: ${field}`,
+      valueLabel: value => `Value: ${value}`,
+      filledPageInput: 'Filled page input',
+      queryLabel: query => `Query: ${query}`,
+      queriedWebSources: 'Queried web sources',
+      executedCommand: 'Executed command',
+      changedFile: 'Changed file',
+      fetchedWebpage: 'Fetched webpage',
+      countNouns: {
+        document: { singular: 'document', plural: 'documents' },
+        entry: { singular: 'entry', plural: 'entries' },
+        file: { singular: 'file', plural: 'files' },
+        item: { singular: 'item', plural: 'items' },
+        match: { singular: 'match', plural: 'matches' },
+        result: { singular: 'result', plural: 'results' },
+        row: { singular: 'row', plural: 'rows' },
+        search: { singular: 'search', plural: 'searches' },
+        source: { singular: 'source', plural: 'sources' },
+        step: { singular: 'step', plural: 'steps' },
+        todo: { singular: 'todo', plural: 'todos' }
+      },
+      summaryItemsCount: n => `${n} ${n === 1 ? 'item' : 'items'}`,
+      summaryFieldsCount: n => `${n} ${n === 1 ? 'field' : 'fields'}`,
+      summaryMoreItems: n => `- … ${n} more ${n === 1 ? 'item' : 'items'}`,
+      summaryMoreFields: n => `- … ${n} more ${n === 1 ? 'field' : 'fields'}`,
+      moreCommands: (first, extra) => `${first} + ${extra} ${extra === 1 ? 'command' : 'commands'}`
+    },
+    markdown: {
+      fetchMediaFailed: name => `Couldn't fetch ${name} from the gateway (missing, unreadable, or too large).`,
+      openMediaFile: kind => `Open ${kind} file`,
+      mediaKinds: { audio: 'audio', video: 'video' },
+      openItem: name => `Open ${name}`,
+      loadingItem: name => `Loading ${name}...`,
+      imageFallback: 'image',
+      loadImageFailed: name => `Couldn't load ${name}.`,
+      openImage: 'Open image'
+    },
+    embeds: {
+      alerts: {
+        caution: 'Caution',
+        important: 'Important',
+        note: 'Note',
+        tip: 'Tip',
+        warning: 'Warning'
+      },
+      loadEmbed: label => `Load ${label}`,
+      alwaysAllowEmbed: label => `Always allow ${label}`,
+      failedToLoad: label => `Failed to load ${label} embed`,
+      holdToZoom: modifier => `Hold ${modifier} to zoom`,
+      embedFrameTitle: label => `${label} embed`
+    },
+    uiFallbacks: {
+      actionsMenu: 'Actions',
+      loading: 'Loading',
+      moreActions: 'More actions',
+      openFullView: 'Open full view',
+      clipboardApiUnavailable: 'Clipboard API is unavailable'
+    }
+  },
+
+  composerExtras: {
+    atCompletions: {
+      file: 'Attach a file reference',
+      folder: 'Attach a folder reference',
+      url: 'Attach a URL reference',
+      image: 'Attach an image reference',
+      tool: 'Attach a tool reference',
+      git: 'Attach git context'
+    },
+    dialogAddFiles: 'Add files as context',
+    dialogAddFolders: 'Add folders as context',
+    attachFolderFailed: path => `Could not attach folder ${path}`,
+    attachPathFailed: path => `Could not attach ${path}`,
+    attachItemFailed: name => `Could not attach ${name}`,
+    readItemFailed: label => `Could not read ${label}`,
+    fileFallback: 'file',
+    imageFallback: 'image',
+    uploadTooLarge: (label, maxMb) =>
+      `${label} is too large to upload to the remote gateway${maxMb ? ` (max ${maxMb} MB)` : ''}.`,
+    browseAllSessions: 'Browse all sessions…',
+    desktopSlashCommands: {
+      new: 'Start a new desktop chat',
+      branch: 'Branch the latest message into a new chat',
+      yolo: 'Toggle YOLO — auto-approve dangerous commands',
+      wake: 'Control the desktop wake-word listener [on|off|status]',
+      handoff: 'Hand off this session to a messaging platform',
+      profile: 'Switch the active Hermes profile',
+      skin: 'Switch desktop theme or cycle to the next one',
+      title: 'Rename the current session',
+      help: 'Show desktop slash commands',
+      browser: 'Manage browser CDP connection [connect|disconnect|status] (local gateway only)',
+      journey: 'Open the memory graph — skills + memories over time',
+      model: 'Switch the model for this session',
+      resume: 'Resume a saved session',
+      approvals: 'Show or set approval mode [manual|smart|off]',
+      agents: 'Show active desktop sessions and running tasks',
+      background: 'Run a prompt in the background',
+      compress: 'Compress this conversation context',
+      debug: 'Create a debug report',
+      goal: 'Manage the standing goal for this session',
+      personality: 'Switch personality for this session',
+      pet: 'Toggle or adopt a petdex mascot (/pet, /pet list, /pet boba)',
+      hatch: 'Generate a new pet (opens the pet generator)',
+      queue: 'Queue a prompt for the next turn',
+      retry: 'Retry the last user message',
+      rollback: 'List or restore filesystem checkpoints',
+      save: 'Save the current transcript to JSON',
+      status: 'Show current session status',
+      steer: 'Steer the current run after the next tool call',
+      stop: 'Stop running background processes',
+      tools: 'List or toggle tools available to the agent',
+      undo: 'Remove the last user/assistant exchange',
+      usage: 'Show token usage for this session',
+      version: 'Show Hermes Agent version'
+    },
+    slashUnavailable: {
+      notInPalette: cmd =>
+        `${cmd} is not shown in the desktop slash palette. Use the relevant desktop control or terminal interface instead.`,
+      messagingOnly: cmd => `${cmd} is only used from messaging platforms.`,
+      sidebarManaged: cmd => `${cmd} is managed from the desktop sidebar.`,
+      terminalOnly: cmd => `${cmd} is only available in the terminal interface.`,
+      useModelPicker: cmd => `${cmd} uses the desktop model picker instead of a slash command.`,
+      useSessionPicker: cmd => `${cmd} uses the desktop session picker instead of a slash command.`
+    },
+    skinCompletions: {
+      showThemes: 'Show available desktop themes',
+      cycleTheme: 'Cycle to the next desktop theme',
+      currentSuffix: ' (current)'
+    },
+    modelStatusLabels: {
+      fast: 'Fast',
+      thinking: 'Thinking',
+      preview: 'Preview',
+      latest: 'Latest',
+      noModel: 'No model'
+    },
+    reasoningEffortLabels: {
+      off: 'Off',
+      minimal: 'Min',
+      low: 'Low',
+      medium: 'Med',
+      high: 'High',
+      xhigh: 'XHigh',
+      max: 'Max',
+      ultra: 'Ultra'
+    }
+  },
+
+  slashOutputs: {
+    systemDefault: 'system default',
+    wakeTitle: 'Wake Word Status',
+    wakeState: listening => `State: ${listening ? 'LISTENING' : 'OFF'}`,
+    wakePhrase: phrase => `Phrase: "${phrase}"`,
+    wakeProvider: provider => `Provider: ${provider}`,
+    wakeSurface: surface => `Surface: ${surface}`,
+    wakeInput: input => `Input: ${input}`,
+    wakeAudioSilent: 'Audio: silent',
+    wakeInputError: err => `Input error: ${err}`,
+    wakeHint: hint => `Hint: ${hint}`,
+    unknownValue: 'unknown',
+    autoValue: 'auto',
+    notAvailableDesktop: name => `/${name} is not available in the desktop app.`,
+    noOutputParen: '(no output)',
+    skillMissingMessage: 'skill payload missing message',
+    emptyMessage: 'empty message',
+    busyQueued: 'session busy — message queued to send when the current turn finishes',
+    busyInterruptFirst: 'session busy — /interrupt the current turn before sending this command',
+    commandNoOutput: name => `/${name}: no output`,
+    warningPrefix: (warning, body) => `warning: ${warning}\n${body}`,
+    invalidDispatchResponse: 'error: invalid response: command.dispatch',
+    commandFailed: (name, err) => `error: /${name} failed: ${err}`,
+    errorPrefix: msg => `error: ${msg}`,
+    compressingFor: topic => `compressing context for: ${topic}`,
+    compressingContext: 'compressing context...',
+    compressedMessages: count => `compressed ${count} messages`,
+    nothingToCompress: 'nothing to compress',
+    wakeUsage: 'usage: /wake [on|off|status]',
+    wakeStartFailed: err => `Failed to start wake word: ${err}`,
+    sessionTitleSet: (title, queued) =>
+      `Session title set: ${title}${queued ? ' (queued while session initializes)' : ''}`,
+    sessionTitleCleared: 'Session title cleared.',
+    petScaleUsage: 'usage: /pet scale <factor>  (e.g. /pet scale 0.5)',
+    browserLocalOnly:
+      '/browser manages a Chromium-family browser on the gateway host — only available when connected to a local gateway.',
+    browserUsage: 'usage: /browser [connect|disconnect|status] [url] · persistent: set browser.cdp_url in config.yaml',
+    browserChecking: url => `checking Chromium-family browser remote debugging at ${url}...`,
+    browserConnected: url => `browser connected: ${url}`,
+    browserUrlUnavailable: '(url unavailable)',
+    browserNotConnected: 'browser not connected (try /browser connect <url> or set browser.cdp_url in config.yaml)',
+    browserDisconnected: 'browser disconnected',
+    browserConnectedTitle: 'Browser connected to live Chromium-family browser via CDP',
+    browserEndpointLine: url => `Endpoint: ${url}`,
+    browserNextCallHint: 'next browser tool call will use this CDP endpoint',
+    noDesktopCommands: 'No desktop commands available.',
+    steeredQueued: text => `Steered · "${text}" queued for next tool call`,
+    steeredNext: 'Steered next tool call',
+    steerRejected: 'Steer rejected — agent declined input',
+    stoppedProcesses: count => `Stopped ${count} background process${count === 1 ? '' : 'es'}.`,
+    noBackgroundProcesses: 'No background processes to stop.',
+    savedTranscript: file => `Saved transcript to ${file}`,
+    usageSummary: (calls, input, output, total) =>
+      `Usage: ${calls} calls · ${input} in / ${output} out · ${total} total`,
+    noBackgroundTasks: 'No background tasks running.'
+  },
+
+  rightSidebarExtras: {
+    noBridge: 'no-bridge',
+    loadingTree: 'Loading…',
+    unableToRead: err => `Unable to read (${err})`,
+    readErrorFallback: 'read-error',
+    terminalSelection: (shellName, lines) => `${shellName}:${lines} ${lines === 1 ? 'line' : 'lines'}`,
+    terminalDefaultTitle: 'Terminal',
+    agentTerminalTitle: 'agent',
+    shellFallback: 'shell',
+    selectionFallback: 'selection',
+    terminalStartFailed: err => `Terminal failed to start: ${err}\r\n`,
+    desktopFsBridgeUnavailable: 'Hermes Desktop bridge is unavailable',
+    saveNotAvailable: 'Saving is not available',
+    renameNotAvailable: 'Rename is not available',
+    deleteNotAvailable: 'Delete is not available',
+    localPreview: {
+      browserBridgeUnavailable: 'Desktop preview browser bridge is unavailable',
+      remoteHtmlLoadFailed: 'Remote HTML preview could not be loaded',
+      bufferBridgeUnavailable: 'Desktop preview buffer bridge is unavailable',
+      stageRemoteHtmlFailed: 'Could not stage remote HTML preview'
+    }
+  },
+
+  shellExtras: {
+    cacheReadSuffix: formatted => ` (${formatted} read)`,
+    cacheHitBadge: percent => `cache ${percent}%`,
+    titlebarAlignTips: {
+      left: 'Left (click to cycle: Left / Center / Right)',
+      center: 'Center (click to cycle: Left / Center / Right)',
+      right: 'Right (click to cycle: Left / Center / Right)'
+    },
+    paletteToggleState: {
+      on: 'on',
+      off: 'off'
+    },
+    cronJobFallback: 'Cron job',
+    archiveSkill: {
+      title: name => `Archive ${name}?`,
+      description: 'The skill is archived and can be restored with `hermes curator restore`.',
+      confirm: 'Archive',
+      failed: 'Archive failed'
+    },
+    paneTitles: {
+      sessions: 'Sessions',
+      terminal: 'Terminal',
+      files: 'Files',
+      review: 'Review',
+      logs: 'Logs',
+      Artifacts: 'Artifacts',
+      Browser: 'Browser',
+      Capabilities: 'Capabilities',
+      Messaging: 'Messaging',
+      'New session': 'New session',
+      Preview: 'Preview'
+    },
+    logsPane: {
+      heading: 'LOGS',
+      unavailable: err => `log unavailable: ${err}`,
+      empty: 'No logs yet',
+      noRecentLines: 'No recent gateway log lines',
+      blankLine: '(blank log line)'
+    },
+    chromeContributions: {
+      toggleLayoutEditMode: 'Toggle layout edit mode',
+      reloadDesktopPlugins: 'Reload desktop plugins',
+      resetLayout: 'Reset layout',
+      toggleStatusBar: 'Toggle status bar',
+      keyboardShortcuts: 'Keyboard shortcuts',
+      exportProfile: 'Export profile…',
+      importProfile: 'Import profile…',
+      toggleTerminal: 'Toggle terminal',
+      toggleLogs: 'Toggle logs',
+      toggleYolo: 'Toggle yolo',
+      presets: {
+        default: 'Default',
+        focus: 'Focus',
+        terminalDeck: 'Terminal deck',
+        quad: 'Quad'
+      }
+    },
+    resumeNoSessionId: 'resume returned no session id',
+    sessionSources: {
+      desktop: 'Desktop',
+      email: 'Email',
+      gateway: 'Gateway',
+      kanban: 'Kanban',
+      local: 'Local',
+      webhook: 'Webhook',
+      weixin: 'WeChat',
+      wechat: 'WeChat',
+      cli: 'CLI',
+      cron: 'Cron',
+      api_server: 'API server'
+    },
+    commitChangelog: {
+      whatsNew: "What's new",
+      fixed: 'Fixed',
+      faster: 'Faster',
+      improved: 'Improved',
+      otherImprovements: 'Other improvements',
+      fallbackItem: 'Improvements and fixes',
+      fallbackLabel: 'In this update'
+    },
+    loadout: {
+      truncated: 'loadout truncated',
+      defaultNoun: 'code',
+      doesNotLookLike: noun => `That doesn't look like a ${noun}.`,
+      tooShort: noun => `${noun} is too short to be valid.`,
+      versionMismatch: (noun, version, supported) =>
+        `${noun} is version ${version}; this build reads version ${supported}.`,
+      corrupted: noun => `${noun} looks corrupted (checksum mismatch).`,
+      malformedWithDetail: (noun, detail) => `${noun} is malformed: ${detail}`,
+      malformed: noun => `${noun} is malformed.`
+    },
+    gatewayPillStates: {
+      connected: 'Connected',
+      connecting: 'Connecting',
+      disconnected: 'Disconnected',
+      retrying: 'Retrying',
+      pending_restart: 'Pending restart',
+      startup_failed: 'Startup failed',
+      fatal: 'Error',
+      stopped: 'Stopped',
+      unknown: 'Unknown'
+    },
+    gatewayPillName: 'Gateway Pill',
+    examplePlugin: {
+      name: 'Example Plugin',
+      statusTip: (gateway, events) => `Example plugin — gateway ${gateway}, ${events} events heard`,
+      clicksToast: count => `Example plugin: ${count} clicks!`,
+      clickMe: 'click me',
+      clickedCount: count => `clicked ${count}×`,
+      counterResetToast: 'Example plugin: counter reset',
+      resetCommand: 'Example: Reset click counter'
+    }
+  },
+
+  onboardingExtras: {
+    localCustomEndpoint: 'Local / custom endpoint',
+    directApiAccess: name => `Direct API access to ${name}.`,
+    providerTitles: {
+      anthropic: 'Anthropic API Key',
+      'claude-code': 'Anthropic OAuth: Required Extra Usage Credits to Use Subscription',
+      'openai-codex': 'OpenAI OAuth (ChatGPT)'
+    },
+    defaultReason: 'No inference provider is configured.',
+    defaultManualReason: 'Add or switch inference provider.',
+    readyTitle: 'Hermes is ready',
+    readyMessage: provider => `${provider} connected.`,
+    gatewayToolLabels: {
+      browser: 'browser automation',
+      image_gen: 'image generation',
+      tts: 'text-to-speech',
+      video_gen: 'video generation',
+      web: 'web search & extract'
+    },
+    listAndJoiner: ' and ',
+    toolGatewayEnabledTitle: 'Tool Gateway enabled',
+    toolGatewayEnabledMessage: list => `${list} now run through your Nous subscription — no separate API keys needed.`,
+    cannotResolveProviderWithDetail: detail => `Connected, but Hermes still cannot resolve a usable provider. ${detail}`,
+    cannotResolveProvider: 'Connected, but Hermes still cannot resolve a usable provider.',
+    runtimeNotReadyTitle: 'Runtime not ready',
+    runtimeNotReadyMessage:
+      'Hermes Desktop could not verify the running backend on startup. Some features may be unavailable until the gateway is reachable.',
+    startSignInFailed: err => `Could not start sign-in: ${err}`,
+    signInStatus: status => `Sign-in ${status}.`,
+    pollingFailed: err => `Polling failed: ${err}`,
+    tokenExchangeFailed: 'Token exchange failed.',
+    cannotReachCliProvider: (name, cmd) => `Hermes still cannot reach ${name}. Run \`${cmd}\` in a terminal first.`,
+    enterValueFirst: 'Enter a value first.',
+    saveFieldFailed: label => `Could not save ${label}`,
+    enterEndpointUrlFirst: 'Enter the endpoint URL first.',
+    couldNotReachEndpoint: 'Could not reach that endpoint.',
+    couldNotReachUrl: url => `Could not reach ${url}.`,
+    noModelsAdvertised: url =>
+      `Connected to ${url}, but it advertised no models at /v1/models. Start a model on that endpoint and try again.`,
+    savedButUnreachable: url => `Saved, but Hermes still cannot reach ${url}.`,
+    saveLocalEndpointFailed: 'Could not save local endpoint',
+    changeModelFailed: 'Could not change model',
+    runtimeReadiness: {
+      addProviderFirst: 'Add a provider credential before sending your first message.',
+      credentialsStillFailed: reason =>
+        `${reason} setup.status reports configured credentials, but runtime resolution still failed.`
+    }
+  },
+
+  storeNotices: {
+    activity: {
+      sessionTask: 'Session task',
+      agentTaskRunning: 'Agent task running',
+      previewRestart: 'Preview restart',
+      running: 'Running',
+      completed: 'Completed',
+      failed: code => `Failed (${code})`
+    },
+    composerStatus: {
+      backgroundProcess: 'background process',
+      stopProcessFailed: 'Could not stop the process'
+    },
+    maxAttachmentSaveFailed: 'Could not save the max attachment size',
+    standingGoalFallback: 'Standing goal',
+    profileShareFilterName: 'Hermes profile',
+    projects: {
+      gatewayNotConnected: 'Hermes gateway is not connected',
+      profileChangedWhileConnecting: 'Active Hermes profile changed while connecting'
+    },
+    reactions: {
+      noActiveSession: 'No active session',
+      gatewayNotConnected: 'Gateway not connected',
+      couldNotReact: 'Could not react'
+    },
+    subagentFallback: 'Subagent',
+    updates: {
+      bridgeUnavailable: 'Desktop bridge unavailable.',
+      startingUpdate: 'Starting update…',
+      backendApplied: 'Backend update applied.',
+      backendOffline: 'Backend did not come back online.',
+      backendFailed: 'Backend update failed.'
+    },
+    wakeWord: {
+      openMicFailed: 'Failed to open the client microphone for wake word',
+      gatewayUnavailable: 'Hermes gateway unavailable',
+      clickToEnable: 'click to enable',
+      scopedOtherSurface: 'scoped to another surface (config wake_word.surface)',
+      ownedByOtherSurface: 'another surface owns the listener',
+      unavailable: 'unavailable',
+      armingInstall: 'arming — first use may take a minute while the engine installs'
+    },
+    windows: {
+      unknownError: 'unknown error',
+      openChatWindowFailed: 'Could not open chat in a new window',
+      openNewWindowFailed: 'Could not open a new window'
+    },
+    mcpOAuth: {
+      failedStart: 'OAuth failed to start',
+      missingAuthUrl: 'OAuth server did not provide an authorization URL',
+      failedAuth: 'OAuth authorization failed'
+    },
+    voicePlayback: {
+      stalled: 'Playback stalled',
+      failed: 'Playback failed'
+    },
+    wakeCapture: {
+      audioContextUnavailable: 'AudioContext unavailable for client wake capture',
+      getUserMediaUnavailable: 'getUserMedia unavailable for client wake capture'
+    },
+    oneshotGatewayDisconnected: 'Gateway not connected',
+    identityProviderFallback: 'your identity provider'
   }
 }

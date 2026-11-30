@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { __resetSessionLinkTitleCache } from '@/lib/session-link-title'
@@ -26,19 +26,32 @@ afterEach(() => {
 // it names via the shared door (focus if on screen, else a stacked tab).
 describe('session refs open the session', () => {
   it('opens the session from an agent-written link', async () => {
-    render(<MarkdownTextContent isRunning={false} text="Picked up in @session:work/20260101_abc123 last night." />)
+    const { container } = render(
+      <MarkdownTextContent isRunning={false} text="Picked up in @session:work/20260101_abc123 last night." />
+    )
 
-    fireEvent.click(await screen.findByTitle('work/20260101_abc123'))
+    const link = await vi.waitFor(() => {
+      const el = container.querySelector('[data-directive-id="work/20260101_abc123"]')
+
+      expect(el).toBeTruthy()
+
+      return el as HTMLElement
+    })
+
+    expect(link.getAttribute('title')).toBeNull()
+    fireEvent.click(link)
 
     await vi.waitFor(() => expect(openSession).toHaveBeenCalledWith('20260101_abc123', expect.any(Function), 'tab'))
   })
 
   it('opens the session from a chip in the user transcript', async () => {
-    render(<DirectiveContent text="pick up @session:work/20260101_abc123 please" />)
+    const { container } = render(<DirectiveContent text="pick up @session:work/20260101_abc123 please" />)
 
-    const chip = screen.getByTitle('work/20260101_abc123')
+    const chip = container.querySelector('[data-directive-id="work/20260101_abc123"]') as HTMLElement
 
+    expect(chip).toBeTruthy()
     expect(chip.tagName).toBe('BUTTON')
+    expect(chip.getAttribute('title')).toBeNull()
     fireEvent.click(chip)
 
     await vi.waitFor(() => expect(openSession).toHaveBeenCalledWith('20260101_abc123', expect.any(Function), 'tab'))
@@ -54,11 +67,13 @@ describe('url refs open externally', () => {
 
     desktopWindow.hermesDesktop = { openExternal } as unknown as Window['hermesDesktop']
 
-    render(<DirectiveContent text="see @url:`https://example.com/docs` when you can" />)
+    const { container } = render(<DirectiveContent text="see @url:`https://example.com/docs` when you can" />)
 
-    const chip = screen.getByTitle('https://example.com/docs')
+    const chip = container.querySelector('[data-directive-id="https://example.com/docs"]') as HTMLElement
 
+    expect(chip).toBeTruthy()
     expect(chip.tagName).toBe('BUTTON')
+    expect(chip.getAttribute('title')).toBeNull()
     fireEvent.click(chip)
 
     expect(openExternal).toHaveBeenCalledWith('https://example.com/docs')

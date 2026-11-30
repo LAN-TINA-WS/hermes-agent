@@ -388,11 +388,16 @@ export async function applyUpdates(opts: DesktopUpdateApplyOptions = {}): Promis
   const bridge = window.hermesDesktop?.updates
 
   if (!bridge) {
-    return { ok: false, error: 'unavailable', message: 'Desktop bridge unavailable.' }
+    return { ok: false, error: 'unavailable', message: translateNow('storeNotices.updates.bridgeUnavailable') }
   }
 
   dismissNotification(UPDATE_TOAST_ID)
-  $updateApply.set({ ...IDLE, applying: true, stage: 'prepare', message: 'Starting update…' })
+  $updateApply.set({
+    ...IDLE,
+    applying: true,
+    stage: 'prepare',
+    message: translateNow('storeNotices.updates.startingUpdate')
+  })
 
   try {
     const result = await bridge.apply(opts)
@@ -497,7 +502,7 @@ function finishBackendApply(returned: boolean): DesktopUpdateApplyResult {
     setUpdateOverlayOpen(false)
     void checkBackendUpdates()
 
-    return { ok: true, message: 'Backend update applied.' }
+    return { ok: true, message: translateNow('storeNotices.updates.backendApplied') }
   }
 
   $backendUpdateApply.set({
@@ -508,7 +513,7 @@ function finishBackendApply(returned: boolean): DesktopUpdateApplyResult {
     message: translateNow('updates.applyStatus.noReturn')
   })
 
-  return { ok: false, error: 'apply-failed', message: 'Backend did not come back online.' }
+  return { ok: false, error: 'apply-failed', message: translateNow('storeNotices.updates.backendOffline') }
 }
 
 function ingestBackendActionStatus(status: Awaited<ReturnType<typeof getActionStatus>>): void {
@@ -663,7 +668,7 @@ async function runBackendUpdate(): Promise<DesktopUpdateApplyResult> {
       message: translateNow('updates.applyStatus.failed')
     })
 
-    return { ok: false, error: 'apply-failed', message: 'Backend update failed.' }
+    return { ok: false, error: 'apply-failed', message: translateNow('storeNotices.updates.backendFailed') }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     $backendUpdateApply.set({
@@ -714,11 +719,57 @@ function ingestProgress(payload: DesktopUpdateProgress): void {
   })
 }
 
+const INITIAL_UPDATE_CHECK_DELAY_MS = 45_000
+const UPDATE_POLL_INTERVAL_MS = 30 * 60 * 1000
+const UPDATE_FOCUS_COOLDOWN_MS = 30 * 60 * 1000
+
 let pollerStarted = false
+let initialCheckTimer: ReturnType<typeof setTimeout> | null = null
 let backgroundTimer: ReturnType<typeof setInterval> | null = null
 let lastFocusAt = 0
 let connectionUnsub: (() => void) | null = null
+let progressUnsub: (() => void) | null = null
 let lastConnectionMode: string | undefined
+
+function stopBackgroundTimer(): void {
+  if (backgroundTimer !== null) {
+    clearInterval(backgroundTimer)
+    backgroundTimer = null
+  }
+}
+
+function startBackgroundTimer(): void {
+  if (backgroundTimer !== null) {
+    return
+  }
+
+  if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+    return
+  }
+
+  backgroundTimer = setInterval(() => {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      stopBackgroundTimer()
+
+      return
+    }
+
+    void checkUpdates()
+    void checkBackendUpdates()
+  }, UPDATE_POLL_INTERVAL_MS)
+}
+
+function onVisibilityChange(): void {
+  if (typeof document === 'undefined') {
+    return
+  }
+
+  if (document.visibilityState === 'visible') {
+    startBackgroundTimer()
+  } else {
+    stopBackgroundTimer()
+  }
+}
 
 /** Wire up background polling + progress streaming. Idempotent. */
 export function startUpdatePoller(): void {
@@ -733,10 +784,26 @@ export function startUpdatePoller(): void {
   }
 
   pollerStarted = true
-  void checkUpdates()
-  void checkBackendUpdates()
   void refreshDesktopVersion()
-  bridge.onProgress(ingestProgress)
+  progressUnsub?.()
+  progressUnsub = bridge.onProgress(ingestProgress) ?? null
+
+  // Defer the initial network/git update check out of the cold-boot critical
+  // path so startup isn't competing with update probes.
+  initialCheckTimer = setTimeout(() => {
+    initialCheckTimer = null
+
+    if (!pollerStarted) {
+      return
+    }
+
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      return
+    }
+
+    void checkUpdates()
+    void checkBackendUpdates()
+  }, INITIAL_UPDATE_CHECK_DELAY_MS)
 
   // The poller starts at mount, before the gateway connects — so the first
   // backend check above sees mode≠remote and no-ops. Re-check once the
@@ -754,32 +821,40 @@ export function startUpdatePoller(): void {
   })
 
   window.addEventListener('focus', onFocus)
-  backgroundTimer = setInterval(
-    () => {
-      void checkUpdates()
-      void checkBackendUpdates()
-    },
-    30 * 60 * 1000
-  )
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', onVisibilityChange)
+  }
+
+  startBackgroundTimer()
 }
 
 export function stopUpdatePoller(): void {
-  if (backgroundTimer !== null) {
-    clearInterval(backgroundTimer)
-    backgroundTimer = null
+  if (initialCheckTimer !== null) {
+    clearTimeout(initialCheckTimer)
+    initialCheckTimer = null
   }
 
+  stopBackgroundTimer()
+  progressUnsub?.()
+  progressUnsub = null
   connectionUnsub?.()
   connectionUnsub = null
   lastConnectionMode = undefined
+  lastFocusAt = 0
   window.removeEventListener('focus', onFocus)
+
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', onVisibilityChange)
+  }
+
   pollerStarted = false
 }
 
 function onFocus() {
   const now = Date.now()
 
-  if (now - lastFocusAt < 5 * 60 * 1000) {
+  if (now - lastFocusAt < UPDATE_FOCUS_COOLDOWN_MS) {
     return
   }
 

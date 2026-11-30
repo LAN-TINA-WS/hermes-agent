@@ -18,6 +18,7 @@ Security features (based on OWASP + NIST SP 800-63-4 guidance):
 Storage: ~/.hermes/pairing/
 """
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -29,6 +30,15 @@ import time
 from pathlib import Path
 from typing import Optional
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 from gateway.whatsapp_identity import (
     expand_whatsapp_aliases,
     normalize_whatsapp_identifier,
@@ -37,6 +47,8 @@ from hermes_constants import (
     get_default_hermes_root,
     get_hermes_dir,
     get_hermes_home,
+    reset_hermes_home_override,
+    set_hermes_home_override,
 )
 from utils import atomic_replace
 
@@ -57,6 +69,19 @@ MAX_PENDING_PER_PLATFORM = 3        # Max pending codes per platform
 MAX_FAILED_ATTEMPTS = 5             # Failed approvals before lockout
 
 PAIRING_DIR = get_hermes_dir("platforms/pairing", "pairing")
+_INITIAL_PAIRING_DIR = PAIRING_DIR
+_PAIRING_LOCK_TIMEOUT_SECONDS = 5.0
+
+
+def _resolve_default_pairing_dir(home: Optional[Path] = None) -> Path:
+    """Resolve the active pairing directory lazily from ``HERMES_HOME``.
+
+    Preserves compatibility with tests that monkeypatch ``gateway.pairing.PAIRING_DIR``
+    while honoring runtime ``HERMES_HOME`` changes for normal callers.
+    """
+    if home is None and PAIRING_DIR != _INITIAL_PAIRING_DIR:
+        return Path(PAIRING_DIR)
+    return get_hermes_dir("platforms/pairing", "pairing", home=home or get_hermes_home())
 
 
 # Platform value -> its per-platform allowlist env var. When an operator has
@@ -146,20 +171,27 @@ def _user_ids_match(platform: str, left: str, right: str) -> bool:
     return bool(left_aliases and right_aliases and (left_aliases & right_aliases))
 
 
-def _read_allowlist_env(env_var: str) -> str:
+def _read_allowlist_env(
+    env_var: str,
+    *,
+    target_home: Optional[Path] = None,
+    profile: Optional[str] = None,
+) -> str:
     """Read a platform allowlist env var through the profile secret scope.
 
-    Under multiplexing the process env may hold ANOTHER profile's allowlist
-    (first-writer-wins YAML→env bridges), so reads must honor the installed
-    scope's verdict — including a scoped miss returning empty rather than
-    borrowing the process value.  Unscoped callers (single-profile CLI /
-    admin endpoints) keep the legacy ``os.getenv`` read.
-
-    TODO(profile-secrets): the grant mirror below still WRITES through
-    ``hermes_cli.config.save_env_value`` / ``remove_env_value``, which target
-    the root ``.env`` — those writes need a profile-aware counterpart before
-    pairing grants can be mirrored correctly under multiplexing.
+    When ``profile`` and ``target_home`` are explicitly supplied (e.g. from a
+    profile-scoped ``PairingStore(profile="coder")``), read directly from that
+    profile's ``.env`` so approvals/revocations never borrow or mutate the root
+    profile's allowlist.
     """
+    if profile and target_home is not None:
+        try:
+            from agent.secret_scope import load_env_file
+
+            env_map = load_env_file(Path(target_home) / ".env")
+            return (env_map.get(env_var) or "").strip()
+        except Exception:
+            return ""
     try:
         from agent.secret_scope import UnscopedSecretError, get_secret
 
@@ -172,7 +204,60 @@ def _read_allowlist_env(env_var: str) -> str:
     return (os.getenv(env_var) or "").strip()
 
 
-def _sync_allowlist_add(platform: str, user_id: str) -> None:
+def _invalidate_gateway_config_cache_safe() -> None:
+    try:
+        from gateway.config import invalidate_gateway_config_cache
+
+        invalidate_gateway_config_cache()
+    except Exception:
+        pass
+
+
+def _write_profile_env_value(
+    env_var: str,
+    value: Optional[str],
+    *,
+    target_home: Optional[Path] = None,
+    profile: Optional[str] = None,
+) -> None:
+    """Persist or remove ``env_var`` in the target profile's ``.env``.
+
+    When ``profile`` is a non-default named profile, temporarily redirect
+    ``HERMES_HOME`` via the context-local override and restore process-global
+    ``os.environ[env_var]`` afterward so mutating a secondary profile never
+    leaks into the default profile's process environment.
+    """
+    from hermes_cli.config import remove_env_value, save_env_value
+
+    scoped_non_default = bool(profile and profile != "default" and target_home is not None)
+    token = None
+    had_prev = env_var in os.environ
+    prev_val = os.environ.get(env_var)
+    if target_home is not None and profile:
+        token = set_hermes_home_override(str(target_home))
+    try:
+        if value is not None:
+            save_env_value(env_var, value)
+        else:
+            remove_env_value(env_var)
+    finally:
+        if token is not None:
+            reset_hermes_home_override(token)
+        if scoped_non_default:
+            if had_prev and prev_val is not None:
+                os.environ[env_var] = prev_val
+            else:
+                os.environ.pop(env_var, None)
+    _invalidate_gateway_config_cache_safe()
+
+
+def _sync_allowlist_add(
+    platform: str,
+    user_id: str,
+    *,
+    target_home: Optional[Path] = None,
+    profile: Optional[str] = None,
+) -> None:
     """Add ``user_id`` to the platform allowlist env var IF one is configured.
 
     Option (i): only materialize the grant into the allowlist when the operator
@@ -184,7 +269,7 @@ def _sync_allowlist_add(platform: str, user_id: str) -> None:
     env_var = _allowlist_env_for_platform(platform)
     if not env_var:
         return
-    current = _read_allowlist_env(env_var)
+    current = _read_allowlist_env(env_var, target_home=target_home, profile=profile)
     if not current:
         return  # No allowlist configured — leave the gateway open (option i).
     ids = _split_allowlist(current)
@@ -192,32 +277,46 @@ def _sync_allowlist_add(platform: str, user_id: str) -> None:
         return  # Already covered.
     ids.append(str(user_id))
     try:
-        from hermes_cli.config import save_env_value
-
-        save_env_value(env_var, ",".join(ids))
+        _write_profile_env_value(
+            env_var,
+            ",".join(ids),
+            target_home=target_home,
+            profile=profile,
+        )
     except Exception:
         # Best-effort: the pairing store grant still authorizes via the union,
         # so a failure here degrades to "grant recorded but not mirrored".
         pass
 
 
-def _iter_live_gateway_adapters():
-    """Yield adapters from the in-process GatewayRunner, if one is running."""
-    try:
-        from gateway.run import _gateway_runner_ref
+def _iter_live_gateway_adapters(
+    *,
+    runner: Optional[object] = None,
+    profile: Optional[str] = None,
+):
+    """Yield adapters from the in-process GatewayRunner, optionally filtered by profile."""
+    if runner is None:
+        try:
+            from gateway.run import _gateway_runner_ref
 
-        runner = _gateway_runner_ref()
-    except Exception:
-        return
+            runner = _gateway_runner_ref()
+        except Exception:
+            return
     if runner is None:
         return
-    adapters = getattr(runner, "adapters", None) or {}
-    for adapter in adapters.values():
-        if adapter is not None:
-            yield adapter
+    if profile is None or profile == "default":
+        adapters = getattr(runner, "adapters", None) or {}
+        for adapter in adapters.values():
+            if adapter is not None:
+                yield adapter
     profile_adapters = getattr(runner, "_profile_adapters", None) or {}
-    for mapping in profile_adapters.values():
-        for adapter in (mapping or {}).values():
+    if profile is None:
+        for mapping in profile_adapters.values():
+            for adapter in (mapping or {}).values():
+                if adapter is not None:
+                    yield adapter
+    elif profile != "default":
+        for adapter in (profile_adapters.get(profile) or {}).values():
             if adapter is not None:
                 yield adapter
 
@@ -258,38 +357,60 @@ def _purge_allowlist_entries(entries, platform: str, user_id: str):
     return entries
 
 
-def _sync_live_adapter_allowlist_remove(platform: str, user_id: str) -> None:
+def _purge_user_from_adapter_allowlists(adapter, platform_name: str, user_id: str) -> None:
+    """Remove ``user_id`` from every cached allowlist container on ``adapter``."""
+    for attr in ("_allow_from", "_allowed_user_ids", "_allowed_users", "_allowed_group_users"):
+        if hasattr(adapter, attr):
+            try:
+                current_val = getattr(adapter, attr)
+                if current_val is not None:
+                    setattr(
+                        adapter,
+                        attr,
+                        _purge_allowlist_entries(current_val, platform_name, user_id),
+                    )
+            except Exception:
+                pass
+    extra = getattr(getattr(adapter, "config", None), "extra", None)
+    if isinstance(extra, dict) and "allow_from" in extra:
+        try:
+            extra["allow_from"] = _purge_allowlist_entries(
+                extra.get("allow_from"), platform_name, user_id
+            )
+        except Exception:
+            pass
+
+
+def _sync_live_adapter_allowlist_remove(
+    platform: str,
+    user_id: str,
+    *,
+    profile: Optional[str] = None,
+    runner: Optional[object] = None,
+) -> None:
     """Clear revoked principals from in-process adapter allowlist snapshots.
 
-    ``WhatsAppAdapter`` (and Cloud) snapshot ``_allow_from`` at construction.
-    Pairing revoke updates ``WHATSAPP_ALLOWED_USERS`` / cloud env, but when the
-    revoked principal was the sole entry the env key is removed entirely.
-    Intake must not keep authorizing from the stale snapshot until restart.
+    Adapters (WhatsApp, Discord, Feishu, DingTalk, Weixin) snapshot their
+    allowlist sets at construction. Pairing revoke updates the platform's
+    ``*_ALLOWED_USERS`` env var, and must also purge matching entries from
+    live adapter snapshots so revocation takes effect without a restart.
     """
     platform_name = (platform or "").strip().lower()
     if not platform_name or not str(user_id or "").strip():
         return
-    for adapter in _iter_live_gateway_adapters():
+    for adapter in _iter_live_gateway_adapters(runner=runner, profile=profile):
         if _adapter_platform_name(adapter) != platform_name:
             continue
-        if hasattr(adapter, "_allow_from"):
-            try:
-                adapter._allow_from = _purge_allowlist_entries(
-                    set(adapter._allow_from or ()), platform_name, user_id
-                )
-            except Exception:
-                pass
-        extra = getattr(getattr(adapter, "config", None), "extra", None)
-        if isinstance(extra, dict) and "allow_from" in extra:
-            try:
-                extra["allow_from"] = _purge_allowlist_entries(
-                    extra.get("allow_from"), platform_name, user_id
-                )
-            except Exception:
-                pass
+        _purge_user_from_adapter_allowlists(adapter, platform_name, user_id)
 
 
-def _sync_allowlist_remove(platform: str, user_id: str) -> None:
+def _sync_allowlist_remove(
+    platform: str,
+    user_id: str,
+    *,
+    target_home: Optional[Path] = None,
+    profile: Optional[str] = None,
+) -> None:
     """Remove ``user_id`` (and WhatsApp alias equivalents) from the allowlist.
 
     Matching must mirror PairingStore / authz WhatsApp alias rules: approve
@@ -298,13 +419,13 @@ def _sync_allowlist_remove(platform: str, user_id: str) -> None:
     would leave the allowlist entry and keep the sender authorized.
 
     Also clears matching entries from any in-process platform adapter
-    ``_allow_from`` snapshot so sole-entry revocation is effective without a
+    allowlist snapshot so sole-entry revocation is effective without a
     gateway restart.
     """
     env_var = _allowlist_env_for_platform(platform)
     if not env_var:
         return
-    current = _read_allowlist_env(env_var)
+    current = _read_allowlist_env(env_var, target_home=target_home, profile=profile)
     if not current:
         return  # No allowlist configured — do not touch config-only snapshots.
     ids = _split_allowlist(current)
@@ -316,15 +437,239 @@ def _sync_allowlist_remove(platform: str, user_id: str) -> None:
     if len(remaining) == len(ids):
         return  # Not present.
     try:
-        from hermes_cli.config import save_env_value, remove_env_value
-
-        if remaining:
-            save_env_value(env_var, ",".join(remaining))
-        else:
-            remove_env_value(env_var)
+        _write_profile_env_value(
+            env_var,
+            ",".join(remaining) if remaining else None,
+            target_home=target_home,
+            profile=profile,
+        )
     except Exception:
         pass
-    _sync_live_adapter_allowlist_remove(platform, user_id)
+    _sync_live_adapter_allowlist_remove(platform, user_id, profile=profile)
+
+
+_ENV_SYNC_LOCK = threading.Lock()
+# path_key -> (env_sig, rev_sig, auth_env_map)
+_ENV_SYNC_CACHE: dict[str, tuple[tuple[bool, int, int], tuple[bool, int, int], dict[str, str]]] = {}
+
+
+def _is_auth_allowlist_env_key(key: str) -> bool:
+    if key in {"GATEWAY_ALLOWED_USERS", "GATEWAY_ALLOW_ALL_USERS"}:
+        return True
+    return key.endswith((
+        "_ALLOWED_USERS",
+        "_ALLOW_ALL_USERS",
+        "_GROUP_ALLOWED_USERS",
+        "_GROUP_ALLOWED_CHATS",
+    ))
+
+
+def _stat_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _resolve_profile_home_for_sync(
+    home: Optional[Path] = None,
+    profile: Optional[str] = None,
+) -> Path:
+    if home is not None:
+        return Path(home)
+    if profile:
+        root = get_default_hermes_root()
+        return root if profile == "default" else root / "profiles" / profile
+    return get_hermes_home()
+
+
+def _revocations_path_for_home(target_home: Path, *, profile: Optional[str] = None) -> Path:
+    if profile:
+        pdir = get_hermes_dir("platforms/pairing", "pairing", home=target_home)
+    else:
+        pdir = _resolve_default_pairing_dir(home=target_home)
+    return pdir / "_revocations.json"
+
+
+def _apply_disk_revocations_to_adapter(
+    adapter,
+    revocations: dict,
+    auth_env_map: dict[str, str],
+) -> None:
+    """Purge disk-recorded revocations from an adapter's cached allowlists."""
+    platform_name = _adapter_platform_name(adapter)
+    if not platform_name:
+        return
+    platform_revs = revocations.get(platform_name)
+    if not isinstance(platform_revs, dict) or not platform_revs:
+        return
+    env_var = _allowlist_env_for_platform(platform_name)
+    disk_ids = _split_allowlist(auth_env_map.get(env_var, "")) if env_var else []
+    for revoked_uid in list(platform_revs.keys()):
+        # If the operator explicitly re-added the user to .env, honor .env.
+        if any(_user_ids_match(platform_name, d_id, revoked_uid) for d_id in disk_ids):
+            continue
+        _purge_user_from_adapter_allowlists(adapter, platform_name, revoked_uid)
+
+
+def sync_allowlist_env_from_disk(
+    home: Optional[Path] = None,
+    *,
+    profile: Optional[str] = None,
+    runner: Optional[object] = None,
+) -> bool:
+    """Sync allowlist env vars and live adapter snapshots when CLI/Dashboard edits disk.
+
+    Handles cross-process pairing revocations (``hermes pairing revoke`` or
+    Dashboard revoke) without requiring a gateway restart:
+    - Detects ``.env`` mtime/size changes and reloads/unsets ``*_ALLOWED_USERS``
+      and ``*_ALLOW_ALL_USERS`` keys in ``os.environ`` (for the unscoped/default
+      profile) and invalidates the gateway config cache.
+    - Detects ``_revocations.json`` changes written by ``PairingStore.revoke()``
+      and purges revoked users from live adapter allowlist snapshots and from
+      stale in-memory ``os.environ`` entries even if the key was removed from
+      ``.env`` before the first sync baseline.
+    """
+    target_home = _resolve_profile_home_for_sync(home=home, profile=profile)
+    env_path = target_home / ".env"
+    rev_path = _revocations_path_for_home(target_home, profile=profile)
+
+    env_sig = _stat_sig(env_path)
+    rev_sig = _stat_sig(rev_path)
+    if not env_sig[0] and not rev_sig[0]:
+        return False
+
+    cache_key = f"{target_home}|{profile or ''}"
+    with _ENV_SYNC_LOCK:
+        cached = _ENV_SYNC_CACHE.get(cache_key)
+        if cached is not None and cached[0] == env_sig and cached[1] == rev_sig:
+            return False
+
+        prev_auth = cached[2] if cached is not None else None
+        new_auth: dict[str, str] = {}
+        if env_sig[0]:
+            try:
+                from agent.secret_scope import load_env_file
+
+                raw_env = load_env_file(env_path)
+                new_auth = {
+                    k: v for k, v in raw_env.items() if _is_auth_allowlist_env_key(k)
+                }
+            except Exception:
+                new_auth = dict(prev_auth or {})
+
+        revocations = _load_json_file(rev_path) if rev_sig[0] else {}
+
+        # Only mutate process-global os.environ when evaluating the unscoped /
+        # default profile (never pollute os.environ from a secondary profile).
+        can_update_os_environ = (profile is None or profile == "default")
+        if can_update_os_environ:
+            try:
+                from agent.secret_scope import current_secret_scope
+
+                if current_secret_scope() is not None:
+                    can_update_os_environ = False
+            except Exception:
+                pass
+
+        if can_update_os_environ:
+            if env_sig[0]:
+                for k, v in new_auth.items():
+                    if os.environ.get(k) != v:
+                        os.environ[k] = v
+                if prev_auth is not None:
+                    for k in prev_auth:
+                        if k not in new_auth:
+                            os.environ.pop(k, None)
+            # Even if .env's key was completely removed before our first
+            # baseline, honor _revocations.json against stale os.environ keys.
+            if isinstance(revocations, dict):
+                for plat, plat_revs in revocations.items():
+                    if not isinstance(plat_revs, dict) or not plat_revs:
+                        continue
+                    env_var = _allowlist_env_for_platform(plat)
+                    if not env_var:
+                        continue
+                    cur_val = os.environ.get(env_var, "")
+                    if not cur_val:
+                        continue
+                    disk_val = new_auth.get(env_var, "")
+                    disk_ids = _split_allowlist(disk_val)
+                    cur_ids = _split_allowlist(cur_val)
+                    filtered = [
+                        uid for uid in cur_ids
+                        if uid == "*"
+                        or any(_user_ids_match(plat, uid, d_id) for d_id in disk_ids)
+                        or not any(_user_ids_match(plat, uid, r_id) for r_id in plat_revs)
+                    ]
+                    if len(filtered) != len(cur_ids):
+                        if filtered:
+                            os.environ[env_var] = ",".join(filtered)
+                        else:
+                            os.environ.pop(env_var, None)
+
+        # Refresh live adapters for removed .env IDs and disk revocations.
+        if prev_auth is not None:
+            for env_key, old_val in prev_auth.items():
+                if not env_key.endswith("_ALLOWED_USERS") or env_key == "GATEWAY_ALLOWED_USERS":
+                    continue
+                old_ids = set(_split_allowlist(old_val))
+                new_ids = set(_split_allowlist(new_auth.get(env_key, "")))
+                removed_ids = old_ids - new_ids
+                if not removed_ids:
+                    continue
+                for plat_name, mapped_var in _PLATFORM_ALLOWLIST_ENV.items():
+                    if mapped_var == env_key:
+                        for removed_uid in removed_ids:
+                            _sync_live_adapter_allowlist_remove(
+                                plat_name, removed_uid, profile=profile, runner=runner
+                            )
+                        break
+
+        if isinstance(revocations, dict) and revocations:
+            for adapter in _iter_live_gateway_adapters(runner=runner, profile=profile):
+                _apply_disk_revocations_to_adapter(adapter, revocations, new_auth)
+
+        _ENV_SYNC_CACHE[cache_key] = (env_sig, rev_sig, new_auth)
+
+    _invalidate_gateway_config_cache_safe()
+    return True
+
+
+def sync_live_adapter_allowlist_from_disk(adapter) -> None:
+    """Fast stat-guarded allowlist refresh for adapters with cached allowlist sets."""
+    if adapter is None:
+        return
+    try:
+        profile = getattr(adapter, "_profile_name", None)
+        explicit_home = getattr(adapter, "_hermes_home", None)
+        target_home = _resolve_profile_home_for_sync(
+            home=Path(explicit_home) if explicit_home else None,
+            profile=profile,
+        )
+        env_path = target_home / ".env"
+        rev_path = _revocations_path_for_home(target_home, profile=profile)
+        sig = (_stat_sig(env_path), _stat_sig(rev_path))
+        if not sig[0][0] and not sig[1][0]:
+            return
+        if getattr(adapter, "_allowlist_sync_sig", None) == sig:
+            return
+        sync_allowlist_env_from_disk(home=target_home, profile=profile)
+        new_auth: dict[str, str] = {}
+        if sig[0][0]:
+            from agent.secret_scope import load_env_file
+
+            raw_env = load_env_file(env_path)
+            new_auth = {
+                k: v for k, v in raw_env.items() if _is_auth_allowlist_env_key(k)
+            }
+        revocations = _load_json_file(rev_path) if sig[1][0] else {}
+        if isinstance(revocations, dict) and revocations:
+            _apply_disk_revocations_to_adapter(adapter, revocations, new_auth)
+        adapter._allowlist_sync_sig = sig
+    except Exception:
+        pass
 
 
 def _load_json_file(path: Path) -> dict:
@@ -371,7 +716,7 @@ def _migrate_split_pairing_dirs(
     home = home or get_hermes_home()
     old_dir = home / "pairing"
     new_dir = home / "platforms" / "pairing"
-    active = active or PAIRING_DIR
+    active = active or _resolve_default_pairing_dir(home=home)
     alternate = new_dir if active.resolve() == old_dir.resolve() else old_dir
     _merge_pairing_dir(active, alternate)
 
@@ -419,8 +764,9 @@ class PairingStore:
     """
 
     def __init__(self, profile: Optional[str] = None):
-        # Resolve storage directory lazily — tests use a temp HERMES_HOME
-        # and PairingStore may be constructed before the env is set.
+        # Resolve storage directory lazily from HERMES_HOME so runtime changes
+        # (tests, profile switches, multiplex) are honored instead of freezing
+        # the import-time directory.
         if profile:
             root = get_default_hermes_root()
             profile_home = (
@@ -428,13 +774,15 @@ class PairingStore:
                 if profile == "default"
                 else root / "profiles" / profile
             )
+            self._home = profile_home
             self._dir = get_hermes_dir(
                 "platforms/pairing",
                 "pairing",
                 home=profile_home,
             )
         else:
-            self._dir = PAIRING_DIR
+            self._home = get_hermes_home()
+            self._dir = _resolve_default_pairing_dir()
         self._dir.mkdir(parents=True, exist_ok=True)
         if profile:
             # Explicit stores must resolve exactly as a standalone
@@ -444,11 +792,124 @@ class PairingStore:
         else:
             # Heal installs whose global pairing data ended up split across
             # the legacy and new directories.
-            _migrate_split_pairing_dirs()
-        # Protects all read-modify-write cycles. The gateway runs multiple
-        # platform adapters concurrently in threads sharing one PairingStore.
+            _migrate_split_pairing_dirs(home=self._home, active=self._dir)
+        # Protects all read-modify-write cycles (both across threads via RLock
+        # and across processes via _file_lock on .pairing.lock).
         self._lock = threading.RLock()
+        self._lock_local = threading.local()
         self._profile = profile  # for diagnostics / log lines
+
+    @contextlib.contextmanager
+    def _file_lock(self):
+        """Acquire both the in-process RLock and a cross-process file lock."""
+        with self._lock:
+            depth = getattr(self._lock_local, "depth", 0)
+            if depth > 0:
+                self._lock_local.depth = depth + 1
+                try:
+                    yield
+                finally:
+                    self._lock_local.depth = depth
+                return
+
+            self._lock_local.depth = 1
+            lock_fd = None
+            try:
+                self._dir.mkdir(parents=True, exist_ok=True)
+                lock_path = self._dir / ".pairing.lock"
+                lock_fd = open(lock_path, "a+", encoding="utf-8")
+                deadline = time.monotonic() + _PAIRING_LOCK_TIMEOUT_SECONDS
+                if fcntl is not None:
+                    while True:
+                        try:
+                            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except (OSError, IOError):
+                            if time.monotonic() >= deadline:
+                                lock_fd.close()
+                                lock_fd = None
+                                break
+                            time.sleep(0.05)
+                elif msvcrt is not None:
+                    while True:
+                        try:
+                            lock_fd.seek(0)
+                            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
+                            break
+                        except (OSError, IOError):
+                            if time.monotonic() >= deadline:
+                                lock_fd.close()
+                                lock_fd = None
+                                break
+                            time.sleep(0.05)
+            except (OSError, IOError):
+                if lock_fd is not None:
+                    try:
+                        lock_fd.close()
+                    except OSError:
+                        pass
+                    lock_fd = None
+            try:
+                yield
+            finally:
+                if lock_fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                        elif msvcrt is not None:
+                            lock_fd.seek(0)
+                            msvcrt.locking(lock_fd.fileno(), msvcrt.LK_UNLCK, 1)
+                    except (OSError, IOError):
+                        pass
+                    finally:
+                        try:
+                            lock_fd.close()
+                        except OSError:
+                            pass
+                self._lock_local.depth = 0
+
+    def _revocations_path(self) -> Path:
+        return self._dir / "_revocations.json"
+
+    def _record_revocation(self, platform: str, user_id: str) -> None:
+        """Record a revocation on disk so a live gateway process picks it up."""
+        path = self._revocations_path()
+        data = self._load_json(path)
+        if not isinstance(data, dict):
+            data = {}
+        plat_key = (platform or "").strip().lower()
+        plat_map = data.get(plat_key)
+        if not isinstance(plat_map, dict):
+            plat_map = {}
+        norm_id = self._normalize_user_id(plat_key, user_id)
+        if norm_id:
+            plat_map[norm_id] = time.time()
+            data[plat_key] = plat_map
+            self._save_json(path, data)
+
+    def _clear_revocation(self, platform: str, user_id: str) -> None:
+        """Clear any prior revocation record when a user is re-approved."""
+        path = self._revocations_path()
+        if not path.exists():
+            return
+        data = self._load_json(path)
+        if not isinstance(data, dict):
+            return
+        plat_key = (platform or "").strip().lower()
+        plat_map = data.get(plat_key)
+        if not isinstance(plat_map, dict):
+            return
+        removed = False
+        for uid in list(plat_map.keys()):
+            if self._user_ids_match(plat_key, uid, user_id):
+                del plat_map[uid]
+                removed = True
+        if removed:
+            if plat_map:
+                data[plat_key] = plat_map
+            else:
+                data.pop(plat_key, None)
+            self._save_json(path, data)
 
     @property
     def profile(self) -> Optional[str]:
@@ -532,32 +993,39 @@ class PairingStore:
         return results
 
     def _approve_user(self, platform: str, user_id: str, user_name: str = "") -> None:
-        """Add a user to the approved list. Must be called under self._lock."""
-        approved = self._load_json(self._approved_path(platform))
-        normalized_user_id = self._normalize_user_id(platform, user_id)
-        duplicate_ids = [
-            approved_user_id
-            for approved_user_id in approved
-            if self._user_ids_match(platform, approved_user_id, normalized_user_id)
-        ]
-        for approved_user_id in duplicate_ids:
-            del approved[approved_user_id]
+        """Add a user to the approved list. Must be called under self._file_lock()."""
+        with self._file_lock():
+            approved = self._load_json(self._approved_path(platform))
+            normalized_user_id = self._normalize_user_id(platform, user_id)
+            duplicate_ids = [
+                approved_user_id
+                for approved_user_id in approved
+                if self._user_ids_match(platform, approved_user_id, normalized_user_id)
+            ]
+            for approved_user_id in duplicate_ids:
+                del approved[approved_user_id]
 
-        approved[normalized_user_id] = {
-            "user_name": user_name,
-            "approved_at": time.time(),
-        }
-        self._save_json(self._approved_path(platform), approved)
+            approved[normalized_user_id] = {
+                "user_name": user_name,
+                "approved_at": time.time(),
+            }
+            self._save_json(self._approved_path(platform), approved)
+            self._clear_revocation(platform, normalized_user_id)
 
-        # Mirror the grant into the operator's allowlist when one is configured
-        # (option i), so the pairing store and the allowlist stay a single
-        # visible source of truth. No-op on open gateways.
-        _sync_allowlist_add(platform, normalized_user_id)
+            # Mirror the grant into the operator's allowlist when one is configured
+            # (option i), targeting this store's own profile home so secondary
+            # profiles never leak approvals into the root .env.
+            _sync_allowlist_add(
+                platform,
+                normalized_user_id,
+                target_home=self._home,
+                profile=self._profile,
+            )
 
     def revoke(self, platform: str, user_id: str) -> bool:
         """Remove a user from the approved list. Returns True if found."""
         path = self._approved_path(platform)
-        with self._lock:
+        with self._file_lock():
             approved = self._load_json(path)
             matching_ids = [
                 approved_user_id
@@ -568,10 +1036,16 @@ class PairingStore:
                 for approved_user_id in matching_ids:
                     del approved[approved_user_id]
                 self._save_json(path, approved)
+                self._record_revocation(platform, user_id)
                 # Keep the allowlist mirror in sync: revoking a paired user
-                # also removes the entry the approval added (option i). No-op if
-                # the user was added to the allowlist by other means.
-                _sync_allowlist_remove(platform, user_id)
+                # also removes the entry the approval added (option i) in the
+                # matching profile's .env and live adapter snapshots.
+                _sync_allowlist_remove(
+                    platform,
+                    user_id,
+                    target_home=self._home,
+                    profile=self._profile,
+                )
                 return True
         return False
 
@@ -620,7 +1094,7 @@ class PairingStore:
         The code is NOT stored in plaintext.  Only a salted SHA-256 hash is
         persisted so that reading the pending file does not reveal codes.
         """
-        with self._lock:
+        with self._file_lock():
             self._cleanup_expired(platform)
             normalized_user_id = self._normalize_user_id(platform, user_id)
 
@@ -677,7 +1151,7 @@ class PairingStore:
         pre-upgrade pending.json files) are silently ignored — they get
         pruned at TTL by ``_cleanup_expired``.
         """
-        with self._lock:
+        with self._file_lock():
             self._cleanup_expired(platform)
             code = code.upper().strip()
 
@@ -750,7 +1224,7 @@ class PairingStore:
         expired", not an attack. Counting it here let a few GUI clicks on a
         stale list lock the operator out of the CLI's code path too.
         """
-        with self._lock:
+        with self._file_lock():
             self._cleanup_expired(platform)
             request_id = str(request_id or "").strip().lower()
             if not request_id:
@@ -776,7 +1250,7 @@ class PairingStore:
         id — they report an empty ``request_id`` and age out at TTL.
         """
         results = []
-        with self._lock:
+        with self._file_lock():
             platforms = [platform] if platform else self._all_platforms("pending")
             for p in platforms:
                 self._cleanup_expired(p)
@@ -802,7 +1276,7 @@ class PairingStore:
 
     def clear_pending(self, platform: str = None) -> int:
         """Clear all pending requests. Returns count removed."""
-        with self._lock:
+        with self._file_lock():
             count = 0
             platforms = [platform] if platform else self._all_platforms("pending")
             for p in platforms:

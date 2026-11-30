@@ -37,23 +37,24 @@ import platform
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
+from typing import Any, Dict, List, Optional
 
 _IS_WINDOWS = platform.system() == "Windows"
 _WIN_ERROR_INVALID_FUNCTION = 1
 _WIN_ERROR_INVALID_HANDLE = 6
 _WIN_ERROR_BROKEN_PIPE = 109
 _WIN_ERROR_PIPE_NOT_CONNECTED = 233
+_WIN_PROCESS_TERMINATE = 0x0001
+_WIN_PROCESS_SET_QUOTA = 0x0100
 _WIN_KERNEL32 = None
 
 
-def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
-    """Non-blocking check for available bytes on a Win32 pipe handle.
-
-    Returns ``(ok, bytes_available, last_error)``.
-    """
+def _get_win_kernel32():
+    """Return a cached kernel32 WinDLL handle with 64-bit-safe prototypes."""
     global _WIN_KERNEL32
     import ctypes
     from ctypes import wintypes
@@ -69,11 +70,32 @@ def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
             ctypes.POINTER(wintypes.DWORD),
         ]
         k32.PeekNamedPipe.restype = wintypes.BOOL
+        k32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
         _WIN_KERNEL32 = k32
+    return _WIN_KERNEL32
 
+
+def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
+    """Non-blocking check for available bytes on a Win32 pipe handle.
+
+    Returns ``(ok, bytes_available, last_error)``.
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = _get_win_kernel32()
     avail = wintypes.DWORD(0)
     ctypes.set_last_error(0)
-    ok = _WIN_KERNEL32.PeekNamedPipe(
+    ok = k32.PeekNamedPipe(
         wintypes.HANDLE(handle),
         None,
         0,
@@ -83,10 +105,101 @@ def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
     )
     err = 0 if ok else int(ctypes.get_last_error())
     return bool(ok), int(avail.value), err
+
+
+def _win_create_and_assign_job(pid: Optional[int]) -> Optional[int]:
+    """Create a Win32 Job Object and assign *pid* to it (best-effort, fail-open).
+
+    Returns the integer Job HANDLE on success, or ``None`` on non-Windows or
+    if creation/assignment fails.
+    """
+    if sys.platform != "win32" or not pid:
+        return None
+    try:
+        from ctypes import wintypes
+
+        k32 = _get_win_kernel32()
+        h_job = k32.CreateJobObjectW(None, None)
+        if not h_job:
+            return None
+        h_proc = k32.OpenProcess(
+            _WIN_PROCESS_SET_QUOTA | _WIN_PROCESS_TERMINATE,
+            False,
+            int(pid),
+        )
+        if not h_proc:
+            k32.CloseHandle(wintypes.HANDLE(h_job))
+            return None
+        try:
+            ok = k32.AssignProcessToJobObject(
+                wintypes.HANDLE(h_job),
+                wintypes.HANDLE(h_proc),
+            )
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(h_proc))
+        if not ok:
+            k32.CloseHandle(wintypes.HANDLE(h_job))
+            return None
+        return int(h_job)
+    except Exception:
+        return None
+
+
+def _win_terminate_job(job_handle: Optional[int]) -> bool:
+    """Terminate all processes in a Win32 Job Object (best-effort)."""
+    if sys.platform != "win32" or not job_handle:
+        return False
+    try:
+        from ctypes import wintypes
+
+        return bool(_get_win_kernel32().TerminateJobObject(wintypes.HANDLE(job_handle), 1))
+    except Exception:
+        return False
+
+
+def _win_close_job(job_handle: Optional[int]) -> None:
+    """Close a Win32 Job Object handle (best-effort)."""
+    if sys.platform != "win32" or not job_handle:
+        return
+    try:
+        from ctypes import wintypes
+
+        _get_win_kernel32().CloseHandle(wintypes.HANDLE(job_handle))
+    except Exception:
+        pass
+
+
+def _close_winpty_handles(pty: Any) -> None:
+    """Best-effort close of pywinpty's underlying socket/ConPTY handles on Windows.
+
+    Explicitly closes ``fileobj`` and ``_server`` regardless of ``pty.closed``
+    so blocked readers unblock and ConPTY sockets/handles do not leak.
+    """
+    if pty is None:
+        return
+    for attr in ("fileobj", "_server"):
+        obj = getattr(pty, attr, None)
+        if obj is not None:
+            close_fn = getattr(obj, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    close_pty = getattr(pty, "close", None)
+    if callable(close_pty):
+        try:
+            close_pty(force=False)
+        except TypeError:
+            try:
+                close_pty()
+            except Exception:
+                pass
+        except Exception:
+            pass
 from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
 from hermes_cli._subprocess_compat import windows_hide_flags
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
 
 from hermes_cli.config import get_hermes_home
 
@@ -179,6 +292,7 @@ class ProcessSession:
     _lock: threading.Lock = field(default_factory=threading.Lock)
     _reader_thread: Optional[threading.Thread] = field(default=None, repr=False)
     _pty: Any = field(default=None, repr=False)  # ptyprocess handle (when use_pty=True)
+    _win_job_handle: Optional[int] = field(default=None, repr=False)  # Win32 Job Object handle
 
 
 class ProcessRegistry:
@@ -736,6 +850,16 @@ class ProcessRegistry:
         session_key: str = "",
         env_vars: dict = None,
         use_pty: bool = False,
+        pipe_stdin: bool = False,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
     ) -> ProcessSession:
         """
         Spawn a background process locally.
@@ -746,6 +870,9 @@ class ProcessRegistry:
             use_pty: If True, use a pseudo-terminal via ptyprocess for interactive
                      CLI tools (Codex, Claude Code, Python REPL). Falls back to
                      subprocess.Popen if ptyprocess is not installed.
+            pipe_stdin: If True (non-PTY path), attach ``subprocess.PIPE`` to
+                     stdin so ``write_stdin`` / ``submit_stdin`` / ``close_stdin``
+                     work. Defaults to ``False`` (``subprocess.DEVNULL``).
         """
         # Guard against the `A && B &` subshell-wait trap (issue #68915).
         # Bash parses ``A && B &`` as ``(A && B) &`` — a subshell that holds
@@ -763,6 +890,15 @@ class ProcessRegistry:
             session_key=session_key,
             cwd=_resolve_safe_cwd(cwd or os.getcwd()),
             started_at=time.time(),
+            watcher_platform=watcher_platform,
+            watcher_chat_id=watcher_chat_id,
+            watcher_user_id=watcher_user_id,
+            watcher_user_name=watcher_user_name,
+            watcher_thread_id=watcher_thread_id,
+            watcher_message_id=watcher_message_id,
+            watcher_interval=watcher_interval,
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
         )
 
         if use_pty:
@@ -783,8 +919,19 @@ class ProcessRegistry:
                 )
                 session.pid = pty_proc.pid
                 session.host_start_time = self._safe_host_start_time(session.pid)
+                if sys.platform == "win32" and session.pid:
+                    session._win_job_handle = _win_create_and_assign_job(session.pid)
                 # Store the pty handle on the session for read/write
                 session._pty = pty_proc
+
+                # Register in _running BEFORE starting the reader thread so a
+                # fast-exiting process can never race past _move_to_finished
+                # with was_running=False and drop notify_on_complete.
+                with self._lock:
+                    self._prune_if_needed()
+                    self._running[session.id] = session
+
+                self._write_checkpoint()
 
                 # PTY reader thread
                 reader = threading.Thread(
@@ -796,11 +943,6 @@ class ProcessRegistry:
                 session._reader_thread = reader
                 reader.start()
 
-                with self._lock:
-                    self._prune_if_needed()
-                    self._running[session.id] = session
-
-                self._write_checkpoint()
                 return session
 
             except ImportError:
@@ -828,7 +970,7 @@ class ProcessRegistry:
             errors="replace",
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
+            stdin=subprocess.PIPE if pipe_stdin else subprocess.DEVNULL,
             start_new_session=True,
             **_popen_kwargs,
         )
@@ -836,8 +978,19 @@ class ProcessRegistry:
         session.process = proc
         session.pid = proc.pid
         session.host_start_time = self._safe_host_start_time(session.pid)
+        if sys.platform == "win32" and session.pid:
+            session._win_job_handle = _win_create_and_assign_job(session.pid)
 
         try:
+            # Register in _running BEFORE starting the reader thread so a
+            # fast-exiting command cannot finish before registration and lose
+            # its notify_on_complete event.
+            with self._lock:
+                self._prune_if_needed()
+                self._running[session.id] = session
+
+            self._write_checkpoint()
+
             # Start output reader thread
             reader = threading.Thread(
                 target=self._reader_loop,
@@ -847,17 +1000,16 @@ class ProcessRegistry:
             )
             session._reader_thread = reader
             reader.start()
-
-            with self._lock:
-                self._prune_if_needed()
-                self._running[session.id] = session
-
-            self._write_checkpoint()
         except Exception:
+            with self._lock:
+                self._running.pop(session.id, None)
             # Post-Popen setup failed — kill the orphaned subprocess (and any
             # descendants spawned via setsid) before re-raising so they do not
             # leak as untracked background processes.
             try:
+                if session._win_job_handle:
+                    _win_terminate_job(session._win_job_handle)
+                    self._close_session_win_job(session)
                 if not _IS_WINDOWS:
                     try:
                         kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
@@ -884,6 +1036,15 @@ class ProcessRegistry:
         task_id: str = "",
         session_key: str = "",
         timeout: int = 10,
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
+        watcher_platform: str = "",
+        watcher_chat_id: str = "",
+        watcher_user_id: str = "",
+        watcher_user_name: str = "",
+        watcher_thread_id: str = "",
+        watcher_message_id: str = "",
+        watcher_interval: int = 0,
     ) -> ProcessSession:
         """
         Spawn a background process through a non-local environment backend.
@@ -905,6 +1066,15 @@ class ProcessRegistry:
             started_at=time.time(),
             env_ref=env,
             pid_scope="sandbox",
+            watcher_platform=watcher_platform,
+            watcher_chat_id=watcher_chat_id,
+            watcher_user_id=watcher_user_id,
+            watcher_user_name=watcher_user_name,
+            watcher_thread_id=watcher_thread_id,
+            watcher_message_id=watcher_message_id,
+            watcher_interval=watcher_interval,
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns) if watch_patterns else [],
         )
 
         # Run the command in the sandbox with output capture
@@ -956,6 +1126,11 @@ class ProcessRegistry:
             session.output_buffer = f"Failed to start: {e}"
 
         if not session.exited:
+            with self._lock:
+                self._prune_if_needed()
+                self._running[session.id] = session
+            self._write_checkpoint()
+
             # Start a poller thread that periodically reads the log file
             reader = threading.Thread(
                 target=self._env_poller_loop,
@@ -965,14 +1140,6 @@ class ProcessRegistry:
             )
             session._reader_thread = reader
             reader.start()
-
-        with self._lock:
-            self._prune_if_needed()
-            if not session.exited:
-                self._running[session.id] = session
-
-        if not session.exited:
-            self._write_checkpoint()
 
         return session
 
@@ -1322,7 +1489,9 @@ class ProcessRegistry:
                 pty.wait()
             except Exception as e:
                 logger.debug("PTY wait timed out or failed: %s", e)
-            if fd is not None and callable(getattr(pty, "close", None)):
+            if _IS_WINDOWS:
+                _close_winpty_handles(pty)
+            elif fd is not None and callable(getattr(pty, "close", None)):
                 try:
                     pty.close(force=False)
                 except Exception:
@@ -1334,6 +1503,15 @@ class ProcessRegistry:
                     session.completion_reason = "exited"
             self._move_to_finished(session)
 
+    @staticmethod
+    def _close_session_win_job(session: ProcessSession) -> None:
+        """Atomically detach and close any Win32 Job Object handle on *session*."""
+        with session._lock:
+            job_handle = session._win_job_handle
+            session._win_job_handle = None
+        if job_handle:
+            _win_close_job(job_handle)
+
     def _move_to_finished(self, session: ProcessSession):
         """Move a session from running to finished.
 
@@ -1341,6 +1519,7 @@ class ProcessRegistry:
         with the reader thread), the second call is a no-op — no duplicate
         completion notification is enqueued.
         """
+        self._close_session_win_job(session)
         with self._lock:
             was_running = self._running.pop(session.id, None) is not None
             self._finished[session.id] = session
@@ -1908,33 +2087,48 @@ class ProcessRegistry:
 
         # Kill via PTY, Popen (local), or env execute (non-local)
         try:
+            job_handle = session._win_job_handle
             if session._pty:
                 pty_pid = session.pid or getattr(session._pty, "pid", None)
                 if _IS_WINDOWS and pty_pid:
                     # winpty's PtyProcess.terminate() only signals the root PID;
-                    # use _terminate_host_pid (taskkill /T /F) to reap the tree,
-                    # then close the ConPTY socket so _pty_reader_loop unblocks.
+                    # use _terminate_host_pid (taskkill /T /F) and TerminateJobObject
+                    # to reap the full tree, then explicitly close winpty's
+                    # fileobj/_server BEFORE joining the reader thread so it
+                    # unblocks immediately and never leaks ConPTY sockets.
+                    if job_handle:
+                        _win_terminate_job(job_handle)
                     self._terminate_host_pid(pty_pid, session.host_start_time)
+                    _close_winpty_handles(session._pty)
                     reader_thread = getattr(session, "_reader_thread", None)
                     if reader_thread is not None and reader_thread.is_alive():
                         reader_thread.join(timeout=0.5)
-                    if callable(getattr(session._pty, "close", None)):
-                        try:
-                            session._pty.close(force=False)
-                        except Exception:
-                            pass
+                    self._close_session_win_job(session)
                 else:
                     # POSIX ptyprocess (or test fake without pid)
-                    try:
-                        session._pty.terminate(force=True)
-                    except Exception:
-                        if pty_pid:
-                            self._terminate_host_pid(pty_pid, session.host_start_time)
+                    if _IS_WINDOWS:
+                        if job_handle:
+                            _win_terminate_job(job_handle)
+                        _close_winpty_handles(session._pty)
+                        reader_thread = getattr(session, "_reader_thread", None)
+                        if reader_thread is not None and reader_thread.is_alive():
+                            reader_thread.join(timeout=0.5)
+                        self._close_session_win_job(session)
+                    else:
+                        try:
+                            session._pty.terminate(force=True)
+                        except Exception:
+                            if pty_pid:
+                                self._terminate_host_pid(pty_pid, session.host_start_time)
             elif session.process:
                 # Local process -- kill the process tree. On Windows this
-                # must be taskkill /T /F; Popen.terminate() only kills the
-                # shell wrapper and leaves Git Bash descendants behind.
+                # combines TerminateJobObject (when assigned) with taskkill /T /F;
+                # Popen.terminate() only kills the shell wrapper and leaves Git
+                # Bash descendants behind.
+                if job_handle:
+                    _win_terminate_job(job_handle)
                 self._terminate_host_pid(session.process.pid, session.host_start_time)
+                self._close_session_win_job(session)
             elif session.env_ref and session.pid:
                 # Non-local -- kill inside sandbox
                 session.env_ref.execute(f"kill {session.pid} 2>/dev/null", timeout=5)
@@ -2170,6 +2364,33 @@ class ProcessRegistry:
                 and (max_active_age is None or (now - s.started_at) < max_active_age)
                 for s in self._running.values()
             )
+
+    def rekey_session(self, old_session_key: str, new_session_key: str) -> int:
+        """Re-key matching sessions from *old_session_key* to *new_session_key*.
+
+        Updates matching sessions in both ``_running`` and ``_finished`` under
+        ``self._lock``, keeps ``pending_watchers`` aligned, and writes a fresh
+        checkpoint when any session changed. Returns the number of re-keyed
+        sessions.
+        """
+        if not old_session_key or not new_session_key or old_session_key == new_session_key:
+            return 0
+        updated = 0
+        with self._lock:
+            for session in self._running.values():
+                if session.session_key == old_session_key:
+                    session.session_key = new_session_key
+                    updated += 1
+            for session in self._finished.values():
+                if session.session_key == old_session_key:
+                    session.session_key = new_session_key
+                    updated += 1
+            for watcher in self.pending_watchers:
+                if isinstance(watcher, dict) and watcher.get("session_key") == old_session_key:
+                    watcher["session_key"] = new_session_key
+        if updated:
+            self._write_checkpoint()
+        return updated
 
     def has_any_active(self) -> bool:
         """Whether ANY background process is still running (across all sessions).

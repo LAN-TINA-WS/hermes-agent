@@ -1405,9 +1405,13 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
               <Input
                 className={cn('h-8', CONTROL_TEXT)}
                 inputMode="numeric"
-                onChange={event =>
-                  setState(current => ({ ...current, sshPort: event.target.value ? Number(event.target.value) : null }))
-                }
+                onChange={event => {
+                  const digits = event.target.value.replace(/\D+/g, '')
+                  setState(current => ({
+                    ...current,
+                    sshPort: digits ? Math.min(65535, Number.parseInt(digits, 10)) : null
+                  }))
+                }}
                 placeholder="22"
                 value={state.sshPort ?? ''}
               />

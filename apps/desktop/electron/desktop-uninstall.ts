@@ -28,6 +28,8 @@
 
 import path from 'node:path'
 
+import { tElectron } from './i18n'
+
 const UNINSTALL_MODES = ['gui', 'lite', 'full']
 
 /**
@@ -92,10 +94,11 @@ function resolveRemovableAppPath(execPath, platform, env: any = {}) {
   }
 
   if (platform === 'win32') {
-    // NSIS per-user installs Hermes.exe directly in the install dir.
+    // NSIS per-user installs Hermes.exe directly in the install dir; source-built
+    // unpacked releases run from `...\release\win-unpacked\Hermes.exe`.
     const dir = p.dirname(exe)
 
-    if (/[\\/]Hermes$/i.test(dir) || /[\\/]hermes-desktop$/i.test(dir)) {
+    if (/[\\/]Hermes$/i.test(dir) || /[\\/]hermes-desktop$/i.test(dir) || /[\\/]win-unpacked$/i.test(dir)) {
       return dir
     }
 
@@ -209,6 +212,7 @@ function buildWindowsCleanupScript({
 
   const lines = [
     '@echo off',
+    'chcp 65001 >nul 2>&1',
     'setlocal enableextensions',
     `set "HERMES_HOME=${String(hermesHome).replace(/"/g, '')}"`,
     `set "PID=${pid}"`
@@ -235,7 +239,9 @@ function buildWindowsCleanupScript({
     'ping -n 2 127.0.0.1 >nul',
     'goto waitloop',
     ':waited_done',
-    `cd /d ${q(agentRoot)}`,
+    // Never `cd` into `agentRoot` on Windows: an open CWD handle held by cmd.exe
+    // and python.exe blocks `shutil.rmtree(agentRoot)` with WinError 32.
+    'cd /d "%TEMP%"',
     `${q(pythonExe)} ${uninstallArgs.map(q).join(' ')}`
   )
 
@@ -311,7 +317,7 @@ export async function executeDesktopUninstall(
     return {
       ok: false,
       error: 'uninstall-in-progress',
-      message: 'An uninstall is already in progress.'
+      message: tElectron('uninstall.alreadyInProgress')
     }
   }
 
@@ -333,12 +339,12 @@ export async function executeDesktopUninstall(
     return {
       ok: false,
       error: 'agent-missing',
-      message: `Can't run the uninstaller: no Hermes agent venv at ${deps.venvRoot}.`
+      message: tElectron('uninstall.agentMissing', { venvRoot: deps.venvRoot })
     }
   }
 
   let py = venvPy
-  let pythonPath: string | null = null
+  let pythonPath: string | null = deps.isWindows ? deps.activeHermesRoot : null
 
   if (modeRemovesAgent(mode)) {
     const sysPy = deps.findSystemPython()
@@ -380,14 +386,12 @@ export async function executeDesktopUninstall(
       return {
         ok: false,
         error: 'backend-teardown-failed',
-        message: `Uninstall aborted: failed to stop Hermes backend (${message}).`
+        message: tElectron('uninstall.backendTeardownFailed', { error: message })
       }
     }
 
     if (!lock?.unlocked) {
-      const message =
-        'Uninstall aborted: another process is holding the Hermes install open ' +
-        '(a second Hermes window or a terminal running hermes?). Close it and retry.'
+      const message = tElectron('uninstall.backendLocked')
 
       deps.log(`[uninstall] ${message}`)
 

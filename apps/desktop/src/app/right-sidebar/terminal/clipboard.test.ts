@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { mirrorSelection, terminalClipboardIntent } from './clipboard'
+import { isTerminalComposing, mirrorSelection, observeTerminalComposition, terminalClipboardIntent } from './clipboard'
 
 afterEach(() => {
   window.getSelection()?.removeAllRanges()
@@ -120,5 +120,64 @@ describe('mirrorSelection', () => {
 
   it('is a no-op before xterm has mounted its textarea', () => {
     expect(() => mirrorSelection(document.createElement('div'), 'text')).not.toThrow()
+  })
+
+  it('clears mirrored selection before xterm compositionstart and skips mirroring mid-composition', () => {
+    vi.useFakeTimers()
+
+    try {
+      const { el, textarea } = host()
+      const dispose = observeTerminalComposition(el)
+
+      let valueSeenByXterm = 'unset'
+      textarea.addEventListener('compositionstart', () => {
+        valueSeenByXterm = textarea.value
+      })
+
+      textarea.focus()
+      mirrorSelection(el, 'selected text')
+      expect(textarea.value).toBe('selected text')
+
+      textarea.dispatchEvent(new Event('compositionstart', { bubbles: true }))
+      expect(valueSeenByXterm).toBe('')
+      expect(isTerminalComposing(el)).toBe(true)
+
+      textarea.value = '你好'
+      mirrorSelection(el, '')
+      mirrorSelection(el, 'other selection')
+      expect(textarea.value).toBe('你好')
+
+      textarea.dispatchEvent(new Event('compositionend', { bubbles: true }))
+      // Still protected until xterm's setTimeout(..., 0) finalization runs.
+      mirrorSelection(el, '')
+      expect(textarea.value).toBe('你好')
+
+      vi.runAllTimers()
+      expect(isTerminalComposing(el)).toBe(false)
+
+      mirrorSelection(el, 'after ime')
+      expect(textarea.value).toBe('after ime')
+
+      dispose()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears composing state on focusout if composition aborts without compositionend', () => {
+    const { el, textarea } = host()
+    const dispose = observeTerminalComposition(el)
+
+    textarea.focus()
+    textarea.dispatchEvent(new Event('compositionstart', { bubbles: true }))
+    expect(isTerminalComposing(el)).toBe(true)
+
+    textarea.dispatchEvent(new FocusEvent('focusout', { bubbles: true }))
+    expect(isTerminalComposing(el)).toBe(false)
+
+    mirrorSelection(el, 'recovered')
+    expect(textarea.value).toBe('recovered')
+
+    dispose()
   })
 })

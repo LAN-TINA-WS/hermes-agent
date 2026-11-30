@@ -51,7 +51,7 @@ const DIFF_KIND_TEXT: Record<DiffKind, string> = {
 }
 
 const DIFF_LINE_BASE = 'block min-w-max whitespace-pre border-l-2 px-2.5 py-px'
-const PREVIEW_DIFF_LINE_BASE = 'block h-5 min-w-max whitespace-pre px-2.5 leading-5'
+const PREVIEW_DIFF_LINE_BASE = 'block h-5 min-w-max whitespace-pre border-l-2 px-2.5 leading-5'
 const PREVIEW_CHUNK_LINES = 200
 const PREVIEW_LINE_PX = 20
 const PREVIEW_OVERSCAN_LINES = 400
@@ -343,7 +343,14 @@ function PreviewDiffRows({
             const rowTokens = tokensByChunk ? (tokensByChunk[chunk.start]?.[offset] ?? []) : (tokens?.[index] ?? [])
 
             return (
-              <span className={cn(PREVIEW_DIFF_LINE_BASE, DIFF_KIND_TINT[line.kind])} key={`${index}-${line.text}`}>
+              <span
+                className={cn(
+                  PREVIEW_DIFF_LINE_BASE,
+                  DIFF_KIND_TINT[line.kind],
+                  rowTokens.length === 0 && DIFF_KIND_TEXT[line.kind]
+                )}
+                key={`${index}-${line.text}`}
+              >
                 {rowTokens.length > 0
                   ? rowTokens.map((token, tokenIndex) => (
                       <span key={`${tokenIndex}-${token.offset}`} style={tokenStyle(token)}>
@@ -500,7 +507,14 @@ function TokenizedDiffBody({
         const rowTokens = tokens[index] ?? []
 
         return (
-          <span className={cn(PREVIEW_DIFF_LINE_BASE, DIFF_KIND_TINT[line.kind])} key={`${index}-${line.text}`}>
+          <span
+            className={cn(
+              PREVIEW_DIFF_LINE_BASE,
+              DIFF_KIND_TINT[line.kind],
+              rowTokens.length === 0 && DIFF_KIND_TEXT[line.kind]
+            )}
+            key={`${index}-${line.text}`}
+          >
             {rowTokens.length > 0
               ? rowTokens.map((token, tokenIndex) => (
                   <span key={`${tokenIndex}-${token.offset}`} style={tokenStyle(token)}>
@@ -695,7 +709,7 @@ export function FileDiffPanel({
 
   if (!windowed) {
     return (
-      <div className={cn(DIFF_BOX_CLASS, className)} data-slot="file-diff-panel">
+      <div className={cn(DIFF_BOX_CLASS, className)} data-selectable-text="true" data-slot="file-diff-panel">
         {compactBody}
       </div>
     )
@@ -715,7 +729,7 @@ export function FileDiffPanel({
       >
         {showLineNumbers ? (
           <div className="grid min-w-max grid-cols-[auto_minmax(0,1fr)]">
-            <div className="sticky left-0 z-1 select-none bg-(--ui-editor-surface-background) py-3 text-muted-foreground/55">
+            <div className="select-none py-3 text-muted-foreground/55">
               {beforeRows > 0 && <div aria-hidden style={{ height: beforeRows * PREVIEW_LINE_PX }} />}
               {visibleLineChunks.map(chunk => (
                 <div className="block" key={chunk.start}>
@@ -735,10 +749,14 @@ export function FileDiffPanel({
               ))}
               {afterRows > 0 && <div aria-hidden style={{ height: afterRows * PREVIEW_LINE_PX }} />}
             </div>
-            <div className="min-w-0 py-3">{windowedBody}</div>
+            <div className="min-w-0 py-3" data-selectable-text="true">
+              {windowedBody}
+            </div>
           </div>
         ) : (
-          <div className="min-w-0">{windowedBody}</div>
+          <div className="min-w-0" data-selectable-text="true">
+            {windowedBody}
+          </div>
         )}
       </div>
       <DiffOverviewRuler lines={lines} />

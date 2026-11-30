@@ -482,6 +482,21 @@ def _build_gateway_vbs_script(
     # list2cmdline gives CreateProcess-correct quoting for WScript.Shell.Run.
     command_line = subprocess.list2cmdline(prog_args)
 
+    # Probe command used only when gateway.pid / gateway.lock exists under this
+    # HERMES_HOME: exits 0 iff another healthy gateway is already running.
+    # Prevents Task Scheduler's <RestartOnFailure Count="999"> from spinning
+    # once a minute when a gateway is already live (e.g. started by Desktop or
+    # Startup folder) and `gateway run` exits 1 with "already running".
+    probe_code = (
+        "import sys; "
+        "from gateway.status import get_running_pid; "
+        "sys.exit(0 if get_running_pid(cleanup_stale=False) else 1)"
+    )
+    probe_command_line = subprocess.list2cmdline([python_exe_path, "-c", probe_code])
+    home_trimmed = hermes_home.rstrip("\\/")
+    pid_path = f"{home_trimmed}\\gateway.pid"
+    lock_path = f"{home_trimmed}\\gateway.lock"
+
     repo_root = _preserve_hermes_home_path(Path(__file__).resolve().parent.parent)
     static_pythonpath = os.pathsep.join(
         [repo_root, *[_preserve_hermes_home_path(entry) for entry in extra_pythonpath]]
@@ -490,8 +505,9 @@ def _build_gateway_vbs_script(
     lines = [
         f"' {_TASK_DESCRIPTION}",
         "Option Explicit",
-        "Dim sh, env, existing_pp, cmd, rc, run_async",
+        "Dim sh, fso, env, existing_pp, cmd, probe_cmd, pid_path, lock_path, rc, run_async",
         'Set sh = CreateObject("WScript.Shell")',
+        'Set fso = CreateObject("Scripting.FileSystemObject")',
         'Set env = sh.Environment("PROCESS")',
         f"env.Item({_quote_vbs_string('HERMES_HOME')}) = {_quote_vbs_string(hermes_home)}",
         f"env.Item({_quote_vbs_string('PYTHONIOENCODING')}) = {_quote_vbs_string('utf-8')}",
@@ -506,26 +522,48 @@ def _build_gateway_vbs_script(
         f"  env.Item({_quote_vbs_string('PYTHONPATH')}) = {_quote_vbs_string(static_pythonpath)}",
         "End If",
         f"sh.CurrentDirectory = {_quote_vbs_string(working_dir)}",
+        f"pid_path = {_quote_vbs_string(pid_path)}",
+        f"lock_path = {_quote_vbs_string(lock_path)}",
+        f"probe_cmd = {_quote_vbs_string(probe_command_line)}",
         # Window style 0 = hidden. Default synchronous wait (bWaitOnReturn = True)
         # + WScript.Quit keeps wscript.exe alive for the gateway lifetime and
         # propagates real non-zero crash exit codes back to Windows Task
         # Scheduler so <RestartOnFailure> actually restarts crashed gateways
         # (a fire-and-forget `0, False` exited immediately with 0, defeating the
-        # restart policy). The Startup-folder wrapper already invokes this .vbs
-        # with `0, False`, so Windows logon never blocks. Pass `--async` when an
-        # explicit fire-and-forget launch is needed.
+        # restart policy). If another healthy gateway is already running for this
+        # HERMES_HOME, exit 0 cleanly instead of propagating the duplicate-start
+        # exit code 1 into a 999x 1-minute respawn spin loop.
         # NOTE: VBScript `And` does not short-circuit, so guard Count > 0 first.
         "run_async = False",
         "If WScript.Arguments.Count > 0 Then",
         '  If LCase(WScript.Arguments(0)) = "--async" Then run_async = True',
+        "End If",
+        "If IsGatewayAlreadyRunning() Then",
+        "  WScript.Quit 0",
         "End If",
         f"cmd = {_quote_vbs_string(command_line)}",
         "If run_async Then",
         "  sh.Run cmd, 0, False",
         "Else",
         "  rc = sh.Run(cmd, 0, True)",
+        "  If rc <> 0 Then",
+        "    If IsGatewayAlreadyRunning() Then rc = 0",
+        "  End If",
         "  WScript.Quit rc",
         "End If",
+        "",
+        "Function IsGatewayAlreadyRunning()",
+        "  Dim probe_rc",
+        "  IsGatewayAlreadyRunning = False",
+        "  On Error Resume Next",
+        "  If fso.FileExists(pid_path) Or fso.FileExists(lock_path) Then",
+        "    probe_rc = sh.Run(probe_cmd, 0, True)",
+        "    If Err.Number = 0 Then",
+        "      If probe_rc = 0 Then IsGatewayAlreadyRunning = True",
+        "    End If",
+        "  End If",
+        "  On Error GoTo 0",
+        "End Function",
     ]
     return "\r\n".join(lines) + "\r\n"
 
@@ -904,7 +942,117 @@ def windowless_gateway_restart_spec(
     return new_argv, working_dir, env_overlay
 
 
-def _spawn_detached(script_path: Path | None = None) -> int:
+_DESKTOP_STRIPPED_ENV_EXACT = frozenset({
+    "HERMES_DESKTOP",
+    "HERMES_DASHBOARD_SESSION_TOKEN",
+    "HERMES_WEB_DIST",
+})
+_DESKTOP_STRIPPED_ENV_PREFIXES = ("HERMES_DESKTOP_",)
+
+_DETACH_TRAMPOLINE_CODE = (
+    "import json, subprocess, sys\n"
+    "spec = json.loads(sys.argv[1])\n"
+    "argv = spec['argv']\n"
+    "cwd = spec['cwd']\n"
+    "log_path = spec['log_path']\n"
+    "flags = int(spec['flags'])\n"
+    "fallback_flags = int(spec['fallback_flags'])\n"
+    "try:\n"
+    "    from hermes_cli.gateway_windows import _open_share_delete_append_binary as _open_log\n"
+    "except Exception:\n"
+    "    _open_log = lambda p: open(p, 'ab', buffering=0)\n"
+    "try:\n"
+    "    with _open_log(log_path) as fh:\n"
+    "        proc = subprocess.Popen(\n"
+    "            argv, cwd=cwd, creationflags=flags, close_fds=True,\n"
+    "            stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,\n"
+    "        )\n"
+    "except OSError:\n"
+    "    with _open_log(log_path) as fh:\n"
+    "        proc = subprocess.Popen(\n"
+    "            argv, cwd=cwd, creationflags=fallback_flags, close_fds=True,\n"
+    "            stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,\n"
+    "        )\n"
+    "print(proc.pid, flush=True)\n"
+)
+
+
+def _strip_desktop_env(env: dict[str, str]) -> dict[str, str]:
+    """Remove Desktop/dashboard-only environment variables from a gateway env."""
+    cleaned: dict[str, str] = {}
+    for key, value in env.items():
+        upper = key.upper()
+        if upper in _DESKTOP_STRIPPED_ENV_EXACT or any(
+            upper.startswith(prefix) for prefix in _DESKTOP_STRIPPED_ENV_PREFIXES
+        ):
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def start_via_scheduled_task(task_name: str | None = None) -> bool:
+    """Start the messaging gateway via Windows Task Scheduler (``schtasks /Run``).
+
+    Because Task Scheduler (``svchost.exe``) spawns the task launcher rather
+    than the calling process, a subsequent ``taskkill /PID <caller> /T /F``
+    (e.g. Desktop exit, profile switch, or pool backend reap) never traverses
+    into the messaging gateway.
+    """
+    _assert_windows()
+    name = task_name or get_task_name()
+    code, _out, _err = _exec_schtasks(["/Run", "/TN", name])
+    return code == 0
+
+
+def _spawn_detached_via_trampoline(
+    argv: list[str],
+    working_dir: str,
+    env: dict[str, str],
+    stray_log: Path,
+) -> int:
+    """Launch ``argv`` through a short-lived trampoline to break ParentProcessId.
+
+    Windows ``taskkill /T`` walks live ``ParentProcessId`` links. Spawning the
+    gateway through a tiny hidden trampoline that spawns the detached gateway,
+    prints the grandchild PID, and immediately exits leaves the gateway's
+    ``ParentProcessId`` pointing at a dead PID so tree-killing ``hermes serve``
+    cannot reach the messaging gateway.
+    """
+    import json
+
+    spec = json.dumps(
+        {
+            "argv": argv,
+            "cwd": working_dir,
+            "log_path": str(stray_log),
+            "flags": int(windows_detach_flags()),
+            "fallback_flags": int(windows_detach_flags_without_breakaway()),
+        }
+    )
+    trampoline_argv = [argv[0], "-c", _DETACH_TRAMPOLINE_CODE, spec]
+    trampoline = subprocess.Popen(
+        trampoline_argv,
+        cwd=working_dir,
+        env=env,
+        creationflags=windows_hide_flags(),
+        close_fds=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    stdout, stderr = trampoline.communicate(timeout=15)
+    if trampoline.returncode != 0:
+        raise OSError(
+            f"detached gateway trampoline failed (rc={trampoline.returncode}): {(stderr or stdout).strip()}"
+        )
+    raw_pid = (stdout or "").strip().splitlines()
+    if not raw_pid:
+        raise OSError("detached gateway trampoline did not report child PID")
+    return int(raw_pid[-1].strip())
+
+
+def _spawn_detached(script_path: Path | None = None, *, break_parent: bool = False) -> int:
     """Launch the gateway as a fully detached background process.
 
     We spawn ``python.exe -m hermes_cli.main gateway run`` directly — NOT
@@ -918,6 +1066,11 @@ def _spawn_detached(script_path: Path | None = None) -> int:
     CREATE_NEW_PROCESS_GROUP + DEVNULL stdin + a fresh env, the resulting
     process is independent of whichever shell started it.
 
+    When ``break_parent=True`` (used by Desktop auto-start from ``hermes serve``),
+    the spawn runs through a tiny short-lived trampoline so the gateway's
+    Windows ``ParentProcessId`` is severed from ``hermes serve`` and survives
+    ``taskkill /PID <serve_pid> /T /F``.
+
     Arg ``script_path`` is accepted for API symmetry with older callers
     but ignored — we don't need it now that we go direct.
 
@@ -927,8 +1080,10 @@ def _spawn_detached(script_path: Path | None = None) -> int:
     _assert_windows()
     argv, working_dir, env_overlay = _build_gateway_argv()
 
-    # Inherit PATH etc. from the current env, overlay our required vars.
-    env = {**os.environ, **env_overlay}
+    # Inherit PATH etc. from the current env (stripping Desktop/dashboard-only
+    # env vars so they never leak into the messaging gateway), then overlay our
+    # required vars.
+    env = {**_strip_desktop_env(dict(os.environ)), **env_overlay}
 
     # CREATE_NEW_PROCESS_GROUP 0x00000200 — child gets its own group, won't
     #                                       receive Ctrl+C from our group
@@ -953,6 +1108,9 @@ def _spawn_detached(script_path: Path | None = None) -> int:
     log_dir.mkdir(parents=True, exist_ok=True)
     stray_log = log_dir / "gateway-stdio.log"
     _rotate_log_file(stray_log)
+
+    if break_parent:
+        return _spawn_detached_via_trampoline(argv, working_dir, env, stray_log)
 
     try:
         with _open_share_delete_append_binary(stray_log) as log_fh:

@@ -11,6 +11,7 @@ import { translateNow } from '@/i18n'
 import { desktopDefaultCwd, isDesktopFsRemoteMode, selectDesktopPaths, writeDesktopFileText } from '@/lib/desktop-fs'
 import { desktopGit } from '@/lib/desktop-git'
 import { isMissingRpcMethod } from '@/lib/gateway-rpc'
+import { normalizePathKey } from '@/lib/path-url'
 import { persistentAtom } from '@/lib/persisted'
 import { $gateway, activeGateway, ensureActiveGatewayOpen } from '@/store/gateway'
 import { setSidebarAgentsGrouped } from '@/store/layout'
@@ -282,8 +283,12 @@ function focusedSessionWorkspaceCwd(): string {
   return $currentCwd.get().trim()
 }
 
-const underPath = (parent: string, child: string): boolean =>
-  child === parent || child.startsWith(parent.endsWith('/') ? parent : `${parent}/`)
+const underPath = (parent: string, child: string): boolean => {
+  const parentKey = normalizePathKey(parent)
+  const childKey = normalizePathKey(child)
+
+  return childKey === parentKey || childKey.startsWith(parentKey.endsWith('/') ? parentKey : `${parentKey}/`)
+}
 
 // The project (explicit or auto) that owns `cwd`, by longest path match across
 // the live tree. Null when no project covers it (it'll surface as a fresh
@@ -390,7 +395,7 @@ async function gatewayRequest<T>(method: string, params: Record<string, unknown>
   }
 
   if (!gateway) {
-    throw new Error('Hermes gateway is not connected')
+    throw new Error(translateNow('storeNotices.projects.gatewayNotConnected'))
   }
 
   return gateway.request<T>(method, params)
@@ -418,14 +423,19 @@ async function activeProjectsContext(): Promise<ActiveProjectsContext> {
   }
 
   if (!gateway || gateway !== activeGateway() || profile !== ($activeGatewayProfile.get() || 'default')) {
-    throw new Error('Active Hermes profile changed while connecting')
+    throw new Error(translateNow('storeNotices.projects.profileChangedWhileConnecting'))
   }
 
   return { gateway, profile }
 }
 
 function applyPayload(payload: ProjectsPayload): void {
-  $projects.set(payload.projects ?? [])
+  const nextProjects = payload.projects ?? []
+
+  if (JSON.stringify($projects.get()) !== JSON.stringify(nextProjects)) {
+    $projects.set(nextProjects)
+  }
+
   $activeProjectId.set(payload.active_id ?? null)
 }
 
@@ -466,7 +476,14 @@ async function refreshProjectTreeOn(gateway: HermesGateway): Promise<void> {
     }
 
     const scoped = new Set(res.scoped_session_ids ?? [])
-    $projectTree.set(res.projects ?? [])
+    const nextTree = res.projects ?? []
+
+    // Preserve $projectTree reference identity when nothing changed so sidebar
+    // derivations and entered-project hydration effects don't churn on polls.
+    if (JSON.stringify($projectTree.get()) !== JSON.stringify(nextTree)) {
+      $projectTree.set(nextTree)
+    }
+
     $activeProjectId.set(res.active_id ?? null)
     const tombstones = $removedSessionIds.get()
 

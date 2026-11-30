@@ -23,6 +23,8 @@
 import fs from 'fs'
 import path from 'path'
 
+import { tElectron } from './i18n'
+
 // Even with a live-looking PID, never treat a marker older than this as a live
 // update. A full update (git pull + pip + desktop rebuild) is minutes, not tens
 // of minutes; past this the marker is almost certainly stale (e.g. the OS
@@ -177,6 +179,6 @@ export function updateHandoffConflict(
   return {
     pid: owner.pid,
     ageMs: owner.ageMs,
-    message: `An update is already running (PID ${owner.pid}, started ${elapsed} ago). Wait for it to finish, then try again.`
+    message: tElectron('update.alreadyRunningMarker', { elapsed, pid: owner.pid })
   }
 }

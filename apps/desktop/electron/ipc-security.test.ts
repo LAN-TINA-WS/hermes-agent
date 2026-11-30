@@ -2,12 +2,16 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+
 import { test } from 'vitest'
 
 import {
   buildSafeBackendApiUrl,
   createSingleFlightMap,
+  dangerousWriteTargetBlockReason,
   renamePathForIpc,
+  resolveSafeDefaultProjectDir,
+  resolveTrashPathForIpc,
   resolveWritableTextPathForIpc,
   validateLinkTitleUrl,
   validateRenameBasename
@@ -127,4 +131,75 @@ test('createSingleFlightMap coalesces concurrent calls per key', async () => {
   const next = await runRefresh()
   assert.equal(calls, 2)
   assert.equal(next, 'token-2')
+})
+
+test('dangerousWriteTargetBlockReason strips NTFS ADS suffixes and trailing dots/spaces', () => {
+  assert.ok(dangerousWriteTargetBlockReason('C:\\proj\\.env::$DATA', { platform: 'win32' }))
+  assert.ok(dangerousWriteTargetBlockReason('C:\\proj\\.npmrc. ', { platform: 'win32' }))
+  assert.ok(dangerousWriteTargetBlockReason('C:\\Users\\me\\.hermes\\state.db', { platform: 'win32' }))
+})
+
+test('resolveSafeDefaultProjectDir rejects UNC paths, ADS, and filesystem roots', () => {
+  assert.throws(() => resolveSafeDefaultProjectDir('\\\\attacker\\share\\proj', { platform: 'win32' }), /UNC|blocked|root/i)
+  assert.throws(() => resolveSafeDefaultProjectDir('C:\\', { platform: 'win32' }), /filesystem root/i)
+  assert.throws(() => resolveSafeDefaultProjectDir('C:\\proj:ads', { platform: 'win32' }), /alternate data stream/i)
+  assert.equal(
+    resolveSafeDefaultProjectDir('C:\\Users\\alice\\projects', { platform: 'win32' }),
+    path.normalize('C:\\Users\\alice\\projects')
+  )
+})
+
+test('resolveTrashPathForIpc and renamePathForIpc enforce allowedRoots and block sensitive roots', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-trash-rename-'))
+  const hermesHome = path.join(root, '.hermes-home')
+  const project = path.join(root, 'project')
+  const hooks = path.join(project, '.git', 'hooks')
+  const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-trash-outside-'))
+
+  fs.mkdirSync(hermesHome, { recursive: true })
+  fs.mkdirSync(hooks, { recursive: true })
+
+  const okFile = path.join(project, 'notes.txt')
+  const hookSample = path.join(hooks, 'pre-commit.sample')
+  const hermesFile = path.join(hermesHome, 'state.db')
+  const outsideFile = path.join(outside, 'other.txt')
+
+  fs.writeFileSync(okFile, 'ok\n', 'utf8')
+  fs.writeFileSync(hookSample, '#!/bin/sh\n', 'utf8')
+  fs.writeFileSync(hermesFile, 'db', 'utf8')
+  fs.writeFileSync(outsideFile, 'out', 'utf8')
+
+  try {
+    const resolvedTrash = await resolveTrashPathForIpc(okFile, {
+      allowedRoots: [project],
+      hermesHome
+    })
+    assert.equal(resolvedTrash, await fs.promises.realpath(okFile))
+
+    await assert.rejects(
+      resolveTrashPathForIpc(hermesFile, { allowedRoots: [root], hermesHome }),
+      /protected Hermes|HERMES_HOME/i
+    )
+    await assert.rejects(
+      resolveTrashPathForIpc(outsideFile, { allowedRoots: [project], hermesHome }),
+      /outside allowed workspace roots/
+    )
+    await assert.rejects(
+      resolveTrashPathForIpc('\\\\attacker\\share\\a.txt', { allowedRoots: [project], hermesHome }),
+      /UNC/i
+    )
+
+    // Renaming a .git/hooks sample to an active hook must be blocked.
+    await assert.rejects(
+      renamePathForIpc(hookSample, 'pre-commit', { allowedRoots: [project], hermesHome }),
+      /Git hooks/
+    )
+    await assert.rejects(
+      renamePathForIpc(outsideFile, 'moved.txt', { allowedRoots: [project], hermesHome }),
+      /outside allowed workspace roots/
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+    fs.rmSync(outside, { recursive: true, force: true })
+  }
 })

@@ -120,9 +120,40 @@ export function ComposerStatusStack({ queue, sessionId }: ComposerStatusStackPro
       return
     }
 
-    const timer = setInterval(() => void refreshBackgroundProcesses(sessionId), BACKGROUND_POLL_MS)
+    let inFlight = false
+    let cancelled = false
 
-    return () => clearInterval(timer)
+    const poll = () => {
+      if (cancelled || inFlight || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
+        return
+      }
+
+      inFlight = true
+      void Promise.resolve(refreshBackgroundProcesses(sessionId)).finally(() => {
+        inFlight = false
+      })
+    }
+
+    const timer = setInterval(poll, BACKGROUND_POLL_MS)
+
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        poll()
+      }
+    }
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [hasRunningBackground, sessionId])
 
   const openAgents = () => navigate(AGENTS_ROUTE)
@@ -245,8 +276,7 @@ export function ComposerStatusStack({ queue, sessionId }: ComposerStatusStackPro
             // Inset (mx-2) so the stack reads slightly narrower than the composer
             // surface below it — the original look.
             'mx-2 overflow-hidden rounded-b-none border-b border-b-transparent pt-0.5',
-            'transition-opacity duration-200 ease-out',
-            scrolledUp ? 'opacity-30 group-hover/composer:opacity-100' : 'opacity-100'
+            'transition-opacity duration-200 ease-out opacity-100'
           )}
         >
           {sections.map(section => (

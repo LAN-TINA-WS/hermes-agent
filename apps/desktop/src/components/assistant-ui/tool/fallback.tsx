@@ -7,6 +7,7 @@ import {
   createContext,
   type FC,
   Fragment,
+  memo,
   type PropsWithChildren,
   type ReactNode,
   useContext,
@@ -35,7 +36,8 @@ import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { GlyphSpinner } from '@/components/ui/glyph-spinner'
 import { ToolIcon } from '@/components/ui/tool-icon'
 import { Tip } from '@/components/ui/tooltip'
-import { useI18n } from '@/i18n'
+import { type Locale, TRANSLATIONS, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { PrettyLink, LinkifiedText as SharedLinkifiedText, urlSlugTitleLabel } from '@/lib/external-link'
 import { AlertCircle, CheckCircle2 } from '@/lib/icons'
 import { normalize } from '@/lib/text'
@@ -93,11 +95,11 @@ const TOOL_SECTION_LABEL_CLASS = 'mb-1 text-[0.65rem] font-medium uppercase trac
 // Inset scroll surface for any detail body. The expanded tool row owns the
 // border; the payload itself is just clipped raw text.
 const TOOL_SECTION_SURFACE_CLASS =
-  'max-h-20 max-w-full overflow-auto bg-transparent px-2 py-1.5 text-(--ui-text-secondary)'
+  'max-h-64 max-w-full overflow-auto bg-transparent px-3 py-2 text-(--ui-text-secondary)'
 
-const TOOL_EXPANDED_SHELL_CLASS = 'rounded-[0.3125rem] border border-(--ui-stroke-tertiary)'
+const TOOL_EXPANDED_SHELL_CLASS = 'rounded-lg border border-(--ui-stroke-tertiary)/80 bg-(--ui-bg-secondary)/35'
 
-const TOOL_SECTION_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[0.7rem] leading-relaxed')
+const TOOL_SECTION_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[0.75rem] leading-[1.55]')
 
 // Raw args/result dump — reference material, so a notch smaller than a body.
 const TOOL_PAYLOAD_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[0.65rem] leading-relaxed')
@@ -111,7 +113,11 @@ const TOOL_PAYLOAD_PRE_CLASS = cn(TOOL_SECTION_SURFACE_CLASS, 'font-mono text-[0
  * nothing else here.
  */
 function ToolPayloadDisclosure({ args, result }: { args: unknown; result: unknown }) {
+  const { locale, t } = useI18n()
   const [open, setOpen] = useState(false)
+  // Lazily format raw JSON payload only once expanded so collapsed tool rows
+  // never run JSON.parse/JSON.stringify on large tool outputs.
+  const trace = useMemo(() => (open ? technicalTrace(args, result, locale) : ''), [args, locale, open, result])
 
   return (
     // `py-0.5` tops up the parent's `p-1.5` to an even block on both edges.
@@ -126,12 +132,12 @@ function ToolPayloadDisclosure({ args, result }: { args: unknown; result: unknow
         type="button"
       >
         <DisclosureCaret className="text-(--ui-text-tertiary)" open={open} size="0.625rem" />
-        Tool payload
+        {t.assistantExtras.tool.payload}
       </button>
       <CollapsibleMotion durationSec={0.16} open={open}>
-        <pre className={cn(TOOL_PAYLOAD_PRE_CLASS, 'mt-1 whitespace-pre-wrap wrap-anywhere')}>
-          {technicalTrace(args, result)}
-        </pre>
+        {open ? (
+          <pre className={cn(TOOL_PAYLOAD_PRE_CLASS, 'mt-1 whitespace-pre-wrap wrap-anywhere')}>{trace}</pre>
+        ) : null}
       </CollapsibleMotion>
     </div>
   )
@@ -168,10 +174,12 @@ function prettyTechnicalValue(value: unknown): string {
   }
 }
 
-export function technicalTrace(args: unknown, result: unknown): string {
+export function technicalTrace(args: unknown, result: unknown, locale?: Locale): string {
+  const toolCopy = TRANSLATIONS[locale ?? getRuntimeI18nLocale()].assistantExtras.tool
+
   const parts = [
-    ['Arguments', args],
-    ['Result', result]
+    [toolCopy.argumentsLabel, args],
+    [toolCopy.resultLabel, result]
   ]
     .filter(([, value]) => value !== undefined && value !== null)
     .map(([label, value]) => `${label}:\n${prettyTechnicalValue(value)}`)
@@ -195,17 +203,10 @@ function statusGlyph(status: ToolStatus, copy: ToolStatusCopy): ReactNode {
   }
 
   if (status === 'warning') {
-    return (
-      <AlertCircle aria-label={copy.statusRecovered} className="size-3.5 shrink-0 text-amber-600 dark:text-amber-400" />
-    )
+    return <AlertCircle aria-label={copy.statusRecovered} className="size-3.5 shrink-0 text-(--ui-yellow)" />
   }
 
-  return (
-    <CheckCircle2
-      aria-label={copy.statusDone}
-      className="size-3.5 shrink-0 text-emerald-600/85 dark:text-emerald-400/85"
-    />
-  )
+  return <CheckCircle2 aria-label={copy.statusDone} className="size-3.5 shrink-0 text-(--ui-green)/85" />
 }
 
 // Leading glyph for any tool-row header. Status (running/error/warning)
@@ -302,7 +303,7 @@ function ToolTitle({
         SCAFFOLD_LABEL_CLASS,
         isPending && 'text-(--conversation-scaffold-meta)',
         status === 'error' && 'text-destructive',
-        status === 'warning' && 'text-amber-700 dark:text-amber-300',
+        status === 'warning' && 'text-(--ui-yellow)',
         legendary && !isPending && 'tool-memory-legendary-title text-transparent'
       )}
     >
@@ -437,11 +438,20 @@ function ToolEntry({ part }: ToolEntryProps) {
   }, [view.detail, view.status, view.subtitle])
 
   // `looksRedundant` normalizes the FULL (uncapped) detail payload — a
-  // read_file / terminal result can be huge. Memoize on the view fields so it
-  // recomputes only when the tool's content changes, not on every parent
-  // re-render (tool rows re-render on every stream tick of the running message).
-  const detailMatchesSubtitle = useMemo(() => looksRedundant(view.subtitle, view.detail), [view.subtitle, view.detail])
-  const detailMatchesTitle = useMemo(() => looksRedundant(view.title, view.detail), [view.title, view.detail])
+  // read_file / terminal result can be huge. Skip it whenever detail isn't
+  // needed (e.g. inlineDiff, stdout/stderr, error, or empty detail).
+  const needsDetailRedundancyCheck =
+    !view.inlineDiff && !view.stdout && !view.stderr && view.status !== 'error' && Boolean(view.detail)
+
+  const detailMatchesSubtitle = useMemo(
+    () => (needsDetailRedundancyCheck ? looksRedundant(view.subtitle, view.detail) : false),
+    [needsDetailRedundancyCheck, view.subtitle, view.detail]
+  )
+
+  const detailMatchesTitle = useMemo(
+    () => (needsDetailRedundancyCheck ? looksRedundant(view.title, view.detail) : false),
+    [needsDetailRedundancyCheck, view.title, view.detail]
+  )
 
   const showDetail =
     !view.inlineDiff &&
@@ -454,7 +464,7 @@ function ToolEntry({ part }: ToolEntryProps) {
     (part.toolName === 'terminal' || part.toolName === 'execute_code' || part.toolName === 'read_file')
 
   const hasSearchHits = Boolean(view.searchHits?.length)
-  const searchResultsLabel = part.toolName === 'web_search' ? 'Search results' : view.detailLabel
+  const searchResultsLabel = part.toolName === 'web_search' ? t.assistantExtras.tool.searchResults : view.detailLabel
 
   const hasExpandableContent = Boolean(
     view.imageUrl ||
@@ -468,9 +478,12 @@ function ToolEntry({ part }: ToolEntryProps) {
     toolViewMode === 'technical'
   )
 
-  // copyAction reads the uncapped view.detail; clampForDisplay below only bounds
-  // what's painted, so the row's Copy button still yields the full output.
-  const copyAction = useMemo(() => toolCopyPayload(stablePart, view), [stablePart, view])
+  // copyAction reads the uncapped view.detail and may call JSON.stringify; only
+  // compute it once the row is actually expanded so collapsed rows stay cheap.
+  const copyAction = useMemo(
+    () => (open ? toolCopyPayload(stablePart, view) : { label: '', text: '' }),
+    [open, stablePart, view]
+  )
 
   const diffStats = useMemo(
     () => (isFileEdit && view.inlineDiff ? countDiffLineStats(view.inlineDiff) : null),
@@ -534,7 +547,8 @@ function ToolEntry({ part }: ToolEntryProps) {
   return (
     <div
       className={cn(
-        'group/tool-block min-w-0 max-w-full overflow-hidden text-[length:var(--conversation-tool-font-size)] text-(--ui-text-tertiary)',
+        'group/tool-block min-w-0 max-w-full text-[length:var(--conversation-tool-font-size)] text-(--ui-text-tertiary)',
+        open && 'overflow-hidden',
         open && TOOL_EXPANDED_SHELL_CLASS
       )}
       data-conversation-scaffold=""
@@ -551,162 +565,163 @@ function ToolEntry({ part }: ToolEntryProps) {
           open={open}
           trailing={trailing}
         >
-          <span
-            className="flex min-w-0 items-center gap-1.5"
-            title={isFileEdit && view.subtitle ? view.subtitle : undefined}
-          >
-            <ToolGlyph
-              copy={copy}
-              filePath={isFileEdit ? view.subtitle : undefined}
-              icon={view.icon}
-              legendary={memoryLegendary}
-              status={leadingStatus(isPending, view.status)}
-            />
-            <ToolTitle
-              isPending={isPending}
-              legendary={memoryLegendary}
-              status={view.status}
-              title={view.title}
-              titleAction={view.titleAction}
-            />
-            {!isPending && view.countLabel && (
-              <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)}>{view.countLabel}</span>
-            )}
-            {showDiffStats && diffStats && (
-              <span className="flex shrink-0 items-center gap-1 font-mono text-[0.625rem] tabular-nums">
-                {diffStats.added > 0 && (
-                  <span className="text-emerald-600 dark:text-emerald-400">+{diffStats.added}</span>
-                )}
-                {diffStats.removed > 0 && (
-                  <span className="text-rose-600 dark:text-rose-400">−{diffStats.removed}</span>
-                )}
-              </span>
-            )}
-            {!isFileEdit && !isPending && view.durationLabel && (
-              <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)}>{view.durationLabel}</span>
-            )}
-          </span>
+          <Tip label={isFileEdit && view.subtitle ? view.subtitle : undefined}>
+            <span className="flex min-w-0 items-center gap-1.5">
+              <ToolGlyph
+                copy={copy}
+                filePath={isFileEdit ? view.subtitle : undefined}
+                icon={view.icon}
+                legendary={memoryLegendary}
+                status={leadingStatus(isPending, view.status)}
+              />
+              <ToolTitle
+                isPending={isPending}
+                legendary={memoryLegendary}
+                status={view.status}
+                title={view.title}
+                titleAction={view.titleAction}
+              />
+              {!isPending && view.countLabel && (
+                <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)}>{view.countLabel}</span>
+              )}
+              {showDiffStats && diffStats && (
+                <span className="flex shrink-0 items-center gap-1 font-mono text-[0.625rem] tabular-nums">
+                  {diffStats.added > 0 && (
+                    <span className="text-(--ui-diff-add-foreground)">+{diffStats.added}</span>
+                  )}
+                  {diffStats.removed > 0 && (
+                    <span className="text-(--ui-diff-remove-foreground)">−{diffStats.removed}</span>
+                  )}
+                </span>
+              )}
+              {!isFileEdit && !isPending && view.durationLabel && (
+                <span className={cn(SCAFFOLD_META_CLASS, memoryMetaClass)}>{view.durationLabel}</span>
+              )}
+            </span>
+          </Tip>
         </DisclosureRow>
       </div>
       {isPending && <PendingToolApproval part={part} />}
       <CollapsibleMotion durationSec={0.18} open={open}>
-        <div
-          className="relative grid w-full min-w-0 max-w-full gap-1.5 overflow-hidden p-1.5"
-          data-native-motion="disclosure"
-        >
-          {copyAction.text && (
-            <CopyButton
-              appearance="inline"
-              className="absolute right-4 top-1.5 z-10 h-5 gap-0 rounded-md px-1 opacity-5 transition-opacity group-hover/tool-block:opacity-100 hover:opacity-100 focus-visible:opacity-100"
-              iconClassName="size-3"
-              label={copyAction.label}
-              showLabel={false}
-              side="left"
-              stopPropagation
-              text={copyAction.text}
-            />
-          )}
-          {part.toolName === 'terminal' && toolViewMode !== 'technical' && (
-            <TerminalTranscript command={view.terminalCommand} exitCode={view.terminalExitCode} />
-          )}
-          {view.imageUrl && (
-            <div className="max-w-72 overflow-hidden rounded-[0.25rem] border border-(--ui-stroke-tertiary)">
-              <ZoomableImage alt={copy.outputAlt} className="h-auto w-full object-cover" src={view.imageUrl} />
-            </div>
-          )}
-          {hasSearchHits && view.searchHits && (
-            <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
-              {view.searchQuery && (
-                <p className="mb-1 flex min-w-0 gap-1.5 wrap-anywhere">
-                  <span className="shrink-0 font-medium text-(--ui-text-tertiary)">{t.ui.tool.searchLabel}</span>
-                  <span>{view.searchQuery}</span>
-                </p>
-              )}
-              {searchResultsLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{searchResultsLabel}</p>}
-              <SearchResultsList hits={view.searchHits} />
-            </div>
-          )}
-          {view.inlineDiff && (
-            <FileDiffPanel
-              className="-mt-1.5"
-              diff={view.inlineDiff}
-              path={isFileEdit ? view.subtitle : undefined}
-              virtualized={view.inlineDiff.length > 8_000 || view.inlineDiff.split('\n').length > 120}
-            />
-          )}
-          {showDetail &&
-            toolViewMode !== 'technical' &&
-            (view.status === 'error' ? (
-              detailSections.summary || detailSections.body ? (
-                <div className="max-w-full text-xs leading-relaxed text-destructive">
-                  {detailSections.summary && (
-                    <LinkifiedText className="block font-medium" text={detailSections.summary} />
+        {open ? (
+          <div
+            className="relative grid w-full min-w-0 max-w-full gap-1.5 overflow-hidden p-1.5"
+            data-native-motion="disclosure"
+          >
+            {copyAction.text && (
+              <CopyButton
+                appearance="inline"
+                className="absolute right-4 top-1.5 z-10 h-5 gap-0 rounded-md px-1 opacity-5 transition-opacity group-hover/tool-block:opacity-100 hover:opacity-100 focus-visible:opacity-100"
+                iconClassName="size-3"
+                label={copyAction.label}
+                showLabel={false}
+                side="left"
+                stopPropagation
+                text={copyAction.text}
+              />
+            )}
+            {part.toolName === 'terminal' && toolViewMode !== 'technical' && (
+              <TerminalTranscript command={view.terminalCommand} exitCode={view.terminalExitCode} />
+            )}
+            {view.imageUrl && (
+              <div className="max-w-72 overflow-hidden rounded-md border border-(--ui-stroke-tertiary)">
+                <ZoomableImage alt={copy.outputAlt} className="h-auto w-full object-cover" src={view.imageUrl} />
+              </div>
+            )}
+            {hasSearchHits && view.searchHits && (
+              <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
+                {view.searchQuery && (
+                  <p className="mb-1 flex min-w-0 gap-1.5 wrap-anywhere">
+                    <span className="shrink-0 font-medium text-(--ui-text-tertiary)">{t.ui.tool.searchLabel}</span>
+                    <span>{view.searchQuery}</span>
+                  </p>
+                )}
+                {searchResultsLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{searchResultsLabel}</p>}
+                <SearchResultsList hits={view.searchHits} />
+              </div>
+            )}
+            {view.inlineDiff && (
+              <FileDiffPanel
+                className="-mt-1.5"
+                diff={view.inlineDiff}
+                path={isFileEdit ? view.subtitle : undefined}
+                virtualized={view.inlineDiff.length > 8_000 || view.inlineDiff.split('\n').length > 120}
+              />
+            )}
+            {showDetail &&
+              toolViewMode !== 'technical' &&
+              (view.status === 'error' ? (
+                detailSections.summary || detailSections.body ? (
+                  <div className="max-w-full text-xs leading-relaxed text-destructive">
+                    {detailSections.summary && (
+                      <LinkifiedText className="block font-medium" text={detailSections.summary} />
+                    )}
+                    {detailSections.body && (
+                      <pre
+                        className={cn(
+                          'max-h-56 overflow-auto whitespace-pre-wrap wrap-anywhere font-mono text-[0.7rem] leading-[1.55] text-destructive/90',
+                          detailSections.summary && 'mt-1.5'
+                        )}
+                      >
+                        {clampForDisplay(detailSections.body)}
+                      </pre>
+                    )}
+                  </div>
+                ) : null
+              ) : view.stdout || view.stderr ? (
+                // Stdout + stderr split: render both as labeled blocks. stderr
+                // is intentionally NOT painted destructive — many CLIs log
+                // informational output there.
+                <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
+                  {view.detailLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{view.detailLabel}</p>}
+                  {view.stdout && (
+                    <div className="space-y-0.5">
+                      {view.stderr && <p className={TOOL_SECTION_LABEL_CLASS}>{t.assistantExtras.tool.stdout}</p>}
+                      <pre className={cn(TOOL_SECTION_PRE_CLASS, 'whitespace-pre-wrap wrap-anywhere')}>
+                        {view.rendersAnsi ? (
+                          <AnsiText text={clampForDisplay(view.stdout)} />
+                        ) : (
+                          clampForDisplay(view.stdout)
+                        )}
+                      </pre>
+                    </div>
                   )}
-                  {detailSections.body && (
-                    <pre
-                      className={cn(
-                        'max-h-56 overflow-auto whitespace-pre-wrap wrap-anywhere font-mono text-[0.7rem] leading-[1.55] text-destructive/90',
-                        detailSections.summary && 'mt-1.5'
-                      )}
-                    >
-                      {clampForDisplay(detailSections.body)}
-                    </pre>
+                  {view.stderr && (
+                    <div className={cn('space-y-0.5', view.stdout && 'mt-1.5')}>
+                      <p className={TOOL_SECTION_LABEL_CLASS}>{t.assistantExtras.tool.stderr}</p>
+                      <pre
+                        className={cn(
+                          TOOL_SECTION_PRE_CLASS,
+                          'whitespace-pre-wrap wrap-anywhere text-(--ui-text-tertiary)'
+                        )}
+                      >
+                        {view.rendersAnsi ? (
+                          <AnsiText text={clampForDisplay(view.stderr)} />
+                        ) : (
+                          clampForDisplay(view.stderr)
+                        )}
+                      </pre>
+                    </div>
                   )}
                 </div>
-              ) : null
-            ) : view.stdout || view.stderr ? (
-              // Stdout + stderr split: render both as labeled blocks. stderr
-              // is intentionally NOT painted destructive — many CLIs log
-              // informational output there.
-              <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
-                {view.detailLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{view.detailLabel}</p>}
-                {view.stdout && (
-                  <div className="space-y-0.5">
-                    {view.stderr && <p className={TOOL_SECTION_LABEL_CLASS}>stdout</p>}
+              ) : (
+                <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
+                  {view.detailLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{view.detailLabel}</p>}
+                  {renderDetailAsCode ? (
                     <pre className={cn(TOOL_SECTION_PRE_CLASS, 'whitespace-pre-wrap wrap-anywhere')}>
-                      {view.rendersAnsi ? (
-                        <AnsiText text={clampForDisplay(view.stdout)} />
-                      ) : (
-                        clampForDisplay(view.stdout)
-                      )}
+                      {view.rendersAnsi ? <AnsiText text={clampForDisplay(view.detail)} /> : clampForDisplay(view.detail)}
                     </pre>
-                  </div>
-                )}
-                {view.stderr && (
-                  <div className={cn('space-y-0.5', view.stdout && 'mt-1.5')}>
-                    <p className={TOOL_SECTION_LABEL_CLASS}>stderr</p>
-                    <pre
-                      className={cn(
-                        TOOL_SECTION_PRE_CLASS,
-                        'whitespace-pre-wrap wrap-anywhere text-(--ui-text-tertiary)'
-                      )}
-                    >
-                      {view.rendersAnsi ? (
-                        <AnsiText text={clampForDisplay(view.stderr)} />
-                      ) : (
-                        clampForDisplay(view.stderr)
-                      )}
-                    </pre>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="max-w-full text-xs leading-relaxed text-(--ui-text-secondary)">
-                {view.detailLabel && <p className={TOOL_SECTION_LABEL_CLASS}>{view.detailLabel}</p>}
-                {renderDetailAsCode ? (
-                  <pre className={cn(TOOL_SECTION_PRE_CLASS, 'whitespace-pre-wrap wrap-anywhere')}>
-                    {view.rendersAnsi ? <AnsiText text={clampForDisplay(view.detail)} /> : clampForDisplay(view.detail)}
-                  </pre>
-                ) : (
-                  <CompactMarkdown
-                    className={cn(TOOL_SECTION_SURFACE_CLASS, 'wrap-anywhere')}
-                    text={clampForDisplay(view.detail)}
-                  />
-                )}
-              </div>
-            ))}
-          {toolViewMode === 'technical' && <ToolPayloadDisclosure args={part.args} result={part.result} />}
-        </div>
+                  ) : (
+                    <CompactMarkdown
+                      className={cn(TOOL_SECTION_SURFACE_CLASS, 'wrap-anywhere')}
+                      text={clampForDisplay(view.detail)}
+                    />
+                  )}
+                </div>
+              ))}
+            {toolViewMode === 'technical' && <ToolPayloadDisclosure args={part.args} result={part.result} />}
+          </div>
+        ) : null}
       </CollapsibleMotion>
     </div>
   )
@@ -718,12 +733,14 @@ interface TerminalTranscriptProps {
 }
 
 function TerminalTranscript({ command, exitCode }: TerminalTranscriptProps) {
+  const { t } = useI18n()
+
   if (!command && exitCode === undefined) {
     return null
   }
 
   return (
-    <div className="flex min-w-0 items-center gap-2 rounded-[0.25rem] border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) px-2 py-1.5 font-mono text-[0.7rem] leading-relaxed">
+    <div className="flex min-w-0 items-center gap-2 rounded-md border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) px-2 py-1.5 font-mono text-[0.7rem] leading-relaxed">
       {command && (
         <code className="min-w-0 flex-1 whitespace-pre-wrap wrap-anywhere text-(--ui-text-secondary)">
           <span aria-hidden className="select-none text-(--ui-accent-secondary)">
@@ -736,10 +753,10 @@ function TerminalTranscript({ command, exitCode }: TerminalTranscriptProps) {
         <span
           className={cn(
             'shrink-0 rounded bg-(--ui-bg-tertiary) px-1 py-px text-[0.6rem] tabular-nums',
-            exitCode === 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'
+            exitCode === 0 ? 'text-(--ui-green)' : 'text-(--ui-yellow)'
           )}
         >
-          exit {exitCode}
+          {t.assistantExtras.tool.exitCode(exitCode)}
         </span>
       )}
     </div>
@@ -807,15 +824,57 @@ export function splitRunItems(toolNames: readonly string[]): RunItem[] {
  * list growing down the page. When the run settles the ticker goes away and
  * the summary above it is all that's left.
  */
+const RUN_EXPLORE_TOOLS = new Set([
+  'list_files',
+  'read_file',
+  'search_files',
+  'session_search_recall',
+  'vision_analyze',
+  'web_extract',
+  'web_search'
+])
+
+function runSummaryIcon(tools: readonly { toolName: string }[]): string {
+  if (tools.length === 0) {
+    return 'tools'
+  }
+
+  let hasRun = false
+  let hasExplore = false
+  let hasOther = false
+
+  for (const tool of tools) {
+    if (tool.toolName === 'terminal' || tool.toolName === 'execute_code') {
+      hasRun = true
+    } else if (RUN_EXPLORE_TOOLS.has(tool.toolName) || tool.toolName.startsWith('browser_')) {
+      hasExplore = true
+    } else {
+      hasOther = true
+    }
+  }
+
+  if (hasRun && !hasExplore && !hasOther) {
+    return 'terminal'
+  }
+
+  if (hasExplore && !hasRun && !hasOther) {
+    return 'search'
+  }
+
+  return 'tools'
+}
+
 // The one grey line that stands in for a run of tool calls — "Explored 3
 // files, ran 5 commands". Live, it narrates in the present tense above the
 // ticker and offers no toggle, since there is nothing settled to unfold yet.
 function ToolRunHeader({
+  icon,
   live,
   onToggle,
   open,
   summary
 }: {
+  icon: string
   live: boolean
   onToggle?: () => void
   open: boolean
@@ -824,6 +883,9 @@ function ToolRunHeader({
   return (
     <div data-conversation-scaffold="" data-tool-summary="">
       <ScaffoldRow onToggle={onToggle} open={open}>
+        <span className={TOOL_HEADER_GLYPH_WRAP_CLASS}>
+          <ToolIcon className="text-(--ui-text-tertiary)" name={icon} size="0.875rem" />
+        </span>
         <FadeText className={cn(SCAFFOLD_LABEL_CLASS, 'truncate')}>
           {live ? <span className="shimmer">{summary}</span> : summary}
         </FadeText>
@@ -836,6 +898,7 @@ interface ToolRunState {
   count: number
   /** Disclosure id of each row in the run, so the run can tell when one is open. */
   entryIds: readonly string[]
+  icon: string
   key: string
   live: boolean
   /** A call still awaiting a result that could be the one blocking on approval. */
@@ -875,6 +938,7 @@ function useToolRun(startIndex: number, endIndex: number): ToolRunState {
         value: {
           count: tools.length,
           entryIds: tools.map(tool => toolEntryDisclosureId(state.message.id, tool)),
+          icon: runSummaryIcon(tools),
           key: tools[0]?.toolCallId ?? '',
           live,
           pendingApprovalTool: tools.some(tool => tool.result === undefined && APPROVAL_TOOLS.has(tool.toolName)),
@@ -907,7 +971,7 @@ const ToolRun: FC<PropsWithChildren<{ endIndex: number; startIndex: number }>> =
   startIndex
 }) => {
   const messageRunning = useAuiState(selectMessageRunning)
-  const { count, entryIds, key, live, pendingApprovalTool, summary } = useToolRun(startIndex, endIndex)
+  const { count, entryIds, icon, key, live, pendingApprovalTool, summary } = useToolRun(startIndex, endIndex)
   const sessionId = useStore(useSessionView().$runtimeId)
   const approval = useStore(useMemo(() => sessionApprovalRequest(sessionId), [sessionId]))
   const disclosureId = `tool-run:${key}`
@@ -932,12 +996,13 @@ const ToolRun: FC<PropsWithChildren<{ endIndex: number; startIndex: number }>> =
 
   return (
     <div
-      className="grid min-w-0 max-w-full gap-(--tool-row-gap) overflow-hidden"
+      className="grid min-w-0 max-w-full gap-(--tool-row-gap)"
       data-slot="tool-block"
       data-tool-group=""
       ref={enterRef}
     >
       <ToolRunHeader
+        icon={icon}
         live={live}
         onToggle={live ? undefined : () => setToolDisclosureOpen(disclosureId, !expanded)}
         open={expanded}
@@ -945,7 +1010,7 @@ const ToolRun: FC<PropsWithChildren<{ endIndex: number; startIndex: number }>> =
       />
       {live && !unfurled && <ToolRunTicker>{children}</ToolRunTicker>}
       <CollapsibleMotion disabled={count > 30} durationSec={0.18} open={expanded}>
-        <div className="grid min-w-0 max-w-full gap-(--tool-row-gap)">{children}</div>
+        {expanded ? <div className="grid min-w-0 max-w-full gap-(--tool-row-gap)">{children}</div> : null}
       </CollapsibleMotion>
     </div>
   )
@@ -1001,8 +1066,14 @@ export const ToolGroupSlot: FC<PropsWithChildren<{ endIndex: number; startIndex:
  * its return type and the underlying ToolEntry stays mounted across
  * group-shape changes.
  */
-export const ToolFallback = ({ toolCallId, toolName, args, isError, result }: ToolCallMessagePartProps) => {
+export const ToolFallback = memo(function ToolFallback({
+  toolCallId,
+  toolName,
+  args,
+  isError,
+  result
+}: ToolCallMessagePartProps) {
   const part: ToolPart = { args, isError, result, toolCallId, toolName, type: 'tool-call' }
 
   return <ToolEntry part={part} />
-}
+})

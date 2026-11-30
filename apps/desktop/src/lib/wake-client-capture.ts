@@ -7,6 +7,9 @@
  * runs server-side without requiring a server sound device.
  */
 
+import { translateNow } from '@/i18n/runtime'
+import { buildMicAudioConstraints } from '@/store/microphone'
+
 const TARGET_RATE = 16_000
 const DEFAULT_FRAME = 1280 // 80 ms @ 16 kHz — matches tools/wake_word.py
 
@@ -88,30 +91,27 @@ export async function startClientWakeCapture(options: ClientWakeCaptureOptions):
   const AudioContextCtor = window.AudioContext || audioWindow.webkitAudioContext
 
   if (!AudioContextCtor) {
-    throw new Error('AudioContext unavailable for client wake capture')
+    throw new Error(translateNow('storeNotices.wakeCapture.audioContextUnavailable'))
   }
 
   if (!navigator.mediaDevices?.getUserMedia) {
-    throw new Error('getUserMedia unavailable for client wake capture')
+    throw new Error(translateNow('storeNotices.wakeCapture.getUserMediaUnavailable'))
   }
 
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: {
+    audio: buildMicAudioConstraints({
       channelCount: 1,
       echoCancellation: true,
       noiseSuppression: true,
       autoGainControl: true
-    },
+    }),
     video: false
   })
 
-  const context = new AudioContextCtor()
-  const source = context.createMediaStreamSource(stream)
-  // ScriptProcessor is deprecated but widely available and simple for PCM export.
-  // Buffer size 4096 keeps callback rate reasonable on desktop.
-  const processor = context.createScriptProcessor(4096, 1, 1)
-  const mute = context.createGain()
-  mute.gain.value = 0
+  let context: AudioContext | null = null
+  let source: MediaStreamAudioSourceNode | null = null
+  let processor: ScriptProcessorNode | null = null
+  let mute: GainNode | null = null
 
   let pending = new Float32Array(0)
   let stopped = false
@@ -177,34 +177,68 @@ export async function startClientWakeCapture(options: ClientWakeCaptureOptions):
     void drainQueue()
   }
 
-  processor.onaudioprocess = event => {
-    if (stopped) {
-      return
+  const releaseAudio = () => {
+    try {
+      if (processor) {
+        processor.onaudioprocess = null
+        processor.disconnect()
+      }
+
+      source?.disconnect()
+      mute?.disconnect()
+    } catch {
+      // ignore
     }
 
-    const input = event.inputBuffer.getChannelData(0)
-    const at16k = downsampleTo16k(input, context.sampleRate)
-    // Append to pending and emit full frames
-    const merged = new Float32Array(pending.length + at16k.length)
-    merged.set(pending, 0)
-    merged.set(at16k, pending.length)
-    let offset = 0
-
-    while (offset + frameLength <= merged.length) {
-      const frame = merged.subarray(offset, offset + frameLength)
-      offset += frameLength
-      enqueueFrame(new Float32Array(frame))
-    }
-
-    pending = merged.subarray(offset)
+    void context?.close().catch(() => undefined)
+    stream.getTracks().forEach(t => t.stop())
   }
 
-  source.connect(processor)
-  processor.connect(mute)
-  mute.connect(context.destination)
+  try {
+    context = new AudioContextCtor()
+    source = context.createMediaStreamSource(stream)
+    // ScriptProcessor is deprecated but widely available and simple for PCM export.
+    // Buffer size 4096 keeps callback rate reasonable on desktop.
+    processor = context.createScriptProcessor(4096, 1, 1)
+    mute = context.createGain()
+    mute.gain.value = 0
 
-  if (context.state === 'suspended') {
-    await context.resume().catch(() => undefined)
+    const activeContext = context
+
+    processor.onaudioprocess = event => {
+      if (stopped) {
+        return
+      }
+
+      const input = event.inputBuffer.getChannelData(0)
+      const at16k = downsampleTo16k(input, activeContext.sampleRate)
+      // Append to pending and emit full frames
+      const merged = new Float32Array(pending.length + at16k.length)
+      merged.set(pending, 0)
+      merged.set(at16k, pending.length)
+      let offset = 0
+
+      while (offset + frameLength <= merged.length) {
+        const frame = merged.subarray(offset, offset + frameLength)
+        offset += frameLength
+        enqueueFrame(new Float32Array(frame))
+      }
+
+      pending = merged.subarray(offset)
+    }
+
+    source.connect(processor)
+    processor.connect(mute)
+    mute.connect(context.destination)
+
+    if (context.state === 'suspended') {
+      await context.resume().catch(() => undefined)
+    }
+  } catch (error) {
+    stopped = true
+    queue.length = 0
+    releaseAudio()
+    throw error
   }
 
   return {
@@ -218,17 +252,7 @@ export async function startClientWakeCapture(options: ClientWakeCaptureOptions):
 
       stopped = true
       queue.length = 0
-
-      try {
-        processor.disconnect()
-        source.disconnect()
-        mute.disconnect()
-      } catch {
-        // ignore
-      }
-
-      void context.close().catch(() => undefined)
-      stream.getTracks().forEach(t => t.stop())
+      releaseAudio()
     }
   }
 }

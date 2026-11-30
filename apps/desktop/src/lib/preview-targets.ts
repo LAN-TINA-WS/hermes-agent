@@ -1,6 +1,7 @@
+import { translateNow } from '@/i18n/runtime'
 import { fileUrlToPath, hasUrlScheme } from '@/lib/path-url'
 
-const PREVIEW_MARKDOWN_RE = /\[Preview:[^\]]+\]\((?<href>#preview[:/][^)]+)\)/gi
+const PREVIEW_MARKDOWN_RE = /\[[^\]\n]+\]\((?<href>#preview[:/][^)]+)\)/gi
 
 export function stripPreviewTargets(text: string): string {
   return text
@@ -64,5 +65,5 @@ export function previewName(target: string): string {
 export function previewDisplayLabel(target: string): string {
   const escaped = previewName(target).replace(/[[\]\\]/g, '\\$&')
 
-  return `Preview: ${escaped}`
+  return `${translateNow('chatExtras.mediaPrefixes.preview')}: ${escaped}`
 }

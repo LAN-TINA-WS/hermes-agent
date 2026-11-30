@@ -4,7 +4,7 @@ import { translateNow } from '@/i18n'
 import { stableArray } from '@/lib/stable-array'
 import type { TodoItem, TodoStatus } from '@/lib/todos'
 
-import { $gateway } from './gateway'
+import { $gateway, getGatewayForProfile } from './gateway'
 import { $goalsBySession, type GoalStatus } from './goals'
 import { dispatchNativeNotification } from './native-notifications'
 import { notifyError } from './notifications'
@@ -282,7 +282,7 @@ const toBackgroundItem = (proc: GatewayProcessEntry): ComposerStatusItem => {
     id: proc.session_id ?? '',
     output: proc.output_tail || undefined,
     state: exited ? (exitCode ? 'failed' : 'done') : 'running',
-    title: (proc.command ?? '').split('\n')[0]!.trim() || 'background process',
+    title: (proc.command ?? '').split('\n')[0]!.trim() || translateNow('storeNotices.composerStatus.backgroundProcess'),
     type: 'background'
   }
 }
@@ -370,9 +370,15 @@ export function reconcileBackgroundProcesses(sid: string, procs: GatewayProcessE
   writeBackground(sid, next)
 }
 
+function gatewayForSession(sid: string) {
+  const profile = $sessionStates.get()[sid]?.profile
+
+  return (profile ? getGatewayForProfile(profile) : null) ?? $gateway.get()
+}
+
 /** Pull the session's live process snapshot from the gateway. */
 export async function refreshBackgroundProcesses(sid: string): Promise<void> {
-  const gateway = $gateway.get()
+  const gateway = gatewayForSession(sid)
 
   if (!sid || !gateway) {
     return
@@ -409,10 +415,10 @@ export function dismissBackgroundProcess(sid: string, id: string) {
  *  stays so the user can retry / see it didn't die. */
 export async function stopBackgroundProcess(sid: string, id: string): Promise<void> {
   try {
-    await $gateway.get()?.request('process.kill', { process_id: id, session_id: sid })
+    await gatewayForSession(sid)?.request('process.kill', { process_id: id, session_id: sid })
     dismissBackgroundProcess(sid, id)
   } catch (err) {
-    notifyError(err, 'Could not stop the process')
+    notifyError(err, translateNow('storeNotices.composerStatus.stopProcessFailed'))
   }
 }
 
@@ -430,7 +436,7 @@ export function resetSessionBackground(sid: string) {
 
   cancelAllAutoDismiss(sid)
 
-  const gateway = $gateway.get()
+  const gateway = gatewayForSession(sid)
   const list = $backgroundStatusBySession.get()[sid] ?? []
   const dismissed = dismissedBySession.get(sid) ?? new Set<string>()
 
@@ -446,13 +452,21 @@ export function resetSessionBackground(sid: string) {
   writeBackground(sid, [])
 }
 
-/** Full session-eviction/delete cleanup: stops live processes, clears rows,
- *  and drops the dismissed-id set so evicted sessions leave no map entries. */
+/** Non-destructive session UI cleanup (reconnect, connection switch, cache
+ *  eviction, `session.reclaimed`, timeout recovery): cancels auto-dismiss
+ *  timers, clears the dismissed-id set, and drops UI rows WITHOUT sending
+ *  `process.kill` RPCs so detached background processes keep running on the
+ *  gateway. Explicit timeline rewinds (`restoreToMessage`, `editMessage`) use
+ *  destructive `resetSessionBackground`. */
 export function clearSessionBackground(sid: string) {
   if (!sid) {
     return
   }
 
-  resetSessionBackground(sid)
+  cancelAllAutoDismiss(sid)
   dismissedBySession.delete(sid)
+
+  if (sid in $backgroundStatusBySession.get()) {
+    writeBackground(sid, [])
+  }
 }

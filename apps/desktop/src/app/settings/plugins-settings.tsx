@@ -6,7 +6,7 @@ import { Switch } from '@/components/ui/switch'
 import { Tip } from '@/components/ui/tooltip'
 import { $pluginRecords, type PluginRecord, setPluginEnabled } from '@/contrib/plugins-store'
 import { discoverRuntimePlugins } from '@/contrib/runtime-loader'
-import { useI18n } from '@/i18n'
+import { type Translations, useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { Package } from '@/lib/icons'
 import { notifyError } from '@/store/notifications'
@@ -19,14 +19,14 @@ function reveal(file: string) {
   void window.hermesDesktop?.revealPath?.(file)?.catch(() => undefined)
 }
 
-async function revealPluginsDir() {
+async function revealPluginsDir(misc: Translations['settings']['misc']) {
   try {
     // Electron owns the local plugin root — deriving it from the backend's
     // hermes_home breaks against a remote backend (#66899).
     const dir = await window.hermesDesktop?.desktopPluginsRoot?.()
 
     if (!dir) {
-      notifyError('Desktop plugins are unavailable', 'Could not resolve the plugins folder')
+      notifyError(misc.pluginsUnavailable, misc.resolvePluginsFolderFailed)
 
       return
     }
@@ -36,10 +36,10 @@ async function revealPluginsDir() {
     const result = await window.hermesDesktop?.openDir?.(dir)
 
     if (result && !result.ok) {
-      notifyError(result.error ?? 'unknown error', 'Could not open the plugins folder')
+      notifyError(result.error ?? misc.unknownError, misc.openPluginsFolderFailed)
     }
   } catch (err) {
-    notifyError(err, 'Could not resolve the plugins folder')
+    notifyError(err, misc.resolvePluginsFolderFailed)
   }
 }
 
@@ -70,7 +70,7 @@ function PluginRow({ record }: { record: PluginRecord }) {
       }
       description={
         record.status === 'error' ? (
-          <span className="text-(--ui-danger,#f87171)">{record.error}</span>
+          <span className="text-(--ui-red)">{record.error}</span>
         ) : (
           (record.file ?? record.id)
         )
@@ -101,7 +101,7 @@ export function PluginsSettings() {
       <p className="mb-4 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">{p.blurb}</p>
 
       <div className="mb-4 flex items-center gap-2">
-        <Button onClick={() => void revealPluginsDir()} size="sm" variant="outline">
+        <Button onClick={() => void revealPluginsDir(t.settings.misc)} size="sm" variant="outline">
           <Codicon name="folder-opened" size="0.8rem" />
           {p.openFolder}
         </Button>

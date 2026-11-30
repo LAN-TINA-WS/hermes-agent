@@ -7,6 +7,7 @@ import { hiddenWindowsChildOptions } from './windows-child-options'
 export interface UpdaterChild {
   pid?: number
   unref: () => void
+  on?: (event: string, listener: (...args: any[]) => void) => unknown
 }
 
 export interface ResolveStagedUpdaterBinaryDeps {
@@ -115,12 +116,14 @@ export function stagedUpdaterSupportsPrewrittenMarker(
 export interface SpawnUpdaterProcessDeps {
   isWindows?: boolean
   spawnProcess?: (command: string, args: string[], options: SpawnOptions) => UpdaterChild
+  onError?: (error: Error) => void
 }
 
 /**
  * Spawn the detached installer used for update and bootstrap-recovery handoffs.
- * The helper owns both hidden-console selection and unref semantics so every
- * updater handoff follows the same behavior and can be tested without Electron.
+ * The helper owns both hidden-console selection, error-listener attachment, and
+ * unref semantics so every updater handoff follows the same behavior and can be
+ * tested without Electron.
  */
 export function spawnUpdaterProcess(
   updater: string,
@@ -134,6 +137,12 @@ export function spawnUpdaterProcess(
   const child = deps.spawnProcess
     ? deps.spawnProcess(updater, updaterArgs, spawnOptions)
     : spawn(updater, updaterArgs, spawnOptions)
+
+  // Always attach an 'error' listener so an AV quarantine or ENOENT failure on
+  // a detached spawn does not crash the Electron main process as an uncaught event.
+  child.on?.('error', err => {
+    deps.onError?.(err instanceof Error ? err : new Error(String(err)))
+  })
 
   child.unref()
 

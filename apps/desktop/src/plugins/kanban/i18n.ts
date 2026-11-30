@@ -185,6 +185,19 @@ type KanbanMessages = {
   profileDescriptionsHint: string
   profileGoodAt: string
   auto: string
+  // workspace kinds, lanes, commands, run outcomes & error fallbacks
+  openBoardCommand: string
+  unassignedLane: string
+  defaultAssigneeFallback: string
+  workspaceKinds: Record<'dir' | 'scratch' | 'worktree', string>
+  runOutcomes: Record<
+    'blocked' | 'cancelled' | 'completed' | 'crashed' | 'failed' | 'gave_up' | 'running' | 'succeeded' | 'timed_out',
+    string
+  >
+  elapsedSuffix: Record<'day' | 'hour' | 'minute' | 'second', string>
+  pidLabel: (pid: number | string) => string
+  autoDescribeFailed: string
+  apiNotReady: string
 }
 
 const en: KanbanMessages = {
@@ -376,7 +389,35 @@ const en: KanbanMessages = {
   profileDescriptionsHint:
     'Descriptions guide the decomposer’s routing. Auto-generate with the auxiliary model, or write your own.',
   profileGoodAt: 'What is this profile good at?',
-  auto: 'Auto'
+  auto: 'Auto',
+  openBoardCommand: 'Kanban: Open board',
+  unassignedLane: 'Unassigned',
+  defaultAssigneeFallback: 'default',
+  workspaceKinds: {
+    scratch: 'Scratch',
+    worktree: 'Worktree',
+    dir: 'Directory'
+  },
+  runOutcomes: {
+    completed: 'Completed',
+    succeeded: 'Succeeded',
+    running: 'Running',
+    blocked: 'Blocked',
+    failed: 'Failed',
+    crashed: 'Crashed',
+    timed_out: 'Timed out',
+    gave_up: 'Gave up',
+    cancelled: 'Cancelled'
+  },
+  elapsedSuffix: {
+    day: 'd',
+    hour: 'h',
+    minute: 'm',
+    second: 's'
+  },
+  pidLabel: pid => `pid ${pid}`,
+  autoDescribeFailed: 'Auto-describe failed',
+  apiNotReady: 'Kanban API is not ready'
 }
 
 const ja: KanbanMessages = {
@@ -567,7 +608,35 @@ const ja: KanbanMessages = {
   profileDescriptionsHint:
     '説明はデコンポーザーのルーティングを導きます。補助モデルで自動生成するか、自分で書いてください。',
   profileGoodAt: 'このプロフィールの得意分野は？',
-  auto: '自動'
+  auto: '自動',
+  openBoardCommand: 'カンバン: ボードを開く',
+  unassignedLane: '未割り当て',
+  defaultAssigneeFallback: 'デフォルト',
+  workspaceKinds: {
+    scratch: 'スクラッチ',
+    worktree: 'ワークツリー',
+    dir: 'ディレクトリ'
+  },
+  runOutcomes: {
+    completed: '完了',
+    succeeded: '成功',
+    running: '実行中',
+    blocked: 'ブロック',
+    failed: '失敗',
+    crashed: 'クラッシュ',
+    timed_out: 'タイムアウト',
+    gave_up: '中断',
+    cancelled: 'キャンセル'
+  },
+  elapsedSuffix: {
+    day: '日',
+    hour: '時間',
+    minute: '分',
+    second: '秒'
+  },
+  pidLabel: pid => `PID ${pid}`,
+  autoDescribeFailed: '自動説明の生成に失敗しました',
+  apiNotReady: 'カンバン API の準備ができていません'
 }
 
 const zh: KanbanMessages = {
@@ -741,11 +810,11 @@ const zh: KanbanMessages = {
   boardSettingsFor: name => `面板设置 — ${name}`,
   name: '名称',
   boardNamePlaceholder: '面板名称',
-  slug: slug => `slug: ${slug}`,
+  slug: slug => `标识：${slug}`,
   project: '项目',
   noProject: '无项目（临时沙箱）',
   projectHintPre:
-    '新任务将在项目的仓库中运行（每个任务一个 worktree）；每个任务在创建时仍可覆盖其工作区。管理项目请使用 ',
+    '新任务将在项目的仓库中运行（每个任务一个工作树）；每个任务在创建时仍可覆盖其工作区。管理项目请使用 ',
   projectHintCmd: 'hermes project',
   createBoard: '创建面板',
   orchestratorProfile: '编排者配置档',
@@ -755,7 +824,35 @@ const zh: KanbanMessages = {
   profileDescriptions: '配置档说明',
   profileDescriptionsHint: '说明用于引导分解器的路由。可用辅助模型自动生成，或自行填写。',
   profileGoodAt: '这个配置档擅长什么？',
-  auto: '自动'
+  auto: '自动',
+  openBoardCommand: '看板：打开面板',
+  unassignedLane: '未分配',
+  defaultAssigneeFallback: '默认',
+  workspaceKinds: {
+    scratch: '临时沙箱',
+    worktree: '工作树',
+    dir: '目录'
+  },
+  runOutcomes: {
+    completed: '已完成',
+    succeeded: '已成功',
+    running: '运行中',
+    blocked: '受阻',
+    failed: '失败',
+    crashed: '已崩溃',
+    timed_out: '已超时',
+    gave_up: '已放弃',
+    cancelled: '已取消'
+  },
+  elapsedSuffix: {
+    day: '天',
+    hour: '时',
+    minute: '分',
+    second: '秒'
+  },
+  pidLabel: pid => `进程 ${pid}`,
+  autoDescribeFailed: '自动生成说明失败',
+  apiNotReady: '看板 API 尚未就绪'
 }
 
 const zhHant: KanbanMessages = {
@@ -929,11 +1026,11 @@ const zhHant: KanbanMessages = {
   boardSettingsFor: name => `面板設定 — ${name}`,
   name: '名稱',
   boardNamePlaceholder: '面板名稱',
-  slug: slug => `slug: ${slug}`,
+  slug: slug => `識別碼：${slug}`,
   project: '專案',
   noProject: '無專案（暫存沙箱）',
   projectHintPre:
-    '新任務將在專案的儲存庫中執行（每個任務一個 worktree）；每個任務在建立時仍可覆寫其工作區。管理專案請使用 ',
+    '新任務將在專案的儲存庫中執行（每個任務一個工作樹）；每個任務在建立時仍可覆寫其工作區。管理專案請使用 ',
   projectHintCmd: 'hermes project',
   createBoard: '建立面板',
   orchestratorProfile: '編排者設定檔',
@@ -943,7 +1040,35 @@ const zhHant: KanbanMessages = {
   profileDescriptions: '設定檔說明',
   profileDescriptionsHint: '說明用於引導分解器的路由。可用輔助模型自動產生，或自行填寫。',
   profileGoodAt: '這個設定檔擅長什麼？',
-  auto: '自動'
+  auto: '自動',
+  openBoardCommand: '看板：開啟面板',
+  unassignedLane: '未指派',
+  defaultAssigneeFallback: '預設',
+  workspaceKinds: {
+    scratch: '暫存沙箱',
+    worktree: '工作樹',
+    dir: '目錄'
+  },
+  runOutcomes: {
+    completed: '已完成',
+    succeeded: '已成功',
+    running: '執行中',
+    blocked: '受阻',
+    failed: '失敗',
+    crashed: '已崩潰',
+    timed_out: '已逾時',
+    gave_up: '已放棄',
+    cancelled: '已取消'
+  },
+  elapsedSuffix: {
+    day: '天',
+    hour: '時',
+    minute: '分',
+    second: '秒'
+  },
+  pidLabel: pid => `程序 ${pid}`,
+  autoDescribeFailed: '自動產生說明失敗',
+  apiNotReady: '看板 API 尚未就緒'
 }
 
 /** Registered via `ctx.i18n.register` at plugin load (disposer tracked). */
@@ -989,3 +1114,7 @@ export function useKanban(): KanbanText {
 export const columnLabel = (k: KanbanText, name: string) => k.col[name as keyof KanbanText['col']]?.label ?? name
 export const columnHelp = (k: KanbanText, name: string) => k.col[name as keyof KanbanText['col']]?.help ?? ''
 export const lockedReason = (k: KanbanText, name: string) => k.locked[name as keyof KanbanText['locked']] ?? ''
+export const workspaceKindLabel = (k: KanbanText, kind: string) =>
+  k.workspaceKinds[kind as keyof KanbanText['workspaceKinds']] ?? kind
+export const runOutcomeLabel = (k: KanbanText, outcome: string) =>
+  k.runOutcomes[outcome as keyof KanbanText['runOutcomes']] ?? outcome

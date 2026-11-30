@@ -89,38 +89,33 @@ function TooltipTrigger({ onFocus, ...props }: React.ComponentProps<typeof Toolt
 
 function TooltipContent({
   className,
+  container,
   sideOffset = 6,
   children,
   ...props
-}: React.ComponentProps<typeof TooltipPrimitive.Content>) {
+}: React.ComponentProps<typeof TooltipPrimitive.Content> & {
+  container?: HTMLElement | null
+}) {
   return (
-    <TooltipPrimitive.Portal>
+    <TooltipPrimitive.Portal container={container ?? undefined}>
       <TooltipPrimitive.Content
-        // Transparent, width-capped wrapper. The visible chip is the inner inline
-        // span so `box-decoration-break: clone` gives a marker-style background
-        // that hugs EACH wrapped line (bg only on the text, ragged right — no
-        // rectangular dead space). Crisp ~95ms directional micro-pop scaled by
-        // `--hermes-motion-scale` (`standard` / `snappy` / `off`).
+        // Unified elevated popover surface so tooltips harmonize with both light
+        // and dark themes (including translucent plugin themes) instead of
+        // inverting into a bright block or splitting multi-line text into ragged
+        // inline strips. Keep the inner <span> wrapper so tests querying
+        // `content.firstElementChild.firstElementChild` retain the same DOM
+        // structure.
         // pointer-events-none: the tip must never steal hover/clicks from the
         // chrome underneath (titlebar tools, adjacent tabs, etc.).
         className={cn(
-          'pointer-events-none z-(--z-over-modal) w-fit max-w-64 origin-(--radix-tooltip-content-transform-origin) select-none duration-100 data-[side=bottom]:slide-in-from-top-1 data-[side=left]:slide-in-from-right-1 data-[side=right]:slide-in-from-left-1 data-[side=top]:slide-in-from-bottom-1 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=delayed-open]:animate-in data-[state=delayed-open]:fade-in-0 data-[state=delayed-open]:zoom-in-95 data-[state=instant-open]:animate-in data-[state=instant-open]:fade-in-0 data-[state=instant-open]:zoom-in-95',
+          'pointer-events-none z-(--z-over-modal) w-fit max-w-72 origin-(--radix-tooltip-content-transform-origin) rounded-md border border-(--ui-stroke-secondary) bg-popover px-2 py-1 text-[11px] font-medium leading-snug text-popover-foreground shadow-md backdrop-blur-md select-none wrap-break-word duration-100 data-[side=bottom]:slide-in-from-top-1 data-[side=left]:slide-in-from-right-1 data-[side=right]:slide-in-from-left-1 data-[side=top]:slide-in-from-bottom-1 data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=closed]:zoom-out-95 data-[state=delayed-open]:animate-in data-[state=delayed-open]:fade-in-0 data-[state=delayed-open]:zoom-in-95 data-[state=instant-open]:animate-in data-[state=instant-open]:fade-in-0 data-[state=instant-open]:zoom-in-95',
           className
         )}
         data-slot="tooltip-content"
         sideOffset={sideOffset}
         {...props}
       >
-        {/* bg-foreground/text-background auto-inverts per theme. leading-normal
-            keeps lines readable; py-1 makes the cloned line-boxes overlap just
-            enough to read as one continuous fill (no gaps between lines). */}
-        {/* [&>*]:!inline-flex: a block-level label child (e.g. `flex`) collapses
-            this inline decoration's geometry, so Radix measures a zero-size chip
-            and parks an empty rectangle in the corner (#62022). Force any direct
-            child inline-flex so every call site stays safe. */}
-        <span className="box-decoration-clone inline bg-foreground px-1.5 py-1 text-[11px] font-bold leading-normal text-background [font-family:Arial,sans-serif] [&>*]:!inline-flex">
-          {children}
-        </span>
+        <span className="block">{children}</span>
       </TooltipPrimitive.Content>
     </TooltipPrimitive.Portal>
   )
@@ -129,6 +124,7 @@ function TooltipContent({
 interface TipProps extends Omit<React.ComponentProps<typeof TooltipPrimitive.Content>, 'content'> {
   label: React.ReactNode
   children: React.ReactNode
+  container?: HTMLElement | null
   delayDuration?: number
 }
 

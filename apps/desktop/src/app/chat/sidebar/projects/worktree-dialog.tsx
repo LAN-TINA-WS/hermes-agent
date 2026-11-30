@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
@@ -114,7 +114,7 @@ export function WorktreeDialog() {
     return projectOptions.find(o => o.id === owner) ?? projectOptions.find(o => o.path === repoPath) ?? null
   }, [projectOptions, projectTree, repoPath])
 
-  const activeProjectLabel = activeOption?.label ?? repoPath.split('/').pop() ?? repoPath
+  const activeProjectLabel = activeOption?.label ?? repoPath.split(/[/\\]/).filter(Boolean).pop() ?? repoPath
 
   // Reset to a fresh state each time the dialog opens. Apply the resolved repo
   // and the base branch that the caller selected, for example "branch off from
@@ -135,21 +135,37 @@ export function WorktreeDialog() {
     }
   }
 
-  const loadBranches = useCallback(async () => {
-    if (!repoPath) {
+  useEffect(() => {
+    if (!open || !convertMode || !repoPath) {
+      setBranchesLoading(false)
+
       return
     }
 
+    let cancelled = false
     setBranchesLoading(true)
 
-    try {
-      setBranches(await listRepoBranches(repoPath))
-    } catch {
-      setBranches([])
-    } finally {
-      setBranchesLoading(false)
+    void listRepoBranches(repoPath)
+      .then(result => {
+        if (!cancelled) {
+          setBranches(result)
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setBranches([])
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setBranchesLoading(false)
+        }
+      })
+
+    return () => {
+      cancelled = true
     }
-  }, [repoPath])
+  }, [open, convertMode, repoPath])
 
   // Give the new worktree to a fresh session, then close the dialog.
   const started = (path: string) => {
@@ -211,7 +227,6 @@ export function WorktreeDialog() {
 
   const enterConvert = () => {
     setConvertMode(true)
-    void loadBranches()
   }
 
   return (

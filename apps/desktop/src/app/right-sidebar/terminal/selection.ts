@@ -1,6 +1,7 @@
 import type { ITheme, Terminal } from '@xterm/xterm'
 import type { CSSProperties } from 'react'
 
+import { translateNow } from '@/i18n'
 import type { DesktopTerminalPalette } from '@/themes/types'
 
 // VS Code's default integrated-terminal palette (terminalColorRegistry.ts) — a
@@ -114,7 +115,7 @@ export function terminalSelectionLabel(term: Terminal, shellName: string, text: 
 
   const lines = Math.max(1, text.trim().split(/\r?\n/).length)
 
-  return `${shellName}:${lines} line${lines === 1 ? '' : 's'}`
+  return translateNow('rightSidebarExtras.terminalSelection', shellName, lines)
 }
 
 export function terminalSelectionAnchor(host: HTMLDivElement): CSSProperties | null {

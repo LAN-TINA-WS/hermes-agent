@@ -13,6 +13,7 @@ import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 
 import type { ClientSessionState } from '@/app/types'
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { branchGroupForUser, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
 
 import {
@@ -25,20 +26,34 @@ import {
 
 type RequestGateway = <T = unknown>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
 
+export interface TruncateTargetOptions {
+  /** Original persisted prompt text (pre-edit) so the backend can verify the cut target. */
+  expectedText?: string
+  /** Durable SQLite message row_id for exact backend anchoring across compactions/drift. */
+  rowId?: number
+}
+
 /**
  * Build `prompt.submit` truncation params. Ordinal 0 truncates to an empty
  * transcript (restore/regenerate the first user turn) — the gateway refuses
  * that edge unless `confirm_empty_truncate` is set, so stale clients cannot
  * silently wipe a session via a leftover ordinal.
  */
-export function truncateSubmitParams(truncateOrdinal: number | undefined): Record<string, unknown> {
-  if (truncateOrdinal === undefined) {
+export function truncateSubmitParams(
+  truncateOrdinal: number | undefined,
+  options?: TruncateTargetOptions
+): Record<string, unknown> {
+  if (truncateOrdinal === undefined && options?.rowId === undefined) {
     return {}
   }
 
+  const expectedText = options?.expectedText?.trim()
+
   return {
-    truncate_before_user_ordinal: truncateOrdinal,
-    ...(truncateOrdinal === 0 ? { confirm_empty_truncate: true } : {})
+    ...(truncateOrdinal !== undefined ? { truncate_before_user_ordinal: truncateOrdinal } : {}),
+    ...(truncateOrdinal === 0 ? { confirm_empty_truncate: true } : {}),
+    ...(options?.rowId !== undefined ? { truncate_before_row_id: options.rowId } : {}),
+    ...(expectedText ? { truncate_expected_text: expectedText } : {})
   }
 }
 
@@ -54,8 +69,11 @@ export async function runRewindSubmit(
   sessionId: string,
   text: string,
   truncateOrdinal: number | undefined,
-  interruptFirst: boolean
+  interruptFirst: boolean,
+  truncateOptions?: TruncateTargetOptions
 ): Promise<void> {
+  const isTruncating = truncateOrdinal !== undefined || truncateOptions?.rowId !== undefined
+
   const interrupt = async () => {
     try {
       await requestGateway('session.interrupt', { session_id: sessionId })
@@ -64,16 +82,26 @@ export async function runRewindSubmit(
     }
   }
 
-  const submit = () =>
-    requestGateway(
+  const submit = async () => {
+    const response = await requestGateway<{ status?: string } | null | undefined>(
       'prompt.submit',
       {
         session_id: sessionId,
         text,
-        ...truncateSubmitParams(truncateOrdinal)
+        ...truncateSubmitParams(truncateOrdinal, truncateOptions)
       },
       PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
     )
+
+    // Defense against older/raced gateways that route a mid-stream truncating
+    // submit into busy-redirect/queue (dropping truncation) instead of 4009:
+    // treat queued/redirected as busy so the retry loop waits for idle.
+    if (isTruncating && (response?.status === 'queued' || response?.status === 'redirected')) {
+      const busyError = new Error(translateNow('chatExtras.rewindQueued')) as Error & { isSessionBusy?: boolean }
+      busyError.isSessionBusy = true
+      throw busyError
+    }
+  }
 
   if (interruptFirst) {
     await interrupt()
@@ -130,9 +158,11 @@ export function withInterruptedNoticeIfTrailingUser(messages: ChatMessage[]): Ch
 export function activeReplyInsertionIndex(messages: ChatMessage[], streamId?: null | string): number {
   const streamIndex = streamId ? messages.findIndex(candidate => candidate.id === streamId) : -1
   const lastUserIndex = messages.map(candidate => candidate.role).lastIndexOf('user')
+
   const activePendingAssistantIndex = messages.findIndex(
     (candidate, index) => index > lastUserIndex && candidate.role === 'assistant' && Boolean(candidate.pending)
   )
+
   const targetIndex = streamIndex >= 0 ? streamIndex : activePendingAssistantIndex
 
   if (targetIndex < 0) {
@@ -140,11 +170,21 @@ export function activeReplyInsertionIndex(messages: ChatMessage[], streamId?: nu
   }
 
   const target = messages[targetIndex]
+
   const hasOutput =
     chatMessageText(target).trim().length > 0 ||
     target.parts.some(part => part.type === 'tool-call' && part.result !== undefined)
 
   return hasOutput ? -1 : targetIndex
+}
+
+function messageReplayText(message: ChatMessage, fallbackText?: string): { bodyText: string; submitText: string } {
+  const bodyText = (chatMessageText(message).trim() || fallbackText?.trim() || '').trim()
+  const refs = (message.attachmentRefs ?? []).map(ref => ref.trim()).filter(Boolean)
+  const extraRefs = refs.filter(ref => !bodyText.includes(ref))
+  const submitText = [bodyText, ...extraRefs].filter(Boolean).join('\n').trim()
+
+  return { bodyText, submitText }
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +193,8 @@ export function activeReplyInsertionIndex(messages: ChatMessage[], streamId?: nu
 
 export interface ReloadPlan {
   branchGroupId: string
+  expectedText: string
+  rowId?: number
   text: string
   truncateOrdinal: number
   userIndex: number
@@ -171,9 +213,14 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
 
   const userIndex = parentIndex - userBack
   const userMessage = messages[userIndex]
-  const text = userMessage ? chatMessageText(userMessage).trim() : ''
 
-  if (!userMessage || !text) {
+  if (!userMessage) {
+    return null
+  }
+
+  const { bodyText, submitText } = messageReplayText(userMessage)
+
+  if (!submitText) {
     return null
   }
 
@@ -184,7 +231,9 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
 
   return {
     branchGroupId: targetAssistant?.branchGroupId ?? branchGroupForUser(userMessage),
-    text,
+    expectedText: bodyText || submitText,
+    rowId: userMessage.rowId,
+    text: submitText,
     truncateOrdinal: visibleUserOrdinal(messages, userIndex),
     userIndex
   }
@@ -199,6 +248,7 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
     ...state,
     awaitingResponse: true,
     busy: true,
+    interimBoundaryPending: false,
     interrupted: false,
     messages: [
       ...state.messages.slice(0, plan.userIndex + 1),
@@ -207,7 +257,10 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
         .map(m => (m.role === 'assistant' ? { ...m, branchGroupId: plan.branchGroupId, hidden: true } : m))
     ],
     pendingBranchGroup: plan.branchGroupId,
-    sawAssistantPayload: false
+    sawAssistantPayload: false,
+    streamId: null,
+    turnConfirmedByServer: false,
+    turnStartedAt: Date.now()
   }
 }
 
@@ -221,6 +274,8 @@ export interface RestoreTarget {
 }
 
 export interface RestorePlan {
+  expectedText: string
+  rowId?: number
   sourceIndex: number
   text: string
   truncateOrdinal: number
@@ -230,30 +285,62 @@ export interface RestorePlan {
 export function planRestore(messages: ChatMessage[], messageId: string, target?: RestoreTarget): RestorePlan {
   const idIndex = messages.findIndex(m => m.id === messageId && m.role === 'user')
 
-  const fallbackIndex =
+  let fallbackIndex =
     target?.userOrdinal === null || target?.userOrdinal === undefined
       ? -1
       : visibleUserIndexAtOrdinal(messages, target.userOrdinal)
+
+  // If the clicked id was stale AND the transcript is windowed, `target.userOrdinal`
+  // is relative to the windowed tail rather than full `$messages`. When `target.text`
+  // disagrees with `fallbackIndex`, prefer a unique exact-text match in `$messages`
+  // so we never silently slice an earlier turn.
+  const targetText = target?.text?.trim() || ''
+
+  if (idIndex < 0 && targetText) {
+    const fallbackMatchesText =
+      fallbackIndex >= 0 && chatMessageText(messages[fallbackIndex]).trim() === targetText
+
+    if (!fallbackMatchesText) {
+      const textMatches = messages.reduce<number[]>((acc, message, idx) => {
+        if (message.role === 'user' && !message.hidden && chatMessageText(message).trim() === targetText) {
+          acc.push(idx)
+        }
+
+        return acc
+      }, [])
+
+      if (textMatches.length === 1) {
+        fallbackIndex = textMatches[0]
+      }
+    }
+  }
 
   const sourceIndex = idIndex >= 0 ? idIndex : fallbackIndex
   const source = messages[sourceIndex]
 
   if (!source || source.role !== 'user') {
-    throw new Error('Could not find the message to restore.')
+    throw new Error(translateNow('chatExtras.rewindMessageNotFound'))
   }
 
-  const text = (chatMessageText(source).trim() || target?.text?.trim() || '').trim()
+  const { bodyText, submitText } = messageReplayText(source, target?.text)
 
-  if (!text) {
-    throw new Error('Cannot restore an empty message.')
+  if (!submitText) {
+    throw new Error(translateNow('chatExtras.rewindEmptyMessage'))
   }
 
-  const truncateOrdinal =
-    target?.userOrdinal === null || target?.userOrdinal === undefined
-      ? visibleUserOrdinal(messages, sourceIndex)
-      : target.userOrdinal
+  // ALWAYS compute the ordinal against the FULL `$messages` array once
+  // `sourceIndex` is resolved. `target.userOrdinal` comes from `assistant-ui`'s
+  // `s.thread.messages`, which is a windowed tail slice on long sessions — using
+  // it directly silently slices the wrong turn or wipes the whole session (ordinal 0).
+  const truncateOrdinal = visibleUserOrdinal(messages, sourceIndex)
 
-  return { sourceIndex, text, truncateOrdinal }
+  return {
+    expectedText: bodyText || submitText,
+    rowId: source.rowId,
+    sourceIndex,
+    text: submitText,
+    truncateOrdinal
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -262,7 +349,9 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
 
 export interface EditPlan {
   editedMessage: ChatMessage
+  expectedText: string
   isFailedTurn: boolean
+  rowId?: number
   sourceIndex: number
   text: string
   truncateOrdinal: number | undefined
@@ -288,10 +377,13 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
   // truncate-by-ordinal would 422 — resubmit plainly instead.
   const nextMessage = messages[sourceIndex + 1]
   const isFailedTurn = nextMessage?.role === 'assistant' && Boolean(nextMessage.error)
+  const originalText = chatMessageText(source).trim()
 
   return {
     editedMessage: { ...source, parts: [textPart(text)] },
+    expectedText: originalText,
     isFailedTurn,
+    rowId: isFailedTurn ? undefined : source.rowId,
     sourceIndex,
     text,
     truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, sourceIndex)
@@ -299,22 +391,30 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
 }
 
 /** Optimistic rewind-to state for restore/edit: drop everything after the
- *  source turn (edit swaps in the edited message; restore keeps the original). */
+ *  source turn (edit swaps in the edited message; restore keeps the original).
+ *  Pass `holdInterrupted: true` when interrupting an active turn so late
+ *  stream deltas/completion from the cancelled turn are dropped until the
+ *  fresh rewound submit is accepted by the gateway. */
 export function applyRewindOptimistic(
   state: ClientSessionState,
   sourceIndex: number,
-  editedMessage?: ChatMessage
+  editedMessage?: ChatMessage,
+  holdInterrupted = false
 ): ClientSessionState {
   return {
     ...state,
     awaitingResponse: true,
     busy: true,
-    interrupted: false,
+    interimBoundaryPending: false,
+    interrupted: holdInterrupted,
     messages: editedMessage
       ? [...state.messages.slice(0, sourceIndex), editedMessage]
       : state.messages.slice(0, sourceIndex + 1),
     pendingBranchGroup: null,
-    sawAssistantPayload: false
+    sawAssistantPayload: false,
+    streamId: null,
+    turnConfirmedByServer: false,
+    turnStartedAt: Date.now()
   }
 }
 

@@ -14,6 +14,7 @@ import { findGroup } from '@/components/pane-shell/tree/model'
 import { $activeTreeGroup, $layoutTree, revealTreePane } from '@/components/pane-shell/tree/store'
 import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { ToolIcon } from '@/components/ui/tool-icon'
+import { translateNow } from '@/i18n'
 import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from '@/store/layout'
 import { $previewTabs, closeRightRailTab, type PreviewTarget } from '@/store/preview'
 
@@ -31,23 +32,24 @@ function targetFor(tabId: string): PreviewTarget | null {
  *  artifact is titled rather than located, so its label is the whole name. */
 function previewTitle(tabId: string): string {
   const target = targetFor(tabId)
+  const fallback = translateNow('chatExtras.preview')
 
   if (!target) {
-    return 'Preview'
+    return fallback
   }
 
   if (target.kind === 'url') {
-    return 'Browser'
+    return translateNow('chatExtras.browser')
   }
 
   if (target.kind === 'artifact') {
-    return target.label || 'Preview'
+    return target.label || fallback
   }
 
   const value = target.label || target.path || target.source || target.url
   const tail = value.split(/[\\/]/).filter(Boolean).at(-1)
 
-  return tail || value || 'Preview'
+  return tail || value || fallback
 }
 
 /** The tab's lead glyph — the same file/tool icon family the file tree and code

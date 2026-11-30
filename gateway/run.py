@@ -1288,6 +1288,7 @@ def _build_gateway_agent_history(
     agent_history: List[Dict[str, Any]] = []
     observed_group_context: List[str] = []
     separate_observed_context = _uses_telegram_observed_group_context(channel_prompt)
+    _skipped_user_row = False
 
     for msg in history or []:
         role = msg.get("role")
@@ -1328,6 +1329,7 @@ def _build_gateway_agent_history(
             if role == "user":
                 content = _strip_auto_continue_noise(content)
                 if not content:
+                    _skipped_user_row = True
                     continue
             # Simple text message - just need role and content.
             if msg.get("mirror"):
@@ -1340,6 +1342,11 @@ def _build_gateway_agent_history(
             # assistant(tool_calls), not timestamps.
             entry = _build_replay_entry(role, content, msg, preserve_timestamp=(role == "user"))
             agent_history.append(entry)
+        elif role == "user":
+            # Empty user("") row (e.g. legacy auto-continue override) was
+            # skipped; remember so we normalize any adjacent assistant pair
+            # left behind below.
+            _skipped_user_row = True
 
     # Strip interrupted tool-call tails so the LLM doesn't re-execute
     # tools that were killed mid-flight.
@@ -1360,6 +1367,10 @@ def _build_gateway_agent_history(
     agent_history = strip_stale_dangerous_confirmations(
         agent_history, now=time.time()
     )
+
+    if _skipped_user_row and agent_history:
+        from agent.agent_runtime_helpers import repair_message_sequence
+        repair_message_sequence(None, agent_history)
 
     observed_context = "\n".join(observed_group_context).strip() or None
     return agent_history, observed_context
@@ -5264,7 +5275,14 @@ class TurnRunner:
 
         if _is_resume_pending:
             _reason = getattr(_resume_entry, "resume_reason", None) or "restart_timeout"
-            _persist_user_message_override = ctx.message
+            # Never override persistence with an empty string "" on synthetic
+            # startup auto-resume turns: persisting an empty user("") row causes
+            # _build_gateway_agent_history to skip it and leave an adjacent
+            # assistant -> assistant pair on every subsequent turn.
+            if (isinstance(ctx.message, str) and ctx.message.strip()) or (
+                isinstance(ctx.message, list) and ctx.message
+            ):
+                _persist_user_message_override = ctx.message
             # The empty-message case is the auto-resume startup turn
             # synthesized by _schedule_resume_pending_sessions — there is
             # no NEW user message to address.  Guidance is adapter-aware:
@@ -5281,7 +5299,10 @@ class TurnRunner:
                 _reason, ctx.message, interactive=_interactive_resume,
             )
         elif _has_fresh_tool_tail:
-            _persist_user_message_override = ctx.message
+            if (isinstance(ctx.message, str) and ctx.message.strip()) or (
+                isinstance(ctx.message, list) and ctx.message
+            ):
+                _persist_user_message_override = ctx.message
             ctx.message = (
                 "[System note: A new message has arrived. The conversation "
                 "history contains pending tool outputs from an interrupted turn. "
@@ -5371,7 +5392,10 @@ class TurnRunner:
                 "conversation_history": agent_history,
                 "task_id": ctx.session_id,
             }
-            if _persist_user_message_override is not None:
+            if _persist_user_message_override is not None and (
+                not isinstance(_persist_user_message_override, str)
+                or _persist_user_message_override.strip()
+            ):
                 _conversation_kwargs["persist_user_message"] = _persist_user_message_override
             elif observed_group_context:
                 _conversation_kwargs["persist_user_message"] = ctx.message
@@ -11038,6 +11062,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # secondary profile: authorization and prompt rendering both run
             # before the narrower agent-turn scope is installed.
             adapter.set_message_handler(self._primary_message_handler())
+            adapter._gateway_runner = self
             adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
             adapter.set_session_store(self.session_store)
             adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -12410,6 +12435,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                         continue
 
                     adapter.set_message_handler(self._primary_message_handler())
+                    adapter._gateway_runner = self
                     adapter.set_fatal_error_handler(self._handle_adapter_fatal_error)
                     adapter.set_session_store(self.session_store)
                     adapter.set_busy_session_handler(self._handle_active_session_busy_message)
@@ -13349,6 +13375,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         platform: Platform,
     ) -> None:
         """Install the profile-scoped handlers shared by startup and reconnect."""
+        adapter._gateway_runner = self
+        adapter._profile_name = profile_name
         adapter.set_message_handler(self._make_profile_message_handler(profile_name))
         adapter.set_fatal_error_handler(
             self._make_profile_fatal_error_handler(profile_name, platform)
@@ -13504,6 +13532,29 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
     ) -> None:
         """Remove a failed multiplexed adapter without touching the primary slot.
 
+        Run teardown and reconnect scheduling in a detached task shielded from
+        cancellation — mirrors ``_handle_adapter_fatal_error`` so adapter
+        ``disconnect()`` cannot self-cancel the calling polling task before
+        ``_schedule_secondary_profile_reconnect`` executes.
+        """
+        tasks = getattr(self, "_fatal_handler_tasks", None)
+        if tasks is None:
+            tasks = self._fatal_handler_tasks = set()
+        task = asyncio.create_task(
+            self._handle_profile_adapter_fatal_error_impl(profile_name, platform, adapter)
+        )
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        await asyncio.shield(task)
+
+    async def _handle_profile_adapter_fatal_error_impl(
+        self,
+        profile_name: str,
+        platform: Platform,
+        adapter: BasePlatformAdapter,
+    ) -> None:
+        """Detached implementation for secondary-profile fatal adapter errors.
+
         Secondary adapters are owned by ``_profile_adapters`` rather than
         ``self.adapters``. The primary-only fatal handler intentionally ignores
         them; without this route, a fatal secondary Discord client stayed live
@@ -13557,6 +13608,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     return await self._handle_message(event)
             return await self._handle_message(event)
 
+        _handler._gateway_runner = self  # type: ignore[attr-defined]
+        _handler._profile_name = profile_name  # type: ignore[attr-defined]
         return _handler
 
     def _make_default_profile_message_handler(self):
@@ -13567,6 +13620,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             with _profile_runtime_scope(profile_home):
                 return await self._handle_message(event)
 
+        _handler._gateway_runner = self  # type: ignore[attr-defined]
+        _handler._profile_name = None  # type: ignore[attr-defined]
         return _handler
 
     def _primary_message_handler(self):
@@ -13822,6 +13877,22 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 user_id=user_id,
                 profile=profile_name,
             )
+            if profile_name:
+                try:
+                    from hermes_cli.profiles import get_profile_dir
+
+                    profile_home = get_profile_dir(profile_name)
+                except Exception:
+                    profile_home = None
+                if profile_home is not None:
+                    with _profile_runtime_scope(profile_home):
+                        return self._is_user_authorized(source)
+            elif getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                from agent.secret_scope import current_secret_scope
+
+                if current_secret_scope() is None:
+                    with _profile_runtime_scope(Path(get_hermes_home())):
+                        return self._is_user_authorized(source)
             return self._is_user_authorized(source)
         return check
 
@@ -25933,43 +26004,32 @@ def _run_planned_stop_watcher(
     """
     from gateway.status import (
         _get_planned_stop_marker_path,
+        _get_takeover_marker_path,
         planned_stop_marker_targets_self,
+        takeover_marker_targets_self,
     )
     marker_path = _get_planned_stop_marker_path()
+    takeover_path = _get_takeover_marker_path()
     while not stop_event.is_set():
         try:
             if (
-                marker_path.exists()
-                and not getattr(runner, "_draining", False)
+                not getattr(runner, "_draining", False)
                 and getattr(runner, "_running", False)
             ):
-                # A marker existing is NOT sufficient — it may have been
-                # written for a PREVIOUS gateway instance (different PID)
-                # and left behind because that process exited before the
-                # CLI's stop() could clean it up. Firing the handler on a
-                # stale/foreign marker drives the gateway into shutdown,
-                # then consume_planned_stop_marker_for_self() correctly
-                # reports a PID mismatch — but by then we're already
-                # stopping, so it's logged as an unexpected "UNKNOWN" exit
-                # and the watchdog crash-loops the gateway (issue #34597,
-                # a regression from PR #33798 which added this watcher
-                # without the PID check).
-                #
-                # Only fire when the marker actually targets us. The probe
-                # is non-destructive on a match (the handler does the
-                # authoritative consume on the loop thread) and self-heals
-                # by unlinking stale/malformed markers so they cannot wedge
-                # a freshly booted gateway.
-                if not planned_stop_marker_targets_self():
-                    stop_event.wait(poll_interval)
-                    continue
-                # Drive the same path as a real signal handler.
-                # Pass signal=None — the handler tolerates that and consumes
-                # the marker via consume_planned_stop_marker_for_self,
-                # which also validates target_pid + start_time match us.
-                loop.call_soon_threadsafe(shutdown_handler, None)
-                # Done — the handler will set _draining; we exit on next tick.
-                break
+                should_stop = False
+                if marker_path.exists() and planned_stop_marker_targets_self():
+                    should_stop = True
+                elif takeover_path.exists() and takeover_marker_targets_self():
+                    should_stop = True
+
+                if should_stop:
+                    # Drive the same path as a real signal handler.
+                    # Pass signal=None — the handler tolerates that and consumes
+                    # the takeover/planned-stop marker on the loop thread, which
+                    # also validates target_pid + start_time match us.
+                    loop.call_soon_threadsafe(shutdown_handler, None)
+                    # Done — the handler will set _draining; we exit on next tick.
+                    break
         except Exception as _e:
             logger.debug("Planned-stop watcher tick error: %s", _e)
         stop_event.wait(poll_interval)
@@ -26251,53 +26311,60 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             # (rather than exit 1, which would trigger systemd's
             # Restart=on-failure and start a flap loop against us).
             # Best-effort — proceed even if the write fails.
+            takeover_marker_written = False
             try:
                 from gateway.status import write_takeover_marker
-                write_takeover_marker(existing_pid)
+                takeover_marker_written = bool(write_takeover_marker(existing_pid))
             except Exception as e:
                 logger.debug("Could not write takeover marker: %s", e)
             # Snapshot the old gateway's child processes BEFORE signalling it:
             # once it exits, orphans are reparented and can no longer be found
-            # by a parent walk. On POSIX, adapter subprocesses that outlive
-            # the gateway keep holding scoped token locks and block the
-            # replacement (Windows terminate_pid(force=True) already
-            # tree-kills via taskkill /T). Best-effort — [] on any failure.
+            # by a parent walk. Best-effort — [] on any failure.
             try:
                 from gateway.status import _snapshot_gateway_children
                 _old_gateway_children = _snapshot_gateway_children(existing_pid)
             except Exception:
                 _old_gateway_children = []
-            try:
-                terminate_pid(existing_pid, force=False)
-            except ProcessLookupError:
-                pass  # Already gone
-            except (PermissionError, OSError):
-                logger.error(
-                    "Permission denied killing PID %d. Cannot replace.",
-                    existing_pid,
-                )
-                # Marker is scoped to a specific target; clean it up on
-                # give-up so it doesn't grief an unrelated future shutdown.
+            from gateway import status as _gw_status
+            _is_win_replace = bool(getattr(_gw_status, "_IS_WINDOWS", sys.platform == "win32"))
+            if not _is_win_replace:
                 try:
-                    from gateway.status import clear_takeover_marker
-                    clear_takeover_marker()
-                except Exception:
-                    pass
-                return False
-            # Wait up to 10 seconds for the old process to exit.
+                    terminate_pid(existing_pid, force=False)
+                except ProcessLookupError:
+                    pass  # Already gone
+                except (PermissionError, OSError):
+                    logger.error(
+                        "Permission denied killing PID %d. Cannot replace.",
+                        existing_pid,
+                    )
+                    # Marker is scoped to a specific target; clean it up on
+                    # give-up so it doesn't grief an unrelated future shutdown.
+                    try:
+                        from gateway.status import clear_takeover_marker
+                        clear_takeover_marker()
+                    except Exception:
+                        pass
+                    return False
+            # Wait up to 10 seconds for the old process to exit gracefully.
+            # On Windows, os.kill(..., SIGTERM) maps to Win32 TerminateProcess
+            # (instant hard kill, zero drain, orphaned children), so when the
+            # takeover marker was written we wait for the old gateway's
+            # planned-stop/takeover watcher to drain cleanly before escalating
+            # to taskkill /T /F.
             # ``os.kill(pid, 0)`` on Windows is NOT a no-op — use the
             # handle-based existence check instead.
             from gateway.status import _pid_exists
             old_gateway_exited = False
-            for _ in range(20):
+            _graceful_polls = 20 if (not _is_win_replace or takeover_marker_written) else 0
+            for _ in range(_graceful_polls):
                 if not _pid_exists(existing_pid):
                     old_gateway_exited = True
                     break  # Process is gone
                 time.sleep(0.5)
-            else:
-                # Still alive after 10s — force kill
+            if not old_gateway_exited:
+                # Still alive after graceful wait (or marker unavailable on Windows) — force kill
                 logger.warning(
-                    "Old gateway (PID %d) did not exit after SIGTERM, sending SIGKILL.",
+                    "Old gateway (PID %d) did not exit gracefully, forcing termination.",
                     existing_pid,
                 )
                 try:
@@ -26703,15 +26770,17 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                 if runner.exit_reason:
                     logger.error("Gateway exiting with failure: %s", runner.exit_reason)
                 return False
+            if runner.exit_code is not None:
+                raise SystemExit(runner.exit_code)
+            return True
+        finally:
+            _planned_stop_watcher_stop.set()
+            _planned_stop_watcher_thread.join(timeout=2)
             try:
                 from tools.mcp_tool import shutdown_mcp_servers
                 shutdown_mcp_servers()
             except Exception:
                 pass
-            if runner.exit_code is not None:
-                raise SystemExit(runner.exit_code)
-            return True
-        finally:
             _shutdown_gateway_health_export(runner)
 
     # Start the background cron scheduler via the resolved provider so
@@ -26786,54 +26855,60 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     if callable(start_watchdog):
         start_watchdog()
 
-    # Wait for shutdown
-    await runner.wait_for_shutdown()
-
+    # Wait for shutdown and ALWAYS drain cron, housekeeping, watcher, MCP,
+    # and health export before returning — even when runner.should_exit_with_failure
+    # is True (otherwise main()'s os._exit(1) aborts in-flight cron deliveries
+    # and strands MCP stdio child processes).
     try:
-        from hermes_cli.nous_auth_keepalive import stop_nous_auth_keepalive
+        await runner.wait_for_shutdown()
+    finally:
+        try:
+            from hermes_cli.nous_auth_keepalive import stop_nous_auth_keepalive
 
-        stop_nous_auth_keepalive()
-    except Exception:
-        pass
+            stop_nous_auth_keepalive()
+        except Exception:
+            pass
+
+        # Stop cron scheduler + housekeeping cleanly.
+        #
+        # These MUST be awaited cooperatively, not join()ed. A cron delivery in
+        # flight when the gateway restarts is a coroutine scheduled onto THIS event
+        # loop (safe_schedule_threadsafe); the ticker thread is blocked on its
+        # future.result(). A synchronous cron_thread.join() would block the loop,
+        # so that delivery could never run — it timed out and the message was
+        # silently dropped (#58818). Awaiting keeps the loop alive so the in-flight
+        # delivery finishes before we tear down.
+        cron_stop.set()
+        try:
+            cron_provider.stop()
+        except Exception as e:
+            logger.debug("Cron provider stop() error: %s", e)
+        if not await _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
+            logger.warning(
+                "Cron ticker did not exit within %.0fs of shutdown — an in-flight "
+                "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT,
+            )
+        await _await_thread_exit(
+            housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
+        )
+
+        # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
+        _planned_stop_watcher_stop.set()
+        _planned_stop_watcher_thread.join(timeout=2)
+
+        # Close MCP server connections
+        try:
+            from tools.mcp_tool import shutdown_mcp_servers
+            shutdown_mcp_servers()
+        except Exception:
+            pass
+
+        _shutdown_gateway_health_export(runner)
 
     if runner.should_exit_with_failure:
         if runner.exit_reason:
             logger.error("Gateway exiting with failure: %s", runner.exit_reason)
         return False
-    
-    # Stop cron scheduler + housekeeping cleanly.
-    #
-    # These MUST be awaited cooperatively, not join()ed. A cron delivery in
-    # flight when the gateway restarts is a coroutine scheduled onto THIS event
-    # loop (safe_schedule_threadsafe); the ticker thread is blocked on its
-    # future.result(). A synchronous cron_thread.join() would block the loop,
-    # so that delivery could never run — it timed out and the message was
-    # silently dropped (#58818). Awaiting keeps the loop alive so the in-flight
-    # delivery finishes before we tear down.
-    cron_stop.set()
-    try:
-        cron_provider.stop()
-    except Exception as e:
-        logger.debug("Cron provider stop() error: %s", e)
-    if not await _await_thread_exit(cron_thread, timeout=_CRON_SHUTDOWN_DRAIN_TIMEOUT):
-        logger.warning(
-            "Cron ticker did not exit within %.0fs of shutdown — an in-flight "
-            "delivery may have been dropped.", _CRON_SHUTDOWN_DRAIN_TIMEOUT,
-        )
-    await _await_thread_exit(
-        housekeeping_thread, timeout=_HOUSEKEEPING_SHUTDOWN_DRAIN_TIMEOUT
-    )
-
-    # Stop the planned-stop watcher (daemon=True so this is belt-and-suspenders).
-    _planned_stop_watcher_stop.set()
-    _planned_stop_watcher_thread.join(timeout=2)
-
-    # Close MCP server connections
-    try:
-        from tools.mcp_tool import shutdown_mcp_servers
-        shutdown_mcp_servers()
-    except Exception:
-        pass
 
     if runner.exit_code is not None:
         raise SystemExit(runner.exit_code)

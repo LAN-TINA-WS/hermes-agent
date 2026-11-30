@@ -13,8 +13,9 @@ import {
   shouldAutoDrain
 } from '@/store/composer-queue'
 import { notify } from '@/store/notifications'
+import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { $sessions, idsShareLineage } from '@/store/session'
-import { $workingSessionIds } from '@/store/session-states'
+import { $sessionStates, $sessionTiles, $workingSessionIds } from '@/store/session-states'
 
 import type { SubmitTextOptions } from './use-prompt-actions/utils'
 
@@ -47,6 +48,8 @@ export function useBackgroundQueueDrain({
   const queuedPromptsBySession = useStore($queuedPromptsBySession)
   const parkedQueueSessions = useStore($parkedQueueSessions)
   const workingSessionIds = useStore($workingSessionIds)
+  const sessionTiles = useStore($sessionTiles)
+  const activeGatewayProfile = useStore($activeGatewayProfile)
   const submitTextRef = useRef(submitText)
   const drainingSessionIdsRef = useRef(new Set<string>())
   const drainFailuresRef = useRef(new Map<string, number>())
@@ -116,14 +119,30 @@ export function useBackgroundQueueDrain({
             return true
           }
 
-          const runtimeSessionId = runtimeIdByStoredSessionIdRef.current.get(sessionKey) ?? null
+          const sessions = $sessions.get()
+          let runtimeSessionId = runtimeIdByStoredSessionIdRef.current.get(sessionKey) ?? null
+
+          if (!runtimeSessionId) {
+            for (const [mappedStoredId, mappedRuntimeId] of runtimeIdByStoredSessionIdRef.current.entries()) {
+              if (idsShareLineage(sessionKey, mappedStoredId, sessions)) {
+                runtimeSessionId = mappedRuntimeId
+
+                break
+              }
+            }
+          }
+
+          const targetStoredId =
+            (runtimeSessionId ? $sessionStates.get()[runtimeSessionId]?.storedSessionId : null) ??
+            sessions.find(session => idsShareLineage(sessionKey, session.id, sessions))?.id ??
+            sessionKey
 
           const accepted = await Promise.resolve(
             submitTextRef.current(liveEntry.text, {
               attachments: liveEntry.attachments,
               fromQueue: true,
               sessionId: runtimeSessionId,
-              storedSessionId: sessionKey
+              storedSessionId: targetStoredId
             })
           )
 
@@ -159,16 +178,33 @@ export function useBackgroundQueueDrain({
     // $workingSessionIds / selection may hold the compression tip. Strict
     // equality then mis-classifies a busy or selected chat as idle/offscreen.
     const sessions = $sessions.get()
+    const states = $sessionStates.get()
     const working = [...workingSessionIds]
+    const activeProfileKey = normalizeProfileKey(activeGatewayProfile)
 
     for (const [sessionKey, entries] of Object.entries(queuedPromptsBySession)) {
       const isSelected =
         Boolean(selectedStoredSessionId) && idsShareLineage(sessionKey, selectedStoredSessionId!, sessions)
 
+      // Open session tiles mount their own ChatBar which drains their queue;
+      // draining from here would race the tile's ChatBar and raise false stuck toasts.
+      const isTiled = sessionTiles.some(tile => idsShareLineage(sessionKey, tile.storedSessionId, sessions))
+
+      const matchedSession = sessions.find(session => idsShareLineage(sessionKey, session.id, sessions))
+
+      const runtimeForKey =
+        runtimeIdByStoredSessionIdRef.current.get(sessionKey) ??
+        (matchedSession ? runtimeIdByStoredSessionIdRef.current.get(matchedSession.id) : undefined)
+
+      const ownerProfile = (runtimeForKey ? states[runtimeForKey]?.profile : undefined) ?? matchedSession?.profile
+      const isOtherProfile = Boolean(ownerProfile && normalizeProfileKey(ownerProfile) !== activeProfileKey)
+
       const isBusy = working.some(workingId => idsShareLineage(sessionKey, workingId, sessions))
 
       if (
         isSelected ||
+        isTiled ||
+        isOtherProfile ||
         drainingSessionIdsRef.current.has(sessionKey) ||
         !shouldAutoDrain({
           isBusy,
@@ -188,12 +224,15 @@ export function useBackgroundQueueDrain({
       drainSessionQueue(sessionKey, entry)
     }
   }, [
+    activeGatewayProfile,
     drainSessionQueue,
     enabled,
     parkedQueueSessions,
     queuedPromptsBySession,
     retryTick,
+    runtimeIdByStoredSessionIdRef,
     selectedStoredSessionId,
+    sessionTiles,
     workingSessionIds
   ])
 }

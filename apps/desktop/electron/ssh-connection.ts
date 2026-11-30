@@ -349,17 +349,36 @@ function sshErrorMessage(kind, conn, stderr?) {
   }
 }
 
+// Prefer Windows' built-in OpenSSH client over Git Bash / MSYS2 `ssh.exe`
+// on PATH (the MSYS2 build cannot talk to Windows' OpenSSH agent named pipe).
+function resolveSshBinary(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (candidate: string) => boolean = fs.existsSync
+): string {
+  if (platform === 'win32') {
+    const candidate = path.win32.join(env.SystemRoot || 'C:\\Windows', 'System32', 'OpenSSH', 'ssh.exe')
+
+    if (fileExists(candidate)) {
+      return candidate
+    }
+  }
+
+  return 'ssh'
+}
+
 // Spawn helper — runs an ssh invocation, races it against a hard timeout
 
 // Resolves { code, stdout, stderr }. On timeout the child is SIGKILLed and the
 // promise rejects with err.kind = TIMEOUT. `spawnFn` is injectable for tests.
-function runSsh(args, { timeoutMs, spawnFn = spawn, stdin = 'ignore', stdinData }: any = {}) {
+function runSsh(args, { timeoutMs, spawnFn = spawn, stdin = 'ignore', stdinData, sshBinary }: any = {}) {
   return new Promise((resolve, reject) => {
     const useStdinPipe = stdinData != null || stdin !== 'ignore'
+    const binary = sshBinary || resolveSshBinary()
     let child
 
     try {
-      child = spawnFn('ssh', args, hiddenWindowsChildOptions({ stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'] }))
+      child = spawnFn(binary, args, hiddenWindowsChildOptions({ stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'] }))
     } catch (error) {
       reject(error)
 
@@ -722,11 +741,16 @@ class SshConnection {
         target(this.user, this.host)
       ]
 
-      const child = this._spawnFn('ssh', args, hiddenWindowsChildOptions({ stdio: ['ignore', 'ignore', 'pipe'] }))
+      const child = this._spawnFn(
+        resolveSshBinary(),
+        args,
+        hiddenWindowsChildOptions({ stdio: ['ignore', 'ignore', 'pipe'] })
+      )
       const tunnel = { child, alive: true }
       this._tunnels.set(spec, tunnel)
       let stderr = ''
       let readyConfirmed = false
+      let readySettled = false
       let readyResolve
       let readyReject
 
@@ -734,10 +758,22 @@ class SshConnection {
         readyResolve = resolve
         readyReject = reject
       })
+      // Attach no-op rejection observer so late exit/close events after a timeout
+      // race settles never emit an unhandled Promise rejection in main.
+      ready.catch(() => {})
+
+      const settleReadyReject = (err: Error) => {
+        if (readySettled) {
+          return
+        }
+
+        readySettled = true
+        readyReject(err)
+      }
 
       const readyPattern = new RegExp(`Local forwarding listening on .* port ${localPort}\\b`)
       child.stderr?.on('data', d => {
-        if (readyConfirmed) {
+        if (readyConfirmed || readySettled) {
           return
         }
 
@@ -745,20 +781,21 @@ class SshConnection {
 
         if (readyPattern.test(stderr)) {
           readyConfirmed = true
+          readySettled = true
           readyResolve()
         }
       })
       child.on('error', error => {
         tunnel.alive = false
-        readyReject(error)
+        settleReadyReject(error instanceof Error ? error : new Error(String(error)))
       })
       child.on('exit', code => {
         tunnel.alive = false
-        readyReject(new Error(`tunnel process exited with code ${code}`))
+        settleReadyReject(new Error(`tunnel process exited with code ${code}`))
       })
       child.on('close', code => {
         tunnel.alive = false
-        readyReject(new Error(`tunnel process closed with code ${code}`))
+        settleReadyReject(new Error(`tunnel process closed with code ${code}`))
       })
       let readyTimeout
 
@@ -766,13 +803,15 @@ class SshConnection {
         await Promise.race([
           ready,
           new Promise((_, reject) => {
-            readyTimeout = setTimeout(
-              () => reject(new Error('tunnel did not confirm local forwarding')),
-              this._forwardTimeoutMs
-            )
+            readyTimeout = setTimeout(() => {
+              readySettled = true
+              reject(new Error('tunnel did not confirm local forwarding'))
+            }, this._forwardTimeoutMs)
           })
         ])
       } catch (error: any) {
+        readySettled = true
+
         try {
           await stopTunnelChild(child)
           this._tunnels.delete(spec)
@@ -912,6 +951,7 @@ export {
   hostArgs,
   pickLocalPort,
   redactSecrets,
+  resolveSshBinary,
   runSsh,
   SSH_ERROR,
   SshConnection,

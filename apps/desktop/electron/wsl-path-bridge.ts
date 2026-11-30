@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 
 // Bridges WSL/POSIX paths into forms the *Windows host* can open, for the case
 // where the desktop UI runs on Windows and the gateway runs inside WSL (remote
@@ -12,29 +13,46 @@ const IS_WINDOWS = process.platform === 'win32'
 const WIN_DRIVE_RE = /^([A-Za-z]):[\\/]/
 // `/mnt/c` and `/mnt/c/...` (drvfs default automount root).
 const WSL_MOUNT_RE = /^\/mnt\/([a-z])(?:\/(.*))?$/i
+// Explicit WSL UNC prefixes normalized to forward slashes (`//wsl.localhost/...`, `//wsl$/...`).
+const WSL_UNC_FORWARD_RE = /^\/\/(wsl\.localhost|wsl\$)(?:\/(.*))?$/i
+
+const WSL_PROBE_RETRY_BACKOFF_MS = 30_000
 
 let cachedDistro: null | string = null
-let cachedUncBase: null | string = null
+let wslUnavailablePermanent = false
+let wslProbeFailedUntil = 0
+let cachedUncPrefix: null | string = null
+
+/** True when `filePath` is an explicit Windows WSL UNC share (`\\wsl.localhost\...` or `\\wsl$\...`). */
+export function isWslUncPath(filePath: string): boolean {
+  const normalized = String(filePath || '')
+    .trim()
+    .replace(/\\/g, '/')
+    .toLowerCase()
+
+  return normalized.startsWith('//wsl.localhost/') || normalized.startsWith('//wsl$/')
+}
 
 /**
  * Pick the default distro from `wsl.exe -l -q` output.
  *
  * `wsl.exe` emits UTF-16LE without a BOM unless `WSL_UTF8=1` (WSL >= 0.64), so
- * older builds leave NUL bytes between characters even when we ask for utf8 —
- * strip them defensively before splitting. The default distro is the first
- * (`*`-marked, decoration removed by `-q`) entry. See microsoft/WSL#4607.
+ * older builds leave NUL bytes (or BOM/replacement chars) between characters
+ * even when we ask for utf8 — strip them defensively before splitting. The
+ * default distro is the first (`*`-marked, decoration removed by `-q`) entry.
+ * See microsoft/WSL#4607.
  */
 export function parseDefaultDistro(raw: string): null | string {
   return (
     String(raw || '')
-      .replace(/\0/g, '')
+      .replace(/[\0\uFEFF\uFFFD]/g, '')
       .split(/\r?\n/)
       .map(line => line.replace(/^\*?\s*/, '').trim())
       .find(Boolean) || null
   )
 }
 
-/** Default WSL distro name (cached). Falls back to `Ubuntu`. */
+/** Default WSL distro name (cached on success; transient timeouts back off briefly instead of pinning 'Ubuntu'). */
 export function resolveDefaultWslDistro(): string {
   if (cachedDistro) {
     return cachedDistro
@@ -46,6 +64,10 @@ export function resolveDefaultWslDistro(): string {
     return cachedDistro
   }
 
+  if (wslUnavailablePermanent || Date.now() < wslProbeFailedUntil) {
+    return 'Ubuntu'
+  }
+
   try {
     const out = execFileSync('wsl.exe', ['-l', '-q'], {
       encoding: 'utf8',
@@ -54,19 +76,50 @@ export function resolveDefaultWslDistro(): string {
       windowsHide: true
     })
 
-    cachedDistro = parseDefaultDistro(out) || 'Ubuntu'
-  } catch {
-    cachedDistro = 'Ubuntu'
-  }
+    const parsed = parseDefaultDistro(out)
 
-  return cachedDistro
+    if (parsed) {
+      cachedDistro = parsed
+
+      return cachedDistro
+    }
+
+    // Command ran cleanly but reported no distros; back off before re-probing.
+    wslProbeFailedUntil = Date.now() + WSL_PROBE_RETRY_BACKOFF_MS
+
+    return 'Ubuntu'
+  } catch (error: any) {
+    if (error && error.code === 'ENOENT') {
+      wslUnavailablePermanent = true
+    } else {
+      wslProbeFailedUntil = Date.now() + WSL_PROBE_RETRY_BACKOFF_MS
+    }
+
+    return 'Ubuntu'
+  }
 }
 
 // `\\wsl.localhost\<distro>` (Win11 / Win10 >= 21364) with a `\\wsl$\<distro>`
-// fallback for older builds. Probed once; defaults to wsl.localhost.
-function wslUncBase(distro: string): string {
-  if (cachedUncBase) {
-    return cachedUncBase
+// fallback for older builds. Check the Windows build number first so modern
+// Windows never blocks on a 20s+ SMB timeout probing unreachable UNC shares.
+function wslUncPrefix(distro: string): string {
+  if (cachedUncPrefix) {
+    return cachedUncPrefix
+  }
+
+  if (!IS_WINDOWS) {
+    cachedUncPrefix = '\\\\wsl.localhost'
+
+    return cachedUncPrefix
+  }
+
+  const buildMatch = os.release().match(/^\d+\.\d+\.(\d+)/)
+  const buildNumber = buildMatch ? Number.parseInt(buildMatch[1], 10) : 0
+
+  if (buildNumber >= 21364) {
+    cachedUncPrefix = '\\\\wsl.localhost'
+
+    return cachedUncPrefix
   }
 
   const modern = `\\\\wsl.localhost\\${distro}`
@@ -74,29 +127,49 @@ function wslUncBase(distro: string): string {
 
   try {
     if (!fs.existsSync(modern) && fs.existsSync(legacy)) {
-      cachedUncBase = legacy
+      cachedUncPrefix = '\\\\wsl$'
 
-      return cachedUncBase
+      return cachedUncPrefix
     }
   } catch {
     // Network-path probe failed — prefer the modern form.
   }
 
-  cachedUncBase = modern
+  cachedUncPrefix = '\\\\wsl.localhost'
 
-  return cachedUncBase
+  return cachedUncPrefix
+}
+
+function wslUncBase(distro: string): string {
+  return `${wslUncPrefix(distro)}\\${distro}`
 }
 
 /**
- * A WSL/POSIX path → a path the Windows host can open: `/mnt/c/...` → `C:\...`
- * (drvfs mount), any other absolute POSIX path → `\\wsl.localhost\<distro>\...`.
- * Non-absolute or already-Windows paths pass through.
+ * A WSL/POSIX path -> a path the Windows host can open: `/mnt/c/...` -> `C:\...`
+ * (drvfs mount), explicit `//wsl.localhost/...` or `//wsl$/...` -> `\\wsl.localhost\...`,
+ * any other single-leading-slash absolute POSIX path -> `\\wsl.localhost\<distro>\...`.
+ * Non-WSL UNC / device paths (`//server/share`, `//?/C:/...`) are NEVER normalized into
+ * SMB UNC paths or double-prefixed — they pass through untouched so `rejectUnsafePathSyntax`
+ * blocks them cleanly.
  */
-export function wslPosixToWindowsAccessible(posixPath: string, distro: string = resolveDefaultWslDistro()): string {
+export function wslPosixToWindowsAccessible(posixPath: string, distro?: string): string {
   const value = String(posixPath || '').trim()
   const normalized = value.replace(/\\/g, '/')
 
   if (!normalized.startsWith('/')) {
+    return value
+  }
+
+  if (normalized.startsWith('//')) {
+    const wslUnc = normalized.match(WSL_UNC_FORWARD_RE)
+
+    if (wslUnc) {
+      const tail = (wslUnc[2] || '').replace(/\//g, '\\')
+
+      return tail ? `\\\\${wslUnc[1]}\\${tail}` : `\\\\${wslUnc[1]}`
+    }
+
+    // Do NOT normalize arbitrary `//server/share` or `//?/...` device paths.
     return value
   }
 
@@ -110,28 +183,39 @@ export function wslPosixToWindowsAccessible(posixPath: string, distro: string = 
 
   const relative = normalized.replace(/^\/+/, '').replace(/\//g, '\\')
 
-  return `${wslUncBase(distro)}\\${relative}`
+  return `${wslUncBase(distro ?? resolveDefaultWslDistro())}\\${relative}`
 }
 
 /** Native folder dialog `defaultPath`: open a WSL cwd in the Windows picker. */
-export function resolvePickerDefaultPath(
-  defaultPath: string | undefined,
-  distro: string = resolveDefaultWslDistro()
-): string | undefined {
+export function resolvePickerDefaultPath(defaultPath: string | undefined, distro?: string): string | undefined {
   if (!defaultPath) {
     return undefined
   }
 
   const value = String(defaultPath).trim()
 
-  return value.startsWith('/') && !WIN_DRIVE_RE.test(value) ? wslPosixToWindowsAccessible(value, distro) : defaultPath
+  if (!value.startsWith('/') || WIN_DRIVE_RE.test(value)) {
+    return defaultPath
+  }
+
+  if (value.startsWith('//') && !isWslUncPath(value)) {
+    return defaultPath
+  }
+
+  return wslPosixToWindowsAccessible(value, distro)
 }
 
 /** fs read path: on Windows, make a WSL cwd readable via its UNC / drive form. */
-export function resolveLocalReadPath(dirPath: string, distro: string = resolveDefaultWslDistro()): string {
+export function resolveLocalReadPath(dirPath: string, distro?: string): string {
   const value = String(dirPath || '').trim()
 
-  return IS_WINDOWS && value.startsWith('/') && !WIN_DRIVE_RE.test(value)
-    ? wslPosixToWindowsAccessible(value, distro)
-    : value
+  if (!IS_WINDOWS || !value.startsWith('/') || WIN_DRIVE_RE.test(value)) {
+    return value
+  }
+
+  if (value.startsWith('//') && !isWslUncPath(value)) {
+    return value
+  }
+
+  return wslPosixToWindowsAccessible(value, distro)
 }

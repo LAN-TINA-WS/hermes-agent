@@ -90,6 +90,7 @@ Thread safety:
 """
 
 import asyncio
+from contextlib import AsyncExitStack
 import contextvars
 import concurrent.futures
 import errno
@@ -105,6 +106,7 @@ import shutil
 import sys
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Callable
 from datetime import datetime
@@ -828,36 +830,56 @@ def _resolve_stdio_command(command: str, env: dict) -> tuple[str, dict]:
     resolved_command = os.path.expanduser(str(command).strip())
     resolved_env = dict(env or {})
 
-    if os.sep not in resolved_command:
+    if os.sep not in resolved_command and "/" not in resolved_command:
         path_arg = resolved_env["PATH"] if "PATH" in resolved_env else None
         which_hit = shutil.which(resolved_command, path=path_arg)
         if which_hit:
             resolved_command = which_hit
-        elif resolved_command in {"npx", "npm", "node"}:
-            hermes_home = os.path.expanduser(
-                os.getenv(
-                    "HERMES_HOME", os.path.join(os.path.expanduser("~"), ".hermes")
+        else:
+            bare_name = resolved_command.lower()
+            if sys.platform == "win32":
+                for _ext in (".exe", ".cmd", ".bat"):
+                    if bare_name.endswith(_ext):
+                        bare_name = bare_name[: -len(_ext)]
+                        break
+            if bare_name in {"npx", "npm", "node"}:
+                hermes_home = os.path.expanduser(
+                    os.getenv(
+                        "HERMES_HOME", os.path.join(os.path.expanduser("~"), ".hermes")
+                    )
                 )
-            )
-            candidates = [
-                os.path.join(hermes_home, "node", "bin", resolved_command),
-                os.path.join(os.path.expanduser("~"), ".local", "bin", resolved_command),
-                # /usr/local/bin is the canonical install location for Node on
-                # Linux from-source builds, the upstream node:bookworm-slim
-                # image (which the Hermes Docker image copies node + npm +
-                # corepack from since #4977), and macOS Homebrew on Intel.
-                # Without this candidate, any MCP server configured with an
-                # env.PATH that omits /usr/local/bin (a common pattern when
-                # users hand-author PATH for sandboxing) fails with ENOENT
-                # at execvp, and a naive symlink workaround into the user's
-                # PATH only fails one layer deeper because npx's shebang
-                # re-execs /usr/bin/env node which needs the same directory.
-                os.path.join(os.sep, "usr", "local", "bin", resolved_command),
-            ]
-            for candidate in candidates:
-                if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                    resolved_command = candidate
-                    break
+                candidates: List[str] = []
+                if sys.platform == "win32":
+                    win_exts = (".exe", ".cmd") if bare_name == "node" else (".cmd", ".exe")
+                    for ext in win_exts:
+                        candidates.append(
+                            os.path.join(hermes_home, "node", f"{bare_name}{ext}")
+                        )
+                    for ext in win_exts:
+                        candidates.append(
+                            os.path.join(hermes_home, "node", "bin", f"{bare_name}{ext}")
+                        )
+                candidates.extend(
+                    [
+                        os.path.join(hermes_home, "node", "bin", resolved_command),
+                        os.path.join(os.path.expanduser("~"), ".local", "bin", resolved_command),
+                        # /usr/local/bin is the canonical install location for Node on
+                        # Linux from-source builds, the upstream node:bookworm-slim
+                        # image (which the Hermes Docker image copies node + npm +
+                        # corepack from since #4977), and macOS Homebrew on Intel.
+                        # Without this candidate, any MCP server configured with an
+                        # env.PATH that omits /usr/local/bin (a common pattern when
+                        # users hand-author PATH for sandboxing) fails with ENOENT
+                        # at execvp, and a naive symlink workaround into the user's
+                        # PATH only fails one layer deeper because npx's shebang
+                        # re-execs /usr/bin/env node which needs the same directory.
+                        os.path.join(os.sep, "usr", "local", "bin", resolved_command),
+                    ]
+                )
+                for candidate in candidates:
+                    if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+                        resolved_command = candidate
+                        break
 
     command_dir = os.path.dirname(resolved_command)
     if command_dir:
@@ -2646,8 +2668,11 @@ class MCPServerTask:
         # exist, which would otherwise stall the shared MCP event loop.
         await asyncio.to_thread(_kill_orphaned_mcp_children)
 
-        # Snapshot child PIDs before spawning so we can track the new one.
-        pids_before = _snapshot_child_pids()
+        # Snapshot/spawn/capture must be serialized across concurrent stdio
+        # discovery tasks on this event loop so Server B's newly spawned child
+        # PID never leaks into Server A's delta window. The lock is released
+        # immediately after PID registration — BEFORE session.initialize() —
+        # so slow MCP handshakes still run concurrently.
         new_pids: set = set()
         # Redirect subprocess stderr into a shared log file so MCP servers
         # (FastMCP banners, slack-mcp startup JSON, etc.) don't dump onto
@@ -2656,43 +2681,63 @@ class MCPServerTask:
         _write_stderr_log_header(self.name)
         _errlog = _get_mcp_stderr_log()
         try:
-            async with stdio_client(server_params, errlog=_errlog) as (
-                read_stream,
-                write_stream,
-            ):
-                # Capture the newly spawned subprocess PID for force-kill cleanup.
-                # Filter out non-MCP children that race into the snapshot window:
-                # slash_worker and LSP servers (jdtls/pyright/yaml-ls) are spawned
-                # directly by the gateway without start_new_session, so their pgid
-                # equals the TUI parent PID. If they leak into _stdio_pgids, the
-                # shutdown sweep's killpg() kills the TUI parent itself.
-                # See agent/lsp/client.py for the complementary start_new_session fix.
-                new_pids = _filter_mcp_children(
-                    _snapshot_child_pids() - pids_before
-                )
-                if new_pids:
-                    # Capture pgid while the child is alive — once it exits we
-                    # can no longer call ``os.getpgid`` on it, and the cleanup
-                    # sweep needs the pgid to reach any reparented descendants
-                    # (e.g. ``claude mcp serve`` spawned by a stdio wrapper).
-                    new_pgids: Dict[int, int] = {}
-                    new_job_handles: Dict[int, int] = {}
-                    for _pid in new_pids:
-                        try:
-                            new_pgids[_pid] = os.getpgid(_pid)
-                        except (AttributeError, ProcessLookupError, OSError):
-                            # AttributeError: Windows (os.getpgid is POSIX-only)
-                            # ProcessLookupError: child raced and already exited
-                            pass
-                        if sys.platform == "win32":
-                            job_handle = _assign_pid_to_job_object(_pid)
-                            if job_handle is not None:
-                                new_job_handles[_pid] = job_handle
+            async with AsyncExitStack() as stack:
+                async with _get_stdio_spawn_lock():
+                    pids_before = _snapshot_child_pids()
+                    read_stream, write_stream = await stack.enter_async_context(
+                        stdio_client(server_params, errlog=_errlog)
+                    )
+                    # Capture the newly spawned subprocess PID for force-kill cleanup.
+                    # Filter out non-MCP children that race into the snapshot window:
+                    # slash_worker and LSP servers (jdtls/pyright/yaml-ls) are spawned
+                    # directly by the gateway without start_new_session, so their pgid
+                    # equals the TUI parent PID. If they leak into _stdio_pgids, the
+                    # shutdown sweep's killpg() kills the TUI parent itself.
+                    # Also subtract already-tracked _stdio_pids so a child spawned on
+                    # another loop can never be stolen from a healthy sibling server.
+                    # See agent/lsp/client.py for the complementary start_new_session fix.
                     with _lock:
-                        for _pid in new_pids:
-                            _stdio_pids[_pid] = self.name
-                        _stdio_pgids.update(new_pgids)
-                        _stdio_job_handles.update(new_job_handles)
+                        already_tracked = set(_stdio_pids.keys())
+                    candidate_pids = _filter_mcp_children(
+                        _snapshot_child_pids() - pids_before - already_tracked
+                    )
+                    if candidate_pids:
+                        # Capture pgid while the child is alive — once it exits we
+                        # can no longer call ``os.getpgid`` on it, and the cleanup
+                        # sweep needs the pgid to reach any reparented descendants
+                        # (e.g. ``claude mcp serve`` spawned by a stdio wrapper).
+                        claimed_pids: set = set()
+                        with _lock:
+                            for _pid in candidate_pids:
+                                if _pid in _stdio_pids:
+                                    continue
+                                _stdio_pids[_pid] = self.name
+                                claimed_pids.add(_pid)
+                        new_pids = claimed_pids
+                        if new_pids:
+                            new_pgids: Dict[int, int] = {}
+                            new_job_handles: Dict[int, int] = {}
+                            for _pid in new_pids:
+                                try:
+                                    new_pgids[_pid] = os.getpgid(_pid)
+                                except (AttributeError, ProcessLookupError, OSError):
+                                    # AttributeError: Windows (os.getpgid is POSIX-only)
+                                    # ProcessLookupError: child raced and already exited
+                                    pass
+                                if sys.platform == "win32":
+                                    job_handle = _assign_pid_to_job_object(_pid)
+                                    if job_handle is not None:
+                                        new_job_handles[_pid] = job_handle
+                            stale_job_handles: List[int] = []
+                            with _lock:
+                                _stdio_pgids.update(new_pgids)
+                                for _pid, _jh in new_job_handles.items():
+                                    prior_jh = _stdio_job_handles.get(_pid)
+                                    if prior_jh is not None and prior_jh != _jh:
+                                        stale_job_handles.append(prior_jh)
+                                    _stdio_job_handles[_pid] = _jh
+                            for _prior_jh in stale_job_handles:
+                                _close_job_handle(_prior_jh)
                 async with ClientSession(
                     read_stream, write_stream, **sampling_kwargs
                 ) as session:
@@ -2742,9 +2787,12 @@ class MCPServerTask:
                 _killpg = getattr(os, "killpg", None)
                 handles_to_close: List[int] = []
                 with _lock:
+                    owned_pids: List[int] = []
                     for _pid in new_pids:
-                        _stdio_pids.pop(_pid, None)
-                    for pid in new_pids:
+                        if _stdio_pids.get(_pid) == self.name:
+                            _stdio_pids.pop(_pid, None)
+                            owned_pids.append(_pid)
+                    for pid in owned_pids:
                         # ``os.kill(pid, 0)`` is NOT a no-op on Windows
                         # (bpo-14484). Use the cross-platform check.
                         pid_alive = _pid_exists(pid)
@@ -3785,6 +3833,17 @@ class MCPServerTask:
             self._pending_refresh_tasks.clear()
         self._deregister_tools()
         self.session = None
+        # Reap any stdio child processes that survived teardown for this server
+        # (e.g. disabled/removed servers or failed probe attempts) without
+        # disturbing unrelated live servers.
+        try:
+            await asyncio.to_thread(_kill_orphaned_mcp_children, server_name=self.name)
+        except Exception:
+            logger.debug(
+                "MCP server '%s': scoped orphan cleanup failed during shutdown",
+                self.name,
+                exc_info=True,
+            )
 
     def _deregister_tools(self) -> None:
         """Drop this server's tools from the global registry (idempotent).
@@ -4585,6 +4644,20 @@ _orphan_stdio_pid_servers: Dict[int, str] = {}
 # (``os.getpgid`` is POSIX-only).
 _stdio_pgids: Dict[int, int] = {}  # pid -> pgid
 _stdio_job_handles: Dict[int, int] = {}  # Windows Job Object handles per pid
+_stdio_spawn_locks: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_stdio_spawn_lock() -> asyncio.Lock:
+    """Return the per-event-loop asyncio.Lock serializing stdio spawn + PID delta capture."""
+    loop = asyncio.get_running_loop()
+    with _lock:
+        lock = _stdio_spawn_locks.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            _stdio_spawn_locks[loop] = lock
+        return lock
 
 
 def _assign_pid_to_job_object(pid: int) -> Optional[int]:

@@ -158,8 +158,9 @@ const ThinkingDisclosure: FC<{
 
   return (
     <div
-      className="text-[length:var(--conversation-tool-font-size)] text-(--ui-text-tertiary)"
+      className="text-[length:var(--conversation-tool-font-size)] text-(--ui-text-secondary) data-[open]:opacity-100!"
       data-conversation-scaffold=""
+      data-open={open ? '' : undefined}
       data-slot="aui_thinking-disclosure"
       ref={enterRef}
     >
@@ -170,11 +171,8 @@ const ThinkingDisclosure: FC<{
       <CollapsibleMotion clipWhenOpen durationSec={0.18} open={open}>
         <div
           className={cn(
-            // Body sits flush with the "Thinking" header — no left indent —
-            // and inherits the disclosure-level opacity fade defined in
-            // styles.css (~0.67 at rest, 1 on hover/focus).
-            'mt-0.5 w-full min-w-0 max-w-full overflow-hidden wrap-anywhere pb-1',
-            isPreview && 'max-h-40'
+            'scrollbar-overlay mt-1.5 w-full min-w-0 max-w-full overflow-y-auto wrap-anywhere rounded-xl border border-(--ui-stroke-tertiary)/65 bg-(--ui-bg-secondary)/40 px-3.5 py-2.5 text-foreground/82',
+            isPreview ? 'max-h-40' : 'max-h-72'
           )}
           data-native-motion="disclosure"
           ref={scrollRef}
@@ -247,7 +245,7 @@ const ReasoningTextPart: ReasoningMessagePartComponent = () => {
 
   return (
     <MarkdownTextContent
-      containerClassName="text-xs leading-snug text-muted-foreground/85"
+      containerClassName="text-xs leading-snug text-(--ui-text-secondary)"
       containerProps={{ 'data-slot': 'aui_reasoning-text' } as ComponentProps<'div'>}
       disableArtifacts
       isRunning={status.type === 'running' || messageRunning}

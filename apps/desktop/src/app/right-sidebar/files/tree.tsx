@@ -5,6 +5,7 @@ import { type NodeApi, type NodeRendererProps, type RowRendererProps, Tree, type
 
 import { TreeSkeleton } from '@/components/chat/skeletons'
 import { Codicon } from '@/components/ui/codicon'
+import { Tip } from '@/components/ui/tooltip'
 import { markRightPanePerf } from '@/debug/right-pane-events'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { normalizePathKey } from '@/lib/path-url'
@@ -18,10 +19,17 @@ import { FileEntryContextMenu, InlineRenameInput, isRenameShortcut } from '../fi
 import { getFileTreeDndManager } from './dnd-manager'
 import type { TreeNode } from './use-project-tree'
 
-const ROW_HEIGHT = 22
+const ROW_HEIGHT = 26
 const INDENT = 10
 /** Fixed base inset (`px-6.5`) layered on top of arborist's depth indent. */
 const TREE_ROW_INSET = '17px'
+
+// Stable module-level accessor: react-arborist passes `Object.values(treeProps)`
+// directly to `useMemo`, so every prop on `<Tree>` must keep a fixed key set
+// and avoid churning inline closures on unrelated parent renders.
+function projectTreeChildrenAccessor(node: TreeNode) {
+  return node?.isDirectory ? (node.children ?? []) : null
+}
 
 function withTreeInset(paddingLeft: number | string | undefined): string {
   if (typeof paddingLeft === 'number') {
@@ -120,6 +128,7 @@ export function ProjectTree({
         }
 
         const targetKey = normalizePathKey(candidate)
+
         const walk = (nodes: NodeApi<TreeNode>[] | null | undefined): NodeApi<TreeNode> | null => {
           if (!nodes) {
             return null
@@ -225,16 +234,29 @@ export function ProjectTree({
     beginInlineRename(node.data.id)
   }, [])
 
+  const renderNode = useCallback(
+    (props: NodeRendererProps<TreeNode>) => (
+      <ProjectTreeRow
+        {...props}
+        onAttachFile={onActivateFile}
+        onAttachFolder={onActivateFolder}
+        onPreviewFile={onPreviewFile}
+        relativeTo={cwd}
+      />
+    ),
+    [cwd, onActivateFile, onActivateFolder, onPreviewFile]
+  )
+
   return (
     <div
-      className="min-h-0 flex-1 overflow-hidden"
+      className="sidebar-scroll-fade min-h-0 flex-1 overflow-hidden"
       data-project-tree=""
       onKeyDownCapture={handleRenameShortcut}
       ref={containerRef}
     >
       {size.height > 0 && size.width > 0 ? (
         <Tree<TreeNode>
-          childrenAccessor={node => (node?.isDirectory ? (node.children ?? []) : null)}
+          childrenAccessor={projectTreeChildrenAccessor}
           data={data}
           disableDrag
           disableDrop
@@ -247,21 +269,14 @@ export function ProjectTree({
           onActivate={handleActivate}
           onToggle={handleToggle}
           openByDefault={false}
-          padding={0}
+          paddingBottom={20}
+          paddingTop={4}
           ref={treeRef}
           renderRow={ProjectTreeRowContainer}
           rowHeight={ROW_HEIGHT}
           width={size.width}
         >
-          {props => (
-            <ProjectTreeRow
-              {...props}
-              onAttachFile={onActivateFile}
-              onAttachFolder={onActivateFolder}
-              onPreviewFile={onPreviewFile}
-              relativeTo={cwd}
-            />
-          )}
+          {renderNode}
         </Tree>
       ) : (
         <TreeSizingState />
@@ -395,7 +410,6 @@ function ProjectTreeRow({
         ...style,
         paddingLeft: withTreeInset(style.paddingLeft)
       }}
-      title={node.data.id}
     >
       {/* No chevron column — the folder icon (open/closed) already carries the
           expand state, so the extra glyph was pure noise. */}
@@ -415,7 +429,11 @@ function ProjectTreeRow({
       ) : (
         // Git decoration (VS Code-style): tint changed files; the explicit color
         // wins over the row's hover/selected text color, so it persists.
-        <span className={cn('min-w-0 flex-1 truncate', changeKind && CHANGE_TINT[changeKind])}>{node.data.name}</span>
+        <Tip label={isPlaceholder ? undefined : node.data.id}>
+          <span className={cn('min-w-0 flex-1 truncate', changeKind && CHANGE_TINT[changeKind])}>
+            {node.data.name}
+          </span>
+        </Tip>
       )}
     </div>
   )

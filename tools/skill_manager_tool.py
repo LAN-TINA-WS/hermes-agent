@@ -34,8 +34,10 @@ Directory layout for user skills:
 
 import json
 import logging
+import os
 import re
 import shutil
+import threading
 import contextvars as _ctxvars
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -149,6 +151,8 @@ def _security_scan_skill(skill_dir: Path) -> Optional[str]:
     return None
 
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 # All skills live in ~/.hermes/skills/ (single source of truth)
@@ -594,7 +598,7 @@ def _validate_frontmatter(content: str, *, new_skill: bool = False) -> Optional[
     yaml_content = content[3:end_match.start() + 3]
 
     try:
-        parsed = yaml.safe_load(yaml_content)
+        parsed = yaml.load(yaml_content, Loader=_YAML_LOADER)
     except yaml.YAMLError as e:
         return f"YAML frontmatter parse error: {e}"
 
@@ -646,6 +650,68 @@ def _resolve_skill_dir(name: str, category: str = None) -> Path:
     return _skills_dir() / name
 
 
+_SKILL_PATH_CACHE_LOCK = threading.Lock()
+# skills_dir_str -> (mtime_signature, {skill_name: skill_dir_path})
+_SKILL_PATH_CACHE: Dict[str, Tuple[Tuple[int, Tuple[Tuple[str, int], ...]], Dict[str, Path]]] = {}
+_FIND_SKILL_PRUNED_DIRS = frozenset({".archive", ".hub", "node_modules", ".git"})
+
+
+def invalidate_skill_path_cache() -> None:
+    """Clear the in-memory skill name -> path lookup cache."""
+    with _SKILL_PATH_CACHE_LOCK:
+        _SKILL_PATH_CACHE.clear()
+
+
+def _skills_dir_signature(skills_dir: Path, excluded_dirs: frozenset) -> Tuple[int, Tuple[Tuple[str, int], ...]]:
+    """Cheap 1-level mtime signature for a skills root and its immediate subdirs."""
+    try:
+        root_mtime = skills_dir.stat().st_mtime_ns
+    except OSError:
+        return (0, ())
+    subdirs: List[Tuple[str, int]] = []
+    try:
+        with os.scandir(skills_dir) as it:
+            for entry in it:
+                if entry.name in excluded_dirs:
+                    continue
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        subdirs.append((entry.name, entry.stat(follow_symlinks=False).st_mtime_ns))
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    subdirs.sort()
+    return (root_mtime, tuple(subdirs))
+
+
+def _build_skill_path_index(skills_dir: Path) -> Dict[str, Path]:
+    """Walk *skills_dir* once with directory pruning and return ``{name: Path}``."""
+    from agent.skill_utils import (
+        EXCLUDED_SKILL_DIRS,
+        SKILL_SUPPORT_DIRS,
+        is_excluded_skill_path,
+    )
+
+    pruned = EXCLUDED_SKILL_DIRS | _FIND_SKILL_PRUNED_DIRS
+    index: Dict[str, Path] = {}
+    for root_str, dirnames, filenames in os.walk(skills_dir):
+        has_skill_md = "SKILL.md" in filenames
+        dirnames[:] = sorted(
+            d for d in dirnames
+            if d not in pruned
+            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+        )
+        if has_skill_md:
+            skill_md = Path(root_str) / "SKILL.md"
+            if is_excluded_skill_path(skill_md, root=skills_dir):
+                continue
+            skill_name = skill_md.parent.name
+            if skill_name not in index:
+                index[skill_name] = skill_md.parent
+    return index
+
+
 def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     """
     Find a skill by name across all skill directories.
@@ -654,15 +720,43 @@ def _find_skill(name: str) -> Optional[Dict[str, Any]]:
     external dirs configured via skills.external_dirs.  Returns
     {"path": Path} or None.
     """
-    from agent.skill_utils import get_all_skills_dirs, is_excluded_skill_path
+    from agent.skill_utils import (
+        EXCLUDED_SKILL_DIRS,
+        get_all_skills_dirs,
+        is_excluded_skill_path,
+    )
+
+    pruned = EXCLUDED_SKILL_DIRS | _FIND_SKILL_PRUNED_DIRS
+    is_simple_name = bool(name) and "/" not in name and "\\" not in name and name not in {".", ".."}
+
     for skills_dir in get_all_skills_dirs():
         if not skills_dir.exists():
             continue
-        for skill_md in skills_dir.rglob("SKILL.md"):
-            if is_excluded_skill_path(skill_md):
-                continue
-            if skill_md.parent.name == name:
-                return {"path": skill_md.parent}
+
+        # Fast path: top-level <skills_dir>/<name>/SKILL.md (0 walks, 1 stat).
+        if is_simple_name and name not in pruned:
+            direct_md = skills_dir / name / "SKILL.md"
+            if direct_md.is_file() and not is_excluded_skill_path(direct_md, root=skills_dir):
+                return {"path": direct_md.parent}
+
+        dir_key = str(skills_dir)
+        sig = _skills_dir_signature(skills_dir, pruned)
+        with _SKILL_PATH_CACHE_LOCK:
+            cached = _SKILL_PATH_CACHE.get(dir_key)
+        if cached is not None and cached[0] == sig:
+            index = cached[1]
+        else:
+            index = _build_skill_path_index(skills_dir)
+            # Re-read the 1-level signature after walking: on Windows NTFS,
+            # enumerating a newly created child dir flushes its LastWriteTime
+            # into the parent B-tree, so the pre-walk scandir timestamp can lag.
+            post_sig = _skills_dir_signature(skills_dir, pruned)
+            with _SKILL_PATH_CACHE_LOCK:
+                _SKILL_PATH_CACHE[dir_key] = (post_sig, index)
+
+        matched_dir = index.get(name)
+        if matched_dir is not None and (matched_dir / "SKILL.md").is_file():
+            return {"path": matched_dir}
     return None
 
 
@@ -797,12 +891,21 @@ def _find_skill_in_other_profiles(name: str) -> List[Tuple[str, Path]]:
         if not skills_dir.is_dir():
             continue
         try:
-            for skill_md in skills_dir.rglob("SKILL.md"):
-                if is_excluded_skill_path(skill_md):
-                    continue
-                if skill_md.parent.name == name:
-                    matches.append((profile_name, skill_md.parent))
-                    break  # one match per profile is enough
+            direct_md = skills_dir / name / "SKILL.md"
+            if (
+                name
+                and "/" not in name
+                and "\\" not in name
+                and name not in {".", ".."}
+                and direct_md.is_file()
+                and not is_excluded_skill_path(direct_md, root=skills_dir)
+            ):
+                matches.append((profile_name, direct_md.parent))
+                continue
+            index = _build_skill_path_index(skills_dir)
+            matched_dir = index.get(name)
+            if matched_dir is not None:
+                matches.append((profile_name, matched_dir))
         except OSError:
             continue
     return matches
@@ -882,6 +985,45 @@ def _validate_file_path(file_path: str) -> Optional[str]:
     return None
 
 
+def _invalidate_all_skill_caches() -> None:
+    """Clear both skill path index and skill discovery caches after mutations."""
+    invalidate_skill_path_cache()
+    try:
+        from tools.skills_tool import invalidate_skills_cache
+
+        invalidate_skills_cache()
+    except Exception:
+        pass
+
+
+def _normalize_skill_file_path(
+    skill_dir: Path, file_path: str
+) -> Tuple[Optional[str], bool, Optional[str]]:
+    """Normalize *file_path* relative to *skill_dir* and identify ``SKILL.md`` targets.
+
+    Accepts both ``"SKILL.md"`` and ``"<skill_dir.name>/SKILL.md"``, resolving
+    both to ``("SKILL.md", True, None)``. Rejects ``"<other>/SKILL.md"`` when
+    ``<other>`` is neither ``skill_dir.name`` nor an allowed subdirectory.
+    """
+    posix_path = file_path.replace("\\", "/")
+    normalized = Path(posix_path)
+    if normalized.parts and normalized.name == "SKILL.md":
+        if len(normalized.parts) == 1:
+            return "SKILL.md", True, None
+        if len(normalized.parts) == 2:
+            if normalized.parts[0] == skill_dir.name:
+                return "SKILL.md", True, None
+            if normalized.parts[0] in ALLOWED_SUBDIRS:
+                return posix_path, False, None
+            allowed = ", ".join(sorted(ALLOWED_SUBDIRS))
+            return (
+                None,
+                False,
+                f"File must be under one of: {allowed}, or 'SKILL.md' / '{skill_dir.name}/SKILL.md'. Got: '{file_path}'",
+            )
+    return file_path, False, None
+
+
 def _resolve_skill_target(skill_dir: Path, file_path: str) -> Tuple[Optional[Path], Optional[str]]:
     """Resolve a supporting-file path and ensure it stays within the skill directory."""
     from tools.path_security import validate_within_dir
@@ -949,14 +1091,17 @@ def _create_skill(name: str, content: str, category: str = None) -> Dict[str, An
     scan_error = _security_scan_skill(skill_dir)
     if scan_error:
         shutil.rmtree(skill_dir, ignore_errors=True)
+        _invalidate_all_skill_caches()
         return {"success": False, "error": scan_error}
+
+    _invalidate_all_skill_caches()
 
     # Extract description from frontmatter for verbose notifications
     _desc = ""
     try:
         _fm_end = re.search(r'\n---\s*\n', content[3:])
         if _fm_end:
-            _parsed = yaml.safe_load(content[3:_fm_end.start() + 3])
+            _parsed = yaml.load(content[3:_fm_end.start() + 3], Loader=_YAML_LOADER)
             _desc = str(_parsed.get("description", ""))[:120]
     except Exception:
         pass
@@ -1016,12 +1161,14 @@ def _edit_skill(name: str, content: str) -> Dict[str, Any]:
             atomic_write_text(skill_md, original_content)
         return {"success": False, "error": scan_error}
 
+    _invalidate_all_skill_caches()
+
     # Extract description from new content for verbose notifications
     _desc = ""
     try:
         _fm_end = re.search(r'\n---\s*\n', content[3:])
         if _fm_end:
-            _parsed = yaml.safe_load(content[3:_fm_end.start() + 3])
+            _parsed = yaml.load(content[3:_fm_end.start() + 3], Loader=_YAML_LOADER)
             _desc = str(_parsed.get("description", ""))[:120]
     except Exception:
         pass
@@ -1070,26 +1217,33 @@ def _patch_skill(
         return guard
 
     if file_path:
-        # Patching a supporting file
         err = _validate_file_path(file_path)
         if err:
             return {"success": False, "error": err}
-        target, err = _resolve_skill_target(skill_dir, file_path)
+        effective_path, is_skill_md, err = _normalize_skill_file_path(skill_dir, file_path)
+        if err:
+            return {"success": False, "error": err}
+        assert effective_path is not None
+        target, err = _resolve_skill_target(skill_dir, effective_path)
         if err:
             return {"success": False, "error": err}
         assert target is not None
     else:
         # Patching SKILL.md
+        effective_path = "SKILL.md"
+        is_skill_md = True
         target = skill_dir / "SKILL.md"
 
+    target_label = "SKILL.md" if is_skill_md else effective_path
+
     if not target.exists():
-        return {"success": False, "error": f"File not found: {target.relative_to(skill_dir)}"}
+        return {"success": False, "error": f"File not found: {target.relative_to(skill_dir).as_posix()}"}
 
     read_guard = _background_review_read_before_write_guard(
         name,
         target,
         "patch",
-        "SKILL.md" if not file_path else file_path,
+        target_label,
     )
     if read_guard:
         return read_guard
@@ -1121,13 +1275,13 @@ def _patch_skill(
         }
 
     # Check size limit on the result
-    target_label = "SKILL.md" if not file_path else file_path
     err = _validate_content_size(new_content, label=target_label)
     if err:
         return {"success": False, "error": err}
 
-    # If patching SKILL.md, validate frontmatter is still intact
-    if not file_path:
+    # If patching SKILL.md (whether file_path was omitted, "SKILL.md", or
+    # "<skill>/SKILL.md"), validate frontmatter is still intact.
+    if is_skill_md:
         err = _validate_frontmatter(new_content)
         if err:
             return {
@@ -1144,9 +1298,11 @@ def _patch_skill(
         atomic_write_text(target, original_content)
         return {"success": False, "error": scan_error}
 
+    _invalidate_all_skill_caches()
+
     result = {
         "success": True,
-        "message": f"Patched {'SKILL.md' if not file_path else file_path} in skill '{name}' ({match_count} replacement{'s' if match_count > 1 else ''}).",
+        "message": f"Patched {target_label} in skill '{name}' ({match_count} replacement{'s' if match_count > 1 else ''}).",
     }
     # Include change previews for verbose notifications
     result["_change"] = {
@@ -1246,12 +1402,14 @@ def _delete_skill(name: str, absorbed_into: Optional[str] = None) -> Dict[str, A
             return {"success": False, "error": f"failed to archive '{name}': {e}"}
         if not ok:
             return {"success": False, "error": archive_msg}
+        _invalidate_all_skill_caches()
         message = f"Skill '{name}' archived ({archive_msg})."
         if is_consolidation:
             message += f" Content absorbed into '{absorbed_target}'."
         return {"success": True, "message": message, "_archived": True}
 
     shutil.rmtree(skill_dir)
+    _invalidate_all_skill_caches()
 
     # Clean up empty category directories (don't remove the skills root itself)
     parent = skill_dir.parent
@@ -1295,20 +1453,31 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name, " Create it first with action='create'.")}
-    org_guard = _org_mirror_write_guard(name, existing["path"], "write_file")
+    skill_dir = existing["path"]
+    org_guard = _org_mirror_write_guard(name, skill_dir, "write_file")
     if org_guard:
         return org_guard
-    guard = _background_review_write_guard(name, existing["path"], "write_file")
+    guard = _background_review_write_guard(name, skill_dir, "write_file")
     if guard:
         return guard
 
-    target, err = _resolve_skill_target(existing["path"], file_path)
+    effective_path, is_skill_md, err = _normalize_skill_file_path(skill_dir, file_path)
+    if err:
+        return {"success": False, "error": err}
+    assert effective_path is not None
+
+    if is_skill_md:
+        err = _validate_frontmatter(file_content)
+        if err:
+            return {"success": False, "error": err}
+
+    target, err = _resolve_skill_target(skill_dir, effective_path)
     if err:
         return {"success": False, "error": err}
     assert target is not None
     if target.exists():
         read_guard = _background_review_read_before_write_guard(
-            name, target, "write_file", file_path
+            name, target, "write_file", "SKILL.md" if is_skill_md else effective_path
         )
         if read_guard:
             return read_guard
@@ -1318,7 +1487,7 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
     atomic_write_text(target, file_content)
 
     # Security scan — roll back on block
-    scan_error = _security_scan_skill(existing["path"])
+    scan_error = _security_scan_skill(skill_dir)
     if scan_error:
         if original_content is not None:
             atomic_write_text(target, original_content)
@@ -1326,12 +1495,14 @@ def _write_file(name: str, file_path: str, file_content: str) -> Dict[str, Any]:
             target.unlink(missing_ok=True)
         return {"success": False, "error": scan_error}
 
+    _invalidate_all_skill_caches()
+
     result = {
         "success": True,
-        "message": f"File '{file_path}' written to skill '{name}'.",
+        "message": f"File '{'SKILL.md' if is_skill_md else effective_path}' written to skill '{name}'.",
         "path": str(target),
     }
-    org_note = _maybe_auto_propose_org_edit(name, existing["path"])
+    org_note = _maybe_auto_propose_org_edit(name, skill_dir)
     if org_note:
         result["org_sharing"] = org_note
         result["message"] = f"{result['message']} {org_note}"
@@ -1344,11 +1515,27 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
     if err:
         return {"success": False, "error": err}
 
+    # Never allow remove_file to delete SKILL.md (or */SKILL.md); deleting a
+    # skill must go through action='delete' so pin/org-mirror/curator guards
+    # and path-cache invalidation apply.
+    norm_remove = Path(file_path.replace("\\", "/"))
+    if norm_remove.name == "SKILL.md":
+        return {
+            "success": False,
+            "error": (
+                "Cannot remove SKILL.md via remove_file. "
+                "Use action='delete' to delete a skill."
+            ),
+        }
+
     existing = _find_skill(name)
     if not existing:
         return {"success": False, "error": _skill_not_found_error(name)}
 
     skill_dir = existing["path"]
+    org_guard = _org_mirror_write_guard(name, skill_dir, "remove_file")
+    if org_guard:
+        return org_guard
     guard = _background_review_write_guard(name, skill_dir, "remove_file")
     if guard:
         return guard
@@ -1365,7 +1552,7 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
             if d.exists():
                 for f in d.rglob("*"):
                     if f.is_file():
-                        available.append(str(f.relative_to(skill_dir)))
+                        available.append(f.relative_to(skill_dir).as_posix())
         return {
             "success": False,
             "error": f"File '{file_path}' not found in skill '{name}'.",
@@ -1384,6 +1571,8 @@ def _remove_file(name: str, file_path: str) -> Dict[str, Any]:
     parent = target.parent
     if parent != skill_dir and parent.exists() and not any(parent.iterdir()):
         parent.rmdir()
+
+    _invalidate_all_skill_caches()
 
     return {
         "success": True,
@@ -1586,6 +1775,7 @@ def skill_manage(
         result = {"success": False, "error": f"Unknown action '{action}'. Use: create, edit, patch, delete, write_file, remove_file"}
 
     if result.get("success"):
+        _invalidate_all_skill_caches()
         try:
             from agent.prompt_builder import clear_skills_system_prompt_cache
             clear_skills_system_prompt_cache(clear_snapshot=True)

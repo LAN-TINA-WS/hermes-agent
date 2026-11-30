@@ -1636,7 +1636,14 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(parsed_calls)
     if finalize and num_tools > 0:
         turn_tool_msgs = messages[-num_tools:]
+        _before_budget_contents = [
+            m.get("content") if isinstance(m, dict) else None for m in turn_tool_msgs
+        ]
         enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id), config=_tool_budget)
+        from agent.agent_runtime_helpers import sync_persisted_tool_message_content
+        for _tm, _before_c in zip(turn_tool_msgs, _before_budget_contents):
+            if isinstance(_tm, dict) and _tm.get("content") != _before_c:
+                sync_persisted_tool_message_content(agent, _tm)
 
     # ── /steer injection ──────────────────────────────────────────────
     # Append any pending user steer text to the last tool result so the
@@ -2477,7 +2484,15 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # be discarded when aggregate budget enforcement replaces a tool result.
     num_tools_seq = len(assistant_message.tool_calls)
     if finalize and num_tools_seq > 0:
-        enforce_turn_budget(messages[-num_tools_seq:], env=get_active_env(effective_task_id), config=_tool_budget)
+        _seq_tool_msgs = messages[-num_tools_seq:]
+        _before_seq_contents = [
+            m.get("content") if isinstance(m, dict) else None for m in _seq_tool_msgs
+        ]
+        enforce_turn_budget(_seq_tool_msgs, env=get_active_env(effective_task_id), config=_tool_budget)
+        from agent.agent_runtime_helpers import sync_persisted_tool_message_content
+        for _tm, _before_c in zip(_seq_tool_msgs, _before_seq_contents):
+            if isinstance(_tm, dict) and _tm.get("content") != _before_c:
+                sync_persisted_tool_message_content(agent, _tm)
 
     # ── /steer injection ──────────────────────────────────────────────
     # See _execute_tool_calls_parallel for the rationale. Same hook,
@@ -2585,11 +2600,16 @@ def execute_tool_calls_segmented(agent, assistant_message, messages: list, effec
     ]
     if batch_tool_msgs:
         _tool_budget = _budget_for_agent(agent)
+        _before_seg_contents = [m.get("content") for m in batch_tool_msgs]
         enforce_turn_budget(
             batch_tool_msgs,
             env=get_active_env(effective_task_id),
             config=_tool_budget,
         )
+        from agent.agent_runtime_helpers import sync_persisted_tool_message_content
+        for _tm, _before_c in zip(batch_tool_msgs, _before_seg_contents):
+            if _tm.get("content") != _before_c:
+                sync_persisted_tool_message_content(agent, _tm)
         agent._apply_pending_steer_to_tool_results(
             messages, max(len(messages) - batch_start, 0),
         )

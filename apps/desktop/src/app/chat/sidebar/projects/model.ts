@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import type { HermesGitWorktree } from '@/global'
 import type { SessionInfo } from '@/hermes'
@@ -127,14 +127,21 @@ export function useRepoWorktreeMap(
   const [map, setMap] = useState<Record<string, HermesGitWorktree[]>>({})
   const [loading, setLoading] = useState(false)
   const key = useMemo(() => pathListKey(repoPaths), [repoPaths])
+  const repoPathsRef = useRef<{ key: string; paths: string[] }>({ key, paths: repoPaths })
+
+  if (repoPathsRef.current.key !== key) {
+    repoPathsRef.current = { key, paths: repoPaths }
+  }
+
   // Refetch when a worktree is added/removed so a new lane shows immediately.
   const refreshToken = useStore($worktreeRefreshToken)
 
   useEffect(() => {
     const git = desktopGit()
+    const paths = repoPathsRef.current.paths
 
-    if (!enabled || !repoPaths.length || !git?.worktreeList) {
-      setMap({})
+    if (!enabled || !paths.length || !git?.worktreeList) {
+      setMap(prev => (Object.keys(prev).length === 0 ? prev : {}))
       setLoading(false)
 
       return
@@ -144,7 +151,7 @@ export function useRepoWorktreeMap(
 
     setLoading(true)
     // Bounded so a many-repo project doesn't spawn a `git` process per repo at once.
-    void mapPool(repoPaths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
+    void mapPool(paths, WORKTREE_PROBE_CONCURRENCY, async repoPath => {
       try {
         return [repoPath, await git.worktreeList(repoPath)] as const
       } catch {
@@ -157,7 +164,7 @@ export function useRepoWorktreeMap(
     return () => {
       cancelled = true
     }
-  }, [enabled, key, repoPaths, refreshToken])
+  }, [enabled, key, refreshToken])
 
   return [map, loading]
 }

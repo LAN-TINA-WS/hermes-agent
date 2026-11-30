@@ -47,6 +47,11 @@ _cron_profile_home = late("_cron_profile_home")
 _disable_unselected_skills = late("_disable_unselected_skills")
 _fallback_profile_dicts = late("_fallback_profile_dicts")
 _hub_action_name = late("_hub_action_name")
+_invalidate_gateway_config_cache_safe = late("_invalidate_gateway_config_cache_safe")
+_invalidate_model_options_cache_safe = late("_invalidate_model_options_cache_safe")
+_invalidate_ro_session_db_cache = late("_invalidate_ro_session_db_cache")
+_invalidate_topology_cache = late("_invalidate_topology_cache")
+_open_ro_session_db_path = late("_open_ro_session_db_path")
 _profile_setup_command = late("_profile_setup_command")
 _profile_to_dict = late("_profile_to_dict")
 _resolve_profile_dir = late("_resolve_profile_dir")
@@ -101,10 +106,9 @@ def get_profiles_sessions(
         targets.append((name, home))
     else:
         try:
-            infos = profiles_mod.list_profiles()
-            targets = [(info.name, info.path) for info in infos]
+            targets = list(profiles_mod.profiles_to_serve(True))
         except Exception:
-            _log.exception("GET /api/profiles/sessions: list_profiles failed")
+            _log.exception("GET /api/profiles/sessions: profiles_to_serve failed")
             targets = []
         if not targets:
             targets.append(("default", profiles_mod.get_profile_dir("default")))
@@ -134,8 +138,9 @@ def get_profiles_sessions(
         try:
             # Read-only: this loop runs on every sidebar refresh, so it must
             # never DDL/write-lock another profile's live DB (see SessionDB
-            # read_only docstring).
-            db = SessionDB(db_path=db_path, read_only=True)
+            # read_only docstring). Reuse the process-wide pooled RO SessionDB
+            # when available to keep the 64 MB page cache warm.
+            db = _open_ro_session_db_path(db_path)
         except Exception as exc:
             errors.append({"profile": name, "error": str(exc)})
             continue
@@ -232,10 +237,9 @@ def get_profiles_sessions_sidebar(
     # cron + messaging are cross-profile; recents is scoped to recents_profile.
     # Scan every profile once regardless (each DB opened a single time).
     try:
-        infos = profiles_mod.list_profiles()
-        targets: List[Tuple[str, Path]] = [(info.name, info.path) for info in infos]
+        targets: List[Tuple[str, Path]] = list(profiles_mod.profiles_to_serve(True))
     except Exception:
-        _log.exception("GET /api/profiles/sessions/sidebar: list_profiles failed")
+        _log.exception("GET /api/profiles/sessions/sidebar: profiles_to_serve failed")
         targets = []
     if not targets:
         targets.append(("default", profiles_mod.get_profile_dir("default")))
@@ -290,7 +294,7 @@ def get_profiles_sessions_sidebar(
         if not db_path.exists():
             continue
         try:
-            db = SessionDB(db_path=db_path, read_only=True)
+            db = _open_ro_session_db_path(db_path)
         except Exception as exc:
             errors.append({"profile": name, "error": str(exc)})
             continue
@@ -454,6 +458,9 @@ async def create_profile_endpoint(body: ProfileCreate):
             )
             hub_installs.append({"identifier": ident, "pid": None})
 
+    _invalidate_topology_cache()
+    _invalidate_model_options_cache_safe()
+
     return {
         "ok": True,
         "name": body.name,
@@ -569,6 +576,12 @@ async def open_profile_terminal_endpoint(name: str):
 async def rename_profile_endpoint(name: str, body: ProfileRename):
     from hermes_cli import profiles as profiles_mod
     try:
+        try:
+            profile_home = _resolve_profile_dir(name)
+        except HTTPException:
+            profile_home = None
+        if profile_home is not None:
+            _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
         path = profiles_mod.rename_profile(name, body.new_name)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -577,6 +590,8 @@ async def rename_profile_endpoint(name: str, body: ProfileRename):
     except Exception as e:
         _log.exception("PATCH /api/profiles/%s failed", name)
         raise HTTPException(status_code=500, detail=str(e))
+    _invalidate_topology_cache()
+    _invalidate_model_options_cache_safe()
     return {"ok": True, "name": body.new_name, "path": str(path)}
 
 
@@ -587,6 +602,12 @@ async def delete_profile_endpoint(name: str):
     skip the CLI's interactive prompt."""
     from hermes_cli import profiles as profiles_mod
     try:
+        try:
+            profile_home = _resolve_profile_dir(name)
+        except HTTPException:
+            profile_home = None
+        if profile_home is not None:
+            _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
         path = profiles_mod.delete_profile(name, yes=True)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e))
@@ -595,6 +616,8 @@ async def delete_profile_endpoint(name: str):
     except Exception as e:
         _log.exception("DELETE /api/profiles/%s failed", name)
         raise HTTPException(status_code=500, detail=str(e))
+    _invalidate_topology_cache()
+    _invalidate_model_options_cache_safe()
     return {"ok": True, "path": str(path)}
 
 
@@ -678,6 +701,8 @@ async def update_profile_model_endpoint(name: str, body: ProfileModelUpdate):
     except Exception as e:
         _log.exception("PUT /api/profiles/%s/model failed", name)
         raise HTTPException(status_code=500, detail=str(e))
+    _invalidate_model_options_cache_safe()
+    _invalidate_gateway_config_cache_safe()
     return {"ok": True, "provider": provider, "model": model}
 
 
@@ -788,6 +813,9 @@ async def import_profile_endpoint(body: ProfileImport):
             desktop_overlay = _json.loads(overlay_path.read_text(encoding="utf-8"))
         except Exception:
             _log.exception("Reading desktop.json from imported profile %s failed", imported)
+
+    _invalidate_topology_cache()
+    _invalidate_model_options_cache_safe()
 
     return {
         "ok": True,

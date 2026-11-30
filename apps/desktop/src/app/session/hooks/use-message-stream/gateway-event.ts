@@ -18,12 +18,12 @@ import { modelOptionsQueryKey } from '@/lib/model-options'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { invalidateSlashCompletions } from '@/lib/slash-completion-cache'
 import { type AgentNoticePayload, clearAgentNotice, nativeNoticeInput, showAgentNotice } from '@/store/agent-notices'
-import { reconcileApprovalModeForProfile } from '@/store/approval-mode'
+import { approvalModeForProfile, reconcileApprovalModeForProfile } from '@/store/approval-mode'
 import { billingCtaLabel, clearBillingBlock, runBillingRecovery, setBillingBlock } from '@/store/billing-block'
 import { clearClarifyRequest, normalizeChoices, setClarifyRequest, warnDroppedChoices } from '@/store/clarify'
 import { setSessionCompacting } from '@/store/compaction'
 import { refreshBackgroundProcesses } from '@/store/composer-status'
-import { $gateway } from '@/store/gateway'
+import { $gateway, getGatewayForProfile } from '@/store/gateway'
 import { applyGoalStatusText } from '@/store/goals'
 import {
   notifyCronChanged,
@@ -41,7 +41,16 @@ import { revealDesktopPane } from '@/store/pane-focus'
 import { flashPetActivity, markPetUnread, setPetActivity } from '@/store/pet'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { followActiveSessionCwd } from '@/store/projects'
-import { clearAllPrompts, setApprovalRequest, setSecretRequest, setSudoRequest } from '@/store/prompts'
+import {
+  clearAllPrompts,
+  clearApprovalRequest,
+  clearSecretRequest,
+  clearSudoRequest,
+  hasPendingPromptForSession,
+  setApprovalRequest,
+  setSecretRequest,
+  setSudoRequest
+} from '@/store/prompts'
 import { recordAgentReaction } from '@/store/reactions-local'
 import {
   $currentCwd,
@@ -81,6 +90,26 @@ import { hasSessionInfoStatePatch, sessionInfoStatePatch, SUBAGENT_EVENT_TYPES, 
 function firstBillingLine(text: string): string {
   return (text || '').split('\n')[0]?.trim() ?? ''
 }
+
+function sameUsage(a: ClientSessionState['usage'], b: ClientSessionState['usage']): boolean {
+  if (a === b) {
+    return true
+  }
+
+  if (!a || !b) {
+    return false
+  }
+
+  const aKeys = Object.keys(a) as (keyof NonNullable<ClientSessionState['usage']>)[]
+  const bKeys = Object.keys(b) as (keyof NonNullable<ClientSessionState['usage']>)[]
+
+  return aKeys.length === bKeys.length && aKeys.every(key => a[key] === b[key])
+}
+
+// Window during which a pre-submit `session.info { running: false }` heartbeat
+// (sent before the server received `prompt.submit`) is ignored while waiting
+// for server confirmation (`message.start` / `session.info { running: true }`).
+const PRE_SUBMIT_IDLE_GRACE_MS = 5_000
 
 /**
  * A turn failed on a billing wall (out of credits / payment required). The
@@ -229,6 +258,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
   } = deps
 
   const unscopedStreamSessionIdRef = useRef<string | null>(null)
+  const lastGlobalConfigSigRef = useRef<string | null>(null)
 
   // session.info arrives in bursts (agent build ready + turn end + title /
   // MCP / compress edges within the same second). Each used to fire its own
@@ -393,6 +423,8 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         const providerValueChanged =
           providerChanged && payload!.provider !== (knownState?.provider ?? $currentProvider.get())
 
+        let approvalModeChanged = false
+
         // Config is profile-scoped, but session.info also arrives for background
         // sessions. Only an active-session event from the currently active
         // gateway may reconcile the foreground cache. Requiring the renderer's
@@ -404,7 +436,41 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           event.profile &&
           normalizeProfileKey(event.profile) === normalizeProfileKey($activeGatewayProfile.get())
         ) {
+          approvalModeChanged = approvalModeForProfile(event.profile) !== payload.approval_mode
           reconcileApprovalModeForProfile(event.profile, payload.approval_mode)
+        }
+
+        let configFieldsChanged = false
+
+        if (apply) {
+          if (sessionId) {
+            configFieldsChanged =
+              !knownState ||
+              modelValueChanged ||
+              providerValueChanged ||
+              approvalModeChanged ||
+              (statePatch.personality !== undefined && statePatch.personality !== knownState.personality) ||
+              (statePatch.reasoningEffort !== undefined && statePatch.reasoningEffort !== knownState.reasoningEffort) ||
+              (statePatch.serviceTier !== undefined && statePatch.serviceTier !== knownState.serviceTier) ||
+              (statePatch.fast !== undefined && statePatch.fast !== knownState.fast) ||
+              (statePatch.yolo !== undefined && statePatch.yolo !== knownState.yolo)
+          } else {
+            const globalSig = JSON.stringify([
+              statePatch.model ?? null,
+              statePatch.provider ?? null,
+              statePatch.personality ?? null,
+              statePatch.reasoningEffort ?? null,
+              statePatch.serviceTier ?? null,
+              statePatch.fast ?? null,
+              statePatch.yolo ?? null,
+              typeof payload?.approval_mode === 'string' ? payload.approval_mode : null
+            ])
+
+            if (globalSig !== lastGlobalConfigSigRef.current) {
+              lastGlobalConfigSigRef.current = globalSig
+              configFieldsChanged = true
+            }
+          }
         }
 
         if (apply) {
@@ -460,12 +526,32 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (sessionId && hasStatePatch) {
           updateSessionState(
             sessionId,
-            state => ({
-              ...state,
-              ...statePatch,
-              branch: statePatch.branch ?? state.branch,
-              cwd: statePatch.cwd ?? state.cwd
-            }),
+            state => {
+              const nextBranch = statePatch.branch ?? state.branch
+              const nextCwd = statePatch.cwd ?? state.cwd
+              let changed = nextBranch !== state.branch || nextCwd !== state.cwd
+
+              if (!changed) {
+                for (const key of Object.keys(statePatch) as (keyof typeof statePatch)[]) {
+                  if (key !== 'branch' && key !== 'cwd' && state[key] !== statePatch[key]) {
+                    changed = true
+
+                    break
+                  }
+                }
+              }
+
+              if (!changed) {
+                return state
+              }
+
+              return {
+                ...state,
+                ...statePatch,
+                branch: nextBranch,
+                cwd: nextCwd
+              }
+            },
             payload?.stored_session_id || undefined,
             eventProfile
           )
@@ -480,14 +566,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // mutates the per-runtime cache entry, and syncSessionStateToView
         // guards the view publish to the active session, so this is safe.
         if (runningChanged && sessionId) {
+          let settledRunningTurn = false
+          let suppressedPreSubmitIdle = false
+
           updateSessionState(
             sessionId,
             state => {
               const busy = Boolean(payload!.running)
-
-              if (state.busy === busy && (busy || !state.awaitingResponse)) {
-                return state
-              }
 
               if (busy) {
                 // Don't re-arm busy from a stale session.info if the user
@@ -499,21 +584,57 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                   return state
                 }
 
+                if (state.busy && state.turnConfirmedByServer) {
+                  return state
+                }
+
                 return {
                   ...state,
-                  busy,
+                  busy: true,
+                  turnConfirmedByServer: true,
                   turnStartedAt: state.turnStartedAt ?? Date.now()
                 }
               }
 
-              if (state.awaitingResponse && !state.sawAssistantPayload) {
+              // Suppress a pre-submit stale `running=false` heartbeat ONLY when
+              // the server has not yet confirmed the turn started and the
+              // optimistic submit is still fresh (<5s). Once the server has
+              // confirmed running (or 5s elapsed without confirmation),
+              // `running=false` is authoritative so a dropped `message.complete`
+              // before the first payload can never leave `busy=true` stuck.
+              const turnAgeMs = state.turnStartedAt !== null ? Date.now() - state.turnStartedAt : 0
+
+              if (
+                state.awaitingResponse &&
+                !state.sawAssistantPayload &&
+                !state.turnConfirmedByServer &&
+                turnAgeMs < PRE_SUBMIT_IDLE_GRACE_MS
+              ) {
+                suppressedPreSubmitIdle = true
+
                 return state
               }
+
+              if (
+                !state.busy &&
+                !state.awaitingResponse &&
+                !state.interrupted &&
+                !state.turnConfirmedByServer &&
+                !state.needsInput
+              ) {
+                return state
+              }
+
+              settledRunningTurn = true
 
               return {
                 ...state,
                 awaitingResponse: false,
-                busy,
+                busy: false,
+                // The cancelled turn has now settled on the backend; release
+                // the interrupt latch so subsequent turns/events are not stuck.
+                interrupted: false,
+                needsInput: false,
                 // The turn is over but its streaming bubble may still say
                 // pending — running=false from the agent loop's finally block
                 // is the ONLY settle signal when message.complete never
@@ -526,31 +647,55 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                 messages: finalizeInterruptedMessages(state.messages, state.streamId),
                 pendingBranchGroup: null,
                 streamId: null,
+                turnConfirmedByServer: false,
                 turnStartedAt: null
               }
             },
             payload?.stored_session_id || undefined,
             eventProfile
           )
+
+          if (!payload?.running && !suppressedPreSubmitIdle) {
+            if (settledRunningTurn || hasPendingPromptForSession(sessionId)) {
+              clearAllPrompts(sessionId)
+              clearClarifyRequest(undefined, sessionId)
+              clearActiveSessionTodos(sessionId)
+              setSessionCompacting(sessionId, false)
+              setSessionDraftingTool(sessionId, '')
+            }
+
+            setSessionWaitStatus(sessionId, null)
+          }
         }
 
-        if (runningChanged && sessionId && !payload?.running) {
-          setSessionWaitStatus(sessionId, null)
-        }
+        if (payload?.usage) {
+          const nextUsage = usageFromSnapshot(payload.usage)
 
-        if (payload?.usage && (!explicitSid || isActiveEvent)) {
-          setCurrentUsage(usageFromSnapshot(payload.usage))
+          if (sessionId) {
+            updateSessionState(
+              sessionId,
+              state => (sameUsage(state.usage, nextUsage) ? state : { ...state, usage: nextUsage }),
+              payload?.stored_session_id || undefined,
+              eventProfile
+            )
+          }
+
+          if (!explicitSid || isActiveEvent) {
+            setCurrentUsage(nextUsage)
+          }
         }
 
         requestDesktopOnboardingForCredentialWarning(payload?.credential_warning)
 
         if (apply) {
           reportInstallMethodWarning(payload?.install_warning)
-          // Config refetch is only meaningful for the foreground context —
-          // everything refreshHermesConfig applies is either active-session
-          // guarded or a composer/global pref. Background sessions' heartbeats
-          // used to trigger it too (two REST calls each, every turn).
-          scheduleConfigRefresh()
+
+          // Config refetch is only meaningful for the foreground context AND
+          // when config/model fields actually moved — periodic 1Hz session.info
+          // heartbeats restate the same fields and must not trigger REST calls.
+          if (configFieldsChanged) {
+            scheduleConfigRefresh()
+          }
         }
 
         if (modelValueChanged || providerValueChanged) {
@@ -582,13 +727,11 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         updateSessionState(sessionId, state => {
           // If the user clicked Stop (cancelRun set interrupted=true), don't
-          // let a stale message.start from a chained turn (goal follow-up,
-          // completion drain) or an in-flight LLM response re-arm busy.
-          // The interrupt is user intent — the backend's cooperative cancel
-          // may not have propagated yet, so its events are stale. The turn's
-          // finally block will emit session.info with running=false to clear
-          // busy for real once the agent loop actually exits.
-          if (state.interrupted) {
+          // let a stale message.start from an in-flight LLM response re-arm
+          // busy. Autonomous backend wakeups (background-process / async-subagent
+          // completion turns) carry `payload.user` — those are brand-new turns
+          // and must clear `interrupted` instead of being dropped.
+          if (state.interrupted && !autoStartUserText) {
             return state
           }
 
@@ -621,6 +764,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
               if (candidate.role === 'user' && normalizeLine(chatMessageText(candidate)) === targetNorm) {
                 alreadyAtTail = true
+
                 break
               }
             }
@@ -647,6 +791,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             sawAssistantPayload: false,
             interrupted: false,
             interimBoundaryPending: false,
+            turnConfirmedByServer: true,
             turnStartedAt: Date.now()
           }
         }, undefined, eventProfile)
@@ -722,10 +867,15 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // the mixture-of-agents process is visible. Reuses the reasoning
         // disclosure rather than introducing a parallel surface.
         if (sessionId) {
-          const label = coerceGatewayText(payload?.label) || 'reference'
+          const label = coerceGatewayText(payload?.label) || translateNow('chatExtras.moaReferenceFallback')
           const idx = typeof payload?.index === 'number' ? payload.index : undefined
           const cnt = typeof payload?.count === 'number' ? payload.count : undefined
-          const header = idx && cnt ? `◇ Reference ${idx}/${cnt} — ${label}` : `◇ Reference — ${label}`
+
+          const header =
+            idx && cnt
+              ? translateNow('chatExtras.moaReferenceIndexed', idx, cnt, label)
+              : translateNow('chatExtras.moaReference', label)
+
           const body = coerceThinkingText(payload?.text)
           const text = `${header}\n${body}\n\n`
 
@@ -768,8 +918,8 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           const label = coerceGatewayText(payload?.label)
 
           const line = label
-            ? `◇ MoA refs ${payload.refs_done}/${payload.refs_total} — ${label}\n`
-            : `◇ MoA refs ${payload.refs_done}/${payload.refs_total}\n`
+            ? `${translateNow('chatExtras.moaRefsProgressWithLabel', payload.refs_done, payload.refs_total, label)}\n`
+            : `${translateNow('chatExtras.moaRefsProgress', payload.refs_done, payload.refs_total)}\n`
 
           appendReasoningDelta(sessionId, line, payload.refs_done <= 1, eventProfile)
           flushQueuedDeltas(sessionId)
@@ -783,7 +933,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // aggregator acting). Append a one-line marker; the first
         // moa.reference that follows replaces the whole block.
         if (sessionId && payload?.phase === 'aggregator') {
-          appendReasoningDelta(sessionId, '◇ MoA aggregating…\n', false, eventProfile)
+          appendReasoningDelta(sessionId, translateNow('chatExtras.moaAggregating'), false, eventProfile)
           flushQueuedDeltas(sessionId)
         }
 
@@ -826,7 +976,10 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         const failure =
           payload?.status === 'error'
             ? {
-                error: coerceGatewayText(payload.error).trim() || finalText || 'Hermes reported an error',
+                error:
+                  coerceGatewayText(payload.error).trim() ||
+                  finalText ||
+                  translateNow('chatExtras.hermesReportedError'),
                 ...(errorRowId !== undefined ? { errorRowId } : {}),
                 partial: Boolean(payload.partial)
               }
@@ -936,13 +1089,18 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             setPetActivity({ toolRunning: false })
           }
 
-          // A pending clarify blocks the turn, so the first tool.complete after
-          // one is the clarify resolving — drop the "needs input" flag here so
-          // the sidebar indicator clears as soon as it's answered, not only at
-          // message.complete.
+          if (payload?.name === 'clarify') {
+            clearClarifyRequest(payload?.tool_id || undefined, sessionId)
+          }
+
+          // Recompute "needs input" from the authoritative prompt stores so a
+          // sibling parallel tool completing cannot clear the badge while
+          // another clarify/approval/sudo/secret prompt is still waiting.
+          const stillNeedsInput = hasPendingPromptForSession(sessionId)
+
           updateSessionState(
             sessionId,
-            state => (state.needsInput ? { ...state, needsInput: false } : state),
+            state => (state.needsInput === stillNeedsInput ? state : { ...state, needsInput: stillNeedsInput }),
             undefined,
             eventProfile
           )
@@ -972,7 +1130,10 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           notifyWorkspaceChanged(toolChangedPath(payload))
         }
       } else if (SUBAGENT_EVENT_TYPES.has(event.type)) {
-        if (sessionId && payload && !sessionInterrupted(sessionId)) {
+        // Detached/background subagents intentionally outlive a cancelled
+        // parent turn, so keep ingesting their progress/completion events even
+        // while `state.interrupted` is set for the parent turn.
+        if (sessionId && payload) {
           if (!nativeSubagentSessionsRef.current.has(sessionId)) {
             pruneDelegateFallbackSubagents(sessionId)
           }
@@ -1052,7 +1213,11 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // raise it and wait — the sidebar flags "needs input" and the inline bar
         // surfaces once the user focuses that chat.
         const command = typeof payload?.command === 'string' ? payload.command : ''
-        const description = typeof payload?.description === 'string' ? payload.description : 'dangerous command'
+
+        const description =
+          typeof payload?.description === 'string'
+            ? payload.description
+            : translateNow('chatExtras.dangerousCommandFallback')
 
         setApprovalRequest({
           // false only when a tirith warning forbids it; backend omits the field otherwise.
@@ -1126,6 +1291,64 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
             title: translateNow('notifications.native.inputTitle')
           })
         }
+      } else if (event.type === 'clarify.expire') {
+        const requestId = typeof payload?.request_id === 'string' ? payload.request_id : ''
+
+        clearClarifyRequest(requestId || undefined, sessionId ?? undefined)
+
+        if (sessionId) {
+          const stillNeedsInput = hasPendingPromptForSession(sessionId)
+
+          updateSessionState(
+            sessionId,
+            state => (state.needsInput === stillNeedsInput ? state : { ...state, needsInput: stillNeedsInput }),
+            undefined,
+            eventProfile
+          )
+        }
+      } else if (event.type === 'sudo.expire') {
+        const requestId = typeof payload?.request_id === 'string' ? payload.request_id : ''
+
+        clearSudoRequest(sessionId ?? undefined, requestId || undefined)
+
+        if (sessionId) {
+          const stillNeedsInput = hasPendingPromptForSession(sessionId)
+
+          updateSessionState(
+            sessionId,
+            state => (state.needsInput === stillNeedsInput ? state : { ...state, needsInput: stillNeedsInput }),
+            undefined,
+            eventProfile
+          )
+        }
+      } else if (event.type === 'secret.expire') {
+        const requestId = typeof payload?.request_id === 'string' ? payload.request_id : ''
+
+        clearSecretRequest(sessionId ?? undefined, requestId || undefined)
+
+        if (sessionId) {
+          const stillNeedsInput = hasPendingPromptForSession(sessionId)
+
+          updateSessionState(
+            sessionId,
+            state => (state.needsInput === stillNeedsInput ? state : { ...state, needsInput: stillNeedsInput }),
+            undefined,
+            eventProfile
+          )
+        }
+      } else if (event.type === 'approval.expire') {
+        clearApprovalRequest(sessionId ?? undefined)
+
+        if (sessionId) {
+          const stillNeedsInput = hasPendingPromptForSession(sessionId)
+
+          updateSessionState(
+            sessionId,
+            state => (state.needsInput === stillNeedsInput ? state : { ...state, needsInput: stillNeedsInput }),
+            undefined,
+            eventProfile
+          )
+        }
       } else if (event.type === 'terminal.read.request') {
         // read_terminal tool: serialize the renderer's xterm buffer and answer
         // immediately (Python blocks on the respond). Empty text = no live pane.
@@ -1135,11 +1358,14 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           const start = typeof payload?.start === 'number' ? payload.start : undefined
           const count = typeof payload?.count === 'number' ? payload.count : undefined
           const result = readActiveTerminal({ start, count })
+          const responseGateway = (eventProfile ? getGatewayForProfile(eventProfile) : null) ?? $gateway.get()
 
-          void $gateway.get()?.request('terminal.read.respond', {
-            request_id: requestId,
-            text: result ? JSON.stringify(result) : ''
-          })
+          void responseGateway
+            ?.request('terminal.read.respond', {
+              request_id: requestId,
+              text: result ? JSON.stringify(result) : ''
+            })
+            .catch(() => undefined)
         }
       } else if (event.type === 'preview.read.request') {
         // read_preview tool: serialize the active preview tab (a Browser
@@ -1149,13 +1375,16 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (requestId) {
           const start = typeof payload?.start === 'number' ? payload.start : undefined
           const count = typeof payload?.count === 'number' ? payload.count : undefined
+          const responseGateway = (eventProfile ? getGatewayForProfile(eventProfile) : null) ?? $gateway.get()
 
-          void readActivePreview({ count, start }).then(result => {
-            void $gateway.get()?.request('preview.read.respond', {
-              request_id: requestId,
-              text: result ? JSON.stringify(result) : ''
-            })
-          })
+          void readActivePreview({ count, start })
+            .then(result =>
+              responseGateway?.request('preview.read.respond', {
+                request_id: requestId,
+                text: result ? JSON.stringify(result) : ''
+              })
+            )
+            .catch(() => undefined)
         }
       } else if (event.type === 'agent.terminal.output') {
         // Live chunk from a background process → its read-only agent terminal tab.
@@ -1328,7 +1557,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         // straight to dismissNotification(key).
         clearAgentNotice((event.payload as AgentNoticePayload | undefined)?.key)
       } else if (event.type === 'error') {
-        const errorMessage = payload?.message || 'Hermes reported an error'
+        const errorMessage = payload?.message || translateNow('chatExtras.hermesReportedError')
         const looksLikeProviderSetup = isProviderSetupErrorMessage(errorMessage)
 
         // A turn that errors out has also ended — drop any open blocking prompt
@@ -1367,7 +1596,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           notify({
             id: `gateway-error:${errorMessage}`,
             kind: 'error',
-            title: 'Hermes error',
+            title: translateNow('chatExtras.hermesErrorTitle'),
             message: errorMessage
           })
         }
@@ -1389,6 +1618,7 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
       activeGatewayProfile,
       compactedTurnRef,
       completeAssistantMessage,
+      evictSessionRuntime,
       failAssistantMessage,
       finalizeInterimAssistantMessage,
       flushQueuedDeltas,

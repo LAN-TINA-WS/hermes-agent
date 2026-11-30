@@ -251,3 +251,51 @@ test('debounce callback skips sending when sender becomes destroyed before timer
 
   assert.equal(sender.sent.length, 0)
 })
+
+test('watchFile matches filenames case-insensitively on win32 and emits deleted: true when file vanishes', async () => {
+  vi.useFakeTimers()
+
+  const watchers: FakeWatcher[] = []
+  const sender = new FakeSender(12)
+  let exists = true
+
+  const registry = createPreviewWatcherRegistry({
+    fileExists: () => exists,
+    fsWatch: (_p, listener) => {
+      const w = new FakeWatcher(listener)
+
+      watchers.push(w)
+
+      return w
+    },
+    platform: 'win32'
+  })
+
+  const watched = await registry.watchFile({
+    resolveFilePath: async () => 'C:\\repo\\Notes.MD',
+    sender,
+    urlFromPath: p => `file:///${p.replace(/\\/g, '/')}`
+  })
+
+  // Windows watcher reports lower-cased filename; must still match.
+  watchers[0].listener('change', 'notes.md')
+  vi.advanceTimersByTime(130)
+  assert.equal(sender.sent.length, 1)
+  assert.deepEqual(sender.sent[0].payload, {
+    id: watched.id,
+    path: 'C:\\repo\\Notes.MD',
+    url: 'file:///C:/repo/Notes.MD'
+  })
+
+  // When the file is deleted, emit { deleted: true } instead of dropping the event.
+  exists = false
+  watchers[0].listener('rename', 'NOTES.MD')
+  vi.advanceTimersByTime(130)
+  assert.equal(sender.sent.length, 2)
+  assert.deepEqual(sender.sent[1].payload, {
+    deleted: true,
+    id: watched.id,
+    path: 'C:\\repo\\Notes.MD',
+    url: 'file:///C:/repo/Notes.MD'
+  })
+})

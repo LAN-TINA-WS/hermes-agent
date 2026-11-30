@@ -8,6 +8,8 @@ import os
 import shutil
 import stat
 import sys
+import threading
+import time
 from contextvars import ContextVar, Token
 from pathlib import Path
 
@@ -679,6 +681,17 @@ def with_hermes_node_path(env: dict[str, str] | None = None) -> dict[str, str]:
     return merged
 
 
+_AGENT_BROWSER_RUNNABLE_TTL_SECONDS: float = 120.0
+_agent_browser_runnable_cache_lock = threading.Lock()
+_agent_browser_runnable_cache: dict[tuple[str, int], tuple[float, bool]] = {}
+
+
+def clear_agent_browser_runnable_cache() -> None:
+    """Clear the in-process cache for :func:`agent_browser_runnable`."""
+    with _agent_browser_runnable_cache_lock:
+        _agent_browser_runnable_cache.clear()
+
+
 def agent_browser_runnable(path: str | None) -> bool:
     """Return True only when *path* is an agent-browser CLI that actually runs.
 
@@ -693,7 +706,9 @@ def agent_browser_runnable(path: str | None) -> bool:
     This validates the candidate by resolving it to a real, executable file and
     running ``--version`` with a short timeout. Returns True only on a clean
     (exit 0) run, so a dead/wrong-arch/hung binary is rejected and the caller
-    can fall through to the next resolution candidate.
+    can fall through to the next resolution candidate. Results are cached in
+    memory keyed by ``(str(path), st_mtime_ns)`` with a 120s TTL to avoid
+    repeatedly spawning ``agent-browser --version``.
 
     Special cases:
       * ``None`` / empty → False.
@@ -706,10 +721,22 @@ def agent_browser_runnable(path: str | None) -> bool:
     # The npx fallback is a two-token command string, not a filesystem path.
     if " " in path and path.split()[0].endswith("npx"):
         return True
-    # exists() follows symlinks — a dangling link returns False here, so we
-    # never even spawn a subprocess for the broken-link case.
-    if not os.path.exists(path) or not os.access(path, os.X_OK):
+    # stat() follows symlinks — a dangling link raises FileNotFoundError here,
+    # so we never even spawn a subprocess for the broken-link case.
+    try:
+        st = os.stat(path)
+    except OSError:
         return False
+    if not os.access(path, os.X_OK):
+        return False
+
+    cache_key = (str(path), st.st_mtime_ns)
+    now = time.monotonic()
+    with _agent_browser_runnable_cache_lock:
+        cached = _agent_browser_runnable_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _AGENT_BROWSER_RUNNABLE_TTL_SECONDS:
+            return cached[1]
+
     import subprocess
 
     try:
@@ -722,9 +749,13 @@ def agent_browser_runnable(path: str | None) -> bool:
             env=with_hermes_node_path(),
             creationflags=windows_hide_flags(),
         )
+        runnable = result.returncode == 0
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        return False
-    return result.returncode == 0
+        runnable = False
+
+    with _agent_browser_runnable_cache_lock:
+        _agent_browser_runnable_cache[cache_key] = (time.monotonic(), runnable)
+    return runnable
 
 
 def _legacy_path_has_content(path: Path) -> bool:

@@ -75,6 +75,7 @@ describe('terminal store persistence', () => {
 
     const userId = createTerminal('/repo')
     let terminalEvents = 0
+
     const unsub = $terminals.listen(() => {
       terminalEvents += 1
     })
@@ -88,6 +89,26 @@ describe('terminal store persistence', () => {
     expect(stored.length).toBe(48_000)
     expect(stored).toBe(huge.slice(-48_000))
     expect(terminalEvents).toBe(0)
+  })
+
+  it('advances oversized revive buffer slices past partial ANSI lines and lone low surrogates', async () => {
+    const { createTerminal, getTerminalReviveBuffer, updateTerminalReviveBuffer } = await loadTerminalStore()
+
+    const userId = createTerminal('/repo')
+    const multiline = `${'a'.repeat(20_000)}\x1b[31mclipped\r\nclean-line\r\n${'b'.repeat(47_980)}`
+    updateTerminalReviveBuffer(userId, multiline)
+
+    const storedMultiline = getTerminalReviveBuffer(userId) ?? ''
+    expect(storedMultiline.startsWith('clean-line\r\n')).toBe(true)
+
+    // Single-line surrogate boundary: high surrogate falls before the 48k cut,
+    // leaving its low surrogate at index 0 unless stripped.
+    const pair = '\ud83d\ude00'
+    const singleLine = `${'z'.repeat(1_999)}${pair}${'y'.repeat(47_999)}`
+    updateTerminalReviveBuffer(userId, singleLine)
+
+    const storedSingle = getTerminalReviveBuffer(userId) ?? ''
+    expect(storedSingle.charCodeAt(0)).toBe('y'.charCodeAt(0))
   })
 
   it('clears remembered tabs when all terminals close', async () => {
@@ -196,5 +217,17 @@ describe('session cwd → terminal tab linking', () => {
     selectTerminal(first)
     $currentCwd.set('/repo')
     expect($activeTerminalId.get()).toBe(first)
+  })
+
+  it('matches Windows paths regardless of slash direction or drive-letter casing', async () => {
+    const { $activeTerminalId, $currentCwd, createTerminal, updateTerminalRestoreCwd } = await loadTerminalStore()
+
+    const winTab = createTerminal('C:\\Users\\Dev\\Repo')
+    updateTerminalRestoreCwd(winTab, 'C:\\Users\\Dev\\Repo\\Sub\\')
+    const otherTab = createTerminal('D:\\Other')
+    expect($activeTerminalId.get()).toBe(otherTab)
+
+    $currentCwd.set('c:/users/dev/repo/sub')
+    expect($activeTerminalId.get()).toBe(winTab)
   })
 })

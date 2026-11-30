@@ -1,3 +1,5 @@
+import { validateLinkTitleUrl } from './ipc-security'
+
 // Hidden BrowserWindow used by tier-2 link-title resolution: when curl can't
 // read a page <title> (bot walls, JS-rendered pages), we briefly load the URL
 // in an offscreen window and read its title. That window loads arbitrary
@@ -43,6 +45,21 @@ export function createLinkTitleWindow(BrowserWindow, partitionSession) {
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   } catch {
     // Best-effort popup denial for headless/test mocks without setWindowOpenHandler.
+  }
+
+  try {
+    if (typeof window.webContents.on === 'function') {
+      const guardNavigation = (event, url) => {
+        if (!validateLinkTitleUrl(url)) {
+          event.preventDefault()
+        }
+      }
+
+      window.webContents.on('will-navigate', guardNavigation)
+      window.webContents.on('will-redirect', guardNavigation)
+    }
+  } catch {
+    // Best-effort navigation guard for headless/test mocks.
   }
 
   return window

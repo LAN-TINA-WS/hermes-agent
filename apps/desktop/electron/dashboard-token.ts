@@ -80,14 +80,34 @@ function isForeignBackendToken({ servedToken, spawnToken, childAlive }) {
   return Boolean(servedToken) && servedToken !== spawnToken && !childAlive
 }
 
+function isHeadlessWebUiDisabledError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error || '')
+
+  return /^(?:http\s+)?404\b/i.test(message) && /(?:headless|web ui disabled|hermes serve)/i.test(message)
+}
+
 /**
  * Resolve the token the backend actually serves, adopting benign drift and
  * failing loudly on a foreign backend. `childAlive` is a thunk so liveness is
  * sampled after the fetch, not before.
+ *
+ * When `headless` is true (Electron spawned `hermes serve`, which disables the
+ * web UI root by design), skip the `GET /` HTML token scrape altogether and
+ * trust `spawnToken` (validated immediately afterward by the `/api/ws` probe).
  */
-async function adoptServedDashboardToken(baseUrl, spawnToken, { childAlive, label = 'Hermes backend', ...options }) {
+async function adoptServedDashboardToken(
+  baseUrl,
+  spawnToken,
+  { childAlive, headless = false, label = 'Hermes backend', ...options }: any
+) {
+  if (headless) {
+    return spawnToken
+  }
+
   const servedToken = await resolveServedDashboardToken(baseUrl, spawnToken, options).catch(error => {
-    options.rememberLog?.(`[boot] could not read served dashboard token (${label}): ${error.message}`)
+    if (!isHeadlessWebUiDisabledError(error)) {
+      options.rememberLog?.(`[boot] could not read served dashboard token (${label}): ${error.message}`)
+    }
 
     return spawnToken
   })

@@ -349,8 +349,23 @@ export function WebhooksView({ onClose }: WebhooksViewProps) {
     <Panel onClose={onClose}>
       {loading ? (
         <PageLoader label={w.loading} />
+      ) : error && !data ? (
+        <>
+          <PanelHeader subtitle={w.hint} title={w.subscriptions(0)} />
+          <PanelEmpty
+            action={
+              <Button onClick={() => void refetch()} size="sm">
+                {t.common.retry}
+              </Button>
+            }
+            description={error instanceof Error ? error.message : String(error)}
+            icon="error"
+            title={w.loadFailed}
+          />
+        </>
       ) : subscriptions.length === 0 ? (
         <>
+          <PanelHeader subtitle={w.hint} title={w.subscriptions(0)} />
           {banners}
           <PanelEmpty
             action={

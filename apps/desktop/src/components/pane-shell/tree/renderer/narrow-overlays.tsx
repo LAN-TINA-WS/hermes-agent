@@ -16,6 +16,7 @@ import type { Contribution } from '@/contrib/types'
 import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
+import { $panesFlipped } from '@/store/layout'
 
 import { PANE_TOGGLE_REVEAL_EVENT } from '../..'
 import { allPaneIds } from '../model'
@@ -28,6 +29,7 @@ export function NarrowOverlays() {
   const tree = useStore($layoutTree)
   const panes = useContributions('panes')
   const hiddenPanes = useStore($hiddenTreePanes)
+  const panesFlipped = useStore($panesFlipped)
   const [reveal, setReveal] = useState<{ id: string; pinned: boolean } | null>(null)
 
   // Own an Escape layer only while something is revealed, so Escape closes the
@@ -85,7 +87,13 @@ export function NarrowOverlays() {
     }
 
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || !isTopEscapeLayer(ESCAPE_PRIORITY.narrowOverlay)) {
+      if (
+        event.key !== 'Escape' ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        !isTopEscapeLayer(ESCAPE_PRIORITY.narrowOverlay)
+      ) {
         return
       }
 
@@ -106,7 +114,12 @@ export function NarrowOverlays() {
     return null
   }
 
-  const sideOf = (c: Contribution) => (paneChrome(c).placement === 'left' ? 'left' : 'right')
+  const sideOf = (c: Contribution): 'left' | 'right' => {
+    const base = paneChrome(c).placement === 'left' ? 'left' : 'right'
+
+    return panesFlipped ? (base === 'left' ? 'right' : 'left') : base
+  }
+
   const revealed = reveal ? collapsibles.find(p => p.id === reveal.id) : undefined
   const sides = [...new Set(collapsibles.map(sideOf))]
   const enterSec = motionSec(0.21)
@@ -136,7 +149,7 @@ export function NarrowOverlays() {
           <motion.div
             animate={{ opacity: 1, x: 0 }}
             className={cn(
-              'absolute inset-y-0 z-40 flex flex-col overflow-hidden bg-(--ui-sidebar-surface-background) shadow-2xl',
+              'absolute inset-y-0 z-40 flex flex-col overflow-hidden bg-(--dt-sidebar-bg) shadow-2xl',
               revealedSide === 'left'
                 ? 'left-0 border-r border-(--ui-stroke-secondary)'
                 : 'right-0 border-l border-(--ui-stroke-secondary)'

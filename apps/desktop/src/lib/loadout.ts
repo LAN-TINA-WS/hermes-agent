@@ -1,5 +1,7 @@
 import { deflateSync, inflateSync } from 'fflate'
 
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale, translateNow } from '@/i18n/runtime'
 import { capitalize } from '@/lib/text'
 
 // ── Loadout codec ─────────────────────────────────────────────────────────────
@@ -71,7 +73,7 @@ export class BitReader {
 
   bit(): number {
     if (this.pos >= this.buf.length * 8) {
-      throw new RangeError('loadout truncated')
+      throw new RangeError(translateNow('shellExtras.loadout.truncated'))
     }
 
     const i = this.pos++
@@ -212,8 +214,6 @@ const HEAD_BYTES = 3 // 8-bit version + 16-bit checksum
 // base64url, whitespace tolerance, typed errors) is shared.
 export function createLoadout<T>(spec: LoadoutSpec<T>): Loadout<T> {
   const Err = spec.error ?? LoadoutError
-  const noun = spec.noun ?? 'code'
-  const Noun = capitalize(noun)
 
   const encode = (value: T): string => {
     const body = new BitWriter()
@@ -233,13 +233,16 @@ export function createLoadout<T>(spec: LoadoutSpec<T>): Loadout<T> {
   }
 
   const decode = (code: string): T => {
+    const copy = TRANSLATIONS[getRuntimeI18nLocale()].shellExtras.loadout
+    const noun = spec.noun ?? copy.defaultNoun
+    const Noun = capitalize(noun)
     // Strip ALL whitespace, not just the ends — a pasted code often picks up soft
     // wraps / newlines, and base64 decoding chokes on any of it.
     const cleaned = code.replace(/\s+/g, '')
     const raw = cleaned.startsWith(spec.prefix) ? cleaned.slice(spec.prefix.length) : cleaned
 
     if (!raw) {
-      throw new Err(`That doesn't look like a ${noun}.`)
+      throw new Err(copy.doesNotLookLike(noun))
     }
 
     let framed: Uint8Array
@@ -247,11 +250,11 @@ export function createLoadout<T>(spec: LoadoutSpec<T>): Loadout<T> {
     try {
       framed = fromBase64Url(raw)
     } catch {
-      throw new Err(`That doesn't look like a ${noun}.`)
+      throw new Err(copy.doesNotLookLike(noun))
     }
 
     if (framed.length <= HEAD_BYTES) {
-      throw new Err(`${Noun} is too short to be valid.`)
+      throw new Err(copy.tooShort(Noun))
     }
 
     const head = new BitReader(framed.subarray(0, HEAD_BYTES))
@@ -259,19 +262,19 @@ export function createLoadout<T>(spec: LoadoutSpec<T>): Loadout<T> {
     const storedSum = head.uint(16)
 
     if (version !== spec.version) {
-      throw new Err(`${Noun} is version ${version}; this build reads version ${spec.version}.`)
+      throw new Err(copy.versionMismatch(Noun, version, spec.version))
     }
 
     const payload = framed.subarray(HEAD_BYTES)
 
     if (checksum16(payload) !== storedSum) {
-      throw new Err(`${Noun} looks corrupted (checksum mismatch).`)
+      throw new Err(copy.corrupted(Noun))
     }
 
     try {
       return spec.read(new BitReader(inflateSync(payload)))
     } catch (err) {
-      throw new Err(err instanceof Error ? `${Noun} is malformed: ${err.message}` : `${Noun} is malformed.`)
+      throw new Err(err instanceof Error ? copy.malformedWithDetail(Noun, err.message) : copy.malformed(Noun))
     }
   }
 

@@ -469,6 +469,10 @@ def build_turn_context(
     agent._codex_incomplete_retries = 0
     agent._thinking_prefill_retries = 0
     agent._malformed_tool_retries = 0
+    agent._malformed_response_retries = 0
+    agent._ephemeral_reasoning_config = None
+    agent._ephemeral_tool_choice = None
+    agent._suppress_empty_turn_explainer = False
     agent._post_tool_empty_retried = False
     agent._last_content_with_tools = None
     agent._last_content_tools_all_housekeeping = False
@@ -946,6 +950,9 @@ def build_turn_context(
                 agent._empty_content_retries = 0
                 agent._thinking_prefill_retries = 0
                 agent._malformed_tool_retries = 0
+                agent._malformed_response_retries = 0
+                agent._ephemeral_reasoning_config = None
+                agent._ephemeral_tool_choice = None
                 agent._last_content_with_tools = None
                 agent._last_content_tools_all_housekeeping = False
                 agent._mute_post_response = False
@@ -1056,6 +1063,9 @@ def build_turn_context(
                     agent._empty_content_retries = 0
                     agent._thinking_prefill_retries = 0
                     agent._malformed_tool_retries = 0
+                    agent._malformed_response_retries = 0
+                    agent._ephemeral_reasoning_config = None
+                    agent._ephemeral_tool_choice = None
                     agent._last_content_with_tools = None
                     agent._last_content_tools_all_housekeeping = False
                     agent._mute_post_response = False

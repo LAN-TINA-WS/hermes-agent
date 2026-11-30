@@ -10,7 +10,18 @@
 
 import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
-import { type CSSProperties, lazy, type ReactNode, Suspense, useCallback, useEffect, useMemo, useRef } from 'react'
+import {
+  type ComponentProps,
+  type CSSProperties,
+  lazy,
+  memo,
+  type ReactNode,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef
+} from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
@@ -25,6 +36,7 @@ import { FloatingPet } from '@/components/pet/floating-pet'
 import { RemoteDisplayBanner } from '@/components/remote-display-banner'
 import { emitGatewayEvent } from '@/contrib/events'
 import { getSessionMessages, triggerCronJob } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { type ChatMessage, chatMessageText, preserveLocalAssistantErrors, toChatMessages } from '@/lib/chat-messages'
 import { clearInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { sessionMessagesSignature } from '@/lib/session-signatures'
@@ -37,6 +49,7 @@ import { $desktopBoot } from '@/store/boot'
 import { requestVoiceConversationStart } from '@/store/composer'
 import { setCronFocusJobId } from '@/store/cron'
 import { $pinnedSessionIds, pinSession, restoreWorktree, unpinSession } from '@/store/layout'
+import { notifyError } from '@/store/notifications'
 import { $previewTarget } from '@/store/preview'
 import {
   $activeGatewayProfile,
@@ -74,6 +87,7 @@ import { useSkinCommand } from '@/themes/use-skin-command'
 import { closeWorkspaceTab } from '../chat/close-tab'
 import { requestComposerInsert } from '../chat/composer/focus'
 import { useComposerActions } from '../chat/hooks/use-composer-actions'
+import { RenameSessionDialogHost } from '../chat/sidebar/session-actions-menu'
 import { CommandPalette } from '../command-palette'
 import { useGatewayBoot } from '../gateway/hooks/use-gateway-boot'
 import { useGatewayRequest } from '../gateway/hooks/use-gateway-request'
@@ -141,6 +155,242 @@ const StarmapView = lazy(async () => ({ default: (await import('../starmap')).St
 // WiringActions/WiringApi contracts all live in sibling modules — this file is
 // the controller that assembles them.
 export { WiredPane } from './context'
+
+/** Owns the titlebar geometry + tool contributions so window-controls-overlay
+ *  resizes and titlebar tool changes only re-render this wrapper, and unrelated
+ *  ContribWiring store ticks skip re-rendering the titlebar chrome. */
+const TitlebarChromeShell = memo(function TitlebarChromeShell({
+  children,
+  onOpenSettings
+}: {
+  children: ReactNode
+  onOpenSettings: () => void
+}) {
+  // The REAL titlebar tool clusters (sidebar/flip toggles, haptics, keybinds,
+  // settings gear) — fixed chrome positioned via the same CSS vars AppShell
+  // sets, computed here from the live connection. Page-registered tools
+  // (preview's monitor/devtools cluster, …) arrive as registry contributions.
+  const leftTitlebarTools = useTitlebarToolContributions('left')
+  const rightTitlebarTools = useTitlebarToolContributions('right')
+  const connection = useStore($connection)
+  const controlsPos = titlebarControlsPosition(connection?.windowButtonPosition, Boolean(connection?.isFullscreen))
+  // Exact vertical centering: titlebarControlsPosition() returns
+  // (TITLEBAR_HEIGHT - TITLEBAR_CONTROL_HEIGHT) / 2, but TitlebarControls
+  // also applies a hard translate-y-0.5 (+2px) to its clusters. Cancel that
+  // constant so cluster center == bar center — measured, not eyeballed.
+  const controlsTranslateY = 2
+  // Windows/WSLg reserve native min/max/close on the right (AppShell parity:
+  // prefer the live WCO measurement, fall back to the static reservation).
+  const measuredOverlayWidth = useWindowControlsOverlayWidth()
+  const nativeOverlayWidth = measuredOverlayWidth ?? connection?.nativeOverlayWidth ?? 0
+  const titlebarToolsRight = nativeOverlayWidth > 0 ? `${nativeOverlayWidth}px` : '0.75rem'
+  // Pane-registered tools (preview's monitor/devtools cluster) anchor flush
+  // against the static system cluster (4 system tools + right sidebar toggle = 5).
+  const SYSTEM_TOOL_COUNT = 5
+  const LEFT_SYSTEM_TOOL_COUNT = 2
+  const visibleLeftTools = leftTitlebarTools.filter(tool => !tool.hidden).length
+  const leftToolCount = LEFT_SYSTEM_TOOL_COUNT + visibleLeftTools
+  // Match TitlebarControls' left pill (`px-1 gap-x-0.5` + 2px border) so the
+  // drag strip clears the rightmost button even with contributed left tools or
+  // scaled `--dt-base-size`.
+  const titlebarLeftWidth = `calc(${leftToolCount} * var(--titlebar-control-size, 1.25rem) + ${Math.max(0, leftToolCount - 1)} * 0.125rem + 0.75rem)`
+  const paneToolCount = rightTitlebarTools.filter(tool => !tool.hidden).length
+  const systemToolsWidth = `calc(${SYSTEM_TOOL_COUNT} * (var(--titlebar-control-size) + 0.25rem) + 0.875rem)`
+
+  const titlebarToolsWidth =
+    paneToolCount > 0
+      ? `calc(${systemToolsWidth} + ${paneToolCount} * (var(--titlebar-control-size) + 0.25rem))`
+      : systemToolsWidth
+
+  return (
+    <div
+      className="contents"
+      style={
+        {
+          '--titlebar-controls-left': `${controlsPos.left}px`,
+          '--titlebar-controls-top': `${controlsPos.top - controlsTranslateY}px`,
+          '--titlebar-left-width': titlebarLeftWidth,
+          '--titlebar-tools-right': titlebarToolsRight,
+          '--titlebar-tools-width': titlebarToolsWidth,
+          '--shell-preview-toolbar-gap': systemToolsWidth
+        } as CSSProperties
+      }
+    >
+      <TitlebarControls leftTools={leftTitlebarTools} onOpenSettings={onOpenSettings} tools={rightTitlebarTools} />
+      {children}
+    </div>
+  )
+})
+
+/** Zero-prop global overlays & chrome hosts isolated from ContribWiring ticks. */
+const StaticShellOverlays = memo(function StaticShellOverlays() {
+  return (
+    <>
+      <RemoteDisplayBanner />
+      {!isSecondaryWindow() && <DesktopInstallOverlay />}
+      <UpdatesOverlay />
+      <GatewayConnectingOverlay />
+      <BootFailureOverlay />
+      <CommandPalette />
+      <PetGenerateOverlay />
+      <SessionSwitcher />
+      <FileActionDialogs />
+      <RemoteFolderPicker />
+      <FindBar />
+    </>
+  )
+})
+
+const PickerOverlays = memo(function PickerOverlays({
+  activeGatewayProfile,
+  gateway,
+  gatewayOpen,
+  onOnboardingCompleted,
+  onOpenProviders,
+  onResumeSession,
+  onSelectModel,
+  requestGateway
+}: {
+  activeGatewayProfile: string
+  gateway: ComponentProps<typeof ModelPickerOverlay>['gateway']
+  gatewayOpen: boolean
+  onOnboardingCompleted: () => void
+  onOpenProviders: () => void
+  onResumeSession: (sessionId: string) => void
+  onSelectModel: ComponentProps<typeof ModelPickerOverlay>['onSelect']
+  requestGateway: ComponentProps<typeof DesktopOnboardingOverlay>['requestGateway']
+}) {
+  return (
+    <>
+      {!isSecondaryWindow() && (
+        <DesktopOnboardingOverlay
+          enabled={gatewayOpen}
+          onCompleted={onOnboardingCompleted}
+          profile={activeGatewayProfile}
+          requestGateway={requestGateway}
+        />
+      )}
+      <ModelPickerOverlay gateway={gateway} onSelect={onSelectModel} profile={activeGatewayProfile} />
+      <SessionPickerOverlay onResume={onResumeSession} />
+      <ModelVisibilityOverlay
+        gateway={gateway}
+        onOpenProviders={onOpenProviders}
+        profile={activeGatewayProfile}
+      />
+    </>
+  )
+})
+
+const RouteOverlays = memo(function RouteOverlays({
+  agentsOpen,
+  commandCenterInitialSection,
+  commandCenterOpen,
+  cronOpen,
+  gateway,
+  onClose,
+  onConfigSaved,
+  onDeleteSession,
+  onMainModelChanged,
+  onNavigateWorkspacePage,
+  onOpenSession,
+  profilesOpen,
+  settingsOpen,
+  starmapOpen,
+  webhooksOpen
+}: {
+  agentsOpen: boolean
+  commandCenterInitialSection: ComponentProps<typeof CommandCenterView>['initialSection']
+  commandCenterOpen: boolean
+  cronOpen: boolean
+  gateway: ComponentProps<typeof SettingsView>['gateway']
+  onClose: () => void
+  onConfigSaved: () => void
+  onDeleteSession: ComponentProps<typeof CommandCenterView>['onDeleteSession']
+  onMainModelChanged: (provider: string, model: string) => void
+  onNavigateWorkspacePage: (path: string) => void
+  onOpenSession: (sessionId: string) => void
+  profilesOpen: boolean
+  settingsOpen: boolean
+  starmapOpen: boolean
+  webhooksOpen: boolean
+}) {
+  return (
+    <>
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsView
+            gateway={gateway}
+            onClose={onClose}
+            onConfigSaved={onConfigSaved}
+            onMainModelChanged={onMainModelChanged}
+          />
+        </Suspense>
+      )}
+
+      {commandCenterOpen && (
+        <Suspense fallback={null}>
+          <CommandCenterView
+            initialSection={commandCenterInitialSection}
+            onClose={onClose}
+            onDeleteSession={onDeleteSession}
+            onNavigateRoute={onNavigateWorkspacePage}
+            onOpenSession={onOpenSession}
+          />
+        </Suspense>
+      )}
+
+      {agentsOpen && (
+        <Suspense fallback={null}>
+          <AgentsView onClose={onClose} />
+        </Suspense>
+      )}
+
+      {cronOpen && (
+        <Suspense fallback={null}>
+          <CronView onClose={onClose} onOpenSession={onOpenSession} />
+        </Suspense>
+      )}
+
+      {webhooksOpen && (
+        <Suspense fallback={null}>
+          <WebhooksView onClose={onClose} />
+        </Suspense>
+      )}
+
+      {profilesOpen && (
+        <Suspense fallback={null}>
+          <ProfilesView onClose={onClose} />
+        </Suspense>
+      )}
+
+      {starmapOpen && (
+        <Suspense fallback={null}>
+          <StarmapView onClose={onClose} />
+        </Suspense>
+      )}
+    </>
+  )
+})
+
+const StaticChromeHosts = memo(function StaticChromeHosts() {
+  return (
+    <>
+      {/* Toasts above everything. */}
+      <NotificationStack />
+
+      {/* Petdex floating mascot — renders nothing unless installed + enabled. */}
+      <FloatingPet />
+    </>
+  )
+})
+
+const PersistentTerminalHost = memo(function PersistentTerminalHost({
+  onAddSelectionToChat
+}: {
+  onAddSelectionToChat: ComponentProps<typeof PersistentTerminal>['onAddSelectionToChat']
+}) {
+  return <PersistentTerminal onAddSelectionToChat={onAddSelectionToChat} />
+})
 
 export function ContribWiring({ children }: { children: ReactNode }) {
   const queryClient = useQueryClient()
@@ -216,13 +466,13 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     commandCenterOpen,
     cronOpen,
     currentView,
-    openAgents,
     openCommandCenterSection,
     openStarmap,
     profilesOpen,
     resetOverlayReturnRoute,
     settingsOpen,
     starmapOpen,
+    toggleAgents,
     toggleCommandCenter,
     webhooksOpen
   } = useOverlayRouting()
@@ -386,7 +636,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         }
       }
     },
-    [activeSessionIdRef, selectedStoredSessionIdRef, updateSessionState]
+    [activeSessionIdRef, selectedStoredSessionIdRef, sessionStateByRuntimeIdRef, updateSessionState]
   )
 
   // Refresh the open messaging transcript (inbound platform turns arrive via
@@ -439,9 +689,9 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     } catch {
       // Non-fatal: next poll or manual refresh can hydrate.
     }
-  }, [activeSessionIdRef, busyRef, selectedStoredSessionIdRef, updateSessionState])
+  }, [activeSessionIdRef, busyRef, selectedStoredSessionIdRef, sessionStateByRuntimeIdRef, updateSessionState])
 
-  const { flushQueuedDeltas, handleGatewayEvent, nativeSubagentSessionsRef } = useMessageStream({
+  const { discardQueuedDeltas, flushQueuedDeltas, handleGatewayEvent, nativeSubagentSessionsRef } = useMessageStream({
     activeGatewayProfile,
     activeSessionIdRef,
     evictSessionRuntime,
@@ -455,6 +705,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
 
   onEvictSessionRuntimeRef.current = (runtimeId, storedId) => {
     if (runtimeId) {
+      discardQueuedDeltas(runtimeId)
       nativeSubagentSessionsRef.current.delete(runtimeId)
       messagingTranscriptSignatureRef.current.delete(runtimeId)
     }
@@ -643,6 +894,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     branchCurrentSession: branchInNewChat,
     busyRef,
     createBackendSessionForSend,
+    discardQueuedDeltas,
     evictSessionRuntime,
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
@@ -674,6 +926,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   useSessionTileDelegate({
     archiveSession,
     branchStoredSession,
+    discardQueuedDeltas,
     evictSessionRuntime,
     executeSlashCommand,
     removeSession,
@@ -751,7 +1004,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
         ...(dismissedErrorText ? { error_text: dismissedErrorText } : {})
       }).catch(() => undefined)
     },
-    [activeSessionIdRef, requestGateway, updateSessionState]
+    [activeSessionIdRef, requestGateway, sessionStateByRuntimeIdRef, updateSessionState]
   )
 
   useRouteResume({
@@ -997,13 +1250,13 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     onTriggerCronJob: jobId => {
       void triggerCronJob(jobId)
         .then(() => refreshCronJobs())
-        .catch(() => undefined)
+        .catch(err => notifyError(err, translateNow('cron.failedTrigger')))
     },
     getGateway: () => gatewayRef.current,
-    openAgents,
     openCommandCenterSection,
     requestGateway,
     selectModel,
+    toggleAgents,
     toggleCommandCenter
   }
 
@@ -1056,162 +1309,70 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     [chatRoutesNode, sidebarNode, statusbarNode, terminalNode]
   )
 
-  // The REAL titlebar tool clusters (sidebar/flip toggles, haptics, keybinds,
-  // settings gear) — fixed chrome positioned via the same CSS vars AppShell
-  // sets, computed here from the live connection. Page-registered tools
-  // (preview's monitor/devtools cluster, …) arrive as registry contributions.
-  const leftTitlebarTools = useTitlebarToolContributions('left')
-  const rightTitlebarTools = useTitlebarToolContributions('right')
-  const connection = useStore($connection)
-  const controlsPos = titlebarControlsPosition(connection?.windowButtonPosition, Boolean(connection?.isFullscreen))
-  // Exact vertical centering: titlebarControlsPosition() returns
-  // (TITLEBAR_HEIGHT - TITLEBAR_CONTROL_HEIGHT) / 2, but TitlebarControls
-  // also applies a hard translate-y-0.5 (+2px) to its clusters. Cancel that
-  // constant so cluster center == bar center — measured, not eyeballed.
-  const controlsTranslateY = 2
-  // Windows/WSLg reserve native min/max/close on the right (AppShell parity:
-  // prefer the live WCO measurement, fall back to the static reservation).
-  const measuredOverlayWidth = useWindowControlsOverlayWidth()
-  const nativeOverlayWidth = measuredOverlayWidth ?? connection?.nativeOverlayWidth ?? 0
-  const titlebarToolsRight = nativeOverlayWidth > 0 ? `${nativeOverlayWidth}px` : '0.75rem'
-  // Pane-registered tools (preview's monitor/devtools cluster) anchor flush
-  // against the static system cluster — in the tree layout the titlebar band
-  // sits ABOVE the grid, so AppShell's pane-width anchoring doesn't apply.
-  const SYSTEM_TOOL_COUNT = 4
-  const paneToolCount = rightTitlebarTools.filter(tool => !tool.hidden).length
-  const systemToolsWidth = `calc(${SYSTEM_TOOL_COUNT} * (var(--titlebar-control-size) + 0.25rem))`
+  const handleOpenSettings = useCallback(() => navigate(SETTINGS_ROUTE), [navigate])
+  const handleOpenSession = useCallback((sessionId: string) => openSession(sessionId, navigate), [navigate])
 
-  const titlebarToolsWidth =
-    paneToolCount > 0
-      ? `calc(${systemToolsWidth} + ${paneToolCount} * (var(--titlebar-control-size) + 0.25rem))`
-      : systemToolsWidth
+  const handleNavigateWorkspacePage = useCallback(
+    (path: string) => navigateToWorkspacePage(navigate, path),
+    [navigate]
+  )
+
+  const handleConfigSaved = useCallback(() => {
+    void refreshHermesConfig()
+    void refreshCurrentModel()
+    void queryClient.invalidateQueries({ queryKey: ['model-options'] })
+  }, [queryClient, refreshCurrentModel, refreshHermesConfig])
+
+  const handleMainModelChanged = useCallback(
+    (provider: string, model: string) => {
+      applySavedMainModel(provider, model)
+      void refreshCurrentModel()
+      void queryClient.invalidateQueries({ queryKey: ['model-options'] })
+    },
+    [applySavedMainModel, queryClient, refreshCurrentModel]
+  )
 
   return (
     <ContribWiringContext.Provider value={api}>
-      <div
-        className="contents"
-        style={
-          {
-            '--titlebar-controls-left': `${controlsPos.left}px`,
-            '--titlebar-controls-top': `${controlsPos.top - controlsTranslateY}px`,
-            '--titlebar-tools-right': titlebarToolsRight,
-            '--titlebar-tools-width': titlebarToolsWidth,
-            '--shell-preview-toolbar-gap': systemToolsWidth
-          } as CSSProperties
-        }
-      >
-        <TitlebarControls
-          leftTools={leftTitlebarTools}
-          onOpenSettings={() => navigate(SETTINGS_ROUTE)}
-          tools={rightTitlebarTools}
-        />
-        {children}
-      </div>
+      <RenameSessionDialogHost>
+        <TitlebarChromeShell onOpenSettings={handleOpenSettings}>{children}</TitlebarChromeShell>
 
-      {/* The full real overlay set (mirrors DesktopController's `overlays`). */}
-      <RemoteDisplayBanner />
-      {!isSecondaryWindow() && <DesktopInstallOverlay />}
-      {!isSecondaryWindow() && (
-        <DesktopOnboardingOverlay
-          enabled={gatewayState === 'open'}
-          onCompleted={() => {
-            void refreshHermesConfig()
-            void refreshCurrentModel()
-            void queryClient.invalidateQueries({ queryKey: ['model-options'] })
-          }}
-          profile={activeGatewayProfile}
+        {/* The full real overlay set (mirrors DesktopController's `overlays`). */}
+        <StaticShellOverlays />
+        <PickerOverlays
+          activeGatewayProfile={activeGatewayProfile}
+          gateway={gateway || undefined}
+          gatewayOpen={gatewayState === 'open'}
+          onOnboardingCompleted={handleConfigSaved}
+          onOpenProviders={openProviderSettings}
+          onResumeSession={handleOpenSession}
+          onSelectModel={selectModel}
           requestGateway={requestGateway}
         />
-      )}
-      <ModelPickerOverlay gateway={gateway || undefined} onSelect={selectModel} profile={activeGatewayProfile} />
-      <SessionPickerOverlay onResume={sessionId => openSession(sessionId, navigate)} />
-      <ModelVisibilityOverlay
-        gateway={gateway || undefined}
-        onOpenProviders={openProviderSettings}
-        profile={activeGatewayProfile}
-      />
-      <UpdatesOverlay />
-      <GatewayConnectingOverlay />
-      <BootFailureOverlay />
-      <CommandPalette />
-      <PetGenerateOverlay />
-      <SessionSwitcher />
-      <FileActionDialogs />
-      <RemoteFolderPicker />
-      <FindBar />
 
-      {settingsOpen && (
-        <Suspense fallback={null}>
-          <SettingsView
-            gateway={gateway}
-            onClose={closeOverlayToPreviousRoute}
-            onConfigSaved={() => {
-              void refreshHermesConfig()
-              void refreshCurrentModel()
-              void queryClient.invalidateQueries({ queryKey: ['model-options'] })
-            }}
-            onMainModelChanged={(provider, model) => {
-              applySavedMainModel(provider, model)
-              void refreshCurrentModel()
-              void queryClient.invalidateQueries({ queryKey: ['model-options'] })
-            }}
-          />
-        </Suspense>
-      )}
+        <RouteOverlays
+          agentsOpen={agentsOpen}
+          commandCenterInitialSection={commandCenterInitialSection}
+          commandCenterOpen={commandCenterOpen}
+          cronOpen={cronOpen}
+          gateway={gateway}
+          onClose={closeOverlayToPreviousRoute}
+          onConfigSaved={handleConfigSaved}
+          onDeleteSession={removeSession}
+          onMainModelChanged={handleMainModelChanged}
+          onNavigateWorkspacePage={handleNavigateWorkspacePage}
+          onOpenSession={handleOpenSession}
+          profilesOpen={profilesOpen}
+          settingsOpen={settingsOpen}
+          starmapOpen={starmapOpen}
+          webhooksOpen={webhooksOpen}
+        />
 
-      {commandCenterOpen && (
-        <Suspense fallback={null}>
-          <CommandCenterView
-            initialSection={commandCenterInitialSection}
-            onClose={closeOverlayToPreviousRoute}
-            onDeleteSession={removeSession}
-            onNavigateRoute={path => navigateToWorkspacePage(navigate, path)}
-            onOpenSession={sessionId => openSession(sessionId, navigate)}
-          />
-        </Suspense>
-      )}
+        <StaticChromeHosts />
 
-      {agentsOpen && (
-        <Suspense fallback={null}>
-          <AgentsView onClose={closeOverlayToPreviousRoute} />
-        </Suspense>
-      )}
-
-      {cronOpen && (
-        <Suspense fallback={null}>
-          <CronView
-            onClose={closeOverlayToPreviousRoute}
-            onOpenSession={sessionId => openSession(sessionId, navigate)}
-          />
-        </Suspense>
-      )}
-
-      {webhooksOpen && (
-        <Suspense fallback={null}>
-          <WebhooksView onClose={closeOverlayToPreviousRoute} />
-        </Suspense>
-      )}
-
-      {profilesOpen && (
-        <Suspense fallback={null}>
-          <ProfilesView onClose={closeOverlayToPreviousRoute} />
-        </Suspense>
-      )}
-
-      {starmapOpen && (
-        <Suspense fallback={null}>
-          <StarmapView onClose={closeOverlayToPreviousRoute} />
-        </Suspense>
-      )}
-
-      {/* Toasts above everything. */}
-      <NotificationStack />
-
-      {/* Petdex floating mascot — renders nothing unless installed + enabled. */}
-      <FloatingPet />
-
-      {/* Single persistent xterm host chasing the terminal pane's slot rect. */}
-      <PersistentTerminal onAddSelectionToChat={composer.addTerminalSelectionAttachment} />
+        {/* Single persistent xterm host chasing the terminal pane's slot rect. */}
+        <PersistentTerminalHost onAddSelectionToChat={composer.addTerminalSelectionAttachment} />
+      </RenameSessionDialogHost>
     </ContribWiringContext.Provider>
   )
 }

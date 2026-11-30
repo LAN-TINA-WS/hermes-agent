@@ -31,7 +31,7 @@ import { $layoutTree, closeTreePane, moveTreePane, setTreeGroupHeaderHidden } fr
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { transcribeAudio } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { translateNow, useI18n } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { createComposerAttachmentScope } from '@/store/composer'
@@ -143,13 +143,24 @@ function TileChat({
 
   const actions = useSessionTileActions({ runtimeId, scope, storedSessionId })
 
+  const actionsScope = useMemo(
+    () => ({
+      add: attachments.add,
+      get: () => attachments.$attachments.get(),
+      remove: attachments.remove,
+      target: scope.target,
+      update: attachments.update
+    }),
+    [attachments, scope.target]
+  )
+
   // The same attach/pick/paste/drop pipeline the primary composer uses,
   // pointed at this tile's chips + session.
   const composer = useComposerActions({
     activeSessionId: runtimeId,
     currentCwd: cwd,
     requestGateway,
-    scope: { add: attachments.add, remove: attachments.remove, target: scope.target }
+    scope: actionsScope
   })
 
   // ChatView is memo()d — every callback prop must be referentially stable or
@@ -327,7 +338,7 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
     return (
       <div className="grid h-full place-items-center p-4">
         <div className="max-w-[24rem] space-y-2 text-center font-mono text-[11px]">
-          <div className="text-(--ui-danger,#f87171)">{t.ui.sessionTile.openFailed}</div>
+          <div className="text-(--ui-red)">{t.ui.sessionTile.openFailed}</div>
           <div className="break-words text-(--ui-text-quaternary)">{tile.error}</div>
           <Button onClick={() => patchSessionTile(storedSessionId, { error: undefined })} size="sm" variant="outline">
             {t.common.retry}
@@ -376,7 +387,7 @@ function tileTitle(storedSessionId: string): string {
 
   // A tab-strip "+" tab is unlisted until its first turn persists, so it isn't
   // in $sessions yet — label it "New session" rather than a bare "Session".
-  return stored ? sessionTitle(stored) : 'New session'
+  return stored ? sessionTitle(stored) : translateNow('chatExtras.newSession')
 }
 
 /** The `@session` link payload for a tile tab drag — id + owning profile + title. */

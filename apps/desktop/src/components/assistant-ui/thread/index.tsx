@@ -61,16 +61,16 @@ export const Thread = memo(function Thread({
 
   const confirmRestore = useCallback(() => {
     if (!restoreConfirmTarget || !onRestoreToMessage) {
-      throw new Error('Restore is unavailable for this message.')
+      throw new Error(t.chatExtras.restoreUnavailable)
     }
 
     const { messageId, text, userOrdinal } = restoreConfirmTarget
 
     closeRestoreConfirm()
     void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
-      notifyError(error, 'Restore failed')
+      notifyError(error, t.chatExtras.restoreFailed)
     })
-  }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget])
+  }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget, t.chatExtras.restoreFailed, t.chatExtras.restoreUnavailable])
 
   const requestRestoreConfirm = useCallback((messageId: string, target: RestoreMessageTarget) => {
     setRestoreConfirmTarget({ messageId, ...target })
@@ -106,31 +106,49 @@ export const Thread = memo(function Thread({
   const hasDismissError = Boolean(onDismissError)
   const hasRestoreToMessage = Boolean(onRestoreToMessage)
 
-  const messageComponents = useMemo(
-    () => ({
-      AssistantMessage: () => (
-        <AssistantMessage
-          onBranchInNewChat={
-            hasBranchInNewChat ? messageId => callbacksRef.current.onBranchInNewChat?.(messageId) : undefined
-          }
-          onDismissError={hasDismissError ? messageId => callbacksRef.current.onDismissError?.(messageId) : undefined}
-        />
-      ),
-      SystemMessage,
-      UserEditComposer: () => {
-        const { cwd: editCwd, gateway: editGateway, sessionId: editSessionId } = editContextRef.current
+  const messageComponents = useMemo(() => {
+    const stableOnBranchInNewChat = hasBranchInNewChat
+      ? (messageId: string) => callbacksRef.current.onBranchInNewChat?.(messageId)
+      : undefined
 
-        return <UserEditComposer cwd={editCwd} gateway={editGateway} sessionId={editSessionId} />
-      },
-      UserMessage: () => (
-        <UserMessage
-          onCancel={hasCancel ? () => callbacksRef.current.onCancel?.() : undefined}
-          onRequestRestoreConfirm={hasRestoreToMessage ? requestRestoreConfirm : undefined}
+    const stableOnDismissError = hasDismissError
+      ? (messageId: string) => callbacksRef.current.onDismissError?.(messageId)
+      : undefined
+
+    const stableOnCancel = hasCancel ? () => callbacksRef.current.onCancel?.() : undefined
+    const stableOnRequestRestoreConfirm = hasRestoreToMessage ? requestRestoreConfirm : undefined
+
+    const ThreadAssistantMessage = memo(function ThreadAssistantMessage() {
+      return (
+        <AssistantMessage
+          onBranchInNewChat={stableOnBranchInNewChat}
+          onDismissError={stableOnDismissError}
         />
       )
-    }),
-    [hasBranchInNewChat, hasCancel, hasDismissError, hasRestoreToMessage, requestRestoreConfirm]
-  )
+    })
+
+    const ThreadUserEditComposer = () => {
+      const { cwd: editCwd, gateway: editGateway, sessionId: editSessionId } = editContextRef.current
+
+      return <UserEditComposer cwd={editCwd} gateway={editGateway} sessionId={editSessionId} />
+    }
+
+    const ThreadUserMessage = memo(function ThreadUserMessage() {
+      return (
+        <UserMessage
+          onCancel={stableOnCancel}
+          onRequestRestoreConfirm={stableOnRequestRestoreConfirm}
+        />
+      )
+    })
+
+    return {
+      AssistantMessage: ThreadAssistantMessage,
+      SystemMessage,
+      UserEditComposer: ThreadUserEditComposer,
+      UserMessage: ThreadUserMessage
+    }
+  }, [hasBranchInNewChat, hasCancel, hasDismissError, hasRestoreToMessage, requestRestoreConfirm])
 
   const emptyPlaceholder = intro ? (
     <div className="flex min-h-0 w-full flex-col items-center justify-center pt-[var(--composer-measured-height)]">

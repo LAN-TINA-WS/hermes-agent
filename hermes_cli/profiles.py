@@ -32,7 +32,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Dict, List, Optional, Tuple
 
-from agent.skill_utils import is_excluded_skill_path
+from agent.skill_utils import (
+    EXCLUDED_SKILL_DIRS,
+    SKILL_SUPPORT_DIRS,
+    is_excluded_skill_path,
+)
+from utils import fast_safe_load
 
 _PROFILE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 
@@ -666,9 +671,8 @@ def _read_distribution_meta(profile_dir: Path) -> tuple:
     if not mf_path.is_file():
         return None, None, None
     try:
-        import yaml
         with open(mf_path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = fast_safe_load(f) or {}
         if not isinstance(data, dict):
             return None, None, None
         return (
@@ -789,11 +793,19 @@ def _count_skills(profile_dir: Path) -> int:
     ):
         return cached[2]
 
+    _walk_excluded = EXCLUDED_SKILL_DIRS | {".archive", ".hub", "node_modules", ".git"}
     count = 0
-    for md in skills_dir.rglob("SKILL.md"):
-        if is_excluded_skill_path(md):
-            continue
-        count += 1
+    for dirpath, dirnames, filenames in os.walk(skills_dir):
+        has_skill_md = "SKILL.md" in filenames
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in _walk_excluded
+            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+        ]
+        if has_skill_md:
+            md = Path(dirpath) / "SKILL.md"
+            if not is_excluded_skill_path(md, root=skills_dir):
+                count += 1
     _SKILL_COUNT_CACHE[key] = (signature, now, count)
     return count
 
@@ -828,9 +840,8 @@ def read_profile_meta(profile_dir: Path) -> dict:
     if not path.is_file():
         return {"description": "", "description_auto": False}
     try:
-        import yaml
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = fast_safe_load(f) or {}
     except Exception:
         return {"description": "", "description_auto": False}
     if not isinstance(data, dict):
@@ -855,13 +866,12 @@ def write_profile_meta(
     """
     if not profile_dir.is_dir():
         raise FileNotFoundError(f"profile directory does not exist: {profile_dir}")
-    import yaml
     path = _profile_yaml_path(profile_dir)
     existing: dict = {}
     if path.is_file():
         try:
             with open(path, "r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f) or {}
+                loaded = fast_safe_load(f) or {}
             if isinstance(loaded, dict):
                 existing = loaded
         except Exception:

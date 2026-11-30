@@ -2,10 +2,11 @@ import { atom } from 'nanostores'
 
 import { persistString, storedString } from '@/lib/storage'
 
-import { $gateway } from './gateway'
+import { $gateway, getGatewayForProfile } from './gateway'
 import { withinNativeNotifyBaseline } from './notify-baseline'
 import { clearApprovalRequest } from './prompts'
 import { $activeSessionId } from './session'
+import { $sessionStates } from './session-states'
 
 // Native OS notifications (Electron `Notification`), separate from the in-app
 // toast feed in `notifications.ts`. Each kind toggles independently.
@@ -226,7 +227,8 @@ export async function respondToApprovalAction(sessionId: null | string, actionId
     return
   }
 
-  const gateway = $gateway.get()
+  const profile = sessionId ? $sessionStates.get()[sessionId]?.profile : undefined
+  const gateway = (profile ? getGatewayForProfile(profile) : null) ?? $gateway.get()
 
   if (!gateway) {
     return

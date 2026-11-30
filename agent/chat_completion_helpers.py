@@ -1386,13 +1386,22 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
         _ephemeral_out = getattr(agent, "_ephemeral_max_output_tokens", None)
         if _ephemeral_out is not None:
             agent._ephemeral_max_output_tokens = None
+        _ephemeral_reasoning = getattr(agent, "_ephemeral_reasoning_config", None)
+        if _ephemeral_reasoning is not None:
+            agent._ephemeral_reasoning_config = None
+        _ephemeral_tool_choice = getattr(agent, "_ephemeral_tool_choice", None)
+        if _ephemeral_tool_choice is not None:
+            agent._ephemeral_tool_choice = None
+        _effective_reasoning = (
+            _ephemeral_reasoning if _ephemeral_reasoning is not None else agent.reasoning_config
+        )
 
         # Strip image parts for non-vision models that have provider profiles
         # (e.g. DeepSeek, Kimi). The legacy path below already does this, but
         # registered providers with profiles were bypassing the strip.
         api_messages = agent._prepare_messages_for_non_vision_model(api_messages)
 
-        return _ct.build_kwargs(
+        built = _ct.build_kwargs(
             model=agent.model,
             messages=api_messages,
             tools=tools_for_api,
@@ -1401,7 +1410,7 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
             max_tokens=agent.max_tokens,
             ephemeral_max_output_tokens=_ephemeral_out,
             max_tokens_param_fn=agent._max_tokens_param,
-            reasoning_config=agent.reasoning_config,
+            reasoning_config=_effective_reasoning,
             request_overrides=agent.request_overrides,
             session_id=getattr(agent, "session_id", None),
             provider_profile=_profile,
@@ -1413,6 +1422,9 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
             supports_reasoning=agent._supports_reasoning_extra_body(),
             qwen_session_metadata=_qwen_meta,
         )
+        if _ephemeral_tool_choice is not None and built.get("tools"):
+            built["tool_choice"] = _ephemeral_tool_choice
+        return built
 
     # ── Legacy flag path ────────────────────────────────────────────
     # Reached only when get_provider_profile() returns None — i.e. a
@@ -1420,11 +1432,20 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
     _ephemeral_out = getattr(agent, "_ephemeral_max_output_tokens", None)
     if _ephemeral_out is not None:
         agent._ephemeral_max_output_tokens = None
+    _ephemeral_reasoning = getattr(agent, "_ephemeral_reasoning_config", None)
+    if _ephemeral_reasoning is not None:
+        agent._ephemeral_reasoning_config = None
+    _ephemeral_tool_choice = getattr(agent, "_ephemeral_tool_choice", None)
+    if _ephemeral_tool_choice is not None:
+        agent._ephemeral_tool_choice = None
+    _effective_reasoning = (
+        _ephemeral_reasoning if _ephemeral_reasoning is not None else agent.reasoning_config
+    )
 
     # Strip image parts for non-vision models (no-op when vision-capable).
     _msgs_for_chat = agent._prepare_messages_for_non_vision_model(api_messages)
 
-    return _ct.build_kwargs(
+    built = _ct.build_kwargs(
         model=agent.model,
         messages=_msgs_for_chat,
         tools=tools_for_api,
@@ -1433,7 +1454,7 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
         max_tokens=agent.max_tokens,
         ephemeral_max_output_tokens=_ephemeral_out,
         max_tokens_param_fn=agent._max_tokens_param,
-        reasoning_config=agent.reasoning_config,
+        reasoning_config=_effective_reasoning,
         request_overrides=agent.request_overrides,
         session_id=getattr(agent, "session_id", None),
         model_lower=(agent.model or "").lower(),
@@ -1460,7 +1481,119 @@ def build_api_kwargs(agent, api_messages: list, tools_for_api: list | None = Non
         anthropic_max_output=_ant_max,
         provider_name=agent.provider,
     )
+    if _ephemeral_tool_choice is not None and built.get("tools"):
+        built["tool_choice"] = _ephemeral_tool_choice
+    return built
 
+
+
+def _accumulate_reasoning_details(acc: list, raw_details: Any) -> None:
+    """Merge OpenRouter-style ``delta.reasoning_details`` blocks into *acc*.
+
+    - ``reasoning.text`` / ``reasoning.summary`` blocks merge into the matching
+      entry by ``(type, id, index, format)`` (or adjacent entry when both ``id``
+      and ``index`` are ``None``), concatenating ``text`` / ``summary`` strings
+      and preserving trailing ``signature`` / metadata fields.
+    - ``reasoning.encrypted`` blocks are preserved intact without duplicating
+      identical re-sent blocks; matching ``(type, id, index)`` entries merge
+      missing fields or deduplicate identical ``data``.
+    """
+    if not raw_details:
+        return
+    items = raw_details if isinstance(raw_details, (list, tuple)) else [raw_details]
+    for raw_item in items:
+        if isinstance(raw_item, dict):
+            block = dict(raw_item)
+        elif hasattr(raw_item, "model_dump"):
+            dumped = raw_item.model_dump()
+            if not isinstance(dumped, dict):
+                continue
+            block = dict(dumped)
+        elif hasattr(raw_item, "__dict__"):
+            block = dict(raw_item.__dict__)
+        else:
+            continue
+
+        btype = block.get("type")
+        bid = block.get("id")
+        bidx = block.get("index")
+        bfmt = block.get("format")
+
+        if btype in ("reasoning.text", "reasoning.summary"):
+            text_key = "text" if btype == "reasoning.text" else "summary"
+            target = None
+            if bid is not None or bidx is not None:
+                for existing in reversed(acc):
+                    if (
+                        existing.get("type") == btype
+                        and existing.get("id") == bid
+                        and existing.get("index") == bidx
+                        and existing.get("format") == bfmt
+                    ):
+                        target = existing
+                        break
+            elif (
+                acc
+                and acc[-1].get("type") == btype
+                and acc[-1].get("id") is None
+                and acc[-1].get("index") is None
+                and acc[-1].get("format") == bfmt
+            ):
+                target = acc[-1]
+
+            if target is not None:
+                delta_text = block.get(text_key)
+                if isinstance(delta_text, str) and delta_text:
+                    prev_text = target.get(text_key)
+                    target[text_key] = (prev_text if isinstance(prev_text, str) else "") + delta_text
+                elif text_key not in target and delta_text is not None:
+                    target[text_key] = delta_text
+                if block.get("signature"):
+                    target["signature"] = block["signature"]
+                for k, v in block.items():
+                    if k in (text_key, "signature"):
+                        continue
+                    if v is not None and target.get(k) is None:
+                        target[k] = v
+            else:
+                acc.append(block)
+        elif btype == "reasoning.encrypted":
+            bdata = block.get("data")
+            # Deduplicate exact re-sends anywhere in acc.
+            if any(
+                existing.get("type") == "reasoning.encrypted"
+                and existing.get("id") == bid
+                and existing.get("index") == bidx
+                and existing.get("format") == bfmt
+                and existing.get("data") == bdata
+                for existing in acc
+            ):
+                continue
+            target = None
+            if bid is not None or bidx is not None:
+                for existing in reversed(acc):
+                    if (
+                        existing.get("type") == "reasoning.encrypted"
+                        and existing.get("id") == bid
+                        and existing.get("index") == bidx
+                    ):
+                        existing_data = existing.get("data")
+                        if existing_data == bdata or not existing_data or not bdata:
+                            target = existing
+                            break
+            if target is not None:
+                if bdata and not target.get("data"):
+                    target["data"] = bdata
+                for k, v in block.items():
+                    if k == "data":
+                        continue
+                    if v is not None and target.get(k) is None:
+                        target[k] = v
+            else:
+                acc.append(block)
+        else:
+            if not (acc and acc[-1] == block):
+                acc.append(block)
 
 
 def build_assistant_message(agent, assistant_message, finish_reason: str) -> dict:
@@ -1610,20 +1743,24 @@ def build_assistant_message(agent, assistant_message, finish_reason: str) -> dic
     if "reasoning_content" not in msg and reasoning_text:
         msg["reasoning_content"] = reasoning_text
 
-    if hasattr(assistant_message, 'reasoning_details') and assistant_message.reasoning_details:
+    raw_details = getattr(assistant_message, "reasoning_details", None)
+    if raw_details is None and hasattr(assistant_message, "model_extra"):
+        _msg_extra = getattr(assistant_message, "model_extra", None)
+        if isinstance(_msg_extra, dict):
+            raw_details = _msg_extra.get("reasoning_details")
+    if raw_details:
         # Pass reasoning_details back unmodified so providers (OpenRouter,
         # Anthropic, OpenAI) can maintain reasoning continuity across turns.
         # Each provider may include opaque fields (signature, encrypted_content)
         # that must be preserved exactly.
-        raw_details = assistant_message.reasoning_details
         preserved = []
         for d in raw_details:
             if isinstance(d, dict):
                 preserved.append(d)
-            elif hasattr(d, "__dict__"):
-                preserved.append(d.__dict__)
             elif hasattr(d, "model_dump"):
                 preserved.append(d.model_dump())
+            elif hasattr(d, "__dict__"):
+                preserved.append(d.__dict__)
         if preserved:
             msg["reasoning_details"] = preserved
 
@@ -3174,6 +3311,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         model_name = None
         role = "assistant"
         reasoning_parts: list = []
+        reasoning_details_acc: list = []
         refusal_parts: list = []
         from agent.vertex_thinking import VertexThoughtSplitter, google_thought, is_vertex_route
         from agent.gemini_native_adapter import is_native_gemini_base_url
@@ -3255,17 +3393,20 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
         def _relay_final_response() -> dict[str, Any]:
             tool_calls = [tool_calls_acc[index] for index in sorted(tool_calls_acc)]
+            relay_message: dict[str, Any] = {
+                "role": role,
+                "content": "".join(content_parts) or None,
+                "reasoning_content": "".join(reasoning_parts) or None,
+                "refusal": "".join(refusal_parts) or None,
+                "tool_calls": tool_calls or None,
+            }
+            if reasoning_details_acc:
+                relay_message["reasoning_details"] = list(reasoning_details_acc)
             return {
                 "model": model_name,
                 "choices": [
                     {
-                        "message": {
-                            "role": role,
-                            "content": "".join(content_parts) or None,
-                            "reasoning_content": "".join(reasoning_parts) or None,
-                            "refusal": "".join(refusal_parts) or None,
-                            "tool_calls": tool_calls or None,
-                        },
+                        "message": relay_message,
                         "finish_reason": finish_reason or "stop",
                     }
                 ],
@@ -3400,6 +3541,18 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 _fire_first_delta()
                 agent._fire_reasoning_delta(reasoning_text)
 
+            # Accumulate OpenRouter-style structured reasoning_details (e.g.
+            # Gemini thought_signature / encrypted reasoning blocks) so they
+            # survive streaming aggregation and replay on subsequent turns.
+            if delta is not None:
+                raw_rd = getattr(delta, "reasoning_details", None)
+                if raw_rd is None and hasattr(delta, "model_extra"):
+                    _delta_extra = getattr(delta, "model_extra", None)
+                    if isinstance(_delta_extra, dict):
+                        raw_rd = _delta_extra.get("reasoning_details")
+                if raw_rd:
+                    _accumulate_reasoning_details(reasoning_details_acc, raw_rd)
+
             # Accumulate refusal / policy-block explanation if delivered in stream delta.
             refusal_text = getattr(delta, "refusal", None) if delta is not None else None
             if isinstance(refusal_text, str) and refusal_text:
@@ -3506,11 +3659,21 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
             if chunk.choices[0].finish_reason:
                 finish_reason = chunk.choices[0].finish_reason
-            _chunk_pfr = getattr(chunk.choices[0], "provider_finish_reason", None)
+            _chunk_choice = chunk.choices[0]
+            _chunk_pfr = getattr(_chunk_choice, "provider_finish_reason", None)
+            if not _chunk_pfr:
+                _chunk_pfr = getattr(_chunk_choice, "native_finish_reason", None)
+            if not _chunk_pfr:
+                _choice_extra = getattr(_chunk_choice, "model_extra", None)
+                if isinstance(_choice_extra, dict):
+                    _chunk_pfr = (
+                        _choice_extra.get("provider_finish_reason")
+                        or _choice_extra.get("native_finish_reason")
+                    )
             if _chunk_pfr:
-                provider_finish_reason = _chunk_pfr
+                provider_finish_reason = str(_chunk_pfr).strip()
                 provider_finish_message = str(
-                    getattr(chunk.choices[0], "provider_finish_message", "") or ""
+                    getattr(_chunk_choice, "provider_finish_message", "") or ""
                 )
 
             # Usage in the final chunk (never let an all-zero trailing chunk
@@ -3623,6 +3786,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             finish_reason is None
             and not content_parts
             and not reasoning_parts
+            and not reasoning_details_acc
             and not tool_calls_acc
         ):
             raise EmptyStreamError(
@@ -3677,7 +3841,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         # empty-response loops on reasoning-only drops) (#32086).
         _text_only_dropped_no_finish = (
             finish_reason is None
-            and (content_parts or reasoning_parts)
+            and (content_parts or reasoning_parts or reasoning_details_acc)
             and not tool_calls_acc
         )
         if _text_only_dropped_no_finish:
@@ -3705,6 +3869,8 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             reasoning_content=full_reasoning,
             refusal=full_refusal,
         )
+        if reasoning_details_acc:
+            mock_message.reasoning_details = reasoning_details_acc
         mock_choice = SimpleNamespace(
             index=0,
             message=mock_message,

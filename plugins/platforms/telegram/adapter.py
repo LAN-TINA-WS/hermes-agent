@@ -937,7 +937,7 @@ class TelegramAdapter(BasePlatformAdapter):
         if not normalized_user_id:
             return False
 
-        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        runner = self._resolve_gateway_runner()
         auth_fn = getattr(runner, "_is_user_authorized", None)
         if callable(auth_fn):
             try:
@@ -956,6 +956,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     user_id=normalized_user_id,
                     user_name=str(user_name).strip() if user_name else None,
                     thread_id=str(thread_id) if thread_id is not None else None,
+                    profile=getattr(self, "_profile_name", None),
                 )
                 return bool(auth_fn(source))
             except Exception:
@@ -964,6 +965,14 @@ class TelegramAdapter(BasePlatformAdapter):
                     normalized_user_id,
                     exc_info=True,
                 )
+
+        auth_cb_res = self._is_sender_authorized(
+            normalized_user_id,
+            chat_type=str(chat_type or "dm").strip().lower() or "dm",
+            chat_id=str(chat_id or normalized_user_id),
+        )
+        if auth_cb_res is not None:
+            return bool(auth_cb_res)
 
         allowed_csv = _scoped_gate_env("TELEGRAM_ALLOWED_USERS").strip()
         if not allowed_csv:
@@ -1060,14 +1069,15 @@ class TelegramAdapter(BasePlatformAdapter):
         if source.chat_type != "dm":
             return False
 
-        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        runner = self._resolve_gateway_runner()
         behavior_fn = getattr(runner, "_get_unauthorized_dm_behavior", None)
         if callable(behavior_fn):
             try:
                 return (
                     behavior_fn(
                         Platform.TELEGRAM,
-                        profile=getattr(source, "profile", None),
+                        profile=getattr(source, "profile", None)
+                        or getattr(self, "_profile_name", None),
                     )
                     == "pair"
                 )
@@ -1137,7 +1147,7 @@ class TelegramAdapter(BasePlatformAdapter):
                     pass
 
         if authorized is None:
-            runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+            runner = self._resolve_gateway_runner()
             auth_fn = getattr(runner, "_is_user_authorized", None)
             if callable(auth_fn):
                 # Only make an early decision via the runner when an allowlist
@@ -1146,6 +1156,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 if not self._telegram_auth_env_configured():
                     return True
                 try:
+                    if not getattr(source, "profile", None) and getattr(self, "_profile_name", None):
+                        source.profile = self._profile_name
                     authorized = bool(auth_fn(source))
                 except Exception:
                     logger.debug(

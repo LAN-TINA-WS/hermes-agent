@@ -1,3 +1,5 @@
+import { translateNow } from '@/i18n'
+
 import { notifyError } from './notifications'
 
 // Window flag set by the Electron main process when it opens a standalone
@@ -71,7 +73,7 @@ async function runWindowOpen(call: () => Promise<WindowOpenResult>, failMessage:
     const result = await call()
 
     if (!result?.ok) {
-      notifyError(new Error(result?.error || 'unknown error'), failMessage)
+      notifyError(new Error(result?.error || translateNow('storeNotices.windows.unknownError')), failMessage)
     }
   } catch (err) {
     notifyError(err, failMessage)
@@ -88,7 +90,7 @@ export async function openSessionInNewWindow(sessionId: string, opts?: { watch?:
 
   await runWindowOpen(
     () => window.hermesDesktop.openSessionWindow(sessionId, opts),
-    'Could not open chat in a new window'
+    translateNow('storeNotices.windows.openChatWindowFailed')
   )
 }
 
@@ -99,5 +101,8 @@ export async function openNewWindow(): Promise<void> {
     return
   }
 
-  await runWindowOpen(() => window.hermesDesktop.openWindow(), 'Could not open a new window')
+  await runWindowOpen(
+    () => window.hermesDesktop.openWindow(),
+    translateNow('storeNotices.windows.openNewWindowFailed')
+  )
 }

@@ -223,6 +223,10 @@ export function PetGenerateContent() {
                 className="pr-9"
                 onChange={event => $petGenInput.set(event.target.value)}
                 onKeyDown={event => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                    return
+                  }
+
                   if (event.key === 'Enter') {
                     event.preventDefault()
                     generate()
@@ -255,7 +259,7 @@ export function PetGenerateContent() {
                   type="button"
                 >
                   <ImageIcon className="size-3" />
-                  Add a reference
+                  {t.pet.addReference}
                 </button>
               )}
             </div>

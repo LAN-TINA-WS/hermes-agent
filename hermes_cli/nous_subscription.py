@@ -190,7 +190,7 @@ def _has_agent_browser() -> bool:
     return False
 
 
-def _local_browser_runnable() -> bool:
+def _local_browser_runnable(*, has_browser: Optional[bool] = None) -> bool:
     """Return True when the *local* browser backend would actually start.
 
     The ``agent-browser`` CLI being present is necessary but not sufficient for
@@ -204,7 +204,9 @@ def _local_browser_runnable() -> bool:
     actually run it. Cloud providers (Browserbase, Browser Use, Firecrawl) host
     their own Chromium and therefore gate on :func:`_has_agent_browser` alone.
     """
-    if not _has_agent_browser():
+    if has_browser is None:
+        has_browser = _has_agent_browser()
+    if not has_browser:
         return False
     try:
         from tools.browser_tool import _chromium_installed, _using_lightpanda_engine
@@ -590,7 +592,7 @@ def get_nous_subscription_features(
     stt_active = stt_available
 
     browser_local_available = _has_agent_browser()
-    browser_local_runnable = _local_browser_runnable()
+    browser_local_runnable = _local_browser_runnable(has_browser=browser_local_available)
     (
         browser_current_provider,
         browser_available,

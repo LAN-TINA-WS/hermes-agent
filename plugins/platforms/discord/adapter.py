@@ -4583,7 +4583,8 @@ class DiscordAdapter(BasePlatformAdapter):
         try:
             from gateway.pairing import PairingStore
 
-            return bool(PairingStore().is_approved("discord", user_id))
+            profile = getattr(self, "_profile_name", None)
+            return bool(PairingStore(profile=profile).is_approved("discord", user_id))
         except Exception:
             return False
 
@@ -4620,6 +4621,15 @@ class DiscordAdapter(BasePlatformAdapter):
             channel_ids: Resolved text-channel ids for guild traffic when an
                 upstream gate has already scoped the message to a channel.
         """
+        # Pick up cross-process pairing revocations / .env allowlist edits
+        # immediately so revoked users don't linger in _allowed_user_ids.
+        try:
+            from gateway.pairing import sync_live_adapter_allowlist_from_disk
+
+            sync_live_adapter_allowlist_from_disk(self)
+        except Exception:
+            pass
+
         # ``getattr`` fallbacks here guard against test fixtures that build
         # an adapter via ``object.__new__(DiscordAdapter)`` and skip __init__
         # (see AGENTS.md pitfall #17 — same pattern as gateway.run).

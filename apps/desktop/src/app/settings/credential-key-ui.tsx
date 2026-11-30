@@ -2,7 +2,9 @@ import { type ChangeEvent, type KeyboardEvent } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Tip } from '@/components/ui/tooltip'
 import { translateNow, useI18n } from '@/i18n'
+import { localizeToolsetEnvPrompt } from '@/i18n/catalogs'
 import { ChevronDown, ExternalLink, Loader2, Save, Trash2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import type { EnvVarInfo } from '@/types/hermes'
@@ -27,11 +29,14 @@ const CRED_BARE = 'border-0! bg-transparent! shadow-none! h-auto! p-0! @2xl:h-8!
 export const isKeyVar = (key: string, info: EnvVarInfo) => info.is_password || /(?:_API_KEY|_TOKEN|_KEY)$/.test(key)
 
 export const friendlyFieldLabel = (key: string, info: EnvVarInfo) =>
-  info.description?.trim() ||
-  key
-    .replace(/_/g, ' ')
-    .toLowerCase()
-    .replace(/\b\w/g, c => c.toUpperCase())
+  localizeToolsetEnvPrompt(
+    key,
+    info.description?.trim() ||
+      key
+        .replace(/_/g, ' ')
+        .toLowerCase()
+        .replace(/\b\w/g, c => c.toUpperCase())
+  )
 
 export const credentialPlaceholder = (key: string, info: EnvVarInfo, label: string): string =>
   isKeyVar(key, info)
@@ -115,18 +120,19 @@ export function KeyField({
       {editing && (info.is_set || dirty) && (
         <div className="flex items-center gap-1">
           {info.is_set && (
-            <Button
-              aria-label={t.settings.credentials.remove}
-              className="text-muted-foreground hover:text-destructive"
-              disabled={busy}
-              onClick={() => void onClear(varKey)}
-              size="icon-xs"
-              title={t.settings.credentials.remove}
-              type="button"
-              variant="ghost"
-            >
-              <Trash2 />
-            </Button>
+            <Tip label={t.settings.credentials.remove}>
+              <Button
+                aria-label={t.settings.credentials.remove}
+                className="text-muted-foreground hover:text-destructive"
+                disabled={busy}
+                onClick={() => void onClear(varKey)}
+                size="icon-xs"
+                type="button"
+                variant="ghost"
+              >
+                <Trash2 />
+              </Button>
+            </Tip>
           )}
           {dirty && (
             <Button className="h-8" disabled={busy} onClick={() => void onSave(varKey)} size="sm">

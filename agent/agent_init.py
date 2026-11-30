@@ -841,6 +841,7 @@ def init_agent(
     agent._interrupt_thread_signal_pending = False
     agent._client_lock = threading.RLock()
     agent._model_request_active = threading.Event()
+    agent._retry_backoff_active = threading.Event()
     agent._supports_active_turn_redirect = True
 
     # /steer mechanism — inject a user note into the next tool result

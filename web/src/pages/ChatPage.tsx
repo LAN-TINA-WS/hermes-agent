@@ -979,7 +979,20 @@ export default function ChatPage({ isActive = true }: { isActive?: boolean }) {
       // selected profile, so the conversation runs with that profile's model,
       // skills, memory, and sessions (see web_server._resolve_chat_argv).
       if (scopedProfile) params.profile = scopedProfile;
-      const url = await api.buildWsUrl("/api/pty", params);
+      let url: string;
+      try {
+        url = await api.buildWsUrl("/api/pty", params);
+      } catch {
+        connectInFlightRef.current = false;
+        if (!unmounting) {
+          scheduleReconnect(1006);
+        }
+        return;
+      }
+      if (unmounting) {
+        connectInFlightRef.current = false;
+        return;
+      }
       const ws = new WebSocket(url);
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;

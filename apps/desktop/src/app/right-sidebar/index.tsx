@@ -8,6 +8,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import { useDelayedTrue } from '@/hooks/use-delayed-true'
 import { useI18n } from '@/i18n'
+import { normalizeDisplayPath } from '@/lib/display-path'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { cn } from '@/lib/utils'
 import { $panesFlipped } from '@/store/layout'
@@ -76,10 +77,8 @@ export function RightSidebarPane({ onActivateFile, onActivateFolder }: RightSide
     <aside
       aria-label={r.aria}
       className={cn(
-        'before:pointer-events-none relative flex h-full w-full min-w-0 flex-col overflow-hidden border-(--ui-stroke-secondary) bg-(--ui-sidebar-surface-background) pt-(--titlebar-height) text-(--ui-text-tertiary)',
-        panesFlipped
-          ? 'border-r shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]'
-          : 'border-l shadow-[inset_0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]'
+        'before:pointer-events-none relative flex h-full w-full min-w-0 flex-col overflow-hidden border-(--ui-stroke-tertiary)/45 bg-(--ui-sidebar-surface-background) pt-(--titlebar-height) text-(--ui-text-tertiary)',
+        panesFlipped ? 'border-r' : 'border-l'
       )}
     >
       <FilesystemTab
@@ -117,7 +116,7 @@ interface FilesystemTabProps extends FileTreeBodyProps {
 const HEADER_ACTION_CLASS =
   'text-sidebar-foreground/70 hover:bg-sidebar-accent! hover:text-sidebar-accent-foreground! focus-visible:ring-sidebar-ring'
 
-const HEADER_ACTION_LABEL_REVEAL = `${HEADER_ACTION_CLASS} pointer-events-none opacity-0 transition-opacity focus-visible:pointer-events-auto focus-visible:opacity-100 group-focus-within/project-header:pointer-events-auto group-focus-within/project-header:opacity-100 group-hover/project-header:pointer-events-auto group-hover/project-header:opacity-100`
+const HEADER_ACTION_LABEL_REVEAL = `${HEADER_ACTION_CLASS} opacity-60 transition-opacity hover:opacity-100 focus-visible:opacity-100 group-hover/project-header:opacity-100`
 
 function FilesystemTab({
   canCollapse,
@@ -150,7 +149,9 @@ function FilesystemTab({
     <div className="flex min-h-0 flex-1 flex-col">
       <RightSidebarSectionHeader>
         <div className="flex min-w-0 flex-1">
-          <SidebarPanelLabel>{cwdName}</SidebarPanelLabel>
+          <Tip label={normalizeDisplayPath(cwd)}>
+            <SidebarPanelLabel>{cwdName}</SidebarPanelLabel>
+          </Tip>
         </div>
         <Tip label={r.refreshTree}>
           <Button
@@ -164,18 +165,19 @@ function FilesystemTab({
             <Codicon name="refresh" size="0.8125rem" spinning={loading} />
           </Button>
         </Tip>
-        <Tip label={r.collapseAll}>
-          <Button
-            aria-label={r.collapseAll}
-            className={cn(HEADER_ACTION_CLASS, !canCollapse && 'pointer-events-none opacity-0')}
-            disabled={!canCollapse}
-            onClick={onCollapseAll}
-            size="icon-xs"
-            variant="ghost"
-          >
-            <Codicon name="collapse-all" size="0.8125rem" />
-          </Button>
-        </Tip>
+        {canCollapse && (
+          <Tip label={r.collapseAll}>
+            <Button
+              aria-label={r.collapseAll}
+              className={HEADER_ACTION_CLASS}
+              onClick={onCollapseAll}
+              size="icon-xs"
+              variant="ghost"
+            >
+              <Codicon name="collapse-all" size="0.8125rem" />
+            </Button>
+          </Tip>
+        )}
       </RightSidebarSectionHeader>
       <FileTreeBody
         collapseNonce={collapseNonce}
@@ -197,7 +199,13 @@ function FilesystemTab({
 
 export function RightSidebarSectionHeader({ children, className, ...props }: ComponentProps<'div'>) {
   return (
-    <div className={cn('group/project-header flex h-7 shrink-0 items-center px-2.5', className)} {...props}>
+    <div
+      className={cn(
+        'group/project-header flex h-8 shrink-0 items-center border-b border-(--ui-stroke-tertiary)/60 px-2.5',
+        className
+      )}
+      {...props}
+    >
       {children}
     </div>
   )

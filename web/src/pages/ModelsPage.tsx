@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
+import { Link } from "react-router";
 import {
   Brain,
   ChevronDown,
@@ -65,6 +66,13 @@ const AUX_TASKS: readonly { key: string; label: string; hint: string }[] = [
 ] as const;
 
 function formatTokens(n: number): string {
+  if (n >= 999_950_000) {
+    const billions = n / 1_000_000_000;
+    const formatted = (billions < 10 ? billions.toFixed(2) : billions.toFixed(1))
+      .replace(/\.0+$/, "")
+      .replace(/(\.\d*[1-9])0+$/, "$1");
+    return `${formatted}B`;
+  }
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
@@ -95,14 +103,21 @@ function TokenBar({
   input,
   output,
   cacheRead,
+  cacheWrite = 0,
   reasoning,
 }: {
   input: number;
   output: number;
   cacheRead: number;
+  cacheWrite?: number;
   reasoning: number;
 }) {
-  const total = input + output + cacheRead + reasoning;
+  // output_tokens already includes reasoning_tokens; avoid double-counting
+  // reasoning on top of output in the stacked bar denominator and segments.
+  const clampedReasoning = Math.max(0, reasoning);
+  const clampedCacheWrite = Math.max(0, cacheWrite);
+  const nonReasoningOutput = Math.max(0, output - clampedReasoning);
+  const total = input + cacheRead + clampedCacheWrite + Math.max(output, clampedReasoning);
   if (total === 0) return null;
 
   // Segments carry a CSS color value (hex or `var(--token)`) rather than
@@ -113,9 +128,10 @@ function TokenBar({
   // separate hex literals.
   const segments: Array<{ color: string; label: string; value: number }> = [
     { value: cacheRead, color: "#60a5fa", label: "Cache Read" }, // tailwind blue-400
-    { value: reasoning, color: "#c084fc", label: "Reasoning" }, // tailwind purple-400
+    { value: clampedCacheWrite, color: "#38bdf8", label: "Cache Write" }, // tailwind sky-400
+    { value: clampedReasoning, color: "#c084fc", label: "Reasoning" }, // tailwind purple-400
     { value: input, color: "var(--series-input-token)", label: "Input" },
-    { value: output, color: "var(--series-output-token)", label: "Output" },
+    { value: nonReasoningOutput, color: "var(--series-output-token)", label: "Output" },
   ].filter((s) => s.value > 0);
 
   return (
@@ -383,7 +399,10 @@ function ModelCard({
 }) {
   const { t } = useI18n();
   const provider = entry.provider || modelVendor(entry.model);
-  const totalTokens = entry.input_tokens + entry.output_tokens;
+  const cacheWrite = entry.cache_write_tokens ?? 0;
+  const promptTokens =
+    entry.prompt_tokens ?? entry.input_tokens + (entry.cache_read_tokens ?? 0) + cacheWrite;
+  const totalTokens = entry.total_tokens ?? promptTokens + entry.output_tokens;
   const caps = entry.capabilities;
 
   const isMain =
@@ -479,6 +498,7 @@ function ModelCard({
               input={entry.input_tokens}
               output={entry.output_tokens}
               cacheRead={entry.cache_read_tokens}
+              cacheWrite={cacheWrite}
               reasoning={entry.reasoning_tokens}
             />
 
@@ -524,7 +544,7 @@ function ModelCard({
               </span>
             )}
           </div>
-          {entry.last_used_at > 0 && (
+          {entry.last_used_at != null && entry.last_used_at > 0 && (
             <span>{timeAgo(entry.last_used_at)}</span>
           )}
         </div>
@@ -1250,7 +1270,17 @@ export default function ModelsPage() {
           onSaved={onAssigned}
         />
 
-        {data && (
+        {data && (() => {
+          const totalCache =
+            (data.totals.total_cache_read ?? 0) +
+            (data.totals.total_cache_write ?? 0);
+          const totalPrompt =
+            data.totals.total_prompt ??
+            (data.totals.total_input ?? 0) + totalCache;
+          const totalOutput = data.totals.total_output ?? 0;
+          const totalTokens =
+            data.totals.total_tokens ?? totalPrompt + totalOutput;
+          return (
           <Card className="min-w-0 max-w-full overflow-hidden">
             <CardContent className="min-w-0 py-6">
               <div className="min-w-0 max-w-full [&_div.grid]:grid-cols-[auto_minmax(0,1fr)_auto]">
@@ -1265,17 +1295,15 @@ export default function ModelsPage() {
                         },
                         {
                           label: t.analytics.totalTokens,
-                          value: formatTokens(
-                            data.totals.total_input + data.totals.total_output,
-                          ),
+                          value: formatTokens(totalTokens),
                         },
                         {
                           label: t.analytics.input,
-                          value: formatTokens(data.totals.total_input),
+                          value: formatTokens(totalPrompt),
                         },
                         {
                           label: t.analytics.output,
-                          value: formatTokens(data.totals.total_output),
+                          value: formatTokens(totalOutput),
                         },
                         {
                           label: t.models.estimatedCost,
@@ -1306,13 +1334,14 @@ export default function ModelsPage() {
                   …) and provider retries, so they diverge from your provider
                   bill. Enable{" "}
                   <span className="font-mono">dashboard.show_token_analytics</span>{" "}
-                  in <a href="/config" className="underline">Config</a> to
+                  in <Link to="/config" className="underline">Config</Link> to
                   show the local debug estimate anyway.
                 </p>
               )}
             </CardContent>
           </Card>
-        )}
+          );
+        })()}
       </div>
 
       {loading && !data && (

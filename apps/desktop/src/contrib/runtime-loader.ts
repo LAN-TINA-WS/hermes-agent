@@ -191,6 +191,7 @@ export async function loadRuntimePlugin(
 // ---------------------------------------------------------------------------
 
 const DISK_POLL_MS = 5_000
+const MISSING_DIR_POLL_MS = 60_000
 
 interface DiskPlugin {
   file: string
@@ -234,13 +235,13 @@ async function loadDiskPlugin(name: string, file: string): Promise<void> {
   }
 }
 
-async function scanDiskPlugins(): Promise<void> {
+async function scanDiskPlugins(): Promise<boolean> {
   const desktop = window.hermesDesktop
 
-  // Re-entrancy guard: the 5s poll must not overlap a slow in-flight scan
+  // Re-entrancy guard: the poll must not overlap a slow in-flight scan
   // (reads/loads can exceed the interval).
   if (!desktop || scanning) {
-    return
+    return false
   }
 
   scanning = true
@@ -252,10 +253,15 @@ async function scanDiskPlugins(): Promise<void> {
     const root = await desktop.desktopPluginsRoot?.()
 
     if (!root) {
-      return
+      return false
     }
 
-    const { entries } = await desktop.readDir(root)
+    const { entries, error } = await desktop.readDir(root)
+
+    if (error) {
+      return false
+    }
+
     const seen = new Set<string>()
 
     for (const dir of entries.filter(e => e.isDirectory)) {
@@ -304,8 +310,11 @@ async function scanDiskPlugins(): Promise<void> {
 
       disk.delete(name)
     }
+
+    return true
   } catch {
     // No desktop-plugins dir (or no gateway yet) — nothing to reconcile.
+    return false
   } finally {
     scanning = false
   }
@@ -368,28 +377,44 @@ export function watchRuntimePlugins(): void {
     }
   }
 
-  void scanDiskPlugins()
-  void startDirWatch().then(watched => {
+  void scanDiskPlugins().then(async dirExists => {
+    const watched = await startDirWatch()
+
     if (watched) {
       return
     }
 
-    const timer = window.setInterval(() => {
-      if (document.visibilityState !== 'visible') {
-        return
-      }
+    let exists = dirExists
 
-      void scanDiskPlugins()
+    // Back off to 60s when desktop-plugins does not exist yet so fresh
+    // installs aren't polling ENOENT every 5s; keep 5s if the dir exists on
+    // older shells lacking watchDirectory.
+    const schedulePoll = () => {
+      window.setTimeout(() => {
+        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+          schedulePoll()
 
-      // The dir may have been created since — upgrade to the watch and retire
-      // this poll once it lands.
-      if (dirWatchId === null) {
-        void startDirWatch().then(upgraded => {
-          if (upgraded) {
-            window.clearInterval(timer)
+          return
+        }
+
+        void scanDiskPlugins().then(async nextExists => {
+          exists = nextExists
+
+          // The dir may have been created since — upgrade to the watch and
+          // retire this poll once it lands.
+          if (dirWatchId === null && nextExists) {
+            const upgraded = await startDirWatch()
+
+            if (upgraded) {
+              return
+            }
           }
+
+          schedulePoll()
         })
-      }
-    }, DISK_POLL_MS)
+      }, exists ? DISK_POLL_MS : MISSING_DIR_POLL_MS)
+    }
+
+    schedulePoll()
   })
 }

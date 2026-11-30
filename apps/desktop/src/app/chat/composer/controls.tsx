@@ -12,6 +12,7 @@ import {
   iconSize,
   Layers3,
   Loader2,
+  Mic,
   Square,
   SteeringWheel,
   Volume2,
@@ -90,8 +91,10 @@ export function ComposerControls({
   const busyLabel = busyAction === 'queue' ? c.queueMessage : busyAction === 'steer' ? c.steer : c.stop
 
   return (
-    <div className="ml-auto flex shrink-0 items-center gap-(--composer-control-gap)">
-      <ModelPill compact={compactModelPill} disabled={disabled} model={state.model} />
+    <div className="flex min-w-0 flex-1 items-center justify-end gap-(--composer-control-gap)">
+      <div className={cn('min-w-0', !compactModelPill && 'mr-auto')}>
+        <ModelPill compact={compactModelPill} disabled={disabled} model={state.model} />
+      </div>
       <DictationButton disabled={disabled} onToggle={onDictate} state={state.voice} status={voiceStatus} />
       <AutoSpeakButton active={autoSpeak} disabled={disabled} onToggle={onToggleAutoSpeak} />
       <WakeWordButton disabled={disabled} />
@@ -334,7 +337,19 @@ function WakeWordButton({ disabled, pausedForVoice = false }: { disabled: boolea
       ? c.wakeWordListening(phrase)
       : c.wakeWordOff(phrase)
 
-  const tooltip = !pausedForVoice && wake.notice ? `${label} — ${wake.notice}` : label
+  const localizedNoticeByCode: Record<string, string> = {
+    arming: c.wakeWordArming,
+    client_mic_failed: c.wakeWordClientMicFailed,
+    disabled: c.wakeWordReasonDisabled,
+    disabled_for_surface: c.wakeWordReasonDisabledForSurface,
+    not_owner: c.wakeWordReasonOwned,
+    owned: c.wakeWordReasonOwned,
+    unavailable: c.wakeWordReasonUnavailable
+  }
+
+  const localizedNotice = (wake.noticeCode ? localizedNoticeByCode[wake.noticeCode] : undefined) ?? wake.notice
+
+  const tooltip = !pausedForVoice && localizedNotice ? `${label} — ${localizedNotice}` : label
 
   return (
     <Tip label={tooltip}>
@@ -406,7 +421,7 @@ function DictationButton({
         ) : status === 'transcribing' ? (
           <Loader2 className={cn('animate-spin', iconSize.sm)} />
         ) : (
-          <Codicon name="mic" size="0.875rem" />
+          <Mic className={iconSize.sm} />
         )}
       </Button>
     </Tip>

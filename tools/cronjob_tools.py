@@ -606,8 +606,24 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
     Returns {"claimed": bool, "success": bool, "error": str|None}.
     """
     job_id = job["id"]
+    claimed_running = False
     try:
-        from cron.scheduler import run_one_job
+        from cron.scheduler import (
+            release_running_job,
+            run_one_job,
+            try_claim_running_job,
+        )
+
+        # In-process dedup + shutdown-drain visibility: reject if tick() or
+        # fire_due() is already executing this job, and register with
+        # _running_job_ids so gateway shutdown drain waits for manual runs too.
+        if not try_claim_running_job(job_id):
+            return {
+                "claimed": False,
+                "success": False,
+                "error": "Job is already being fired by the scheduler; not run again.",
+            }
+        claimed_running = True
 
         # At-most-once claim: bail without running if a tick/other fire owns it.
         if not claim_job_for_fire(job_id):
@@ -705,6 +721,14 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:
             pass
         return {"claimed": True, "success": False, "error": str(e)}
+    finally:
+        if claimed_running:
+            try:
+                from cron.scheduler import release_running_job
+
+                release_running_job(job_id)
+            except Exception:
+                pass
 
 
 def cronjob(
@@ -1184,6 +1208,7 @@ registry.register(
         enabled_toolsets=args.get("enabled_toolsets"),
         workdir=args.get("workdir"),
         no_agent=args.get("no_agent"),
+        attach_to_session=args.get("attach_to_session"),
         task_id=kw.get("task_id"),
     ),
     check_fn=check_cronjob_requirements,

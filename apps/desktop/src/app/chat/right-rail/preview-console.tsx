@@ -12,7 +12,7 @@ import { notify } from '@/store/notifications'
 
 import type { ConsoleEntry, PreviewConsoleState } from './preview-console-state'
 
-const consoleLevelLabel: Record<number, string> = {
+const consoleLevelLabel: Record<number, 'error' | 'info' | 'log' | 'warn'> = {
   0: 'log',
   1: 'info',
   2: 'warn',
@@ -94,7 +94,7 @@ function ConsoleRow({ copyText, log, onSend, onToggleSelect, selected }: Console
           onClick={onToggleSelect}
           type="button"
         >
-          {consoleLevelLabel[log.level] || 'log'}
+          {t.chatExtras?.consoleLevels?.[consoleLevelLabel[log.level] ?? 'log'] ?? consoleLevelLabel[log.level] ?? 'log'}
         </button>
       </Tip>
       <div className="min-w-0" data-selectable-text="true">

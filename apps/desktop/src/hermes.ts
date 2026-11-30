@@ -5,6 +5,7 @@ import type {
   ActionResponse,
   ActionStatusResponse,
   AnalyticsResponse,
+  ArtifactsResponse,
   AudioSpeakResponse,
   AudioTranscriptionResponse,
   AutomationBlueprint,
@@ -133,7 +134,10 @@ export type {
   AnalyticsResponse,
   AnalyticsSkillEntry,
   AnalyticsSkillsSummary,
+  AnalyticsTaskEntry,
   AnalyticsTotals,
+  ArtifactApiItem,
+  ArtifactsResponse,
   AudioSpeakResponse,
   AudioTranscriptionResponse,
   AutomationBlueprint,
@@ -499,7 +503,7 @@ export function resetSidebarBatchCapability() {
 // This GET has no path params, so a 404 status can only mean route-missing —
 // but transient failures (timeouts, 5xx, connection refused) must NOT match,
 // or one blip would silently degrade the fast path for the whole session.
-function isEndpointMissingError(err: unknown): boolean {
+export function isEndpointMissingError(err: unknown): boolean {
   const message = err instanceof Error ? err.message : String(err)
 
   return (
@@ -593,7 +597,7 @@ export function setSessionArchived(id: string, archived: boolean, profile?: stri
     ...(profile ? { profile } : {}),
     path: `/api/sessions/${encodeURIComponent(id)}`,
     method: 'PATCH',
-    body: { archived }
+    body: { archived, ...(profile ? { profile } : {}) }
   })
 }
 
@@ -606,7 +610,7 @@ export function setSessionPinnedRemote(id: string, pinned: boolean, profile?: st
     ...(profile ? { profile } : {}),
     path: `/api/sessions/${encodeURIComponent(id)}`,
     method: 'PATCH',
-    body: { pinned }
+    body: { pinned, ...(profile ? { profile } : {}) }
   })
 }
 
@@ -643,9 +647,11 @@ export function getSessionMessages(id: string, profile?: string | null): Promise
 }
 
 export function deleteSession(id: string, profile?: string | null): Promise<{ ok: boolean }> {
+  const suffix = profile ? `?profile=${encodeURIComponent(profile)}` : ''
+
   return window.hermesDesktop.api<{ ok: boolean }>({
     ...(profile ? { profile } : {}),
-    path: `/api/sessions/${encodeURIComponent(id)}`,
+    path: `/api/sessions/${encodeURIComponent(id)}${suffix}`,
     method: 'DELETE'
   })
 }
@@ -802,12 +808,14 @@ export function validateProviderCredential(
 
 export function getCustomEndpoints(): Promise<CustomEndpointsResponse> {
   return window.hermesDesktop.api<CustomEndpointsResponse>({
+    ...profileScoped(),
     path: '/api/providers/custom-endpoints'
   })
 }
 
 export function saveCustomEndpoint(endpoint: CustomEndpointUpdate): Promise<CustomEndpointsResponse> {
   return window.hermesDesktop.api<CustomEndpointsResponse>({
+    ...profileScoped(),
     path: '/api/providers/custom-endpoints',
     method: 'POST',
     body: endpoint
@@ -816,6 +824,7 @@ export function saveCustomEndpoint(endpoint: CustomEndpointUpdate): Promise<Cust
 
 export function validateCustomEndpoint(endpoint: CustomEndpointUpdate): Promise<CustomEndpointValidationResponse> {
   return window.hermesDesktop.api<CustomEndpointValidationResponse>({
+    ...profileScoped(),
     path: '/api/providers/custom-endpoints/validate',
     method: 'POST',
     body: endpoint
@@ -824,6 +833,7 @@ export function validateCustomEndpoint(endpoint: CustomEndpointUpdate): Promise<
 
 export function activateCustomEndpoint(id: string): Promise<{ ok: boolean; provider: string; model: string }> {
   return window.hermesDesktop.api<{ ok: boolean; provider: string; model: string }>({
+    ...profileScoped(),
     path: `/api/providers/custom-endpoints/${encodeURIComponent(id)}/activate`,
     method: 'POST'
   })
@@ -831,6 +841,7 @@ export function activateCustomEndpoint(id: string): Promise<{ ok: boolean; provi
 
 export function deleteCustomEndpoint(id: string): Promise<CustomEndpointsResponse> {
   return window.hermesDesktop.api<CustomEndpointsResponse>({
+    ...profileScoped(),
     path: `/api/providers/custom-endpoints/${encodeURIComponent(id)}`,
     method: 'DELETE'
   })
@@ -940,6 +951,19 @@ export interface LearningNodeDetail {
   kind: 'memory' | 'skill'
   label: string
   ok: boolean
+}
+
+export interface SkillContentDetail {
+  content: string
+  name: string
+  path?: string
+}
+
+export function getSkillContent(name: string): Promise<SkillContentDetail> {
+  return window.hermesDesktop.api<SkillContentDetail>({
+    ...profileScoped(),
+    path: `/api/skills/content?name=${encodeURIComponent(name)}`
+  })
 }
 
 export function getLearningNode(id: string): Promise<LearningNodeDetail> {
@@ -1154,6 +1178,7 @@ export function grantComputerUsePermissions(): Promise<ActionResponse> {
 
 export function getMessagingPlatforms(): Promise<MessagingPlatformsResponse> {
   return window.hermesDesktop.api<MessagingPlatformsResponse>({
+    ...profileScoped(),
     path: '/api/messaging/platforms'
   })
 }
@@ -1163,6 +1188,7 @@ export function updateMessagingPlatform(
   body: MessagingPlatformUpdate
 ): Promise<{ ok: boolean; platform: string }> {
   return window.hermesDesktop.api<{ ok: boolean; platform: string }>({
+    ...profileScoped(),
     path: `/api/messaging/platforms/${encodeURIComponent(platformId)}`,
     method: 'PUT',
     body
@@ -1171,6 +1197,7 @@ export function updateMessagingPlatform(
 
 export function testMessagingPlatform(platformId: string): Promise<MessagingPlatformTestResponse> {
   return window.hermesDesktop.api<MessagingPlatformTestResponse>({
+    ...profileScoped(),
     path: `/api/messaging/platforms/${encodeURIComponent(platformId)}/test`,
     method: 'POST'
   })
@@ -1302,10 +1329,12 @@ export async function getCronDeliveryTargets(): Promise<CronDeliveryTarget[]> {
   return targets ?? []
 }
 
-export function createCronJob(body: CronJobCreatePayload): Promise<CronJob> {
+export function createCronJob(body: CronJobCreatePayload, profile?: string): Promise<CronJob> {
+  const suffix = profile ? `?profile=${encodeURIComponent(profile)}` : ''
+
   return window.hermesDesktop.api<CronJob>({
     ...profileScoped(),
-    path: '/api/cron/jobs',
+    path: `/api/cron/jobs${suffix}`,
     method: 'POST',
     body
   })
@@ -1467,6 +1496,33 @@ export function getUsageAnalytics(days = 30): Promise<AnalyticsResponse> {
   return window.hermesDesktop.api<AnalyticsResponse>({
     ...profileScoped(),
     path: `/api/analytics/usage?days=${Math.max(1, Math.floor(days))}`
+  })
+}
+
+export function getArtifacts(
+  params: { kind?: string; limit?: number; profile?: string } = {}
+): Promise<ArtifactsResponse> {
+  const query = new URLSearchParams()
+
+  if (typeof params.limit === 'number') {
+    query.set('limit', String(Math.max(1, Math.floor(params.limit))))
+  }
+
+  if (params.profile) {
+    query.set('profile', params.profile)
+  }
+
+  if (params.kind && params.kind !== 'all') {
+    query.set('kind', params.kind)
+  }
+
+  const suffix = query.toString()
+  const routingProfile = params.profile === 'all' ? undefined : params.profile
+
+  return window.hermesDesktop.api<ArtifactsResponse>({
+    ...profileScoped(routingProfile),
+    path: suffix ? `/api/artifacts?${suffix}` : '/api/artifacts',
+    timeoutMs: SESSION_LIST_REQUEST_TIMEOUT_MS
   })
 }
 
@@ -1794,15 +1850,26 @@ export function runCurator(): Promise<ActionResponse> {
 // ---------------------------------------------------------------------------
 
 export function runDoctor(): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({ path: '/api/ops/doctor', method: 'POST', body: {} })
+  return window.hermesDesktop.api<ActionResponse>({
+    ...profileScoped(),
+    path: '/api/ops/doctor',
+    method: 'POST',
+    body: {}
+  })
 }
 
 export function runSecurityAudit(): Promise<ActionResponse> {
-  return window.hermesDesktop.api<ActionResponse>({ path: '/api/ops/security-audit', method: 'POST', body: {} })
+  return window.hermesDesktop.api<ActionResponse>({
+    ...profileScoped(),
+    path: '/api/ops/security-audit',
+    method: 'POST',
+    body: {}
+  })
 }
 
 export function runBackup(): Promise<ActionResponse & { archive?: string }> {
   return window.hermesDesktop.api<ActionResponse & { archive?: string }>({
+    ...profileScoped(),
     path: '/api/ops/backup',
     method: 'POST',
     body: {}
@@ -1811,6 +1878,7 @@ export function runBackup(): Promise<ActionResponse & { archive?: string }> {
 
 export function runDebugShare(): Promise<DebugShareResponse> {
   return window.hermesDesktop.api<DebugShareResponse>({
+    ...profileScoped(),
     path: '/api/ops/debug-share',
     method: 'POST',
     body: {},

@@ -731,7 +731,25 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
             filtered.append(msg)
 
     # Pass 2: merge consecutive user messages. Preserves all user input
-    # so nothing the user typed is lost.
+    # so nothing the user typed is lost, including multimodal (list)
+    # content blocks (image_url, input_image, native media parts, etc.).
+    def _normalize_user_parts(content: Any) -> Optional[List[Any]]:
+        if isinstance(content, list):
+            return list(content)
+        if isinstance(content, str):
+            return [{"type": "text", "text": content}] if content else []
+        if content is None:
+            return []
+        return None
+
+    def _is_plain_text_part(part: Any) -> bool:
+        return (
+            isinstance(part, dict)
+            and part.get("type") == "text"
+            and isinstance(part.get("text"), str)
+            and set(part.keys()) == {"type", "text"}
+        )
+
     merged: List[Dict] = []
     for msg in filtered:
         if (
@@ -744,9 +762,6 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
             orig_prev = merged[-1]
             prev_content = orig_prev.get("content", "")
             new_content = msg.get("content", "")
-            # Only merge plain-text content; leave multimodal (list)
-            # content alone — collapsing image/audio blocks risks
-            # mangling the attachment structure.
             if isinstance(prev_content, str) and isinstance(new_content, str):
                 prev = dict(orig_prev)
                 merged[-1] = prev
@@ -763,6 +778,35 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
                 drop_stale_api_content(prev)
                 repairs += 1
                 continue
+            if isinstance(prev_content, list) or isinstance(new_content, list):
+                prev_parts = _normalize_user_parts(prev_content)
+                new_parts = _normalize_user_parts(new_content)
+                if prev_parts is not None and new_parts is not None:
+                    prev = dict(orig_prev)
+                    merged[-1] = prev
+                    if flushed_ids is not None and id(orig_prev) in flushed_ids:
+                        flushed_ids.add(id(prev))
+                    if prev_parts and new_parts:
+                        if _is_plain_text_part(prev_parts[-1]) and _is_plain_text_part(new_parts[0]):
+                            t1 = prev_parts[-1]["text"]
+                            t2 = new_parts[0]["text"]
+                            joined_text = f"{t1}\n\n{t2}" if (t1 and t2) else (t1 or t2)
+                            combined = prev_parts[:-1] + [{"type": "text", "text": joined_text}] + new_parts[1:]
+                        elif (
+                            isinstance(prev_parts[-1], dict)
+                            and prev_parts[-1].get("type") == "text"
+                            and isinstance(new_parts[0], dict)
+                            and new_parts[0].get("type") == "text"
+                        ):
+                            combined = prev_parts + [{"type": "text", "text": "\n\n"}] + new_parts
+                        else:
+                            combined = prev_parts + new_parts
+                    else:
+                        combined = prev_parts or new_parts
+                    prev["content"] = combined
+                    drop_stale_api_content(prev)
+                    repairs += 1
+                    continue
         merged.append(msg)
 
     if repairs > 0:
@@ -2407,8 +2451,13 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
                 safe_kwargs["http_client"] = keepalive_http
         if agent.provider in {"vertex", "custom:vertex"}:
             try:
-                from agent.vertex_adapter import is_vertex_region_failover_enabled
-                safe_kwargs["auto_region_failover"] = is_vertex_region_failover_enabled()
+                from agent.vertex_adapter import get_vertex_region_failover_mode
+                safe_kwargs["auto_region_failover"] = (
+                    client_kwargs["auto_region_failover"]
+                    if "auto_region_failover" in client_kwargs
+                    and client_kwargs["auto_region_failover"] is not None
+                    else get_vertex_region_failover_mode()
+                )
             except Exception:
                 pass
         client = GeminiNativeClient(**safe_kwargs)
@@ -4107,6 +4156,28 @@ def extract_api_error_context(error: Exception) -> Dict[str, Any]:
 
 
 
+def sync_persisted_tool_message_content(agent, msg: Any) -> None:
+    """Best-effort sync of a mutated already-persisted tool message to state.db."""
+    if not isinstance(msg, dict) or msg.get("role") != "tool":
+        return
+    if not msg.get("_db_persisted"):
+        return
+    if getattr(agent, "_persist_disabled", False):
+        return
+    session_db = getattr(agent, "_session_db", None)
+    session_id = getattr(agent, "session_id", None)
+    tool_call_id = msg.get("tool_call_id")
+    if session_db is None or not session_id or not tool_call_id:
+        return
+    updater = getattr(session_db, "update_tool_message_content", None)
+    if not callable(updater):
+        return
+    try:
+        updater(session_id, tool_call_id, msg.get("content"))
+    except Exception:
+        pass
+
+
 def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: int) -> None:
     """Append any pending /steer text to the last tool result in this turn.
 
@@ -4164,6 +4235,7 @@ def apply_pending_steer_to_tool_results(agent, messages: list, num_tool_msgs: in
             messages[target_idx]["content"] = f"{existing_content}{marker}"
     else:
         messages[target_idx]["content"] = existing_content + marker
+    sync_persisted_tool_message_content(agent, messages[target_idx])
     _ra().logger.info(
         "Delivered /steer to agent after tool batch (%d chars): %s",
         len(steer_text),

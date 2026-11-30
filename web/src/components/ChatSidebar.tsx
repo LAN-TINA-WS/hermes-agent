@@ -300,7 +300,16 @@ export function ChatSidebar({
       }
       // Re-minted every attempt: tickets are single-use with a short TTL,
       // so a reconnect cannot replay the URL from the first connection.
-      const url = await buildWsUrl("/api/events", { channel });
+      let url: string;
+      try {
+        url = await buildWsUrl("/api/events", { channel });
+      } catch {
+        if (!unmounting) {
+          surface(EVENTS_DISCONNECTED_MESSAGE);
+          scheduleReconnect();
+        }
+        return;
+      }
       if (unmounting) {
         return;
       }

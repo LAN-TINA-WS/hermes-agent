@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -33,6 +34,8 @@ from urllib.parse import unquote, urljoin, urlparse, urlsplit, urlunparse
 
 import httpx
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 from tools.skills_guard import (
     ScanResult, content_hash, TRUSTED_REPOS,
@@ -1185,7 +1188,7 @@ class GitHubSource(SkillSource):
             return {}
         yaml_text = content[3:match.start() + 3]
         try:
-            parsed = yaml.safe_load(yaml_text)
+            parsed = yaml.load(yaml_text, Loader=_YAML_LOADER)
             return parsed if isinstance(parsed, dict) else {}
         except yaml.YAMLError:
             return {}
@@ -3336,7 +3339,7 @@ class OptionalSkillSource(SkillSource):
                 and "__pycache__" not in f.parts
                 and f.suffix != ".pyc"
             ):
-                rel_path = str(f.relative_to(skill_dir))
+                rel_path = f.relative_to(skill_dir).as_posix()
                 try:
                     files[rel_path] = f.read_bytes()
                 except OSError:
@@ -3352,7 +3355,7 @@ class OptionalSkillSource(SkillSource):
             name=name,
             files=files,
             source="official",
-            identifier=f"official/{skill_dir.relative_to(self._optional_dir)}",
+            identifier=f"official/{skill_dir.relative_to(self._optional_dir).as_posix()}",
             trust_level="builtin",
         )
 
@@ -3437,7 +3440,7 @@ class OptionalSkillSource(SkillSource):
             return {}
         yaml_text = content[3:match.start() + 3]
         try:
-            parsed = yaml.safe_load(yaml_text)
+            parsed = yaml.load(yaml_text, Loader=_YAML_LOADER)
             return parsed if isinstance(parsed, dict) else {}
         except yaml.YAMLError:
             return {}
@@ -3677,7 +3680,10 @@ def quarantine_bundle(bundle: SkillBundle) -> Path:
         if isinstance(file_content, bytes):
             file_dest.write_bytes(file_content)
         else:
-            file_dest.write_text(file_content, encoding="utf-8")
+            # Preserve exact LF bytes on Windows so .sh/.bash scripts aren't
+            # corrupted with CRLF and on-disk content_hash() matches
+            # bundle_content_hash().
+            file_dest.write_text(file_content, encoding="utf-8", newline="\n")
 
     return dest
 
@@ -3750,6 +3756,20 @@ def install_from_quarantine(
             )
         ancestor = ancestor.parent
 
+    # Reject symlinks inside the quarantined skill BEFORE deleting any existing
+    # installed copy, so a rejected malicious/broken update never destroys a
+    # working skill already on disk.
+    for entry in quarantine_path.rglob("*"):
+        if not _is_path_redirect(entry):
+            continue
+        try:
+            rel = entry.relative_to(quarantine_resolved)
+        except ValueError:
+            rel = entry
+        raise ValueError(
+            f"Installed skill contains symlinks, which is not allowed: {rel}"
+        )
+
     if install_dir.exists():
         if not install_dir.is_dir():
             # A stray regular file at the install path. rmtree() on a file
@@ -3796,25 +3816,11 @@ def install_from_quarantine(
         except OSError:
             pass
 
-    # Reject symlinks inside the quarantined skill before moving it.
-    # A malicious skill bundle could include a symlink pointing outside the
-    # skills tree; its target contents would then be copied into skills/ and
-    # leaked to the agent on the next skill_view call.
-    for entry in quarantine_path.rglob("*"):
-        if not _is_path_redirect(entry):
-            continue
-        try:
-            rel = entry.relative_to(quarantine_resolved)
-        except ValueError:
-            rel = entry
-        raise ValueError(
-            f"Installed skill contains symlinks, which is not allowed: {rel}"
-        )
-
     install_dir.parent.mkdir(parents=True, exist_ok=True)
     shutil.move(str(quarantine_path), str(install_dir))
 
     # Record in lock file
+    installed_hash = content_hash(install_dir)
     lock = HubLockFile()
     lock.record_install(
         name=safe_skill_name,
@@ -3822,9 +3828,9 @@ def install_from_quarantine(
         identifier=bundle.identifier,
         trust_level=bundle.trust_level,
         scan_verdict=scan_result.verdict,
-        skill_hash=content_hash(install_dir),
-        install_path=str(install_dir.relative_to(_skills_dir())),
-        files=list(bundle.files.keys()),
+        skill_hash=installed_hash,
+        install_path=install_dir.relative_to(_skills_dir()).as_posix(),
+        files=[p.replace("\\", "/") for p in bundle.files.keys()],
         metadata=bundle.metadata,
         scan_provenance=scan_provenance or getattr(scan_result, "scan_provenance", None),
     )
@@ -3832,7 +3838,7 @@ def install_from_quarantine(
     append_audit_log(
         "INSTALL", safe_skill_name, bundle.source,
         bundle.trust_level, scan_result.verdict,
-        content_hash(install_dir),
+        installed_hash,
     )
 
     try:
@@ -3846,7 +3852,24 @@ def install_from_quarantine(
             exc_info=True,
         )
 
+    _invalidate_skills_discovery_caches()
     return install_dir
+
+
+def _invalidate_skills_discovery_caches() -> None:
+    """Clear in-process skill discovery/path caches after hub install/uninstall."""
+    try:
+        from tools.skills_tool import invalidate_skills_cache
+
+        invalidate_skills_cache()
+    except Exception:
+        pass
+    try:
+        from tools.skill_manager_tool import invalidate_skill_path_cache
+
+        invalidate_skill_path_cache()
+    except Exception:
+        pass
 
 
 def uninstall_skill(skill_name: str) -> Tuple[bool, str]:
@@ -3875,19 +3898,32 @@ def uninstall_skill(skill_name: str) -> Tuple[bool, str]:
 
     lock.record_uninstall(skill_name)
     append_audit_log("UNINSTALL", skill_name, entry["source"], entry["trust_level"], "n/a", "user_request")
+    _invalidate_skills_discovery_caches()
 
     return True, f"Uninstalled '{skill_name}' from {entry['install_path']}"
 
 
 def bundle_content_hash(bundle: SkillBundle) -> str:
-    """Compute a deterministic hash for an in-memory skill bundle."""
+    """Compute a deterministic hash for an in-memory skill bundle.
+
+    Sorts entries using ``Path(rel_path)`` (matching ``sorted(skill_path.rglob('*'))``
+    in ``skills_guard._content_digest`` across both POSIX and case-insensitive
+    Windows ``Path`` ordering) so in-memory bundle hashes stay symmetric with
+    on-disk ``content_hash(install_dir)``.
+    """
     h = hashlib.sha256()
-    for rel_path in sorted(bundle.files):
+    normalized_items = sorted(
+        (
+            (rel_path.replace("\\", "/"), content)
+            for rel_path, content in bundle.files.items()
+        ),
+        key=lambda item: Path(item[0]),
+    )
+    for rel_path, content in normalized_items:
         # Include the path so swapping file contents between two paths
         # changes the hash (avoids filename-swap evading update detection).
         h.update(rel_path.encode("utf-8"))
         h.update(b"\x00")
-        content = bundle.files[rel_path]
         if isinstance(content, bytes):
             h.update(content)
         else:
@@ -3981,27 +4017,63 @@ def check_for_skill_updates(
 HERMES_INDEX_URL = "https://hermes-agent.nousresearch.com/docs/api/skills-index.json"
 HERMES_INDEX_TTL = 6 * 3600  # 6 hours
 
+_HERMES_INDEX_MEM_CACHE_LOCK = threading.Lock()
+_HERMES_INDEX_MEM_CACHE: Dict[Tuple[str, int, int], dict] = {}
+
+
+def clear_hermes_index_mem_cache() -> None:
+    """Clear the in-memory parsed cache for ``hermes-index.json``."""
+    with _HERMES_INDEX_MEM_CACHE_LOCK:
+        _HERMES_INDEX_MEM_CACHE.clear()
+
+
+def _store_hermes_index_mem_cache(path: Path, st_mtime_ns: int, st_size: int, data: dict) -> None:
+    path_str = str(path)
+    key = (path_str, st_mtime_ns, st_size)
+    with _HERMES_INDEX_MEM_CACHE_LOCK:
+        # Evict older mtime/size entries for the same file so large index dicts don't accumulate.
+        stale_keys = [k for k in _HERMES_INDEX_MEM_CACHE if k[0] == path_str and k != key]
+        for stale in stale_keys:
+            _HERMES_INDEX_MEM_CACHE.pop(stale, None)
+        _HERMES_INDEX_MEM_CACHE[key] = data
+
 
 def _hermes_index_cache_file() -> Path:
     return _index_cache_dir() / "hermes-index.json"
 
 
 def _load_hermes_index() -> Optional[dict]:
-    """Fetch the centralized skills index, with local cache.
+    """Fetch the centralized skills index, with local disk + in-memory cache.
 
     The index is a JSON file hosted on the docs site, rebuilt daily by CI.
-    We cache it locally for HERMES_INDEX_TTL seconds to avoid repeated
-    downloads within a session.
+    We cache it on disk for HERMES_INDEX_TTL seconds and keep the parsed dict
+    in ``_HERMES_INDEX_MEM_CACHE`` keyed by ``(str(path), st_mtime_ns, st_size)``
+    so repeated hub/search calls don't re-parse a ~53 MB JSON file on every hit.
     """
     # Check local cache
     hermes_index_cache_file = _hermes_index_cache_file()
-    if hermes_index_cache_file.exists():
-        try:
-            age = time.time() - hermes_index_cache_file.stat().st_mtime
-            if age < HERMES_INDEX_TTL:
-                return json.loads(hermes_index_cache_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
+    try:
+        st = hermes_index_cache_file.stat()
+    except OSError:
+        st = None
+
+    if st is not None:
+        age = time.time() - st.st_mtime
+        if age < HERMES_INDEX_TTL:
+            mem_key = (str(hermes_index_cache_file), st.st_mtime_ns, st.st_size)
+            with _HERMES_INDEX_MEM_CACHE_LOCK:
+                cached = _HERMES_INDEX_MEM_CACHE.get(mem_key)
+            if cached is not None:
+                return cached
+            try:
+                parsed = json.loads(hermes_index_cache_file.read_text(encoding="utf-8"))
+                if isinstance(parsed, dict):
+                    _store_hermes_index_mem_cache(
+                        hermes_index_cache_file, st.st_mtime_ns, st.st_size, parsed
+                    )
+                return parsed
+            except (OSError, json.JSONDecodeError):
+                pass
 
     # Fetch from docs site.
     #
@@ -4054,6 +4126,10 @@ def _load_hermes_index() -> Optional[dict]:
     try:
         hermes_index_cache_file.parent.mkdir(parents=True, exist_ok=True)
         hermes_index_cache_file.write_text(json.dumps(data), encoding="utf-8")
+        new_st = hermes_index_cache_file.stat()
+        _store_hermes_index_mem_cache(
+            hermes_index_cache_file, new_st.st_mtime_ns, new_st.st_size, data
+        )
     except OSError:
         pass
 
@@ -4063,12 +4139,24 @@ def _load_hermes_index() -> Optional[dict]:
 def _load_stale_index_cache() -> Optional[dict]:
     """Fall back to stale cache when the network fetch fails."""
     hermes_index_cache_file = _hermes_index_cache_file()
-    if hermes_index_cache_file.exists():
-        try:
-            return json.loads(hermes_index_cache_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            pass
-    return None
+    try:
+        st = hermes_index_cache_file.stat()
+    except OSError:
+        return None
+    mem_key = (str(hermes_index_cache_file), st.st_mtime_ns, st.st_size)
+    with _HERMES_INDEX_MEM_CACHE_LOCK:
+        cached = _HERMES_INDEX_MEM_CACHE.get(mem_key)
+    if cached is not None:
+        return cached
+    try:
+        parsed = json.loads(hermes_index_cache_file.read_text(encoding="utf-8"))
+        if isinstance(parsed, dict):
+            _store_hermes_index_mem_cache(
+                hermes_index_cache_file, st.st_mtime_ns, st.st_size, parsed
+            )
+        return parsed
+    except (OSError, json.JSONDecodeError):
+        return None
 
 
 class HermesIndexSource(SkillSource):

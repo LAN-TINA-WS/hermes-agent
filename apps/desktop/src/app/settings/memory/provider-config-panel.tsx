@@ -1,16 +1,19 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { PageLoader } from '@/components/page-loader'
 import { Button } from '@/components/ui/button'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { getMemoryProviderConfig, saveMemoryProviderConfig } from '@/hermes'
+import { useI18n } from '@/i18n'
+import { localizeMemoryProvider } from '@/i18n/catalogs'
 import { SlidersHorizontal } from '@/lib/icons'
 import { notifyError } from '@/store/notifications'
 import type { MemoryProviderConfig, MemoryProviderField } from '@/types/hermes'
 
+import { useOnProfileSwitch } from '../../hooks/use-on-profile-switch'
 import { ListRow, Pill } from '../primitives'
 
-import { FieldControl, FieldTitle } from './field-control'
+import { FieldControl, FieldTitle, localizeMemoryField } from './field-control'
 import { ProviderConfigModal } from './provider-config-modal'
 
 // Inline fields only: the compact panel must never re-write modal-owned keys.
@@ -21,31 +24,66 @@ function seedValues(config: MemoryProviderConfig): Record<string, string> {
 }
 
 export function ProviderConfigPanel({ provider }: { provider: string }) {
+  const { locale, t } = useI18n()
+  const mc = t.settings.memoryConfig
   const [config, setConfig] = useState<MemoryProviderConfig | null>(null)
   const [loadError, setLoadError] = useState<null | string>(null)
   const [values, setValues] = useState<Record<string, string>>({})
   const [saved, setSaved] = useState<Record<string, string>>({})
   const [expanded, setExpanded] = useState(true)
   const [showModal, setShowModal] = useState(false)
+  const requestSeqRef = useRef(0)
+  const loadFailedRef = useRef(mc.loadFailed)
+  loadFailedRef.current = mc.loadFailed
 
   const refresh = useCallback(async () => {
+    const seq = ++requestSeqRef.current
+
     try {
       const next = await getMemoryProviderConfig(provider)
+
+      if (requestSeqRef.current !== seq) {
+        return
+      }
+
       const seed = seedValues(next)
       setConfig(next)
       setValues(seed)
       setSaved(seed)
       setLoadError(null)
     } catch (err) {
+      if (requestSeqRef.current !== seq) {
+        return
+      }
+
       setConfig(null)
-      setLoadError(err instanceof Error ? err.message : 'Memory provider settings failed to load')
+      setLoadError(err instanceof Error ? err.message : loadFailedRef.current)
     }
   }, [provider])
 
+  // eslint-disable-next-line no-restricted-syntax -- stale-request guard ref, not an atom mirror
   useEffect(() => {
     setConfig(null)
+    setLoadError(null)
+    setValues({})
+    setSaved({})
+    setShowModal(false)
     void refresh()
+
+    return () => {
+      requestSeqRef.current += 1
+    }
   }, [refresh])
+
+  useOnProfileSwitch(() => {
+    requestSeqRef.current += 1
+    setConfig(null)
+    setLoadError(null)
+    setValues({})
+    setSaved({})
+    setShowModal(false)
+    void refresh()
+  })
 
   // Autosave, matching the settings page around the panel: one-key partial PUT
   // on commit, silent on success, no full refresh (it would reset sibling drafts).
@@ -55,8 +93,14 @@ export function ProviderConfigPanel({ provider }: { provider: string }) {
         return
       }
 
+      const seq = requestSeqRef.current
+
       try {
         await saveMemoryProviderConfig(provider, { [field.key]: value })
+
+        if (requestSeqRef.current !== seq) {
+          return
+        }
 
         if (field.kind === 'secret') {
           setValues(current => ({ ...current, [field.key]: '' }))
@@ -71,10 +115,12 @@ export function ProviderConfigPanel({ provider }: { provider: string }) {
           setSaved(current => ({ ...current, [field.key]: value }))
         }
       } catch (err) {
-        notifyError(err, `Failed to save ${field.label}`)
+        if (requestSeqRef.current === seq) {
+          notifyError(err, mc.saveFieldFailed(field.label))
+        }
       }
     },
-    [provider, saved]
+    [mc, provider, saved]
   )
 
   // Providers without a declared config surface (e.g. builtin) render nothing.
@@ -87,20 +133,29 @@ export function ProviderConfigPanel({ provider }: { provider: string }) {
       return (
         <div className="flex items-center justify-between gap-3 py-2">
           <span className="text-[length:var(--conversation-caption-font-size)] text-muted-foreground">
-            Memory provider settings failed to load: {loadError}
+            {mc.loadFailedWithError(loadError)}
           </span>
           <Button onClick={() => void refresh()} size="sm" type="button" variant="secondary">
-            Retry
+            {mc.retry}
           </Button>
         </div>
       )
     }
 
-    return <PageLoader className="min-h-24" label="Loading memory provider settings..." />
+    return <PageLoader className="min-h-24" label={mc.loading} />
   }
 
-  const inlineFields = config.fields.filter(field => field.inline)
-  const secretFields = config.fields.filter(field => field.kind === 'secret')
+  const providerLabel =
+    localizeMemoryProvider(provider, { label: config.label, description: '' }, locale).label ?? config.label
+
+  const inlineFields = config.fields
+    .filter(field => field.inline)
+    .map(field => localizeMemoryField(provider, field, mc.fields, locale))
+
+  const secretFields = config.fields
+    .filter(field => field.kind === 'secret')
+    .map(field => localizeMemoryField(provider, field, mc.fields, locale))
+
   const hasFullConfig = config.fields.some(field => !field.inline)
 
   return (
@@ -114,16 +169,16 @@ export function ProviderConfigPanel({ provider }: { provider: string }) {
         >
           <DisclosureCaret open={expanded} />
           <span className="text-[length:var(--conversation-text-font-size)] font-medium text-foreground">
-            {config.label} settings
+            {mc.providerSettingsTitle(providerLabel)}
           </span>
           {secretFields.map(field => (
-            <Pill key={field.key}>{field.is_set ? `${field.label} set` : `${field.label} not set`}</Pill>
+            <Pill key={field.key}>{field.is_set ? mc.fieldSet(field.label) : mc.fieldNotSet(field.label)}</Pill>
           ))}
         </button>
         {hasFullConfig && (
           <Button onClick={() => setShowModal(true)} size="sm" type="button" variant="secondary">
             <SlidersHorizontal className="size-3.5" />
-            Full config…
+            {mc.fullConfig}
           </Button>
         )}
       </div>

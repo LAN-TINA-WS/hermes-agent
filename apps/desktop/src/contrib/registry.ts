@@ -1,11 +1,41 @@
-import { atom } from 'nanostores'
+import { atom, type WritableAtom } from 'nanostores'
 
 import type { Contribution } from './types'
 
 /** Bumped on every registry mutation — the reactive hook for non-React
  *  consumers (nanostores `computed`s, memo deps) that read `registry.getArea`
- *  imperatively. React trees should keep using `useContributions`. */
+ *  imperatively. React trees should keep using `useContributions`. Prefer
+ *  `getAreaVersionAtom(area)` / `$areaVersions` so consumers only react to
+ *  mutations in their own area. */
 export const $registryVersion = atom(0)
+
+const areaVersionAtoms = new Map<string, WritableAtom<number>>()
+
+/**
+ * Per-area reactive version atom. Only bumped when `area` itself is mutated,
+ * so consumers like ThemeProvider (`'themes'`) and `$comboIndex` (`'keybinds'`)
+ * are never woken by unrelated churn in `'panes'`, `'statusBar.*'`, etc.
+ */
+export function getAreaVersionAtom(area: string): WritableAtom<number> {
+  let versionAtom = areaVersionAtoms.get(area)
+
+  if (!versionAtom) {
+    versionAtom = atom(0)
+    areaVersionAtoms.set(area, versionAtom)
+  }
+
+  return versionAtom
+}
+
+/** Pre-created area version atoms for hot registry areas. */
+export const $areaVersions = {
+  keybinds: getAreaVersionAtom('keybinds'),
+  overlays: getAreaVersionAtom('overlays'),
+  panes: getAreaVersionAtom('panes'),
+  routes: getAreaVersionAtom('routes'),
+  statusbar: getAreaVersionAtom('statusbar'),
+  themes: getAreaVersionAtom('themes')
+} as const
 
 type Listener = () => void
 
@@ -142,6 +172,7 @@ class ContributionRegistry {
 
   private invalidate(areas: readonly string[]) {
     const unique = new Set(areas)
+    let touchedStatusbar = false
 
     for (const area of unique) {
       this.snapshot.delete(area)
@@ -150,6 +181,24 @@ class ContributionRegistry {
 
       if (listeners) {
         listeners.forEach(l => l())
+      }
+
+      const areaAtom = areaVersionAtoms.get(area)
+
+      if (areaAtom) {
+        areaAtom.set(areaAtom.get() + 1)
+      }
+
+      if (area.startsWith('statusBar.')) {
+        touchedStatusbar = true
+      }
+    }
+
+    if (touchedStatusbar && !unique.has('statusbar')) {
+      const statusbarAtom = areaVersionAtoms.get('statusbar')
+
+      if (statusbarAtom) {
+        statusbarAtom.set(statusbarAtom.get() + 1)
       }
     }
 

@@ -88,6 +88,7 @@ def _(rid, params: dict) -> dict:
             elif not policy["enabled"]:
                 pdb.clear_discovered_repos(conn, policy_key=policy_key)
 
+        _invalidate_project_tree_cache()
         db = _get_db()
         return _ok(
             rid,
@@ -146,13 +147,14 @@ def _(rid, params: dict) -> dict:
         if db is None:
             return _ok(rid, {"project": None})
 
-        # Drill-in only needs the entered project (which has sessions), so skip
-        # the zero-session discovery tier entirely.
-        tree, _active = _build_project_tree(
-            db, preview_limit=0, hydrate=True, session_limit=int(params.get("session_limit") or 5000),
-            include_discovered=False,
+        # Drill-in leverages the 3s mtime-keyed cached hydrated tree and copies
+        # only the requested project rather than rebuilding/copying all projects
+        # uncached on every drill-in.
+        proj = _get_project_sessions_from_tree(
+            db,
+            project_id,
+            session_limit=int(params.get("session_limit") or 5000),
         )
-        proj = next((p for p in tree["projects"] if p["id"] == project_id), None)
         return _ok(rid, {"project": proj})
     except Exception as e:
         return _err(rid, 5061, str(e))
@@ -374,7 +376,7 @@ def _(rid, params: dict) -> dict:
         display = _load_cfg().get("display")
         return _ok(rid, {"value": _display_mouse_tracking(display)})
     if key == "mtime":
-        cfg_path = _hermes_home / "config.yaml"
+        cfg_path = _cfg_file_path()
         try:
             mtime = cfg_path.stat().st_mtime if cfg_path.exists() else 0
         except Exception:
@@ -392,7 +394,17 @@ def _(rid, params: dict) -> dict:
     try:
         from hermes_cli.main import _has_any_provider_configured
 
-        return _ok(rid, {"provider_configured": bool(_has_any_provider_configured())})
+        cache_key = ("setup.status", _setup_cache_sig(id(_has_any_provider_configured)))
+        now = time.monotonic()
+        with _setup_cache_lock:
+            cached = _setup_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _SETUP_CACHE_TTL_S:
+            return _ok(rid, dict(cached[1]))
+
+        payload = {"provider_configured": bool(_has_any_provider_configured())}
+        with _setup_cache_lock:
+            _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+        return _ok(rid, payload)
     except Exception as e:
         return _err(rid, 5016, str(e))
 
@@ -414,6 +426,17 @@ def _(rid, params: dict) -> dict:
         from hermes_cli.main import _has_any_provider_configured
 
         requested = str(params.get("provider") or "").strip() or None
+        cache_key = (
+            "setup.runtime_check",
+            requested or "",
+            _setup_cache_sig(id(resolve_runtime_provider), id(_has_any_provider_configured)),
+        )
+        now = time.monotonic()
+        with _setup_cache_lock:
+            cached = _setup_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < _SETUP_CACHE_TTL_S:
+            return _ok(rid, dict(cached[1]))
+
         runtime = resolve_runtime_provider(requested=requested)
         provider_configured = bool(_has_any_provider_configured())
         provider = runtime.get("provider") or "provider"
@@ -422,16 +445,17 @@ def _(rid, params: dict) -> dict:
             "iam-role",
             "aws-sdk-default-chain",
         }:
-            return _ok(
-                rid,
-                {
-                    "ok": False,
-                    "provider": provider,
-                    "model": runtime.get("model"),
-                    "source": source,
-                    "error": "No Hermes provider is configured.",
-                },
-            )
+            payload = {
+                "ok": False,
+                "provider": provider,
+                "model": runtime.get("model"),
+                "source": source,
+                "error": "No Hermes provider is configured.",
+                "provider_configured": provider_configured,
+            }
+            with _setup_cache_lock:
+                _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+            return _ok(rid, payload)
 
         api_key = runtime.get("api_key")
         api_key_text = "" if callable(api_key) else str(api_key or "").strip()
@@ -443,26 +467,28 @@ def _(rid, params: dict) -> dict:
         )
 
         if not credential_ok:
-            return _ok(
-                rid,
-                {
-                    "ok": False,
-                    "provider": provider,
-                    "model": runtime.get("model"),
-                    "source": runtime.get("source"),
-                    "error": f"No usable credentials found for {provider}.",
-                },
-            )
-
-        return _ok(
-            rid,
-            {
-                "ok": True,
-                "provider": runtime.get("provider"),
+            payload = {
+                "ok": False,
+                "provider": provider,
                 "model": runtime.get("model"),
                 "source": runtime.get("source"),
-            },
-        )
+                "error": f"No usable credentials found for {provider}.",
+                "provider_configured": provider_configured,
+            }
+            with _setup_cache_lock:
+                _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+            return _ok(rid, payload)
+
+        payload = {
+            "ok": True,
+            "provider": runtime.get("provider"),
+            "model": runtime.get("model"),
+            "source": runtime.get("source"),
+            "provider_configured": provider_configured,
+        }
+        with _setup_cache_lock:
+            _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+        return _ok(rid, payload)
     except Exception as e:
         return _ok(rid, {"ok": False, "error": str(e)})
 

@@ -157,8 +157,10 @@ export function AboutSettings() {
               <a
                 href={RELEASE_NOTES_URL}
                 onClick={event => {
-                  event.preventDefault()
-                  void window.hermesDesktop?.openExternal?.(RELEASE_NOTES_URL)
+                  if (window.hermesDesktop?.openExternal) {
+                    event.preventDefault()
+                    void window.hermesDesktop.openExternal(RELEASE_NOTES_URL)
+                  }
                 }}
                 rel="noreferrer"
                 target="_blank"
@@ -172,7 +174,10 @@ export function AboutSettings() {
 
         <ListRow
           description={a.automaticUpdatesDesc}
-          hint={a.branchCommit(status?.branch ?? 'unknown', status?.currentSha?.slice(0, 7) ?? 'unknown')}
+          hint={a.branchCommit(
+            status?.branch ?? t.settings.misc.unknownValue,
+            status?.currentSha?.slice(0, 7) ?? t.settings.misc.unknownValue
+          )}
           title={a.automaticUpdates}
         />
 

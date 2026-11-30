@@ -5,19 +5,48 @@
 // non-repo / remote backend; mutations reject so the renderer can toast.
 
 import { execFile } from 'node:child_process'
+import fsSync from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import simpleGit from 'simple-git'
 
 import { assertSafeGitRevision } from './git-ref-validation'
+import { findGitRootAsync } from './git-root'
 import { resolveRequestedPathForIpc } from './hardening'
+import { isWslUncPath, resolveLocalReadPath } from './wsl-path-bridge'
 
 const COMMIT_CONTEXT_DIFF_MAX_CHARS = 120_000
 const COMMIT_CONTEXT_UNTRACKED_MAX = 80
+const REVIEW_DIFF_MAX_CHARS = 2 * 1024 * 1024
 const REVIEW_FILE_CAP = 2_000
 const UNTRACKED_LINE_COUNT_CONCURRENCY = 16
 const UNTRACKED_LINE_COUNT_MAX_BYTES = 1024 * 1024
+
+const DEFAULT_BRANCH_CACHE_TTL_MS = 5 * 60_000
+const DEFAULT_BRANCH_CACHE_MAX = 256
+const defaultBranchCache = new Map<string, { value: string | null; cachedAt: number }>()
+const defaultBranchInflight = new Map<string, Promise<string | null>>()
+
+const SIMPLE_GIT_CACHE_MAX = 64
+const simpleGitCache = new Map<string, ReturnType<typeof simpleGit>>()
+// Matches simple-git's `isBadArgument` regex so spaced paths, non-ASCII/Chinese
+// usernames, and parenthesized paths (`(x86)`) all opt into the trusted-binary
+// flag instead of crashing with GitPluginError.
+const SIMPLE_GIT_SAFE_BINARY_RE = /^([a-z]:)?([a-z0-9/.\\_~-]+)$/i
+const SIMPLE_GIT_WRONG_CHARS_WARN =
+  'Invalid value supplied for custom binary, restricted characters must be removed or supply the unsafe.allowUnsafeCustomBinary option'
+
+const repoStatusInflight = new Map<string, Promise<any>>()
+
+function invalidateRepoStatusCache(cwd?: string): void {
+  if (cwd) {
+    defaultBranchCache.delete(cwd)
+  } else {
+    defaultBranchCache.clear()
+    simpleGitCache.clear()
+  }
+}
 
 // GUI-launched Electron apps on macOS inherit only a minimal PATH (no
 // /opt/homebrew/bin or /usr/local/bin), so `gh` — and the `git` gh shells out
@@ -47,18 +76,82 @@ function runGh(args, cwd, ghBin): Promise<{ ok: boolean; stdout: string }> {
 function gitFor(cwd, gitBin) {
   // `gitBin` is resolved inside the Electron main process from known install
   // locations or PATH — never renderer/user input. simple-git's custom-binary
-  // validation rejects paths containing spaces (the default Windows install is
-  // `C:\Program Files\Git\cmd\git.exe`), which silently broke the Review pane.
-  // For spaced paths, opt into simple-git's trusted-binary escape hatch instead
-  // of falling back to PATH (often absent in GUI-launched apps, and PATH lookup
-  // could resolve a repo-local git.exe).
-  return simpleGit({
-    baseDir: cwd,
-    binary: gitBin || 'git',
-    maxConcurrentProcesses: 4,
-    trimmed: false,
-    ...(gitBin && /\s/.test(gitBin) ? { unsafe: { allowUnsafeCustomBinary: true } } : {})
+  // validation rejects spaces (`C:\Program Files\Git\cmd\git.exe`), non-ASCII
+  // usernames (`C:\Users\张三\...`), and parentheses (`(x86)`), and also logs
+  // `WRONG_CHARS_ERR` via `console.warn` on every construction even when
+  // `allowUnsafeCustomBinary` is enabled.
+  const binary = gitBin || 'git'
+  const cacheKey = `${cwd}\0${binary}`
+  const cached = simpleGitCache.get(cacheKey)
+
+  if (cached) {
+    // Guardrail: verify `baseDir` still exists so deleted worktrees still fail
+    // at construction time instead of reusing a stale cached handle.
+    if (fsSync.existsSync(cwd)) {
+      simpleGitCache.delete(cacheKey)
+      simpleGitCache.set(cacheKey, cached)
+
+      return cached
+    }
+
+    simpleGitCache.delete(cacheKey)
+  }
+
+  const needsUnsafeBinary = Boolean(gitBin) && !SIMPLE_GIT_SAFE_BINARY_RE.test(gitBin)
+  const originalWarn = console.warn
+
+  if (needsUnsafeBinary) {
+    console.warn = (...args: unknown[]) => {
+      if (args.length === 1 && args[0] === SIMPLE_GIT_WRONG_CHARS_WARN) {
+        return
+      }
+
+      originalWarn.apply(console, args)
+    }
+  }
+
+  let instance: ReturnType<typeof simpleGit>
+
+  try {
+    instance = simpleGit({
+      baseDir: cwd,
+      binary,
+      config: ['core.quotepath=false'],
+      maxConcurrentProcesses: 4,
+      trimmed: false,
+      ...(needsUnsafeBinary ? { unsafe: { allowUnsafeCustomBinary: true } } : {})
+    })
+  } finally {
+    if (needsUnsafeBinary) {
+      console.warn = originalWarn
+    }
+  }
+
+  if (simpleGitCache.size >= SIMPLE_GIT_CACHE_MAX) {
+    const oldest = simpleGitCache.keys().next().value
+
+    if (oldest !== undefined) {
+      simpleGitCache.delete(oldest)
+    }
+  }
+
+  simpleGitCache.set(cacheKey, instance)
+
+  return instance
+}
+
+async function resolveRepoCwd(repoPath: unknown, purpose: string): Promise<{ cwd: string; repoRoot: string | null }> {
+  const readPath = resolveLocalReadPath(String(repoPath ?? ''))
+  const requested = resolveRequestedPathForIpc(readPath, {
+    allowWslUnc: isWslUncPath(readPath),
+    purpose
   })
+  const gitRoot = await findGitRootAsync(requested)
+
+  return {
+    cwd: gitRoot || requested,
+    repoRoot: gitRoot
+  }
 }
 
 // simple-git reports renames as `old => new` (and `dir/{old => new}/f`); resolve
@@ -185,38 +278,77 @@ async function branchBase(git) {
 
 // Resolve the repo's default branch NAME ("main" / "master" / …), preferring
 // the remote's HEAD, then common local trunk names. Null when none is found
-// (e.g. a fresh repo with only a feature branch). Used to offer "branch off the
-// trunk" regardless of which branch you're currently on.
-async function defaultBranchName(git) {
-  try {
-    const head = (await git.revparse(['--abbrev-ref', 'origin/HEAD'])).trim()
+// (e.g. a fresh repo with only a feature branch). Cached per repo (5 min TTL)
+// because trunk refs almost never change between status polls.
+async function defaultBranchName(cwd: string, git): Promise<string | null> {
+  const now = Date.now()
+  const cached = defaultBranchCache.get(cwd)
 
-    // "origin/main" → "main"; skip the bare "origin/HEAD" placeholder.
-    if (head && head !== 'origin/HEAD') {
-      return head.replace(/^origin\//, '')
-    }
-  } catch {
-    // No origin/HEAD configured.
+  if (cached && now - cached.cachedAt < DEFAULT_BRANCH_CACHE_TTL_MS) {
+    return cached.value
   }
 
-  // Prefer a local trunk, then a remote-only one (returns the clean name either
-  // way) so "branch off main" works even before main is checked out locally.
-  for (const ref of [
-    'refs/heads/main',
-    'refs/heads/master',
-    'refs/remotes/origin/main',
-    'refs/remotes/origin/master'
-  ]) {
+  const inflight = defaultBranchInflight.get(cwd)
+
+  if (inflight) {
+    return inflight
+  }
+
+  const pending = (async () => {
+    let resolved: string | null = null
+
     try {
-      await git.raw(['rev-parse', '--verify', '--quiet', ref])
+      const head = (await git.revparse(['--abbrev-ref', 'origin/HEAD'])).trim()
 
-      return ref.replace(/^refs\/(?:heads|remotes\/origin)\//, '')
+      // "origin/main" → "main"; skip the bare "origin/HEAD" placeholder.
+      if (head && head !== 'origin/HEAD') {
+        resolved = head.replace(/^origin\//, '')
+      }
     } catch {
-      // Ref doesn't exist; try the next candidate.
+      // No origin/HEAD configured.
     }
-  }
 
-  return null
+    if (!resolved) {
+      // Prefer a local trunk, then a remote-only one (returns the clean name either
+      // way) so "branch off main" works even before main is checked out locally.
+      for (const ref of [
+        'refs/heads/main',
+        'refs/heads/master',
+        'refs/remotes/origin/main',
+        'refs/remotes/origin/master'
+      ]) {
+        try {
+          await git.raw(['rev-parse', '--verify', '--quiet', ref])
+
+          resolved = ref.replace(/^refs\/(?:heads|remotes\/origin)\//, '')
+
+          break
+        } catch {
+          // Ref doesn't exist; try the next candidate.
+        }
+      }
+    }
+
+    if (defaultBranchCache.has(cwd)) {
+      defaultBranchCache.delete(cwd)
+    } else if (defaultBranchCache.size >= DEFAULT_BRANCH_CACHE_MAX) {
+      const oldest = defaultBranchCache.keys().next().value
+
+      if (oldest !== undefined) {
+        defaultBranchCache.delete(oldest)
+      }
+    }
+
+    defaultBranchCache.set(cwd, { value: resolved, cachedAt: Date.now() })
+
+    return resolved
+  })().finally(() => {
+    defaultBranchInflight.delete(cwd)
+  })
+
+  defaultBranchInflight.set(cwd, pending)
+
+  return pending
 }
 
 // A status file's single-letter classification, preferring the staged (index)
@@ -237,7 +369,7 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review list' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Review list'))
   } catch {
     return { files: [], base: null }
   }
@@ -249,12 +381,12 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
       const rawBase = scope === 'branch' ? await branchBase(git) : baseRef
 
       if (!rawBase) {
-        return { files: [], base: null }
+        return { files: [], base: null, repoRoot: cwd }
       }
 
       const base = assertSafeGitRevision(rawBase, 'base ref')
       const range = scope === 'branch' ? `${base}...HEAD` : base
-      const summary = await git.diffSummary([range, '--'])
+      const summary = await git.diffSummary(['--numstat', range, '--'])
 
       const files = summary.files.slice(0, REVIEW_FILE_CAP).map(file => ({
         path: resolveRenamePath(file.file),
@@ -273,14 +405,14 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
         const status = await git.status(['--untracked-files=normal'])
         const knownPaths = new Set(files.map(file => file.path))
 
-        for (const path of status.not_added) {
+        for (const p of status.not_added) {
           if (files.length >= REVIEW_FILE_CAP) {
             break
           }
 
-          if (!knownPaths.has(path)) {
-            files.push({ path, added: 0, removed: 0, status: '?', staged: false })
-            knownPaths.add(path)
+          if (!knownPaths.has(p)) {
+            files.push({ path: p, added: 0, removed: 0, status: '?', staged: false })
+            knownPaths.add(p)
           }
         }
       }
@@ -288,7 +420,7 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
       files.sort((a, b) => a.path.localeCompare(b.path))
       await fillUntrackedCounts(cwd, files)
 
-      return { files, base }
+      return { files, base, repoRoot: cwd }
     }
 
     // Default: uncommitted (staged + unstaged + untracked), one row per path.
@@ -297,8 +429,8 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
       // every descendant. The result is also capped before per-file stat/read
       // work and before crossing the Electron IPC boundary.
       git.status(['--untracked-files=normal']),
-      git.diffSummary(['--cached']),
-      git.diffSummary([])
+      git.diffSummary(['--numstat', '--cached']),
+      git.diffSummary(['--numstat'])
     ])
 
     const stagedCounts = countsByPath(staged)
@@ -321,17 +453,21 @@ async function reviewList(repoPath, scope, baseRef, gitBin) {
     files.sort((a, b) => a.path.localeCompare(b.path))
     await fillUntrackedCounts(cwd, files)
 
-    return { files, base: null }
+    return { files, base: null, repoRoot: cwd }
   } catch {
     return { files: [], base: null }
   }
+}
+
+function capReviewDiff(diff: string): string {
+  return capText(diff, REVIEW_DIFF_MAX_CHARS, 'diff truncated (output exceeded 2 MB limit)')
 }
 
 async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review diff' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Review diff'))
   } catch {
     return ''
   }
@@ -348,7 +484,7 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
 
     const base = assertSafeGitRevision(rawBase, 'base ref')
 
-    return safe([`${base}...HEAD`, '--', filePath])
+    return capReviewDiff(await safe([`${base}...HEAD`, '--', filePath]))
   }
 
   if (scope === 'lastTurn') {
@@ -358,30 +494,32 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
 
     const safeBase = assertSafeGitRevision(baseRef, 'base ref')
 
-    return safe([safeBase, '--', filePath])
+    return capReviewDiff(await safe([safeBase, '--', filePath]))
   }
 
   if (staged) {
-    return safe(['--cached', '--', filePath])
+    return capReviewDiff(await safe(['--cached', '--', filePath]))
   }
 
   const worktree = await safe(['--', filePath])
 
   if (worktree.trim()) {
-    return worktree
+    return capReviewDiff(worktree)
   }
 
   // Untracked file: no worktree diff exists, so synthesize an all-add diff via
   // --no-index (exits non-zero by design when files differ, so go around
   // simple-git's reject-on-nonzero with a raw execFile).
-  return new Promise(resolve => {
+  const synthetic = await new Promise<string>(resolve => {
     execFile(
       gitBin || 'git',
-      ['diff', '--no-index', '--', '/dev/null', filePath],
-      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 32 * 1024 * 1024 },
+      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', filePath],
+      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
       (_err, stdout) => resolve(String(stdout || ''))
     )
   })
+
+  return capReviewDiff(synthetic)
 }
 
 // Working-tree-vs-HEAD diff for ONE file — the "what changed since the last
@@ -392,7 +530,7 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'File diff' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'File diff'))
   } catch {
     return ''
   }
@@ -401,7 +539,7 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
   const head = await git.diff(['HEAD', '--', filePath]).catch(() => '')
 
   if (head.trim()) {
-    return head
+    return capReviewDiff(head)
   }
 
   // No tracked changes vs HEAD. Only synthesize an all-add diff for a file git
@@ -412,44 +550,96 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
     return ''
   }
 
-  return new Promise(resolve => {
+  const synthetic = await new Promise<string>(resolve => {
     execFile(
       gitBin || 'git',
-      ['diff', '--no-index', '--', '/dev/null', filePath],
-      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 32 * 1024 * 1024 },
+      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', filePath],
+      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
       (_err, stdout) => resolve(String(stdout || ''))
     )
   })
+
+  return capReviewDiff(synthetic)
+}
+
+async function hasHeadCommit(git): Promise<boolean> {
+  try {
+    const sha = (await git.raw(['rev-parse', '--verify', '--quiet', 'HEAD'])).trim()
+
+    return Boolean(sha)
+  } catch {
+    return false
+  }
 }
 
 async function reviewStage(repoPath, filePath, gitBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review stage' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review stage')
 
   await gitFor(cwd, gitBin).raw(filePath ? ['add', '--', filePath] : ['add', '-A'])
+  invalidateRepoStatusCache(cwd)
 
   return { ok: true }
 }
 
 async function reviewUnstage(repoPath, filePath, gitBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review unstage' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review unstage')
+  const git = gitFor(cwd, gitBin)
 
-  await gitFor(cwd, gitBin).raw(filePath ? ['reset', '-q', 'HEAD', '--', filePath] : ['reset', '-q', 'HEAD'])
+  try {
+    if (await hasHeadCommit(git)) {
+      await git.raw(filePath ? ['reset', '-q', 'HEAD', '--', filePath] : ['reset', '-q', 'HEAD'])
+    } else {
+      // Unborn HEAD (fresh repo with 0 commits): `git reset HEAD` fails with
+      // "ambiguous argument 'HEAD'". Remove entries from the index directly.
+      await git.raw(
+        filePath
+          ? ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', filePath]
+          : ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '.']
+      )
+    }
+  } finally {
+    invalidateRepoStatusCache(cwd)
+  }
 
   return { ok: true }
 }
 
 // Discard changes back to the committed state. Destructive — the renderer
-// confirms first. Restores tracked files and removes untracked ones.
+// confirms first. Restores tracked files, unstages staged new files, and removes
+// untracked ones, propagating real filesystem/lock errors instead of swallowing them.
 async function reviewRevert(repoPath, filePath, gitBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review revert' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review revert')
   const git = gitFor(cwd, gitBin)
+  const hasHead = await hasHeadCommit(git)
 
-  if (filePath) {
-    await git.raw(['checkout', 'HEAD', '--', filePath]).catch(() => undefined)
-    await git.raw(['clean', '-fd', '--', filePath]).catch(() => undefined)
-  } else {
-    await git.raw(['checkout', 'HEAD', '--', '.']).catch(() => undefined)
-    await git.raw(['clean', '-fd']).catch(() => undefined)
+  try {
+    if (filePath) {
+      const existsInHead =
+        hasHead &&
+        Boolean(
+          await git
+            .raw(['cat-file', '-e', `HEAD:${filePath}`])
+            .then(() => true)
+            .catch(() => false)
+        )
+
+      if (existsInHead) {
+        await git.raw(['checkout', 'HEAD', '--', filePath])
+      } else {
+        // Staged new file (absent from HEAD) or untracked file: remove from
+        // index first so `clean -fd` actually deletes it on disk.
+        await git.raw(['rm', '-f', '--cached', '-r', '--ignore-unmatch', '--', filePath])
+        await git.raw(['clean', '-fd', '--', filePath])
+      }
+    } else if (hasHead) {
+      await git.raw(['reset', '--hard', 'HEAD'])
+      await git.raw(['clean', '-fd'])
+    } else {
+      await git.raw(['rm', '-f', '--cached', '-r', '--ignore-unmatch', '.'])
+      await git.raw(['clean', '-fd'])
+    }
+  } finally {
+    invalidateRepoStatusCache(cwd)
   }
 
   return { ok: true }
@@ -460,7 +650,7 @@ async function reviewRevParse(repoPath, ref, gitBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review rev-parse' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Review rev-parse'))
   } catch {
     return null
   }
@@ -472,28 +662,42 @@ async function reviewRevParse(repoPath, ref, gitBin) {
   }
 }
 
+async function pushCurrentBranch(git, status): Promise<void> {
+  if (status.detached || !status.current || status.current === 'HEAD') {
+    throw new Error('Cannot push from a detached HEAD. Check out a branch first.')
+  }
+
+  if (status.tracking) {
+    await git.push()
+  } else {
+    await git.raw(['push', '-u', 'origin', status.current])
+  }
+}
+
 // Commit the working tree. Mirrors VS Code: if nothing is staged, stage
 // everything first ("commit all"), then commit. Optionally push afterward,
 // setting upstream on the first push.
 async function reviewCommit(repoPath, message, push, gitBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review commit' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review commit')
   const git = gitFor(cwd, gitBin)
-  const status = await git.status()
 
-  if (status.staged.length === 0) {
-    await git.raw(['add', '-A'])
-  }
+  try {
+    const status = await git.status(['--untracked-files=normal'])
 
-  await git.commit(message)
-
-  if (push) {
-    const fresh = await git.status()
-
-    if (fresh.tracking) {
-      await git.push()
-    } else if (fresh.current) {
-      await git.raw(['push', '-u', 'origin', fresh.current])
+    // Use `status.files.some(isStaged)` rather than `status.staged.length`:
+    // simple-git omits staged renames/copies (`R `, `RM`, `C `) from `status.staged`.
+    if (!status.files.some(isStaged)) {
+      await git.raw(['add', '-A'])
     }
+
+    await git.commit(message)
+
+    if (push) {
+      const fresh = await git.status(['--untracked-files=normal'])
+      await pushCurrentBranch(git, fresh)
+    }
+  } finally {
+    invalidateRepoStatusCache(cwd)
   }
 
   return { ok: true }
@@ -508,7 +712,7 @@ async function reviewCommitContext(repoPath, gitBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review commit context' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Review commit context'))
   } catch {
     return { diff: '', recent: '' }
   }
@@ -519,14 +723,14 @@ async function reviewCommitContext(repoPath, gitBin) {
   let status
 
   try {
-    status = await git.status()
+    status = await git.status(['--untracked-files=normal'])
   } catch {
     return { diff: '', recent: '' }
   }
 
   // What will land: staged changes if any, otherwise all tracked changes vs HEAD.
   let diff = capText(
-    status.staged.length > 0 ? await safe(['--cached']) : await safe(['HEAD']),
+    status.files.some(isStaged) ? await safe(['--cached']) : await safe(['HEAD']),
     COMMIT_CONTEXT_DIFF_MAX_CHARS,
     'diff truncated for commit-message generation'
   )
@@ -551,14 +755,14 @@ async function reviewCommitContext(repoPath, gitBin) {
 }
 
 async function reviewPush(repoPath, gitBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review push' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review push')
   const git = gitFor(cwd, gitBin)
-  const status = await git.status()
 
-  if (status.tracking) {
-    await git.push()
-  } else if (status.current) {
-    await git.raw(['push', '-u', 'origin', status.current])
+  try {
+    const status = await git.status(['--untracked-files=normal'])
+    await pushCurrentBranch(git, status)
+  } finally {
+    invalidateRepoStatusCache(cwd)
   }
 
   return { ok: true }
@@ -571,7 +775,7 @@ async function reviewShipInfo(repoPath, ghBin) {
   let cwd
 
   try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review ship info' })
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Review ship info'))
   } catch {
     return { ghReady: false, pr: null }
   }
@@ -601,7 +805,7 @@ async function reviewShipInfo(repoPath, ghBin) {
 // Create a PR for the current branch (pushing first so gh has a remote ref),
 // letting gh fill title/body from the commits. Returns the new PR url.
 async function reviewCreatePr(repoPath, gitBin, ghBin) {
-  const cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Review create PR' })
+  const { cwd } = await resolveRepoCwd(repoPath, 'Review create PR')
 
   await reviewPush(repoPath, gitBin).catch(() => undefined)
 
@@ -616,17 +820,7 @@ async function reviewCreatePr(repoPath, gitBin, ghBin) {
   return { url }
 }
 
-// Compact working-tree status for the composer coding rail: branch, ahead/behind,
-// per-state change counts, +/- vs HEAD, and a capped changed-file list.
-async function repoStatus(repoPath, gitBin) {
-  let cwd
-
-  try {
-    cwd = resolveRequestedPathForIpc(repoPath, { purpose: 'Repo status' })
-  } catch {
-    return null
-  }
-
+async function computeRepoStatus(cwd: string, gitBin) {
   // Session cwds can point at a deleted worktree for a moment (or forever in a
   // stale row). simple-git throws at construction time on a missing baseDir, so
   // fail soft and hide the coding rail instead of spamming IPC handler errors.
@@ -648,23 +842,28 @@ async function repoStatus(repoPath, gitBin) {
     return null
   }
 
-  let status
+  // Run `git status` and cached default-branch lookup in parallel so we don't
+  // pay sequential Windows process-spawn latency on every coding-rail refresh.
+  // `simple-git` defaults bare `-u` to recursive `all`, which can make a
+  // generated workspace consume gigabytes before the 200-row UI cap is
+  // applied; `normal` reports each untracked directory as one entry.
+  const [status, defaultBranch] = await Promise.all([
+    git.status(['--untracked-files=normal']).catch(() => null),
+    defaultBranchName(cwd, git).catch(() => null)
+  ])
 
-  try {
-    // The coding rail needs compact change truth, not every generated file.
-    // `simple-git` defaults bare `-u` to recursive `all`, which can make a
-    // generated workspace consume gigabytes before the 200-row UI cap is
-    // applied. `normal` reports each untracked directory as one entry.
-    status = await git.status(['--untracked-files=normal'])
-  } catch {
-    // Not a repo / git unavailable / remote backend.
+  if (!status) {
+    // Not a repo / git unavailable / remote backend — don't pin a stale null
+    // default branch entry if git is initialized here moments later.
+    defaultBranchCache.delete(cwd)
+
     return null
   }
 
   const detached = typeof status.detached === 'boolean' ? status.detached : !status.current
 
   const files = status.files.map(file => ({
-    path: file.path,
+    path: resolveRenamePath(file.path),
     staged: isStaged(file),
     unstaged: Boolean(file.working_dir && file.working_dir !== ' ' && file.working_dir !== '?'),
     untracked: file.index === '?' || file.working_dir === '?',
@@ -672,8 +871,9 @@ async function repoStatus(repoPath, gitBin) {
   }))
 
   const result = {
+    repoRoot: cwd,
     branch: detached ? null : status.current || null,
-    defaultBranch: await defaultBranchName(git),
+    defaultBranch,
     detached,
     ahead: status.ahead || 0,
     behind: status.behind || 0,
@@ -687,13 +887,18 @@ async function repoStatus(repoPath, gitBin) {
     files: files.slice(0, 200)
   }
 
-  // +/- vs HEAD (staged + unstaged tracked changes). No HEAD yet → leave 0.
-  try {
-    const summary = await git.diffSummary(['HEAD'])
-    result.added = summary.insertions
-    result.removed = summary.deletions
-  } catch {
-    // No commits yet.
+  // +/- vs HEAD (staged + unstaged tracked changes). Skip spawning `git diff`
+  // entirely when there are zero tracked modifications (clean or untracked-only).
+  const hasTrackedModifications = files.some(f => !f.untracked)
+
+  if (hasTrackedModifications) {
+    try {
+      const summary = await git.diffSummary(['--numstat', 'HEAD'])
+      result.added = summary.insertions
+      result.removed = summary.deletions
+    } catch {
+      // No commits yet.
+    }
   }
 
   // `git diff HEAD` ignores untracked files, so a turn that only creates new
@@ -701,29 +906,61 @@ async function repoStatus(repoPath, gitBin) {
   // review pane counted them. Fold top-level untracked file insertions into
   // `added`; directories reported by the compact `normal` scan intentionally
   // remain at zero rather than recursively walking their contents.
-  try {
-    const untracked = status.not_added.slice(0, 500)
+  if (status.not_added.length > 0) {
+    try {
+      const untracked = status.not_added.slice(0, 500)
 
-    for (let i = 0; i < untracked.length; i += UNTRACKED_LINE_COUNT_CONCURRENCY) {
-      const batch = await Promise.all(
-        untracked.slice(i, i + UNTRACKED_LINE_COUNT_CONCURRENCY).map(path => untrackedInsertions(cwd, path))
-      )
+      for (let i = 0; i < untracked.length; i += UNTRACKED_LINE_COUNT_CONCURRENCY) {
+        const batch = await Promise.all(
+          untracked.slice(i, i + UNTRACKED_LINE_COUNT_CONCURRENCY).map(relPath => untrackedInsertions(cwd, relPath))
+        )
 
-      result.added += batch.reduce((sum, n) => sum + n, 0)
+        result.added += batch.reduce((sum, n) => sum + n, 0)
+      }
+    } catch {
+      // Best-effort: a probe failure just leaves untracked lines uncounted.
     }
-  } catch {
-    // Best-effort: a probe failure just leaves untracked lines uncounted.
   }
 
   return result
+}
+
+// Compact working-tree status for the composer coding rail: branch, ahead/behind,
+// per-state change counts, +/- vs HEAD, and a capped changed-file list.
+// Coalesced per `cwd` (single-flight) so concurrent bursts share one git run,
+// without blind TTL reuse that would serve stale working-tree edits after a turn settles.
+async function repoStatus(repoPath, gitBin) {
+  let cwd
+
+  try {
+    ;({ cwd } = await resolveRepoCwd(repoPath, 'Repo status'))
+  } catch {
+    return null
+  }
+
+  const inflight = repoStatusInflight.get(cwd)
+
+  if (inflight) {
+    return inflight
+  }
+
+  const pending = computeRepoStatus(cwd, gitBin).finally(() => {
+    repoStatusInflight.delete(cwd)
+  })
+
+  repoStatusInflight.set(cwd, pending)
+
+  return pending
 }
 
 export {
   branchBase,
   fileDiffVsHead,
   gitFor,
+  invalidateRepoStatusCache,
   repoStatus,
   resolveRenamePath,
+  REVIEW_DIFF_MAX_CHARS,
   REVIEW_FILE_CAP,
   reviewCommit,
   reviewCommitContext,

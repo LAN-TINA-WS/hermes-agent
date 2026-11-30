@@ -1674,10 +1674,16 @@ class AIAgent:
             return False
 
         # Remove all reasoning tag variants (must match _strip_think_blocks)
-        cleaned = self._strip_think_blocks(content)
+        cleaned = self._strip_think_blocks(content).strip()
 
-        # Check if there's any non-whitespace content remaining
-        return bool(cleaned.strip())
+        # Treat a parroted "(empty)" sentinel as empty too: Hermes injects
+        # "(empty)" as a synthetic placeholder during empty-response nudges,
+        # and models under poisoned/long contexts occasionally echo those
+        # exact 7 characters back as a "final" answer.
+        if not cleaned or cleaned.lower() == "(empty)":
+            return False
+
+        return True
 
     def _strip_think_blocks(self, content: str) -> str:
         """Forwarder — see ``agent.agent_runtime_helpers.strip_think_blocks``."""
@@ -3334,9 +3340,13 @@ class AIAgent:
             return self.steer(cleaned)
 
         _model_active = getattr(self, "_model_request_active", None)
+        _backoff_active = getattr(self, "_retry_backoff_active", None)
         _redirect_lock = getattr(self, "_pending_redirect_lock", None)
         if _redirect_lock is None:
-            if _model_active is None or not _model_active.is_set():
+            if not (
+                (_model_active is not None and _model_active.is_set())
+                or (_backoff_active is not None and _backoff_active.is_set())
+            ):
                 return False
             existing = getattr(self, "_pending_redirect", None)
             if self._interrupt_requested and not existing:
@@ -3350,7 +3360,10 @@ class AIAgent:
             self._interrupt_message = None
         else:
             with _redirect_lock:
-                if _model_active is None or not _model_active.is_set():
+                if not (
+                    (_model_active is not None and _model_active.is_set())
+                    or (_backoff_active is not None and _backoff_active.is_set())
+                ):
                     # The response completed before we acquired the state lock.
                     # Reject so the surface queues a new turn.
                     return False
@@ -4234,6 +4247,18 @@ class AIAgent:
         except Exception:
             pass
 
+        # Close any direct Anthropic/httpx client held on this agent so its
+        # connection pool does not leak across gateway cache evictions.
+        try:
+            anth_client = getattr(self, "_anthropic_client", None)
+            if anth_client is not None:
+                self._anthropic_client = None
+                close_fn = getattr(anth_client, "close", None)
+                if callable(close_fn):
+                    close_fn()
+        except Exception:
+            pass
+
     def close(self) -> None:
         """Release all resources held by this agent instance.
 
@@ -4323,6 +4348,17 @@ class AIAgent:
         # sequential LLM calls; see _create_request_openai_client).
         try:
             self._close_cached_request_openai_client(reason="agent_close")
+        except Exception:
+            pass
+
+        # 6b2. Close the Anthropic/httpx client if present.
+        try:
+            anth_client = getattr(self, "_anthropic_client", None)
+            if anth_client is not None:
+                self._anthropic_client = None
+                close_fn = getattr(anth_client, "close", None)
+                if callable(close_fn):
+                    close_fn()
         except Exception:
             pass
 
@@ -4834,8 +4870,8 @@ class AIAgent:
             _mounts = {}
             if _proxy is None:
                 _mounts = {
-                    "http://": _httpx.HTTPTransport(verify=verify),
-                    "https://": _httpx.HTTPTransport(verify=verify),
+                    "http://": _httpx.HTTPTransport(verify=verify, limits=_limits),
+                    "https://": _httpx.HTTPTransport(verify=verify, limits=_limits),
                 }
             return _httpx.Client(
                 limits=_limits,
@@ -5089,6 +5125,8 @@ class AIAgent:
                         cached._hermes_session_id = str(getattr(self, "session_id", "") or "")
                     if hasattr(cached, "_status_callback"):
                         cached._status_callback = getattr(self, "_emit_status", None)
+                    if hasattr(cached, "_vertex_retry_attempt"):
+                        cached._vertex_retry_attempt = int(getattr(self, "_vertex_retry_attempt", 0) or 0)
                     return cached
                 # kwargs changed (credential rotation, provider failover),
                 # poisoned by a cross-thread abort (#29507), or externally
@@ -5103,6 +5141,8 @@ class AIAgent:
             # with an in-flight request on another thread).
             self._close_openai_client(stale, reason=f"reuse_evict:{reason}", shared=False)
         client = self._create_openai_client(request_kwargs, reason=reason, shared=False)
+        if hasattr(client, "_vertex_retry_attempt"):
+            client._vertex_retry_attempt = int(getattr(self, "_vertex_retry_attempt", 0) or 0)
         with self._openai_client_lock():
             cache = self._request_client_cache_ref()
             if cache["client"] is None:
@@ -5661,13 +5701,23 @@ class AIAgent:
         if not isinstance(base_url, str) or not base_url.strip():
             return False
 
-        if (self.api_key == token.strip()
-                and self.base_url.rstrip("/") == base_url.strip().rstrip("/")):
+        _kw_dict = getattr(self, "_client_kwargs", None)
+        _kw_base = (
+            str(_kw_dict.get("base_url", "") or "").rstrip("/")
+            if isinstance(_kw_dict, dict) and "base_url" in _kw_dict
+            else self.base_url.rstrip("/")
+        )
+        if (
+            self.api_key == token.strip()
+            and self.base_url.rstrip("/") == base_url.strip().rstrip("/")
+            and _kw_base == base_url.strip().rstrip("/")
+        ):
             return True
         self.api_key = token.strip()
         self.base_url = base_url.strip().rstrip("/")
-        self._client_kwargs["api_key"] = self.api_key
-        self._client_kwargs["base_url"] = self.base_url
+        if isinstance(_kw_dict, dict):
+            _kw_dict["api_key"] = self.api_key
+            _kw_dict["base_url"] = self.base_url
 
         if not self._replace_primary_openai_client(reason="vertex_credential_refresh"):
             return False
@@ -5830,20 +5880,25 @@ class AIAgent:
         if new_token == self._anthropic_api_key:
             return False
 
+        _drop_1m = bool(getattr(self, "_oauth_1m_beta_disabled", False))
         try:
-            self._anthropic_client.close()
-        except Exception:
-            pass
-
-        try:
-            self._anthropic_client = build_anthropic_client(
+            new_client = build_anthropic_client(
                 new_token,
                 getattr(self, "_anthropic_base_url", None),
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                drop_context_1m_beta=_drop_1m,
             )
         except Exception as exc:
             logger.warning("Failed to rebuild Anthropic client after credential refresh: %s", exc)
             return False
+
+        old_client = getattr(self, "_anthropic_client", None)
+        self._anthropic_client = new_client
+        if old_client is not None and old_client is not new_client:
+            try:
+                old_client.close()
+            except Exception:
+                pass
 
         self._anthropic_api_key = new_token
         # Update OAuth flag — token type may have changed (API key ↔ OAuth).
@@ -5971,20 +6026,26 @@ class AIAgent:
         if self.api_mode == "anthropic_messages":
             from agent.anthropic_adapter import build_anthropic_client, _is_oauth_token
 
-            try:
-                self._anthropic_client.close()
-            except Exception:
-                pass
-
-            self._anthropic_api_key = runtime_key
-            self._anthropic_base_url = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
-            self._anthropic_client = build_anthropic_client(
-                runtime_key, self._anthropic_base_url,
+            new_base = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
+            _drop_1m = bool(getattr(self, "_oauth_1m_beta_disabled", False))
+            new_client = build_anthropic_client(
+                runtime_key,
+                new_base,
                 timeout=get_provider_request_timeout(self.provider, self.model),
+                drop_context_1m_beta=_drop_1m,
             )
+            old_client = getattr(self, "_anthropic_client", None)
+            self._anthropic_client = new_client
+            self._anthropic_api_key = runtime_key
+            self._anthropic_base_url = new_base
             self._is_anthropic_oauth = _is_oauth_token(runtime_key) if self.provider == "anthropic" else False
             self.api_key = runtime_key
-            self.base_url = runtime_base.rstrip("/") if isinstance(runtime_base, str) else runtime_base
+            self.base_url = new_base
+            if old_client is not None and old_client is not new_client:
+                try:
+                    old_client.close()
+                except Exception:
+                    pass
             return
 
         self.api_key = runtime_key
@@ -6084,15 +6145,22 @@ class AIAgent:
         if getattr(self, "provider", None) == "bedrock":
             from agent.anthropic_adapter import build_anthropic_bedrock_client
             region = getattr(self, "_bedrock_region", "us-east-1") or "us-east-1"
-            self._anthropic_client = build_anthropic_bedrock_client(region)
+            new_client = build_anthropic_bedrock_client(region)
         else:
             from agent.anthropic_adapter import build_anthropic_client
-            self._anthropic_client = build_anthropic_client(
+            new_client = build_anthropic_client(
                 self._anthropic_api_key,
                 getattr(self, "_anthropic_base_url", None),
                 timeout=get_provider_request_timeout(self.provider, self.model),
                 drop_context_1m_beta=_drop_1m,
             )
+        old_client = getattr(self, "_anthropic_client", None)
+        self._anthropic_client = new_client
+        if old_client is not None and old_client is not new_client:
+            try:
+                old_client.close()
+            except Exception:
+                pass
 
     def _interruptible_api_call(self, api_kwargs: dict):
         """Forwarder — see ``agent.chat_completion_helpers.interruptible_api_call``."""
@@ -6611,28 +6679,48 @@ class AIAgent:
             "and any other notable visual information."
         )
 
-        vision_source = str(image_url or "")
+        vision_source = str(image_url or "").strip()
         cleanup_path: Optional[Path] = None
         if vision_source.startswith("data:"):
             vision_source, cleanup_path = self._materialize_data_url_for_vision(vision_source)
 
         description = ""
-        try:
-            from tools.vision_tools import vision_analyze_tool
+        succeeded = False
+        if not vision_source:
+            description = "Image analysis unavailable (empty or oversized image)."
+        else:
+            try:
+                from tools.vision_tools import vision_analyze_tool
 
-            result_json = asyncio.run(
-                vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)
-            )
-            result = json.loads(result_json) if isinstance(result_json, str) else {}
-            description = (result.get("analysis") or "").strip()
-        except Exception as e:
-            description = f"Image analysis failed: {e}"
-        finally:
-            if cleanup_path and cleanup_path.exists():
+                coro = vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)
                 try:
-                    cleanup_path.unlink()
-                except OSError:
-                    pass
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    result_json = asyncio.run(coro)
+                else:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=1) as _pool:
+                        result_json = _pool.submit(asyncio.run, coro).result()
+                result = json.loads(result_json) if isinstance(result_json, str) else {}
+                if (
+                    isinstance(result, dict)
+                    and result.get("success", True) is not False
+                    and not result.get("error")
+                ):
+                    description = (result.get("analysis") or "").strip()
+                    if description:
+                        succeeded = True
+                elif isinstance(result, dict) and result.get("error"):
+                    description = f"Image analysis failed: {result.get('error')}"
+            except Exception as e:
+                description = f"Image analysis failed: {e}"
+            finally:
+                if cleanup_path and cleanup_path.exists():
+                    try:
+                        cleanup_path.unlink()
+                    except OSError:
+                        pass
 
         if not description:
             description = "Image analysis failed."
@@ -6643,7 +6731,8 @@ class AIAgent:
                 f"\n[If you need a closer look, use vision_analyze with image_url: {vision_source}]"
             )
 
-        self._anthropic_image_fallback_cache[cache_key] = note
+        if succeeded:
+            self._anthropic_image_fallback_cache[cache_key] = note
         return note
 
     def _model_supports_vision(self) -> bool:

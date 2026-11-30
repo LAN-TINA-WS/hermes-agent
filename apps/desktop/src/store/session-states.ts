@@ -69,19 +69,29 @@ export function setSessionStalled(storedSessionId: string | null | undefined, st
 
 // --- Watchdog: marks busy sessions quiet after 8 min of stream silence -----
 export const SESSION_WATCHDOG_TIMEOUT_MS = 8 * 60 * 1000
+const WATCHDOG_REARM_THROTTLE_MS = 1_000
 const sessionWatchdogTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const sessionWatchdogArmedAt = new Map<string, number>()
 
 function armWatchdog(runtimeId: string) {
+  const now = Date.now()
   const existing = sessionWatchdogTimers.get(runtimeId)
+  const armedAt = sessionWatchdogArmedAt.get(runtimeId)
+
+  if (existing && armedAt !== undefined && now - armedAt < WATCHDOG_REARM_THROTTLE_MS) {
+    return
+  }
 
   if (existing) {
     clearTimeout(existing)
   }
 
+  sessionWatchdogArmedAt.set(runtimeId, now)
   sessionWatchdogTimers.set(
     runtimeId,
     setTimeout(() => {
       sessionWatchdogTimers.delete(runtimeId)
+      sessionWatchdogArmedAt.delete(runtimeId)
       const current = $sessionStates.get()[runtimeId]
 
       if (current?.busy) {
@@ -98,6 +108,8 @@ function clearWatchdog(runtimeId: string) {
     clearTimeout(t)
     sessionWatchdogTimers.delete(runtimeId)
   }
+
+  sessionWatchdogArmedAt.delete(runtimeId)
 }
 
 // --- Settle grace: keeps a just-finished session in the sidebar merge set ---
@@ -236,6 +248,7 @@ export function clearAllSessionStates() {
   }
 
   sessionWatchdogTimers.clear()
+  sessionWatchdogArmedAt.clear()
   settledExpiry.clear()
   $stalledSessionIds.set([])
   $sessionStates.set({})
@@ -434,8 +447,15 @@ export function patchSessionTile(storedSessionId: string, patch: Partial<Session
 }
 
 /** Drop live runtime bindings so every tile re-resumes — used on gateway
- *  reconnect, where a respawned backend re-mints (recycles) runtime ids. */
-export function resetTileRuntimeBindings() {
+ *  reconnect, where a respawned backend re-mints (recycles) runtime ids.
+ *  When `profile` is provided, only resets bindings if that profile matches the
+ *  currently displayed tile set so background reconnects never wipe another
+ *  profile's live tiles. */
+export function resetTileRuntimeBindings(profile?: string | null) {
+  if (profile && normalizeProfileKey(profile) !== profileKey()) {
+    return
+  }
+
   const tiles = $sessionTiles.get()
 
   if (tiles.some(t => t.runtimeId)) {
@@ -470,6 +490,8 @@ export interface SessionTileDelegate {
   branchSession(storedSessionId: string): Promise<void>
   /** Delete a stored session (the sidebar's delete, incl. tile cleanup). */
   deleteSession(storedSessionId: string): Promise<void>
+  /** Drop any buffered streaming deltas for a runtime session without flushing. */
+  discardQueuedDeltas?(runtimeId: string): void
   /** Run a slash command against a tile's session (app-level effects — e.g.
    *  branch/handoff — act on the main surface, as they should). */
   executeSlash(rawCommand: string, sessionId: string): Promise<void>

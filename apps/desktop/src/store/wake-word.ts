@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 
+import { translateNow } from '@/i18n'
 import { type ClientWakeCaptureHandle, startClientWakeCapture } from '@/lib/wake-client-capture'
 import { $gateway } from '@/store/gateway'
 
@@ -7,6 +8,15 @@ import { $gateway } from '@/store/gateway'
 // the single source of truth (the listener lives in the backend and is shared
 // with the TUI under a single-owner mic lease); this atom is the renderer's
 // cache of that truth, refreshed from every wake.* RPC response we see.
+
+export type WakeNoticeCode =
+  | 'arming'
+  | 'client_mic_failed'
+  | 'disabled'
+  | 'disabled_for_surface'
+  | 'not_owner'
+  | 'owned'
+  | 'unavailable'
 
 export interface WakeWordState {
   /** Wake word can run at all (deps + mic + key). With `enabled` false too, hides the toggle. */
@@ -17,6 +27,8 @@ export interface WakeWordState {
   listening: boolean
   /** Last failure reason/hint (start refused, unavailable, …) for the tooltip. */
   notice: string
+  /** Structured code for localizable built-in notices (null when raw backend hint/error). */
+  noticeCode: WakeNoticeCode | null
   /** A toggle RPC is in flight — guards double-clicks. */
   pending: boolean
   /** Human-facing wake phrase, e.g. "hey hermes". */
@@ -28,6 +40,7 @@ const INITIAL_WAKE_WORD_STATE: WakeWordState = {
   enabled: false,
   listening: false,
   notice: '',
+  noticeCode: null,
   pending: false,
   phrase: ''
 }
@@ -36,11 +49,31 @@ export const $wakeWord = atom<WakeWordState>(INITIAL_WAKE_WORD_STATE)
 
 /** Active client mic stream for remote wake (capture: client). */
 let clientCapture: ClientWakeCaptureHandle | null = null
+/** Monotonic generation token guarding async `startClientWakeCapture` against
+ *  interleaved stop/restart calls so stale mic streams are stopped immediately. */
+let captureGen = 0
+let lastClientCaptureParams: { frameLength?: number } | null = null
 
 /** Stop client-side PCM capture (also called on wake.detected before voice). */
 export function stopClientCapture(): void {
+  captureGen += 1
   clientCapture?.stop()
   clientCapture = null
+  lastClientCaptureParams = null
+}
+
+/** Restart active client capture (e.g. after switching the browser microphone). */
+export async function restartClientCaptureIfActive(): Promise<void> {
+  if (!clientCapture || !lastClientCaptureParams) {
+    return
+  }
+
+  const params = lastClientCaptureParams
+  await maybeStartClientCapture({
+    capture: 'client',
+    frame_length: params.frameLength,
+    started: true
+  })
 }
 
 async function maybeStartClientCapture(result: WakeStartResponse | null | undefined): Promise<void> {
@@ -56,17 +89,34 @@ async function maybeStartClientCapture(result: WakeStartResponse | null | undefi
     return
   }
 
+  const gen = ++captureGen
+
   try {
-    clientCapture = await startClientWakeCapture({
+    const handle = await startClientWakeCapture({
       frameLength: result.frame_length,
       request: gatewayRequester
     })
+
+    if (gen !== captureGen) {
+      handle.stop()
+
+      return
+    }
+
+    clientCapture = handle
+    lastClientCaptureParams = { frameLength: result.frame_length }
   } catch (error) {
+    if (gen !== captureGen) {
+      return
+    }
+
     const current = $wakeWord.get()
+    const hasMessage = error instanceof Error && Boolean(error.message)
     $wakeWord.set({
       ...current,
       listening: false,
-      notice: error instanceof Error ? error.message : 'Failed to open the client microphone for wake word',
+      notice: hasMessage ? error.message : translateNow('storeNotices.wakeWord.openMicFailed'),
+      noticeCode: hasMessage ? null : 'client_mic_failed',
       pending: false
     })
 
@@ -129,6 +179,23 @@ export interface WakeInputDeviceStatus {
   selector?: number | string | null
 }
 
+export interface WakeInputDeviceInfo {
+  channels: number
+  default_samplerate: number
+  hostapi: string
+  index: number
+  is_default: boolean
+  name: string
+  recommended_16k: boolean
+  selector: string
+}
+
+export interface WakeDevicesResponse {
+  configured?: number | string | null
+  current?: WakeInputDeviceStatus
+  devices?: WakeInputDeviceInfo[]
+}
+
 /** Minimal requester shape — satisfied by both `useGatewayRequest`'s
  *  `requestGateway` and the `$gateway` instance wrapper below. */
 export type WakeRequester = <T>(method: string, params?: Record<string, unknown>) => Promise<T>
@@ -142,7 +209,7 @@ const gatewayRequester: WakeRequester = async <T>(method: string, params: Record
   const gateway = $gateway.get()
 
   if (!gateway) {
-    throw new Error('Hermes gateway unavailable')
+    throw new Error(translateNow('storeNotices.wakeWord.gatewayUnavailable'))
   }
 
   return method === 'wake.start'
@@ -153,40 +220,71 @@ const gatewayRequester: WakeRequester = async <T>(method: string, params: Record
 // Friendly text for the gateway's wake refusal codes (mirrors the TUI's
 // START_REASON_TEXT). Unknown codes fall through raw so new server-side
 // codes stay visible instead of silently disappearing.
-const REASON_TEXT: Record<string, string> = {
-  disabled: 'click to enable',
-  disabled_for_surface: 'scoped to another surface (config wake_word.surface)',
-  not_owner: 'another surface owns the listener',
-  owned: 'another surface owns the listener',
-  unavailable: 'unavailable'
+const REASON_I18N_KEY: Record<string, string> = {
+  disabled: 'storeNotices.wakeWord.clickToEnable',
+  disabled_for_surface: 'storeNotices.wakeWord.scopedOtherSurface',
+  not_owner: 'storeNotices.wakeWord.ownedByOtherSurface',
+  owned: 'storeNotices.wakeWord.ownedByOtherSurface',
+  unavailable: 'storeNotices.wakeWord.unavailable'
 }
 
-const noticeFrom = (result: { hint?: string; reason?: string | null } | null | undefined): string => {
+const noticeFrom = (
+  result: { hint?: string; reason?: string | null } | null | undefined
+): { notice: string; noticeCode: WakeNoticeCode | null } => {
   const hint = result?.hint?.trim()
 
   if (hint) {
-    return hint
+    return { notice: hint, noticeCode: null }
   }
 
   const reason = result?.reason?.trim()
 
-  return reason ? (REASON_TEXT[reason] ?? reason) : ''
+  if (!reason) {
+    return { notice: '', noticeCode: null }
+  }
+
+  if (reason in REASON_I18N_KEY) {
+    return {
+      notice: translateNow(REASON_I18N_KEY[reason]!),
+      noticeCode: reason as WakeNoticeCode
+    }
+  }
+
+  return { notice: reason, noticeCode: null }
 }
 
 /** Sync the atom from a `wake.status` payload (mount / gateway-ready). */
 export function applyWakeStatus(status: WakeStatusResponse | null | undefined): void {
   const current = $wakeWord.get()
   const listening = Boolean(status?.listening)
+
+  // If the backend stopped listening (e.g. another surface claimed ownership,
+  // config disabled, or engine failed), tear down any local client mic stream.
+  if (!listening) {
+    stopClientCapture()
+  }
+
   // "Armed but deaf" keeps its input-device hint visible in the tooltip even
   // though the toggle shows listening.
   const silent = Boolean(status?.audio_silent)
+  const resolved = listening && !silent ? { notice: '', noticeCode: null } : noticeFrom(status)
+
+  // Preserve an explicit error notice (e.g. from a just-failed restart/toggle)
+  // when a subsequent status refresh returns no hint while still not listening.
+  const preserveError =
+    !listening &&
+    !resolved.notice &&
+    Boolean(current.notice) &&
+    current.noticeCode !== 'arming' &&
+    current.noticeCode !== 'disabled'
 
   $wakeWord.set({
     ...current,
     available: Boolean(status?.available),
     enabled: Boolean(status?.enabled),
     listening,
-    notice: listening && !silent ? '' : noticeFrom(status),
+    notice: preserveError ? current.notice : resolved.notice,
+    noticeCode: preserveError ? current.noticeCode : resolved.noticeCode,
     phrase: status?.phrase?.trim() || current.phrase
   })
 }
@@ -203,6 +301,7 @@ export function applyWakeStartResult(result: WakeStartResponse | null | undefine
       enabled: true,
       listening: true,
       notice: '',
+      noticeCode: null,
       pending: false,
       phrase: result.phrase?.trim() || current.phrase
     })
@@ -212,6 +311,7 @@ export function applyWakeStartResult(result: WakeStartResponse | null | undefine
   }
 
   stopClientCapture()
+  const resolved = noticeFrom(result)
 
   $wakeWord.set({
     ...current,
@@ -221,7 +321,8 @@ export function applyWakeStartResult(result: WakeStartResponse | null | undefine
     // refusals instead of vanishing mid-session.
     available: result?.reason === 'unavailable' ? false : current.available,
     listening: false,
-    notice: noticeFrom(result),
+    notice: resolved.notice,
+    noticeCode: resolved.noticeCode,
     pending: false
   })
 }
@@ -230,13 +331,15 @@ export function applyWakeStartResult(result: WakeStartResponse | null | undefine
  *  still means WE are not listening, so the toggle lands on off either way. */
 export function applyWakeStopResult(result: WakeStopResponse | null | undefined): void {
   const current = $wakeWord.get()
+  const resolved = result?.stopped ? { notice: '', noticeCode: null } : noticeFrom(result)
 
   stopClientCapture()
   $wakeWord.set({
     ...current,
     enabled: result?.disabled_persisted ? false : current.enabled,
     listening: false,
-    notice: result?.stopped ? '' : noticeFrom(result),
+    notice: resolved.notice,
+    noticeCode: resolved.noticeCode,
     pending: false
   })
 }
@@ -297,7 +400,8 @@ export async function toggleWakeWord(request: WakeRequester = gatewayRequester):
     ...state,
     // First arm may lazy-install the detection engine — say so instead of
     // freezing a silent disabled button for the duration.
-    notice: state.listening ? '' : 'arming — first use may take a minute while the engine installs',
+    notice: state.listening ? '' : translateNow('storeNotices.wakeWord.armingInstall'),
+    noticeCode: state.listening ? null : 'arming',
     pending: true
   })
 
@@ -322,6 +426,7 @@ export async function toggleWakeWord(request: WakeRequester = gatewayRequester):
     $wakeWord.set({
       ...current,
       notice: error instanceof Error ? error.message : String(error),
+      noticeCode: null,
       pending: false
     })
   }
@@ -398,6 +503,74 @@ export async function resumeWakeAfterVoice(request: WakeRequester = gatewayReque
     }
 
     await sleep(1500)
+  }
+}
+
+/** Query available backend PortAudio input devices for wake-word selection. */
+export async function fetchWakeInputDevices(
+  request: WakeRequester = gatewayRequester
+): Promise<WakeDevicesResponse | null> {
+  try {
+    return await request<WakeDevicesResponse>('wake.devices', {})
+  } catch {
+    return null
+  }
+}
+
+/** Refresh the live wake-word status from the gateway. */
+export async function refreshWakeStatus(
+  request: WakeRequester = gatewayRequester
+): Promise<WakeStatusResponse | null> {
+  try {
+    const status = await request<WakeStatusResponse>('wake.status', {
+      client_capture: true,
+      surface: 'gui'
+    })
+
+    applyWakeStatus(status)
+
+    return status
+  } catch {
+    return null
+  }
+}
+
+/** Restart the active wake-word listener after config edits (mic/phrase/provider). */
+export async function restartWakeWord(request: WakeRequester = gatewayRequester): Promise<void> {
+  const state = $wakeWord.get()
+
+  if (state.pending) {
+    return
+  }
+
+  $wakeWord.set({
+    ...state,
+    notice: translateNow('storeNotices.wakeWord.armingInstall'),
+    noticeCode: 'arming',
+    pending: true
+  })
+
+  try {
+    stopClientCapture()
+
+    const result = await request<WakeStartResponse>('wake.start', {
+      client_capture: true,
+      persist: true,
+      restart: true,
+      surface: 'gui'
+    })
+
+    applyWakeStartResult(result)
+  } catch (error) {
+    const current = $wakeWord.get()
+
+    $wakeWord.set({
+      ...current,
+      listening: false,
+      notice: error instanceof Error ? error.message : String(error),
+      noticeCode: null,
+      pending: false
+    })
   }
 }
 

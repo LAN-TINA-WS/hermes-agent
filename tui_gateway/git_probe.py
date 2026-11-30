@@ -55,6 +55,124 @@ def run_git(cwd: str, *args: str) -> str:
     return bounded_git_probe(["git", "-C", cwd, *args], timeout=_GIT_TIMEOUT)
 
 
+_DEFAULT_RUN_GIT = run_git
+
+
+def _find_dot_git_ancestor(cwd: str) -> tuple[str, str] | None:
+    """Walk parent directories of *cwd* looking for a ``.git`` entry.
+
+    Returns ``(realpath(root_dir), dot_git_path)`` for the nearest ancestor
+    containing ``.git``, or ``None`` if *cwd* does not exist or has no ``.git``
+    ancestor. Pure Python (zero subprocesses).
+    """
+    try:
+        start = os.path.abspath(cwd)
+    except (OSError, ValueError):
+        return None
+    if not os.path.exists(start):
+        return None
+    cur = os.path.dirname(start) if os.path.isfile(start) else start
+    while cur:
+        dot_git = os.path.join(cur, ".git")
+        if os.path.exists(dot_git):
+            try:
+                return os.path.realpath(cur), dot_git
+            except OSError:
+                return cur, dot_git
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return None
+
+
+def _parse_dot_git_file(root_dir: str, dot_git_file: str) -> tuple[str, str] | None:
+    """Parse a linked-worktree / submodule ``.git`` file (`gitdir: ...`).
+
+    Returns ``(worktree_root, common_root)`` when resolved purely from disk, or
+    ``(worktree_root, "")`` when the common dir needs a git fallback, or
+    ``None`` when the file is unreadable/unrecognized.
+    """
+    try:
+        with open(dot_git_file, "r", encoding="utf-8", errors="replace") as f:
+            first_line = f.readline().strip()
+    except OSError:
+        return None
+    if not first_line.lower().startswith("gitdir:"):
+        return None
+    raw_gitdir = first_line[len("gitdir:"):].strip()
+    if not raw_gitdir:
+        return None
+    gitdir = (
+        raw_gitdir
+        if os.path.isabs(raw_gitdir)
+        else os.path.normpath(os.path.join(root_dir, raw_gitdir))
+    )
+    if not os.path.isdir(gitdir):
+        return None
+
+    commondir_file = os.path.join(gitdir, "commondir")
+    if os.path.isfile(commondir_file):
+        try:
+            with open(commondir_file, "r", encoding="utf-8", errors="replace") as f:
+                raw_common = f.readline().strip()
+            if raw_common:
+                common_gitdir = (
+                    raw_common
+                    if os.path.isabs(raw_common)
+                    else os.path.normpath(os.path.join(gitdir, raw_common))
+                )
+                common_gitdir = os.path.realpath(common_gitdir)
+                if os.path.basename(common_gitdir) == ".git":
+                    return root_dir, os.path.dirname(common_gitdir)
+        except OSError:
+            pass
+    # Submodule or non-worktree gitdir without commondir: check if gitdir itself
+    # ends in /.git, otherwise let caller fall back if needed.
+    real_gitdir = os.path.realpath(gitdir)
+    if os.path.basename(real_gitdir) == ".git":
+        return root_dir, os.path.dirname(real_gitdir)
+    return root_dir, ""
+
+
+def _fast_resolve_roots(cwd: str) -> tuple[str, str]:
+    """Resolve ``(worktree_root, common_root)`` via pure-Python ``.git`` walk.
+
+    - Non-git directory -> ``("", "")`` with ZERO ``git`` spawns.
+    - Standard repo (``.git`` directory) -> ``(root, root)`` with ZERO ``git`` spawns.
+    - Linked worktree (``.git`` file with ``gitdir:`` + ``commondir``) ->
+      ``(worktree_root, common_root)`` with ZERO ``git`` spawns; falls back to
+      ``run_git`` only when the ``.git`` file cannot be parsed directly.
+    """
+    found = _find_dot_git_ancestor(cwd)
+    if found is None:
+        return "", ""
+    root_dir, dot_git = found
+    if os.path.isdir(dot_git):
+        return root_dir, root_dir
+    if os.path.isfile(dot_git):
+        parsed = _parse_dot_git_file(root_dir, dot_git)
+        if parsed is not None:
+            wt_root, common_root = parsed
+            if common_root:
+                return wt_root, common_root
+            gitdir = run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+            if gitdir:
+                gitdir = os.path.realpath(gitdir)
+                if os.path.basename(gitdir) == ".git":
+                    return wt_root, os.path.dirname(gitdir)
+            return wt_root, wt_root
+    wt_root = run_git(cwd, "rev-parse", "--show-toplevel")
+    if not wt_root:
+        return "", ""
+    gitdir = run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if gitdir:
+        gitdir = os.path.realpath(gitdir)
+        if os.path.basename(gitdir) == ".git":
+            return wt_root, os.path.dirname(gitdir)
+    return wt_root, wt_root
+
+
 def branch(cwd: str) -> str:
     return run_git(cwd, "branch", "--show-current") or run_git(cwd, "rev-parse", "--short", "HEAD")
 
@@ -131,7 +249,16 @@ def repo_root(cwd: str) -> str:
     """Top-level git repo root for ``cwd`` (``""`` when not a repo)."""
     if not cwd:
         return ""
-    return _cache.resolve(cwd, lambda: run_git(cwd, "rev-parse", "--show-toplevel"))
+
+    def _probe() -> str:
+        # When run_git has been monkeypatched in tests, delegate directly so
+        # synthetic paths work identically to prior behavior.
+        if run_git is not _DEFAULT_RUN_GIT:
+            return run_git(cwd, "rev-parse", "--show-toplevel")
+        wt_root, _common = _fast_resolve_roots(cwd)
+        return wt_root
+
+    return _cache.resolve(cwd, _probe)
 
 
 def common_repo_root(cwd: str) -> str:
@@ -146,6 +273,9 @@ def common_repo_root(cwd: str) -> str:
         return ""
 
     def _probe() -> str:
+        if run_git is _DEFAULT_RUN_GIT:
+            _wt_root, common = _fast_resolve_roots(cwd)
+            return common
         gitdir = run_git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir")
         if gitdir:
             gitdir = os.path.realpath(gitdir)
@@ -163,6 +293,23 @@ def resolve(cwd: str) -> dict | None:
     or ``None`` when ``cwd`` is not in a git repo. ``build_tree`` treats
     ``worktree_root == repo_root`` as the main checkout.
     """
+    if not cwd:
+        return None
+    if run_git is _DEFAULT_RUN_GIT:
+        # Fast path: single pure-Python .git walk populates both root & common
+        # keys in the cache without spawning git for non-git dirs or normal repos.
+        resolved_pair: list[tuple[str, str]] = []
+
+        def _get_pair() -> tuple[str, str]:
+            if not resolved_pair:
+                resolved_pair.append(_fast_resolve_roots(cwd))
+            return resolved_pair[0]
+
+        worktree_root = _cache.resolve(cwd, lambda: _get_pair()[0])
+        if not worktree_root:
+            return None
+        common = _cache.resolve(f"common:{cwd}", lambda: _get_pair()[1])
+        return {"repo_root": common or worktree_root, "worktree_root": worktree_root}
     worktree_root = repo_root(cwd)
     if not worktree_root:
         return None

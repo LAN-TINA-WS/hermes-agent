@@ -33,8 +33,70 @@ Substrate facts (verified May 2026):
 
 from __future__ import annotations
 
+import copy
+import json
+import os
+import threading
+import time
 from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Optional
+
+_MODEL_OPTIONS_CACHE_TTL_SECONDS: float = 30.0
+_MODEL_OPTIONS_CACHE_LOCK = threading.Lock()
+_MODEL_OPTIONS_CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def invalidate_model_options_cache() -> None:
+    """Clear the 30s in-memory cache for :func:`build_model_options_payload`."""
+    with _MODEL_OPTIONS_CACHE_LOCK:
+        _MODEL_OPTIONS_CACHE.clear()
+
+
+def _file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _model_options_cache_key(
+    ctx: "ConfigContext",
+    *,
+    explicit_only: bool,
+    include_unconfigured: bool,
+) -> tuple:
+    from hermes_constants import get_hermes_home
+
+    home = get_hermes_home()
+    config_sig = _file_sig(home / "config.yaml")
+    auth_sig = _file_sig(home / "auth.json")
+    dotenv_sig = _file_sig(home / ".env")
+    try:
+        user_provs_sig = json.dumps(ctx.user_providers or {}, sort_keys=True, default=str)
+    except Exception:
+        user_provs_sig = repr(ctx.user_providers)
+    try:
+        custom_provs_sig = json.dumps(ctx.custom_providers or [], sort_keys=True, default=str)
+    except Exception:
+        custom_provs_sig = repr(ctx.custom_providers)
+    env_sig = hash(tuple(sorted(os.environ.items())))
+    return (
+        str(home),
+        config_sig,
+        auth_sig,
+        dotenv_sig,
+        env_sig,
+        ctx.current_provider,
+        ctx.current_model,
+        ctx.current_base_url,
+        user_provs_sig,
+        custom_provs_sig,
+        tuple(ctx.excluded_providers or ()),
+        bool(explicit_only),
+        bool(include_unconfigured),
+    )
 
 
 # ─── Public types ───────────────────────────────────────────────────────
@@ -298,10 +360,26 @@ def build_model_options_payload(
       cache so live catalogs repopulate fully
     """
     refresh = bool(refresh)
-    return build_models_payload(
+    explicit_only_flag = bool(explicit_only)
+    include_unconfigured_flag = bool(include_unconfigured)
+    cache_key = _model_options_cache_key(
         ctx,
-        explicit_only=bool(explicit_only),
-        include_unconfigured=bool(include_unconfigured),
+        explicit_only=explicit_only_flag,
+        include_unconfigured=include_unconfigured_flag,
+    )
+    if refresh:
+        invalidate_model_options_cache()
+    else:
+        now = time.monotonic()
+        with _MODEL_OPTIONS_CACHE_LOCK:
+            cached = _MODEL_OPTIONS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _MODEL_OPTIONS_CACHE_TTL_SECONDS:
+            return copy.deepcopy(cached[1])
+
+    payload = build_models_payload(
+        ctx,
+        explicit_only=explicit_only_flag,
+        include_unconfigured=include_unconfigured_flag,
         picker_hints=True,
         canonical_order=True,
         pricing=True,
@@ -311,6 +389,9 @@ def build_model_options_payload(
         probe_custom_providers=refresh,
         probe_current_custom_provider=not refresh,
     )
+    with _MODEL_OPTIONS_CACHE_LOCK:
+        _MODEL_OPTIONS_CACHE[cache_key] = (time.monotonic(), copy.deepcopy(payload))
+    return payload
 
 
 # ─── Public: auxiliary-task pickers ─────────────────────────────────────
@@ -759,15 +840,47 @@ def _apply_pricing(
     # Resolve Nous free-tier once (cached in models.py for the TTL window).
     nous_free_tier: Optional[bool] = None
 
+    # Only fetch live pricing for authenticated rows (unconfigured providers
+    # don't need remote pricing probes on Settings open), and fan out any
+    # eligible fetches concurrently instead of blocking serially.
+    eligible_slugs: list[str] = []
+    seen_eligible: set[str] = set()
+    for row in rows:
+        if row.get("authenticated") is False:
+            continue
+        slug = str(row.get("slug", "")).lower()
+        if not slug or not (row.get("models") or []) or slug in seen_eligible:
+            continue
+        if slug in ("openrouter", "ai-gateway", "novita", "deepinfra", "fireworks", "nous"):
+            seen_eligible.add(slug)
+            eligible_slugs.append(slug)
+
+    pricing_by_slug: dict[str, dict] = {}
+    if len(eligible_slugs) == 1:
+        s0 = eligible_slugs[0]
+        try:
+            pricing_by_slug[s0] = get_pricing_for_provider(s0) or {}
+        except Exception:
+            pricing_by_slug[s0] = {}
+    elif eligible_slugs:
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _fetch_one(s: str) -> tuple[str, dict]:
+            try:
+                return s, get_pricing_for_provider(s) or {}
+            except Exception:
+                return s, {}
+
+        with ThreadPoolExecutor(max_workers=min(4, len(eligible_slugs))) as pool:
+            for s, data in pool.map(_fetch_one, eligible_slugs):
+                pricing_by_slug[s] = data
+
     for row in rows:
         slug = str(row.get("slug", "")).lower()
         models = row.get("models") or []
         if not models:
             continue
-        try:
-            raw_pricing = get_pricing_for_provider(slug) or {}
-        except Exception:
-            raw_pricing = {}
+        raw_pricing = pricing_by_slug.get(slug) or {}
         if not raw_pricing:
             continue
 

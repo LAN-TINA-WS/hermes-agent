@@ -1,4 +1,14 @@
-import { DEFAULT_REASONING_EFFORT, reasoningEffortLabel } from '@/lib/reasoning-effort'
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import {
+  DEFAULT_REASONING_EFFORT,
+  reasoningEffortLabel,
+  registerReasoningEffortLabelLookup
+} from '@/lib/reasoning-effort'
+
+registerReasoningEffortLabelLookup(
+  key => TRANSLATIONS[getRuntimeI18nLocale()].composerExtras.reasoningEffortLabels[key]
+)
 
 /** Which model/provider pair a picker should mark "current". SessionView state
  *  also drives the composer label, so a complete pair there wins over an older
@@ -44,12 +54,18 @@ export function modelBaseId(model: string): string {
 // Trailing model-id variants that should render as a grayed tag beside the
 // name (e.g. "Opus 4.8" + "Fast") rather than collapsing two distinct ids to
 // the same display name.
-const VARIANT_TAGS: ReadonlyArray<readonly [RegExp, string]> = [
-  [/-fast$/i, 'Fast'],
-  [/-thinking$/i, 'Thinking'],
-  [/-preview$/i, 'Preview'],
-  [/-latest$/i, 'Latest']
+type ModelVariantKey = 'fast' | 'latest' | 'preview' | 'thinking'
+
+const VARIANT_TAGS: ReadonlyArray<readonly [RegExp, ModelVariantKey]> = [
+  [/-fast$/i, 'fast'],
+  [/-thinking$/i, 'thinking'],
+  [/-preview$/i, 'preview'],
+  [/-latest$/i, 'latest']
 ]
+
+function modelStatusLabels() {
+  return TRANSLATIONS[getRuntimeI18nLocale()].composerExtras.modelStatusLabels
+}
 
 const titleCase = (text: string): string => text.replace(/\b\w/g, char => char.toUpperCase()).trim()
 
@@ -72,12 +88,13 @@ function prettifyBase(base: string): string {
 /** Split a model id into a clean display name plus an optional grayed variant
  *  tag, so distinct ids (e.g. `…-4.8` vs `…-4.8-fast`) don't collapse. */
 export function modelDisplayParts(model: string): { name: string; tag: string } {
+  const labels = modelStatusLabels()
   let base = modelBaseId(model)
   let tag = ''
 
-  for (const [pattern, label] of VARIANT_TAGS) {
+  for (const [pattern, key] of VARIANT_TAGS) {
     if (pattern.test(base)) {
-      tag = label
+      tag = labels[key]
       base = base.replace(pattern, '')
 
       break
@@ -87,7 +104,7 @@ export function modelDisplayParts(model: string): { name: string; tag: string } 
   // Drop a trailing date-pin (`…-20251101`) — snapshot noise, not a name.
   base = base.replace(/-\d{8}$/, '')
 
-  return { name: prettifyBase(base) || model.trim() || 'No model', tag }
+  return { name: prettifyBase(base) || model.trim() || labels.noModel, tag }
 }
 
 /** Friendly one-line model name for menus and the status bar. */
@@ -113,7 +130,7 @@ export function formatModelStatusLabel(
   // Fast is shown when the speed=fast param is on (options.fastMode) OR the
   // active model is a `…-fast` variant (fast via a separate model id).
   if (options?.fastMode || /-fast$/i.test(modelBaseId(model))) {
-    parts.push('Fast')
+    parts.push(modelStatusLabels().fast)
   }
 
   // Always surface the effort so the current reasoning level is visible at a

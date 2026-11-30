@@ -13,11 +13,12 @@ the late-binding seam in :mod:`hermes_cli.web_deps` so tests that
 """
 
 import asyncio  # noqa: F401 — used by handlers
+import json
 import logging
 import time  # noqa: F401
 from typing import Any, Dict, List, Optional  # noqa: F401
 
-from fastapi import APIRouter, HTTPException, Query, Request  # noqa: F401
+from fastapi import APIRouter, HTTPException, Query, Request, Response  # noqa: F401
 
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import (
@@ -281,35 +282,7 @@ async def search_sessions(
                 sid = lineage_tip(root)
                 payload["session_id"] = sid
                 payload["lineage_root"] = root
-                try:
-                    row = db.get_session_rich_row(sid)
-                except Exception:
-                    row = None
-                if row:
-                    payload.update(
-                        {
-                            "id": row.get("id") or sid,
-                            "source": row.get("source"),
-                            "model": row.get("model"),
-                            "title": row.get("title"),
-                            "started_at": row.get("started_at"),
-                            "ended_at": row.get("ended_at"),
-                            "last_active": row.get("last_active") or row.get("started_at"),
-                            "is_active": (
-                                row.get("ended_at") is None
-                                and (now - (row.get("last_active") or row.get("started_at") or 0)) < 300
-                            ),
-                            "message_count": row.get("message_count") or 0,
-                            "tool_call_count": row.get("tool_call_count") or 0,
-                            "input_tokens": row.get("input_tokens") or 0,
-                            "output_tokens": row.get("output_tokens") or 0,
-                            "preview": row.get("preview"),
-                            "parent_session_id": row.get("parent_session_id"),
-                            "archived": bool(row.get("archived")),
-                        }
-                    )
-                else:
-                    payload["id"] = sid
+                payload["id"] = sid
                 seen[root] = payload
 
             # Direct ID matches first: users often paste a session id from CLI,
@@ -380,6 +353,67 @@ async def search_sessions(
                         "session_started": m.get("session_started"),
                     },
                 )
+
+            # Batch-hydrate matched sessions with compact_rows=True (skips
+            # the system_prompts blob join and replaces N+1 queries with 1).
+            matched_sids = [
+                p["session_id"] for p in seen.values() if p.get("session_id")
+            ]
+            rich_rows: Dict[str, Dict[str, Any]] = {}
+            if matched_sids:
+                batch_fn = getattr(db, "_get_session_rich_rows_batch", None)
+                if callable(batch_fn):
+                    try:
+                        rich_rows = batch_fn(matched_sids, compact_rows=True) or {}
+                    except TypeError:
+                        try:
+                            rich_rows = batch_fn(matched_sids) or {}
+                        except Exception:
+                            rich_rows = {}
+                    except Exception:
+                        rich_rows = {}
+                else:
+                    single_fn = getattr(db, "get_session_rich_row", None)
+                    if callable(single_fn):
+                        for sid in matched_sids:
+                            try:
+                                row = single_fn(sid, compact_rows=True)
+                            except TypeError:
+                                try:
+                                    row = single_fn(sid)
+                                except Exception:
+                                    row = None
+                            except Exception:
+                                row = None
+                            if row:
+                                rich_rows[sid] = row
+
+            for payload in seen.values():
+                sid = payload["session_id"]
+                row = rich_rows.get(sid)
+                if row:
+                    payload.update(
+                        {
+                            "id": row.get("id") or sid,
+                            "source": row.get("source"),
+                            "model": row.get("model"),
+                            "title": row.get("title"),
+                            "started_at": row.get("started_at"),
+                            "ended_at": row.get("ended_at"),
+                            "last_active": row.get("last_active") or row.get("started_at"),
+                            "is_active": (
+                                row.get("ended_at") is None
+                                and (now - (row.get("last_active") or row.get("started_at") or 0)) < 300
+                            ),
+                            "message_count": row.get("message_count") or 0,
+                            "tool_call_count": row.get("tool_call_count") or 0,
+                            "input_tokens": row.get("input_tokens") or 0,
+                            "output_tokens": row.get("output_tokens") or 0,
+                            "preview": row.get("preview"),
+                            "parent_session_id": row.get("parent_session_id"),
+                            "archived": bool(row.get("archived")),
+                        }
+                    )
             return {"results": list(seen.values())}
         finally:
             db.close()
@@ -608,6 +642,31 @@ async def get_session_latest_descendant(
     }
 
 
+_LARGE_MESSAGES_JSON_MSG_THRESHOLD = 20
+_LARGE_MESSAGES_JSON_BYTES_THRESHOLD = 32_768
+
+
+def _is_large_messages_payload(messages: Any) -> bool:
+    if not isinstance(messages, list):
+        return False
+    if len(messages) >= _LARGE_MESSAGES_JSON_MSG_THRESHOLD:
+        return True
+    est = 0
+    for m in messages:
+        if isinstance(m, dict):
+            content = m.get("content")
+            if isinstance(content, str):
+                est += len(content)
+            elif content is not None:
+                est += len(str(content))
+            tc = m.get("tool_calls")
+            if tc:
+                est += len(str(tc))
+            if est >= _LARGE_MESSAGES_JSON_BYTES_THRESHOLD:
+                return True
+    return False
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str,
@@ -634,23 +693,36 @@ async def get_session_messages(
                 )
             except TypeError:
                 messages = db.get_messages(sid, limit=_limit, offset=offset)
-            return sid, _limit, messages
+            payload = {
+                "session_id": sid,
+                "messages": messages,
+                "pagination": {
+                    "limit": _limit,
+                    "offset": offset,
+                    "returned": len(messages),
+                },
+            }
+            # Serialize large transcripts inside the worker thread so multi-MB
+            # json.dumps() never blocks the asyncio event loop.
+            if _is_large_messages_payload(messages):
+                payload_bytes = json.dumps(
+                    payload,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    default=str,
+                ).encode("utf-8")
+                return ("bytes", payload_bytes)
+            return ("dict", payload)
         finally:
             db.close()
 
     result = await asyncio.to_thread(_read)
     if result is None:
         raise HTTPException(status_code=404, detail="Session not found")
-    sid, _limit, messages = result
-    return {
-        "session_id": sid,
-        "messages": messages,
-        "pagination": {
-            "limit": _limit,
-            "offset": offset,
-            "returned": len(messages),
-        },
-    }
+    kind, data = result
+    if kind == "bytes":
+        return Response(content=data, media_type="application/json")
+    return data
 
 
 @manage_router.delete("/api/sessions/{session_id}")
@@ -682,16 +754,23 @@ async def delete_session_endpoint(session_id: str, profile: Optional[str] = None
 
 
 @manage_router.patch("/api/sessions/{session_id}")
-async def rename_session_endpoint(session_id: str, body: SessionRename):
+async def rename_session_endpoint(
+    session_id: str,
+    body: SessionRename,
+    profile: Optional[str] = None,
+):
     """Update a session: rename, archive, and/or pin it.
 
     ``title`` renames (empty/null clears the title); ``archived`` soft-hides or
     restores the session; ``pinned`` sets the durable keep flag (exempts the
     session from the auto-archive sweep). Any field may be omitted. ``profile``
-    targets another profile's session.
+    targets another profile's session (accepting either ``body.profile`` or
+    the ``?profile=`` query parameter).
     """
+    target_profile = body.profile or profile
+
     def _rename():
-        db = _open_session_db_for_profile(body.profile, read_only=False)
+        db = _open_session_db_for_profile(target_profile, read_only=False)
         try:
             sid = db.resolve_session_id(session_id)
             if not sid:

@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useRef } from 'react'
 
+import { useI18n } from '@/i18n'
 import {
   initialQuickComposerState,
   QUICK_TARGET_CURRENT,
@@ -8,6 +9,11 @@ import {
   quickComposerReducer,
   type QuickComposerState
 } from '@/store/quick-entry'
+
+const SELECT_OPTION_STYLE = {
+  background: 'var(--ui-bg-elevated, var(--dt-popover))',
+  color: 'var(--foreground, #eee)'
+} as const
 
 /**
  * The Quick Entry composer — the whole renderer surface of the global-hotkey
@@ -26,6 +32,8 @@ import {
  * the primary renderer's normal prompt-submit path.
  */
 export function QuickEntryApp() {
+  const { t } = useI18n()
+  const q = t.quickEntry
   const inputRef = useRef<HTMLInputElement>(null)
 
   // The reducer returns { send, state }; this wrapper performs the side effect
@@ -110,7 +118,7 @@ export function QuickEntryApp() {
             ›
           </span>
           <input
-            aria-label="Quick Entry"
+            aria-label={q.ariaLabel}
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
@@ -123,6 +131,10 @@ export function QuickEntryApp() {
             }}
             onChange={event => dispatch({ draft: event.target.value, type: 'edit' })}
             onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return
+              }
+
               if (event.key === 'Enter' && !event.shiftKey) {
                 event.preventDefault()
                 dispatch({ type: 'submit' })
@@ -131,7 +143,7 @@ export function QuickEntryApp() {
                 dispatch({ type: 'dismiss' })
               }
             }}
-            placeholder={state.connected ? 'Ask Hermes…' : 'Not connected — open Hermes to reconnect'}
+            placeholder={state.connected ? q.placeholder : q.disconnectedPlaceholder}
             ref={inputRef}
             spellCheck={false}
             style={{
@@ -158,34 +170,41 @@ export function QuickEntryApp() {
               userSelect: 'none'
             }}
           >
-            Send to
+            {q.sendTo}
           </label>
           <select
-            aria-label="Target session"
+            aria-label={q.targetSessionAria}
             disabled={!state.connected}
             id="quick-entry-target"
             onChange={event => dispatch({ target: event.target.value, type: 'target' })}
             onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return
+              }
+
               if (event.key === 'Escape') {
                 event.preventDefault()
                 dispatch({ type: 'dismiss' })
               }
             }}
             style={{
-              background: 'transparent',
+              ...SELECT_OPTION_STYLE,
               border: '1px solid var(--ui-stroke-secondary, rgba(127,127,127,0.35))',
               borderRadius: 6,
-              color: 'var(--foreground, #eee)',
               fontSize: 11,
               maxWidth: 320,
               padding: '2px 6px'
             }}
             value={state.target}
           >
-            <option value={QUICK_TARGET_CURRENT}>Current chat</option>
-            <option value={QUICK_TARGET_NEW}>New session</option>
+            <option style={SELECT_OPTION_STYLE} value={QUICK_TARGET_CURRENT}>
+              {q.currentChat}
+            </option>
+            <option style={SELECT_OPTION_STYLE} value={QUICK_TARGET_NEW}>
+              {q.newSession}
+            </option>
             {state.sessions.map(session => (
-              <option key={session.id} value={session.id}>
+              <option key={session.id} style={SELECT_OPTION_STYLE} value={session.id}>
                 {session.title}
               </option>
             ))}

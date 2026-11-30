@@ -8,6 +8,8 @@ import { chatMessageText, textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $composerAttachments, $composerDraft, type ComposerAttachment, setComposerDraft } from '@/store/composer'
 import { $queuedPromptsBySession, getQueuedPrompts } from '@/store/composer-queue'
+import { $backgroundStatusBySession } from '@/store/composer-status'
+import { $gateway } from '@/store/gateway'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import {
   $activeSessionId,
@@ -26,6 +28,7 @@ import {
   setSessions
 } from '@/store/session'
 import { $sessionStates, clearAllSessionStates, dropSessionState, publishSessionState } from '@/store/session-states'
+import { $subagentsBySession } from '@/store/subagents'
 import { sessionWaitStatus, setSessionWaitStatus } from '@/store/wait-status'
 import { $wakeWord, resetWakeWordState } from '@/store/wake-word'
 import type { SessionInfo } from '@/types/hermes'
@@ -83,6 +86,7 @@ async function actRender(ui: React.ReactElement) {
 interface HarnessHandle {
   activeSessionIdRef: MutableRefObject<string | null>
   cancelRun: () => Promise<void>
+  cancelRunRaw: () => Promise<void>
   editMessage: (edited: Parameters<ReturnType<typeof usePromptActions>['editMessage']>[0]) => Promise<void>
   reloadFromMessage: (parentId: null | string) => Promise<void>
   restoreToMessage: (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => Promise<void>
@@ -110,10 +114,12 @@ function Harness({
   selectedStoredSessionIdRef: selectedStoredSessionIdRefProp,
   storedSessionId,
   activeSessionId,
-  createBackendSessionForSend
+  createBackendSessionForSend,
+  discardQueuedDeltas
 }: {
   activeSessionIdRef?: MutableRefObject<string | null>
   busyRef?: MutableRefObject<boolean>
+  discardQueuedDeltas?: (sessionId: string) => void
   getRoutedStoredSessionId?: () => null | string
   getRuntimeIdForStoredSession?: (storedSessionId: string) => null | string
   getRouteToken?: () => string
@@ -159,6 +165,7 @@ function Harness({
     branchCurrentSession: async () => true,
     busyRef: localBusyRef,
     createBackendSessionForSend: createBackendSessionForSend ?? (async () => RUNTIME_SESSION_ID),
+    discardQueuedDeltas,
     getRoutedStoredSessionId: getRoutedStoredSessionId ?? (() => null),
     getRuntimeIdForStoredSession: getRuntimeIdForStoredSession ?? (() => null),
     getRouteToken: getRouteToken ?? (() => 'token'),
@@ -186,6 +193,7 @@ function Harness({
       activeSessionIdRef,
       cancelRun: (...args: Parameters<typeof actions.cancelRun>) =>
         act(async () => actions.cancelRun(...args)) as Promise<void>,
+      cancelRunRaw: actions.cancelRun,
       editMessage: (...args: Parameters<typeof actions.editMessage>) =>
         act(async () => actions.editMessage(...args)) as Promise<void>,
       reloadFromMessage: (...args: Parameters<typeof actions.reloadFromMessage>) =>
@@ -2254,7 +2262,8 @@ describe('usePromptActions restoreToMessage', () => {
         session_id: RUNTIME_SESSION_ID,
         text: 'first prompt',
         truncate_before_user_ordinal: 0,
-        confirm_empty_truncate: true
+        confirm_empty_truncate: true,
+        truncate_expected_text: 'first prompt'
       },
       1_800_000
     )
@@ -2322,7 +2331,8 @@ describe('usePromptActions restoreToMessage', () => {
         session_id: RUNTIME_SESSION_ID,
         text: 'first prompt',
         truncate_before_user_ordinal: 0,
-        confirm_empty_truncate: true
+        confirm_empty_truncate: true,
+        truncate_expected_text: 'first prompt'
       },
       1_800_000
     )
@@ -2368,7 +2378,8 @@ describe('usePromptActions restoreToMessage', () => {
         session_id: RUNTIME_SESSION_ID,
         text: 'first prompt',
         truncate_before_user_ordinal: 0,
-        confirm_empty_truncate: true
+        confirm_empty_truncate: true,
+        truncate_expected_text: 'first prompt'
       },
       1_800_000
     )
@@ -4512,6 +4523,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
     })
 
     let submitCount = 0
+
     const requestGateway = vi.fn(async (method: string) => {
       if (method === 'prompt.submit') {
         submitCount += 1
@@ -4560,6 +4572,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
           return next
         }
       })
+
       submitFn = actions.submitText
 
       return null
@@ -4628,6 +4641,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
       { id: 'u2', parts: [textPart('second')], role: 'user' as const, timestamp: 2 },
       { id: 'a2', parts: [textPart('reply 2')], role: 'assistant' as const, timestamp: 3 }
     ]
+
     setMessages(initialMessages)
 
     let latestState: Record<string, unknown> | undefined
@@ -4652,6 +4666,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
 
   it('T5-P1-3: cancelRun and redirectPrompt snapshot targetStoredId and ignore stale resume after switch', async () => {
     let resolveResume!: (val: { session_id: string }) => void
+
     const requestGateway = vi.fn(async (method: string) => {
       if (method === 'session.interrupt' || method === 'session.redirect') {
         throw new Error('session not found')
@@ -4692,6 +4707,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
         sttEnabled: false,
         updateSessionState: (_sid, updater) => updater(createClientSessionState('stored-A'))
       })
+
       cancelFn = actions.cancelRun
       redirectFn = actions.redirectPrompt
 
@@ -4796,5 +4812,217 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
     const messages = capturedStates.at(-1)?.messages as { id: string; role: string }[]
     expect(messages.map(m => m.role)).toEqual(['user', 'assistant', 'user'])
     expect(messages[1]?.id).toBe('a-live')
+  })
+
+  it('cancelRun preserves running background processes and running background subagents', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    const gatewayRequest = vi.fn(async () => ({}))
+    const prevGateway = $gateway.get()
+    $gateway.set({ request: gatewayRequest } as never)
+    $backgroundStatusBySession.set({
+      [RUNTIME_SESSION_ID]: [
+        { id: 'proc_keepalive', state: 'running', title: 'python -u keepalive.py', type: 'background' }
+      ]
+    })
+    $subagentsBySession.set({
+      [RUNTIME_SESSION_ID]: [
+        {
+          filesRead: [],
+          filesWritten: [],
+          goal: 'still running bg child',
+          id: 'sub-run',
+          parentId: null,
+          startedAt: 1_700_000_000_000,
+          status: 'running',
+          stream: [],
+          taskCount: 1,
+          taskIndex: 0,
+          toolCount: 2,
+          updatedAt: 1_700_000_001_000
+        },
+        {
+          filesRead: [],
+          filesWritten: [],
+          goal: 'already done child',
+          id: 'sub-done',
+          parentId: null,
+          startedAt: 1_700_000_000_000,
+          status: 'completed',
+          stream: [],
+          taskCount: 1,
+          taskIndex: 0,
+          toolCount: 5,
+          updatedAt: 1_700_000_002_000
+        }
+      ]
+    })
+
+    try {
+      let handle: HarnessHandle | null = null
+      await actRender(
+        <Harness
+          onReady={h => (handle = h)}
+          refreshSessions={async () => undefined}
+          requestGateway={requestGateway}
+        />
+      )
+
+      await handle!.cancelRun()
+
+      expect(requestGateway).toHaveBeenCalledWith('session.interrupt', { session_id: RUNTIME_SESSION_ID })
+      expect(requestGateway).not.toHaveBeenCalledWith('process.kill', expect.anything())
+      expect(gatewayRequest).not.toHaveBeenCalledWith('process.kill', expect.anything())
+      expect($backgroundStatusBySession.get()[RUNTIME_SESSION_ID]).toEqual([
+        { id: 'proc_keepalive', state: 'running', title: 'python -u keepalive.py', type: 'background' }
+      ])
+      expect($subagentsBySession.get()[RUNTIME_SESSION_ID]?.map(s => s.id)).toEqual(['sub-run'])
+    } finally {
+      $gateway.set(prevGateway)
+      $backgroundStatusBySession.set({})
+      $subagentsBySession.set({})
+    }
+  })
+
+  it('cancelRun prunes delegate-tool fallback subagent placeholders and discards queued deltas', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    const discardQueuedDeltas = vi.fn()
+
+    $subagentsBySession.set({
+      [RUNTIME_SESSION_ID]: [
+        {
+          filesRead: [],
+          filesWritten: [],
+          goal: 'native running child',
+          id: 'sub-native-1',
+          parentId: null,
+          startedAt: 1_700_000_000_000,
+          status: 'running',
+          stream: [],
+          taskCount: 1,
+          taskIndex: 0,
+          updatedAt: 1_700_000_001_000
+        },
+        {
+          filesRead: [],
+          filesWritten: [],
+          goal: 'fallback placeholder',
+          id: 'delegate-tool:call-1:0',
+          parentId: null,
+          startedAt: 1_700_000_000_000,
+          status: 'running',
+          stream: [],
+          taskCount: 1,
+          taskIndex: 0,
+          updatedAt: 1_700_000_001_000
+        }
+      ]
+    })
+
+    try {
+      let handle: HarnessHandle | null = null
+      await actRender(
+        <Harness
+          discardQueuedDeltas={discardQueuedDeltas}
+          onReady={h => (handle = h)}
+          refreshSessions={async () => undefined}
+          requestGateway={requestGateway}
+        />
+      )
+
+      await handle!.cancelRun()
+
+      expect(discardQueuedDeltas).toHaveBeenCalledWith(RUNTIME_SESSION_ID)
+      expect($subagentsBySession.get()[RUNTIME_SESSION_ID]?.map(s => s.id)).toEqual(['sub-native-1'])
+    } finally {
+      $subagentsBySession.set({})
+    }
+  })
+
+  it('discardQueuedDeltas is invoked on submit, restoreToMessage, and editMessage', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    const discardQueuedDeltas = vi.fn()
+
+    const initialMessages = [
+      { id: 'u1', role: 'user' as const, parts: [textPart('first prompt')] },
+      { id: 'a1', role: 'assistant' as const, parts: [textPart('first reply')] }
+    ]
+
+    setMessages(initialMessages)
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        discardQueuedDeltas={discardQueuedDeltas}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={initialMessages}
+      />
+    )
+
+    await handle!.submitText('second prompt')
+    expect(discardQueuedDeltas).toHaveBeenCalledWith(RUNTIME_SESSION_ID)
+    discardQueuedDeltas.mockClear()
+
+    await handle!.restoreToMessage('u1')
+    expect(discardQueuedDeltas).toHaveBeenCalledWith(RUNTIME_SESSION_ID)
+    discardQueuedDeltas.mockClear()
+
+    setMessages(initialMessages)
+    await handle!.editMessage({
+      content: [{ text: 'edited prompt', type: 'text' }],
+      parentId: 'u1',
+      role: 'user',
+      sourceId: 'u1'
+    } as never)
+    expect(discardQueuedDeltas).toHaveBeenCalledWith(RUNTIME_SESSION_ID)
+  })
+
+  it('late cancelRun resolution does not clobber Turn 2 busy state on the same session', async () => {
+    let resolveInterrupt!: () => void
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.interrupt') {
+        return new Promise<void>(resolve => {
+          resolveInterrupt = resolve
+        }) as never
+      }
+
+      return {} as never
+    })
+
+    const busyRef = { current: true }
+    setBusy(true)
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        busyRef={busyRef}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+      />
+    )
+
+    let cancelPromise!: Promise<void>
+    act(() => {
+      cancelPromise = handle!.cancelRunRaw()
+    })
+
+    await waitFor(() => expect(resolveInterrupt).toBeTypeOf('function'))
+
+    // Simulate Turn 2 starting via queue drain BEFORE Turn 1's session.interrupt resolves.
+    await handle!.submitText('turn 2 follow-up', { fromQueue: true })
+    expect(busyRef.current).toBe(true)
+    expect($busy.get()).toBe(true)
+
+    // Now Turn 1's interrupt resolves — its releaseBusy() MUST NOT clobber Turn 2's busy=true!
+    await act(async () => {
+      resolveInterrupt()
+      await cancelPromise
+    })
+
+    expect(busyRef.current).toBe(true)
+    expect($busy.get()).toBe(true)
   })
 })

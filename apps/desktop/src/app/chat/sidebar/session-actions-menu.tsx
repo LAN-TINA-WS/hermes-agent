@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
+import { atom } from 'nanostores'
 import type * as React from 'react'
-import { useEffect, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useRef, useState } from 'react'
 
 import { openSession } from '@/app/open-session'
 import {
@@ -172,7 +173,71 @@ function MoveToProjectItems({ kit, sessionId, profile }: { kit: MenuKit; session
   )
 }
 
-function useSessionActions({
+interface RenameDialogTarget {
+  currentTitle: string
+  profile?: string
+  sessionId: string
+}
+
+const $renameDialogTarget = atom<RenameDialogTarget | null>(null)
+const RenameDialogHostContext = createContext(false)
+
+/** Open the single shared RenameSessionDialog for any session row/tab/header. */
+export function openRenameSessionDialog(target: RenameDialogTarget): void {
+  $renameDialogTarget.set(target)
+}
+
+function SharedRenameSessionDialog() {
+  const target = useStore($renameDialogTarget)
+
+  if (!target) {
+    return null
+  }
+
+  return (
+    <RenameSessionDialog
+      currentTitle={target.currentTitle}
+      onOpenChange={open => {
+        if (!open) {
+          $renameDialogTarget.set(null)
+        }
+      }}
+      open
+      profile={target.profile}
+      sessionId={target.sessionId}
+    />
+  )
+}
+
+/**
+ * Mount once at app/section level so sidebar rows never instantiate 2×N closed
+ * Radix Dialogs. Nested hosts collapse to a pass-through.
+ */
+export function RenameSessionDialogHost({ children }: { children?: React.ReactNode }) {
+  const alreadyHosted = useContext(RenameDialogHostContext)
+
+  if (alreadyHosted) {
+    return <>{children}</>
+  }
+
+  return (
+    <RenameDialogHostContext.Provider value>
+      {children}
+      <SharedRenameSessionDialog />
+    </RenameDialogHostContext.Provider>
+  )
+}
+
+interface SessionActionsMenuItemsProps extends SessionActions {
+  kit: MenuKit
+  onRequestRename: () => void
+}
+
+// Rendered as a child component inside Radix MenuContent so closed sidebar rows
+// run ZERO store subscriptions ($sessionTiles, $selectedStoredSessionId) and
+// zero menu item allocations until a row's menu is actually opened.
+function SessionActionsMenuItems({
+  kit,
   sessionId,
   title,
   pinned = false,
@@ -183,12 +248,12 @@ function useSessionActions({
   onDelete,
   onClose,
   onHideTabBar,
+  onRequestRename,
   surface = 'row',
   tabPaneId
-}: SessionActions) {
+}: SessionActionsMenuItemsProps) {
   const { t } = useI18n()
   const r = t.sidebar.row
-  const [renameOpen, setRenameOpen] = useState(false)
   const tiles = useStore($sessionTiles)
   const selectedStoredSessionId = useStore($selectedStoredSessionId)
 
@@ -240,7 +305,7 @@ function useSessionActions({
       label: r.rename,
       onSelect: () => {
         triggerHaptic('selection')
-        setRenameOpen(true)
+        onRequestRename()
       }
     }),
     spec({
@@ -368,7 +433,7 @@ function useSessionActions({
     }
   ]
 
-  const renderItems = (kit: MenuKit) => (
+  return (
     <>
       {openItems.map(item => renderActionItem(kit, item))}
       {openItems.length > 0 && <kit.Separator />}
@@ -427,18 +492,42 @@ function useSessionActions({
       )}
     </>
   )
+}
 
-  const renameDialog = (
-    <RenameSessionDialog
-      currentTitle={title}
-      onOpenChange={setRenameOpen}
-      open={renameOpen}
-      profile={profile}
-      sessionId={sessionId}
-    />
+function useSessionActionsMenu(actions: SessionActions) {
+  const hasHost = useContext(RenameDialogHostContext)
+  const [localRenameOpen, setLocalRenameOpen] = useState(false)
+
+  const onRequestRename = () => {
+    if (hasHost) {
+      openRenameSessionDialog({
+        currentTitle: actions.title,
+        profile: actions.profile,
+        sessionId: actions.sessionId
+      })
+    } else {
+      setLocalRenameOpen(true)
+    }
+  }
+
+  const renderItems = (kit: MenuKit) => (
+    <SessionActionsMenuItems {...actions} kit={kit} onRequestRename={onRequestRename} />
   )
 
-  return { renameDialog, renderItems }
+  // Only mounts when rendered standalone (outside RenameSessionDialogHost) AND
+  // the user actually clicked Rename — zero closed dialogs in the tree.
+  const fallbackRenameDialog =
+    !hasHost && localRenameOpen ? (
+      <RenameSessionDialog
+        currentTitle={actions.title}
+        onOpenChange={setLocalRenameOpen}
+        open
+        profile={actions.profile}
+        sessionId={actions.sessionId}
+      />
+    ) : null
+
+  return { fallbackRenameDialog, renderItems }
 }
 
 interface SessionActionsMenuProps
@@ -448,7 +537,7 @@ interface SessionActionsMenuProps
 
 export function SessionActionsMenu({ children, align = 'end', sideOffset = 6, ...actions }: SessionActionsMenuProps) {
   const { t } = useI18n()
-  const { renameDialog, renderItems } = useSessionActions(actions)
+  const { fallbackRenameDialog, renderItems } = useSessionActionsMenu(actions)
 
   return (
     <>
@@ -461,7 +550,7 @@ export function SessionActionsMenu({ children, align = 'end', sideOffset = 6, ..
       >
         {children}
       </ActionsMenu>
-      {renameDialog}
+      {fallbackRenameDialog}
     </>
   )
 }
@@ -472,14 +561,14 @@ interface SessionContextMenuProps extends SessionActions {
 
 export function SessionContextMenu({ children, ...actions }: SessionContextMenuProps) {
   const { t } = useI18n()
-  const { renameDialog, renderItems } = useSessionActions(actions)
+  const { fallbackRenameDialog, renderItems } = useSessionActionsMenu(actions)
 
   return (
     <>
       <ActionsContextMenu ariaLabel={t.sidebar.row.sessionActions} contentClassName="w-40" items={renderItems}>
         {children}
       </ActionsContextMenu>
-      {renameDialog}
+      {fallbackRenameDialog}
     </>
   )
 }

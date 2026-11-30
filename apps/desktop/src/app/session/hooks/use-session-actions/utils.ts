@@ -1,11 +1,14 @@
 import { textWithoutReferenceLines } from '@/components/assistant-ui/reference-kinds'
 import { getSession } from '@/hermes'
-import { assistantTextPart, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
+import { translateNow } from '@/i18n'
+import { assistantTextPart, type ChatMessage, chatMessageText, textPart, upsertToolPart } from '@/lib/chat-messages'
 import { normalizePersonalityValue } from '@/lib/chat-runtime'
 import { embeddedImageUrls, textWithoutEmbeddedImages } from '@/lib/embedded-images'
 import { reconcileApprovalModeForProfile } from '@/store/approval-mode'
+import { $clarifyRequests, normalizeChoices, setClarifyRequest, warnDroppedChoices } from '@/store/clarify'
 import { requestDesktopOnboardingForCredentialWarning } from '@/store/onboarding'
 import { $activeGatewayProfile, $profiles, normalizeProfileKey } from '@/store/profile'
+import { setApprovalRequest, setSecretRequest, setSudoRequest } from '@/store/prompts'
 import {
   $currentCwd,
   $sessions,
@@ -211,6 +214,7 @@ export function chatPartsEquivalent(aPart: ChatMessage['parts'][number], bPart: 
       toolCallId?: string
       toolName?: string
     }
+
     const bCall = bPart as {
       argsText?: string
       isError?: boolean
@@ -341,6 +345,7 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
 
     const byRowId = message.rowId !== undefined ? previousByRowId.get(message.rowId) : undefined
     const byRoleOrdinal = !byRowId ? previousByRoleOrdinal.get(`${message.role}:${ordinal}`) : undefined
+
     const previousEntry =
       byRowId ??
       (byRoleOrdinal &&
@@ -363,6 +368,7 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
 
     const previousIsTrailingLive = previousEntry.index > lastPrevUserIdx && isLiveTailRow(previous)
     const nextIsTrailingProjection = nextIndex > lastNextUserIdx && isActiveLiveProjectionRow(message)
+
     const sameRowOrTrailingLive =
       (previousIsTrailingLive && nextIsTrailingProjection) ||
       (message.rowId !== undefined && message.rowId === previous.rowId) ||
@@ -584,6 +590,7 @@ export function preserveLocalPendingTurnMessages(
 
   if (newestOptimisticUser) {
     const newestIdx = previousMessages.indexOf(newestOptimisticUser)
+
     const hasSettledAssistantAfter = previousMessages
       .slice(newestIdx + 1)
       .some(candidate => candidate.role === 'assistant' && !candidate.hidden && candidate.pending !== true)
@@ -607,6 +614,7 @@ export function preserveLocalPendingTurnMessages(
   for (let index = nextMessages.length - 1; index >= 0; index -= 1) {
     if (nextMessages[index].role === 'assistant' && !nextMessages[index].hidden) {
       lastNextAssistantIdx = index
+
       break
     }
   }
@@ -618,13 +626,16 @@ export function preserveLocalPendingTurnMessages(
       .map(message => normalizeUserText(chatMessageText(message)))
       .filter(Boolean)
   )
+
   const latestAuthoritativeUser = [...nextMessages].reverse().find(message => message.role === 'user')
   const latestPreviousUser = lastPrevUserIdx >= 0 ? previousMessages[lastPrevUserIdx] : null
   const latestNextUser = lastNextUserIdx >= 0 ? nextMessages[lastNextUserIdx] : null
+
   const trailingUserMatches =
     !latestPreviousUser ||
     !latestNextUser ||
     normalizeUserText(chatMessageText(latestPreviousUser)) === normalizeUserText(chatMessageText(latestNextUser))
+
   const trailingCommittedNextAssistants = nextMessages
     .slice(lastNextUserIdx + 1)
     .filter(
@@ -635,6 +646,7 @@ export function preserveLocalPendingTurnMessages(
         !candidate.id.startsWith('assistant-stream-') &&
         !candidate.id.startsWith('inflight-assistant-')
     )
+
   const preserved: ChatMessage[] = []
   // Authoritative id → richer local pending row. Replacing (not appending)
   // avoids painting both the empty inflight shell and the full stream bubble.
@@ -702,6 +714,7 @@ export function preserveLocalPendingTurnMessages(
     // re-appended at the bottom of the chat (#70209 / multi-step ghost-surfing).
     if (isPendingAssistant && message.pending !== true) {
       const normalizedLocal = normalizeUserText(chatMessageText(message))
+
       const alreadyInNext = nextMessages.some(candidate => {
         if (candidate.role !== 'assistant' || candidate.hidden) {
           return false
@@ -873,6 +886,7 @@ export function appendLiveSessionProjection(
           (candidate.error && normalizeRunText(candidate.error) === normalizeRunText(inflightError)))
       ) {
         alreadyHasError = true
+
         break
       }
     }
@@ -934,6 +948,7 @@ export function appendLiveSessionProjection(
 
       if (candidate.role === 'assistant' && !candidate.hidden && isLiveTailRow(candidate)) {
         firstTrailingLiveAssistantIdx = i
+
         break
       }
     }
@@ -1052,6 +1067,7 @@ export function appendLiveSessionProjection(
         }
 
         const existingText = chatMessageText(message).trim()
+
         const shouldExtendText =
           !hasStructuralParts(message) &&
           inflightAssistant.trim().length > 0 &&
@@ -1077,6 +1093,7 @@ export function appendLiveSessionProjection(
       // Avoid id collision with a historical error row from an earlier turn
       // that still carries `assistant-stream-${sessionId}`.
       const hasHistoricalStreamIdCollision = baseMessages.some(message => message.id === liveStreamId)
+
       const projectedAssistantId = hasHistoricalStreamIdCollision
         ? `${liveStreamId}-turn-${Math.max(0, effectiveLatestUserIndex + 1)}`
         : liveStreamId
@@ -1115,19 +1132,172 @@ export const toBranchMessages = (messages: ChatMessage[]): BranchMessage[] =>
     .map(message => ({ content: chatMessageText(message), role: message.role, source: message }))
     .filter(({ content, role }) => content.trim() && (role === 'assistant' || role === 'user'))
 
+function ensurePendingClarifyToolRow(
+  messages: ChatMessage[],
+  requestId: string,
+  question: string,
+  choices: string[] | null
+): ChatMessage[] {
+  const alreadyPresent = messages.some(message =>
+    message.parts.some(part => part.type === 'tool-call' && part.toolCallId === requestId)
+  )
+
+  if (alreadyPresent) {
+    return messages
+  }
+
+  const clarifyPayload = {
+    args: { choices: choices ?? [], question },
+    name: 'clarify',
+    tool_id: requestId
+  }
+
+  const last = messages.at(-1)
+
+  if (last && last.role === 'assistant' && !last.hidden && !last.error) {
+    const nextParts = upsertToolPart(last.parts, clarifyPayload, 'running')
+
+    return [...messages.slice(0, -1), { ...last, parts: nextParts }]
+  }
+
+  return [
+    ...messages,
+    {
+      id: `assistant-clarify-${requestId}`,
+      role: 'assistant',
+      parts: upsertToolPart([], clarifyPayload, 'running'),
+      pending: true
+    }
+  ]
+}
+
+/**
+ * Hydrate backend `pending_prompts` from `session.resume` / `session.activate`
+ * into the prompt stores and transcript (so a replayed `clarify.request` is
+ * never wiped by the subsequent `messagesForView` overwrite). Also preserves
+ * any live clarify request already parked for `sessionId` before the RPC
+ * response settled.
+ */
+export function applyPendingPromptsToMessages(
+  sessionId: string,
+  messages: ChatMessage[],
+  pendingPrompts?: SessionResumeResponse['pending_prompts']
+): { hasPendingPrompt: boolean; messages: ChatMessage[] } {
+  let nextMessages = messages
+  let hasPendingPrompt = false
+  const seenClarifyIds = new Set<string>()
+
+  if (sessionId && Array.isArray(pendingPrompts)) {
+    for (const entry of pendingPrompts) {
+      const payload = entry?.payload
+
+      if (!payload || typeof payload !== 'object') {
+        continue
+      }
+
+      if (entry.event === 'clarify.request') {
+        const requestId = typeof payload.request_id === 'string' ? payload.request_id : ''
+        const question = typeof payload.question === 'string' ? payload.question : ''
+        const rawChoices = payload.choices
+        const choices = normalizeChoices(rawChoices)
+
+        if (requestId && question) {
+          if (rawChoices != null && choices.length === 0) {
+            warnDroppedChoices('gateway', question, rawChoices)
+          }
+
+          const normalizedChoices = choices.length > 0 ? choices : null
+
+          setClarifyRequest({
+            requestId,
+            question,
+            choices: normalizedChoices,
+            sessionId
+          })
+
+          seenClarifyIds.add(requestId)
+          nextMessages = ensurePendingClarifyToolRow(nextMessages, requestId, question, normalizedChoices)
+          hasPendingPrompt = true
+        }
+      } else if (entry.event === 'approval.request') {
+        const command = typeof payload.command === 'string' ? payload.command : ''
+
+        const description =
+          typeof payload.description === 'string'
+            ? payload.description
+            : translateNow('chatExtras.dangerousCommandFallback')
+
+        setApprovalRequest({
+          allowPermanent: payload.allow_permanent !== false,
+          choices: Array.isArray(payload.choices)
+            ? payload.choices.filter((choice): choice is string => typeof choice === 'string')
+            : undefined,
+          command,
+          description,
+          sessionId,
+          smartDenied: payload.smart_denied === true
+        })
+
+        hasPendingPrompt = true
+      } else if (entry.event === 'sudo.request') {
+        const requestId = typeof payload.request_id === 'string' ? payload.request_id : ''
+
+        if (requestId) {
+          setSudoRequest({ requestId, sessionId })
+          hasPendingPrompt = true
+        }
+      } else if (entry.event === 'secret.request') {
+        const requestId = typeof payload.request_id === 'string' ? payload.request_id : ''
+
+        if (requestId) {
+          setSecretRequest({
+            requestId,
+            envVar: typeof payload.env_var === 'string' ? payload.env_var : '',
+            prompt: typeof payload.prompt === 'string' ? payload.prompt : '',
+            sessionId
+          })
+
+          hasPendingPrompt = true
+        }
+      }
+    }
+  }
+
+  // If a live `clarify.request` event arrived BEFORE the `session.resume` /
+  // `session.activate` RPC response resolved, re-attach its pending clarify
+  // tool row onto `nextMessages` so overwriting the transcript never erases it.
+  if (sessionId) {
+    const liveClarify = $clarifyRequests.get()[sessionId]
+
+    if (liveClarify && !seenClarifyIds.has(liveClarify.requestId)) {
+      nextMessages = ensurePendingClarifyToolRow(
+        nextMessages,
+        liveClarify.requestId,
+        liveClarify.question,
+        liveClarify.choices
+      )
+      hasPendingPrompt = true
+    }
+  }
+
+  return { hasPendingPrompt, messages: nextMessages }
+}
+
 export function upsertOptimisticSession(
   created: SessionCreateResponse,
   id: string,
   title: string | null = null,
   preview: string | null = null,
   parentSessionId: string | null = null,
-  lastActive?: number
+  lastActive?: number,
+  profile?: string | null
 ) {
   const now = lastActive ?? Date.now() / 1000
-  // Stamp the profile the session was just created on (= the live gateway's
-  // profile) so the scoped sidebar shows the new row immediately instead of
-  // filtering it out as "default" until the aggregator re-fetches.
-  const profileKey = normalizeProfileKey($activeGatewayProfile.get())
+  // Stamp the profile the session was just created on so the scoped sidebar
+  // shows the new row immediately instead of filtering it out as "default"
+  // until the aggregator re-fetches — and never inherit a newer profile if the
+  // user switched mid-create.
+  const profileKey = normalizeProfileKey(profile ?? $activeGatewayProfile.get())
 
   const session: SessionInfo = {
     // Seed cwd so the grouped sidebar can place the new row in its repo/worktree
@@ -1270,7 +1440,7 @@ export async function resolveSessionProfile(storedSessionId: null | string): Pro
 type SessionRuntimeStatePatch = Partial<
   Pick<
     ClientSessionState,
-    'branch' | 'cwd' | 'fast' | 'model' | 'personality' | 'provider' | 'reasoningEffort' | 'serviceTier' | 'yolo'
+    'branch' | 'cwd' | 'fast' | 'model' | 'personality' | 'provider' | 'reasoningEffort' | 'serviceTier' | 'usage' | 'yolo'
   >
 >
 
@@ -1388,11 +1558,15 @@ export function applyRuntimeInfo(
     sessionState.yolo = info.yolo
   }
 
+  if (info.usage) {
+    sessionState.usage = usageFromSnapshot(info.usage)
+  }
+
   if (foreground) {
     publishRuntimeToComposer(sessionState)
 
-    if (info.usage) {
-      setCurrentUsage(usageFromSnapshot(info.usage))
+    if (sessionState.usage) {
+      setCurrentUsage(sessionState.usage)
     }
   }
 

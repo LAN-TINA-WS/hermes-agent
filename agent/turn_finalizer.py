@@ -52,18 +52,49 @@ _VERIFICATION_CONTINUATION_FLAGS = (
     "_pre_verify_synthetic",
 )
 
+_VERIFICATION_CANDIDATE_FINISH_REASONS = frozenset({
+    "verification_required",
+    "verify_hook_continue",
+})
 
-def _drop_verification_continuation_scaffolding(messages) -> None:
+
+def _drop_verification_continuation_scaffolding(messages) -> bool:
     """Remove verification-continuation nudge messages from *messages* in place.
 
-    Only the synthetic nudges carry these flags, so this strips just the
-    nudges while preserving the real attempted-final-answer that was
-    persisted to state.db.
+    Strips synthetic continuation nudges and collapses any superseded
+    provisional assistant candidate (``finish_reason`` in
+    ``{"verification_required", "verify_hook_continue"}`` without tool calls)
+    that would otherwise sit directly ahead of a follow-up assistant message
+    and create an ``assistant -> assistant`` role-alternation violation. The
+    provisional candidate was already flushed to ``state.db`` for display
+    history, while a lone trailing candidate (e.g. budget exhaustion before
+    any follow-up) is kept intact.
+
+    Returns ``True`` when *messages* was modified.
     """
-    messages[:] = [
+    orig_len = len(messages)
+    stripped = [
         m for m in messages
         if not (isinstance(m, dict) and any(m.get(f) for f in _VERIFICATION_CONTINUATION_FLAGS))
     ]
+    cleaned = []
+    for m in stripped:
+        if (
+            cleaned
+            and isinstance(m, dict)
+            and m.get("role") == "assistant"
+            and isinstance(cleaned[-1], dict)
+            and cleaned[-1].get("role") == "assistant"
+            and cleaned[-1].get("finish_reason") in _VERIFICATION_CANDIDATE_FINISH_REASONS
+            and not cleaned[-1].get("tool_calls")
+        ):
+            cleaned[-1] = m
+            continue
+        cleaned.append(m)
+    changed = len(cleaned) != orig_len or any(a is not b for a, b in zip(cleaned, messages))
+    if changed:
+        messages[:] = cleaned
+    return changed
 
 
 def finalize_turn(
@@ -268,10 +299,12 @@ def finalize_turn(
         agent._drop_trailing_empty_response_scaffolding(messages)
 
         # Drop verification-continuation nudges (synthetic user messages)
-        # from the live history before the tail-assistant check — only the
-        # nudges need stripping; the assistant candidate persists in
-        # state.db. (#65919 §7)
-        _drop_verification_continuation_scaffolding(messages)
+        # and collapse any superseded verification candidate ahead of a
+        # follow-up assistant message so the live history never carries an
+        # assistant -> assistant alternation violation; the candidate was
+        # already flushed to state.db for display history. (#65919 §7)
+        if _drop_verification_continuation_scaffolding(messages):
+            agent._db_flush_scan_prefix = None
 
         # When the turn was interrupted and the last message is a tool
         # result, append a synthetic assistant message to close the
@@ -418,6 +451,25 @@ def finalize_turn(
                 logger.info("Micro-compaction failed: %s", _mc_err)
 
         agent._persist_session(messages, conversation_history)
+        try:
+            _last_metrics = getattr(agent, "_last_completed_turn_metrics", None)
+            if (
+                getattr(agent, "_session_db", None) is not None
+                and getattr(agent, "session_id", None)
+                and isinstance(_last_metrics, dict)
+                and _last_metrics
+            ):
+                _persisted_metrics = dict(_last_metrics)
+                _persisted_metrics["model"] = getattr(agent, "model", "") or ""
+                agent._session_db.patch_session_model_config(
+                    agent.session_id,
+                    {"last_turn_metrics": _persisted_metrics},
+                )
+        except Exception as _metrics_err:
+            logger.debug(
+                "finalize_turn: failed to persist last_turn_metrics: %s",
+                _metrics_err,
+            )
     except Exception as _persist_err:
         _cleanup_errors.append(f"persist_session: {_persist_err}")
         logger.error("finalize_turn: _persist_session failed: %s", _persist_err, exc_info=True)
@@ -509,7 +561,10 @@ def finalize_turn(
     #     punctuation (e.g. "The").  A real short answer keeps its text.
     if not interrupted:
         try:
-            if agent._turn_completion_explainer_enabled():
+            if (
+                agent._turn_completion_explainer_enabled()
+                and not getattr(agent, "_suppress_empty_turn_explainer", False)
+            ):
                 _stripped = (final_response or "").strip()
                 _is_empty_terminal = _stripped == "" or _stripped == "(empty)"
                 # A short fragment that is not a normal text_response exit

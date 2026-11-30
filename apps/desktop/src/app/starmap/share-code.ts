@@ -1,3 +1,4 @@
+import { translateNow } from '@/i18n/runtime'
 import { type BitReader, type BitWriter, createLoadout, Dict, idxOf, indexBits, LoadoutError } from '@/lib/loadout'
 import type { StarmapEdge, StarmapGraph, StarmapNode } from '@/types/hermes'
 
@@ -168,21 +169,23 @@ function readGraph(r: BitReader): StarmapGraph {
 
 export class ShareCodeError extends LoadoutError {}
 
-const codec = createLoadout<StarmapGraph>({
-  error: ShareCodeError,
-  noun: 'map code',
-  prefix: PREFIX,
-  read: readGraph,
-  version: VERSION,
-  write: writeGraph
-})
+function buildCodec() {
+  return createLoadout<StarmapGraph>({
+    error: ShareCodeError,
+    noun: translateNow('starmap.mapCodeNoun'),
+    prefix: PREFIX,
+    read: readGraph,
+    version: VERSION,
+    write: writeGraph
+  })
+}
 
 // Serialize a star-map graph to a short, opaque, clipboard-safe loadout string.
 export function encodeShareCode(graph: StarmapGraph): string {
-  return codec.encode(graph)
+  return buildCodec().encode(graph)
 }
 
 // Parse a loadout string back into a (viz-complete, text-synthesized) graph.
 export function decodeShareCode(code: string): StarmapGraph {
-  return codec.decode(code)
+  return buildCodec().decode(code)
 }

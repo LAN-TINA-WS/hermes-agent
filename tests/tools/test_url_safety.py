@@ -141,9 +141,16 @@ class TestProxyEnvironmentDnsDelegation:
         with patch("tools.url_safety.urlparse", side_effect=ValueError("bad url")):
             assert is_safe_url("http://evil.com/") is False
 
-    def test_benchmark_ip_blocked_for_non_allowlisted_host(self):
+    def test_benchmark_ip_blocked_for_literal_and_internal_hosts(self):
         with _resolves_to("198.18.0.23"):
-            assert is_safe_url("https://example.com/file.jpg") is False
+            assert is_safe_url("https://198.18.0.23/file.jpg") is False
+            assert is_safe_url("http://router.local/file.jpg") is False
+            assert is_safe_url("http://intranet/file.jpg") is False
+
+    def test_benchmark_ip_allowed_for_public_domain_tun_fake_ip(self):
+        with _resolves_to("198.18.0.69"):
+            assert is_safe_url("https://i0.hdslb.com/bfs/pic.jpg") is True
+            assert is_safe_url("https://example.com/file.jpg") is True
 
     @pytest.mark.parametrize("url, expected", [
         # the allowlisted host itself, over https
@@ -154,7 +161,7 @@ class TestProxyEnvironmentDnsDelegation:
         ("http://multimedia.nt.qq.com.cn/download?id=123", False),
     ])
     def test_qq_multimedia_hostname_exception(self, url, expected):
-        with _resolves_to("198.18.0.23"):
+        with _resolves_to("10.0.0.23"):
             assert is_safe_url(url) is expected
 
 

@@ -353,27 +353,50 @@ function EditSoulDialog({ onClose, profileName }: { onClose: () => void; profile
   const p = t.profiles
   const [content, setContent] = useState('')
   const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [reloadNonce, setReloadNonce] = useState(0)
   const [saving, setSaving] = useState(false)
+  const failedLoadSoulRef = useRef(p.failedLoadSoul)
+  failedLoadSoulRef.current = p.failedLoadSoul
 
   useEffect(() => {
     if (!profileName) {
+      setLoadError(null)
+      setLoading(false)
+
       return
     }
 
     let cancelled = false
     setLoading(true)
+    setLoadError(null)
     setContent('')
 
     getProfileSoul(profileName)
-      .then(soul => !cancelled && setContent(soul.content))
-      .catch(err => !cancelled && notifyError(err, p.failedLoadSoul))
-      .finally(() => !cancelled && setLoading(false))
+      .then(soul => {
+        if (!cancelled) {
+          setContent(soul.content)
+        }
+      })
+      .catch(err => {
+        if (!cancelled) {
+          setLoadError(err instanceof Error ? err.message : failedLoadSoulRef.current)
+          notifyError(err, failedLoadSoulRef.current)
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false)
+        }
+      })
 
-    return () => void (cancelled = true)
-  }, [p, profileName])
+    return () => {
+      cancelled = true
+    }
+  }, [profileName, reloadNonce])
 
   const save = async () => {
-    if (!profileName) {
+    if (!profileName || loading || loadError !== null) {
       return
     }
 
@@ -397,23 +420,34 @@ function EditSoulDialog({ onClose, profileName }: { onClose: () => void; profile
           <DialogTitle>{profileName} · SOUL.md</DialogTitle>
         </DialogHeader>
         <div className="h-80">
-          {!loading && profileName && (
-            <CodeEditor
-              filePath="SOUL.md"
-              framed
-              initialValue={content}
-              key={profileName}
-              onCancel={() => !saving && onClose()}
-              onChange={setContent}
-              onSave={() => void save()}
-            />
+          {loadError ? (
+            <div className="flex h-full flex-col items-center justify-center gap-3 rounded-md border border-(--ui-stroke-tertiary) px-4 text-center">
+              <div className="text-xs font-medium text-(--ui-red)">{p.failedLoadSoul}</div>
+              <div className="max-w-md break-words text-[0.75rem] text-(--ui-text-tertiary)">{loadError}</div>
+              <Button onClick={() => setReloadNonce(n => n + 1)} size="sm" type="button" variant="outline">
+                {t.common.retry}
+              </Button>
+            </div>
+          ) : (
+            !loading &&
+            profileName && (
+              <CodeEditor
+                filePath="SOUL.md"
+                framed
+                initialValue={content}
+                key={`${profileName}:${reloadNonce}`}
+                onCancel={() => !saving && onClose()}
+                onChange={setContent}
+                onSave={() => void save()}
+              />
+            )
           )}
         </div>
         <DialogFooter>
           <Button disabled={saving} onClick={onClose} type="button" variant="ghost">
             {t.common.cancel}
           </Button>
-          <Button disabled={saving || loading} onClick={() => void save()}>
+          <Button disabled={saving || loading || loadError !== null} onClick={() => void save()}>
             {saving ? p.saving : p.saveSoul}
           </Button>
         </DialogFooter>
@@ -428,7 +462,7 @@ function AddProfileButton({ label, onClick }: { label: string; onClick: () => vo
     <Tip label={label}>
       <button
         aria-label={label}
-        className="grid size-5 shrink-0 place-items-center rounded-[3px] text-(--ui-text-tertiary) opacity-55 transition hover:bg-(--ui-control-hover-background) hover:text-foreground hover:opacity-100"
+        className="grid size-6 shrink-0 place-items-center rounded-md text-(--ui-text-secondary) transition hover:bg-(--ui-control-hover-background) hover:text-foreground"
         onClick={onClick}
         type="button"
       >
@@ -446,7 +480,7 @@ function ImportProfileButton({ label }: { label: string }) {
     <Tip label={label}>
       <button
         aria-label={label}
-        className="grid size-5 shrink-0 place-items-center rounded-[3px] text-(--ui-text-tertiary) opacity-55 transition hover:bg-(--ui-control-hover-background) hover:text-foreground hover:opacity-100"
+        className="grid size-6 shrink-0 place-items-center rounded-md text-(--ui-text-secondary) transition hover:bg-(--ui-control-hover-background) hover:text-foreground"
         onClick={() => void runImportProfileFlow()}
         type="button"
       >
@@ -530,7 +564,7 @@ function ProfilePill({ active, glyph, label, onSelect }: ProfilePillProps) {
         aria-label={label}
         aria-pressed={active}
         className={cn(
-          'bg-transparent text-(--ui-text-tertiary) hover:bg-(--ui-control-hover-background) hover:text-foreground',
+          'bg-transparent text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background) hover:text-foreground',
           active && 'bg-(--ui-control-active-background) text-foreground'
         )}
         onClick={onSelect}

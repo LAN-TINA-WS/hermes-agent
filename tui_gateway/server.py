@@ -156,6 +156,50 @@ _prompt_lock = threading.Lock()
 _cfg_cache: dict | None = None
 _cfg_mtime: float | None = None
 _cfg_path = None
+# Per-path config cache:
+#   Path -> (config_sig, managed_sig, env_sig, raw_dict, expanded_dict)
+# Avoids cross-profile cache thrashing and skips copy.deepcopy / env expansion
+# on read-only paths when config & managed-scope mtimes are unchanged.
+_cfg_cache_by_path: dict[
+    Path,
+    tuple[
+        tuple[int, int] | None,
+        tuple[int, int] | None,
+        int | None,
+        dict,
+        dict,
+    ],
+] = {}
+_SETUP_CACHE_TTL_S: float = 5.0
+_setup_cache_lock = threading.Lock()
+_setup_cache: dict[tuple, tuple[float, dict]] = {}
+
+
+def _invalidate_setup_cache() -> None:
+    """Clear the 5s TTL cache for setup.status / setup.runtime_check."""
+    with _setup_cache_lock:
+        _setup_cache.clear()
+
+
+def _setup_file_sig(path: Path) -> tuple[int, int]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0)
+
+
+def _setup_cache_sig(*fn_ids: object) -> tuple:
+    override = get_hermes_home_override()
+    home = Path(override if isinstance(override, str) and override else _hermes_home)
+    return (
+        str(home),
+        _setup_file_sig(home / "config.yaml"),
+        _setup_file_sig(home / "auth.json"),
+        _setup_file_sig(home / ".env"),
+        hash(tuple(sorted(os.environ.items()))),
+        *fn_ids,
+    )
 _session_resume_lock = threading.Lock()
 try:
     _slash_timeout = float(os.environ.get("HERMES_TUI_SLASH_TIMEOUT_S") or "45")
@@ -212,6 +256,7 @@ _LONG_HANDLERS = frozenset(
         "browser.manage",
         "cli.exec",
         "command.dispatch",
+        "config.get",
         # Completion RPCs run inline on the reader thread by default, but both
         # can block it for seconds: complete.path spawns `git ls-files` and
         # fuzzy-ranks the whole repo (slow on large repos / WSL2 mounts), and
@@ -267,6 +312,7 @@ _LONG_HANDLERS = frozenset(
         "projects.discover_repos",
         "projects.record_repos",
         "projects.for_cwd",
+        "projects.list",
         "projects.tree",
         "projects.project_sessions",
         # Setup readiness RPCs are polled by the Desktop frontend on connect
@@ -299,6 +345,8 @@ _LONG_HANDLERS = frozenset(
         "shell.exec",
         "skills.manage",
         "slash.exec",
+        "wake.devices",
+        "wake.start",
     }
 )
 
@@ -956,12 +1004,50 @@ def _pop_session_by_id(sid: str) -> dict | None:
     return session
 
 
+def _notify_compute_host_session_close(
+    sid: str, session: dict | None, *, end_reason: str = "tui_close"
+) -> None:
+    """Forward session teardown to the compute-host child so it evicts its
+    mirror ``AIAgent``, SQLite handle, and slash worker."""
+    if not sid or not session or _inside_compute_host_child():
+        return
+    if not session.get("_compute_host_active"):
+        return
+    sup = _compute_host_supervisor
+    if sup is None:
+        return
+    try:
+        close_fn = getattr(sup, "close_session", None)
+        if callable(close_fn):
+            close_fn(sid, end_reason=end_reason)
+            return
+        is_running = getattr(sup, "is_running", None)
+        if callable(is_running) and not is_running():
+            return
+        send_frame = getattr(sup, "_send_frame", None)
+        if callable(send_frame):
+            send_frame(
+                {
+                    "type": "session.close",
+                    "sid": sid,
+                    "end_reason": end_reason,
+                    "request_id": uuid.uuid4().hex,
+                }
+            )
+    except Exception:
+        logger.debug(
+            "compute host session.close forward failed for %s", sid, exc_info=True
+        )
+
+
 def _teardown_popped_session(
     session: dict | None, *, end_reason: str = "tui_close"
 ) -> bool:
     """Finish a close after the caller has atomically detached the session."""
     if session is None:
         return False
+    own_sid = str(session.get("_sid") or "")
+    _notify_compute_host_session_close(own_sid, session, end_reason=end_reason)
     _teardown_session(session, end_reason=end_reason)
     return True
 
@@ -1084,6 +1170,67 @@ def _session_has_active_delegations(sid: str, session: dict | None = None) -> bo
         return True
 
 
+def _session_has_active_processes(session: dict | None) -> bool:
+    """True when ``session`` owns at least one running background process."""
+    if not isinstance(session, dict):
+        return False
+    keys: list[str] = []
+    session_key = str(session.get("session_key") or "").strip()
+    if session_key:
+        keys.append(session_key)
+    agent = session.get("agent")
+    agent_sid = (
+        str(getattr(agent, "session_id", None) or "").strip()
+        if agent is not None
+        else ""
+    )
+    if agent_sid and agent_sid not in keys:
+        keys.append(agent_sid)
+    if not keys:
+        return False
+    try:
+        from tools.process_registry import process_registry
+
+        has_active_fn = getattr(process_registry, "has_active_for_session", None)
+        if callable(has_active_fn):
+            return any(bool(has_active_fn(k)) for k in keys)
+
+        running_map = getattr(process_registry, "_running", None)
+        if isinstance(running_map, dict):
+            lock = getattr(process_registry, "_lock", None)
+            if lock is not None:
+                with lock:
+                    procs = list(running_map.values())
+            else:
+                procs = list(running_map.values())
+            key_set = set(keys)
+            return any(
+                not getattr(p, "exited", False)
+                and (
+                    str(getattr(p, "session_key", "") or "") in key_set
+                    or str(getattr(p, "task_id", "") or "") in key_set
+                )
+                for p in procs
+            )
+
+        list_fn = getattr(process_registry, "list_sessions", None)
+        if callable(list_fn):
+            for k in keys:
+                for entry in list_fn(session_key=k) or ():
+                    if isinstance(entry, dict) and entry.get("status") == "running":
+                        return True
+        return False
+    except Exception:
+        logger.debug(
+            "Failed to query active background processes for session %s",
+            keys[0],
+            exc_info=True,
+        )
+        # Conservatively keep the detached session on transient registry error,
+        # matching _session_has_active_delegations.
+        return True
+
+
 def _schedule_ws_orphan_reap(sid: str) -> None:
     """After a grace window, reap session ``sid`` iff it's still orphaned.
 
@@ -1113,7 +1260,11 @@ def _schedule_ws_orphan_reap(sid: str) -> None:
                 return
             if current.get("transport") is not _detached_ws_transport:
                 return
-            if current.get("running") or _session_has_active_delegations(sid, current):
+            if (
+                current.get("running")
+                or _session_has_active_delegations(sid, current)
+                or _session_has_active_processes(current)
+            ):
                 reschedule = True
             elif _ws_session_is_orphaned(current):
                 session = _pop_session_by_id(sid)
@@ -1151,18 +1302,34 @@ def _close_sessions_for_transport(
     detached = 0
     for sid, session in owned:
         if session.get("close_on_disconnect"):
-            _close_session_by_id(sid, end_reason=end_reason)
-            reaped += 1
+            if _close_session_by_id(
+                sid,
+                end_reason=end_reason,
+                predicate=lambda s, _t=transport: s.get("transport") is _t,
+            ):
+                reaped += 1
         else:
-            # Point detached sessions at the drop sentinel (NOT real stdio) so
-            # _ws_session_is_orphaned recognizes them and the grace-reap can
-            # actually fire; a standalone `hermes --tui` keeps real _stdio.
-            session["transport"] = _detached_ws_transport
-            detached += 1
-            try:
-                _schedule_ws_orphan_reap(sid)
-            except Exception:
-                pass
+            # Re-verify under _session_resume_lock -> _sessions_lock (canonical
+            # lock ordering) so a rapid reconnect that already re-bound this
+            # session to a newer transport is never clobbered or orphan-reaped.
+            should_schedule = False
+            with _session_resume_lock:
+                with _sessions_lock:
+                    if (
+                        _sessions.get(sid) is session
+                        and session.get("transport") is transport
+                    ):
+                        # Point detached sessions at the drop sentinel (NOT real stdio) so
+                        # _ws_session_is_orphaned recognizes them and the grace-reap can
+                        # actually fire; a standalone `hermes --tui` keeps real _stdio.
+                        session["transport"] = _detached_ws_transport
+                        detached += 1
+                        should_schedule = True
+            if should_schedule:
+                try:
+                    _schedule_ws_orphan_reap(sid)
+                except Exception:
+                    pass
     return reaped, detached
 
 
@@ -1201,7 +1368,7 @@ def _transport_is_dead(transport) -> bool:
 def _session_is_evictable(sid: str, session: dict, now: float) -> bool:
     if session.get("running") or _session_pending_kind(sid):
         return False
-    if _session_has_active_delegations(sid, session):
+    if _session_has_active_delegations(sid, session) or _session_has_active_processes(session):
         return False
     ready = session.get("agent_ready")
     # Lazy watch sessions (subagent spectator windows) never start a build,
@@ -1289,12 +1456,12 @@ def _max_live_sessions() -> int:
 
 def _session_is_lru_evictable(sid: str, session: dict) -> bool:
     # Same hard exemptions as the TTL reaper (never evict a session mid-turn,
-    # awaiting input, still building, or owning active delegated work), but
-    # WITHOUT the hours-scale age gate: a detached session is eligible the
+    # awaiting input, still building, or owning active delegated work/processes),
+    # but WITHOUT the hours-scale age gate: a detached session is eligible the
     # moment it loses its client.
     if session.get("running") or _session_pending_kind(sid):
         return False
-    if _session_has_active_delegations(sid, session):
+    if _session_has_active_delegations(sid, session) or _session_has_active_processes(session):
         return False
     ready = session.get("agent_ready")
     if ready is not None and not ready.is_set() and not session.get("lazy"):
@@ -1698,6 +1865,7 @@ def _compute_host_turn_frame(
     text: Any,
     image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
+    history_reset: bool = False,
 ) -> dict:
     with session["history_lock"]:
         history = list(session.get("history", []))
@@ -1715,6 +1883,7 @@ def _compute_host_turn_frame(
         "text": text,
         "history": history,
         "history_version": history_version,
+        "history_reset": bool(history_reset),
         "cols": int(session.get("cols", 80) or 80),
         "cwd": _session_cwd(session),
         "profile_home": session.get("profile_home") or "",
@@ -1770,6 +1939,8 @@ def _on_compute_host_turn_done(rid: str, sid: str, session: dict, frame: dict) -
     with session["history_lock"]:
         if frame.get("session_key"):
             session["session_key"] = str(frame.get("session_key"))
+        if isinstance(frame.get("history"), list):
+            session["history"] = list(frame["history"])
         if frame.get("history_version") is not None:
             try:
                 session["history_version"] = max(
@@ -1801,6 +1972,7 @@ def _submit_prompt_to_compute_host(
     text: Any,
     image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
+    history_reset: bool = False,
 ) -> dict:
     cfg = _load_dashboard_process_isolation_config()
     frame = _compute_host_turn_frame(
@@ -1810,6 +1982,7 @@ def _submit_prompt_to_compute_host(
         text,
         image_paths=image_paths,
         queued_prompt_generation=queued_prompt_generation,
+        history_reset=history_reset,
     )
 
     def _complete(done: dict) -> None:
@@ -1966,7 +2139,16 @@ def handle_request(req: dict) -> dict | None:
     fn = _methods.get(method)
     if not fn:
         return _err(rid, -32601, f"unknown method: {method}")
-    return fn(rid, params)
+    resp = fn(rid, params)
+    if method in ("config.set", "reload.env"):
+        _invalidate_setup_cache()
+        try:
+            from hermes_cli.inventory import invalidate_model_options_cache
+
+            invalidate_model_options_cache()
+        except Exception:
+            pass
+    return resp
 
 
 def dispatch(req: dict, transport: Optional[Transport] = None) -> dict | None:
@@ -2371,6 +2553,7 @@ def _start_agent_build(sid: str, session: dict) -> None:
             with _sessions_lock:
                 if _sessions.get(sid) is current:
                     current["_notif_stop"] = _start_notification_poller(sid, current)
+            _replay_parked_notifications(key)
             _notify_session_boundary("on_session_reset", key, _session_source(current))
 
             info = _session_info(agent, current)
@@ -3085,70 +3268,138 @@ def _load_dashboard_process_isolation_config(cfg: dict | None = None) -> dict[st
     }
 
 
+def _managed_config_sig() -> tuple[int, int] | None:
+    """Return ``(st_mtime_ns, st_size)`` for the managed-scope config.yaml, or None."""
+    try:
+        from hermes_cli import managed_scope
+
+        mdir = managed_scope.get_managed_dir()
+        if mdir is None:
+            return None
+        mp = mdir / "config.yaml"
+        st = mp.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except Exception:
+        return None
+
+
+def _dict_contains_env_ref(obj) -> bool:
+    """Return True if any string leaf inside *obj* contains a ``${`` reference."""
+    if isinstance(obj, str):
+        return "${" in obj
+    if isinstance(obj, dict):
+        return any(_dict_contains_env_ref(v) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_dict_contains_env_ref(v) for v in obj)
+    return False
+
+
+def _load_cfg_entry() -> tuple[dict, dict]:
+    """Load and cache ``(raw_dict, expanded_dict)`` per config path.
+
+    Caches per-path so multi-profile watchers/sessions don't evict each other,
+    and avoids re-applying managed overlay / ``_expand_env_vars`` when mtimes
+    are unchanged. Preserves legacy ``_cfg_cache = None`` invalidation used by
+    tests and fixtures.
+    """
+    global _cfg_cache, _cfg_mtime, _cfg_path
+    try:
+        p = _cfg_file_path()
+        try:
+            st = p.stat()
+            cfg_sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+            mtime: float | None = st.st_mtime
+        except OSError:
+            cfg_sig = None
+            mtime = None
+
+        managed_sig = _managed_config_sig()
+
+        with _cfg_lock:
+            if _cfg_cache is None and _cfg_cache_by_path:
+                _cfg_cache_by_path.clear()
+            cached = _cfg_cache_by_path.get(p)
+            if cached is not None and cached[0] == cfg_sig and cached[1] == managed_sig:
+                cached_env_sig = cached[2]
+                if cached_env_sig is None or cached_env_sig == hash(
+                    tuple(sorted(os.environ.items()))
+                ):
+                    return cached[3], cached[4]
+
+        if cfg_sig is not None:
+            from hermes_cli.config import read_user_config_raw
+
+            data = read_user_config_raw(p)
+        else:
+            data = {}
+
+        raw_copy = copy.deepcopy(data) if isinstance(data, dict) else {}
+        overlaid = _apply_managed(copy.deepcopy(raw_copy))
+        has_env_refs = _dict_contains_env_ref(overlaid)
+        env_sig: int | None = (
+            hash(tuple(sorted(os.environ.items()))) if has_env_refs else None
+        )
+        expanded = overlaid
+        if has_env_refs:
+            try:
+                from hermes_cli.config import _expand_env_vars
+
+                res = _expand_env_vars(overlaid)
+                if isinstance(res, dict):
+                    expanded = res
+            except Exception:
+                pass
+        exp_copy = expanded if isinstance(expanded, dict) else copy.deepcopy(raw_copy)
+
+        with _cfg_lock:
+            # Cache RAW user config (no managed overlay) alongside the expanded
+            # view so write-back paths never persist managed values while read
+            # paths skip YAML parse + overlay + env expansion when unchanged.
+            _cfg_cache_by_path[p] = (cfg_sig, managed_sig, env_sig, raw_copy, exp_copy)
+            _cfg_cache = raw_copy
+            _cfg_mtime = mtime
+            _cfg_path = p
+        return raw_copy, exp_copy
+    except Exception:
+        pass
+    return {}, {}
+
+
 def _load_cfg_raw() -> dict:
     """Read the active profile's config.yaml EXACTLY as written (write-back primitive).
 
     ONLY legal for read→mutate→``_save_cfg`` round-trips (and raw-file
     inspection): merging defaults, the managed overlay, or ``${VAR}``
     expansion here would be persisted into the user's file on the next
-    save. Behavioral reads must use :func:`_load_cfg`, which layers the
-    managed overlay + env expansion on top of this raw read.
+    save. Behavioral reads must use :func:`_load_cfg` (or
+    :func:`_load_cfg_readonly`), which layers the managed overlay + env
+    expansion on top of this raw read.
     """
-    global _cfg_cache, _cfg_mtime, _cfg_path
-    try:
-        # Honor a per-session profile override (see session.resume) so a resumed
-        # remote profile loads ITS config (model, skills, prompt); otherwise the
-        # launch profile's _hermes_home. Cache is keyed on the resolved path, so
-        # profiles don't clobber each other.
-        override = get_hermes_home_override()
-        home = override if isinstance(override, str) and override else _hermes_home
-        p = Path(home) / "config.yaml"
-        mtime = p.stat().st_mtime if p.exists() else None
-        with _cfg_lock:
-            if _cfg_cache is not None and _cfg_mtime == mtime and _cfg_path == p:
-                return copy.deepcopy(_cfg_cache)
-        if p.exists():
-            from hermes_cli.config import read_user_config_raw
-            data = read_user_config_raw(p)
-        else:
-            data = {}
-        with _cfg_lock:
-            # Cache the RAW user config (no managed overlay) so _save_cfg, which
-            # writes _cfg_cache back to disk, never persists managed values into
-            # the user's file. The managed overlay is applied on every return
-            # path instead (read-side only).
-            _cfg_cache = copy.deepcopy(data)
-            _cfg_mtime = mtime
-            _cfg_path = p
-        return data
-    except Exception:
-        pass
-    return {}
+    raw, _exp = _load_cfg_entry()
+    return copy.deepcopy(raw)
+
+
+def _load_cfg_readonly() -> dict:
+    """Zero-deepcopy behavioral config read for strictly read-only callers.
+
+    Returns the cached ``(managed-overlaid + env-expanded)`` dict directly when
+    config & managed-scope mtimes are unchanged. Callers MUST NOT mutate the
+    returned dict (use :func:`_load_cfg` if mutation is possible).
+    """
+    _raw, exp = _load_cfg_entry()
+    return exp
 
 
 def _load_cfg() -> dict:
     """Behavioral config read: raw user file + managed overlay + ${VAR} expansion.
 
-    Delegates the disk read to :func:`_load_cfg_raw` (shared cache), then
-    applies the same read-side pipeline as the canonical
-    ``hermes_cli.config.load_config_readonly`` — managed-scope overlay and
-    ``${ENV_VAR}`` expansion — minus the DEFAULT_CONFIG merge (callers here
-    treat a missing key as "unset" and apply their own defaults; merging
-    would also break ``_load_cfg() == {}`` sentinels). Do NOT pass the
-    result to ``_save_cfg``: use ``_load_cfg_raw()`` for write-back
-    round-trips or expanded/overlaid values get persisted into the user's
-    file.
+    Returns a defensive copy of the per-path cached expanded dict, skipping
+    disk I/O, YAML parsing, managed-scope merging, and ``${VAR}`` expansion
+    when mtimes are unchanged. Do NOT pass the result to ``_save_cfg``: use
+    ``_load_cfg_raw()`` for write-back round-trips.
     """
-    cfg = _apply_managed(_load_cfg_raw())
-    try:
-        from hermes_cli.config import _expand_env_vars
-
-        expanded = _expand_env_vars(cfg)
-        if isinstance(expanded, dict):
-            cfg = expanded
-    except Exception:
-        pass
-    return cfg
+    _raw, exp = _load_cfg_entry()
+    return copy.deepcopy(exp)
 
 
 def _apply_managed(cfg: dict) -> dict:
@@ -3167,20 +3418,53 @@ def _apply_managed(cfg: dict) -> dict:
         return cfg
 
 
+def _cfg_file_path() -> Path:
+    """Resolve the active profile's ``config.yaml`` path honoring overrides."""
+    override = get_hermes_home_override()
+    home = override if isinstance(override, str) and override else _hermes_home
+    return Path(home) / "config.yaml"
+
+
 def _save_cfg(cfg: dict):
     global _cfg_cache, _cfg_mtime, _cfg_path
 
-    from hermes_cli.config import atomic_config_write
+    from hermes_cli import config as _cfg_mod
 
-    path = _hermes_home / "config.yaml"
-    atomic_config_write(path, cfg)
+    path = _cfg_file_path()
+    _cfg_mod.atomic_config_write(path, cfg)
+    # Evict hermes_cli.config's raw/load caches for this path so same-tick NTFS
+    # reads in the same process never return stale pre-save config.
+    path_str = str(path)
+    cfg_lock = getattr(_cfg_mod, "_CONFIG_LOCK", None)
+    raw_cache = getattr(_cfg_mod, "_RAW_CONFIG_CACHE", None)
+    load_cache = getattr(_cfg_mod, "_LOAD_CONFIG_CACHE", None)
+    if cfg_lock is not None:
+        with cfg_lock:
+            if isinstance(raw_cache, dict):
+                raw_cache.pop(path_str, None)
+            if isinstance(load_cache, dict):
+                for k in [
+                    k
+                    for k in load_cache
+                    if k == path_str or (isinstance(k, tuple) and k and k[0] == path_str)
+                ]:
+                    load_cache.pop(k, None)
     with _cfg_lock:
+        _cfg_cache_by_path.pop(path, None)
         _cfg_cache = copy.deepcopy(cfg)
         _cfg_path = path
         try:
             _cfg_mtime = path.stat().st_mtime
         except Exception:
             _cfg_mtime = None
+    _invalidate_setup_cache()
+    _invalidate_project_tree_cache()
+    try:
+        from hermes_cli.inventory import invalidate_model_options_cache
+
+        invalidate_model_options_cache()
+    except Exception:
+        pass
 
 
 def _cwd_for_session_key(session_key: str) -> str:
@@ -3397,11 +3681,11 @@ def _active_watcher_homes() -> list[Path]:
 
 def _skin_sig_for_home(home: Path, *, is_primary: bool) -> tuple[str, float | None]:
     if is_primary:
-        name = str((_load_cfg().get("display") or {}).get("skin") or "default")
+        name = str((_load_cfg_readonly().get("display") or {}).get("skin") or "default")
     else:
         token = set_hermes_home_override(str(home))
         try:
-            name = str((_load_cfg().get("display") or {}).get("skin") or "default")
+            name = str((_load_cfg_readonly().get("display") or {}).get("skin") or "default")
         finally:
             reset_hermes_home_override(token)
     try:
@@ -3463,7 +3747,7 @@ def _watcher_home() -> Path:
 
 def _pet_sig_for_home(home: Path, *, is_primary: bool) -> tuple:
     def _probe() -> tuple:
-        display = _load_cfg().get("display") or {}
+        display = _load_cfg_readonly().get("display") or {}
         pet_cfg = display.get("pet") if isinstance(display.get("pet"), dict) else {}
         if not pet_cfg or not pet_cfg.get("enabled"):
             return ("off",)
@@ -3664,7 +3948,11 @@ def _ensure_skin_watcher() -> None:
 
     def _loop() -> None:
         while True:
-            time.sleep(0.5)
+            time.sleep(1.5)
+            with _live_transports_lock:
+                has_transports = bool(_live_transports)
+            if not has_transports:
+                continue
             _broadcast_skin_if_changed()
             _broadcast_watched_changes()
 
@@ -4032,11 +4320,35 @@ _MODEL_SWITCH_MARKER_PREFIX = "[System: The active model for this chat has chang
 
 
 def _is_model_switch_marker(entry: Any) -> bool:
-    """Whether a history entry is a (self-replacing) model-switch marker."""
+    """Whether a history entry is a pure standalone (self-replacing) model-switch marker.
+
+    Merged historical messages (e.g. ``"[System: The active model ...]\\n\\n<user text>"``
+    produced by ``repair_message_sequence``) carry real user content and MUST
+    return ``False`` so dedup never deletes user messages or mutates cached
+    prompt prefixes mid-history.
+    """
     if not isinstance(entry, dict):
         return False
+    role = entry.get("role")
+    if role is not None and role not in ("user", "system"):
+        return False
+    display_kind = entry.get("display_kind")
+    if display_kind is not None and display_kind != "model_switch":
+        return False
     content = entry.get("content")
-    return isinstance(content, str) and content.startswith(_MODEL_SWITCH_MARKER_PREFIX)
+    if not isinstance(content, str):
+        return False
+    stripped = content.strip()
+    if not stripped.startswith(_MODEL_SWITCH_MARKER_PREFIX):
+        return False
+    if "\n" in stripped or "\r" in stripped:
+        return False
+    if not stripped.endswith("]"):
+        return False
+    # A standalone marker ends at its own closing bracket with no appended text.
+    if stripped.find("]") != len(stripped) - 1:
+        return False
+    return True
 
 
 def _append_model_switch_marker(session: dict | None, *, model: str, provider: str) -> None:
@@ -4696,6 +5008,56 @@ def _apply_model_switch(
                 "confirm_message": confirm_msg,
             }
 
+    _prev_ov = session.get("model_override") if isinstance(session, dict) else None
+    _prev_model = (
+        getattr(agent, "model", "")
+        if agent is not None
+        else ((_prev_ov.get("model") if isinstance(_prev_ov, dict) else "") or current_model)
+    ) or ""
+    _prev_provider = (
+        getattr(agent, "provider", "")
+        if agent is not None
+        else ((_prev_ov.get("provider") if isinstance(_prev_ov, dict) else "") or current_provider)
+    ) or ""
+    _model_or_provider_changed = (
+        (result.new_model or "") != _prev_model
+        or (result.target_provider or "") != _prev_provider
+    )
+
+    def _clear_last_turn_metrics_on_switch() -> None:
+        if one_turn or not _model_or_provider_changed or not isinstance(session, dict):
+            return
+        baseline = session.get("persisted_usage_baseline")
+        if isinstance(baseline, dict):
+            baseline["last_turn_metrics"] = None
+            baseline["model_switched"] = True
+        session["_model_switched_clear_usage"] = True
+        session["_model_switched_at_calls"] = (
+            int(getattr(agent, "session_api_calls", 0) or 0) if agent is not None else 0
+        )
+        if agent is not None:
+            for attr in ("_last_completed_turn_metrics", "_last_turn_usage"):
+                try:
+                    setattr(agent, attr, None)
+                except Exception:
+                    pass
+        skey = str(
+            (getattr(agent, "session_id", None) if agent is not None else None)
+            or session.get("session_key")
+            or ""
+        ).strip()
+        if skey:
+            try:
+                db = getattr(agent, "_session_db", None) if agent is not None else None
+                if db is not None and hasattr(db, "patch_session_model_config"):
+                    db.patch_session_model_config(skey, {"last_turn_metrics": None})
+                else:
+                    with _session_db(session) as scoped_db:
+                        if scoped_db is not None and hasattr(scoped_db, "patch_session_model_config"):
+                            scoped_db.patch_session_model_config(skey, {"last_turn_metrics": None})
+            except Exception:
+                logger.debug("failed to clear persisted last_turn_metrics on model switch", exc_info=True)
+
     if agent:
         try:
             agent.switch_model(
@@ -4720,6 +5082,7 @@ def _apply_model_switch(
             ) from exc
         _restart_slash_worker(sid, session)
         _persist_live_session_runtime(session)
+        _clear_last_turn_metrics_on_switch()
         _persist_live_session_system_prompt(session)
         _append_model_switch_marker(
             session, model=result.new_model, provider=result.target_provider
@@ -4729,6 +5092,8 @@ def _apply_model_switch(
             session["one_turn_model_restore"] = restore_snapshot
         else:
             session.pop("one_turn_model_restore", None)
+    else:
+        _clear_last_turn_metrics_on_switch()
 
     # Record the switch as a PER-SESSION override so a later rebuild of THIS
     # session (e.g. /new via _reset_session_agent, or resume) re-derives the
@@ -4920,7 +5285,7 @@ def _compress_session_history(
             history_version = int(session.get("history_version", 0))
     history = before_messages
     if len(history) < 4:
-        usage = _get_usage(agent)
+        usage = _session_usage_snapshot(session)
         return 0, usage
     partial, keep_last, focus_topic = parse_partial_compress_args(focus_topic or "")
     # Boundary-aware split: only the head is summarized; the most recent
@@ -4998,11 +5363,11 @@ def _compress_session_history(
                 agent,
                 committed=False,
             )
-            usage = _get_usage(agent)
+            usage = _session_usage_snapshot(session)
             return 0, usage
         session["history"] = compressed
         session["history_version"] = history_version + 1
-    usage = _get_usage(agent)
+    usage = _session_usage_snapshot(session)
     return len(history) - len(compressed), usage
 
 
@@ -5086,6 +5451,33 @@ def _sync_session_key_after_compress(
         # don't keep targeting the ended row.
         session["session_key"] = new_session_id
     rekey_turn_marker(_session_home(session), old_key, new_session_id)
+    try:
+        from tools.process_registry import process_registry
+
+        rekey_fn = getattr(process_registry, "rekey_session", None)
+        if callable(rekey_fn):
+            rekey_fn(old_key, new_session_id)
+        else:
+            lock = getattr(process_registry, "_lock", None)
+
+            def _rekey_maps() -> None:
+                for map_name in ("_running", "_finished"):
+                    mapping = getattr(process_registry, map_name, None)
+                    if not isinstance(mapping, dict):
+                        continue
+                    for proc in mapping.values():
+                        if getattr(proc, "session_key", None) == old_key:
+                            proc.session_key = new_session_id
+                        if getattr(proc, "task_id", None) == old_key:
+                            proc.task_id = new_session_id
+
+            if lock is not None:
+                with lock:
+                    _rekey_maps()
+            else:
+                _rekey_maps()
+    except Exception:
+        logger.debug("process_registry rekey after compression failed", exc_info=True)
 
     if clear_pending_title:
         session["pending_title"] = None
@@ -5189,17 +5581,23 @@ def _get_usage(agent) -> dict:
         if isinstance(_last_source, dict)
         else 0
     )
+    _cum_prompt = max(usage["prompt"], usage["input"] + cache_read + cache_write)
+    if _cum_prompt > 0 and (cache_read > 0 or usage["calls"] > 0):
+        usage["session_cache_hit_percent"] = max(
+            0, min(100, round(cache_read / _cum_prompt * 100))
+        )
+
     if _last_prompt_usage > 0:
         usage["last_prompt_tokens"] = _last_prompt_usage
         usage["last_cache_read"] = max(0, _last_cache_read)
         usage["cache_hit_percent"] = max(
             0, min(100, round(max(0, _last_cache_read) / _last_prompt_usage * 100))
         )
-    elif cache_read > 0 and usage["prompt"] > 0:
+    elif cache_read > 0 and _cum_prompt > 0:
         usage["cache_hit_percent"] = max(
-            0, min(100, round(cache_read / usage["prompt"] * 100))
+            0, min(100, round(cache_read / _cum_prompt * 100))
         )
-    elif usage["calls"] > 0 and usage["prompt"] > 0:
+    elif usage["calls"] > 0 and _cum_prompt > 0:
         usage["cache_hit_percent"] = 0
 
     if isinstance(_last_metrics, dict):
@@ -5344,17 +5742,203 @@ def _estimate_cold_resume_context_tokens(session: dict, ctx_max: int) -> int:
     return estimated
 
 
+def _persisted_usage_from_session_row(row: dict | None) -> dict | None:
+    """Extract persisted session usage totals + last-turn telemetry from a state.db row.
+
+    Used during ``session.resume`` (both cold deferred resume and eager build) so
+    restarting the desktop/gateway preserves cumulative cache-hit metrics and the
+    previous completed turn's hit rate & TPS without double-counting into state.db.
+    """
+    if not isinstance(row, dict) or not row:
+        return None
+    input_tokens = max(0, int(row.get("input_tokens") or 0))
+    output_tokens = max(0, int(row.get("output_tokens") or 0))
+    cache_read = max(0, int(row.get("cache_read_tokens") or 0))
+    cache_write = max(0, int(row.get("cache_write_tokens") or 0))
+    reasoning = max(0, int(row.get("reasoning_tokens") or 0))
+    calls = max(0, int(row.get("api_call_count") or 0))
+
+    last_turn_metrics: dict | None = None
+    raw_mc = row.get("model_config")
+    parsed_mc: dict | None = None
+    if isinstance(raw_mc, dict):
+        parsed_mc = raw_mc
+    elif isinstance(raw_mc, str) and raw_mc.strip():
+        try:
+            candidate = json.loads(raw_mc)
+            if isinstance(candidate, dict):
+                parsed_mc = candidate
+        except (ValueError, TypeError):
+            parsed_mc = None
+    if isinstance(parsed_mc, dict):
+        candidate_metrics = parsed_mc.get("last_turn_metrics")
+        if isinstance(candidate_metrics, dict) and candidate_metrics:
+            last_turn_metrics = dict(candidate_metrics)
+
+    if (
+        input_tokens == 0
+        and output_tokens == 0
+        and cache_read == 0
+        and cache_write == 0
+        and reasoning == 0
+        and calls == 0
+        and last_turn_metrics is None
+    ):
+        return None
+
+    return {
+        "input": input_tokens,
+        "output": output_tokens,
+        "cache_read": cache_read,
+        "cache_write": cache_write,
+        "reasoning": reasoning,
+        "calls": calls,
+        "last_turn_metrics": last_turn_metrics,
+    }
+
+
+def _apply_persisted_usage_baseline(
+    usage: dict,
+    baseline: dict | None,
+    *,
+    has_live_turn: bool = False,
+) -> dict:
+    """Fold persisted session totals + last-turn telemetry onto a usage snapshot.
+
+    In-process ``AIAgent`` counters remain pure process-local deltas so state.db
+    accounting can never double-count on resume; this helper combines the stored
+    baseline with live deltas for UI display.
+    """
+    if not isinstance(baseline, dict) or not baseline:
+        return usage
+
+    merged = dict(usage)
+    base_input = max(0, int(baseline.get("input") or 0))
+    base_output = max(0, int(baseline.get("output") or 0))
+    base_cache_read = max(0, int(baseline.get("cache_read") or 0))
+    base_cache_write = max(0, int(baseline.get("cache_write") or 0))
+    base_reasoning = max(0, int(baseline.get("reasoning") or 0))
+    base_calls = max(0, int(baseline.get("calls") or 0))
+
+    live_input = max(0, int(merged.get("input") or 0))
+    live_output = max(0, int(merged.get("output") or 0))
+    live_cache_read = max(0, int(merged.get("cache_read") or 0))
+    live_cache_write = max(0, int(merged.get("cache_write") or 0))
+    live_reasoning = max(0, int(merged.get("reasoning") or 0))
+    live_calls = max(0, int(merged.get("calls") or 0))
+    live_prompt = max(0, int(merged.get("prompt") or 0))
+    live_total = max(0, int(merged.get("total") or 0))
+
+    total_input = live_input + base_input
+    total_output = live_output + base_output
+    total_cache_read = live_cache_read + base_cache_read
+    total_cache_write = live_cache_write + base_cache_write
+    total_reasoning = live_reasoning + base_reasoning
+    total_calls = live_calls + base_calls
+
+    base_prompt = base_input + base_cache_read + base_cache_write
+    total_prompt = max(live_prompt + base_prompt, total_input + total_cache_read + total_cache_write)
+    base_total = base_prompt + base_output
+    total_tokens = max(live_total + base_total, total_prompt + total_output)
+
+    merged["input"] = total_input
+    merged["output"] = total_output
+    merged["cache_read"] = total_cache_read
+    merged["cache_write"] = total_cache_write
+    merged["reasoning"] = total_reasoning
+    merged["calls"] = total_calls
+    merged["prompt"] = total_prompt
+    merged["total"] = total_tokens
+
+    if total_prompt > 0 and (total_cache_read > 0 or total_calls > 0):
+        merged["session_cache_hit_percent"] = max(
+            0, min(100, round(total_cache_read / total_prompt * 100))
+        )
+
+    if not has_live_turn:
+        model_switched = bool(baseline.get("model_switched"))
+        persisted_last = baseline.get("last_turn_metrics")
+        persisted_model = (
+            str(persisted_last.get("model") or "").strip()
+            if isinstance(persisted_last, dict)
+            else ""
+        )
+        usage_model = str(merged.get("model") or "").strip()
+        model_mismatch = bool(
+            persisted_model and usage_model and persisted_model != usage_model
+        )
+        if model_switched or model_mismatch:
+            merged["last_prompt_tokens"] = None
+            merged["last_cache_read"] = None
+            merged["last_output_tokens"] = None
+            merged["last_latency_s"] = None
+            merged["last_tps"] = None
+            merged["cache_hit_percent"] = None
+        else:
+            if isinstance(persisted_last, dict):
+                lp = int(persisted_last.get("prompt_tokens", 0) or 0)
+                lc = max(0, int(persisted_last.get("cache_read_tokens", 0) or 0))
+                if lp > 0:
+                    merged["last_prompt_tokens"] = lp
+                    merged["last_cache_read"] = lc
+                    merged["cache_hit_percent"] = max(
+                        0, min(100, round(lc / lp * 100))
+                    )
+                ltps = persisted_last.get("tps")
+                if isinstance(ltps, (int, float)) and ltps > 0:
+                    merged["last_tps"] = round(float(ltps), 1)
+                lout = int(persisted_last.get("output_tokens", 0) or 0)
+                if lout > 0:
+                    merged["last_output_tokens"] = lout
+                llat = persisted_last.get("latency_s")
+                if isinstance(llat, (int, float)) and llat > 0:
+                    merged["last_latency_s"] = round(float(llat), 2)
+
+            if (
+                merged.get("cache_hit_percent") is None
+                and merged.get("session_cache_hit_percent") is not None
+            ):
+                merged["cache_hit_percent"] = merged["session_cache_hit_percent"]
+
+    return merged
+
+
 def _session_usage_snapshot(session: dict | None) -> dict:
     agent = (session or {}).get("agent")
     mirror_usage = _metadata_mirror(session).get("usage")
+    baseline = (session or {}).get("persisted_usage_baseline")
     if (session or {}).get("_compute_host_active") and isinstance(mirror_usage, dict):
         return dict(mirror_usage)
     if agent is not None:
         usage = _get_usage(agent)
+        live_calls = int(getattr(agent, "session_api_calls", 0) or 0)
+        has_live_metrics = bool(
+            getattr(agent, "_last_completed_turn_metrics", None)
+            or getattr(agent, "_last_turn_usage", None)
+        )
+        switch_clear_pending = bool((session or {}).get("_model_switched_clear_usage"))
+        switched_at_calls = int((session or {}).get("_model_switched_at_calls", 0) or 0)
+        if switch_clear_pending and (has_live_metrics or live_calls > switched_at_calls):
+            if isinstance(session, dict):
+                session.pop("_model_switched_clear_usage", None)
+                session.pop("_model_switched_at_calls", None)
+                if isinstance(baseline, dict):
+                    baseline.pop("model_switched", None)
+            switch_clear_pending = False
+        has_live_turn = bool(has_live_metrics or live_calls > 0) and not switch_clear_pending
+        usage = _apply_persisted_usage_baseline(usage, baseline, has_live_turn=has_live_turn)
+        if switch_clear_pending:
+            usage = dict(usage)
+            usage["last_prompt_tokens"] = None
+            usage["last_cache_read"] = None
+            usage["last_output_tokens"] = None
+            usage["last_latency_s"] = None
+            usage["last_tps"] = None
+            usage["cache_hit_percent"] = None
         if (
             isinstance(session, dict)
             and "context_used" not in usage
-            and (getattr(agent, "session_api_calls", 0) or 0) == 0
+            and live_calls == 0
         ):
             comp = getattr(agent, "context_compressor", None)
             last_prompt = getattr(comp, "last_prompt_tokens", 0) if comp is not None else 0
@@ -5367,7 +5951,21 @@ def _session_usage_snapshot(session: dict | None) -> dict:
                     usage["context_max"] = ctx_max
                     usage["context_percent"] = max(0, min(100, round(est_used / ctx_max * 100)))
         return usage
-    return dict(mirror_usage) if isinstance(mirror_usage, dict) else {}
+    base_snapshot = dict(mirror_usage) if isinstance(mirror_usage, dict) else {}
+    if isinstance(session, dict) and not base_snapshot.get("model"):
+        ov = session.get("model_override")
+        if isinstance(ov, dict) and ov.get("model"):
+            base_snapshot["model"] = str(ov["model"])
+    usage = _apply_persisted_usage_baseline(base_snapshot, baseline, has_live_turn=False)
+    if isinstance(session, dict) and session.get("_model_switched_clear_usage"):
+        usage = dict(usage)
+        usage["last_prompt_tokens"] = None
+        usage["last_cache_read"] = None
+        usage["last_output_tokens"] = None
+        usage["last_latency_s"] = None
+        usage["last_tps"] = None
+        usage["cache_hit_percent"] = None
+    return usage
 
 
 def _project_info_for_cwd(cwd: str) -> dict | None:
@@ -6420,7 +7018,9 @@ def _apply_personality_to_session(
                 "From this point forward, respond in your normal default style.]"
             )
         with session["history_lock"]:
-            session["history"].append({"role": "user", "content": marker})
+            session["history"].append(
+                {"role": "user", "content": marker, "display_kind": "hidden"}
+            )
             session["history_version"] = int(session.get("history_version", 0)) + 1
         info = _session_info(agent)
         _emit("session.info", sid, info)
@@ -6663,6 +7263,26 @@ def _reset_session_agent(sid: str, session: dict) -> dict:
         _clear_session_context(tokens)
     session["agent"] = new_agent
     session["config_model_seen"] = _config_model_target()
+    # Refresh persisted usage baseline from state.db so turns completed on the
+    # same session_key prior to rebuild aren't lost (and a fresh /new key
+    # cleanly resets the baseline to None).
+    try:
+        db = getattr(new_agent, "_session_db", None)
+        if db is not None and hasattr(db, "get_session"):
+            row = db.get_session(session["session_key"])
+            session["persisted_usage_baseline"] = _persisted_usage_from_session_row(row)
+        else:
+            with _session_db(session) as scoped_db:
+                row = (
+                    scoped_db.get_session(session["session_key"])
+                    if scoped_db is not None and hasattr(scoped_db, "get_session")
+                    else None
+                )
+                session["persisted_usage_baseline"] = _persisted_usage_from_session_row(row)
+    except Exception:
+        logger.debug("failed to refresh persisted usage baseline on agent reset", exc_info=True)
+    session.pop("_model_switched_clear_usage", None)
+    session.pop("_model_switched_at_calls", None)
     session["attached_images"] = []
     session["queued_prompt"] = None
     session.pop("queued_prompts", None)
@@ -7164,6 +7784,7 @@ def _init_session(
     with _sessions_lock:
         if sid in _sessions:
             _sessions[sid]["_notif_stop"] = _start_notification_poller(sid, _sessions[sid])
+    _replay_parked_notifications(key)
     _notify_session_boundary("on_session_reset", key, _session_source(_sessions.get(sid, {})))
     _emit("session.info", sid, _session_info(agent, _sessions.get(sid, {})))
     _schedule_mcp_late_refresh(sid, agent)
@@ -7519,6 +8140,222 @@ def _legacy_display_kind(role: str, text: str) -> str | None:
     if role == "user" and text.lstrip().startswith(_AUTO_CONTINUE_NOTE_PREFIX):
         return "auto_continue"
     return None
+
+
+_COMPRESSION_CONTINUATION_CONTENTS = frozenset(
+    {
+        (
+            "Continue from the compressed conversation context above. "
+            "This marker exists because no human user turn was available."
+        ),
+        (
+            "Continue from the compressed conversation context above. "
+            "This marker exists because the compacted transcript contained "
+            "no preserved user turn."
+        ),
+    }
+)
+
+
+def _is_countable_user_turn(m: Any) -> bool:
+    """Return True iff *m* is a real human-visible user turn for rewind indexing.
+
+    Mirrors ``_history_to_messages`` + desktop ``chat-messages.ts`` so that
+    model-facing synthetic ``role="user"`` rows (personality pivots, compaction
+    summaries, continuation markers, todo snapshots, timeline bookkeeping
+    events, bare ``model_switch:`` lines) can never shift user-turn ordinals.
+    """
+    if not isinstance(m, dict) or m.get("role") != "user":
+        return False
+    display_kind = m.get("display_kind")
+    if display_kind and display_kind != "skill_invocation":
+        return False
+    if m.get("_compressed_summary") or m.get("_todo_snapshot_synthetic"):
+        return False
+    content_text = _coerce_message_text(m.get("content"))
+    if _is_display_hidden_marker("user", content_text):
+        return False
+    if _legacy_display_kind("user", content_text) is not None:
+        return False
+    stripped = content_text.strip()
+    if not stripped:
+        return False
+    if stripped.startswith("model_switch:"):
+        return False
+    if stripped in _COMPRESSION_CONTINUATION_CONTENTS:
+        return False
+    return True
+
+
+def _normalize_rewind_text(text: str) -> str:
+    return " ".join((text or "").strip().split())
+
+
+def _strip_image_directive_lines(text: str) -> str:
+    lines = [
+        line
+        for line in (text or "").splitlines()
+        if not line.lstrip().startswith("@image:")
+    ]
+    return "\n".join(lines).strip()
+
+
+def _message_matches_expected_rewind_text(m: dict, expected_text: str) -> bool:
+    """Compare a candidate history user message against the client's expected prompt."""
+    expected_norm = _normalize_rewind_text(expected_text)
+    if not expected_norm:
+        return True
+    expected_stripped = _normalize_rewind_text(_strip_image_directive_lines(expected_text))
+    raw_text = _coerce_message_text(m.get("content"))
+    candidates = {
+        _normalize_rewind_text(raw_text),
+        _normalize_rewind_text(_strip_image_directive_lines(raw_text)),
+    }
+    projected = _skill_scaffold_projection(raw_text)
+    if projected:
+        candidates.add(_normalize_rewind_text(projected))
+    candidates.discard("")
+    if expected_norm in candidates or (expected_stripped and expected_stripped in candidates):
+        return True
+    # Alternation-repaired turns can join two consecutive user messages with
+    # blank lines; allow exact line/paragraph containment as a safe fallback.
+    if expected_norm and any(expected_norm in c for c in candidates):
+        return True
+    return False
+
+
+def _persist_history_truncation(
+    session: dict,
+    truncated: list[dict],
+    *,
+    target_row_id: int | None = None,
+) -> None:
+    """Persist a session history truncation into the owning profile's state.db.
+
+    Prefers ``db.rewind_to_message`` when *target_row_id* is known so kept rows
+    preserve their SQLite ``id``s and soft-archived ``compacted=1`` turns remain
+    intact. Falls back to ``db.replace_messages(..., active_only=True)`` and
+    refreshes ``_row_id`` on *truncated* when rewinding un-flushed turns or
+    running against lightweight test stubs.
+    """
+    session_key = str(session.get("session_key") or "")
+    if not session_key:
+        return
+    with _session_db(session) as db:
+        if db is None:
+            return
+        if target_row_id is not None and hasattr(db, "rewind_to_message"):
+            try:
+                db.rewind_to_message(session_key, int(target_row_id))
+                return
+            except ValueError:
+                # Target row wasn't flushed to DB yet; fall back to active-only
+                # replacement below so memory and DB stay aligned.
+                logger.debug(
+                    "rewind_to_message(%s, %s) missed; falling back to replace_messages",
+                    session_key,
+                    target_row_id,
+                )
+        replace_fn = getattr(db, "replace_messages", None)
+        if replace_fn is None:
+            return
+        try:
+            params = inspect.signature(replace_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        kwargs: dict[str, Any] = {}
+        new_row_ids: list[int] | None = None
+        if "active_only" in params:
+            kwargs["active_only"] = True
+        if "row_ids_out" in params:
+            new_row_ids = []
+            kwargs["row_ids_out"] = new_row_ids
+        replace_fn(session_key, truncated, **kwargs)
+        if new_row_ids and len(new_row_ids) == len(truncated):
+            for msg, rid_val in zip(truncated, new_row_ids):
+                if isinstance(msg, dict):
+                    msg["_row_id"] = rid_val
+
+
+def _reset_agent_state_after_rewind(session: dict, truncated: list[dict]) -> None:
+    """Reset live agent/compressor/memory/todo/flush state after rewinding history.
+
+    Without this, ``ContextCompressor`` retains ``_previous_summary``,
+    ``_micro_compact_cursor``, ``_micro_compact_rolling_summary``, and pre-rewind
+    token high-water marks from the abandoned timeline — injecting deleted-future
+    facts back into the very next compression summary.
+    """
+    agent = session.get("agent")
+    if agent is None:
+        return
+    session_key = str(session.get("session_key") or "")
+    compressor = getattr(agent, "context_compressor", None)
+    if compressor is not None:
+        surviving_summaries = [
+            m
+            for m in truncated
+            if isinstance(m, dict) and m.get("_compressed_summary")
+        ]
+        try:
+            if surviving_summaries:
+                last_summary_text = _coerce_message_text(
+                    surviving_summaries[-1].get("content")
+                ).strip()
+                compressor._previous_summary = last_summary_text or None
+                compressor.compression_count = len(surviving_summaries)
+            else:
+                compressor._previous_summary = None
+                compressor._summary_has_user_turn = None
+                compressor.compression_count = 0
+            compressor._micro_compact_cursor = 0
+            compressor._micro_compact_rolling_summary = ""
+            compressor._micro_compact_consecutive_failures = 0
+            compressor._micro_compact_last_failure_cursor = -1
+            compressor.last_prompt_tokens = 0
+            compressor.last_completion_tokens = 0
+            compressor.last_total_tokens = 0
+            compressor.last_real_prompt_tokens = 0
+            compressor.last_compression_rough_tokens = 0
+            compressor.last_rough_tokens_when_real_prompt_fit = 0
+            compressor.awaiting_real_usage_after_compression = False
+            compressor._proactive_prune_rearm_tokens = 0
+            compressor._last_compress_aborted = False
+            compressor._ineffective_compression_count = 0
+        except Exception:
+            logger.debug("compressor rewind reset failed", exc_info=True)
+    for attr, value in (
+        ("_db_flush_scan_prefix", None),
+        ("_flushed_db_message_ids", set()),
+        ("_last_flushed_db_idx", len(truncated)),
+        ("_session_messages", list(truncated)),
+    ):
+        if hasattr(agent, attr):
+            try:
+                setattr(agent, attr, value)
+            except Exception:
+                pass
+    todo_store = getattr(agent, "_todo_store", None)
+    if todo_store is not None and hasattr(todo_store, "write"):
+        try:
+            todo_store.write([], merge=False)
+        except Exception:
+            pass
+    mm = getattr(agent, "_memory_manager", None)
+    if mm is not None and hasattr(mm, "on_session_switch"):
+        try:
+            mm.on_session_switch(
+                session_key,
+                parent_session_id="",
+                reset=False,
+                rewound=True,
+            )
+        except Exception:
+            pass
+    if hasattr(agent, "_invalidate_system_prompt"):
+        try:
+            agent._invalidate_system_prompt()
+        except Exception:
+            pass
 
 
 def _history_to_messages(history: list[dict]) -> list[dict]:
@@ -8225,8 +9062,16 @@ def _drain_queued_prompt(rid, sid: str, session: dict) -> bool:
         if not queued_prompts:
             session.pop("queued_prompts", None)
         session["running"] = True
-        if queued.get("transport") is not None:
-            session["transport"] = queued["transport"]
+        queued_transport = queued.get("transport")
+        if (
+            queued_transport is not None
+            and not _transport_is_dead(queued_transport)
+            and (
+                session.get("transport") is None
+                or _transport_is_dead(session.get("transport"))
+            )
+        ):
+            session["transport"] = queued_transport
     use_compute_host = _session_uses_compute_host(session)
     with session["history_lock"]:
         if int(session.get("_queued_prompt_generation", 0)) != queue_generation:
@@ -8356,7 +9201,7 @@ def _emit_terminal_turn_error(sid: str, session: dict, error: Any) -> None:
     text = partial or f"Error: {message}"
     payload = {
         "text": text,
-        "usage": _get_usage(agent) if agent is not None else {},
+        "usage": _session_usage_snapshot(session),
         "status": "error",
         "error": message,
         "recoverable": True,
@@ -8399,6 +9244,7 @@ def _lazy_resume_info(
     model: str = "",
     provider: str = "",
     profile: str | None = None,
+    usage: dict | None = None,
 ) -> dict:
     """session.info for a not-yet-built session (the shape session.create
     returns). tools/skills land later when the deferred build emits session.info."""
@@ -8415,6 +9261,8 @@ def _lazy_resume_info(
     }
     if provider:
         info["provider"] = provider
+    if usage:
+        info["usage"] = usage
     return info
 
 
@@ -8432,6 +9280,7 @@ def _deferred_session_record(
     lazy: bool = False,
     model_override=None,
     resume_runtime_overrides: dict | None = None,
+    persisted_usage_baseline: dict | None = None,
 ) -> dict:
     """A live-session record whose AIAgent is built later (lazy watch / cold
     resume) — _init_session's shape minus the agent."""
@@ -8458,6 +9307,7 @@ def _deferred_session_record(
         "lazy": lazy,
         "model_override": model_override,
         "pending_title": None,
+        "persisted_usage_baseline": persisted_usage_baseline,
         "profile_home": str(profile_home) if profile_home is not None else None,
         "resume_runtime_overrides": resume_runtime_overrides,
         "resume_session_id": session_key,
@@ -8483,10 +9333,13 @@ def _claim_or_reuse_live(
         if live is not None:
             if lease is not None:
                 lease.release()
+            _replay_parked_notifications(session_key)
             return live
         with _sessions_lock:
             _sessions[sid] = record
             _register_session_cwd(_sessions[sid])
+    if not record.get("lazy"):
+        _replay_parked_notifications(session_key)
     return None
 
 
@@ -8675,6 +9528,9 @@ def _fallback_session_info(session: dict) -> dict:
         info["stored_session_id"] = session["session_key"]
     if session.get("profile"):
         info["profile"] = session["profile"]
+    snap = _session_usage_snapshot(session)
+    if snap:
+        info["usage"] = snap
     return info
 
 
@@ -9937,6 +10793,159 @@ def _collect_kanban_notifications(session: dict) -> list:
     return texts
 
 
+# Bounded holding dict for addressed notifications whose owning session is
+# currently detached (not live in `_sessions`). Prevents multi-session pollers
+# from permanently dropping notifications during a WS reconnect or tab switch;
+# replayed onto `process_registry.completion_queue` when the owner resumes.
+_PARKED_NOTIFICATIONS_LOCK = threading.Lock()
+_PARKED_NOTIFICATIONS: dict[str, list[tuple[float, dict]]] = {}
+_PARKED_NOTIFICATION_TTL_S = 3600.0
+_PARKED_NOTIFICATION_MAX_ENTRIES = 64
+
+
+def _prune_parked_notifications_locked(now: float) -> None:
+    cutoff = now - _PARKED_NOTIFICATION_TTL_S
+    empty_keys = []
+    for key, entries in _PARKED_NOTIFICATIONS.items():
+        fresh = [(ts, evt) for ts, evt in entries if ts >= cutoff]
+        if fresh:
+            _PARKED_NOTIFICATIONS[key] = fresh
+        else:
+            empty_keys.append(key)
+    for key in empty_keys:
+        _PARKED_NOTIFICATIONS.pop(key, None)
+
+
+def _park_notification_event(evt: dict) -> bool:
+    """Park an addressed notification for a detached ``session_key``.
+
+    Returns True when parked, False if the event lacks a durable ``session_key``.
+    """
+    if not isinstance(evt, dict):
+        return False
+    raw_key = str(evt.get("session_key") or "").strip()
+    if not raw_key:
+        return False
+    target_key = raw_key
+    try:
+        db = _get_db()
+        if db is not None:
+            target_key = db.resolve_resume_session_id(raw_key) or raw_key
+    except Exception:
+        target_key = raw_key
+
+    now = time.monotonic()
+    with _PARKED_NOTIFICATIONS_LOCK:
+        _prune_parked_notifications_locked(now)
+        total = sum(len(v) for v in _PARKED_NOTIFICATIONS.values())
+        while total >= _PARKED_NOTIFICATION_MAX_ENTRIES and _PARKED_NOTIFICATIONS:
+            oldest_key = min(
+                _PARKED_NOTIFICATIONS,
+                key=lambda k: _PARKED_NOTIFICATIONS[k][0][0],
+            )
+            _PARKED_NOTIFICATIONS[oldest_key].pop(0)
+            if not _PARKED_NOTIFICATIONS[oldest_key]:
+                _PARKED_NOTIFICATIONS.pop(oldest_key, None)
+            total -= 1
+        _PARKED_NOTIFICATIONS.setdefault(target_key, []).append((now, evt))
+    return True
+
+
+def _replay_parked_notifications(session_key: str) -> int:
+    """Re-enqueue parked notifications targeting ``session_key`` (or its lineage)."""
+    key = str(session_key or "").strip()
+    if not key:
+        return 0
+    now = time.monotonic()
+    replayed: list[dict] = []
+    with _PARKED_NOTIFICATIONS_LOCK:
+        _prune_parked_notifications_locked(now)
+        direct = _PARKED_NOTIFICATIONS.pop(key, None)
+        if direct:
+            replayed.extend(evt for _ts, evt in direct)
+        remaining_keys = list(_PARKED_NOTIFICATIONS.keys())
+    if remaining_keys:
+        try:
+            db = _get_db()
+        except Exception:
+            db = None
+        if db is not None:
+            matched_keys: list[str] = []
+            for cand in remaining_keys:
+                try:
+                    if (db.resolve_resume_session_id(cand) or cand) == key:
+                        matched_keys.append(cand)
+                except Exception:
+                    continue
+            if matched_keys:
+                with _PARKED_NOTIFICATIONS_LOCK:
+                    for cand in matched_keys:
+                        entries = _PARKED_NOTIFICATIONS.pop(cand, None)
+                        if entries:
+                            replayed.extend(evt for _ts, evt in entries)
+    if not replayed:
+        return 0
+    try:
+        from tools.process_registry import process_registry
+
+        for evt in replayed:
+            process_registry.completion_queue.put(evt)
+        return len(replayed)
+    except Exception:
+        with _PARKED_NOTIFICATIONS_LOCK:
+            bucket = _PARKED_NOTIFICATIONS.setdefault(key, [])
+            for evt in replayed:
+                bucket.append((now, evt))
+        return 0
+
+
+def _dispatch_notification_prompt_submit(
+    rid,
+    sid: str,
+    session: dict,
+    text: str,
+    evt: dict,
+    claim: str,
+) -> None:
+    """Dispatch a notification wakeup turn through ``_run_prompt_submit``.
+
+    Forwards ``display_kind`` / ``display_metadata`` for ``async_delegation``
+    events and hands ``delivery_event`` / ``delivery_claim`` to
+    ``_run_prompt_submit`` so ``complete_event_delivery`` runs AFTER the wakeup
+    turn executes (inside ``run()``'s ``finally:``) rather than before the
+    background turn thread has even run.
+    """
+    kwargs: dict[str, Any] = {"emit_user_bubble": True}
+    if evt.get("type") == "async_delegation":
+        kwargs["display_kind"] = "async_delegation_complete"
+        kwargs["display_metadata"] = _async_delegation_display_metadata(evt)
+    kwargs["delivery_event"] = evt
+    kwargs["delivery_claim"] = claim
+
+    try:
+        sig = inspect.signature(_run_prompt_submit)
+        params = sig.parameters
+        accepts_var_kw = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        params = {}
+        accepts_var_kw = True
+
+    if accepts_var_kw:
+        filtered = kwargs
+        owns_delivery = True
+    else:
+        filtered = {k: v for k, v in kwargs.items() if k in params}
+        owns_delivery = "delivery_event" in filtered and "delivery_claim" in filtered
+
+    _run_prompt_submit(rid, sid, session, text, **filtered)
+    if not owns_delivery:
+        from tools.async_delegation import complete_event_delivery
+
+        complete_event_delivery(evt, claim)
+
+
 def _notification_poller_loop(
     stop_event: threading.Event, sid: str, session: dict
 ) -> None:
@@ -9947,8 +10956,9 @@ def _notification_poller_loop(
     agent turn via _run_prompt_submit if the session is idle.
 
     The completion_queue is process-global. In multi-session Desktop each
-    poller requeues events owned by another live session and drops addressed
-    events whose owner is gone; ownerless legacy notifications remain global.
+    poller requeues events owned by another live session and parks addressed
+    events whose owner is currently detached so they replay on resume;
+    ownerless legacy notifications remain global.
 
     Also polls ``kanban_notify_subs`` every ``_KANBAN_POLL_SECONDS`` for this
     session's TUI kanban subscriptions and delivers terminal task events the
@@ -10018,23 +11028,34 @@ def _notification_poller_loop(
         # What reaches here is not owned by another LIVE session. Addressed
         # events still require positive proof before injection: exact UI origin,
         # direct durable key, or compression lineage. If none proves ownership,
-        # the event is orphaned and must not be adopted by this chat. Truly
+        # park durable-keyed events in a bounded holding map so they replay when
+        # the owning session resumes (instead of silently dropping them). Truly
         # ownerless ordinary notifications retain legacy global delivery.
         requires_owner = _notification_event_requires_owner(evt)
         if requires_owner and not _session_owns_notification_event(sid, session, evt):
-            log = (
-                logger.warning
-                if evt.get("type") == "async_delegation"
-                else logger.debug
-            )
-            log(
-                "Dropping unowned %s notification (origin=%r key=%r) instead "
-                "of delivering to session %s",
-                evt.get("type", "completion"),
-                str(evt.get("origin_ui_session_id") or ""),
-                str(evt.get("session_key") or ""),
-                sid,
-            )
+            if _park_notification_event(evt):
+                logger.debug(
+                    "Parking %s notification for detached session (origin=%r key=%r) "
+                    "seen by session %s",
+                    evt.get("type", "completion"),
+                    str(evt.get("origin_ui_session_id") or ""),
+                    str(evt.get("session_key") or ""),
+                    sid,
+                )
+            else:
+                log = (
+                    logger.warning
+                    if evt.get("type") == "async_delegation"
+                    else logger.debug
+                )
+                log(
+                    "Dropping unowned %s notification (origin=%r key=%r) instead "
+                    "of delivering to session %s",
+                    evt.get("type", "completion"),
+                    str(evt.get("origin_ui_session_id") or ""),
+                    str(evt.get("session_key") or ""),
+                    sid,
+                )
             continue
 
         _evt_sid = evt.get("session_id", "")
@@ -10070,7 +11091,7 @@ def _notification_poller_loop(
 
         rid = f"__notif__{int(time.time() * 1000)}"
         from tools.async_delegation import (
-            claim_event_delivery, complete_event_delivery, release_event_delivery,
+            claim_event_delivery, release_event_delivery,
         )
         _claim = claim_event_delivery(evt, "tui-poller")
         if _claim is None:
@@ -10078,19 +11099,7 @@ def _notification_poller_loop(
                 session["running"] = False
             continue
         try:
-            if evt.get("type") == "async_delegation":
-                _run_prompt_submit(
-                    rid,
-                    sid,
-                    session,
-                    text,
-                    display_kind="async_delegation_complete",
-                    display_metadata=_async_delegation_display_metadata(evt),
-                    emit_user_bubble=True,
-                )
-            else:
-                _run_prompt_submit(rid, sid, session, text, emit_user_bubble=True)
-            complete_event_delivery(evt, _claim)
+            _dispatch_notification_prompt_submit(rid, sid, session, text, evt, _claim)
         except Exception as exc:
             release_event_delivery(evt, _claim)
             print(
@@ -10104,7 +11113,7 @@ def _notification_poller_loop(
     # Drain any remaining events after stop signal (process all pending
     # before exiting so nothing is lost on shutdown). Events owned by other
     # live sessions are set aside and re-queued so their poller still sees them.
-    # Orphaned events (owner gone) are dropped — same guard as the main loop.
+    # Addressed events whose owner is detached are parked for later replay.
     deferred: list = []
     while not process_registry.completion_queue.empty():
         try:
@@ -10114,12 +11123,17 @@ def _notification_poller_loop(
         if _notification_event_belongs_elsewhere(sid, session, evt):
             deferred.append(evt)
             continue
-        # Same positive-proof rule as the live loop. Preserve the existing
-        # shutdown behavior for orphaned delegation payloads by deferring them
-        # for a later resume; ordinary addressed orphans are dropped.
         requires_owner = _notification_event_requires_owner(evt)
         if requires_owner and not _session_owns_notification_event(sid, session, evt):
-            if evt.get("type") == "async_delegation":
+            if _park_notification_event(evt):
+                logger.debug(
+                    "Parking unowned %s notification during shutdown drain "
+                    "(origin=%r key=%r)",
+                    evt.get("type", "completion"),
+                    str(evt.get("origin_ui_session_id") or ""),
+                    str(evt.get("session_key") or ""),
+                )
+            elif evt.get("type") == "async_delegation":
                 deferred.append(evt)
             else:
                 logger.debug(
@@ -10150,7 +11164,7 @@ def _notification_poller_loop(
 
         rid = f"__notif__{int(time.time() * 1000)}"
         from tools.async_delegation import (
-            claim_event_delivery, complete_event_delivery, release_event_delivery,
+            claim_event_delivery, release_event_delivery,
         )
         _claim = claim_event_delivery(evt, "tui-poller")
         if _claim is None:
@@ -10158,19 +11172,7 @@ def _notification_poller_loop(
                 session["running"] = False
             continue
         try:
-            if evt.get("type") == "async_delegation":
-                _run_prompt_submit(
-                    rid,
-                    sid,
-                    session,
-                    text,
-                    display_kind="async_delegation_complete",
-                    display_metadata=_async_delegation_display_metadata(evt),
-                    emit_user_bubble=True,
-                )
-            else:
-                _run_prompt_submit(rid, sid, session, text, emit_user_bubble=True)
-            complete_event_delivery(evt, _claim)
+            _dispatch_notification_prompt_submit(rid, sid, session, text, evt, _claim)
         except Exception as exc:
             release_event_delivery(evt, _claim)
             print(
@@ -10305,6 +11307,8 @@ def _run_prompt_submit(
     image_paths: list[str] | None = None,
     queued_prompt_generation: int | None = None,
     emit_user_bubble: bool = False,
+    delivery_event: dict | None = None,
+    delivery_claim: str | None = None,
 ) -> None:
     with session["history_lock"]:
         if (
@@ -10312,6 +11316,13 @@ def _run_prompt_submit(
             and int(session.get("_queued_prompt_generation", 0)) != queued_prompt_generation
         ):
             session["running"] = False
+            if delivery_event is not None and delivery_claim:
+                try:
+                    from tools.async_delegation import release_event_delivery
+
+                    release_event_delivery(delivery_event, delivery_claim)
+                except Exception:
+                    logger.debug("async delegation release on stale generation failed", exc_info=True)
             return
         if image_paths is None:
             images = list(session.get("attached_images", []))
@@ -10342,6 +11353,7 @@ def _run_prompt_submit(
         _emit("message.start", sid)
 
     def run():
+        history: list = []
         approval_token = None
         session_tokens = []
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
@@ -10351,6 +11363,7 @@ def _run_prompt_submit(
         result = None  # turn outcome; read after the finally for leftover /steer
         tts_queue = None  # streaming-TTS feed for this turn (voice mode)
         thinking_started = False  # ambient thinking sound armed for this turn
+        turn_executed = False  # set True once agent.run_conversation returns
         one_turn_restore = session.pop("one_turn_model_restore", None)
         # True once a failed turn's snapshot was retained for resume replay —
         # tells the finally below to skip the normal inflight clear.
@@ -10365,8 +11378,11 @@ def _run_prompt_submit(
         marker_key = str(session.get("session_key") or "")
         marker_attempt = int(session.pop("_auto_continue_attempt", 0) or 0)
         marker_text = session.pop("_auto_continue_prompt", None) or text
-        if isinstance(marker_text, str) and marker_text.strip():
-            record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt)
+        try:
+            if isinstance(marker_text, str) and marker_text.strip():
+                record_turn_start(marker_home, marker_key, marker_text, attempts=marker_attempt)
+        except Exception:
+            logger.debug("record_turn_start failed", exc_info=True)
         try:
             from tools.approval import (
                 reset_current_session_key,
@@ -10622,6 +11638,7 @@ def _run_prompt_submit(
                 run_kwargs["persist_user_display_kind"] = display_kind
                 run_kwargs["persist_user_display_metadata"] = display_metadata
             result = agent.run_conversation(run_message, **run_kwargs)
+            turn_executed = True
             if display_kind and isinstance(text, str):
                 db = getattr(agent, "_session_db", None)
                 current_session_id = getattr(agent, "session_id", None) or session.get("session_key")
@@ -10806,7 +11823,7 @@ def _run_prompt_submit(
             if _partial_output:
                 raw = _partial_output
 
-            payload = {"text": raw, "usage": _get_usage(agent), "status": status}
+            payload = {"text": raw, "usage": _session_usage_snapshot(session), "status": status}
             if last_reasoning:
                 payload["reasoning"] = last_reasoning
             if status_note:
@@ -11098,10 +12115,20 @@ def _run_prompt_submit(
             # Drop both local snapshots of the pre-turn history before asking
             # glibc to return pages. session["history"] already points at the
             # new/pruned result; retaining either list defeats this trim.
-            history.clear()
-            local_run_kwargs = locals().get("run_kwargs")
-            if isinstance(local_run_kwargs, dict):
-                local_run_kwargs.clear()
+            # Every non-critical cleanup step runs inside its own try/except so
+            # session["running"] = False, inflight clearing, marker retirement,
+            # and settled session.info ALWAYS execute (preventing permanent
+            # 4009 session-busy wedges).
+            try:
+                history.clear()
+            except Exception:
+                pass
+            try:
+                local_run_kwargs = locals().get("run_kwargs")
+                if isinstance(local_run_kwargs, dict):
+                    local_run_kwargs.clear()
+            except Exception:
+                pass
 
             # Run while any profile-specific HERMES_HOME override is still active
             # so context.memory_trim is resolved from the session's own config.
@@ -11122,7 +12149,10 @@ def _run_prompt_submit(
                 except Exception:
                     pass
             if tts_queue is not None:
-                tts_queue.put(None)  # end-of-text sentinel — flush + finish speaking
+                try:
+                    tts_queue.put(None)  # end-of-text sentinel — flush + finish speaking
+                except Exception:
+                    pass
             if one_turn_restore:
                 try:
                     _restore_agent_model_runtime(agent, one_turn_restore)
@@ -11137,9 +12167,15 @@ def _run_prompt_submit(
             except Exception:
                 pass
             if home_token is not None:
-                reset_hermes_home_override(home_token)
+                try:
+                    reset_hermes_home_override(home_token)
+                except Exception:
+                    logger.debug("home override reset failed", exc_info=True)
             if secret_token is not None:
-                reset_secret_scope(secret_token)
+                try:
+                    reset_secret_scope(secret_token)
+                except Exception:
+                    logger.debug("secret scope reset failed", exc_info=True)
             if secret_cb_token is not None:
                 try:
                     from tools.skills_tool import reset_secret_capture_callback
@@ -11147,10 +12183,30 @@ def _run_prompt_submit(
                     reset_secret_capture_callback(secret_cb_token)
                 except Exception:
                     logger.debug("secret-capture callback reset failed", exc_info=True)
-            _clear_session_context(session_tokens)
+            try:
+                _clear_session_context(session_tokens)
+            except Exception:
+                logger.debug("session context clear failed", exc_info=True)
             # Clear the per-turn interim callback so a stale closure from
             # this turn can't fire during a later turn on the same agent.
-            agent.interim_assistant_callback = None
+            try:
+                if agent is not None:
+                    agent.interim_assistant_callback = None
+            except Exception:
+                pass
+            if delivery_event is not None and delivery_claim:
+                try:
+                    from tools.async_delegation import (
+                        complete_event_delivery,
+                        release_event_delivery,
+                    )
+
+                    if turn_executed:
+                        complete_event_delivery(delivery_event, delivery_claim)
+                    else:
+                        release_event_delivery(delivery_event, delivery_claim)
+                except Exception:
+                    logger.debug("async delegation delivery finalization failed", exc_info=True)
             with session["history_lock"]:
                 session["running"] = False
                 session["last_active"] = time.time()
@@ -11158,9 +12214,15 @@ def _run_prompt_submit(
                     _clear_inflight_turn(session)
             # Backstop for turns that never reached a terminal frame (the
             # frame paths retire the marker as they emit).
-            _retire_turn_marker(session, marker_key)
+            try:
+                _retire_turn_marker(session, marker_key)
+            except Exception:
+                logger.debug("retire turn marker failed", exc_info=True)
             session.pop("_auto_continue_scheduled", None)
-            _emit_settled_session_info(sid, session, agent)
+            try:
+                _emit_settled_session_info(sid, session, agent)
+            except Exception:
+                logger.debug("emit settled session info failed", exc_info=True)
 
         # A user prompt that arrived mid-turn (interrupt + queue) wins over
         # every auto follow-up below — drain it first and skip them this cycle;
@@ -11211,47 +12273,65 @@ def _run_prompt_submit(
         # Ownership filter (#42674, #35652): a turn finishing in session B
         # must not consume an event that belongs to session A. The registry
         # requeues every addressed event this session cannot positively claim;
-        # the poller then delivers it to a live owner or drops an orphan.
+        # the poller then delivers it to a live owner or parks it for resume.
+        _turn_interrupted = isinstance(result, dict) and bool(result.get("interrupted"))
         try:
             from tools.process_registry import process_registry
 
-            # Positive-proof ownership (compression-chain aware) — the same
-            # fail-closed gate the poller uses, so the post-turn drain can't
-            # adopt another session's addressed notification while a
-            # post-compression session still claims its own pre-compression
-            # dispatches (#55578).
-            drained = process_registry.drain_notifications(
-                session_key=session.get("session_key", ""),
-                owns_event=lambda e: _session_owns_notification_event(sid, session, e),
-                skip_poll_observed=False,
-            )
-            for index, (_evt, synth) in enumerate(drained):
-                with session["history_lock"]:
-                    if session.get("running"):
-                        for pending_evt, _pending_synth in drained[index:]:
-                            process_registry.completion_queue.put(pending_evt)
-                        break
-                    session["running"] = True
-                from tools.async_delegation import (
-                    claim_event_delivery, complete_event_delivery, release_event_delivery,
+            if _turn_interrupted:
+                # User explicitly interrupted this turn — do NOT hijack the
+                # interrupted chat with an immediate wakeup turn. Drain any
+                # busy-arrived notifications owned by this session and park
+                # them so they aren't lost and aren't immediately re-triggered
+                # by the background poller.
+                interrupted_drained = process_registry.drain_notifications(
+                    session_key=session.get("session_key", ""),
+                    owns_event=lambda e: _session_owns_notification_event(sid, session, e),
+                    skip_poll_observed=False,
                 )
-                _claim = claim_event_delivery(_evt, "tui-post-turn")
-                if _claim is None:
+                for _evt, _synth in interrupted_drained:
+                    if not _park_notification_event(_evt):
+                        process_registry.completion_queue.put(_evt)
+            else:
+                _replay_parked_notifications(session.get("session_key", ""))
+                # Positive-proof ownership (compression-chain aware) — the same
+                # fail-closed gate the poller uses, so the post-turn drain can't
+                # adopt another session's addressed notification while a
+                # post-compression session still claims its own pre-compression
+                # dispatches (#55578).
+                drained = process_registry.drain_notifications(
+                    session_key=session.get("session_key", ""),
+                    owns_event=lambda e: _session_owns_notification_event(sid, session, e),
+                    skip_poll_observed=False,
+                )
+                for index, (_evt, synth) in enumerate(drained):
                     with session["history_lock"]:
-                        session["running"] = False
-                    continue
-                try:
-                    _run_prompt_submit(rid, sid, session, synth, emit_user_bubble=True)
-                    complete_event_delivery(_evt, _claim)
-                except Exception as _n_exc:
-                    release_event_delivery(_evt, _claim)
-                    print(
-                        f"[tui_gateway] completion notification dispatch failed: "
-                        f"{type(_n_exc).__name__}: {_n_exc}",
-                        file=sys.stderr,
+                        if session.get("running"):
+                            for pending_evt, _pending_synth in drained[index:]:
+                                process_registry.completion_queue.put(pending_evt)
+                            break
+                        session["running"] = True
+                    from tools.async_delegation import (
+                        claim_event_delivery, release_event_delivery,
                     )
-                    with session["history_lock"]:
-                        session["running"] = False
+                    _claim = claim_event_delivery(_evt, "tui-post-turn")
+                    if _claim is None:
+                        with session["history_lock"]:
+                            session["running"] = False
+                        continue
+                    try:
+                        _dispatch_notification_prompt_submit(
+                            rid, sid, session, synth, _evt, _claim
+                        )
+                    except Exception as _n_exc:
+                        release_event_delivery(_evt, _claim)
+                        print(
+                            f"[tui_gateway] completion notification dispatch failed: "
+                            f"{type(_n_exc).__name__}: {_n_exc}",
+                            file=sys.stderr,
+                        )
+                        with session["history_lock"]:
+                            session["running"] = False
         except Exception as _drain_exc:
             print(
                 f"[tui_gateway] completion queue drain failed: "
@@ -11884,6 +12964,8 @@ def _(rid, params: dict) -> dict:
             _write_config_key("vertex.region", raw_region)
             if os.environ.get("VERTEX_REGION"):
                 os.environ["VERTEX_REGION"] = raw_region
+            if os.environ.get("GOOGLE_CLOUD_LOCATION"):
+                os.environ["GOOGLE_CLOUD_LOCATION"] = raw_region
             clear_vertex_region_throttles()
 
             applied_region = raw_region
@@ -11906,14 +12988,41 @@ def _(rid, params: dict) -> dict:
                     build_vertex_base_url(project_id, raw_region),
                     getattr(agent, "model", None),
                 )
-                agent.base_url = new_base
+                clean_base = new_base.rstrip("/")
+                agent.base_url = clean_base
+                if hasattr(agent, "_base_url_lower"):
+                    agent._base_url_lower = clean_base.lower()
+                kw = getattr(agent, "_client_kwargs", None)
+                if isinstance(kw, dict):
+                    kw["base_url"] = clean_base
+                prim = getattr(agent, "_primary_runtime", None)
+                if isinstance(prim, dict):
+                    prim["base_url"] = clean_base
                 client = getattr(agent, "client", None)
                 if client is not None and hasattr(client, "base_url"):
                     try:
-                        client.base_url = new_base.rstrip("/")
+                        client.base_url = clean_base
                     except Exception:
                         pass
-                eff = extract_vertex_region(new_base) or raw_region
+                # Evict or poison the cached per-request client so the very next
+                # API call uses the new region immediately (never waiting up to
+                # 55m for OAuth token expiry).
+                req_cache = getattr(agent, "_request_client_cache", None)
+                if isinstance(req_cache, dict):
+                    cached_cli = req_cache.get("client")
+                    if cached_cli is not None:
+                        if req_cache.get("in_use"):
+                            req_cache["poisoned"] = True
+                        else:
+                            req_cache["client"] = None
+                            req_cache["kwargs"] = None
+                            req_cache["poisoned"] = False
+                            try:
+                                if hasattr(cached_cli, "close"):
+                                    cached_cli.close()
+                            except Exception:
+                                pass
+                eff = extract_vertex_region(clean_base) or raw_region
                 if sid == target_sid:
                     applied_region = eff
                 _emit("session.info", sid, _session_info(agent, sess))
@@ -11934,34 +13043,60 @@ def _(rid, params: dict) -> dict:
         try:
             from agent.vertex_adapter import (
                 extract_vertex_region,
+                get_vertex_region_failover_mode,
                 is_vertex_region_failover_enabled,
             )
 
             if isinstance(value, bool):
+                stored_val: Any = value
                 enabled = value
             else:
                 raw_toggle = str(value or "").strip().lower()
-                if raw_toggle in {"1", "on", "true", "yes"}:
+                if raw_toggle in {"staged", "sticky", "cache_first", "cache-first"}:
+                    stored_val = "staged"
+                    enabled = True
+                elif raw_toggle in {"1", "on", "true", "yes", "immediate"}:
+                    stored_val = True
                     enabled = True
                 elif raw_toggle in {"0", "off", "false", "no"}:
+                    stored_val = False
                     enabled = False
                 else:
                     enabled = not bool(is_vertex_region_failover_enabled())
+                    stored_val = enabled
 
-            _write_config_key("vertex.auto_region_failover", enabled)
+            _write_config_key("vertex.auto_region_failover", stored_val)
             if "VERTEX_AUTO_REGION_FAILOVER" in os.environ:
-                os.environ["VERTEX_AUTO_REGION_FAILOVER"] = "1" if enabled else "0"
+                os.environ["VERTEX_AUTO_REGION_FAILOVER"] = (
+                    "staged" if stored_val == "staged" else ("1" if enabled else "0")
+                )
 
             for sid, sess in list(_sessions.items()):
                 agent = sess.get("agent")
                 if agent is None:
                     continue
+                kw = getattr(agent, "_client_kwargs", None)
+                if isinstance(kw, dict):
+                    kw["auto_region_failover"] = stored_val
                 client = getattr(agent, "client", None)
                 if client is not None and hasattr(client, "_auto_region_failover"):
                     try:
-                        client._auto_region_failover = enabled
+                        client._auto_region_failover = stored_val
                     except Exception:
                         pass
+                req_cache = getattr(agent, "_request_client_cache", None)
+                if isinstance(req_cache, dict):
+                    cached_cli = req_cache.get("client")
+                    if cached_cli is not None and hasattr(cached_cli, "_auto_region_failover"):
+                        try:
+                            cached_cli._auto_region_failover = stored_val
+                        except Exception:
+                            pass
+                    if cached_cli is not None:
+                        if req_cache.get("in_use"):
+                            req_cache["poisoned"] = True
+                        elif isinstance(req_cache.get("kwargs"), dict):
+                            req_cache["kwargs"]["auto_region_failover"] = stored_val
                 if extract_vertex_region(getattr(agent, "base_url", "") or ""):
                     _emit("session.info", sid, _session_info(agent, sess))
 
@@ -11969,7 +13104,8 @@ def _(rid, params: dict) -> dict:
                 rid,
                 {
                     "key": "vertex.auto_region_failover",
-                    "value": enabled,
+                    "value": stored_val,
+                    "mode": get_vertex_region_failover_mode(stored_val),
                     "failover": enabled,
                 },
             )
@@ -12457,6 +13593,7 @@ def _(rid, params, pdb, conn) -> dict:
     )
     if params.get("use"):
         pdb.set_active(conn, pid)
+    _invalidate_project_tree_cache()
     proj = pdb.get_project(conn, pid)
     return _ok(rid, {"project": proj.to_dict() if proj else None})
 
@@ -12473,6 +13610,7 @@ def _(rid, params, pdb, conn) -> dict:
         color=params.get("color"),
         board_slug=params.get("board_slug"),
     )
+    _invalidate_project_tree_cache()
     return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
 
 
@@ -12486,6 +13624,7 @@ def _(rid, params, pdb, conn) -> dict:
         label=params.get("label"),
         is_primary=bool(params.get("is_primary")),
     )
+    _invalidate_project_tree_cache()
     return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
 
 
@@ -12493,6 +13632,7 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     proj = _require_project(pdb, conn, params)
     pdb.remove_folder(conn, proj.id, str(params.get("path") or ""))
+    _invalidate_project_tree_cache()
     return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
 
 
@@ -12500,6 +13640,7 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     proj = _require_project(pdb, conn, params)
     pdb.set_primary(conn, proj.id, str(params.get("path") or ""))
+    _invalidate_project_tree_cache()
     return _ok(rid, {"project": pdb.get_project(conn, proj.id).to_dict()})
 
 
@@ -12507,6 +13648,7 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     proj = _require_project(pdb, conn, params)
     (pdb.restore_project if params.get("restore") else pdb.archive_project)(conn, proj.id)
+    _invalidate_project_tree_cache()
     return _ok(rid, _projects_payload(conn))
 
 
@@ -12514,12 +13656,14 @@ def _(rid, params, pdb, conn) -> dict:
 def _(rid, params, pdb, conn) -> dict:
     proj = _require_project(pdb, conn, params)
     pdb.delete_project(conn, proj.id)
+    _invalidate_project_tree_cache()
     return _ok(rid, _projects_payload(conn))
 
 
 @_projects_method("projects.set_active")
 def _(rid, params, pdb, conn) -> dict:
     pdb.set_active(conn, _require_project(pdb, conn, params).id if params.get("id") else None)
+    _invalidate_project_tree_cache()
     return _ok(rid, {"active_id": pdb.get_active_id(conn)})
 
 
@@ -12745,6 +13889,9 @@ def _project_tree_row(r: dict) -> dict:
         "tool_call_count": r.get("tool_call_count") or 0,
         "input_tokens": r.get("input_tokens") or 0,
         "output_tokens": r.get("output_tokens") or 0,
+        "cache_read_tokens": r.get("cache_read_tokens") or 0,
+        "cache_write_tokens": r.get("cache_write_tokens") or 0,
+        "api_call_count": r.get("api_call_count") or 0,
         "model": r.get("model"),
         "is_active": False,
         "cwd": r.get("cwd"),
@@ -12806,20 +13953,62 @@ def _project_tree_inputs(
     return sessions, projects, discovered, active_id
 
 
-# Per-build memo for `_dir_exists_cached`. Cleared at the top of every
-# `_build_project_tree`, so a dir created or deleted between sidebar refreshes
-# is seen on the next one.
+# Legacy global kept only for backwards compatibility; `_build_project_tree`
+# uses a fresh per-invocation dict so concurrent threads never race on clear().
 _DIR_EXISTS_CACHE: dict[str, bool] = {}
+
+_PROJECT_TREE_CACHE_TTL_S: float = 3.0
+_PROJECT_TREE_CACHE_LOCK = threading.Lock()
+_PROJECT_TREE_CACHE: dict[tuple, tuple[float, dict, str | None]] = {}
+
+
+def _invalidate_project_tree_cache() -> None:
+    """Clear the short-lived project-tree cache after project mutations."""
+    with _PROJECT_TREE_CACHE_LOCK:
+        _PROJECT_TREE_CACHE.clear()
+
+
+def _project_tree_cache_key(
+    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool
+) -> tuple | None:
+    """Build an mtime/size-keyed cache key for ``_build_project_tree``, or None
+    when *db* is an in-memory / mock object without an on-disk SQLite file."""
+    db_path_raw = getattr(db, "db_path", None)
+    if not db_path_raw:
+        return None
+    db_path_str = str(db_path_raw)
+    if db_path_str == ":memory:" or not os.path.exists(db_path_str):
+        return None
+    db_path = Path(db_path_str)
+
+    override = get_hermes_home_override()
+    home = Path(override if isinstance(override, str) and override else _hermes_home)
+    projects_db_path = home / "projects.db"
+    policy_key = (
+        _repo_discovery_policy_key(
+            _repo_discovery_policy(_load_cfg_readonly().get("desktop") or {})
+        )
+        if include_discovered
+        else ""
+    )
+    return (
+        id(db),
+        db_path_str,
+        str(home),
+        _setup_file_sig(db_path),
+        _setup_file_sig(Path(f"{db_path_str}-wal")),
+        _setup_file_sig(projects_db_path),
+        _setup_file_sig(Path(f"{projects_db_path}-wal")),
+        policy_key,
+        preview_limit,
+        hydrate,
+        session_limit,
+        include_discovered,
+    )
 
 
 def _dir_exists_cached(path: str) -> bool:
-    """``os.path.isdir`` for the project tree, memoized per build.
-
-    ``build_tree`` asks per SESSION, not per distinct path, so a power user with
-    hundreds of sessions across a handful of dirs would otherwise fire hundreds
-    of redundant stats on every sidebar open. The memo is per build, so a dir
-    created or deleted between refreshes is picked up on the next one.
-    """
+    """``os.path.isdir`` helper (retained for compatibility)."""
     hit = _DIR_EXISTS_CACHE.get(path)
     if hit is None:
         hit = os.path.isdir(path)
@@ -12827,13 +14016,40 @@ def _dir_exists_cached(path: str) -> bool:
     return hit
 
 
-def _build_project_tree(
+def _build_project_tree_internal(
     db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool
 ) -> tuple[dict, str | None]:
-    """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
+    """Return ``(tree, active_id)`` from the 3s mtime-keyed cache or build fresh.
+
+    Callers that mutate the returned dict MUST copy it; use
+    :func:`_build_project_tree` for a safe defensive copy.
+    """
     from tui_gateway import project_tree
 
-    _DIR_EXISTS_CACHE.clear()
+    cache_key = _project_tree_cache_key(
+        db,
+        preview_limit=preview_limit,
+        hydrate=hydrate,
+        session_limit=session_limit,
+        include_discovered=include_discovered,
+    )
+    if cache_key is not None:
+        now = time.monotonic()
+        with _PROJECT_TREE_CACHE_LOCK:
+            cached = _PROJECT_TREE_CACHE.get(cache_key)
+        if cached is not None and (now - cached[0]) < _PROJECT_TREE_CACHE_TTL_S:
+            return cached[1], cached[2]
+
+    # Per-build local exists cache (thread-safe: no shared global cleared across threads).
+    local_exists_cache: dict[str, bool] = {}
+
+    def _local_dir_exists(path: str) -> bool:
+        hit = local_exists_cache.get(path)
+        if hit is None:
+            hit = os.path.isdir(path)
+            local_exists_cache[path] = hit
+        return hit
+
     sessions, projects, discovered, active_id = _project_tree_inputs(
         db, session_limit, include_discovered=include_discovered
     )
@@ -12846,9 +14062,44 @@ def _build_project_tree(
         hydrate=hydrate,
         is_junk_root=_is_repo_junk,
         is_junk_cwd=_is_session_cwd_junk,
-        exists=_dir_exists_cached,
+        exists=_local_dir_exists,
     )
+    if cache_key is not None:
+        with _PROJECT_TREE_CACHE_LOCK:
+            # Keep cache bounded to recent snapshots.
+            if len(_PROJECT_TREE_CACHE) > 16:
+                _PROJECT_TREE_CACHE.clear()
+            _PROJECT_TREE_CACHE[cache_key] = (time.monotonic(), tree, active_id)
     return tree, active_id
+
+
+def _build_project_tree(
+    db, *, preview_limit: int, hydrate: bool, session_limit: int, include_discovered: bool
+) -> tuple[dict, str | None]:
+    """Gather inputs and run the one authoritative builder. Returns (tree, active_id)."""
+    tree, active_id = _build_project_tree_internal(
+        db,
+        preview_limit=preview_limit,
+        hydrate=hydrate,
+        session_limit=session_limit,
+        include_discovered=include_discovered,
+    )
+    return copy.deepcopy(tree), active_id
+
+
+def _get_project_sessions_from_tree(
+    db, project_id: str, *, session_limit: int
+) -> dict | None:
+    """Return a defensive copy of ONE hydrated project from the cached tree."""
+    tree, _active = _build_project_tree_internal(
+        db,
+        preview_limit=0,
+        hydrate=True,
+        session_limit=session_limit,
+        include_discovered=False,
+    )
+    proj = next((p for p in tree["projects"] if p["id"] == project_id), None)
+    return copy.deepcopy(proj) if proj is not None else None
 
 
 # ── Methods: tools & system ──────────────────────────────────────────
@@ -13122,8 +14373,10 @@ _FUZZY_FALLBACK_EXCLUDES = frozenset(
         ".mypy_cache",
         ".pytest_cache",
         ".ruff_cache",
+        "AppData",
     }
 )
+_FUZZY_CACHE_MAX_ENTRIES = 32
 _fuzzy_cache_lock = threading.Lock()
 _fuzzy_cache: dict[str, tuple[float, list[str]]] = {}
 
@@ -13132,36 +14385,33 @@ def _list_repo_files(root: str) -> list[str]:
     """Return file paths relative to ``root``.
 
     Uses ``git ls-files`` from the repo top (resolved via
-    ``rev-parse --show-toplevel``) so the listing covers tracked + untracked
-    files anywhere in the repo, then converts each path back to be relative
-    to ``root``. Files outside ``root`` (parent directories of cwd, sibling
-    subtrees) are excluded so the picker stays scoped to what's reachable
-    from the gateway's cwd. Falls back to a bounded ``os.walk(root)`` when
-    ``root`` isn't inside a git repo. Result cached per-root for
-    ``_FUZZY_CACHE_TTL_S`` so rapid keystrokes don't respawn git processes.
+    ``git_probe.repo_root`` + ``bounded_git_probe``) so the listing covers
+    tracked + untracked files anywhere in the repo, then converts each path
+    back to be relative to ``root``. Files outside ``root`` (parent directories
+    of cwd, sibling subtrees) are excluded so the picker stays scoped to what's
+    reachable from the gateway's cwd. Falls back to a bounded ``os.walk(root)``
+    when ``root`` isn't inside a git repo (refusing to walk ``Path.home()``).
+    Result cached per-root for ``_FUZZY_CACHE_TTL_S`` (bounded LRU) so rapid
+    keystrokes don't respawn git processes.
     """
     now = time.monotonic()
     with _fuzzy_cache_lock:
         cached = _fuzzy_cache.get(root)
-        if cached and now - cached[0] < _FUZZY_CACHE_TTL_S:
-            return cached[1]
+        if cached is not None:
+            if now - cached[0] < _FUZZY_CACHE_TTL_S:
+                # Refresh LRU position
+                _fuzzy_cache.pop(root, None)
+                _fuzzy_cache[root] = cached
+                return cached[1]
+            _fuzzy_cache.pop(root, None)
 
     files: list[str] = []
-    from hermes_cli._subprocess_compat import windows_hide_flags
+    from hermes_cli._subprocess_compat import bounded_git_probe
 
-    _creationflags = windows_hide_flags()
     try:
-        top_result = subprocess.run(
-            ["git", "-C", root, "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            timeout=2.0,
-            check=False,
-            stdin=subprocess.DEVNULL,
-            creationflags=_creationflags,
-        )
-        if top_result.returncode == 0:
-            top = top_result.stdout.decode("utf-8", "replace").strip()
-            list_result = subprocess.run(
+        top = git_probe.repo_root(root)
+        if top:
+            raw_out = bounded_git_probe(
                 [
                     "git",
                     "-C",
@@ -13172,14 +14422,10 @@ def _list_repo_files(root: str) -> list[str]:
                     "--others",
                     "--exclude-standard",
                 ],
-                capture_output=True,
                 timeout=2.0,
-                check=False,
-                stdin=subprocess.DEVNULL,
-                creationflags=_creationflags,
             )
-            if list_result.returncode == 0:
-                for p in list_result.stdout.decode("utf-8", "replace").split("\0"):
+            if raw_out:
+                for p in raw_out.split("\0"):
                     if not p:
                         continue
                     rel = os.path.relpath(os.path.join(top, p), root).replace(
@@ -13192,33 +14438,50 @@ def _list_repo_files(root: str) -> list[str]:
                     files.append(rel)
                     if len(files) >= _FUZZY_CACHE_MAX_FILES:
                         break
-    except (OSError, subprocess.TimeoutExpired):
+    except OSError:
         pass
 
     if not files:
-        # Fallback walk: skip vendor/build dirs + dot-dirs so the walk stays
-        # tractable. Dotfiles themselves survive — the ranker decides based
-        # on whether the query starts with `.`.
+        # Refuse unbounded os.walk fallback on the user's home directory
+        # (Windows AppData/Documents/Downloads or POSIX home can hold 100k+ files).
+        is_home_dir = False
         try:
-            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
-                dirnames[:] = [
-                    d
-                    for d in dirnames
-                    if d not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".")
-                ]
-                rel_dir = os.path.relpath(dirpath, root)
-                for f in filenames:
-                    rel = f if rel_dir == "." else f"{rel_dir}/{f}"
-                    files.append(rel.replace(os.sep, "/"))
+            is_home_dir = Path(root).resolve() == Path.home().resolve()
+        except OSError:
+            is_home_dir = False
+
+        if not is_home_dir:
+            # Fallback walk: skip vendor/build dirs + dot-dirs so the walk stays
+            # tractable. Dotfiles themselves survive — the ranker decides based
+            # on whether the query starts with `.`.
+            try:
+                for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                    dirnames[:] = [
+                        d
+                        for d in dirnames
+                        if d not in _FUZZY_FALLBACK_EXCLUDES and not d.startswith(".")
+                    ]
+                    rel_dir = os.path.relpath(dirpath, root)
+                    for f in filenames:
+                        rel = f if rel_dir == "." else f"{rel_dir}/{f}"
+                        files.append(rel.replace(os.sep, "/"))
+                        if len(files) >= _FUZZY_CACHE_MAX_FILES:
+                            break
                     if len(files) >= _FUZZY_CACHE_MAX_FILES:
                         break
-                if len(files) >= _FUZZY_CACHE_MAX_FILES:
-                    break
-        except OSError:
-            pass
+            except OSError:
+                pass
 
     with _fuzzy_cache_lock:
+        expired = [
+            k for k, v in _fuzzy_cache.items() if now - v[0] >= _FUZZY_CACHE_TTL_S
+        ]
+        for k in expired:
+            _fuzzy_cache.pop(k, None)
+        _fuzzy_cache.pop(root, None)
         _fuzzy_cache[root] = (now, files)
+        while len(_fuzzy_cache) > _FUZZY_CACHE_MAX_ENTRIES:
+            _fuzzy_cache.pop(next(iter(_fuzzy_cache)), None)
 
     return files
 
@@ -14428,6 +15691,7 @@ def _(rid, params: dict) -> dict:
             owner=transport,
             config=cfg,
             external_audio=external_audio,
+            restart=bool(params.get("restart")),
         )
     except WakeWordInUse:
         return _ok(rid, {
@@ -14581,6 +15845,26 @@ def _(rid, params: dict) -> dict:
             "local_input_available": bool(reqs.get("local_input_available")),
             "sample_rate": frame.get("sample_rate", 16000),
             "frame_length": frame.get("frame_length", 1280),
+        })
+    except Exception as e:
+        return _err(rid, 5026, str(e))
+
+
+@method("wake.devices")
+def _(rid, params: dict) -> dict:
+    """List usable PortAudio input devices for wake-word capture selection."""
+    try:
+        from tools.wake_word import (
+            get_input_device_status,
+            list_input_devices,
+            load_wake_word_config,
+        )
+
+        cfg = load_wake_word_config()
+        return _ok(rid, {
+            "devices": list_input_devices(),
+            "current": get_input_device_status(cfg),
+            "configured": cfg.get("input_device"),
         })
     except Exception as e:
         return _err(rid, 5026, str(e))

@@ -1,6 +1,8 @@
 // Heuristic JSON → human summary for tool results. Default view; technical
 // mode still gets the raw JSON section.
 
+import { TRANSLATIONS } from '@/i18n/catalog'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { capitalize, normalize } from '@/lib/text'
 
 const WRAPPER_KEYS = ['data', 'result', 'output', 'response', 'payload'] as const
@@ -60,7 +62,12 @@ const titleCase = (k: string) =>
     .map(capitalize)
     .join(' ')
 
-const pluralize = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`
+function toolSummaryCopy() {
+  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.tool
+}
+
+const formatItemsCount = (n: number) => toolSummaryCopy().summaryItemsCount(n)
+const formatFieldsCount = (n: number) => toolSummaryCopy().summaryFieldsCount(n)
 
 function clipInline(value: string, max = 180): string {
   const c = value.replace(/\s+/g, ' ').trim()
@@ -122,7 +129,7 @@ function summarizeScalar(v: unknown): string {
 
 function summarizeRecordInline(record: Json, depth: number): string {
   if (depth > 3) {
-    return pluralize(Object.keys(record).length, 'field')
+    return formatFieldsCount(Object.keys(record).length)
   }
 
   const title = firstString(record, ['title', 'name', 'path', 'file', 'filepath', 'url', 'href', 'link', 'id'])
@@ -151,7 +158,7 @@ function summarizeRecordInline(record: Json, depth: number): string {
     .filter(Boolean)
     .slice(0, 2)
 
-  return pairs.length ? pairs.join(' · ') : pluralize(Object.keys(record).length, 'field')
+  return pairs.length ? pairs.join(' · ') : formatFieldsCount(Object.keys(record).length)
 }
 
 function summarizeListItem(item: unknown, depth: number): string {
@@ -170,7 +177,7 @@ function summarizeListItem(item: unknown, depth: number): string {
   }
 
   if (Array.isArray(v)) {
-    return pluralize(v.length, 'item')
+    return formatItemsCount(v.length)
   }
 
   if (isRecord(v)) {
@@ -205,7 +212,7 @@ function formatFieldValue(value: unknown, depth: number): string {
 
     const first = summarizeListItem(v[0], depth + 1)
 
-    return first ? `${pluralize(v.length, 'item')} (${first})` : pluralize(v.length, 'item')
+    return first ? `${formatItemsCount(v.length)} (${first})` : formatItemsCount(v.length)
   }
 
   if (isRecord(v)) {
@@ -236,7 +243,7 @@ function formatArraySummary(value: unknown[], depth: number): string {
 
   if (value.length > max) {
     const remaining = value.length - max
-    lines.push(`- … ${remaining} more ${remaining === 1 ? 'item' : 'items'}`)
+    lines.push(toolSummaryCopy().summaryMoreItems(remaining))
   }
 
   return lines.join('\n')
@@ -282,7 +289,7 @@ function formatRecordSummary(record: Json, depth: number): string {
 
   if (candidates.length > lines.length) {
     const remaining = candidates.length - lines.length
-    lines.push(`- … ${remaining} more ${remaining === 1 ? 'field' : 'fields'}`)
+    lines.push(toolSummaryCopy().summaryMoreFields(remaining))
   }
 
   return lines.join('\n')

@@ -17,10 +17,11 @@ import atexit
 import base64
 import binascii
 import concurrent.futures
+import copy
 import functools
 from collections import deque
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import inspect
@@ -297,6 +298,21 @@ def _desktop_should_autostart_gateway(home: Path) -> bool:
     return False
 
 
+def _scheduled_task_ready_for_home(home: Path) -> str | None:
+    """Return the Windows Scheduled Task name iff it is installed for ``home``."""
+    try:
+        from hermes_cli import gateway_windows
+
+        task_name = gateway_windows.get_task_name()
+        vbs_name = f"{gateway_windows._sanitize_filename(task_name)}.vbs"
+        vbs_path = home / "gateway-service" / vbs_name
+        if vbs_path.exists() and gateway_windows.is_task_registered():
+            return task_name
+    except Exception as exc:
+        _log.debug("Desktop gateway Scheduled Task probe failed: %s", exc)
+    return None
+
+
 def _maybe_autostart_desktop_gateway() -> bool:
     """Auto-start the messaging gateway on Desktop launch when configured.
 
@@ -305,6 +321,18 @@ def _maybe_autostart_desktop_gateway() -> bool:
     never crash ``hermes serve``.
     """
     try:
+        raw_secondary = os.environ.get("HERMES_DESKTOP_POOL_SECONDARY")
+        if raw_secondary is not None and raw_secondary.strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }:
+            _log.debug(
+                "Secondary Desktop pool backend; skipping messaging gateway auto-start"
+            )
+            return False
+
         if not _desktop_gateway_autostart_enabled():
             _log.debug("Desktop messaging gateway auto-start disabled via config/env")
             return False
@@ -341,7 +369,14 @@ def _maybe_autostart_desktop_gateway() -> bool:
         if sys.platform == "win32":
             from hermes_cli import gateway_windows
 
-            pid = gateway_windows._spawn_detached()
+            task_name = _scheduled_task_ready_for_home(home)
+            if task_name and gateway_windows.start_via_scheduled_task(task_name):
+                _log.info(
+                    "Auto-started messaging gateway on Desktop launch via Scheduled Task (%s)",
+                    task_name,
+                )
+                return True
+            pid = gateway_windows._spawn_detached(break_parent=True)
         else:
             proc = _spawn_hermes_action(
                 _gateway_subcommand(None, "start"),
@@ -461,6 +496,7 @@ async def _lifespan(app: "FastAPI"):
         await PTY_REGISTRY.close_all()
         if cron_stop is not None:
             cron_stop.set()
+        _invalidate_ro_session_db_cache()
 
 
 def _get_event_state(app: "FastAPI"):
@@ -973,7 +1009,9 @@ async def _dashboard_health_middleware(request: Request, call_next):
 # ---------------------------------------------------------------------------
 
 _DASHBOARD_SELFTEST_INTERVAL_SECONDS = 60.0
+_DASHBOARD_SELFTEST_DESKTOP_INTERVAL_SECONDS = 300.0
 _DASHBOARD_SELFTEST_ROUTE = "/api/sessions?limit=1"
+_DASHBOARD_SELFTEST_DESKTOP_ROUTE = "/api/health"
 
 
 async def _dashboard_selftest_once() -> None:
@@ -984,13 +1022,18 @@ async def _dashboard_selftest_once() -> None:
         return  # optional dependency — skip cleanly, leave status "unknown"
     try:
         transport = httpx.ASGITransport(app=app)
+        route = (
+            _DASHBOARD_SELFTEST_DESKTOP_ROUTE
+            if os.getenv("HERMES_DESKTOP") == "1"
+            else _DASHBOARD_SELFTEST_ROUTE
+        )
         # base_url uses a loopback name so the Host-header middleware accepts
         # the request on loopback binds.
         async with httpx.AsyncClient(
             transport=transport, base_url="http://127.0.0.1"
         ) as client:
             resp = await client.get(
-                _DASHBOARD_SELFTEST_ROUTE,
+                route,
                 headers={_SESSION_HEADER_NAME: _SESSION_TOKEN},
             )
         DASHBOARD_HEALTH.record_selftest(resp.status_code == 200, resp.status_code)
@@ -1006,7 +1049,12 @@ async def _dashboard_selftest_loop() -> None:
         _log.debug("httpx unavailable — dashboard self-test disabled")
         return
     while True:
-        await asyncio.sleep(_DASHBOARD_SELFTEST_INTERVAL_SECONDS)
+        interval = (
+            _DASHBOARD_SELFTEST_DESKTOP_INTERVAL_SECONDS
+            if os.getenv("HERMES_DESKTOP") == "1"
+            else _DASHBOARD_SELFTEST_INTERVAL_SECONDS
+        )
+        await asyncio.sleep(interval)
         # On OAuth-gated binds the legacy session token is not honoured, so
         # the probe would false-alarm 401 — skip until the gate is off.
         if getattr(app.state, "auth_required", False):
@@ -1871,19 +1919,17 @@ def _probe_gateway_health() -> tuple[bool, dict | None]:
 def _count_status_active_sessions() -> int:
     """Return the dashboard status active-session count.
 
-    This is best-effort status garnish, not a critical path.  Use a read-only
-    connection so /api/status never tries to initialise or migrate state.db
-    while another Hermes process is writing to it.
+    This is best-effort status garnish, not a critical path.  Use a pooled
+    read-only connection so /api/status never tries to initialise or migrate
+    state.db while another Hermes process is writing to it.
     """
-    from hermes_state import DEFAULT_DB_PATH, SessionDB
+    from hermes_state import _default_db_path
 
-    # read_only opens require the DB to already exist (see SessionDB.__init__
-    # read_only contract) — on a fresh install every /api/status poll would
-    # otherwise pay an OperationalError until the first session is written.
-    if not DEFAULT_DB_PATH.exists():
+    db_path = Path(_default_db_path())
+    if not db_path.exists():
         return 0
 
-    db = SessionDB(read_only=True)
+    db = _open_ro_session_db_path(db_path)
     try:
         sessions = db.list_sessions_rich(limit=50, compact_rows=True)
         now = time.time()
@@ -1892,6 +1938,60 @@ def _count_status_active_sessions() -> int:
             if s.get("ended_at") is None
             and (now - s.get("last_active", s.get("started_at", 0))) < 300
         )
+    finally:
+        db.close()
+
+
+def _probe_status_state_db(home: Path) -> tuple[int, Dict[str, str], Optional[Dict[str, Any]]]:
+    """Single pooled read-only ``state.db`` probe for ``GET /api/status``.
+
+    Replaces three separate read-only DB opens (active sessions, storage
+    readiness probe, and deferred FTS rebuild status) with one pooled read-only
+    handle, keeping SQLite's page cache warm and avoiding cold-open overhead.
+    """
+    db_path = Path(home) / "state.db"
+    if not db_path.exists():
+        return 0, {"status": "ok"}, None
+
+    try:
+        db = _open_ro_session_db_path(db_path)
+    except Exception as exc:
+        _log.debug("/api/status state.db probe open failed: %s", exc)
+        return 0, {"status": "degraded"}, None
+
+    try:
+        storage_status = {"status": "ok"}
+        conn = getattr(db, "_conn", None)
+        lock = getattr(db, "_lock", None)
+        if conn is not None:
+            try:
+                if lock is not None:
+                    with lock:
+                        conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+                else:
+                    conn.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            except Exception:
+                storage_status = {"status": "degraded"}
+
+        active_sessions = 0
+        try:
+            sessions = db.list_sessions_rich(limit=50, compact_rows=True)
+            now = time.time()
+            active_sessions = sum(
+                1 for s in sessions
+                if s.get("ended_at") is None
+                and (now - s.get("last_active", s.get("started_at", 0))) < 300
+            )
+        except Exception as exc:
+            _log.debug("/api/status active session count unavailable: %s", exc)
+
+        fts_rebuild = None
+        try:
+            fts_rebuild = db.fts_rebuild_status()
+        except Exception:
+            fts_rebuild = None
+
+        return active_sessions, storage_status, fts_rebuild
     finally:
         db.close()
 
@@ -2976,6 +3076,7 @@ async def fs_write_text(payload: FsWriteText, request: Request):
             tmp.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
 
+        _invalidate_web_git_repo_caches_safe(target.parent)
         return {"ok": True, "path": str(target), "byteSize": len(text.encode("utf-8"))}
 
     return await asyncio.to_thread(_run)
@@ -3262,7 +3363,7 @@ def _collect_profile_gateway_topology() -> Dict[str, Any]:
 # them hermetic without needing a reset hook (a swapped collector is a miss).
 _TOPOLOGY_CACHE: Dict[str, Any] = {"ts": 0.0, "data": None, "fn": None}
 _TOPOLOGY_CACHE_LOCK = threading.Lock()
-_TOPOLOGY_CACHE_TTL = 10.0
+_TOPOLOGY_CACHE_TTL = 30.0
 
 
 def _topology_cache_get(fn: Any) -> Optional[Dict[str, Any]]:
@@ -3291,6 +3392,109 @@ def _collect_profile_gateway_topology_cached() -> Dict[str, Any]:
         return data
 
 
+def _invalidate_topology_cache() -> None:
+    """Clear the cached profile gateway topology and configured-platforms map."""
+    with _TOPOLOGY_CACHE_LOCK:
+        _TOPOLOGY_CACHE["ts"] = 0.0
+        _TOPOLOGY_CACHE["data"] = None
+        _TOPOLOGY_CACHE["fn"] = None
+    with _CONFIGURED_PLATFORMS_CACHE_LOCK:
+        _configured_platforms_cache.clear()
+
+
+def _invalidate_gateway_config_cache_safe() -> None:
+    """Best-effort invalidation of ``gateway.config``'s 5s cache + platform map."""
+    try:
+        from gateway.config import invalidate_gateway_config_cache
+
+        invalidate_gateway_config_cache()
+    except Exception:
+        pass
+    with _CONFIGURED_PLATFORMS_CACHE_LOCK:
+        _configured_platforms_cache.clear()
+
+
+def _invalidate_model_options_cache_safe() -> None:
+    """Best-effort invalidation of ``hermes_cli.inventory`` model options cache."""
+    try:
+        from hermes_cli.inventory import invalidate_model_options_cache
+
+        invalidate_model_options_cache()
+    except Exception:
+        pass
+
+
+def _invalidate_custom_endpoint_models_cache_safe() -> None:
+    """Best-effort invalidation of probed custom-endpoint model lists."""
+    try:
+        from hermes_cli import model_switch
+
+        cache = getattr(model_switch, "_CUSTOM_ENDPOINT_MODELS_CACHE", None)
+        if isinstance(cache, dict):
+            lock = getattr(model_switch, "_CUSTOM_ENDPOINT_MODELS_CACHE_LOCK", None)
+            if lock is not None:
+                with lock:
+                    cache.clear()
+            else:
+                cache.clear()
+    except Exception:
+        pass
+
+
+def _clear_gh_cli_token_cache_safe() -> None:
+    """Best-effort invalidation of cached GitHub CLI Copilot token probes."""
+    try:
+        from hermes_cli.copilot_auth import clear_gh_cli_token_cache
+
+        clear_gh_cli_token_cache()
+    except Exception:
+        pass
+
+
+def _invalidate_web_git_repo_caches_safe(path: Any) -> None:
+    """Best-effort invalidation of ``web_git`` caches for *path*."""
+    try:
+        from hermes_cli.web_git import _invalidate_repo_caches
+
+        _invalidate_repo_caches(str(path))
+    except Exception:
+        pass
+
+
+def _notify_provider_jobs_changed_safe(profile_home: Optional[Path] = None) -> None:
+    """Notify the active cron scheduler provider that ``jobs.json`` changed."""
+    try:
+        from cron.scheduler import _notify_provider_jobs_changed
+
+        if profile_home is not None:
+            from hermes_constants import (
+                reset_hermes_home_override,
+                set_hermes_home_override,
+            )
+
+            token = set_hermes_home_override(str(profile_home))
+            try:
+                _notify_provider_jobs_changed()
+            finally:
+                reset_hermes_home_override(token)
+        else:
+            _notify_provider_jobs_changed()
+    except Exception:
+        pass
+
+
+_CONFIGURED_PLATFORMS_CACHE_LOCK = threading.Lock()
+_configured_platforms_cache: Dict[str, tuple[tuple[Any, ...], set[str]]] = {}
+
+
+def _stat_mtime_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
 def _load_configured_gateway_platforms() -> set[str]:
     """Load connected platform names away from the asyncio event loop.
 
@@ -3298,11 +3502,41 @@ def _load_configured_gateway_platforms() -> set[str]:
     can take longer than Desktop's WebSocket connect timeout on Windows.  This
     helper is synchronous by design; ``get_status`` runs it in Starlette's
     worker pool so a concurrent ``/api/ws`` handshake can still complete.
+
+    Cached by ``(config.yaml mtime, .env mtime, gateway.json mtime, env)``
+    when no per-profile secret scope is active.
     """
+    from agent.secret_scope import current_secret_scope
     from gateway.config import load_gateway_config
 
+    home = get_hermes_home()
+    home_key = str(home)
+    can_cache = current_secret_scope() is None
+    sig: Optional[tuple[Any, ...]] = None
+    if can_cache:
+        sig = (
+            _stat_mtime_sig(home / "config.yaml"),
+            _stat_mtime_sig(home / ".env"),
+            _stat_mtime_sig(home / "gateway.json"),
+            tuple(sorted(os.environ.items())),
+        )
+        with _CONFIGURED_PLATFORMS_CACHE_LOCK:
+            entry = _configured_platforms_cache.get(home_key)
+            if entry is not None and entry[0] == sig:
+                return set(entry[1])
+
     gateway_config = load_gateway_config()
-    return {platform.value for platform in gateway_config.get_connected_platforms()}
+    platforms = {platform.value for platform in gateway_config.get_connected_platforms()}
+    if can_cache:
+        post_sig = (
+            _stat_mtime_sig(home / "config.yaml"),
+            _stat_mtime_sig(home / ".env"),
+            _stat_mtime_sig(home / "gateway.json"),
+            tuple(sorted(os.environ.items())),
+        )
+        with _CONFIGURED_PLATFORMS_CACHE_LOCK:
+            _configured_platforms_cache[home_key] = (post_sig, set(platforms))
+    return platforms
 
 
 @app.get("/api/ssh/ownership")
@@ -3343,22 +3577,6 @@ async def get_status(profile: Optional[str] = None):
         status_scope.__enter__()
 
     try:
-        current_ver, latest_ver = check_config_version()
-        # --- Gateway liveness detection ---
-        # Delegated to the single shared ladder in gateway.status so this
-        # endpoint and /api/messaging/platforms can never disagree about
-        # whether the gateway is up (they used to: sidebar "running" while
-        # the Channels page rendered "The gateway is not running").
-        #
-        # When ?profile=<name> was given, scope PID and state reads to that
-        # profile's directory — gateway identity files (PID, lock, runtime
-        # status) are written to the per-profile home, not the process-level
-        # HERMES_HOME (see issue #69143). Plain /api/status keeps the exact
-        # zero-arg call so its behavior (and cache signature) is unchanged.
-        #
-        # The module-level probe references are handed to the resolver so the
-        # long-standing `monkeypatch.setattr(web_server, "get_running_pid_cached", ...)`
-        # seam used across the test-suite still intercepts them.
         def _bounded_health_probe():
             """Health probe with the route's blocking-call budget preserved.
 
@@ -3380,22 +3598,101 @@ async def get_status(profile: Optional[str] = None):
                 except Exception:
                     return False, None
 
-        local_runtime = (
-            read_runtime_status(path=profile_dir / "gateway_state.json")
-            if profile_dir
-            else read_runtime_status()
-        )
-
-        liveness = await run_in_threadpool(
-            lambda: resolve_gateway_liveness(
+        def _leg_liveness():
+            local_rt = (
+                read_runtime_status(path=profile_dir / "gateway_state.json")
+                if profile_dir
+                else read_runtime_status()
+            )
+            lv = resolve_gateway_liveness(
                 profile_dir=profile_dir,
-                runtime=local_runtime,
+                runtime=local_rt,
                 health_probe=_bounded_health_probe if _GATEWAY_HEALTH_URL else None,
                 pid_probe=get_running_pid_cached,
                 runtime_reader=read_runtime_status,
                 runtime_pid_probe=get_runtime_status_running_pid,
             )
+            return local_rt, lv
+
+        def _leg_configured_platforms():
+            try:
+                return _load_configured_gateway_platforms()
+            except Exception:
+                return None
+
+        def _leg_meta_and_config():
+            cur_v, lat_v = check_config_version()
+            can_upd = not _dashboard_local_update_managed_externally()
+            auth_req = bool(getattr(app.state, "auth_required", False))
+            a_providers: list[str] = []
+            a_flows: list[str] = []
+            try:
+                from hermes_cli.dashboard_auth import (
+                    list_providers as _list_providers,
+                    list_session_providers as _list_session_providers,
+                )
+                a_providers = [p.name for p in _list_providers()]
+                if auth_req:
+                    a_flows.append("cookie")
+                    brokerable = [
+                        p for p in _list_session_providers()
+                        if not getattr(p, "supports_password", False)
+                    ]
+                    if brokerable:
+                        a_flows.append("native_pkce")
+            except Exception:
+                pass
+
+            nous_valid = "unknown"
+            try:
+                from hermes_cli.auth import get_nous_session_validity
+                nous_valid = get_nous_session_validity()
+            except Exception:
+                nous_valid = "unknown"
+            return cur_v, lat_v, can_upd, auth_req, a_providers, a_flows, nous_valid
+
+        status_home = get_hermes_home()
+
+        async def _leg_state_db():
+            try:
+                return await asyncio.wait_for(
+                    asyncio.to_thread(_probe_status_state_db, status_home),
+                    timeout=_STATUS_ACTIVE_SESSIONS_TIMEOUT,
+                )
+            except asyncio.TimeoutError:
+                _log.debug(
+                    "/api/status state.db probe exceeded %.2fs; using degraded defaults",
+                    _STATUS_ACTIVE_SESSIONS_TIMEOUT,
+                )
+                return 0, {"status": "degraded"}, None
+            except Exception as exc:
+                _log.debug("/api/status state.db probe unavailable: %s", exc)
+                return 0, {"status": "degraded"}, None
+
+        (
+            (local_runtime, liveness),
+            configured_gateway_platforms,
+            (active_sessions, storage_component, fts_rebuild),
+            restart_drain_timeout,
+            topology,
+            (
+                current_ver,
+                latest_ver,
+                can_update_hermes,
+                auth_required,
+                auth_providers,
+                auth_flows,
+                nous_session_valid,
+            ),
+        ) = await asyncio.gather(
+            asyncio.to_thread(_leg_liveness),
+            asyncio.to_thread(_leg_configured_platforms),
+            _leg_state_db(),
+            asyncio.to_thread(_resolve_restart_drain_timeout),
+            asyncio.to_thread(_collect_profile_gateway_topology_cached),
+            asyncio.to_thread(_leg_meta_and_config),
         )
+
         gateway_running = liveness.running
         gateway_pid = liveness.pid
         remote_health_body: dict | None = liveness.health_body
@@ -3404,13 +3701,6 @@ async def get_status(profile: Optional[str] = None):
         gateway_platforms: dict = {}
         gateway_exit_reason = None
         gateway_updated_at = None
-        configured_gateway_platforms: set[str] | None = None
-        try:
-            configured_gateway_platforms = await run_in_threadpool(
-                _load_configured_gateway_platforms
-            )
-        except Exception:
-            configured_gateway_platforms = None
 
         # Prefer the detailed health endpoint response (has full state) when the
         # local runtime status file is absent or stale (cross-container).
@@ -3448,8 +3738,6 @@ async def get_status(profile: Optional[str] = None):
         if gateway_running and gateway_state is None and remote_health_body is not None:
             gateway_state = "running"
 
-        active_sessions = await _status_active_sessions()
-
         # Busy/drainable readout (NAS lifecycle-safety gate).  active_agents is
         # the in-flight gateway-turn count the gateway now persists at every
         # turn boundary; gateway_busy/gateway_drainable are derived from it +
@@ -3466,64 +3754,6 @@ async def get_status(profile: Optional[str] = None):
             gateway_running=gateway_running,
             gateway_state=gateway_state,
         )
-        # Resolved drain timeout (seconds) so NAS can size its poll deadline
-        # without out-of-band knowledge.  Offload to a thread: on a cold
-        # Windows install the first import of hermes_cli.gateway blocks the
-        # asyncio event loop for 15-30s (.pyc compilation + Defender scans),
-        # exceeding the desktop handshake's 15s socket timeout.  After the
-        # first call the module is in sys.modules and run_in_executor returns
-        # in microseconds.
-        restart_drain_timeout = await asyncio.get_running_loop().run_in_executor(
-            None, _resolve_restart_drain_timeout
-        )
-
-        # Dashboard auth gate (Phase 7): surface whether the gate is engaged
-        # and which providers are registered so ``hermes status`` and the
-        # SPA's StatusPage can show "OAuth gate ON via Nous Research" or
-        # "loopback only — no auth gate" with no extra round trips.
-        auth_required = bool(getattr(app.state, "auth_required", False))
-        auth_providers: list[str] = []
-        # RFC 8252 native-app capability advertisement. The desktop reads this
-        # to decide whether it can use the system-browser + loopback + PKCE
-        # flow (no embedded webview, no session cookies) or must fall back to
-        # the legacy embedded-webview cookie flow. "cookie" is always available
-        # in gated mode; "native_pkce" is present only when at least one
-        # registered session provider is a brokerable OAuth provider (not a
-        # password or token-only credential). Absent field / missing
-        # "native_pkce" ⇒ older gateway ⇒ desktop falls back automatically.
-        auth_flows: list[str] = []
-        try:
-            from hermes_cli.dashboard_auth import (
-                list_providers as _list_providers,
-                list_session_providers as _list_session_providers,
-            )
-            auth_providers = [p.name for p in _list_providers()]
-            if auth_required:
-                auth_flows.append("cookie")
-                brokerable = [
-                    p for p in _list_session_providers()
-                    if not getattr(p, "supports_password", False)
-                ]
-                if brokerable:
-                    auth_flows.append("native_pkce")
-        except Exception:
-            # Module not importable yet (early startup) — leave as [].
-            pass
-
-        # Nous bootstrap-session validity for the NAS health sweep. A hosted
-        # agent whose Nous auth dies terminally (invalid_grant / quarantine)
-        # looks HEALTHY to every liveness/connectivity probe — the machine,
-        # relay, and this dashboard all stay up — yet every inference turn
-        # fails. This is the ONLY signal that surfaces that condition, and it
-        # is determinable with no working token (local auth-store state). NAS
-        # re-mints the bootstrap session when it reads "terminal". Best-effort:
-        # never let auth classification break the public liveness probe.
-        nous_session_valid = "unknown"
-        try:
-            from hermes_cli.auth import get_nous_session_validity
-            nous_session_valid = get_nous_session_validity()
-        except Exception:
-            nous_session_valid = "unknown"
 
         # Always-public liveness + auth-gate shape. Safe for external uptime
         # probes (NAS's wildcard-subdomain liveness probe), the SPA's pre-login
@@ -3534,7 +3764,7 @@ async def get_status(profile: Optional[str] = None):
             "release_date": __release_date__,
             "config_version": current_ver,
             "latest_config_version": latest_ver,
-            "can_update_hermes": not _dashboard_local_update_managed_externally(),
+            "can_update_hermes": can_update_hermes,
             "gateway_running": gateway_running,
             "gateway_state": gateway_state,
             "gateway_platforms": gateway_platforms,
@@ -3553,25 +3783,15 @@ async def get_status(profile: Optional[str] = None):
 
         # Component-level health rollup. Counts and status enums only — this
         # payload is public (PUBLIC_API_PATHS), so no messages, paths, or
-        # other detail that could carry secrets. The storage probe reuses the
-        # gateway readiness state_db check (read-only, 1s-bounded) in an
-        # executor so a wedged DB can't stall the event loop.
+        # other detail that could carry secrets.
         components: Dict[str, Any] = {
             "gateway": {
                 "status": "ok" if gateway_running and gateway_state in {"running", "draining"} else "degraded",
                 "state": gateway_state or ("running" if gateway_running else "stopped"),
             },
             "dashboard": DASHBOARD_HEALTH.snapshot(),
+            "storage": storage_component,
         }
-        try:
-            from gateway.readiness import _probe_state_db
-
-            storage_check = await asyncio.get_running_loop().run_in_executor(
-                None, functools.partial(_probe_state_db, get_hermes_home())
-            )
-            components["storage"] = {"status": storage_check.get("status", "degraded")}
-        except Exception:
-            components["storage"] = {"status": "degraded"}
         platform_states = [
             str(value.get("state") or value.get("status") or "").lower()
             for value in gateway_platforms.values()
@@ -3594,65 +3814,15 @@ async def get_status(profile: Optional[str] = None):
             else "degraded"
         )
 
-        # Deferred FTS rebuild progress (schema v23): lets the desktop /
-        # dashboard render a "search index rebuilding: N%" indicator instead
-        # of users wondering why old-message search is slower after an
-        # update. None/absent when no rebuild is pending (the common case).
-        # Read-only probe, never blocks startup, never raises.
-        try:
-            def _probe_fts_rebuild():
-                from hermes_state import SessionDB as _SDB
-                from hermes_constants import get_hermes_home as _ghh
+        if fts_rebuild is not None:
+            status["fts_rebuild"] = fts_rebuild
 
-                _db_path = _ghh() / "state.db"
-                if not _db_path.exists():
-                    return None
-                _sdb = _SDB(db_path=_db_path, read_only=True)
-                try:
-                    return _sdb.fts_rebuild_status()
-                finally:
-                    _sdb.close()
-
-            _rebuild = await asyncio.get_running_loop().run_in_executor(
-                None, _probe_fts_rebuild
-            )
-            if _rebuild is not None:
-                status["fts_rebuild"] = _rebuild
-        except Exception:
-            pass
-
-        # Profile + gateway topology: which profiles exist, whether one
-        # multiplexed gateway or several per-profile gateways serve them, and
-        # (gated) which host ports the live gateways' port-binding platforms
-        # listen on.  Enumerating profiles walks the filesystem and probes the
-        # process table, so keep it off the event loop.
-        #
-        # Split by sensitivity: profile NAMES (``profiles``) and the gateway
-        # ``gateway_mode`` are low-sensitivity PRODUCT surface — Hermes Cloud
-        # renders the profile list in the Portal, which reads this endpoint over
-        # the network (a gated bind), so they must survive the auth gate. The
-        # per-gateway ``gateways[]`` detail carries host ports (deployment
-        # recon), so it stays gated with the host paths / PID below.
-        topology = await asyncio.get_running_loop().run_in_executor(
-            None, _collect_profile_gateway_topology_cached
-        )
         status["profiles"] = topology["profiles"]
         status["gateway_mode"] = topology["gateway_mode"]
 
-        # Absolute host paths, the gateway PID, the internal gateway health
-        # URL, and per-gateway ports are deployment recon a liveness probe never
-        # needs. ``/api/status`` is in ``PUBLIC_API_PATHS`` so it bypasses
-        # dashboard auth; on a network-exposed (gated) bind that means *any*
-        # unauthenticated caller reaches it, and leaking host metadata there
-        # contradicts the allowlist's own contract ("version, gateway state,
-        # active session count, and the dashboard auth-gate shape. No bodies, no
-        # session content, no secrets"). Surface this detail only on a loopback
-        # / ``--insecure`` bind, where the dashboard is local-only and the
-        # caller is already inside the trust envelope — the same loopback/gated
-        # split ``should_require_auth`` draws.
         if not auth_required:
             status.update({
-                "hermes_home": str(get_hermes_home()),
+                "hermes_home": str(status_home),
                 "config_path": str(get_config_path()),
                 "env_path": str(get_env_path()),
                 "gateway_pid": gateway_pid,
@@ -3709,31 +3879,70 @@ def _display_system_platform(
     }
 
 
+_SYSTEM_STATS_STATIC_LOCK = threading.Lock()
+_SYSTEM_STATS_STATIC_CACHE: Dict[str, Any] = {"fn": None, "data": None}
+_SYSTEM_STATS_SNAPSHOT_LOCK = threading.Lock()
+_SYSTEM_STATS_SNAPSHOT_TTL = 2.0
+_SYSTEM_STATS_SNAPSHOT_CACHE: Dict[str, Any] = {
+    "ts": 0.0,
+    "key": None,
+    "data": None,
+}
+_PSUTIL_CPU_PRIMED = False
+
+
+def _get_static_system_info() -> Dict[str, Any]:
+    import platform as _platform
+
+    fn = _display_system_platform
+    with _SYSTEM_STATS_STATIC_LOCK:
+        if (
+            _SYSTEM_STATS_STATIC_CACHE["data"] is not None
+            and _SYSTEM_STATS_STATIC_CACHE["fn"] is fn
+        ):
+            return dict(_SYSTEM_STATS_STATIC_CACHE["data"])
+    static_info: Dict[str, Any] = {
+        **fn(
+            system=_platform.system(),
+            release=_platform.release(),
+            version=_platform.version(),
+            platform_label=_platform.platform(),
+        ),
+        "arch": _platform.machine(),
+        "hostname": _platform.node(),
+        "python_version": _platform.python_version(),
+        "python_impl": _platform.python_implementation(),
+        "hermes_version": __version__,
+        "cpu_count": os.cpu_count(),
+    }
+    with _SYSTEM_STATS_STATIC_LOCK:
+        _SYSTEM_STATS_STATIC_CACHE["fn"] = fn
+        _SYSTEM_STATS_STATIC_CACHE["data"] = dict(static_info)
+    return static_info
+
+
 @app.get("/api/system/stats")
 async def get_system_stats():
     """Host + process system stats for the System page.
 
-    OS / Python / host identity from stdlib; CPU / memory / disk / uptime from
-    psutil when available, with graceful degradation when it isn't.  Read-only
-    and non-sensitive (no env values, no paths beyond the hermes home root).
+    OS / Python / host identity from stdlib (cached per process); CPU / memory /
+    disk / uptime from psutil when available with a 2s snapshot cache and
+    non-blocking ``cpu_percent(interval=None)``.
     """
-    import platform as _platform
-
     def _collect() -> Dict[str, Any]:
-        info: Dict[str, Any] = {
-            **_display_system_platform(
-                system=_platform.system(),
-                release=_platform.release(),
-                version=_platform.version(),
-                platform_label=_platform.platform(),
-            ),
-            "arch": _platform.machine(),
-            "hostname": _platform.node(),
-            "python_version": _platform.python_version(),
-            "python_impl": _platform.python_implementation(),
-            "hermes_version": __version__,
-            "cpu_count": os.cpu_count(),
-        }
+        global _PSUTIL_CPU_PRIMED
+        home_str = str(get_hermes_home())
+        snap_key = (home_str, _display_system_platform)
+        now = time.monotonic()
+        with _SYSTEM_STATS_SNAPSHOT_LOCK:
+            if (
+                _SYSTEM_STATS_SNAPSHOT_CACHE["data"] is not None
+                and _SYSTEM_STATS_SNAPSHOT_CACHE["key"] == snap_key
+                and now - _SYSTEM_STATS_SNAPSHOT_CACHE["ts"] < _SYSTEM_STATS_SNAPSHOT_TTL
+            ):
+                return copy.deepcopy(_SYSTEM_STATS_SNAPSHOT_CACHE["data"])
+
+        info: Dict[str, Any] = _get_static_system_info()
 
         # psutil enriches the picture when present; everything below is optional.
         try:
@@ -3747,7 +3956,7 @@ async def get_system_stats():
                 "percent": vm.percent,
             }
             try:
-                du = psutil.disk_usage(str(get_hermes_home()))
+                du = psutil.disk_usage(home_str)
                 info["disk"] = {
                     "total": du.total,
                     "used": du.used,
@@ -3757,10 +3966,16 @@ async def get_system_stats():
             except Exception:
                 pass
             try:
-                info["cpu_percent"] = psutil.cpu_percent(interval=0.1)
-                la = getattr(psutil, "getloadavg", None)
-                if la:
-                    info["load_avg"] = list(la())
+                if not _PSUTIL_CPU_PRIMED:
+                    psutil.cpu_percent(interval=None)
+                    _PSUTIL_CPU_PRIMED = True
+                info["cpu_percent"] = psutil.cpu_percent(interval=None)
+                # Skip psutil.getloadavg() on Windows: the first call spawns a
+                # background PDH/WMI counter thread taking ~294ms cold.
+                if os.name != "nt":
+                    la = getattr(psutil, "getloadavg", None)
+                    if la:
+                        info["load_avg"] = list(la())
             except Exception:
                 pass
             try:
@@ -3783,11 +3998,16 @@ async def get_system_stats():
             info["psutil"] = False
             # stdlib-only fallbacks for load average + uptime where the kernel
             # exposes them.
-            try:
-                info["load_avg"] = list(os.getloadavg())
-            except (OSError, AttributeError):
-                pass
+            if os.name != "nt":
+                try:
+                    info["load_avg"] = list(os.getloadavg())
+                except (OSError, AttributeError):
+                    pass
 
+        with _SYSTEM_STATS_SNAPSHOT_LOCK:
+            _SYSTEM_STATS_SNAPSHOT_CACHE["ts"] = time.monotonic()
+            _SYSTEM_STATS_SNAPSHOT_CACHE["key"] = snap_key
+            _SYSTEM_STATS_SNAPSHOT_CACHE["data"] = copy.deepcopy(info)
         return info
 
     return await asyncio.to_thread(_collect)
@@ -3803,39 +4023,49 @@ async def get_system_stats():
 
 
 @app.get("/api/curator")
-async def get_curator_status():
-    try:
-        from agent import curator
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Curator unavailable: {exc}")
-    try:
-        state = curator.load_state()
-    except Exception:
-        state = {}
-    return {
-        "enabled": _safe_call(curator, "is_enabled", True),
-        "paused": _safe_call(curator, "is_paused", False),
-        "interval_hours": _safe_call(curator, "get_interval_hours", None),
-        "last_run_at": state.get("last_run_at"),
-        "min_idle_hours": _safe_call(curator, "get_min_idle_hours", None),
-        "stale_after_days": _safe_call(curator, "get_stale_after_days", None),
-        "archive_after_days": _safe_call(curator, "get_archive_after_days", None),
-    }
+async def get_curator_status(profile: Optional[str] = None):
+    def _run():
+        try:
+            from agent import curator
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Curator unavailable: {exc}")
+        with _config_profile_scope(profile):
+            try:
+                state = curator.load_state()
+            except Exception:
+                state = {}
+            return {
+                "enabled": _safe_call(curator, "is_enabled", True),
+                "paused": _safe_call(curator, "is_paused", False),
+                "interval_hours": _safe_call(curator, "get_interval_hours", None),
+                "last_run_at": state.get("last_run_at"),
+                "min_idle_hours": _safe_call(curator, "get_min_idle_hours", None),
+                "stale_after_days": _safe_call(curator, "get_stale_after_days", None),
+                "archive_after_days": _safe_call(curator, "get_archive_after_days", None),
+            }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/curator/paused")
-async def set_curator_paused(body: CuratorPause):
-    from agent import curator
+async def set_curator_paused(body: CuratorPause, profile: Optional[str] = None):
+    def _run():
+        from agent import curator
 
-    curator.set_paused(bool(body.paused))
-    return {"ok": True, "paused": bool(body.paused)}
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            curator.set_paused(bool(body.paused))
+        return {"ok": True, "paused": bool(body.paused)}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/curator/run")
-async def run_curator():
+async def run_curator(profile: Optional[str] = None):
     """Trigger a curator review now (backgrounded; tail via action status)."""
     try:
-        proc = _spawn_hermes_action(["curator", "run"], "curator-run")
+        proc = _spawn_profile_hermes_action(["curator", "run"], "curator-run", profile)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to run curator: {exc}")
     return {"ok": True, "pid": proc.pid, "name": "curator-run"}
@@ -3879,30 +4109,42 @@ async def get_learning_node(id: str, profile: Optional[str] = None):
 
 
 @app.delete("/api/learning/node")
-async def delete_learning_node(body: LearningNodeRef):
+async def delete_learning_node(body: LearningNodeRef, profile: Optional[str] = None):
     """Delete a journey node — skills are archived (restorable), memories removed."""
     def _run():
         from agent.learning_mutations import delete_node
 
-        with _config_profile_scope(body.profile):
+        with _config_profile_scope(body.profile or profile):
             res = delete_node(body.id)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("message", "delete failed"))
+        try:
+            from agent.learning_graph import clear_learning_graph_cache
+
+            clear_learning_graph_cache()
+        except Exception:
+            pass
         return res
 
     return await asyncio.to_thread(_run)
 
 
 @app.put("/api/learning/node")
-async def update_learning_node(body: LearningNodeEdit):
+async def update_learning_node(body: LearningNodeEdit, profile: Optional[str] = None):
     """Rewrite a journey node's content (SKILL.md or memory chunk)."""
     def _run():
         from agent.learning_mutations import edit_node
 
-        with _config_profile_scope(body.profile):
+        with _config_profile_scope(body.profile or profile):
             res = edit_node(body.id, body.content)
         if not res.get("ok"):
             raise HTTPException(status_code=400, detail=res.get("message", "edit failed"))
+        try:
+            from agent.learning_graph import clear_learning_graph_cache
+
+            clear_learning_graph_cache()
+        except Exception:
+            pass
         return res
 
     return await asyncio.to_thread(_run)
@@ -3923,45 +4165,48 @@ def _safe_call(mod, fn_name: str, default):
 
 @app.get("/api/portal")
 async def get_portal_status():
-    cfg = load_config() or {}
-    auth: Dict[str, Any] = {}
-    try:
-        from hermes_cli.auth import get_nous_auth_status_local
+    def _run():
+        cfg = load_config() or {}
+        auth: Dict[str, Any] = {}
+        try:
+            from hermes_cli.auth import get_nous_auth_status_local
 
-        # Read-only dashboard endpoint: refresh-free snapshot so polling
-        # never performs an OAuth refresh or burns a refresh token.
-        auth = get_nous_auth_status_local() or {}
-    except Exception:
-        auth = {}
+            # Read-only dashboard endpoint: refresh-free snapshot so polling
+            # never performs an OAuth refresh or burns a refresh token.
+            auth = get_nous_auth_status_local() or {}
+        except Exception:
+            auth = {}
 
-    features = []
-    try:
-        from hermes_cli.nous_subscription import get_nous_subscription_features
+        features = []
+        try:
+            from hermes_cli.nous_subscription import get_nous_subscription_features
 
-        feats = get_nous_subscription_features(cfg)
-        if feats is not None:
-            for feat in feats.items():
-                if getattr(feat, "managed_by_nous", False):
-                    state = "via Nous Portal"
-                elif getattr(feat, "active", False) and getattr(feat, "current_provider", None):
-                    state = feat.current_provider
-                elif getattr(feat, "active", False):
-                    state = "active"
-                else:
-                    state = "not configured"
-                features.append({"label": getattr(feat, "label", ""), "state": state})
-    except Exception:
-        _log.exception("portal features failed")
+            feats = get_nous_subscription_features(cfg)
+            if feats is not None:
+                for feat in feats.items():
+                    if getattr(feat, "managed_by_nous", False):
+                        state = "via Nous Portal"
+                    elif getattr(feat, "active", False) and getattr(feat, "current_provider", None):
+                        state = feat.current_provider
+                    elif getattr(feat, "active", False):
+                        state = "active"
+                    else:
+                        state = "not configured"
+                    features.append({"label": getattr(feat, "label", ""), "state": state})
+        except Exception:
+            _log.exception("portal features failed")
 
-    model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
-    return {
-        "logged_in": bool(auth.get("logged_in")),
-        "portal_url": auth.get("portal_base_url"),
-        "inference_url": auth.get("inference_base_url"),
-        "provider": str((model_cfg or {}).get("provider") or ""),
-        "subscription_url": "https://portal.nousresearch.com/manage-subscription",
-        "features": features,
-    }
+        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+        return {
+            "logged_in": bool(auth.get("logged_in")),
+            "portal_url": auth.get("portal_base_url"),
+            "inference_url": auth.get("inference_base_url"),
+            "provider": str((model_cfg or {}).get("provider") or ""),
+            "subscription_url": "https://portal.nousresearch.com/manage-subscription",
+            "features": features,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -3999,7 +4244,10 @@ async def run_config_migrate():
 
 
 @app.post("/api/ops/debug-share")
-async def run_debug_share_endpoint(body: DebugShareRequest | None = None):
+async def run_debug_share_endpoint(
+    body: DebugShareRequest | None = None,
+    profile: Optional[str] = None,
+):
     """Upload a redacted debug report + full logs and return the paste URLs.
 
     Unlike the other diagnostics actions (doctor, dump, prompt-size) this is
@@ -4012,12 +4260,19 @@ async def run_debug_share_endpoint(body: DebugShareRequest | None = None):
     from hermes_cli.debug import build_debug_share
 
     req = body or DebugShareRequest()
+    target_profile = getattr(req, "profile", None) or profile
+
+    def _run():
+        with _config_profile_scope(target_profile):
+            return build_debug_share(
+                log_lines=max(1, min(int(req.lines), 5000)),
+                redact=bool(req.redact),
+            )
+
     try:
-        result = await asyncio.to_thread(
-            build_debug_share,
-            log_lines=max(1, min(int(req.lines), 5000)),
-            redact=bool(req.redact),
-        )
+        result = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except RuntimeError as exc:
         # Required summary-report upload failed (offline / paste service down).
         raise HTTPException(status_code=502, detail=f"Upload failed: {exc}")
@@ -4334,6 +4589,7 @@ async def restart_gateway(profile: Optional[str] = None):
     except Exception as exc:
         _log.exception("Failed to spawn gateway restart")
         raise HTTPException(status_code=500, detail=f"Failed to restart gateway: {exc}")
+    _invalidate_topology_cache()
     return {
         "ok": True,
         "pid": proc.pid,
@@ -4979,11 +5235,34 @@ async def speak_stream_ws(ws: "WebSocket") -> None:
 
     # Profile via query param, like /api/pty and /api/console: the provider
     # chain + API keys must resolve from the requesting profile's config, not
-    # the dashboard's own. The streamer captures its config at resolve time,
-    # so scoping resolution scopes the whole session.
+    # the dashboard's own. Streamers resolve credentials lazily during
+    # ``streamer.stream()``, so both resolution and synthesis run inside
+    # ``_config_profile_scope(profile)``.
     profile = (ws.query_params.get("profile") or "").strip() or None
 
     loop = asyncio.get_running_loop()
+
+    def _resolved_streaming_provider_name(
+        streamer_obj: Any, cfg_dict: Dict[str, Any], default_provider: str
+    ) -> str:
+        explicit = getattr(streamer_obj, "provider", None) or getattr(
+            streamer_obj, "name", None
+        )
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip().lower()
+        try:
+            from tools.tts_streaming import _REGISTRY
+
+            for reg_name, reg_cls in _REGISTRY.items():
+                if isinstance(streamer_obj, reg_cls):
+                    return reg_name
+        except Exception:
+            pass
+        streaming_cfg = cfg_dict.get("streaming") if isinstance(cfg_dict, dict) else None
+        pinned = str((streaming_cfg or {}).get("provider") or "").strip().lower()
+        if pinned and pinned != "auto":
+            return pinned
+        return default_provider
 
     def _resolve():
         from tools.tts_streaming import resolve_streaming_provider
@@ -4992,7 +5271,13 @@ async def speak_stream_ws(ws: "WebSocket") -> None:
         with _config_profile_scope(profile):
             cfg = _load_tts_config()
             streamer = resolve_streaming_provider(cfg)
-            cap = _resolve_max_text_length(_get_provider(cfg), cfg) if streamer else 0
+            if streamer:
+                resolved_name = _resolved_streaming_provider_name(
+                    streamer, cfg, _get_provider(cfg)
+                )
+                cap = _resolve_max_text_length(resolved_name, cfg)
+            else:
+                cap = 0
         return streamer, cap
 
     try:
@@ -5012,7 +5297,8 @@ async def speak_stream_ws(ws: "WebSocket") -> None:
 
     stop = threading.Event()
     text_q: queue.Queue = queue.Queue()  # str deltas; None = end-of-text
-    chunks: asyncio.Queue = asyncio.Queue()  # PCM out; None = synthesis done
+    chunks: asyncio.Queue = asyncio.Queue()  # PCM out; None = end; sentinel = fallback
+    _fallback_sentinel = object()
 
     def _produce():
         from tools.tts_streaming import SentenceChunker
@@ -5050,20 +5336,27 @@ async def speak_stream_ws(ws: "WebSocket") -> None:
                     return
                 yield from chunker.feed(delta)
 
+        sent_audio = False
+        had_error = False
         try:
-            for sentence in _sentences():
-                cleaned = _strip_markdown_for_tts(sentence)
-                if not cleaned:
-                    continue
-                for piece in _split_text_for_speak_stream(cleaned, cap):
-                    for chunk in streamer.stream(piece):
-                        if stop.is_set():
-                            return
-                        loop.call_soon_threadsafe(chunks.put_nowait, chunk)
+            with _config_profile_scope(profile):
+                for sentence in _sentences():
+                    cleaned = _strip_markdown_for_tts(sentence)
+                    if not cleaned:
+                        continue
+                    for piece in _split_text_for_speak_stream(cleaned, cap):
+                        for chunk in streamer.stream(piece):
+                            if stop.is_set():
+                                return
+                            if chunk:
+                                sent_audio = True
+                                loop.call_soon_threadsafe(chunks.put_nowait, chunk)
         except Exception as exc:
+            had_error = True
             _log.warning("speak-stream synthesis failed: %s", exc)
         finally:
-            loop.call_soon_threadsafe(chunks.put_nowait, None)
+            sentinel = _fallback_sentinel if (had_error and not sent_audio) else None
+            loop.call_soon_threadsafe(chunks.put_nowait, sentinel)
 
     threading.Thread(target=_produce, daemon=True).start()
 
@@ -5086,13 +5379,20 @@ async def speak_stream_ws(ws: "WebSocket") -> None:
 
     pump = asyncio.ensure_future(_pump_client())
     try:
+        fallback_requested = False
         while True:
             chunk = await chunks.get()
             if chunk is None:
                 break
+            if chunk is _fallback_sentinel:
+                fallback_requested = True
+                break
             await ws.send_bytes(chunk)
         if not stop.is_set():
-            await ws.send_json({"type": "end"})
+            if fallback_requested:
+                await ws.send_json({"type": "fallback"})
+            else:
+                await ws.send_json({"type": "end"})
     except (WebSocketDisconnect, RuntimeError):
         pass
     finally:
@@ -6485,9 +6785,12 @@ async def get_schema(profile: Optional[str] = None):
     # Discovery-driven provider options (voice command providers + memory
     # provider plugins) are merged per-request so providers added after server
     # start still show up, scoped to the requested profile's config.
-    with _config_profile_scope(profile):
-        fields = _schema_with_dynamic_provider_options()
-    return {"fields": fields, "category_order": _CATEGORY_ORDER}
+    def _run():
+        with _config_profile_scope(profile):
+            fields = _schema_with_dynamic_provider_options()
+        return {"fields": fields, "category_order": _CATEGORY_ORDER}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/egress/status")
@@ -6519,35 +6822,60 @@ def get_model_info(profile: Optional[str] = None):
     try:
         with _config_profile_scope(profile):
             cfg = load_config()
-        model_cfg = cfg.get("model", "")
+            model_cfg = cfg.get("model", "")
 
-        # Extract model name and provider from the config
-        if isinstance(model_cfg, dict):
-            model_name = model_cfg.get("default", model_cfg.get("name", ""))
-            provider = model_cfg.get("provider", "")
-            base_url = model_cfg.get("base_url", "")
-            config_ctx = model_cfg.get("context_length")
-        else:
-            model_name = str(model_cfg) if model_cfg else ""
-            provider = ""
-            base_url = ""
-            config_ctx = None
+            # Extract model name and provider from the config
+            if isinstance(model_cfg, dict):
+                model_name = model_cfg.get("default", model_cfg.get("name", ""))
+                provider = model_cfg.get("provider", "")
+                base_url = model_cfg.get("base_url", "")
+                config_ctx = model_cfg.get("context_length")
+                api_key = str(model_cfg.get("api_key") or "")
+            else:
+                model_name = str(model_cfg) if model_cfg else ""
+                provider = ""
+                base_url = ""
+                config_ctx = None
+                api_key = ""
 
-        if not model_name:
-            return dict(_EMPTY_MODEL_INFO, provider=provider)
+            if not model_name:
+                return dict(_EMPTY_MODEL_INFO, provider=provider)
 
-        # Resolve auto-detected context length (pass config_ctx=None to get
-        # purely auto-detected value, then separately report the override)
-        try:
-            from agent.model_metadata import get_model_context_length
-            auto_ctx = get_model_context_length(
-                model=model_name,
-                base_url=base_url,
-                provider=provider,
-                config_context_length=None,  # ignore override — we want auto value
-            )
-        except Exception:
-            auto_ctx = 0
+            custom_providers = None
+            try:
+                from hermes_cli.config import get_compatible_custom_providers
+                custom_providers = get_compatible_custom_providers(cfg)
+            except Exception:
+                custom_providers = None
+
+            if not api_key:
+                try:
+                    from hermes_cli.runtime_provider import resolve_runtime_provider
+                    rt = resolve_runtime_provider(
+                        requested=provider or None,
+                        explicit_base_url=base_url or None,
+                        target_model=model_name,
+                    )
+                    api_key = str((rt or {}).get("api_key") or "")
+                    if not base_url:
+                        base_url = str((rt or {}).get("base_url") or "")
+                except Exception:
+                    api_key = ""
+
+            # Resolve auto-detected context length (pass config_ctx=None to get
+            # purely auto-detected value, then separately report the override)
+            try:
+                from agent.model_metadata import get_model_context_length
+                auto_ctx = get_model_context_length(
+                    model=model_name,
+                    base_url=base_url,
+                    api_key=api_key,
+                    provider=provider,
+                    config_context_length=None,  # ignore override — we want auto value
+                    custom_providers=custom_providers,
+                )
+            except Exception:
+                auto_ctx = 0
 
         config_ctx_int = 0
         if isinstance(config_ctx, int) and config_ctx > 0:
@@ -6642,6 +6970,9 @@ async def get_model_options(
             # Keep the profile override inside the worker thread so the full
             # sync picker build (config load, pricing, refresh probes) runs
             # off the event loop under the requested profile.
+            if refresh:
+                _clear_gh_cli_token_cache_safe()
+                _invalidate_custom_endpoint_models_cache_safe()
             with _config_profile_scope(profile):
                 return build_model_options_payload(
                     load_picker_context(),
@@ -6659,7 +6990,7 @@ async def get_model_options(
 
 
 @app.get("/api/model/recommended-default")
-def get_recommended_default_model(provider: str = ""):
+def get_recommended_default_model(provider: str = "", profile: Optional[str] = None):
     """Return the recommended default model for a freshly-authenticated provider.
 
     Mirrors the model-curation `hermes model` does so GUI onboarding lands on a
@@ -6673,66 +7004,73 @@ def get_recommended_default_model(provider: str = ""):
     empty if nothing could be resolved (caller degrades gracefully).
     """
     slug = (provider or "").strip().lower()
+    if not slug:
+        return {"provider": "", "model": "", "free_tier": None}
 
-    if slug == "nous":
-        try:
-            from hermes_cli.models import (
-                get_curated_nous_model_ids,
-                get_pricing_for_provider,
-                check_nous_free_tier,
-                partition_nous_models_by_tier,
-                pick_silent_default_model,
-                union_with_portal_free_recommendations,
-                union_with_portal_paid_recommendations,
-            )
-            from hermes_cli.auth import get_provider_auth_state
-
-            model_ids = get_curated_nous_model_ids()
-            pricing = get_pricing_for_provider("nous") or {}
-            free_tier = check_nous_free_tier(force_fresh=True)
-
-            portal_url = ""
+    with _config_profile_scope(profile):
+        if slug == "nous":
             try:
-                state = get_provider_auth_state("nous") or {}
-                portal_url = state.get("portal_base_url", "") or ""
-            except Exception:
+                from hermes_cli.models import (
+                    get_curated_nous_model_ids,
+                    get_pricing_for_provider,
+                    check_nous_free_tier,
+                    partition_nous_models_by_tier,
+                    pick_silent_default_model,
+                    union_with_portal_free_recommendations,
+                    union_with_portal_paid_recommendations,
+                )
+                from hermes_cli.auth import get_provider_auth_state
+
+                model_ids = get_curated_nous_model_ids()
+                pricing = get_pricing_for_provider("nous") or {}
+                free_tier = check_nous_free_tier(force_fresh=True)
+
                 portal_url = ""
+                try:
+                    state = get_provider_auth_state("nous") or {}
+                    portal_url = state.get("portal_base_url", "") or ""
+                except Exception:
+                    portal_url = ""
 
-            if free_tier:
-                model_ids, pricing = union_with_portal_free_recommendations(
-                    model_ids, pricing, portal_url
-                )
-                model_ids, _unavailable = partition_nous_models_by_tier(
-                    model_ids, pricing, free_tier=True
-                )
-            else:
-                model_ids, pricing = union_with_portal_paid_recommendations(
-                    model_ids, pricing, portal_url
-                )
+                if free_tier:
+                    model_ids, pricing = union_with_portal_free_recommendations(
+                        model_ids, pricing, portal_url
+                    )
+                    model_ids, _unavailable = partition_nous_models_by_tier(
+                        model_ids, pricing, free_tier=True
+                    )
+                else:
+                    model_ids, pricing = union_with_portal_paid_recommendations(
+                        model_ids, pricing, portal_url
+                    )
 
-            model = pick_silent_default_model(model_ids, provider="nous")
-            return {"provider": "nous", "model": model, "free_tier": bool(free_tier)}
+                model = pick_silent_default_model(model_ids, provider="nous")
+                return {"provider": "nous", "model": model, "free_tier": bool(free_tier)}
+            except Exception:
+                _log.exception("GET /api/model/recommended-default (nous) failed")
+                return {"provider": "nous", "model": "", "free_tier": None}
+
+        # Non-Nous: preferred silent default when the provider's curated list
+        # carries it, else the first curated model. Aggregator lists lead with the
+        # priciest Anthropic flagship (claude-fable-5), which must never be the
+        # model a user lands on without explicitly picking it.
+        try:
+            from hermes_cli.inventory import build_models_payload, load_picker_context
+            from hermes_cli.models import pick_silent_default_model
+
+            payload = build_models_payload(
+                load_picker_context(),
+                probe_custom_providers=False,
+                probe_current_custom_provider=False,
+            )
+            for row in payload.get("providers", []):
+                if str(row.get("slug", "")).lower() == slug:
+                    models = [str(m) for m in (row.get("models") or [])]
+                    return {"provider": slug, "model": pick_silent_default_model(models, provider=slug), "free_tier": None}
+            return {"provider": slug, "model": "", "free_tier": None}
         except Exception:
-            _log.exception("GET /api/model/recommended-default (nous) failed")
-            return {"provider": "nous", "model": "", "free_tier": None}
-
-    # Non-Nous: preferred silent default when the provider's curated list
-    # carries it, else the first curated model. Aggregator lists lead with the
-    # priciest Anthropic flagship (claude-fable-5), which must never be the
-    # model a user lands on without explicitly picking it.
-    try:
-        from hermes_cli.inventory import build_models_payload, load_picker_context
-        from hermes_cli.models import pick_silent_default_model
-
-        payload = build_models_payload(load_picker_context())
-        for row in payload.get("providers", []):
-            if str(row.get("slug", "")).lower() == slug:
-                models = [str(m) for m in (row.get("models") or [])]
-                return {"provider": slug, "model": pick_silent_default_model(models, provider=slug), "free_tier": None}
-        return {"provider": slug, "model": "", "free_tier": None}
-    except Exception:
-        _log.exception("GET /api/model/recommended-default failed")
-        return {"provider": slug, "model": "", "free_tier": None}
+            _log.exception("GET /api/model/recommended-default failed")
+            return {"provider": slug, "model": "", "free_tier": None}
 
 
 @app.get("/api/model/auxiliary")
@@ -6925,9 +7263,12 @@ async def set_model_assignment(body: ModelAssignment, profile: Optional[str] = N
 
         def _apply_assignment():
             with _config_profile_scope(body.profile or profile):
-                return _apply_model_assignment_sync(
+                res = _apply_model_assignment_sync(
                     scope, provider, model, task, base_url, api_key
                 )
+            _invalidate_model_options_cache_safe()
+            _invalidate_gateway_config_cache_safe()
+            return res
 
         return await asyncio.to_thread(_apply_assignment)
     except HTTPException:
@@ -7177,10 +7518,14 @@ def _infer_provider_on_model_change(model_val: str, prev_provider: str) -> tuple
     return "", name
 
 
-def _denormalize_config_from_web(config: Dict[str, Any]) -> Dict[str, Any]:
+def _denormalize_config_from_web(
+    config: Dict[str, Any],
+    *,
+    existing_config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Reverse _normalize_config_for_web before saving.
 
-    Reconstructs ``model`` as a dict by reading the current on-disk config
+    Reconstructs ``model`` as a dict by reading the current on-disk raw config
     to recover model subkeys (provider, base_url, api_mode, etc.) that were
     stripped from the GET response.  The frontend only sees model as a flat
     string; the rest is preserved transparently.
@@ -7204,11 +7549,13 @@ def _denormalize_config_from_web(config: Dict[str, Any]) -> Dict[str, Any]:
 
     model_val = config.get("model")
     if isinstance(model_val, str) and model_val:
-        # Read the current disk config to recover model subkeys
+        # Read the current raw disk config (not default-merged load_config) so
+        # we preserve exact on-disk model subkeys without injecting defaults.
         try:
-            disk_config = load_config()
-            disk_model = disk_config.get("model")
-            if isinstance(disk_model, dict):
+            disk_config = existing_config if existing_config is not None else read_raw_config()
+            raw_disk_model = disk_config.get("model") if isinstance(disk_config, dict) else None
+            if isinstance(raw_disk_model, dict):
+                disk_model = dict(raw_disk_model)
                 prev_default = str(disk_model.get("default") or "").strip()
                 prev_provider = str(disk_model.get("provider") or "").strip()
                 # When the model name actually changed, re-detect which
@@ -7265,8 +7612,24 @@ async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
             # drop those keys. Deep-merge incoming over what's on disk so the
             # frontend can only overwrite what it explicitly sends.
             existing = read_raw_config()
-            incoming = _denormalize_config_from_web(body.config)
-            save_config(_deep_merge(existing, incoming))
+            incoming = _denormalize_config_from_web(
+                body.config, existing_config=existing
+            )
+            merged = _deep_merge(existing, incoming)
+            # Only replace merged["model"] when _denormalize_config_from_web
+            # reconstructed a full model dict from a flat web model string:
+            # otherwise _deep_merge resurrects intentionally popped keys
+            # (context_length=0 -> auto, stale provider api_key/api_mode), while
+            # partial dict saves keep normal deep-merge semantics.
+            if isinstance(body.config.get("model"), str) and isinstance(
+                incoming.get("model"), dict
+            ):
+                merged["model"] = incoming["model"]
+            save_config(merged)
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_model_options_cache_safe()
+        _invalidate_plugins_hub_cache()
+        _invalidate_topology_cache()
         return {"ok": True}
 
     try:
@@ -7462,10 +7825,16 @@ async def set_env_var(body: EnvVarUpdate, profile: Optional[str] = None):
             # keeps authenticating with the old key (#62269).
             from hermes_cli.credential_lifecycle import save_provider_env_credential
 
-            return save_provider_env_credential(body.key, body.value)
+            result = save_provider_env_credential(body.key, body.value)
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_model_options_cache_safe()
+        _invalidate_plugins_hub_cache()
+        return result
 
     try:
         return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except ValueError as exc:
         # save_env_value raises ValueError for invalid names and for keys
         # on the denylist (LD_PRELOAD, PATH, PYTHONPATH, …). Surface the
@@ -7629,6 +7998,19 @@ def _custom_endpoint_response(cfg: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _resolve_custom_endpoint_key(providers: Any, endpoint_id: str) -> Optional[str]:
+    """Find a custom endpoint in ``providers``, preferring exact YAML key match."""
+    if not isinstance(providers, dict):
+        return None
+    raw = (endpoint_id or "").strip()
+    if raw and raw in providers:
+        return raw
+    normalized = _custom_endpoint_id(endpoint_id)
+    if normalized in providers:
+        return normalized
+    return None
+
+
 def _detach_main_model_from_provider(cfg: Dict[str, Any], provider_key: str) -> None:
     """Drop the main-slot mirror of a provider that no longer exists.
 
@@ -7645,7 +8027,7 @@ def _detach_main_model_from_provider(cfg: Dict[str, Any], provider_key: str) -> 
     model_cfg = cfg.get("model")
     if not isinstance(model_cfg, dict):
         return
-    if str(model_cfg.get("provider") or "").strip().lower() != provider_key:
+    if str(model_cfg.get("provider") or "").strip().lower() != provider_key.strip().lower():
         return
     for field in ("provider", "base_url", "api_key", "key_env"):
         model_cfg.pop(field, None)
@@ -7653,7 +8035,14 @@ def _detach_main_model_from_provider(cfg: Dict[str, Any], provider_key: str) -> 
 
 
 def _write_custom_endpoint(cfg: Dict[str, Any], body: CustomEndpointUpdate) -> Tuple[str, Dict[str, Any]]:
-    endpoint_id = _custom_endpoint_id(body.id or body.name)
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        providers = {}
+    raw_id = (body.id or "").strip()
+    if raw_id and raw_id in providers:
+        endpoint_id = raw_id
+    else:
+        endpoint_id = _custom_endpoint_id(body.id or body.name)
     name = (body.name or "").strip()
     base_url = (body.base_url or "").strip().rstrip("/")
     model = (body.model or "").strip()
@@ -7668,9 +8057,6 @@ def _write_custom_endpoint(cfg: Dict[str, Any], body: CustomEndpointUpdate) -> T
     if not model:
         raise HTTPException(status_code=400, detail="model required")
 
-    providers = cfg.get("providers")
-    if not isinstance(providers, dict):
-        providers = {}
     existing = providers.get(endpoint_id)
     if not isinstance(existing, dict):
         existing = {}
@@ -7734,35 +8120,55 @@ def _write_custom_endpoint(cfg: Dict[str, Any], body: CustomEndpointUpdate) -> T
     providers[endpoint_id] = entry
     cfg["providers"] = providers
 
-    if body.make_default:
+    existing_model_cfg = cfg.get("model")
+    is_active_provider = (
+        isinstance(existing_model_cfg, dict)
+        and str(existing_model_cfg.get("provider") or "").strip().lower()
+        == endpoint_id.strip().lower()
+    )
+    if body.make_default or is_active_provider:
         cfg["model"] = _apply_main_model_assignment(
             cfg.get("model", {}), endpoint_id, model, base_url
         )
-        if entry.get("key_env") and isinstance(cfg["model"], dict):
-            cfg["model"]["key_env"] = entry["key_env"]
-            cfg["model"].pop("api_key", None)
+        if isinstance(cfg["model"], dict):
+            if entry.get("key_env"):
+                cfg["model"]["key_env"] = entry["key_env"]
+                cfg["model"].pop("api_key", None)
+            elif entry.get("api_key"):
+                cfg["model"]["api_key"] = entry["api_key"]
+                cfg["model"].pop("key_env", None)
+            else:
+                cfg["model"].pop("key_env", None)
+                cfg["model"].pop("api_key", None)
 
     return endpoint_id, entry
 
 
 @app.get("/api/providers/custom-endpoints")
-def list_custom_endpoints():
+def list_custom_endpoints(profile: Optional[str] = None):
     """Return configured OpenAI-compatible custom endpoints for Desktop."""
     try:
-        return _custom_endpoint_response(load_config())
+        with _config_profile_scope(profile):
+            return _custom_endpoint_response(load_config())
+    except HTTPException:
+        raise
     except Exception:
         _log.exception("GET /api/providers/custom-endpoints failed")
         raise HTTPException(status_code=500, detail="Failed to list custom endpoints")
 
 
 @app.post("/api/providers/custom-endpoints")
-def upsert_custom_endpoint(body: CustomEndpointUpdate):
+def upsert_custom_endpoint(body: CustomEndpointUpdate, profile: Optional[str] = None):
     """Create or update a v12+ ``providers`` custom endpoint entry."""
     try:
-        cfg = load_config()
-        endpoint_id, _entry = _write_custom_endpoint(cfg, body)
-        save_config(cfg)
-        response = _custom_endpoint_response(cfg)
+        with _config_profile_scope(profile):
+            cfg = load_config()
+            endpoint_id, _entry = _write_custom_endpoint(cfg, body)
+            save_config(cfg)
+            response = _custom_endpoint_response(cfg)
+        _invalidate_model_options_cache_safe()
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_custom_endpoint_models_cache_safe()
         response["ok"] = True
         response["id"] = endpoint_id
         return response
@@ -7774,30 +8180,34 @@ def upsert_custom_endpoint(body: CustomEndpointUpdate):
 
 
 @app.post("/api/providers/custom-endpoints/{endpoint_id}/activate")
-def activate_custom_endpoint(endpoint_id: str):
+def activate_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
     """Set a configured custom endpoint as the default model provider."""
     try:
-        cfg = load_config()
-        provider_key = _custom_endpoint_id(endpoint_id)
-        providers = cfg.get("providers")
-        entry = providers.get(provider_key) if isinstance(providers, dict) else None
-        if not isinstance(entry, dict):
-            raise HTTPException(status_code=404, detail="custom endpoint not found")
+        with _config_profile_scope(profile):
+            cfg = load_config()
+            providers = cfg.get("providers")
+            provider_key = _resolve_custom_endpoint_key(providers, endpoint_id)
+            entry = providers.get(provider_key) if (provider_key and isinstance(providers, dict)) else None
+            if not isinstance(entry, dict) or not provider_key:
+                raise HTTPException(status_code=404, detail="custom endpoint not found")
 
-        models = _models_from_custom_endpoint_entry(entry)
-        model = str(entry.get("model") or (models[0] if models else "")).strip()
-        base_url = str(entry.get("base_url") or "").strip()
-        if not model or not base_url:
-            raise HTTPException(status_code=400, detail="custom endpoint is incomplete")
+            models = _models_from_custom_endpoint_entry(entry)
+            model = str(entry.get("model") or (models[0] if models else "")).strip()
+            base_url = str(entry.get("base_url") or "").strip()
+            if not model or not base_url:
+                raise HTTPException(status_code=400, detail="custom endpoint is incomplete")
 
-        model_cfg = _apply_main_model_assignment(cfg.get("model", {}), provider_key, model, base_url)
-        if entry.get("key_env"):
-            model_cfg["key_env"] = entry["key_env"]
-            model_cfg.pop("api_key", None)
-        elif entry.get("api_key"):
-            model_cfg["api_key"] = entry["api_key"]
-        cfg["model"] = model_cfg
-        save_config(cfg)
+            model_cfg = _apply_main_model_assignment(cfg.get("model", {}), provider_key, model, base_url)
+            if entry.get("key_env"):
+                model_cfg["key_env"] = entry["key_env"]
+                model_cfg.pop("api_key", None)
+            elif entry.get("api_key"):
+                model_cfg["api_key"] = entry["api_key"]
+                model_cfg.pop("key_env", None)
+            cfg["model"] = model_cfg
+            save_config(cfg)
+        _invalidate_model_options_cache_safe()
+        _invalidate_gateway_config_cache_safe()
         return {"ok": True, "provider": provider_key, "model": model}
     except HTTPException:
         raise
@@ -7807,20 +8217,24 @@ def activate_custom_endpoint(endpoint_id: str):
 
 
 @app.delete("/api/providers/custom-endpoints/{endpoint_id}")
-def delete_custom_endpoint(endpoint_id: str):
+def delete_custom_endpoint(endpoint_id: str, profile: Optional[str] = None):
     """Remove a configured custom endpoint from ``providers``."""
     try:
-        cfg = load_config()
-        provider_key = _custom_endpoint_id(endpoint_id)
-        providers = cfg.get("providers")
-        if not isinstance(providers, dict) or provider_key not in providers:
-            raise HTTPException(status_code=404, detail="custom endpoint not found")
-        providers.pop(provider_key, None)
-        cfg["providers"] = providers
-        _detach_main_model_from_provider(cfg, provider_key)
-        remove_env_value(custom_endpoint_key_env(provider_key))
-        save_config(cfg)
-        response = _custom_endpoint_response(cfg)
+        with _config_profile_scope(profile):
+            cfg = load_config()
+            providers = cfg.get("providers")
+            provider_key = _resolve_custom_endpoint_key(providers, endpoint_id)
+            if not isinstance(providers, dict) or not provider_key or provider_key not in providers:
+                raise HTTPException(status_code=404, detail="custom endpoint not found")
+            providers.pop(provider_key, None)
+            cfg["providers"] = providers
+            _detach_main_model_from_provider(cfg, provider_key)
+            remove_env_value(custom_endpoint_key_env(provider_key))
+            save_config(cfg)
+            response = _custom_endpoint_response(cfg)
+        _invalidate_model_options_cache_safe()
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_custom_endpoint_models_cache_safe()
         response["ok"] = True
         return response
     except HTTPException:
@@ -7932,7 +8346,11 @@ async def remove_env_var(body: EnvVarDelete, profile: Optional[str] = None):
             # manual pool entries for the same provider are preserved.
             from hermes_cli.credential_lifecycle import remove_provider_env_credential
 
-            return remove_provider_env_credential(body.key)
+            result = remove_provider_env_credential(body.key)
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_model_options_cache_safe()
+        _invalidate_plugins_hub_cache()
+        return result
 
     try:
         result = await asyncio.to_thread(_run)
@@ -8403,6 +8821,43 @@ _MESSAGING_ENV_FALLBACKS: dict[str, dict[str, Any]] = {
 }
 
 
+_MESSAGING_CATALOG_CACHE_TTL_SECONDS = 60.0
+_messaging_catalog_cache_lock = threading.Lock()
+_messaging_catalog_cache: Optional[
+    tuple[float, tuple[Any, ...], tuple[dict[str, Any], ...]]
+] = None
+
+
+def _invalidate_messaging_catalog_cache() -> None:
+    global _messaging_catalog_cache
+    with _messaging_catalog_cache_lock:
+        _messaging_catalog_cache = None
+
+
+def _messaging_catalog_cache_sig() -> tuple[Any, ...]:
+    from gateway.config import Platform
+
+    member_keys = tuple(Platform.__members__.keys())
+    plugin_sig: tuple[Any, ...] = ()
+    reg_mod = sys.modules.get("gateway.platform_registry")
+    if reg_mod is not None:
+        reg = getattr(reg_mod, "platform_registry", None)
+        if reg is not None:
+            try:
+                plugin_sig = tuple(
+                    (
+                        e.name,
+                        getattr(e, "label", None),
+                        getattr(e, "install_hint", None),
+                        tuple(getattr(e, "required_env", None) or ()),
+                    )
+                    for e in reg.plugin_entries()
+                )
+            except Exception:
+                plugin_sig = ()
+    return (member_keys, plugin_sig)
+
+
 def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:
     """Build the messaging catalog from the gateway's Platform enum + plugin registry.
 
@@ -8412,8 +8867,24 @@ def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:
     here. Per-platform UI metadata (description, docs URL, env-var picks) lives
     in :data:`_PLATFORM_OVERRIDES`; anything not overridden gets reasonable
     defaults derived from the platform id and required_env.
+
+    Cached for 60s (keyed by Platform enum members + plugin registry signature)
+    so ``/api/messaging/platforms`` doesn't re-run plugin discovery and rebuild
+    33 platform entries on every request while staying immediately responsive
+    to newly registered plugin platforms.
     """
+    global _messaging_catalog_cache
     from gateway.config import Platform
+
+    sig = _messaging_catalog_cache_sig()
+    now = time.monotonic()
+    with _messaging_catalog_cache_lock:
+        if (
+            _messaging_catalog_cache is not None
+            and now - _messaging_catalog_cache[0] < _MESSAGING_CATALOG_CACHE_TTL_SECONDS
+            and _messaging_catalog_cache[1] == sig
+        ):
+            return _messaging_catalog_cache[2]
 
     # Resolve plugin entries FIRST. Plugin platforms (irc, ntfy, photon, …)
     # leak into ``Platform.__members__`` as pseudo-members the moment any
@@ -8460,7 +8931,11 @@ def _messaging_platform_catalog() -> tuple[dict[str, Any], ...]:
     entries.sort(
         key=lambda e: (order.get(e["id"], len(_PLATFORM_ORDER)), e["name"].lower())
     )
-    return tuple(entries)
+    catalog = tuple(entries)
+    post_sig = _messaging_catalog_cache_sig()
+    with _messaging_catalog_cache_lock:
+        _messaging_catalog_cache = (time.monotonic(), post_sig, catalog)
+    return catalog
 
 
 def _channel_managed_env_keys() -> frozenset[str]:
@@ -8623,6 +9098,10 @@ def _messaging_platform_payload(
     runtime: dict | None,
     scoped: bool = False,
     profile_home: Optional[Path] = None,
+    *,
+    liveness: Any = None,
+    gateway_config: Any = None,
+    scoped_config: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     platform_id = entry["id"]
     runtime_platforms = runtime.get("platforms") if runtime else {}
@@ -8631,28 +9110,20 @@ def _messaging_platform_payload(
         if isinstance(runtime_platforms, dict)
         else {}
     )
-    # Same shared ladder /api/status uses. Before this was unified, the two
-    # endpoints disagreed on the same page load — the sidebar strip read
-    # "running" (it probed GATEWAY_HEALTH_URL and scoped to the requested
-    # profile) while the Channels page rendered "The gateway is not running"
-    # (it did neither). Cross-container, profile-scoped, and
-    # launch-service-managed deployments each hit that split.
-    #
-    # profile_home is passed when the request was scoped to a named profile:
-    # gateway/status readers resolve process-level paths and do NOT follow the
-    # HERMES_HOME contextvar override (#56986 / #69143), so the profile's
-    # directory has to be handed over explicitly or messaging silently reports
-    # another profile's gateway (#71211).
-    liveness = resolve_gateway_liveness(
-        profile_dir=profile_home,
-        runtime=runtime,
-        health_probe=(
-            _probe_gateway_health if _GATEWAY_HEALTH_URL else None
-        ),
-        pid_probe=get_running_pid_cached,
-        runtime_reader=read_runtime_status,
-        runtime_pid_probe=get_runtime_status_running_pid,
-    )
+    # Same shared ladder /api/status uses. Callers iterating all platforms
+    # hoist ``resolve_gateway_liveness`` once and pass ``liveness`` in so we
+    # don't run 33 process/health probes per request.
+    if liveness is None:
+        liveness = resolve_gateway_liveness(
+            profile_dir=profile_home,
+            runtime=runtime,
+            health_probe=(
+                _probe_gateway_health if _GATEWAY_HEALTH_URL else None
+            ),
+            pid_probe=get_running_pid_cached,
+            runtime_reader=read_runtime_status,
+            runtime_pid_probe=get_runtime_status_running_pid,
+        )
     gateway_running = liveness.running
     env_vars = []
 
@@ -8678,7 +9149,7 @@ def _messaging_platform_payload(
         # env-override layer reads os.environ and would leak the root
         # install's tokens into the profile's reported state.
         try:
-            cfg = load_config()
+            cfg = scoped_config if scoped_config is not None else load_config()
             platforms_cfg = cfg.get("platforms") or {}
             plat_cfg = platforms_cfg.get(platform_id)
             if not isinstance(plat_cfg, dict):
@@ -8692,9 +9163,15 @@ def _messaging_platform_payload(
         configured = all(env_on_disk.get(key) for key in entry["required_env"])
     else:
         try:
-            gateway_config, platform, platform_config = _gateway_platform_config(
-                platform_id
-            )
+            if gateway_config is not None:
+                from gateway.config import Platform
+
+                platform = Platform(platform_id)
+                platform_config = gateway_config.platforms.get(platform)
+            else:
+                gateway_config, platform, platform_config = _gateway_platform_config(
+                    platform_id
+                )
             enabled = bool(platform_config and platform_config.enabled)
             configured = bool(
                 platform_config
@@ -9668,6 +10145,35 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                 if scoped_dir is not None
                 else read_runtime_status()
             )
+            is_scoped = scoped_dir is not None
+            # Hoist gateway liveness + config loading ONCE outside the ~33-platform
+            # catalog loop (previously called load_gateway_config() and
+            # resolve_gateway_liveness() 33 times per request).
+            liveness = resolve_gateway_liveness(
+                profile_dir=scoped_dir,
+                runtime=runtime,
+                health_probe=(
+                    _probe_gateway_health if _GATEWAY_HEALTH_URL else None
+                ),
+                pid_probe=get_running_pid_cached,
+                runtime_reader=read_runtime_status,
+                runtime_pid_probe=get_runtime_status_running_pid,
+            )
+            scoped_config = None
+            gateway_config = None
+            if is_scoped:
+                try:
+                    scoped_config = load_config()
+                except Exception:
+                    scoped_config = {}
+            else:
+                try:
+                    from gateway.config import load_gateway_config
+
+                    gateway_config = load_gateway_config()
+                except Exception:
+                    gateway_config = None
+
             return {
                 "env_path": str(get_env_path()),
                 "gateway_start_command": _gateway_display_command(profile, "start"),
@@ -9676,8 +10182,11 @@ async def get_messaging_platforms(profile: Optional[str] = None):
                         entry,
                         env_on_disk,
                         runtime,
-                        scoped=scoped_dir is not None,
+                        scoped=is_scoped,
                         profile_home=scoped_dir,
+                        liveness=liveness,
+                        gateway_config=gateway_config,
+                        scoped_config=scoped_config,
                     )
                     for entry in _messaging_platform_catalog()
                 ]
@@ -9785,6 +10294,9 @@ async def update_messaging_platform(
 
             if body.enabled is not None:
                 _write_platform_enabled(platform_id, body.enabled)
+
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_topology_cache()
 
         # Audit trail for channel config mutations: names only, never values.
         _log.info(
@@ -10401,6 +10913,7 @@ async def disconnect_oauth_provider(
                     cleared = clear_provider_auth("anthropic") or cleared
                 except Exception:
                     pass
+                _invalidate_model_options_cache_safe()
                 _log.info("oauth/disconnect: %s", provider_id)
                 return {"ok": bool(cleared), "provider": provider_id}
 
@@ -10409,6 +10922,7 @@ async def disconnect_oauth_provider(
                 cleared = clear_provider_auth(provider_id)
                 if provider_id == "nous":
                     invalidate_nous_auth_status_cache()
+                _invalidate_model_options_cache_safe()
                 _log.info("oauth/disconnect: %s (cleared=%s)", provider_id, cleared)
                 return {"ok": bool(cleared), "provider": provider_id}
             except Exception as e:
@@ -10691,6 +11205,7 @@ def _submit_anthropic_pkce(
         return {"ok": False, "status": "error", "message": sess["error_message"]}
     with _oauth_sessions_lock:
         sess["status"] = "approved"
+    _invalidate_model_options_cache_safe()
     _log.info("oauth/pkce: anthropic login completed (session=%s)", session_id)
     return {"ok": True, "status": "approved"}
 
@@ -10917,14 +11432,15 @@ def _nous_poller(session_id: str) -> None:
     import httpx
     with _oauth_sessions_lock:
         sess = _oauth_sessions.get(session_id)
-    if not sess:
-        return
-    portal_base_url = sess["portal_base_url"]
-    client_id = sess["client_id"]
-    device_code = sess["device_code"]
-    interval = sess["interval"]
-    scope = sess.get("scope")
-    expires_in = max(60, int(sess["expires_at"] - time.time()))
+        if not sess or sess.get("cancelled"):
+            return
+        session_profile = sess.get("profile")
+        portal_base_url = sess["portal_base_url"]
+        client_id = sess["client_id"]
+        device_code = sess["device_code"]
+        interval = sess["interval"]
+        scope = sess.get("scope")
+        expires_in = max(60, int(sess["expires_at"] - time.time()))
     try:
         with httpx.Client(timeout=httpx.Timeout(15.0), headers={"Accept": "application/json"}) as client:
             token_data = _poll_for_token(
@@ -10935,6 +11451,10 @@ def _nous_poller(session_id: str) -> None:
                 expires_in=expires_in,
                 poll_interval=interval,
             )
+        with _oauth_sessions_lock:
+            if sess.get("cancelled"):
+                _log.info("oauth/device: nous login cancelled before token refresh (session=%s)", session_id)
+                return
         # Same post-processing as _nous_device_code_login (validate/refresh JWT)
         now = datetime.now(timezone.utc)
         token_ttl = int(token_data.get("expires_in") or 0)
@@ -10953,22 +11473,28 @@ def _nous_poller(session_id: str) -> None:
             ),
             "expires_in": token_ttl,
         }
-        with _config_profile_scope(_oauth_session_profile(session_id)):
+        with _config_profile_scope(session_profile):
             full_state = refresh_nous_oauth_from_state(
                 auth_state,
                 timeout_seconds=15.0,
                 force_refresh=False,
             )
-            from hermes_cli.auth import persist_nous_credentials
-            persist_nous_credentials(full_state)
+        from hermes_cli.auth import persist_nous_credentials
         with _oauth_sessions_lock:
+            if sess.get("cancelled"):
+                _log.info("oauth/device: nous login cancelled before token save (session=%s)", session_id)
+                return
+            with _config_profile_scope(session_profile):
+                persist_nous_credentials(full_state)
             sess["status"] = "approved"
+        _invalidate_model_options_cache_safe()
         _log.info("oauth/device: nous login completed (session=%s)", session_id)
     except Exception as e:
         _log.warning("nous device-code poll failed (session=%s): %s", session_id, e)
         with _oauth_sessions_lock:
-            sess["status"] = "error"
-            sess["error_message"] = str(e)
+            if not sess.get("cancelled"):
+                sess["status"] = "error"
+                sess["error_message"] = str(e)
 
 
 def _minimax_poller(session_id: str) -> None:
@@ -10993,14 +11519,16 @@ def _minimax_poller(session_id: str) -> None:
     import httpx
     with _oauth_sessions_lock:
         sess = _oauth_sessions.get(session_id)
-    if not sess:
-        return
-    portal_base_url = sess["portal_base_url"]
-    client_id = sess["client_id"]
-    user_code = sess["user_code"]
-    code_verifier = sess["code_verifier"]
-    interval_ms = sess.get("interval_ms")
-    expired_in_raw = sess["expired_in_raw"]
+        if not sess or sess.get("cancelled"):
+            return
+        session_profile = sess.get("profile")
+        portal_base_url = sess["portal_base_url"]
+        client_id = sess["client_id"]
+        user_code = sess["user_code"]
+        code_verifier = sess["code_verifier"]
+        interval_ms = sess.get("interval_ms")
+        expired_in_raw = sess["expired_in_raw"]
+        region = sess.get("region", "global")
     try:
         with httpx.Client(
             timeout=httpx.Timeout(15.0),
@@ -11028,7 +11556,7 @@ def _minimax_poller(session_id: str) -> None:
         expires_in_s = max(0, int(expires_at_ts - now.timestamp()))
         auth_state = {
             "provider": "minimax-oauth",
-            "region": sess.get("region", "global"),
+            "region": region,
             "portal_base_url": portal_base_url,
             "inference_base_url": MINIMAX_OAUTH_GLOBAL_INFERENCE,
             "client_id": client_id,
@@ -11043,16 +11571,21 @@ def _minimax_poller(session_id: str) -> None:
             ).isoformat(),
             "expires_in": expires_in_s,
         }
-        with _config_profile_scope(_oauth_session_profile(session_id)):
-            _minimax_save_auth_state(auth_state)
         with _oauth_sessions_lock:
+            if sess.get("cancelled"):
+                _log.info("oauth/device: minimax login cancelled before token save (session=%s)", session_id)
+                return
+            with _config_profile_scope(session_profile):
+                _minimax_save_auth_state(auth_state)
             sess["status"] = "approved"
+        _invalidate_model_options_cache_safe()
         _log.info("oauth/device: minimax login completed (session=%s)", session_id)
     except Exception as e:
         _log.warning("minimax device-code poll failed (session=%s): %s", session_id, e)
         with _oauth_sessions_lock:
-            sess["status"] = "error"
-            sess["error_message"] = str(e)
+            if not sess.get("cancelled"):
+                sess["status"] = "error"
+                sess["error_message"] = str(e)
 
 
 def _xai_device_poller(session_id: str) -> None:
@@ -11068,11 +11601,12 @@ def _xai_device_poller(session_id: str) -> None:
 
     with _oauth_sessions_lock:
         sess = _oauth_sessions.get(session_id)
-    if not sess:
-        return
-    device_code = sess["device_code"]
-    interval = int(sess["interval"])
-    expires_in = max(60, int(sess["expires_at"] - time.time()))
+        if not sess or sess.get("cancelled"):
+            return
+        session_profile = sess.get("profile")
+        device_code = sess["device_code"]
+        interval = int(sess["interval"])
+        expires_in = max(60, int(sess["expires_at"] - time.time()))
     try:
         discovery = _xai_oauth_discovery(20.0)
         with httpx.Client(
@@ -11093,37 +11627,42 @@ def _xai_device_poller(session_id: str) -> None:
             "expires_in": token_data.get("expires_in"),
             "token_type": str(token_data.get("token_type") or "Bearer").strip() or "Bearer",
         }
-        with _config_profile_scope(_oauth_session_profile(session_id)):
-            _save_xai_oauth_tokens(
-                tokens,
-                discovery=discovery,
-                last_refresh=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
-                auth_mode="oauth_device_code",
-                # Persist credentials without hijacking an existing active
-                # chat provider.
-                set_active=False,
-            )
-            # Mirror `hermes auth add xai-oauth`: first credential may become
-            # active when none is set yet; never overwrite an existing choice.
-            mark_provider_active_if_unset("xai-oauth")
-            # The singleton write above is the single source of truth: the
-            # credential-pool load seeds it as the canonical ``device_code``
-            # entry. Do NOT also insert a parallel ``manual:dashboard_*`` pool
-            # entry — that duplicates the single-use refresh token across two
-            # entries and triggers rotation churn / ``refresh_token_reused``.
-            # An interactive dashboard login is also an explicit re-enable
-            # signal, so clear any ``device_code`` suppression left by a
-            # prior ``hermes auth remove xai-oauth`` (mirrors auth_add_command
-            # and the ``hermes model`` re-login path in _login_xai_oauth).
-            unsuppress_credential_source("xai-oauth", "device_code")
         with _oauth_sessions_lock:
+            if sess.get("cancelled"):
+                _log.info("oauth/device: xai login cancelled before token save (session=%s)", session_id)
+                return
+            with _config_profile_scope(session_profile):
+                _save_xai_oauth_tokens(
+                    tokens,
+                    discovery=discovery,
+                    last_refresh=datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                    auth_mode="oauth_device_code",
+                    # Persist credentials without hijacking an existing active
+                    # chat provider.
+                    set_active=False,
+                )
+                # Mirror `hermes auth add xai-oauth`: first credential may become
+                # active when none is set yet; never overwrite an existing choice.
+                mark_provider_active_if_unset("xai-oauth")
+                # The singleton write above is the single source of truth: the
+                # credential-pool load seeds it as the canonical ``device_code``
+                # entry. Do NOT also insert a parallel ``manual:dashboard_*`` pool
+                # entry — that duplicates the single-use refresh token across two
+                # entries and triggers rotation churn / ``refresh_token_reused``.
+                # An interactive dashboard login is also an explicit re-enable
+                # signal, so clear any ``device_code`` suppression left by a
+                # prior ``hermes auth remove xai-oauth`` (mirrors auth_add_command
+                # and the ``hermes model`` re-login path in _login_xai_oauth).
+                unsuppress_credential_source("xai-oauth", "device_code")
             sess["status"] = "approved"
+        _invalidate_model_options_cache_safe()
         _log.info("oauth/device: xai login completed (session=%s)", session_id)
     except Exception as e:
         _log.warning("xai device-code poll failed (session=%s): %s", session_id, e)
         with _oauth_sessions_lock:
-            sess["status"] = "error"
-            sess["error_message"] = str(e)
+            if not sess.get("cancelled"):
+                sess["status"] = "error"
+                sess["error_message"] = str(e)
 
 
 def _http_response_error_detail(resp: Any) -> str:
@@ -11307,6 +11846,7 @@ def _codex_full_login_worker(session_id: str) -> None:
                     "refresh_token": refresh_token,
                 })
             sess["status"] = "approved"
+        _invalidate_model_options_cache_safe()
         _log.info("oauth/device: openai-codex login completed (session=%s)", session_id)
     except Exception as e:
         _log.warning("codex device-code worker failed (session=%s): %s", session_id, e)
@@ -11585,6 +12125,346 @@ _SESSION_DB_READ_PROBE_SQL = (
 )
 
 
+_RO_SESSION_DB_POOL_MAX = 16
+_ro_session_db_pool_lock = threading.Lock()
+_ro_session_db_pool_cond = threading.Condition(_ro_session_db_pool_lock)
+
+
+class _PooledSessionDBEntry:
+    """Ref-counted metadata for a pooled read-only ``SessionDB`` handle.
+
+    Tracks active reader leases (``in_use``) so LRU eviction, file replacement,
+    or explicit invalidation never closes a SQLite connection while another
+    worker thread is mid-query. When ``pending_close`` is set while ``in_use``
+    is non-zero, the last active lease closes the underlying handle on exit
+    and wakes any thread waiting in ``_invalidate_ro_session_db_cache``.
+    """
+
+    __slots__ = (
+        "path_key",
+        "file_sig",
+        "db",
+        "last_used",
+        "in_use",
+        "pending_close",
+        "closing",
+        "closed",
+    )
+
+    def __init__(
+        self,
+        path_key: str,
+        file_sig: tuple[int, int],
+        db: Any,
+        last_used: float,
+    ) -> None:
+        self.path_key = path_key
+        self.file_sig = file_sig
+        self.db = db
+        self.last_used = last_used
+        self.in_use = 0
+        self.pending_close = False
+        self.closing = False
+        self.closed = False
+
+
+# Maps (resolved_db_path_str, SessionDB_cls) -> _PooledSessionDBEntry
+_ro_session_db_pool: Dict[tuple[str, type], _PooledSessionDBEntry] = {}
+# Evicted entries awaiting last reader lease exit or close completion.
+_ro_session_db_draining: Dict[int, _PooledSessionDBEntry] = {}
+
+
+def _close_pooled_entry(entry: _PooledSessionDBEntry) -> None:
+    """Close an evicted pool entry outside the pool lock and notify waiters."""
+    try:
+        entry.db.close()
+    except Exception:
+        pass
+    finally:
+        with _ro_session_db_pool_cond:
+            entry.closed = True
+            _ro_session_db_draining.pop(id(entry), None)
+            _ro_session_db_pool_cond.notify_all()
+
+
+def _mark_pooled_entry_evicted_locked(
+    entry: _PooledSessionDBEntry,
+) -> Optional[_PooledSessionDBEntry]:
+    """Mark *entry* for close under ``_ro_session_db_pool_lock``.
+
+    Returns *entry* when the caller should close it immediately (no active
+    leases), or ``None`` if closing is deferred until active readers drain.
+    """
+    entry.pending_close = True
+    if entry.closed:
+        _ro_session_db_draining.pop(id(entry), None)
+        return None
+    _ro_session_db_draining[id(entry)] = entry
+    if entry.in_use == 0 and not entry.closing:
+        entry.closing = True
+        return entry
+    return None
+
+
+class _PooledReadOnlySessionDB:
+    """Ref-counted lease proxy around a pooled read-only ``SessionDB``.
+
+    Callers continue using ``try: ... finally: db.close()`` (or ``with``)
+    without tearing down SQLite's warm 64 MB page cache on every HTTP request.
+    Releasing the final lease on an evicted handle executes its deferred close.
+    """
+
+    __slots__ = ("_db", "_entry", "_released")
+
+    def __init__(
+        self,
+        db: Any,
+        entry: Optional[_PooledSessionDBEntry] = None,
+    ) -> None:
+        object.__setattr__(self, "_db", db)
+        object.__setattr__(self, "_entry", entry)
+        object.__setattr__(self, "_released", False)
+
+    def _release(self) -> None:
+        if object.__getattribute__(self, "_released"):
+            return
+        object.__setattr__(self, "_released", True)
+        entry = object.__getattribute__(self, "_entry")
+        if entry is None:
+            return
+        to_close: Optional[_PooledSessionDBEntry] = None
+        with _ro_session_db_pool_cond:
+            if entry.in_use > 0:
+                entry.in_use -= 1
+            if (
+                entry.in_use == 0
+                and entry.pending_close
+                and not entry.closing
+                and not entry.closed
+            ):
+                entry.closing = True
+                to_close = entry
+        if to_close is not None:
+            _close_pooled_entry(to_close)
+
+    def close(self) -> None:
+        self._release()
+        return None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        self._release()
+        return False
+
+    def __del__(self) -> None:
+        try:
+            self._release()
+        except Exception:
+            pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_db"), name)
+
+
+def _invalidate_ro_session_db_cache(
+    db_path: Optional[Path] = None,
+    *,
+    wait_timeout: float = 0.0,
+) -> None:
+    """Close and evict pooled read-only ``SessionDB`` handle(s).
+
+    Pass ``db_path`` to evict a single database (e.g. before profile
+    rename/delete, schema repair, or restore), or ``None`` to drain the entire
+    pool (e.g. on shutdown or ``ops/import``).
+
+    When ``wait_timeout > 0``, waits up to ``wait_timeout`` seconds for active
+    in-flight reader leases on the matching handle(s) to exit and close so
+    Windows callers do not hit ``PermissionError [WinError 32]``.
+    """
+    target: Optional[str] = None
+    if db_path is not None:
+        try:
+            target = os.path.normcase(str(Path(db_path).resolve()))
+        except OSError:
+            target = os.path.normcase(str(db_path))
+
+    to_close_now: List[_PooledSessionDBEntry] = []
+    watched: List[_PooledSessionDBEntry] = []
+    with _ro_session_db_pool_cond:
+        if target is None:
+            for key in list(_ro_session_db_pool):
+                entry = _ro_session_db_pool.pop(key)
+                watched.append(entry)
+                immediate = _mark_pooled_entry_evicted_locked(entry)
+                if immediate is not None:
+                    to_close_now.append(immediate)
+            for entry in list(_ro_session_db_draining.values()):
+                if entry not in watched:
+                    watched.append(entry)
+        else:
+            for key in [k for k in _ro_session_db_pool if k[0] == target]:
+                entry = _ro_session_db_pool.pop(key)
+                watched.append(entry)
+                immediate = _mark_pooled_entry_evicted_locked(entry)
+                if immediate is not None:
+                    to_close_now.append(immediate)
+            for entry in list(_ro_session_db_draining.values()):
+                if entry.path_key == target and entry not in watched:
+                    watched.append(entry)
+
+    for entry in to_close_now:
+        _close_pooled_entry(entry)
+
+    if wait_timeout > 0 and watched:
+        deadline = time.monotonic() + float(wait_timeout)
+        with _ro_session_db_pool_cond:
+            while any(not e.closed for e in watched):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                _ro_session_db_pool_cond.wait(timeout=remaining)
+
+
+atexit.register(_invalidate_ro_session_db_cache)
+
+
+def _open_ro_session_db_path(db_path: Path, *, probe_schema: bool = False):
+    """Return a pooled read-only ``SessionDB`` wrapper for an existing ``db_path``.
+
+    Bypasses the pool automatically if ``hermes_state.SessionDB`` has been
+    monkeypatched with a test fake (non-``hermes_state`` module or no ``_conn``).
+    Detects file replacement/recreation via ``(st_dev, st_ino)``.
+    """
+    import sqlite3
+
+    from hermes_state import SessionDB, is_malformed_db_error
+
+    def _open_direct():
+        db = SessionDB(db_path=db_path, read_only=True)
+        if probe_schema:
+            conn = getattr(db, "_conn", None)
+            if conn is not None:
+                try:
+                    conn.execute(_SESSION_DB_READ_PROBE_SQL).fetchone()
+                except BaseException:
+                    db.close()
+                    raise
+        return db
+
+    # Unit-test fakes replace hermes_state.SessionDB and often assert db.close()
+    # or avoid creating real on-disk files; keep them completely unpooled.
+    if getattr(SessionDB, "__module__", "") != "hermes_state":
+        return _open_direct()
+
+    try:
+        resolved_str = os.path.normcase(str(Path(db_path).resolve()))
+    except OSError:
+        resolved_str = os.path.normcase(str(db_path))
+
+    try:
+        st = Path(db_path).stat()
+        file_sig = (st.st_dev, st.st_ino)
+        file_size = st.st_size
+    except OSError:
+        file_sig = None
+        file_size = 0
+
+    pool_key = (resolved_str, SessionDB)
+    stale_to_close: Optional[_PooledSessionDBEntry] = None
+    if file_sig is not None and file_size > 0:
+        with _ro_session_db_pool_cond:
+            cached = _ro_session_db_pool.get(pool_key)
+            if cached is not None:
+                if (
+                    cached.file_sig == file_sig
+                    and not cached.pending_close
+                    and not cached.closed
+                    and getattr(cached.db, "_conn", None) is not None
+                ):
+                    cached.last_used = time.monotonic()
+                    cached.in_use += 1
+                    return _PooledReadOnlySessionDB(cached.db, cached)
+                # File replaced/recreated or connection closed -> evict safely.
+                _ro_session_db_pool.pop(pool_key, None)
+                stale_to_close = _mark_pooled_entry_evicted_locked(cached)
+
+    if stale_to_close is not None:
+        _close_pooled_entry(stale_to_close)
+
+    try:
+        db = _open_direct()
+    except sqlite3.DatabaseError as exc:
+        if not probe_schema:
+            raise
+        message = str(exc).lower()
+        stale_schema = "no such table" in message or "no such column" in message
+        if not stale_schema and not is_malformed_db_error(exc):
+            raise
+        _invalidate_ro_session_db_cache(db_path, wait_timeout=2.0)
+        SessionDB(db_path=db_path, read_only=False).close()
+        db = _open_direct()
+
+    if getattr(db, "_conn", None) is None:
+        return db
+
+    try:
+        st_after = Path(db_path).stat()
+        sig_after = (st_after.st_dev, st_after.st_ino)
+    except OSError:
+        return db
+
+    evicted_to_close: Optional[_PooledSessionDBEntry] = None
+    race_loser = None
+    with _ro_session_db_pool_cond:
+        existing = _ro_session_db_pool.get(pool_key)
+        if (
+            existing is not None
+            and existing.file_sig == sig_after
+            and not existing.pending_close
+            and not existing.closed
+            and getattr(existing.db, "_conn", None) is not None
+        ):
+            # Another thread raced and populated the pool first.
+            existing.last_used = time.monotonic()
+            existing.in_use += 1
+            winner_entry = existing
+            race_loser = db
+        else:
+            if existing is not None:
+                evicted_to_close = _mark_pooled_entry_evicted_locked(existing)
+            elif len(_ro_session_db_pool) >= _RO_SESSION_DB_POOL_MAX:
+                # Prefer evicting an idle entry so active readers are disturbed
+                # as rarely as possible; fall back to global LRU if all busy.
+                idle_keys = [
+                    k for k, ent in _ro_session_db_pool.items() if ent.in_use == 0
+                ]
+                candidates = idle_keys or list(_ro_session_db_pool)
+                oldest_key = min(
+                    candidates,
+                    key=lambda k: _ro_session_db_pool[k].last_used,
+                )
+                evicted_entry = _ro_session_db_pool.pop(oldest_key)
+                evicted_to_close = _mark_pooled_entry_evicted_locked(evicted_entry)
+            new_entry = _PooledSessionDBEntry(
+                resolved_str, sig_after, db, time.monotonic()
+            )
+            new_entry.in_use = 1
+            _ro_session_db_pool[pool_key] = new_entry
+            winner_entry = new_entry
+
+    if race_loser is not None:
+        try:
+            race_loser.close()
+        except Exception:
+            pass
+    if evicted_to_close is not None:
+        _close_pooled_entry(evicted_to_close)
+
+    return _PooledReadOnlySessionDB(winner_entry.db, winner_entry)
+
+
 def _open_session_db_for_profile(profile: Optional[str], *, read_only: bool):
     """Open a SessionDB with an explicit access mode for a profile.
 
@@ -11592,13 +12472,12 @@ def _open_session_db_for_profile(profile: Optional[str], *, read_only: bool):
     profile opens that profile's on-disk store directly.
 
     Writable opens keep the full init and repair path. Read-only opens
-    bootstrap a missing or zero-byte store once, and heal an older or
-    malformed schema through one writable open before reopening read-only.
-    The healthy read path never takes a write lock or requests a checkpoint.
+    bootstrap a missing or zero-byte store once, heal an older or malformed
+    schema through one writable open, and reuse a process-wide pooled
+    read-only ``SessionDB`` so SQLite's page cache stays warm across HTTP
+    requests.
     """
-    import sqlite3
-
-    from hermes_state import SessionDB, _default_db_path, is_malformed_db_error
+    from hermes_state import SessionDB, _default_db_path
 
     if profile:
         _name, home = _cron_profile_home(profile)
@@ -11619,30 +12498,10 @@ def _open_session_db_for_profile(profile: Optional[str], *, read_only: bool):
     if _needs_bootstrap():
         with _session_db_bootstrap_lock:
             if _needs_bootstrap():
+                _invalidate_ro_session_db_cache(db_path)
                 SessionDB(db_path=db_path, read_only=False).close()
 
-    def _open_probed():
-        db = SessionDB(db_path=db_path, read_only=True)
-        # Unit-test fakes may replace SessionDB without exposing a raw
-        # connection. Probe only real connections.
-        conn = getattr(db, "_conn", None)
-        if conn is not None:
-            try:
-                conn.execute(_SESSION_DB_READ_PROBE_SQL).fetchone()
-            except BaseException:
-                db.close()
-                raise
-        return db
-
-    try:
-        return _open_probed()
-    except sqlite3.DatabaseError as exc:
-        message = str(exc).lower()
-        stale_schema = "no such table" in message or "no such column" in message
-        if not stale_schema and not is_malformed_db_error(exc):
-            raise
-        SessionDB(db_path=db_path, read_only=False).close()
-        return _open_probed()
+    return _open_ro_session_db_path(db_path, probe_schema=True)
 
 
 # In-process throttle for the opportunistic auto-archive trigger, keyed by
@@ -11826,50 +12685,55 @@ async def get_logs(
     level: Optional[str] = None,
     component: Optional[str] = None,
     search: Optional[str] = None,
+    profile: Optional[str] = None,
 ):
-    from hermes_cli.logs import _read_tail, LOG_FILES
+    def _run():
+        from hermes_cli.logs import _read_tail, LOG_FILES
 
-    log_name = LOG_FILES.get(file)
-    if not log_name:
-        raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
-    log_path = get_hermes_home() / "logs" / log_name
-    if not log_path.exists():
-        return {"file": file, "lines": []}
+        log_name = LOG_FILES.get(file)
+        if not log_name:
+            raise HTTPException(status_code=400, detail=f"Unknown log file: {file}")
+        with _config_profile_scope(profile):
+            log_path = get_hermes_home() / "logs" / log_name
+        if not log_path.exists():
+            return {"file": file, "lines": []}
 
-    try:
-        from hermes_logging import COMPONENT_PREFIXES
-    except ImportError:
-        COMPONENT_PREFIXES = {}
+        try:
+            from hermes_logging import COMPONENT_PREFIXES
+        except ImportError:
+            COMPONENT_PREFIXES = {}
 
-    # Normalize "ALL" / "all" / empty → no filter. _matches_filters treats an
-    # empty tuple as "must match a prefix" (startswith(()) is always False),
-    # so passing () instead of None silently drops every line.
-    min_level = level if level and level.upper() != "ALL" else None
-    if component and component.lower() != "all":
-        comp_prefixes = COMPONENT_PREFIXES.get(component)
-        if comp_prefixes is None:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown component: {component}. "
-                       f"Available: {', '.join(sorted(COMPONENT_PREFIXES))}",
-            )
-    else:
-        comp_prefixes = None
+        # Normalize "ALL" / "all" / empty → no filter. _matches_filters treats an
+        # empty tuple as "must match a prefix" (startswith(()) is always False),
+        # so passing () instead of None silently drops every line.
+        min_level = level if level and level.upper() != "ALL" else None
+        if component and component.lower() != "all":
+            comp_prefixes = COMPONENT_PREFIXES.get(component)
+            if comp_prefixes is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown component: {component}. "
+                           f"Available: {', '.join(sorted(COMPONENT_PREFIXES))}",
+                )
+        else:
+            comp_prefixes = None
 
-    has_filters = bool(min_level or comp_prefixes or search)
-    result = _read_tail(
-        log_path, min(lines, 500) if not search else 2000,
-        has_filters=has_filters,
-        min_level=min_level,
-        component_prefixes=comp_prefixes,
-    )
-    # Post-filter by search term (case-insensitive substring match).
-    # _read_tail doesn't support free-text search, so we filter here and
-    # trim to the requested line count afterward.
-    if search:
-        needle = search.lower()
-        result = [l for l in result if needle in l.lower()][-min(lines, 500):]
-    return {"file": file, "lines": result}
+        has_filters = bool(min_level or comp_prefixes or search)
+        result = _read_tail(
+            log_path, min(lines, 500) if not search else 2000,
+            has_filters=has_filters,
+            min_level=min_level,
+            component_prefixes=comp_prefixes,
+        )
+        # Post-filter by search term (case-insensitive substring match).
+        # _read_tail doesn't support free-text search, so we filter here and
+        # trim to the requested line count afterward.
+        if search:
+            needle = search.lower()
+            result = [l for l in result if needle in l.lower()][-min(lines, 500):]
+        return {"file": file, "lines": result}
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -11994,10 +12858,18 @@ def _validate_dashboard_cron_context_from(
 
 
 def _cron_profile_dicts() -> List[Dict[str, Any]]:
-    """Return dashboard profile records, falling back to a directory scan."""
+    """Return lightweight profile ``{name, path}`` dicts for cron enumeration.
+
+    Uses ``profiles_to_serve(True)`` (directory scan + name validation only)
+    instead of ``list_profiles()``, avoiding per-profile config reads, gateway
+    process probes, and skill counts on every cron dashboard refresh.
+    """
     from hermes_cli import profiles as profiles_mod
     try:
-        return [_profile_to_dict(p) for p in profiles_mod.list_profiles()]
+        return [
+            {"name": name, "path": str(home)}
+            for name, home in profiles_mod.profiles_to_serve(True)
+        ]
     except Exception:
         _log.exception("Failed to list profiles for cron dashboard; falling back to directory scan")
         return _fallback_profile_dicts(profiles_mod)
@@ -12206,7 +13078,7 @@ def _create_cron_job_sync(body: CronJobCreate, profile: Optional[str] = None):
             "script": script,
             "no_agent": no_agent,
         })
-        return _call_cron_for_profile(
+        job = _call_cron_for_profile(
             profile_name,
             "create_job",
             prompt=body.prompt or "",
@@ -12223,6 +13095,8 @@ def _create_cron_job_sync(body: CronJobCreate, profile: Optional[str] = None):
             workdir=_cron_optional_text(body.workdir),
             no_agent=no_agent,
         )
+        _notify_provider_jobs_changed_safe(profile_home)
+        return job
     except HTTPException:
         raise
     except Exception as e:
@@ -12265,6 +13139,7 @@ def _update_cron_job_sync(job_id: str, body: CronJobUpdate, profile: Optional[st
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _notify_provider_jobs_changed_safe(profile_home)
     return job
 
 
@@ -12274,9 +13149,11 @@ def _pause_cron_job_sync(job_id: str, profile: Optional[str] = None):
     selected = profile or _find_cron_job_profile(job_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
-    job = _call_cron_for_profile(selected, "pause_job", job_id)
+    profile_name, profile_home = _cron_profile_home(selected)
+    job = _call_cron_for_profile(profile_name, "pause_job", job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _notify_provider_jobs_changed_safe(profile_home)
     return job
 
 
@@ -12286,9 +13163,11 @@ def _resume_cron_job_sync(job_id: str, profile: Optional[str] = None):
     selected = profile or _find_cron_job_profile(job_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
-    job = _call_cron_for_profile(selected, "resume_job", job_id)
+    profile_name, profile_home = _cron_profile_home(selected)
+    job = _call_cron_for_profile(profile_name, "resume_job", job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _notify_provider_jobs_changed_safe(profile_home)
     return job
 
 
@@ -12298,9 +13177,11 @@ def _trigger_cron_job_sync(job_id: str, profile: Optional[str] = None):
     selected = profile or _find_cron_job_profile(job_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
-    job = _call_cron_for_profile(selected, "trigger_job", job_id)
+    profile_name, profile_home = _cron_profile_home(selected)
+    job = _call_cron_for_profile(profile_name, "trigger_job", job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
+    _notify_provider_jobs_changed_safe(profile_home)
     return job
 
 
@@ -12310,12 +13191,14 @@ def _delete_cron_job_sync(job_id: str, profile: Optional[str] = None):
     selected = profile or _find_cron_job_profile(job_id)
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
+    profile_name, profile_home = _cron_profile_home(selected)
     try:
-        removed = _call_cron_for_profile(selected, "remove_job", job_id)
+        removed = _call_cron_for_profile(profile_name, "remove_job", job_id)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not removed:
         raise HTTPException(status_code=404, detail="Job not found")
+    _notify_provider_jobs_changed_safe(profile_home)
     return {"ok": True}
 
 
@@ -12783,25 +13666,44 @@ def _webhook_route_summary(name: str, route: Dict[str, Any], base_url: str) -> D
 
 
 @app.get("/api/webhooks")
-async def list_webhooks():
-    import hermes_cli.webhook as wh
+async def list_webhooks(profile: Optional[str] = None):
+    def _run():
+        import hermes_cli.webhook as wh
 
-    base_url = wh._get_webhook_base_url()
-    subs = wh._load_subscriptions()
-    return {
-        "enabled": wh._is_webhook_enabled(),
-        "base_url": base_url,
-        "subscriptions": [
-            _webhook_route_summary(name, route, base_url)
-            for name, route in subs.items()
-        ],
-    }
+        with _config_profile_scope(profile):
+            base_url = wh._get_webhook_base_url()
+            subs = wh._load_subscriptions()
+            return {
+                "enabled": wh._is_webhook_enabled(),
+                "base_url": base_url,
+                "subscriptions": [
+                    _webhook_route_summary(name, route, base_url)
+                    for name, route in subs.items()
+                ],
+            }
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/webhooks/enable")
-async def enable_webhooks():
+async def enable_webhooks(profile: Optional[str] = None):
+    def _enable_sync():
+        conflict = _multiplex_port_binding_conflict("webhook", profile)
+        if conflict:
+            _log.info(
+                "Rejected webhook enable: profile=%s (multiplex port-binding conflict)",
+                profile or "current",
+            )
+            raise HTTPException(status_code=409, detail=conflict)
+        with _config_profile_scope(profile):
+            _write_platform_enabled("webhook", True)
+        _invalidate_gateway_config_cache_safe()
+        _invalidate_topology_cache()
+
     try:
-        _write_platform_enabled("webhook", True)
+        await asyncio.to_thread(_enable_sync)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("Failed to enable webhook platform from dashboard")
         raise HTTPException(
@@ -12809,7 +13711,7 @@ async def enable_webhooks():
             detail="Failed to enable webhook platform.",
         ) from exc
 
-    restart_result = _restart_gateway_after_webhook_enable()
+    restart_result = await asyncio.to_thread(_restart_gateway_after_webhook_enable, profile)
     return {
         "ok": True,
         "platform": "webhook",
@@ -12820,74 +13722,84 @@ async def enable_webhooks():
 
 
 @app.post("/api/webhooks")
-async def create_webhook(body: WebhookCreate):
-    import re as _re
-    import secrets as _secrets
-    import time as _time
-    import hermes_cli.webhook as wh
+async def create_webhook(body: WebhookCreate, profile: Optional[str] = None):
+    def _run():
+        import re as _re
+        import secrets as _secrets
+        import time as _time
+        import hermes_cli.webhook as wh
 
-    if not wh._is_webhook_enabled():
-        raise HTTPException(
-            status_code=400,
-            detail="Webhook platform is not enabled. Enable it from the Webhooks page first.",
-        )
+        with _config_profile_scope(profile):
+            if not wh._is_webhook_enabled():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Webhook platform is not enabled. Enable it from the Webhooks page first.",
+                )
 
-    name = (body.name or "").strip().lower().replace(" ", "-")
-    if not _re.match(r"^[a-z0-9][a-z0-9_-]*$", name):
-        raise HTTPException(
-            status_code=400,
-            detail="Invalid name. Use lowercase alphanumeric with hyphens/underscores.",
-        )
+            name = (body.name or "").strip().lower().replace(" ", "-")
+            if not _re.match(r"^[a-z0-9][a-z0-9_-]*$", name):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Invalid name. Use lowercase alphanumeric with hyphens/underscores.",
+                )
 
-    if body.deliver_only and body.deliver == "log":
-        raise HTTPException(
-            status_code=400,
-            detail="Direct delivery requires a real target (telegram, discord, …), not 'log'.",
-        )
+            if body.deliver_only and body.deliver == "log":
+                raise HTTPException(
+                    status_code=400,
+                    detail="Direct delivery requires a real target (telegram, discord, …), not 'log'.",
+                )
 
-    secret = body.secret or _secrets.token_urlsafe(32)
-    route: Dict[str, Any] = {
-        "description": body.description or f"Dashboard-created subscription: {name}",
-        "events": [e.strip() for e in body.events if e.strip()],
-        "secret": secret,
-        "prompt": body.prompt or "",
-        "skills": [s.strip() for s in body.skills if s.strip()],
-        "deliver": body.deliver or "log",
-        "created_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
-    }
-    if body.script and body.script.strip():
-        route["script"] = body.script.strip()
-    if body.deliver_only:
-        route["deliver_only"] = True
-    if body.deliver_chat_id:
-        route["deliver_extra"] = {"chat_id": body.deliver_chat_id}
+            secret = body.secret or _secrets.token_urlsafe(32)
+            route: Dict[str, Any] = {
+                "description": body.description or f"Dashboard-created subscription: {name}",
+                "events": [e.strip() for e in body.events if e.strip()],
+                "secret": secret,
+                "prompt": body.prompt or "",
+                "skills": [s.strip() for s in body.skills if s.strip()],
+                "deliver": body.deliver or "log",
+                "created_at": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
+            }
+            if body.script and body.script.strip():
+                route["script"] = body.script.strip()
+            if body.deliver_only:
+                route["deliver_only"] = True
+            if body.deliver_chat_id:
+                route["deliver_extra"] = {"chat_id": body.deliver_chat_id}
 
-    subs = wh._load_subscriptions()
-    subs[name] = route
-    wh._save_subscriptions(subs)
+            subs = wh._load_subscriptions()
+            subs[name] = route
+            wh._save_subscriptions(subs)
 
-    base_url = wh._get_webhook_base_url()
-    summary = _webhook_route_summary(name, route, base_url)
-    # Surface the secret exactly once, on create.
-    summary["secret"] = secret
-    return summary
+            base_url = wh._get_webhook_base_url()
+            summary = _webhook_route_summary(name, route, base_url)
+            # Surface the secret exactly once, on create.
+            summary["secret"] = secret
+            return summary
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/webhooks/{name}")
-async def delete_webhook(name: str):
-    import hermes_cli.webhook as wh
+async def delete_webhook(name: str, profile: Optional[str] = None):
+    def _run():
+        import hermes_cli.webhook as wh
 
-    key = (name or "").strip().lower()
-    subs = wh._load_subscriptions()
-    if key not in subs:
-        raise HTTPException(status_code=404, detail=f"No subscription named '{key}'")
-    del subs[key]
-    wh._save_subscriptions(subs)
-    return {"ok": True}
+        with _config_profile_scope(profile):
+            key = (name or "").strip().lower()
+            subs = wh._load_subscriptions()
+            if key not in subs:
+                raise HTTPException(status_code=404, detail=f"No subscription named '{key}'")
+            del subs[key]
+            wh._save_subscriptions(subs)
+            return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/webhooks/{name}/enabled")
-async def set_webhook_enabled(name: str, body: WebhookEnabledToggle):
+async def set_webhook_enabled(
+    name: str, body: WebhookEnabledToggle, profile: Optional[str] = None
+):
     """Enable or disable a webhook route.
 
     Disabled routes stay in the subscriptions file (so they can be
@@ -12895,15 +13807,19 @@ async def set_webhook_enabled(name: str, body: WebhookEnabledToggle):
     gateway hot-reloads the subscriptions file, so this takes effect on the
     next event without a restart.
     """
-    import hermes_cli.webhook as wh
+    def _run():
+        import hermes_cli.webhook as wh
 
-    key = (name or "").strip().lower()
-    subs = wh._load_subscriptions()
-    if key not in subs:
-        raise HTTPException(status_code=404, detail=f"No subscription named '{key}'")
-    subs[key]["enabled"] = bool(body.enabled)
-    wh._save_subscriptions(subs)
-    return {"ok": True, "name": key, "enabled": bool(body.enabled)}
+        with _config_profile_scope(profile):
+            key = (name or "").strip().lower()
+            subs = wh._load_subscriptions()
+            if key not in subs:
+                raise HTTPException(status_code=404, detail=f"No subscription named '{key}'")
+            subs[key]["enabled"] = bool(body.enabled)
+            wh._save_subscriptions(subs)
+            return {"ok": True, "name": key, "enabled": bool(body.enabled)}
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -12925,6 +13841,7 @@ async def start_gateway(profile: Optional[str] = None):
     except Exception as exc:
         _log.exception("Failed to spawn gateway start")
         raise HTTPException(status_code=500, detail=f"Failed to start gateway: {exc}")
+    _invalidate_topology_cache()
     return {"ok": True, "pid": proc.pid, "name": "gateway-start"}
 
 
@@ -12937,6 +13854,7 @@ async def stop_gateway(profile: Optional[str] = None):
     except Exception as exc:
         _log.exception("Failed to spawn gateway stop")
         raise HTTPException(status_code=500, detail=f"Failed to stop gateway: {exc}")
+    _invalidate_topology_cache()
     return {"ok": True, "pid": proc.pid, "name": "gateway-stop"}
 
 
@@ -13045,6 +13963,7 @@ async def add_credential_pool_entry(body: CredentialPoolAdd):
     except Exception as exc:
         _log.exception("POST /api/credentials/pool failed")
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    _invalidate_model_options_cache_safe()
     return {"ok": True, "provider": provider, "count": len(pool.entries())}
 
 
@@ -13097,6 +14016,7 @@ async def remove_credential_pool_entry(provider: str, index: int):
                 suppress_credential_source(provider, removed.source)
             except Exception:
                 _log.exception("suppress_credential_source failed")
+    _invalidate_model_options_cache_safe()
     return {
         "ok": True,
         "provider": provider,
@@ -13116,70 +14036,75 @@ async def remove_credential_pool_entry(provider: str, index: int):
 
 
 @app.get("/api/memory")
-async def get_memory_status():
+async def get_memory_status(profile: Optional[str] = None):
     def _run():
-        cfg = load_config()
-        active = ""
-        mem = cfg.get("memory")
-        if isinstance(mem, dict):
-            active = _normalize_memory_provider_name(mem.get("provider"))
+        with _config_profile_scope(profile):
+            cfg = load_config()
+            active = ""
+            mem = cfg.get("memory")
+            if isinstance(mem, dict):
+                active = _normalize_memory_provider_name(mem.get("provider"))
 
-        # Built-in memory file sizes (so the UI can show what a reset would erase).
-        mem_dir = get_hermes_home() / "memories"
-        files = {}
-        for fname, key in (("MEMORY.md", "memory"), ("USER.md", "user")):
-            path = mem_dir / fname
-            files[key] = path.stat().st_size if path.exists() else 0
+            # Built-in memory file sizes (so the UI can show what a reset would erase).
+            mem_dir = get_hermes_home() / "memories"
+            files = {}
+            for fname, key in (("MEMORY.md", "memory"), ("USER.md", "user")):
+                path = mem_dir / fname
+                files[key] = path.stat().st_size if path.exists() else 0
 
-        return {
-            "active": active,
-            "providers": _discover_memory_provider_statuses(),
-            "builtin_files": files,
-        }
+            return {
+                "active": active,
+                "providers": _discover_memory_provider_statuses(),
+                "builtin_files": files,
+            }
 
     return await asyncio.to_thread(_run)
 
 
 @app.put("/api/memory/provider")
-async def set_memory_provider(body: MemoryProviderSelect):
+async def set_memory_provider(body: MemoryProviderSelect, profile: Optional[str] = None):
     provider = _normalize_memory_provider_name(body.provider)
 
     def _run():
-        _require_memory_provider_ready(provider)
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            _require_memory_provider_ready(provider)
 
-        cfg = load_config()
-        if not isinstance(cfg.get("memory"), dict):
-            cfg["memory"] = {}
-        cfg["memory"]["provider"] = provider
-        save_config(cfg)
+            cfg = load_config()
+            if not isinstance(cfg.get("memory"), dict):
+                cfg["memory"] = {}
+            cfg["memory"]["provider"] = provider
+            save_config(cfg)
+        _invalidate_plugins_hub_cache()
+        _invalidate_gateway_config_cache_safe()
         return {"ok": True, "active": provider}
 
     return await asyncio.to_thread(_run)
 
 
 @app.post("/api/memory/reset")
-async def reset_memory(body: MemoryReset):
+async def reset_memory(body: MemoryReset, profile: Optional[str] = None):
     target = (body.target or "all").strip().lower()
     if target not in {"all", "memory", "user"}:
         raise HTTPException(status_code=400, detail="target must be all, memory, or user")
 
     def _run():
-        mem_dir = get_hermes_home() / "memories"
-        deleted = []
-        targets = []
-        if target in {"all", "memory"}:
-            targets.append("MEMORY.md")
-        if target in {"all", "user"}:
-            targets.append("USER.md")
-        for fname in targets:
-            path = mem_dir / fname
-            if path.exists():
-                try:
-                    path.unlink()
-                    deleted.append(fname)
-                except OSError as exc:
-                    raise HTTPException(status_code=500, detail=f"Could not delete {fname}: {exc}")
-        return {"ok": True, "deleted": deleted}
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            mem_dir = get_hermes_home() / "memories"
+            deleted = []
+            targets = []
+            if target in {"all", "memory"}:
+                targets.append("MEMORY.md")
+            if target in {"all", "user"}:
+                targets.append("USER.md")
+            for fname in targets:
+                path = mem_dir / fname
+                if path.exists():
+                    try:
+                        path.unlink()
+                        deleted.append(fname)
+                    except OSError as exc:
+                        raise HTTPException(status_code=500, detail=f"Could not delete {fname}: {exc}")
+            return {"ok": True, "deleted": deleted}
 
     return await asyncio.to_thread(_run)
 
@@ -13197,10 +14122,29 @@ async def reset_memory(body: MemoryReset):
 # ---------------------------------------------------------------------------
 
 
+def _spawn_profile_hermes_action(
+    subcommand: List[str],
+    name: str,
+    profile: Optional[str] = None,
+) -> subprocess.Popen:
+    """Spawn a detached ``hermes`` action scoped to *profile* when supplied."""
+    with _config_profile_scope(profile) as scoped_dir:
+        args = _profile_cli_args(profile) + list(subcommand)
+        if scoped_dir is not None:
+            return _spawn_hermes_action(
+                args,
+                name,
+                env_overrides={"HERMES_HOME": str(scoped_dir)},
+            )
+        return _spawn_hermes_action(args, name)
+
+
 @app.post("/api/ops/doctor")
-async def run_doctor():
+async def run_doctor(profile: Optional[str] = None):
     try:
-        proc = _spawn_hermes_action(["doctor"], "doctor")
+        proc = _spawn_profile_hermes_action(["doctor"], "doctor", profile)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("Failed to spawn doctor")
         raise HTTPException(status_code=500, detail=f"Failed to run doctor: {exc}")
@@ -13208,9 +14152,11 @@ async def run_doctor():
 
 
 @app.post("/api/ops/security-audit")
-async def run_security_audit():
+async def run_security_audit(profile: Optional[str] = None):
     try:
-        proc = _spawn_hermes_action(["security", "audit"], "security-audit")
+        proc = _spawn_profile_hermes_action(["security", "audit"], "security-audit", profile)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("Failed to spawn security audit")
         raise HTTPException(status_code=500, detail=f"Failed to run security audit: {exc}")
@@ -13227,27 +14173,31 @@ def _new_dashboard_backup_path() -> Path:
 
 
 @app.post("/api/ops/backup")
-async def run_backup(body: BackupRequest):
+async def run_backup(body: BackupRequest, profile: Optional[str] = None):
+    target_profile = getattr(body, "profile", None) or profile
     args = ["backup"]
     archive: Optional[Path] = None
     output = (body.output or "").strip()
-    if output:
-        args.extend(["-o", output])
-    else:
-        archive = _new_dashboard_backup_path()
+    with _config_profile_scope(target_profile):
+        if output:
+            args.extend(["-o", output])
+        else:
+            archive = _new_dashboard_backup_path()
+            try:
+                archive.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Could not create backup directory: {exc}",
+                )
+            args.extend(["-o", str(archive)])
         try:
-            archive.parent.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise HTTPException(
-                status_code=500,
-                detail=f"Could not create backup directory: {exc}",
-            )
-        args.extend(["-o", str(archive)])
-    try:
-        proc = _spawn_hermes_action(args, "backup")
-    except Exception as exc:
-        _log.exception("Failed to spawn backup")
-        raise HTTPException(status_code=500, detail=f"Failed to run backup: {exc}")
+            proc = _spawn_profile_hermes_action(args, "backup", target_profile)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _log.exception("Failed to spawn backup")
+            raise HTTPException(status_code=500, detail=f"Failed to run backup: {exc}")
     response = {"ok": True, "pid": proc.pid, "name": "backup"}
     if archive is not None:
         response["archive"] = str(archive)
@@ -13255,14 +14205,15 @@ async def run_backup(body: BackupRequest):
 
 
 @app.get("/api/ops/backup/download")
-async def download_dashboard_backup(archive: str):
-    try:
-        backup_dir = _dashboard_backup_dir().expanduser().resolve(strict=False)
-        target = Path(archive).expanduser().resolve(strict=True)
-    except FileNotFoundError:
-        raise HTTPException(status_code=404, detail="Backup not found")
-    except (OSError, RuntimeError):
-        raise HTTPException(status_code=400, detail="Invalid backup path")
+async def download_dashboard_backup(archive: str, profile: Optional[str] = None):
+    with _config_profile_scope(profile):
+        try:
+            backup_dir = _dashboard_backup_dir().expanduser().resolve(strict=False)
+            target = Path(archive).expanduser().resolve(strict=True)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Backup not found")
+        except (OSError, RuntimeError):
+            raise HTTPException(status_code=400, detail="Invalid backup path")
 
     if not _path_is_under(backup_dir, target):
         raise HTTPException(status_code=403, detail="Backup is outside the dashboard backup directory")
@@ -13278,7 +14229,8 @@ async def download_dashboard_backup(archive: str):
 
 
 @app.post("/api/ops/import")
-async def run_import(body: ImportRequest):
+async def run_import(body: ImportRequest, profile: Optional[str] = None):
+    target_profile = getattr(body, "profile", None) or profile
     archive = (body.archive or "").strip()
     if not archive:
         raise HTTPException(status_code=400, detail="archive path is required")
@@ -13288,7 +14240,10 @@ async def run_import(body: ImportRequest):
     if body.force:
         args.append("--force")
     try:
-        proc = _spawn_hermes_action(args, "import")
+        _invalidate_ro_session_db_cache(wait_timeout=2.0)
+        proc = _spawn_profile_hermes_action(args, "import", target_profile)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("Failed to spawn import")
         raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
@@ -13309,8 +14264,10 @@ def _safe_backup_upload_name(filename: str | None) -> str:
 async def run_import_upload(
     file: UploadFile = File(...),
     force: bool = Form(False),
+    profile: Optional[str] = None,
 ):
-    staging_dir = _dashboard_backup_dir()
+    with _config_profile_scope(profile):
+        staging_dir = _dashboard_backup_dir()
     try:
         staging_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
@@ -13370,7 +14327,10 @@ async def run_import_upload(
     if force:
         args.append("--force")
     try:
-        proc = _spawn_hermes_action(args, "import")
+        _invalidate_ro_session_db_cache(wait_timeout=2.0)
+        proc = _spawn_profile_hermes_action(args, "import", profile)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("Failed to spawn import")
         raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
@@ -13391,44 +14351,47 @@ async def list_hooks():
     currently executable, plus the set of valid hook events so the create
     form can offer them.
     """
-    from hermes_cli.config import load_config as _load_config
-    from agent import shell_hooks
+    def _run():
+        from hermes_cli.config import load_config as _load_config
+        from agent import shell_hooks
 
-    try:
-        from hermes_cli.plugins import VALID_HOOKS
-        valid_events = sorted(VALID_HOOKS)
-    except Exception:
-        valid_events = []
-
-    specs = []
-    try:
-        specs = shell_hooks.iter_configured_hooks(_load_config())
-    except Exception:
-        _log.exception("iter_configured_hooks failed")
-
-    out = []
-    for spec in specs:
-        entry = None
         try:
-            entry = shell_hooks.allowlist_entry_for(spec.event, spec.command)
+            from hermes_cli.plugins import VALID_HOOKS
+            valid_events = sorted(VALID_HOOKS)
         except Exception:
-            pass
-        executable = False
-        try:
-            executable = shell_hooks.script_is_executable(spec.command)
-        except Exception:
-            pass
-        out.append({
-            "event": spec.event,
-            "matcher": spec.matcher,
-            "command": spec.command,
-            "timeout": spec.timeout,
-            "allowed": entry is not None,
-            "approved_at": (entry or {}).get("approved_at"),
-            "executable": executable,
-        })
+            valid_events = []
 
-    return {"hooks": out, "valid_events": valid_events}
+        specs = []
+        try:
+            specs = shell_hooks.iter_configured_hooks(_load_config())
+        except Exception:
+            _log.exception("iter_configured_hooks failed")
+
+        out = []
+        for spec in specs:
+            entry = None
+            try:
+                entry = shell_hooks.allowlist_entry_for(spec.event, spec.command)
+            except Exception:
+                pass
+            executable = False
+            try:
+                executable = shell_hooks.script_is_executable(spec.command)
+            except Exception:
+                pass
+            out.append({
+                "event": spec.event,
+                "matcher": spec.matcher,
+                "command": spec.command,
+                "timeout": spec.timeout,
+                "allowed": entry is not None,
+                "approved_at": (entry or {}).get("approved_at"),
+                "executable": executable,
+            })
+
+        return {"hooks": out, "valid_events": valid_events}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/ops/hooks")
@@ -14174,8 +15137,27 @@ def _terminal_cfg_value(terminal_cfg: dict, key: str, env_var: str) -> str:
         return ""
 
 
+_TERMINAL_WHICH_CACHE_TTL_SECONDS = 60.0
+_terminal_which_cache_lock = threading.Lock()
+_terminal_which_cache: Dict[tuple[Any, ...], tuple[float, Optional[str]]] = {}
+
+
+def _cached_terminal_which(binary: str) -> Optional[str]:
+    which_fn = shutil.which
+    key = (binary, which_fn, os.environ.get("PATH", ""))
+    now = time.monotonic()
+    with _terminal_which_cache_lock:
+        entry = _terminal_which_cache.get(key)
+        if entry is not None and now - entry[0] < _TERMINAL_WHICH_CACHE_TTL_SECONDS:
+            return entry[1]
+    resolved = which_fn(binary)
+    with _terminal_which_cache_lock:
+        _terminal_which_cache[key] = (time.monotonic(), resolved)
+    return resolved
+
+
 def _probe_docker_backend() -> tuple:
-    if not shutil.which("docker"):
+    if not _cached_terminal_which("docker"):
         return (
             "needs_setup",
             "Docker CLI not found — install Docker Desktop or docker-ce.",
@@ -14207,7 +15189,7 @@ def _probe_docker_backend() -> tuple:
 
 
 def _probe_singularity_backend() -> tuple:
-    if shutil.which("singularity") or shutil.which("apptainer"):
+    if _cached_terminal_which("singularity") or _cached_terminal_which("apptainer"):
         return ("ready", "")
     return (
         "needs_setup",
@@ -14336,6 +15318,10 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
                 # Full-document replacement: the editor owns the whole file; do not
                 # merge omitted sections back from disk (#62723).
                 save_config(parsed, merge_existing=False)
+            _invalidate_gateway_config_cache_safe()
+            _invalidate_model_options_cache_safe()
+            _invalidate_plugins_hub_cache()
+            _invalidate_topology_cache()
             return {"ok": True}
         except yaml.YAMLError as e:
             raise HTTPException(status_code=400, detail=f"Invalid YAML: {e}")
@@ -14344,117 +15330,798 @@ async def update_config_raw(body: RawConfigUpdate, profile: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
-# Token / cost analytics endpoint
+# Token / cost analytics endpoint + fast /api/artifacts bulk extractor
 # ---------------------------------------------------------------------------
 
+_ANALYTICS_CACHE_TTL_SECONDS = 30.0
+_ANALYTICS_CACHE_MAX_ENTRIES = 32
+_analytics_cache_lock = threading.Lock()
+_analytics_cache: Dict[tuple[Any, ...], tuple[float, Dict[str, Any]]] = {}
 
-def _aux_usage_rows(db, cutoff: float) -> List[Dict[str, Any]]:
-    """Per-(model, task) auxiliary usage within the window (issue #23270).
 
-    Reads the task-dimension rows (task != '') that record_auxiliary_usage
-    writes into session_model_usage. Returns [] when the table predates the
-    task column (older DB opened read-only by newer code).
-    """
-    try:
-        cur = db._conn.execute("""
-            SELECT u.model,
-                   u.task,
-                   u.billing_provider,
-                   SUM(u.input_tokens) as input_tokens,
-                   SUM(u.output_tokens) as output_tokens,
-                   SUM(u.cache_read_tokens) as cache_read_tokens,
-                   SUM(u.reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(u.estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(DISTINCT u.session_id) as sessions,
-                   SUM(COALESCE(u.api_call_count, 0)) as api_calls,
-                   MAX(u.last_seen) as last_used_at
-            FROM session_model_usage u
-            JOIN sessions s ON s.id = u.session_id
-            WHERE s.started_at > ? AND u.task != ''
-            GROUP BY u.model, u.task, u.billing_provider
-            ORDER BY SUM(u.input_tokens) + SUM(u.output_tokens) DESC
-        """, (cutoff,))
-        return [dict(r) for r in cur.fetchall()]
-    except Exception:
-        # Table predates the task column (older DB opened by newer code) —
-        # aux breakdown is simply unavailable.
+def _invalidate_analytics_cache() -> None:
+    """Clear the in-memory usage/models analytics cache."""
+    with _analytics_cache_lock:
+        _analytics_cache.clear()
+
+
+def _db_version_fingerprint(db) -> tuple[Any, ...]:
+    """Return a fast change-detection key using ``PRAGMA data_version`` + file stats."""
+    raw_path = getattr(db, "db_path", None)
+    path_str = ""
+    file_sig: tuple[Any, ...] = (0, 0, 0)
+    wal_sig: tuple[Any, ...] = (0, 0)
+    if raw_path is not None:
+        p = Path(raw_path)
+        try:
+            path_str = os.path.normcase(str(p.resolve()))
+        except OSError:
+            path_str = os.path.normcase(str(p))
+        try:
+            st = p.stat()
+            file_sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            pass
+        try:
+            wst = Path(f"{p}-wal").stat()
+            wal_sig = (wst.st_mtime_ns, wst.st_size)
+        except OSError:
+            pass
+    data_version = 0
+    conn = getattr(db, "_conn", None)
+    lock = getattr(db, "_lock", None)
+    if conn is not None:
+        try:
+            if lock is not None:
+                with lock:
+                    row = conn.execute("PRAGMA data_version").fetchone()
+            else:
+                row = conn.execute("PRAGMA data_version").fetchone()
+            if row is not None:
+                data_version = int(row[0])
+        except Exception:
+            data_version = 0
+    return (path_str, data_version, file_sig, wal_sig)
+
+
+def _db_execute_fetchall(db, sql: str, params: tuple = ()) -> list:
+    conn = getattr(db, "_conn", None)
+    if conn is None:
         return []
+    lock = getattr(db, "_lock", None)
+    if lock is not None:
+        with lock:
+            return conn.execute(sql, params).fetchall()
+    return conn.execute(sql, params).fetchall()
 
 
-def _merge_aux_into_by_model(
-    by_model: List[Dict[str, Any]], aux_rows: List[Dict[str, Any]]
-) -> List[Dict[str, Any]]:
-    """Fold aux usage rows into the sessions-derived per-model list.
+def _db_table_columns(db, table_name: str) -> set[str]:
+    try:
+        rows = _db_execute_fetchall(db, f'PRAGMA table_info("{table_name}")')
+        return {str(r[1]) for r in rows}
+    except Exception:
+        return set()
 
-    Aux usage lives only in session_model_usage (never in the sessions
-    counters), so adding it here cannot double-count. Models that ONLY
-    appear via aux calls (e.g. a dedicated vision model) get their own
-    entry — previously they were entirely invisible.
+
+def _allocate_int_proportional(
+    total: int, weights: List[Tuple[str, int]]
+) -> Dict[str, int]:
+    """Allocate an integer total across ``(day, weight)`` via largest-remainder."""
+    if total <= 0 or not weights:
+        return {}
+    weight_sum = sum(w for _, w in weights)
+    if weight_sum <= 0:
+        return {weights[-1][0]: total}
+    floors: List[Tuple[str, int, float]] = []
+    assigned = 0
+    for day, w in weights:
+        exact = (total * w) / weight_sum
+        base = int(exact)
+        floors.append((day, base, exact - base))
+        assigned += base
+    remainder = total - assigned
+    if remainder > 0:
+        order = sorted(
+            range(len(floors)),
+            key=lambda idx: (floors[idx][2], floors[idx][0]),
+            reverse=True,
+        )
+        for idx in order[:remainder]:
+            d, b, frac = floors[idx]
+            floors[idx] = (d, b + 1, frac)
+    return {d: b for d, b, _ in floors}
+
+
+def _safe_local_day(ts: Any) -> Optional[str]:
+    if ts is None:
+        return None
+    try:
+        return datetime.fromtimestamp(float(ts)).strftime("%Y-%m-%d")
+    except (OSError, OverflowError, TypeError, ValueError):
+        return None
+
+
+def _day_to_ts(day: str) -> float:
+    try:
+        return datetime.strptime(day, "%Y-%m-%d").timestamp()
+    except (ValueError, OSError, OverflowError):
+        return 0.0
+
+
+def _day_end_ts(day: str) -> float:
+    try:
+        return (datetime.strptime(day, "%Y-%m-%d") + timedelta(days=1)).timestamp()
+    except (ValueError, OSError, OverflowError):
+        return 0.0
+
+
+def _analytics_window_start_day(days: int) -> str:
+    safe_days = max(1, int(days))
+    start_dt = (datetime.now() - timedelta(days=safe_days - 1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return start_dt.strftime("%Y-%m-%d")
+
+
+def _load_windowed_usage_rows(db, days: int) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """Return canonical per-(day, session, model, provider, task) usage rows in ``days``.
+
+    Combines:
+      1. Exact v26 rows from ``session_daily_usage`` (``WHERE day >= start_day``).
+      2. Pre-v26 / residual usage from ``session_model_usage`` (both main
+         ``task == ''`` and aux ``task != ''``) plus legacy ``sessions`` rows
+         that have no ``session_model_usage`` ``task=''`` entries, after
+         subtracting all-time ``session_daily_usage`` sums per key (clamped
+         at ``>= 0``) so there is ZERO double-counting.
+      3. Single-day residuals (``d1 == d2``) land 100% on ``d1``. Multi-day
+         residuals (``d1 < d2``) are proportionally allocated across active
+         assistant message days via a single batched query using
+         ``COUNT(DISTINCT CAST(timestamp AS INTEGER))`` so compacted copies
+         don't over-weight compaction day.
+
+    Also returns ``session_tool_calls`` (``{session_id: tool_call_count}``) for
+    ``/api/analytics/models``.
     """
-    if not aux_rows:
-        return by_model
-    merged: Dict[str, Dict[str, Any]] = {}
-    for row in by_model:
-        merged[row.get("model") or "unknown"] = row
-    for aux in aux_rows:
-        model = aux.get("model") or "unknown"
-        target = merged.get(model)
-        if target is None:
-            target = {
-                "model": model,
-                "input_tokens": 0,
-                "output_tokens": 0,
-                "estimated_cost": 0,
-                "sessions": 0,
-                "api_calls": 0,
+    import sqlite3
+
+    start_day = _analytics_window_start_day(days)
+
+    windowed_rows: List[Dict[str, Any]] = []
+    # Maps key -> accumulated totals across ALL days already recorded in session_daily_usage
+    daily_totals_by_key: Dict[tuple[str, str, str, str, str, str], Dict[str, Any]] = {}
+    daily_days_by_key: Dict[tuple[str, str, str, str, str, str], set[str]] = {}
+    # Session metadata for timestamps & tool_call_count
+    session_meta: Dict[str, Tuple[Optional[float], Optional[float], int]] = {}
+
+    sess_cols = _db_table_columns(db, "sessions")
+    if not sess_cols:
+        return [], {}
+
+    last_ts_expr_parts = []
+    if "last_activity_at" in sess_cols:
+        last_ts_expr_parts.append("last_activity_at")
+    if "ended_at" in sess_cols:
+        last_ts_expr_parts.append("ended_at")
+    last_ts_expr_parts.append("started_at")
+    last_ts_expr = (
+        f"COALESCE({', '.join(last_ts_expr_parts)})"
+        if len(last_ts_expr_parts) > 1
+        else "started_at"
+    )
+    tool_calls_expr = "COALESCE(tool_call_count, 0)" if "tool_call_count" in sess_cols else "0"
+
+    for srow in _db_execute_fetchall(
+        db,
+        f"SELECT id, started_at, {last_ts_expr} AS last_ts, {tool_calls_expr} AS tc FROM sessions",
+    ):
+        sid = str(srow[0])
+        session_meta[sid] = (
+            float(srow[1]) if srow[1] is not None else None,
+            float(srow[2]) if srow[2] is not None else None,
+            int(srow[3] or 0),
+        )
+
+    # 1. Exact v26 rows from session_daily_usage (gracefully skipped on pre-v26 DBs)
+    daily_sessions_with_main: set[str] = set()
+    try:
+        exact_rows = _db_execute_fetchall(
+            db,
+            """
+            SELECT day,
+                   session_id,
+                   COALESCE(model, '') AS model,
+                   COALESCE(billing_provider, '') AS billing_provider,
+                   COALESCE(billing_base_url, '') AS billing_base_url,
+                   COALESCE(billing_mode, '') AS billing_mode,
+                   COALESCE(task, '') AS task,
+                   COALESCE(api_call_count, 0) AS api_call_count,
+                   COALESCE(input_tokens, 0) AS input_tokens,
+                   COALESCE(output_tokens, 0) AS output_tokens,
+                   COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+                   COALESCE(cache_write_tokens, 0) AS cache_write_tokens,
+                   COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                   COALESCE(estimated_cost_usd, 0.0) AS estimated_cost_usd,
+                   COALESCE(actual_cost_usd, 0.0) AS actual_cost_usd
+            FROM session_daily_usage
+            WHERE day >= ?
+            """,
+            (start_day,),
+        )
+        all_daily_rows = _db_execute_fetchall(
+            db,
+            """
+            SELECT session_id,
+                   COALESCE(model, '') AS model,
+                   COALESCE(billing_provider, '') AS billing_provider,
+                   COALESCE(billing_base_url, '') AS billing_base_url,
+                   COALESCE(billing_mode, '') AS billing_mode,
+                   COALESCE(task, '') AS task,
+                   day,
+                   COALESCE(api_call_count, 0) AS api_call_count,
+                   COALESCE(input_tokens, 0) AS input_tokens,
+                   COALESCE(output_tokens, 0) AS output_tokens,
+                   COALESCE(cache_read_tokens, 0) AS cache_read_tokens,
+                   COALESCE(cache_write_tokens, 0) AS cache_write_tokens,
+                   COALESCE(reasoning_tokens, 0) AS reasoning_tokens,
+                   COALESCE(estimated_cost_usd, 0.0) AS estimated_cost_usd,
+                   COALESCE(actual_cost_usd, 0.0) AS actual_cost_usd
+            FROM session_daily_usage
+            """,
+        )
+        for r in all_daily_rows:
+            sid = str(r[0])
+            task = str(r[5] or "")
+            if task == "":
+                daily_sessions_with_main.add(sid)
+            key = (
+                sid,
+                str(r[1] or ""),
+                str(r[2] or ""),
+                str(r[3] or ""),
+                str(r[4] or ""),
+                task,
+            )
+            day_str = str(r[6] or "")
+            if day_str:
+                daily_days_by_key.setdefault(key, set()).add(day_str)
+            acc = daily_totals_by_key.get(key)
+            if acc is None:
+                acc = {
+                    "api_call_count": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "reasoning_tokens": 0,
+                    "estimated_cost_usd": 0.0,
+                    "actual_cost_usd": 0.0,
+                }
+                daily_totals_by_key[key] = acc
+            acc["api_call_count"] += max(0, int(r[7] or 0))
+            acc["input_tokens"] += max(0, int(r[8] or 0))
+            acc["output_tokens"] += max(0, int(r[9] or 0))
+            acc["cache_read_tokens"] += max(0, int(r[10] or 0))
+            acc["cache_write_tokens"] += max(0, int(r[11] or 0))
+            acc["reasoning_tokens"] += max(0, int(r[12] or 0))
+            acc["estimated_cost_usd"] += max(0.0, float(r[13] or 0.0))
+            acc["actual_cost_usd"] += max(0.0, float(r[14] or 0.0))
+
+        for r in exact_rows:
+            day_str = str(r[0] or "")
+            sid = str(r[1])
+            d_api_calls = max(0, int(r[7] or 0))
+            d_inp = max(0, int(r[8] or 0))
+            d_out = max(0, int(r[9] or 0))
+            d_cr = max(0, int(r[10] or 0))
+            d_cw = max(0, int(r[11] or 0))
+            d_reas = max(0, int(r[12] or 0))
+            d_est = max(0.0, float(r[13] or 0.0))
+            d_act = max(0.0, float(r[14] or 0.0))
+            if not (d_api_calls or d_inp or d_out or d_cr or d_cw or d_reas or d_est or d_act):
+                continue
+            s_meta = session_meta.get(sid)
+            last_used_at = _day_to_ts(day_str)
+            if s_meta is not None and s_meta[1] is not None:
+                s_day = _safe_local_day(s_meta[1])
+                if s_day == day_str:
+                    last_used_at = s_meta[1]
+            windowed_rows.append(
+                {
+                    "day": day_str,
+                    "session_id": sid,
+                    "model": str(r[2] or ""),
+                    "billing_provider": str(r[3] or ""),
+                    "billing_base_url": str(r[4] or ""),
+                    "billing_mode": str(r[5] or ""),
+                    "task": str(r[6] or ""),
+                    "api_call_count": d_api_calls,
+                    "input_tokens": d_inp,
+                    "output_tokens": d_out,
+                    "cache_read_tokens": d_cr,
+                    "cache_write_tokens": d_cw,
+                    "reasoning_tokens": d_reas,
+                    "estimated_cost_usd": d_est,
+                    "actual_cost_usd": d_act,
+                    "last_used_at": last_used_at,
+                }
+            )
+    except sqlite3.OperationalError:
+        # Older read-only DB without session_daily_usage — fall through to
+        # session_model_usage + legacy sessions residual attribution.
+        pass
+
+    # 2. Historical residual from session_model_usage + legacy sessions
+    raw_cumulative: List[Dict[str, Any]] = []
+    smu_sessions_with_main: set[str] = set()
+    smu_cols = _db_table_columns(db, "session_model_usage")
+    if smu_cols:
+        smu_sel = [
+            "session_id",
+            "COALESCE(model, '') AS model",
+            "COALESCE(billing_provider, '') AS billing_provider"
+            if "billing_provider" in smu_cols
+            else "'' AS billing_provider",
+            "COALESCE(billing_base_url, '') AS billing_base_url"
+            if "billing_base_url" in smu_cols
+            else "'' AS billing_base_url",
+            "COALESCE(billing_mode, '') AS billing_mode"
+            if "billing_mode" in smu_cols
+            else "'' AS billing_mode",
+            "COALESCE(task, '') AS task" if "task" in smu_cols else "'' AS task",
+            "COALESCE(api_call_count, 0) AS api_call_count"
+            if "api_call_count" in smu_cols
+            else "0 AS api_call_count",
+            "COALESCE(input_tokens, 0) AS input_tokens"
+            if "input_tokens" in smu_cols
+            else "0 AS input_tokens",
+            "COALESCE(output_tokens, 0) AS output_tokens"
+            if "output_tokens" in smu_cols
+            else "0 AS output_tokens",
+            "COALESCE(cache_read_tokens, 0) AS cache_read_tokens"
+            if "cache_read_tokens" in smu_cols
+            else "0 AS cache_read_tokens",
+            "COALESCE(cache_write_tokens, 0) AS cache_write_tokens"
+            if "cache_write_tokens" in smu_cols
+            else "0 AS cache_write_tokens",
+            "COALESCE(reasoning_tokens, 0) AS reasoning_tokens"
+            if "reasoning_tokens" in smu_cols
+            else "0 AS reasoning_tokens",
+            "COALESCE(estimated_cost_usd, 0.0) AS estimated_cost_usd"
+            if "estimated_cost_usd" in smu_cols
+            else "0.0 AS estimated_cost_usd",
+            "COALESCE(actual_cost_usd, 0.0) AS actual_cost_usd"
+            if "actual_cost_usd" in smu_cols
+            else "0.0 AS actual_cost_usd",
+            "first_seen" if "first_seen" in smu_cols else "NULL AS first_seen",
+            "last_seen" if "last_seen" in smu_cols else "NULL AS last_seen",
+        ]
+        try:
+            smu_rows = _db_execute_fetchall(
+                db, f"SELECT {', '.join(smu_sel)} FROM session_model_usage"
+            )
+            for r in smu_rows:
+                sid = str(r[0])
+                task = str(r[5] or "")
+                if task == "":
+                    smu_sessions_with_main.add(sid)
+                s_start, s_last, _ = session_meta.get(sid, (None, None, 0))
+                raw_cumulative.append(
+                    {
+                        "session_id": sid,
+                        "model": str(r[1] or ""),
+                        "billing_provider": str(r[2] or ""),
+                        "billing_base_url": str(r[3] or ""),
+                        "billing_mode": str(r[4] or ""),
+                        "task": task,
+                        "api_call_count": int(r[6] or 0),
+                        "input_tokens": int(r[7] or 0),
+                        "output_tokens": int(r[8] or 0),
+                        "cache_read_tokens": int(r[9] or 0),
+                        "cache_write_tokens": int(r[10] or 0),
+                        "reasoning_tokens": int(r[11] or 0),
+                        "estimated_cost_usd": float(r[12] or 0.0),
+                        "actual_cost_usd": float(r[13] or 0.0),
+                        "first_seen": float(r[14]) if r[14] is not None else s_start,
+                        "last_seen": float(r[15]) if r[15] is not None else s_last,
+                    }
+                )
+        except sqlite3.OperationalError:
+            pass
+
+    # Legacy sessions rows that have no session_model_usage task='' entry
+    sess_sel = [
+        "id",
+        "COALESCE(model, '') AS model" if "model" in sess_cols else "'' AS model",
+        "COALESCE(billing_provider, '') AS billing_provider"
+        if "billing_provider" in sess_cols
+        else "'' AS billing_provider",
+        "COALESCE(billing_base_url, '') AS billing_base_url"
+        if "billing_base_url" in sess_cols
+        else "'' AS billing_base_url",
+        "COALESCE(billing_mode, '') AS billing_mode"
+        if "billing_mode" in sess_cols
+        else "'' AS billing_mode",
+        "COALESCE(api_call_count, 0) AS api_call_count"
+        if "api_call_count" in sess_cols
+        else "0 AS api_call_count",
+        "COALESCE(input_tokens, 0) AS input_tokens"
+        if "input_tokens" in sess_cols
+        else "0 AS input_tokens",
+        "COALESCE(output_tokens, 0) AS output_tokens"
+        if "output_tokens" in sess_cols
+        else "0 AS output_tokens",
+        "COALESCE(cache_read_tokens, 0) AS cache_read_tokens"
+        if "cache_read_tokens" in sess_cols
+        else "0 AS cache_read_tokens",
+        "COALESCE(cache_write_tokens, 0) AS cache_write_tokens"
+        if "cache_write_tokens" in sess_cols
+        else "0 AS cache_write_tokens",
+        "COALESCE(reasoning_tokens, 0) AS reasoning_tokens"
+        if "reasoning_tokens" in sess_cols
+        else "0 AS reasoning_tokens",
+        "COALESCE(estimated_cost_usd, 0.0) AS estimated_cost_usd"
+        if "estimated_cost_usd" in sess_cols
+        else "0.0 AS estimated_cost_usd",
+        "COALESCE(actual_cost_usd, 0.0) AS actual_cost_usd"
+        if "actual_cost_usd" in sess_cols
+        else "0.0 AS actual_cost_usd",
+        "started_at",
+        f"{last_ts_expr} AS last_ts",
+    ]
+    for r in _db_execute_fetchall(db, f"SELECT {', '.join(sess_sel)} FROM sessions"):
+        sid = str(r[0])
+        if sid in smu_sessions_with_main:
+            continue
+        raw_cumulative.append(
+            {
+                "session_id": sid,
+                "model": str(r[1] or ""),
+                "billing_provider": str(r[2] or ""),
+                "billing_base_url": str(r[3] or ""),
+                "billing_mode": str(r[4] or ""),
+                "task": "",
+                "api_call_count": int(r[5] or 0),
+                "input_tokens": int(r[6] or 0),
+                "output_tokens": int(r[7] or 0),
+                "cache_read_tokens": int(r[8] or 0),
+                "cache_write_tokens": int(r[9] or 0),
+                "reasoning_tokens": int(r[10] or 0),
+                "estimated_cost_usd": float(r[11] or 0.0),
+                "actual_cost_usd": float(r[12] or 0.0),
+                "first_seen": float(r[13]) if r[13] is not None else None,
+                "last_seen": float(r[14]) if r[14] is not None else None,
             }
-            merged[model] = target
-        target["input_tokens"] = (target.get("input_tokens") or 0) + (aux.get("input_tokens") or 0)
-        target["output_tokens"] = (target.get("output_tokens") or 0) + (aux.get("output_tokens") or 0)
-        target["estimated_cost"] = (target.get("estimated_cost") or 0) + (aux.get("estimated_cost") or 0)
-        target["api_calls"] = (target.get("api_calls") or 0) + (aux.get("api_calls") or 0)
-        tasks = target.setdefault("aux_tasks", [])
-        tasks.append({
-            "task": aux.get("task") or "",
-            "input_tokens": aux.get("input_tokens") or 0,
-            "output_tokens": aux.get("output_tokens") or 0,
-            "estimated_cost": aux.get("estimated_cost") or 0,
-            "api_calls": aux.get("api_calls") or 0,
-        })
-    result = list(merged.values())
-    result.sort(
-        key=lambda r: (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
-        reverse=True,
-    )
-    return result
+        )
+
+    # Subtract already-recorded session_daily_usage totals (clamped >= 0) and
+    # split single-day vs multi-day residuals.
+    multiday_rows: List[Dict[str, Any]] = []
+    min_md_day: Optional[str] = None
+    max_md_day: Optional[str] = None
+    min_md_ts: Optional[float] = None
+    max_md_ts: Optional[float] = None
+    md_sids: set[str] = set()
+
+    for row in raw_cumulative:
+        key = (
+            row["session_id"],
+            row["model"],
+            row["billing_provider"],
+            row["billing_base_url"],
+            row["billing_mode"],
+            row["task"],
+        )
+        deduct = daily_totals_by_key.get(key)
+        if deduct is not None:
+            api_calls = max(0, max(0, row["api_call_count"]) - max(0, deduct["api_call_count"]))
+            inp = max(0, max(0, row["input_tokens"]) - max(0, deduct["input_tokens"]))
+            out = max(0, max(0, row["output_tokens"]) - max(0, deduct["output_tokens"]))
+            cr = max(0, max(0, row["cache_read_tokens"]) - max(0, deduct["cache_read_tokens"]))
+            cw = max(0, max(0, row["cache_write_tokens"]) - max(0, deduct["cache_write_tokens"]))
+            reas = max(0, max(0, row["reasoning_tokens"]) - max(0, deduct["reasoning_tokens"]))
+            est = max(0.0, max(0.0, row["estimated_cost_usd"]) - max(0.0, deduct["estimated_cost_usd"]))
+            act = max(0.0, max(0.0, row["actual_cost_usd"]) - max(0.0, deduct["actual_cost_usd"]))
+        else:
+            api_calls = max(0, row["api_call_count"])
+            inp = max(0, row["input_tokens"])
+            out = max(0, row["output_tokens"])
+            cr = max(0, row["cache_read_tokens"])
+            cw = max(0, row["cache_write_tokens"])
+            reas = max(0, row["reasoning_tokens"])
+            est = max(0.0, row["estimated_cost_usd"])
+            act = max(0.0, row["actual_cost_usd"])
+
+        if not (api_calls > 0 or inp > 0 or out > 0 or cr > 0 or cw > 0):
+            continue
+
+        first_ts = row["first_seen"]
+        last_ts = row["last_seen"]
+        if first_ts is None and last_ts is None:
+            continue
+        if first_ts is None:
+            first_ts = last_ts
+        if last_ts is None:
+            last_ts = first_ts
+        if last_ts < first_ts:
+            last_ts = first_ts
+
+        d1 = _safe_local_day(first_ts)
+        d2 = _safe_local_day(last_ts)
+        if not d1 or not d2:
+            continue
+        if d2 < start_day:
+            continue
+
+        if d1 == d2:
+            windowed_rows.append(
+                {
+                    "day": d1,
+                    "session_id": row["session_id"],
+                    "model": row["model"],
+                    "billing_provider": row["billing_provider"],
+                    "billing_base_url": row["billing_base_url"],
+                    "billing_mode": row["billing_mode"],
+                    "task": row["task"],
+                    "api_call_count": api_calls,
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_tokens": cr,
+                    "cache_write_tokens": cw,
+                    "reasoning_tokens": reas,
+                    "estimated_cost_usd": est,
+                    "actual_cost_usd": act,
+                    "last_used_at": float(last_ts),
+                }
+            )
+        else:
+            multiday_rows.append(
+                {
+                    "key": key,
+                    "session_id": row["session_id"],
+                    "model": row["model"],
+                    "billing_provider": row["billing_provider"],
+                    "billing_base_url": row["billing_base_url"],
+                    "billing_mode": row["billing_mode"],
+                    "task": row["task"],
+                    "api_call_count": api_calls,
+                    "input_tokens": inp,
+                    "output_tokens": out,
+                    "cache_read_tokens": cr,
+                    "cache_write_tokens": cw,
+                    "reasoning_tokens": reas,
+                    "estimated_cost_usd": est,
+                    "actual_cost_usd": act,
+                    "d1": d1,
+                    "d2": d2,
+                    "last_used_at": float(last_ts),
+                }
+            )
+            md_sids.add(row["session_id"])
+            if min_md_day is None or d1 < min_md_day:
+                min_md_day = d1
+            if max_md_day is None or d2 > max_md_day:
+                max_md_day = d2
+            if min_md_ts is None or first_ts < min_md_ts:
+                min_md_ts = first_ts
+            if max_md_ts is None or last_ts > max_md_ts:
+                max_md_ts = last_ts
+
+    # 3. Batch-query assistant message day weights ONLY for multi-day residual sessions
+    if multiday_rows and md_sids:
+        sid_day_weights: Dict[str, Dict[str, int]] = {}
+        sid_list = sorted(md_sids)
+        _CHUNK = 900
+        # Use local-day bounds [d1_start, d2_end) rather than raw first_seen/last_seen
+        # timestamps: session_model_usage.first_seen is written at async token-flush
+        # time (slightly AFTER Day 1's assistant message timestamp), so raw bounds
+        # dropped Day 1 and dumped 100% of pre-v26 residual onto d2.
+        d1_bound = _day_to_ts(min_md_day) if min_md_day else float(min_md_ts or 0.0)
+        if min_md_ts is not None and d1_bound > min_md_ts:
+            d1_bound = float(min_md_ts)
+        d2_bound = _day_end_ts(max_md_day) if max_md_day else 0.0
+        if d2_bound <= 0.0:
+            d2_bound = float(max_md_ts or 0.0) + 86400.0
+        elif max_md_ts is not None and d2_bound < max_md_ts + 1.0:
+            d2_bound = float(max_md_ts) + 1.0
+        # Exclude rewound/undone turns (active=0, compacted=0) while keeping
+        # live turns (active=1) and compacted historical turns (compacted=1).
+        msg_cols = _db_table_columns(db, "messages")
+        if "active" in msg_cols and "compacted" in msg_cols:
+            active_clause = "AND (active = 1 OR compacted = 1)"
+        elif "active" in msg_cols:
+            active_clause = "AND active = 1"
+        else:
+            active_clause = ""
+        try:
+            for start in range(0, len(sid_list), _CHUNK):
+                chunk = sid_list[start : start + _CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                msg_rows = _db_execute_fetchall(
+                    db,
+                    f"""
+                    SELECT session_id,
+                           date(timestamp, 'unixepoch', 'localtime') AS day,
+                           COUNT(DISTINCT CAST(timestamp AS INTEGER)) AS msg_weight
+                    FROM messages
+                    WHERE session_id IN ({placeholders})
+                      AND role = 'assistant'
+                      {active_clause}
+                      AND timestamp >= ?
+                      AND timestamp < ?
+                    GROUP BY session_id, day
+                    """,
+                    (*chunk, d1_bound, d2_bound),
+                )
+                for m_sid, m_day, m_weight in msg_rows:
+                    if m_day and int(m_weight or 0) > 0:
+                        sid_day_weights.setdefault(str(m_sid), {})[str(m_day)] = int(
+                            m_weight
+                        )
+        except sqlite3.OperationalError:
+            sid_day_weights = {}
+
+        for mrow in multiday_rows:
+            sid = mrow["session_id"]
+            d1 = mrow["d1"]
+            d2 = mrow["d2"]
+            day_map = sid_day_weights.get(sid) or {}
+            overlapping = [
+                (d, w) for d, w in sorted(day_map.items()) if d1 <= d <= d2 and w > 0
+            ]
+            # Exclude days already accounted in session_daily_usage for this key
+            # when other active days exist, so pre-v26 residual doesn't smear onto
+            # exact post-v26 days.
+            recorded_days = daily_days_by_key.get(mrow["key"])
+            if recorded_days and overlapping:
+                unrecorded = [(d, w) for d, w in overlapping if d not in recorded_days]
+                if unrecorded:
+                    overlapping = unrecorded
+
+            if not overlapping:
+                if d2 >= start_day:
+                    windowed_rows.append(
+                        {
+                            "day": d2,
+                            "session_id": sid,
+                            "model": mrow["model"],
+                            "billing_provider": mrow["billing_provider"],
+                            "billing_base_url": mrow["billing_base_url"],
+                            "billing_mode": mrow["billing_mode"],
+                            "task": mrow["task"],
+                            "api_call_count": mrow["api_call_count"],
+                            "input_tokens": mrow["input_tokens"],
+                            "output_tokens": mrow["output_tokens"],
+                            "cache_read_tokens": mrow["cache_read_tokens"],
+                            "cache_write_tokens": mrow["cache_write_tokens"],
+                            "reasoning_tokens": mrow["reasoning_tokens"],
+                            "estimated_cost_usd": mrow["estimated_cost_usd"],
+                            "actual_cost_usd": mrow["actual_cost_usd"],
+                            "last_used_at": mrow["last_used_at"],
+                        }
+                    )
+                continue
+
+            total_w = sum(w for _, w in overlapping)
+            alloc_calls = _allocate_int_proportional(mrow["api_call_count"], overlapping)
+            alloc_in = _allocate_int_proportional(mrow["input_tokens"], overlapping)
+            alloc_out = _allocate_int_proportional(mrow["output_tokens"], overlapping)
+            alloc_cr = _allocate_int_proportional(mrow["cache_read_tokens"], overlapping)
+            alloc_cw = _allocate_int_proportional(mrow["cache_write_tokens"], overlapping)
+            alloc_reas = _allocate_int_proportional(mrow["reasoning_tokens"], overlapping)
+
+            for day_str, w in overlapping:
+                if day_str < start_day:
+                    continue
+                frac = w / total_w if total_w > 0 else 0.0
+                c_calls = alloc_calls.get(day_str, 0)
+                c_in = alloc_in.get(day_str, 0)
+                c_out = alloc_out.get(day_str, 0)
+                c_cr = alloc_cr.get(day_str, 0)
+                c_cw = alloc_cw.get(day_str, 0)
+                c_reas = alloc_reas.get(day_str, 0)
+                c_est = mrow["estimated_cost_usd"] * frac
+                c_act = mrow["actual_cost_usd"] * frac
+                if not (c_calls or c_in or c_out or c_cr or c_cw or c_est or c_act):
+                    continue
+                windowed_rows.append(
+                    {
+                        "day": day_str,
+                        "session_id": sid,
+                        "model": mrow["model"],
+                        "billing_provider": mrow["billing_provider"],
+                        "billing_base_url": mrow["billing_base_url"],
+                        "billing_mode": mrow["billing_mode"],
+                        "task": mrow["task"],
+                        "api_call_count": c_calls,
+                        "input_tokens": c_in,
+                        "output_tokens": c_out,
+                        "cache_read_tokens": c_cr,
+                        "cache_write_tokens": c_cw,
+                        "reasoning_tokens": c_reas,
+                        "estimated_cost_usd": c_est,
+                        "actual_cost_usd": c_act,
+                        "last_used_at": mrow["last_used_at"]
+                        if day_str == d2
+                        else _day_to_ts(day_str),
+                    }
+                )
+
+    session_tool_calls = {sid: meta[2] for sid, meta in session_meta.items()}
+    return windowed_rows, session_tool_calls
 
 
-def _aux_task_summary(aux_rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Aggregate aux usage rows across models into a per-task summary."""
-    by_task: Dict[str, Dict[str, Any]] = {}
-    for aux in aux_rows:
-        task = aux.get("task") or ""
-        d = by_task.setdefault(task, {
-            "task": task,
-            "input_tokens": 0,
-            "output_tokens": 0,
-            "estimated_cost": 0,
-            "api_calls": 0,
-            "models": [],
-        })
-        d["input_tokens"] += aux.get("input_tokens") or 0
-        d["output_tokens"] += aux.get("output_tokens") or 0
-        d["estimated_cost"] += aux.get("estimated_cost") or 0
-        d["api_calls"] += aux.get("api_calls") or 0
-        model = aux.get("model") or "unknown"
-        if model not in d["models"]:
-            d["models"].append(model)
-    result = list(by_task.values())
-    result.sort(
-        key=lambda r: (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
-        reverse=True,
-    )
-    return result
+def _new_usage_bucket() -> Dict[str, Any]:
+    return {
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "output_tokens": 0,
+        "reasoning_tokens": 0,
+        "api_calls": 0,
+        "estimated_cost": 0.0,
+        "actual_cost": 0.0,
+        "_sessions": set(),
+        "last_used_at": 0.0,
+    }
+
+
+def _accumulate_usage_bucket(bucket: Dict[str, Any], row: Dict[str, Any]) -> None:
+    bucket["input_tokens"] += int(row["input_tokens"] or 0)
+    bucket["cache_read_tokens"] += int(row["cache_read_tokens"] or 0)
+    bucket["cache_write_tokens"] += int(row["cache_write_tokens"] or 0)
+    bucket["output_tokens"] += int(row["output_tokens"] or 0)
+    bucket["reasoning_tokens"] += int(row["reasoning_tokens"] or 0)
+    bucket["api_calls"] += int(row["api_call_count"] or 0)
+    bucket["estimated_cost"] += float(row["estimated_cost_usd"] or 0.0)
+    bucket["actual_cost"] += float(row["actual_cost_usd"] or 0.0)
+    sid = row.get("session_id")
+    if sid:
+        bucket["_sessions"].add(sid)
+    lu = float(row.get("last_used_at") or 0.0)
+    if lu > bucket["last_used_at"]:
+        bucket["last_used_at"] = lu
+
+
+def _finalize_usage_bucket(bucket: Dict[str, Any]) -> Dict[str, Any]:
+    inp = int(bucket["input_tokens"])
+    cr = int(bucket["cache_read_tokens"])
+    cw = int(bucket["cache_write_tokens"])
+    prompt = inp + cr + cw
+    out = int(bucket["output_tokens"])
+    total = prompt + out
+    return {
+        "input_tokens": inp,
+        "cache_read_tokens": cr,
+        "cache_write_tokens": cw,
+        "prompt_tokens": prompt,
+        "output_tokens": out,
+        "total_tokens": total,
+        "reasoning_tokens": int(bucket["reasoning_tokens"]),
+        "api_calls": int(bucket["api_calls"]),
+        "sessions": len(bucket["_sessions"]),
+        "estimated_cost": float(bucket["estimated_cost"]),
+        "actual_cost": float(bucket["actual_cost"]),
+    }
+
+
+def _analytics_cache_get(cache_key: tuple[Any, ...]) -> Optional[Dict[str, Any]]:
+    now = time.monotonic()
+    with _analytics_cache_lock:
+        entry = _analytics_cache.get(cache_key)
+        if entry is not None and now - entry[0] < _ANALYTICS_CACHE_TTL_SECONDS:
+            return copy.deepcopy(entry[1])
+    return None
+
+
+def _analytics_cache_put(cache_key: tuple[Any, ...], payload: Dict[str, Any]) -> None:
+    with _analytics_cache_lock:
+        if (
+            cache_key not in _analytics_cache
+            and len(_analytics_cache) >= _ANALYTICS_CACHE_MAX_ENTRIES
+        ):
+            oldest = min(_analytics_cache, key=lambda k: _analytics_cache[k][0])
+            _analytics_cache.pop(oldest, None)
+        _analytics_cache[cache_key] = (time.monotonic(), copy.deepcopy(payload))
 
 
 def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
@@ -14462,69 +16129,121 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
 
     db = _open_session_db_for_profile(profile, read_only=True)
     try:
-        cutoff = time.time() - (days * 86400)
-        cur = db._conn.execute("""
-            SELECT date(started_at, 'unixepoch') as day,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   SUM(cache_read_tokens) as cache_read_tokens,
-                   SUM(reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ?
-            GROUP BY day ORDER BY day
-        """, (cutoff,))
-        daily = [dict(r) for r in cur.fetchall()]
+        db_fp = _db_version_fingerprint(db)
+        start_day = _analytics_window_start_day(days)
+        cache_key = ("usage", days, start_day, db_fp)
+        cached = _analytics_cache_get(cache_key)
+        if cached is not None:
+            return cached
 
-        cur2 = db._conn.execute("""
-            SELECT model,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL
-            GROUP BY model ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (cutoff,))
-        by_model = [dict(r) for r in cur2.fetchall()]
+        rows, _session_tool_calls = _load_windowed_usage_rows(db, days)
 
-        # Fold in auxiliary usage (vision, compression, title_generation, ...)
-        # recorded per (model, task) in session_model_usage. Aux calls never
-        # touch the sessions counters, so this is add-only — no double count.
-        # Without it the models list shows only the main agent model even when
-        # aux models are actively burning tokens (issue #23270).
-        aux_rows = _aux_usage_rows(db, cutoff)
-        by_model = _merge_aux_into_by_model(by_model, aux_rows)
+        daily_buckets: Dict[str, Dict[str, Any]] = {}
+        model_buckets: Dict[str, Dict[str, Any]] = {}
+        model_aux_tasks: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        task_buckets: Dict[str, Dict[str, Any]] = {}
+        task_models: Dict[str, List[str]] = {}
+        total_bucket = _new_usage_bucket()
 
-        cur3 = db._conn.execute("""
-            SELECT SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ?
-        """, (cutoff,))
-        totals = dict(cur3.fetchone())
-        usage = InsightsEngine(db).get_usage_breakdown(days=days)
+        for row in rows:
+            _accumulate_usage_bucket(total_bucket, row)
 
-        return {
+            day = row["day"]
+            d_bucket = daily_buckets.get(day)
+            if d_bucket is None:
+                d_bucket = _new_usage_bucket()
+                daily_buckets[day] = d_bucket
+            _accumulate_usage_bucket(d_bucket, row)
+
+            model_name = row["model"] or "unknown"
+            m_bucket = model_buckets.get(model_name)
+            if m_bucket is None:
+                m_bucket = _new_usage_bucket()
+                model_buckets[model_name] = m_bucket
+            _accumulate_usage_bucket(m_bucket, row)
+
+            task = row["task"] or ""
+            if task:
+                t_bucket = task_buckets.get(task)
+                if t_bucket is None:
+                    t_bucket = _new_usage_bucket()
+                    task_buckets[task] = t_bucket
+                _accumulate_usage_bucket(t_bucket, row)
+                tm = task_models.setdefault(task, [])
+                if model_name not in tm:
+                    tm.append(model_name)
+
+                ma = model_aux_tasks.setdefault(model_name, {})
+                mt_bucket = ma.get(task)
+                if mt_bucket is None:
+                    mt_bucket = _new_usage_bucket()
+                    ma[task] = mt_bucket
+                _accumulate_usage_bucket(mt_bucket, row)
+
+        daily = []
+        for day in sorted(daily_buckets):
+            entry = _finalize_usage_bucket(daily_buckets[day])
+            daily.append({"day": day, **entry})
+
+        by_model = []
+        for model_name, bucket in model_buckets.items():
+            entry = {"model": model_name, **_finalize_usage_bucket(bucket)}
+            aux_map = model_aux_tasks.get(model_name)
+            if aux_map:
+                entry["aux_tasks"] = sorted(
+                    (
+                        {"task": t_name, **_finalize_usage_bucket(t_bkt)}
+                        for t_name, t_bkt in aux_map.items()
+                    ),
+                    key=lambda r: r["total_tokens"],
+                    reverse=True,
+                )
+            by_model.append(entry)
+        by_model.sort(key=lambda r: r["total_tokens"], reverse=True)
+
+        by_task = []
+        for task_name, bucket in task_buckets.items():
+            entry = {
+                "task": task_name,
+                **_finalize_usage_bucket(bucket),
+                "models": task_models.get(task_name, []),
+            }
+            by_task.append(entry)
+        by_task.sort(key=lambda r: r["total_tokens"], reverse=True)
+
+        fin_tot = _finalize_usage_bucket(total_bucket)
+        totals = {
+            "total_sessions": fin_tot["sessions"],
+            "total_api_calls": fin_tot["api_calls"],
+            "total_input": fin_tot["input_tokens"],
+            "total_cache_read": fin_tot["cache_read_tokens"],
+            "total_cache_write": fin_tot["cache_write_tokens"],
+            "total_prompt": fin_tot["prompt_tokens"],
+            "total_output": fin_tot["output_tokens"],
+            "total_tokens": fin_tot["total_tokens"],
+            "total_reasoning": fin_tot["reasoning_tokens"],
+            "total_estimated_cost": fin_tot["estimated_cost"],
+            "total_actual_cost": fin_tot["actual_cost"],
+        }
+
+        lock = getattr(db, "_lock", None)
+        if lock is not None:
+            with lock:
+                usage = InsightsEngine(db).get_usage_breakdown(days=days)
+        else:
+            usage = InsightsEngine(db).get_usage_breakdown(days=days)
+
+        payload = {
             "daily": daily,
             "by_model": by_model,
-            # Aux-task summary across models (vision, compression, ...). Lets
-            # the dashboard answer "what is compression costing me" directly.
-            "by_task": _aux_task_summary(aux_rows),
+            "by_task": by_task,
             "totals": totals,
             "period_days": days,
             "skills": usage["skills"],
-            # Per-tool-name call counts (already computed by InsightsEngine);
-            # the desktop Capabilities page aggregates these per toolset.
             "tools": usage["tools"],
         }
+        _analytics_cache_put(cache_key, payload)
+        return payload
     finally:
         db.close()
 
@@ -14541,178 +16260,138 @@ async def get_usage_analytics(
     return await asyncio.to_thread(_get_usage_analytics, days, profile)
 
 
+_MODEL_CAPS_CACHE_TTL_SECONDS = 600.0
+_model_caps_cache_lock = threading.Lock()
+_model_caps_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+
+
+def _get_model_capabilities_cached(provider: str, model_name: str) -> Dict[str, Any]:
+    key = (provider, model_name)
+    now = time.monotonic()
+    with _model_caps_cache_lock:
+        hit = _model_caps_cache.get(key)
+        if hit is not None and now - hit[0] < _MODEL_CAPS_CACHE_TTL_SECONDS:
+            return dict(hit[1])
+    caps: Dict[str, Any] = {}
+    try:
+        from agent.models_dev import get_model_capabilities
+        mc = get_model_capabilities(provider=provider, model=model_name)
+        if mc is not None:
+            caps = {
+                "supports_tools": mc.supports_tools,
+                "supports_vision": mc.supports_vision,
+                "supports_reasoning": mc.supports_reasoning,
+                "context_window": mc.context_window,
+                "max_output_tokens": mc.max_output_tokens,
+                "model_family": mc.model_family,
+            }
+    except Exception:
+        caps = {}
+    with _model_caps_cache_lock:
+        _model_caps_cache[key] = (time.monotonic(), dict(caps))
+    return caps
+
+
 def _get_models_analytics(days: int = 30, profile: Optional[str] = None):
     """Rich per-model analytics for the Models dashboard page.
 
-    Returns token/cost/session breakdown per model plus capability metadata
-    from models.dev (context window, vision, tools, reasoning, etc.).
+    Attributed from per-model usage rows (``session_daily_usage`` +
+    ``session_model_usage`` residual + legacy fallback) with canonical token
+    accounting (``total_tokens = prompt_tokens + output_tokens`` including
+    cache_read + cache_write; ``output_tokens`` already includes reasoning).
     """
     db = _open_session_db_for_profile(profile, read_only=True)
     try:
-        cutoff = time.time() - (days * 86400)
+        db_fp = _db_version_fingerprint(db)
+        start_day = _analytics_window_start_day(days)
+        cache_key = ("models", days, start_day, db_fp)
+        cached = _analytics_cache_get(cache_key)
+        if cached is not None:
+            return cached
 
-        cur = db._conn.execute("""
-            SELECT model,
-                   billing_provider,
-                   SUM(input_tokens) as input_tokens,
-                   SUM(output_tokens) as output_tokens,
-                   SUM(cache_read_tokens) as cache_read_tokens,
-                   SUM(reasoning_tokens) as reasoning_tokens,
-                   COALESCE(SUM(estimated_cost_usd), 0) as estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as actual_cost,
-                   COUNT(*) as sessions,
-                   SUM(COALESCE(api_call_count, 0)) as api_calls,
-                   SUM(tool_call_count) as tool_calls,
-                   MAX(started_at) as last_used_at,
-                   AVG(input_tokens + output_tokens) as avg_tokens_per_session
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-            GROUP BY model, billing_provider
-            ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC
-        """, (cutoff,))
-        raw_rows = [dict(r) for r in cur.fetchall()]
+        rows, session_tool_calls = _load_windowed_usage_rows(db, days)
 
-        # Add auxiliary usage as (model, provider) rows so aux-only models
-        # (dedicated vision/compression models) appear on the Models page
-        # instead of being invisible (issue #23270). Keyed by
-        # model+billing_provider to match the GROUP BY above.
-        for aux in _aux_usage_rows(db, cutoff):
-            raw_rows.append({
-                "model": aux.get("model") or "unknown",
-                "billing_provider": aux.get("billing_provider") or "",
-                "input_tokens": aux.get("input_tokens") or 0,
-                "output_tokens": aux.get("output_tokens") or 0,
-                "cache_read_tokens": aux.get("cache_read_tokens") or 0,
-                "reasoning_tokens": aux.get("reasoning_tokens") or 0,
-                "estimated_cost": aux.get("estimated_cost") or 0,
-                "actual_cost": 0,
-                "sessions": aux.get("sessions") or 0,
-                "api_calls": aux.get("api_calls") or 0,
-                "tool_calls": 0,
-                "last_used_at": aux.get("last_used_at"),
-                "avg_tokens_per_session": 0,
-                "aux_task": aux.get("task") or "",
-            })
+        # Group by (model, billing_provider) and track primary model per session
+        # for tool_call attribution without double-counting.
+        mp_buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
+        session_primary_mp: Dict[str, Tuple[int, Tuple[str, str]]] = {}
+        total_bucket = _new_usage_bucket()
 
-        # Session rows can be created before the first billable provider call
-        # finishes. If that early row records only the model name, and a later
-        # row for the same model has real accounting + billing_provider, the
-        # Models page used to show a duplicate "0 tokens / — API calls" card
-        # next to the real provider card. Fold those session-only rows into
-        # the single accounted provider row when the ownership is unambiguous.
-        rows_by_model: Dict[str, List[Dict[str, Any]]] = {}
-        for row in raw_rows:
-            rows_by_model.setdefault(row.get("model") or "", []).append(row)
+        for row in rows:
+            _accumulate_usage_bucket(total_bucket, row)
+            model_name = row["model"] or "unknown"
+            provider = row["billing_provider"] or ""
+            mp_key = (model_name, provider)
+            bucket = mp_buckets.get(mp_key)
+            if bucket is None:
+                bucket = _new_usage_bucket()
+                mp_buckets[mp_key] = bucket
+            _accumulate_usage_bucket(bucket, row)
 
-        rows: List[Dict[str, Any]] = []
-        for model_rows in rows_by_model.values():
-            provider_rows = [r for r in model_rows if r.get("billing_provider")]
-            if len(provider_rows) == 1:
-                target = provider_rows[0]
-                for row in model_rows:
-                    if row is target or row.get("billing_provider"):
-                        continue
-                    has_usage = any(
-                        (row.get(key) or 0) != 0
-                        for key in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cache_read_tokens",
-                            "reasoning_tokens",
-                            "estimated_cost",
-                            "actual_cost",
-                            "api_calls",
-                            "tool_calls",
-                        )
-                    )
-                    if has_usage:
-                        continue
-                    target["sessions"] = (target.get("sessions") or 0) + (row.get("sessions") or 0)
-                    target["last_used_at"] = max(target.get("last_used_at") or 0, row.get("last_used_at") or 0)
-                    total_tokens = (target.get("input_tokens") or 0) + (target.get("output_tokens") or 0)
-                    sessions = target.get("sessions") or 0
-                    target["avg_tokens_per_session"] = total_tokens / sessions if sessions else 0
-                rows.append(target)
-                rows.extend(
-                    r for r in model_rows
-                    if r is not target
-                    and (r.get("billing_provider") or any(
-                        (r.get(key) or 0) != 0
-                        for key in (
-                            "input_tokens",
-                            "output_tokens",
-                            "cache_read_tokens",
-                            "reasoning_tokens",
-                            "estimated_cost",
-                            "actual_cost",
-                            "api_calls",
-                            "tool_calls",
-                        )
-                    ))
+            if (row["task"] or "") == "":
+                sid = row["session_id"]
+                row_tok = (
+                    int(row["input_tokens"] or 0)
+                    + int(row["cache_read_tokens"] or 0)
+                    + int(row["cache_write_tokens"] or 0)
+                    + int(row["output_tokens"] or 0)
                 )
-            else:
-                rows.extend(model_rows)
+                prev = session_primary_mp.get(sid)
+                if prev is None or row_tok > prev[0]:
+                    session_primary_mp[sid] = (row_tok, mp_key)
 
-        rows.sort(
-            key=lambda r: (r.get("input_tokens") or 0) + (r.get("output_tokens") or 0),
-            reverse=True,
-        )
+        mp_tool_calls: Dict[Tuple[str, str], int] = {}
+        for sid, (_, mp_key) in session_primary_mp.items():
+            tc = session_tool_calls.get(sid, 0)
+            if tc > 0:
+                mp_tool_calls[mp_key] = mp_tool_calls.get(mp_key, 0) + tc
 
         models = []
-        for row in rows:
-            provider = row.get("billing_provider") or ""
-            model_name = row["model"]
-            caps = {}
-            try:
-                from agent.models_dev import get_model_capabilities
-                mc = get_model_capabilities(provider=provider, model=model_name)
-                if mc is not None:
-                    caps = {
-                        "supports_tools": mc.supports_tools,
-                        "supports_vision": mc.supports_vision,
-                        "supports_reasoning": mc.supports_reasoning,
-                        "context_window": mc.context_window,
-                        "max_output_tokens": mc.max_output_tokens,
-                        "model_family": mc.model_family,
-                    }
-            except Exception:
-                pass
+        distinct_models: set[str] = set()
+        for (model_name, provider), bucket in mp_buckets.items():
+            distinct_models.add(model_name)
+            fin = _finalize_usage_bucket(bucket)
+            sess_count = fin["sessions"]
+            avg_tps = (fin["total_tokens"] / sess_count) if sess_count else 0.0
+            caps = _get_model_capabilities_cached(provider, model_name)
 
-            models.append({
-                "model": model_name,
-                "provider": provider,
-                "input_tokens": row["input_tokens"],
-                "output_tokens": row["output_tokens"],
-                "cache_read_tokens": row["cache_read_tokens"],
-                "reasoning_tokens": row["reasoning_tokens"],
-                "estimated_cost": row["estimated_cost"],
-                "actual_cost": row["actual_cost"],
-                "sessions": row["sessions"],
-                "api_calls": row["api_calls"],
-                "tool_calls": row["tool_calls"],
-                "last_used_at": row["last_used_at"],
-                "avg_tokens_per_session": row["avg_tokens_per_session"],
-                "capabilities": caps,
-            })
+            models.append(
+                {
+                    "model": model_name,
+                    "provider": provider,
+                    **fin,
+                    "tool_calls": mp_tool_calls.get((model_name, provider), 0),
+                    "last_used_at": bucket["last_used_at"] or None,
+                    "avg_tokens_per_session": avg_tps,
+                    "capabilities": caps,
+                }
+            )
 
-        totals_cur = db._conn.execute("""
-            SELECT COUNT(DISTINCT model) as distinct_models,
-                   SUM(input_tokens) as total_input,
-                   SUM(output_tokens) as total_output,
-                   SUM(cache_read_tokens) as total_cache_read,
-                   SUM(reasoning_tokens) as total_reasoning,
-                   COALESCE(SUM(estimated_cost_usd), 0) as total_estimated_cost,
-                   COALESCE(SUM(actual_cost_usd), 0) as total_actual_cost,
-                   COUNT(*) as total_sessions,
-                   SUM(COALESCE(api_call_count, 0)) as total_api_calls
-            FROM sessions WHERE started_at > ? AND model IS NOT NULL AND model != ''
-        """, (cutoff,))
-        totals = dict(totals_cur.fetchone())
+        models.sort(key=lambda r: r["total_tokens"], reverse=True)
 
-        return {
+        fin_tot = _finalize_usage_bucket(total_bucket)
+        totals = {
+            "distinct_models": len(distinct_models),
+            "total_sessions": fin_tot["sessions"],
+            "total_api_calls": fin_tot["api_calls"],
+            "total_input": fin_tot["input_tokens"],
+            "total_cache_read": fin_tot["cache_read_tokens"],
+            "total_cache_write": fin_tot["cache_write_tokens"],
+            "total_prompt": fin_tot["prompt_tokens"],
+            "total_output": fin_tot["output_tokens"],
+            "total_tokens": fin_tot["total_tokens"],
+            "total_reasoning": fin_tot["reasoning_tokens"],
+            "total_estimated_cost": fin_tot["estimated_cost"],
+            "total_actual_cost": fin_tot["actual_cost"],
+        }
+
+        payload = {
             "models": models,
             "totals": totals,
             "period_days": days,
         }
+        _analytics_cache_put(cache_key, payload)
+        return payload
     finally:
         db.close()
 
@@ -14725,6 +16404,465 @@ async def get_models_analytics(
     # ``days`` clamped to 1-365 (idea from #74778) — see get_usage_analytics.
     """Return model analytics without blocking the serving event loop."""
     return await asyncio.to_thread(_get_models_analytics, days, profile)
+
+
+# ---------------------------------------------------------------------------
+# Bulk /api/artifacts endpoint — replaces 30x full-transcript fetches (~10MB)
+# with a single SQL-prefiltered server-side extraction (~20-150KB).
+# Patterns mirror apps/desktop/src/app/artifacts/artifact-utils.ts.
+# ---------------------------------------------------------------------------
+
+_ARTIFACT_MARKDOWN_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)\s]+)\)")
+_ARTIFACT_MARKDOWN_LINK_RE = re.compile(r"(?<!!)\[([^\]]+)\]\(([^)\s]+)\)")
+_ARTIFACT_URL_RE = re.compile(r"https?://[^\s<>\"')\\]+")
+_ARTIFACT_WIN_PATH_RE = re.compile(r"^[A-Za-z]:[\\/]|^\\\\")
+_ARTIFACT_PATH_RE = re.compile(
+    r"(^|[\s(\"'`])((?:/|~/|\.\.?/|[A-Za-z]:[\\/]|\\\\)[^\s\"'`<>]+(?:\.[a-z0-9]{1,8})?)",
+    re.IGNORECASE,
+)
+_ARTIFACT_IMAGE_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|svg|bmp)(?:\?.*)?$", re.IGNORECASE
+)
+_ARTIFACT_FILE_EXT_RE = re.compile(
+    r"\.(?:png|jpe?g|gif|webp|svg|bmp|pdf|txt|json|md|csv|zip|tar|gz|mp3|wav|mp4|mov)(?:\?.*)?$",
+    re.IGNORECASE,
+)
+_ARTIFACT_KEY_HINT_RE = re.compile(
+    r"(path|file|url|image|artifact|output|download|result|target)", re.IGNORECASE
+)
+_ARTIFACT_MAX_TEXT_SCAN_CHARS = 250_000
+_ARTIFACT_MAX_VALUE_LEN = 1024
+_ARTIFACT_MAX_DATA_URI_LEN = 65_536
+
+_ARTIFACTS_CACHE_TTL_SECONDS = 20.0
+_ARTIFACTS_CACHE_MAX_ENTRIES = 16
+_artifacts_cache_lock = threading.Lock()
+_artifacts_cache: Dict[tuple[Any, ...], tuple[float, Dict[str, Any]]] = {}
+
+
+def _invalidate_artifacts_cache() -> None:
+    with _artifacts_cache_lock:
+        _artifacts_cache.clear()
+
+
+def _artifact_normalize_value(value: str) -> str:
+    return value.strip().rstrip("),.;")
+
+
+def _artifact_looks_like_path_or_url(value: str) -> bool:
+    return (
+        value.startswith("http://")
+        or value.startswith("https://")
+        or value.startswith("file://")
+        or value.startswith("data:image/")
+        or value.startswith("/")
+        or value.startswith("./")
+        or value.startswith("../")
+        or value.startswith("~/")
+        or bool(_ARTIFACT_WIN_PATH_RE.match(value))
+    )
+
+
+def _artifact_looks_like_artifact(value: str) -> bool:
+    if not value or "\n" in value or "\r" in value or "\t" in value:
+        return False
+    if value.startswith("data:image/"):
+        return len(value) <= _ARTIFACT_MAX_DATA_URI_LEN
+    if len(value) > _ARTIFACT_MAX_VALUE_LEN:
+        return False
+    if value.startswith(("http://", "https://")):
+        return True
+    if _artifact_looks_like_path_or_url(value) and (
+        bool(_ARTIFACT_IMAGE_EXT_RE.search(value))
+        or bool(_ARTIFACT_FILE_EXT_RE.search(value))
+    ):
+        return True
+    return (
+        (value.startswith("/") or bool(_ARTIFACT_WIN_PATH_RE.match(value)))
+        and "." in value
+    )
+
+
+def _artifact_kind(value: str) -> str:
+    if value.startswith("data:image/") or _ARTIFACT_IMAGE_EXT_RE.search(value):
+        return "image"
+    if (
+        value.startswith(("/", "./", "../", "~/", "file://"))
+        or _ARTIFACT_WIN_PATH_RE.match(value)
+    ):
+        return "file"
+    return "link"
+
+
+def _artifact_href(value: str) -> str:
+    if value.startswith("//"):
+        return f"https:{value}"
+    if value.startswith(("http://", "https://", "data:", "file://")):
+        return value
+    if value.startswith("/") or _ARTIFACT_WIN_PATH_RE.match(value):
+        try:
+            return Path(value).as_uri()
+        except ValueError:
+            return value
+    return value
+
+
+def _artifact_label(value: str) -> str:
+    if not _ARTIFACT_WIN_PATH_RE.match(value):
+        try:
+            parsed = urllib.parse.urlparse(value)
+            if parsed.scheme and parsed.path:
+                parts = [p for p in parsed.path.split("/") if p]
+                if parts:
+                    return parts[-1]
+        except Exception:
+            pass
+    parts = [p for p in re.split(r"[\\/]", value) if p]
+    return parts[-1] if parts else value
+
+
+def _artifact_collect_json_strings(
+    value: Any, key_path: str, collector, *, _depth: int = 0
+) -> None:
+    if _depth > 8:
+        return
+    if isinstance(value, str):
+        # OpenAI-format tool_calls serialize function.arguments as a JSON string;
+        # parse one level of nested JSON objects/arrays so path/url keys inside
+        # tool arguments are extracted cleanly.
+        stripped = value.lstrip()
+        if (
+            _depth < 4
+            and stripped
+            and stripped[0] in ("{", "[")
+            and len(stripped) <= _ARTIFACT_MAX_TEXT_SCAN_CHARS
+        ):
+            try:
+                nested = json.loads(stripped)
+            except Exception:
+                nested = None
+            if isinstance(nested, (dict, list)):
+                _artifact_collect_json_strings(
+                    nested, key_path, collector, _depth=_depth + 1
+                )
+                return
+        collector(value, key_path)
+        return
+    if isinstance(value, list):
+        for idx, entry in enumerate(value):
+            _artifact_collect_json_strings(
+                entry, f"{key_path}.{idx}", collector, _depth=_depth + 1
+            )
+        return
+    if isinstance(value, dict):
+        for k, child in value.items():
+            next_path = f"{key_path}.{k}" if key_path else str(k)
+            _artifact_collect_json_strings(
+                child, next_path, collector, _depth=_depth + 1
+            )
+
+
+def _extract_artifacts_from_message(
+    role: str, content: Optional[str], tool_calls_raw: Optional[str], push_value
+) -> None:
+    text = content if isinstance(content, str) and content.strip() else ""
+    parsed_json = None
+    stripped = text.lstrip() if text else ""
+    if role == "tool" and stripped and stripped[0] in ("{", "["):
+        try:
+            parsed_json = json.loads(stripped)
+        except Exception:
+            parsed_json = None
+
+    # For JSON tool results, walk the parsed structure rather than running raw
+    # path/URL regexes over JSON-escaped text (which produces doubled-backslash
+    # duplicates and glues escaped "\n" onto URLs).
+    if text and parsed_json is None:
+        scan_text = (
+            text
+            if len(text) <= _ARTIFACT_MAX_TEXT_SCAN_CHARS
+            else text[:_ARTIFACT_MAX_TEXT_SCAN_CHARS]
+        )
+        for m in _ARTIFACT_MARKDOWN_IMAGE_RE.finditer(scan_text):
+            push_value(m.group(2) or "")
+        for m in _ARTIFACT_MARKDOWN_LINK_RE.finditer(scan_text):
+            val = m.group(2) or ""
+            if _artifact_looks_like_artifact(val):
+                push_value(val)
+        for m in _ARTIFACT_URL_RE.finditer(scan_text):
+            val = m.group(0) or ""
+            if _artifact_looks_like_artifact(val):
+                push_value(val)
+        for m in _ARTIFACT_PATH_RE.finditer(scan_text):
+            push_value(m.group(2) or "")
+
+    tool_calls = None
+    if isinstance(tool_calls_raw, str) and tool_calls_raw.strip():
+        try:
+            parsed_tc = json.loads(tool_calls_raw)
+            if isinstance(parsed_tc, list):
+                tool_calls = parsed_tc
+        except Exception:
+            tool_calls = None
+    elif isinstance(tool_calls_raw, list):
+        tool_calls = tool_calls_raw
+
+    if role != "tool" and not tool_calls:
+        return
+
+    if tool_calls:
+        def _tc_collector(val: str, key_path: str) -> None:
+            norm = _artifact_normalize_value(val)
+            if not norm:
+                return
+            if _ARTIFACT_KEY_HINT_RE.search(key_path) and (
+                _artifact_looks_like_path_or_url(norm)
+                or bool(_ARTIFACT_FILE_EXT_RE.search(norm))
+            ):
+                push_value(norm)
+
+        for call in tool_calls:
+            _artifact_collect_json_strings(call, "tool_call", _tc_collector)
+
+    if parsed_json is not None:
+        def _tr_collector(val: str, key_path: str) -> None:
+            norm = _artifact_normalize_value(val)
+            if not norm:
+                return
+            if (
+                _ARTIFACT_KEY_HINT_RE.search(key_path)
+                or _artifact_looks_like_path_or_url(norm)
+            ) and _artifact_looks_like_artifact(norm):
+                push_value(norm)
+
+        _artifact_collect_json_strings(parsed_json, "tool_result", _tr_collector)
+
+
+def _get_artifacts_sync(limit: int = 30, profile: Optional[str] = None) -> Dict[str, Any]:
+    from hermes_cli import profiles as profiles_mod
+
+    safe_limit = max(1, min(int(limit or 30), 200))
+    req_profile = (profile or "").strip()
+    targets: List[Tuple[str, Path]] = []
+    if req_profile and req_profile.lower() != "all":
+        name, home = _cron_profile_home(req_profile)
+        targets.append((name, home))
+    else:
+        try:
+            targets = list(profiles_mod.profiles_to_serve(True))
+        except Exception:
+            _log.exception("GET /api/artifacts: profiles_to_serve failed")
+            targets = []
+        if not targets:
+            targets.append(("default", profiles_mod.get_profile_dir("default")))
+
+    opened: List[Tuple[str, Path, Any, tuple[Any, ...]]] = []
+    for name, home in targets:
+        db_path = Path(home) / "state.db"
+        if not db_path.exists():
+            continue
+        try:
+            db = _open_ro_session_db_path(db_path)
+        except Exception:
+            continue
+        opened.append((name, db_path, db, _db_version_fingerprint(db)))
+
+    cache_key = (
+        tuple((name, fp) for name, _, _, fp in opened),
+        safe_limit,
+        req_profile or "all",
+    )
+    now_mono = time.monotonic()
+    with _artifacts_cache_lock:
+        hit = _artifacts_cache.get(cache_key)
+        if hit is not None and now_mono - hit[0] < _ARTIFACTS_CACHE_TTL_SECONDS:
+            for _, _, db, _ in opened:
+                db.close()
+            return {
+                "items": hit[1]["items"],
+                "total_sessions_scanned": hit[1]["total_sessions_scanned"],
+                "cached": True,
+            }
+
+    try:
+        merged_sessions: List[Dict[str, Any]] = []
+        db_by_profile: Dict[str, Any] = {}
+        for name, _db_path, db, _fp in opened:
+            db_by_profile[name] = db
+            try:
+                rows = db.list_sessions_rich(
+                    limit=safe_limit,
+                    offset=0,
+                    min_message_count=1,
+                    include_archived=False,
+                    archived_only=False,
+                    order_by_last_active=True,
+                    compact_rows=True,
+                )
+            except Exception:
+                continue
+            for s in rows:
+                s["_profile"] = name
+                merged_sessions.append(s)
+
+        merged_sessions.sort(
+            key=lambda s: s.get("last_active") or s.get("started_at") or 0,
+            reverse=True,
+        )
+        top_sessions = merged_sessions[:safe_limit]
+
+        # Group selected sessions by profile DB so we issue 1 SQL query per DB
+        sessions_by_profile: Dict[str, List[Dict[str, Any]]] = {}
+        for s in top_sessions:
+            sessions_by_profile.setdefault(s["_profile"], []).append(s)
+
+        all_items: List[Dict[str, Any]] = []
+        for prof_name, sess_list in sessions_by_profile.items():
+            db = db_by_profile.get(prof_name)
+            if db is None:
+                continue
+            # Include compression ancestors so artifacts from earlier segments
+            # of a compressed conversation appear under the tip session.
+            tip_by_sid: Dict[str, Dict[str, Any]] = {}
+            for s in sess_list:
+                tip_sid = str(s["id"])
+                tip_by_sid[tip_sid] = s
+                cur_parent = s.get("parent_session_id")
+                seen_anc = {tip_sid}
+                while cur_parent and cur_parent not in seen_anc:
+                    seen_anc.add(cur_parent)
+                    try:
+                        p_row = db.get_session(cur_parent)
+                    except Exception:
+                        p_row = None
+                    if not p_row or p_row.get("end_reason") != "compression":
+                        break
+                    tip_by_sid[str(cur_parent)] = s
+                    cur_parent = p_row.get("parent_session_id")
+
+            query_sids = list(tip_by_sid.keys())
+            if not query_sids:
+                continue
+
+            msg_cols = _db_table_columns(db, "messages")
+            active_clause = "AND active = 1" if "active" in msg_cols else ""
+            found: Dict[str, Dict[str, Any]] = {}
+            _CHUNK = 900
+            for start in range(0, len(query_sids), _CHUNK):
+                chunk = query_sids[start : start + _CHUNK]
+                placeholders = ",".join("?" for _ in chunk)
+                try:
+                    msg_rows = _db_execute_fetchall(
+                        db,
+                        f"""
+                        SELECT session_id, role, content, tool_calls, timestamp
+                        FROM messages
+                        WHERE session_id IN ({placeholders})
+                          {active_clause}
+                          AND role IN ('assistant', 'tool')
+                          AND (
+                              (content IS NOT NULL AND (
+                                  instr(content, 'http://') > 0
+                                  OR instr(content, 'https://') > 0
+                                  OR instr(content, 'data:image/') > 0
+                                  OR instr(content, 'file://') > 0
+                                  OR instr(content, '![') > 0
+                                  OR instr(content, '](') > 0
+                                  OR instr(content, '/') > 0
+                                  OR instr(content, '\\') > 0
+                              ))
+                              OR (tool_calls IS NOT NULL AND tool_calls != '' AND tool_calls != '[]')
+                          )
+                        ORDER BY timestamp DESC, id DESC
+                        """,
+                        tuple(chunk),
+                    )
+                except Exception:
+                    continue
+
+                for m_sid, m_role, m_content, m_tool_calls, m_ts in msg_rows:
+                    sess = tip_by_sid.get(str(m_sid))
+                    if sess is None:
+                        continue
+                    tip_sid = str(sess["id"])
+                    sess_title = (
+                        (sess.get("title") or "").strip()
+                        or (sess.get("preview") or "").strip()
+                        or "Untitled session"
+                    )
+                    ts_val = (
+                        float(m_ts)
+                        if m_ts
+                        else float(
+                            sess.get("last_active")
+                            or sess.get("started_at")
+                            or time.time()
+                        )
+                    )
+
+                    def _push(candidate: str) -> None:
+                        val = _artifact_normalize_value(candidate)
+                        if not val or not _artifact_looks_like_artifact(val):
+                            return
+                        key = f"{tip_sid}:{val}"
+                        if key in found:
+                            return
+                        found[key] = {
+                            "id": key,
+                            "kind": _artifact_kind(val),
+                            "value": val,
+                            "href": _artifact_href(val),
+                            "label": _artifact_label(val),
+                            "sessionId": tip_sid,
+                            "sessionTitle": sess_title,
+                            "profile": prof_name,
+                            "timestamp": ts_val,
+                        }
+
+                    _extract_artifacts_from_message(
+                        str(m_role or ""), m_content, m_tool_calls, _push
+                    )
+
+            all_items.extend(found.values())
+
+        all_items.sort(key=lambda item: item.get("timestamp") or 0, reverse=True)
+        payload = {
+            "items": all_items,
+            "total_sessions_scanned": len(top_sessions),
+            "cached": False,
+        }
+        with _artifacts_cache_lock:
+            if (
+                cache_key not in _artifacts_cache
+                and len(_artifacts_cache) >= _ARTIFACTS_CACHE_MAX_ENTRIES
+            ):
+                oldest = min(_artifacts_cache, key=lambda k: _artifacts_cache[k][0])
+                _artifacts_cache.pop(oldest, None)
+            _artifacts_cache[cache_key] = (time.monotonic(), payload)
+        return payload
+    finally:
+        for _, _, db, _ in opened:
+            db.close()
+
+
+@app.get("/api/artifacts")
+async def get_artifacts(
+    limit: int = Query(30, ge=1, le=200),
+    profile: Optional[str] = None,
+    kind: Optional[str] = None,
+):
+    """Bulk-extract artifacts from the latest ``limit`` non-empty sessions."""
+    payload = await asyncio.to_thread(_get_artifacts_sync, limit, profile)
+    norm_kind = (kind or "").strip().lower()
+    if norm_kind and norm_kind != "all":
+        return {
+            **payload,
+            "items": [
+                item for item in payload.get("items", [])
+                if str(item.get("kind") or "").lower() == norm_kind
+            ],
+        }
+    return payload
 
 
 # ---------------------------------------------------------------------------
@@ -16813,36 +18951,42 @@ async def get_dashboard_themes():
     normalised definition under `definition`, so the client can apply
     them without a stub.
     """
-    config = load_config()
-    active = cfg_get(config, "dashboard", "theme", default="default")
-    user_themes = _discover_user_themes()
-    seen = set()
-    themes = []
-    for t in _BUILTIN_DASHBOARD_THEMES:
-        seen.add(t["name"])
-        themes.append(t)
-    for t in user_themes:
-        if t["name"] in seen:
-            continue
-        themes.append({
-            "name": t["name"],
-            "label": t["label"],
-            "description": t["description"],
-            "definition": t,
-        })
-        seen.add(t["name"])
-    return {"themes": themes, "active": active}
+    def _run():
+        config = load_config()
+        active = cfg_get(config, "dashboard", "theme", default="default")
+        user_themes = _discover_user_themes()
+        seen = set()
+        themes = []
+        for t in _BUILTIN_DASHBOARD_THEMES:
+            seen.add(t["name"])
+            themes.append(t)
+        for t in user_themes:
+            if t["name"] in seen:
+                continue
+            themes.append({
+                "name": t["name"],
+                "label": t["label"],
+                "description": t["description"],
+                "definition": t,
+            })
+            seen.add(t["name"])
+        return {"themes": themes, "active": active}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/dashboard/theme")
 async def set_dashboard_theme(body: ThemeSetBody):
     """Set the active dashboard theme (persists to config.yaml)."""
-    config = load_config()
-    if "dashboard" not in config:
-        config["dashboard"] = {}
-    config["dashboard"]["theme"] = body.name
-    save_config(config)
-    return {"ok": True, "theme": body.name}
+    def _run():
+        config = load_config()
+        if "dashboard" not in config:
+            config["dashboard"] = {}
+        config["dashboard"]["theme"] = body.name
+        save_config(config)
+        return {"ok": True, "theme": body.name}
+
+    return await asyncio.to_thread(_run)
 
 
 # Curated font-override ids. Kept in sync with FONT_CHOICES in
@@ -16862,11 +19006,14 @@ _FONT_CHOICES = frozenset({
 @app.get("/api/dashboard/font")
 async def get_dashboard_font():
     """Return the active font override (``"theme"`` = use the theme's font)."""
-    config = load_config()
-    font = cfg_get(config, "dashboard", "font", default=_FONT_DEFAULT_ID)
-    if font not in _FONT_CHOICES:
-        font = _FONT_DEFAULT_ID
-    return {"font": font}
+    def _run():
+        config = load_config()
+        font = cfg_get(config, "dashboard", "font", default=_FONT_DEFAULT_ID)
+        if font not in _FONT_CHOICES:
+            font = _FONT_DEFAULT_ID
+        return {"font": font}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.put("/api/dashboard/font")
@@ -16878,13 +19025,16 @@ async def set_dashboard_font(body: FontSetBody):
     coerced to ``"theme"`` rather than 400'd so a stale client can't wedge
     the picker.
     """
-    font = body.font if body.font in _FONT_CHOICES else _FONT_DEFAULT_ID
-    config = load_config()
-    if "dashboard" not in config:
-        config["dashboard"] = {}
-    config["dashboard"]["font"] = font
-    save_config(config)
-    return {"ok": True, "font": font}
+    def _run():
+        font = body.font if body.font in _FONT_CHOICES else _FONT_DEFAULT_ID
+        config = load_config()
+        if "dashboard" not in config:
+            config["dashboard"] = {}
+        config["dashboard"]["font"] = font
+        save_config(config)
+        return {"ok": True, "font": font}
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -17053,65 +19203,80 @@ def _get_dashboard_plugins(force_rescan: bool = False) -> list:
 @app.get("/api/dashboard/plugins")
 async def get_dashboard_plugins():
     """Return discovered dashboard plugins (excludes user-hidden and non-enabled ones)."""
-    plugins = _get_dashboard_plugins()
-    # Read user's hidden plugins list from config.
-    config = load_config()
-    hidden: list = cfg_get(config, "dashboard", "hidden_plugins", default=[]) or []
-    # Gate: only serve user plugins that are in plugins.enabled and not
-    # in plugins.disabled.  This prevents the frontend from loading JS/CSS
-    # from plugins the user has not explicitly activated.  (#46435)
-    try:
-        from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set
-        enabled_set = _get_enabled_set()
-        disabled_set = _get_disabled_set()
-    except Exception:
-        enabled_set = set()
-        disabled_set = set()
+    def _run():
+        plugins = _get_dashboard_plugins()
+        # Read user's hidden plugins list from config.
+        config = load_config()
+        hidden: list = cfg_get(config, "dashboard", "hidden_plugins", default=[]) or []
+        # Gate: only serve user plugins that are in plugins.enabled and not
+        # in plugins.disabled.  This prevents the frontend from loading JS/CSS
+        # from plugins the user has not explicitly activated.  (#46435)
+        try:
+            from hermes_cli.plugins_cmd import _get_enabled_set, _get_disabled_set
+            enabled_set = _get_enabled_set()
+            disabled_set = _get_disabled_set()
+        except Exception:
+            enabled_set = set()
+            disabled_set = set()
 
-    def _is_active(p: dict) -> bool:
-        name = p.get("name", "")
-        if name in hidden:
-            return False
-        if p.get("source") == "user":
-            if name in disabled_set:
+        def _is_active(p: dict) -> bool:
+            name = p.get("name", "")
+            if name in hidden:
                 return False
-            if name not in enabled_set:
-                return False
-        elif p.get("source") == "bundled":
-            if name in disabled_set:
-                return False
-        return True
+            if p.get("source") == "user":
+                if name in disabled_set:
+                    return False
+                if name not in enabled_set:
+                    return False
+            elif p.get("source") == "bundled":
+                if name in disabled_set:
+                    return False
+            return True
 
-    # Strip internal fields before sending to frontend.
-    return [
-        {k: v for k, v in p.items() if not k.startswith("_")}
-        for p in plugins
-        if _is_active(p)
-    ]
+        # Strip internal fields before sending to frontend.
+        return [
+            {k: v for k, v in p.items() if not k.startswith("_")}
+            for p in plugins
+            if _is_active(p)
+        ]
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/dashboard/plugins/rescan")
 async def rescan_dashboard_plugins():
     """Force re-scan of dashboard plugins."""
-    plugins = _get_dashboard_plugins(force_rescan=True)
-    return {"ok": True, "count": len(plugins)}
+    def _run():
+        _invalidate_messaging_catalog_cache()
+        plugins = _get_dashboard_plugins(force_rescan=True)
+        return {"ok": True, "count": len(plugins)}
+
+    return await asyncio.to_thread(_run)
 
 
 def _strip_dashboard_manifest(p: Dict[str, Any]) -> Dict[str, Any]:
     return {k: v for k, v in p.items() if not k.startswith("_")}
 
 
-_PLUGINS_HUB_CACHE_TTL_SECONDS = 5.0
-_plugins_hub_cache: Optional[Dict[str, Any]] = None
-_plugins_hub_cache_expires_at = 0.0
+_PLUGINS_HUB_CACHE_TTL_SECONDS = 60.0
+_PLUGINS_HUB_CACHE_MAX_ENTRIES = 16
+# Maps normalized HERMES_HOME str -> (expires_at_monotonic, payload)
+_plugins_hub_cache: Dict[str, Tuple[float, Dict[str, Any]]] = {}
 _plugins_hub_cache_lock = threading.Lock()
 
 
+def _plugins_hub_cache_key() -> str:
+    home = get_hermes_home()
+    try:
+        return os.path.normcase(str(home.resolve()))
+    except OSError:
+        return os.path.normcase(str(home))
+
+
 def _invalidate_plugins_hub_cache() -> None:
-    global _plugins_hub_cache, _plugins_hub_cache_expires_at
     with _plugins_hub_cache_lock:
-        _plugins_hub_cache = None
-        _plugins_hub_cache_expires_at = 0.0
+        _plugins_hub_cache.clear()
+    _invalidate_messaging_catalog_cache()
 
 
 _plugins_hub_probe_inflight: set = set()
@@ -17159,15 +19324,17 @@ def _merged_plugins_hub(force_refresh: bool = False) -> Dict[str, Any]:
     and cheap. In particular, do not execute tool ``check_fn`` probes here —
     those can trigger imports, auth/network checks, and other synchronous work
     that starves the root event loop. We only consume last-known cached tool
-    availability, and we memoize the assembled payload briefly to collapse the
-    dashboard's bursty duplicate fetches.
+    availability, and we memoize the assembled payload briefly per profile
+    ``HERMES_HOME`` to collapse the dashboard's bursty duplicate fetches without
+    cross-profile cache poisoning.
     """
-    global _plugins_hub_cache, _plugins_hub_cache_expires_at
+    cache_key = _plugins_hub_cache_key()
     now = time.monotonic()
     if not force_refresh:
         with _plugins_hub_cache_lock:
-            if _plugins_hub_cache is not None and now < _plugins_hub_cache_expires_at:
-                return _plugins_hub_cache
+            entry = _plugins_hub_cache.get(cache_key)
+            if entry is not None and now < entry[0]:
+                return entry[1]
 
     started_at = time.monotonic()
     from hermes_cli.plugins_cmd import (
@@ -17303,40 +19470,58 @@ def _merged_plugins_hub(force_refresh: bool = False) -> Dict[str, Any]:
             len(memory_providers),
         )
     with _plugins_hub_cache_lock:
-        _plugins_hub_cache = payload
-        _plugins_hub_cache_expires_at = time.monotonic() + _PLUGINS_HUB_CACHE_TTL_SECONDS
+        if (
+            cache_key not in _plugins_hub_cache
+            and len(_plugins_hub_cache) >= _PLUGINS_HUB_CACHE_MAX_ENTRIES
+        ):
+            oldest = min(_plugins_hub_cache, key=lambda k: _plugins_hub_cache[k][0])
+            _plugins_hub_cache.pop(oldest, None)
+        _plugins_hub_cache[cache_key] = (
+            time.monotonic() + _PLUGINS_HUB_CACHE_TTL_SECONDS,
+            payload,
+        )
     return payload
 
 
 @app.get("/api/dashboard/plugins/hub")
-async def get_plugins_hub(request: Request):
+async def get_plugins_hub(request: Request, profile: Optional[str] = None):
     """Unified agent plugins + dashboard extension metadata (session protected)."""
     _require_token(request)
+
+    def _run():
+        with _config_profile_scope(profile):
+            return _merged_plugins_hub()
+
     try:
-        return await asyncio.to_thread(_merged_plugins_hub)
+        return await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.warning("plugins/hub failed: %s", exc)
         raise HTTPException(status_code=500, detail="Failed to build plugins hub.") from exc
 
 
 @app.post("/api/dashboard/agent-plugins/install")
-async def post_agent_plugin_install(request: Request, body: _AgentPluginInstallBody):
+async def post_agent_plugin_install(
+    request: Request, body: _AgentPluginInstallBody, profile: Optional[str] = None
+):
     _require_token(request)
 
     def _run():
         from hermes_cli.plugins_cmd import dashboard_install_plugin
 
-        result = dashboard_install_plugin(
-            body.identifier.strip(),
-            force=body.force,
-            enable=body.enable,
-        )
-        if not result.get("ok"):
-            raise HTTPException(
-                status_code=400,
-                detail=result.get("error") or "Install failed.",
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            result = dashboard_install_plugin(
+                body.identifier.strip(),
+                force=body.force,
+                enable=body.enable,
             )
-        _get_dashboard_plugins(force_rescan=True)
+            if not result.get("ok"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=result.get("error") or "Install failed.",
+                )
+            _get_dashboard_plugins(force_rescan=True)
         _invalidate_plugins_hub_cache()
         # Strip internal paths from the response
         result.pop("after_install_path", None)
@@ -17354,16 +19539,19 @@ def _validate_plugin_name(name: str) -> str:
 
 
 @app.post("/api/dashboard/agent-plugins/{name:path}/enable")
-async def post_agent_plugin_enable(request: Request, name: str):
+async def post_agent_plugin_enable(
+    request: Request, name: str, profile: Optional[str] = None
+):
     _require_token(request)
     name = _validate_plugin_name(name)
 
     def _run():
         from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
 
-        result = dashboard_set_agent_plugin_enabled(name, enabled=True)
-        if not result.get("ok"):
-            raise HTTPException(status_code=400, detail=result.get("error") or "Enable failed.")
+        with _config_profile_scope(profile):
+            result = dashboard_set_agent_plugin_enabled(name, enabled=True)
+            if not result.get("ok"):
+                raise HTTPException(status_code=400, detail=result.get("error") or "Enable failed.")
         _invalidate_plugins_hub_cache()
         return result
 
@@ -17371,16 +19559,19 @@ async def post_agent_plugin_enable(request: Request, name: str):
 
 
 @app.post("/api/dashboard/agent-plugins/{name:path}/disable")
-async def post_agent_plugin_disable(request: Request, name: str):
+async def post_agent_plugin_disable(
+    request: Request, name: str, profile: Optional[str] = None
+):
     _require_token(request)
     name = _validate_plugin_name(name)
 
     def _run():
         from hermes_cli.plugins_cmd import dashboard_set_agent_plugin_enabled
 
-        result = dashboard_set_agent_plugin_enabled(name, enabled=False)
-        if not result.get("ok"):
-            raise HTTPException(status_code=400, detail=result.get("error") or "Disable failed.")
+        with _config_profile_scope(profile):
+            result = dashboard_set_agent_plugin_enabled(name, enabled=False)
+            if not result.get("ok"):
+                raise HTTPException(status_code=400, detail=result.get("error") or "Disable failed.")
         _invalidate_plugins_hub_cache()
         return result
 
@@ -17388,17 +19579,20 @@ async def post_agent_plugin_disable(request: Request, name: str):
 
 
 @app.post("/api/dashboard/agent-plugins/{name:path}/update")
-async def post_agent_plugin_update(request: Request, name: str):
+async def post_agent_plugin_update(
+    request: Request, name: str, profile: Optional[str] = None
+):
     _require_token(request)
     name = _validate_plugin_name(name)
 
     def _run():
         from hermes_cli.plugins_cmd import dashboard_update_user_plugin
 
-        result = dashboard_update_user_plugin(name)
-        if not result.get("ok"):
-            raise HTTPException(status_code=400, detail=result.get("error") or "Update failed.")
-        _get_dashboard_plugins(force_rescan=True)
+        with _config_profile_scope(profile):
+            result = dashboard_update_user_plugin(name)
+            if not result.get("ok"):
+                raise HTTPException(status_code=400, detail=result.get("error") or "Update failed.")
+            _get_dashboard_plugins(force_rescan=True)
         _invalidate_plugins_hub_cache()
         return result
 
@@ -17406,17 +19600,20 @@ async def post_agent_plugin_update(request: Request, name: str):
 
 
 @app.delete("/api/dashboard/agent-plugins/{name:path}")
-async def delete_agent_plugin(request: Request, name: str):
+async def delete_agent_plugin(
+    request: Request, name: str, profile: Optional[str] = None
+):
     _require_token(request)
     name = _validate_plugin_name(name)
 
     def _run():
         from hermes_cli.plugins_cmd import dashboard_remove_user_plugin
 
-        result = dashboard_remove_user_plugin(name)
-        if not result.get("ok"):
-            raise HTTPException(status_code=400, detail=result.get("error") or "Remove failed.")
-        _get_dashboard_plugins(force_rescan=True)
+        with _config_profile_scope(profile):
+            result = dashboard_remove_user_plugin(name)
+            if not result.get("ok"):
+                raise HTTPException(status_code=400, detail=result.get("error") or "Remove failed.")
+            _get_dashboard_plugins(force_rescan=True)
         _invalidate_plugins_hub_cache()
         return result
 
@@ -17424,7 +19621,9 @@ async def delete_agent_plugin(request: Request, name: str):
 
 
 @app.put("/api/dashboard/plugin-providers")
-async def put_plugin_providers(request: Request, body: _PluginProvidersPutBody):
+async def put_plugin_providers(
+    request: Request, body: _PluginProvidersPutBody, profile: Optional[str] = None
+):
     """Persist memory provider / context engine selection (writes config.yaml)."""
     _require_token(request)
 
@@ -17434,40 +19633,49 @@ async def put_plugin_providers(request: Request, body: _PluginProvidersPutBody):
             _save_memory_provider,
         )
 
-        if body.memory_provider is not None:
-            memory_provider = _normalize_memory_provider_name(body.memory_provider)
-            _require_memory_provider_ready(memory_provider)
-            _save_memory_provider(memory_provider)
-        if body.context_engine is not None:
-            _save_context_engine(body.context_engine)
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            if body.memory_provider is not None:
+                memory_provider = _normalize_memory_provider_name(body.memory_provider)
+                _require_memory_provider_ready(memory_provider)
+                _save_memory_provider(memory_provider)
+            if body.context_engine is not None:
+                _save_context_engine(body.context_engine)
         _invalidate_plugins_hub_cache()
+        _invalidate_gateway_config_cache_safe()
         return {"ok": True}
 
     return await asyncio.to_thread(_run)
 
 
 @app.post("/api/dashboard/plugins/{name:path}/visibility")
-async def post_plugin_visibility(request: Request, name: str, body: _PluginVisibilityBody):
+async def post_plugin_visibility(
+    request: Request,
+    name: str,
+    body: _PluginVisibilityBody,
+    profile: Optional[str] = None,
+):
     """Toggle a plugin's sidebar visibility (persists to config.yaml dashboard.hidden_plugins)."""
     _require_token(request)
     name = _validate_plugin_name(name)
 
     def _run():
-        config = load_config()
-        if "dashboard" not in config or not isinstance(config.get("dashboard"), dict):
-            config["dashboard"] = {}
-        hidden_list: list = config["dashboard"].get("hidden_plugins") or []
-        if not isinstance(hidden_list, list):
-            hidden_list = []
+        with _config_profile_scope(getattr(body, "profile", None) or profile):
+            config = load_config()
+            if "dashboard" not in config or not isinstance(config.get("dashboard"), dict):
+                config["dashboard"] = {}
+            hidden_list: list = config["dashboard"].get("hidden_plugins") or []
+            if not isinstance(hidden_list, list):
+                hidden_list = []
 
-        if body.hidden and name not in hidden_list:
-            hidden_list.append(name)
-        elif not body.hidden and name in hidden_list:
-            hidden_list.remove(name)
+            if body.hidden and name not in hidden_list:
+                hidden_list.append(name)
+            elif not body.hidden and name in hidden_list:
+                hidden_list.remove(name)
 
-        config["dashboard"]["hidden_plugins"] = hidden_list
-        save_config(config)
+            config["dashboard"]["hidden_plugins"] = hidden_list
+            save_config(config)
         _invalidate_plugins_hub_cache()
+        _invalidate_gateway_config_cache_safe()
         return {"ok": True, "name": name, "hidden": body.hidden}
 
     return await asyncio.to_thread(_run)
@@ -17974,6 +20182,7 @@ def start_server(
         ws_ping_interval=None if _is_loopback else 20.0,
         ws_ping_timeout=None if _is_loopback else 20.0,
         ws_max_size=_DESKTOP_ATTACHMENT_WS_MAX_BYTES,
+        timeout_keep_alive=65 if _is_loopback else 5,
     )
     server = uvicorn.Server(config)
 

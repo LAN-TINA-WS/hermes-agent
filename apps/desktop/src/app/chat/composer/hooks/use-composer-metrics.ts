@@ -191,7 +191,6 @@ export function useComposerMetrics({
     }
   }, [composerRef])
 
-  // Pill compacts on real width (tile/pane), OR when stacked for any reason
-  // (viewport-narrow / wrapped) so the controls row never over-runs.
-  return { compactPill: compactPill || narrow || tight, stacked: expanded || narrow || tight }
+  // Compact the model pill on tight/narrow widths or compact floating surfaces.
+  return { compactPill: narrow || tight || (poppedOut && compactPill), stacked: expanded || narrow || tight }
 }

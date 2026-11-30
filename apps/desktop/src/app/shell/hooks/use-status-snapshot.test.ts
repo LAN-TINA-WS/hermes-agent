@@ -143,19 +143,24 @@ describe('useStatusSnapshot', () => {
     renderHook(() => useStatusSnapshot('open', requestGateway))
     await flushAsync()
 
-    expect(requestGatewayMock).toHaveBeenCalledTimes(2)
+    // Single-RPC fast path calls setup.runtime_check first and only falls back
+    // to setup.status if provider_configured is absent from the response.
+    expect(requestGatewayMock).toHaveBeenCalledTimes(1)
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(60_000)
     })
 
-    expect(requestGatewayMock).toHaveBeenCalledTimes(2)
+    expect(requestGatewayMock).toHaveBeenCalledTimes(1)
 
     await act(async () => {
       setup.resolve({ provider_configured: true })
       runtime.resolve({ ok: true })
       await vi.advanceTimersByTimeAsync(0)
     })
+
+    // Legacy response without provider_configured triggered setup.status fallback.
+    expect(requestGatewayMock).toHaveBeenCalledTimes(2)
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(59_999)

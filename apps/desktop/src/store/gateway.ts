@@ -24,6 +24,7 @@ const isOpen = (gateway: HermesGateway | null): boolean => gateway?.connectionSt
 
 interface RegistryConfig {
   onEvent: (event: GatewayEvent) => void
+  onProfileReconnect?: (profile: string) => void
 }
 
 // ── Secondary (pool) backends ──────────────────────────────────────────────
@@ -39,6 +40,10 @@ interface Secondary {
   // While true the entry auto-reconnects on drop; pruning flips it off so a
   // deliberate close doesn't trigger the backoff loop.
   wantOpen: boolean
+  // Distinguishes a true reconnect (open -> closed/error -> open) from the
+  // initial connect so profile-scoped cache/tile reset fires only on recovery.
+  hasOpened: boolean
+  wasDisconnected: boolean
 }
 
 // ── HMR-stable module state ─────────────────────────────────────────────────
@@ -122,6 +127,10 @@ export function setPrimaryGateway(gateway: HermesGateway | null, profile = 'defa
   g.primaryProfile = normKey(profile)
 }
 
+export function primaryGatewayProfile(): string {
+  return g.primaryProfile
+}
+
 export function isActivePrimary(): boolean {
   return g.activeKey === g.primaryProfile
 }
@@ -132,6 +141,30 @@ export function activeGateway(): HermesGateway | null {
   }
 
   return g.secondaries.get(g.activeKey)?.gateway ?? g.primaryGateway
+}
+
+/** Resolve the gateway socket that owns `profile` (or the active gateway when
+ *  `profile` is omitted/empty). Returns null if a secondary profile has no
+ *  open/registered socket. */
+export function getGatewayForProfile(profile?: string | null): HermesGateway | null {
+  if (!profile || !profile.trim()) {
+    return activeGateway()
+  }
+
+  const key = normKey(profile)
+
+  if (key === g.primaryProfile) {
+    return g.primaryGateway
+  }
+
+  return g.secondaries.get(key)?.gateway ?? null
+}
+
+/** Notify the registered reconnect handler that `profile`'s socket recovered
+ *  from a disconnect (covers primary reconnects via use-gateway-boot or
+ *  ensureGatewayOpen as well as secondary pool reconnects). */
+export function notifyProfileReconnected(profile?: string | null): void {
+  g.config?.onProfileReconnect?.(normKey(profile ?? g.primaryProfile))
 }
 
 // Mirror a backend's connection state into the global composer state, but only
@@ -260,7 +293,9 @@ function createSecondary(profile: string, wantOpen = true): Secondary {
     reconnectAttempt: 0,
     reconnecting: false,
     connectPromise: null,
-    wantOpen
+    wantOpen,
+    hasOpened: false,
+    wasDisconnected: false
   }
 
   entry.offEvent = gateway.onEvent(event => g.config?.onEvent({ ...event, profile }))
@@ -268,10 +303,23 @@ function createSecondary(profile: string, wantOpen = true): Secondary {
     reportGatewayState(profile, state)
 
     if (state === 'open') {
+      const reconnected = entry.hasOpened && entry.wasDisconnected
+      entry.hasOpened = true
+      entry.wasDisconnected = false
       entry.reconnectAttempt = 0
       clearTimer(entry)
-    } else if ((state === 'closed' || state === 'error') && entry.wantOpen) {
-      scheduleReconnect(entry)
+
+      if (reconnected) {
+        g.config?.onProfileReconnect?.(profile)
+      }
+    } else if (state === 'closed' || state === 'error') {
+      if (entry.hasOpened) {
+        entry.wasDisconnected = true
+      }
+
+      if (entry.wantOpen) {
+        scheduleReconnect(entry)
+      }
     }
   })
 

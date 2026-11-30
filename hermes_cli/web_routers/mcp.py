@@ -135,6 +135,15 @@ async def remove_mcp_server(name: str, profile: Optional[str] = None):
     def _run():
         with _config_profile_scope(profile):
             removed = _remove_mcp_server(name)
+            if removed:
+                # Mirror CLI `cmd_mcp_remove`: evict cached OAuth provider &
+                # delete persisted tokens so deleted servers don't leak creds.
+                try:
+                    from tools.mcp_oauth_manager import get_manager
+
+                    get_manager().remove(name)
+                except Exception:
+                    _log.debug("Could not clear OAuth state for '%s'", name, exc_info=True)
         if not removed:
             raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
         return {"ok": True}
@@ -341,15 +350,18 @@ async def set_mcp_server_enabled(
     can be re-enabled without re-entering their settings.
     """
     def _run():
+        from hermes_cli.config import _CONFIG_LOCK
+
         with _config_profile_scope(body.profile or profile):
-            cfg = load_config()
-            servers = cfg.get("mcp_servers")
-            if not isinstance(servers, dict) or name not in servers:
-                raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
-            if not isinstance(servers[name], dict):
-                raise HTTPException(status_code=400, detail="Malformed server config")
-            servers[name]["enabled"] = bool(body.enabled)
-            save_config(cfg)
+            with _CONFIG_LOCK:
+                cfg = load_config()
+                servers = cfg.get("mcp_servers")
+                if not isinstance(servers, dict) or name not in servers:
+                    raise HTTPException(status_code=404, detail=f"Server '{name}' not found")
+                if not isinstance(servers[name], dict):
+                    raise HTTPException(status_code=400, detail="Malformed server config")
+                servers[name]["enabled"] = bool(body.enabled)
+                save_config(cfg)
         return {"ok": True, "name": name, "enabled": bool(body.enabled)}
 
     return await asyncio.to_thread(_run)
@@ -376,10 +388,20 @@ async def list_mcp_catalog(profile: Optional[str] = None):
         try:
             with _config_profile_scope(profile):
                 catalog_entries = list(mcp_catalog.list_catalog())
-                installed_state = {
-                    e.name: (mcp_catalog.is_installed(e.name), mcp_catalog.is_enabled(e.name))
-                    for e in catalog_entries
-                }
+                installed = mcp_catalog.installed_servers()
+
+            def _entry_enabled(cfg: Any) -> bool:
+                if not isinstance(cfg, dict) or not cfg:
+                    return False
+                enabled = cfg.get("enabled", True)
+                if isinstance(enabled, str):
+                    return enabled.lower() in {"true", "1", "yes"}
+                return bool(enabled)
+
+            installed_state = {
+                e.name: (e.name in installed, _entry_enabled(installed.get(e.name)))
+                for e in catalog_entries
+            }
             for entry in catalog_entries:
                 auth = entry.auth
                 transport = entry.transport
@@ -454,10 +476,23 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
         if entry is None:
             raise HTTPException(status_code=404, detail=f"No catalog entry '{name}'")
         if body.env:
+            from hermes_cli.mcp_config import _env_key_for_server, _strip_bearer_prefix
+
+            bearer_env_key = (
+                _env_key_for_server(entry.name)
+                if entry.transport.type == "http" and entry.auth.type == "api_key"
+                else None
+            )
             with _config_profile_scope(effective_profile):
                 for k, v in body.env.items():
                     if v:
-                        save_env_value(k, v)
+                        val = (
+                            _strip_bearer_prefix(v)
+                            if bearer_env_key and k == bearer_env_key
+                            else v
+                        )
+                        if val:
+                            save_env_value(k, val)
         return entry
 
     entry = await asyncio.to_thread(_prepare)
@@ -471,9 +506,13 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
         # the first clone is still running.
         action = _mcp_install_action_name(name)
         try:
+            spawn_kwargs: Dict[str, Any] = {}
+            if not body.enable:
+                spawn_kwargs["env_overrides"] = {"HERMES_MCP_INSTALL_ENABLE": "0"}
             _spawn_hermes_action(
                 _profile_cli_args(effective_profile) + ["mcp", "install", name],
                 action,
+                **spawn_kwargs,
             )
         except HTTPException:
             raise
@@ -489,7 +528,7 @@ async def install_mcp_catalog_entry(body: MCPCatalogInstall, profile: Optional[s
     # setting it here works; keep it explicit for clarity).
     def _install_scoped():
         with _config_profile_scope(effective_profile):
-            mcp_catalog.install_entry(entry, enable=body.enable)
+            mcp_catalog.install_entry(entry, enable=body.enable, non_interactive=True)
 
     try:
         await asyncio.to_thread(_install_scoped)

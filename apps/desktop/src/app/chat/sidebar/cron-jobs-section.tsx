@@ -97,15 +97,51 @@ export function SidebarCronJobsSection({
   const visible = usePaneVisible()
 
   // One clock for the whole section (rows are pure) so the countdowns tick
-  // without re-rendering the rest of the sidebar. Only runs while expanded and visible.
+  // without re-rendering the rest of the sidebar. Only runs while expanded,
+  // pane-visible, and the document itself is visible.
   useEffect(() => {
     if (!open || !visible) {
       return
     }
 
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    let id: number | null = null
 
-    return () => window.clearInterval(id)
+    const stop = () => {
+      if (id !== null) {
+        window.clearInterval(id)
+        id = null
+      }
+    }
+
+    const start = () => {
+      setNowMs(Date.now())
+
+      if (id === null && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
+        id = window.setInterval(() => setNowMs(Date.now()), 1000)
+      }
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        start()
+      } else {
+        stop()
+      }
+    }
+
+    start()
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange)
+    }
+
+    return () => {
+      stop()
+
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange)
+      }
+    }
   }, [open, visible])
 
   // Upcoming first (soonest next run), jobs with no next run sink to the bottom,
@@ -139,13 +175,17 @@ export function SidebarCronJobsSection({
     <SidebarGroup className="shrink-0 p-0 pb-1">
       <div className="group/section flex shrink-0 items-center justify-between pb-1 pt-1.5">
         <button
-          className="group/section-label flex w-fit min-w-0 items-center gap-1 bg-transparent text-left leading-none"
+          aria-expanded={open}
+          className="group/section-label flex min-w-0 flex-1 cursor-pointer items-center gap-1 bg-transparent text-left leading-none"
           onClick={onToggle}
           type="button"
         >
           <SidebarPanelLabel>{label}</SidebarPanelLabel>
           <DisclosureCaret
-            className="text-(--ui-text-tertiary) opacity-0 transition group-hover/section-label:opacity-100"
+            className={cn(
+              'text-(--ui-text-tertiary) transition',
+              !open ? 'opacity-65 group-hover/section-label:opacity-100' : 'opacity-0 group-hover/section-label:opacity-100'
+            )}
             open={open}
           />
         </button>
@@ -278,7 +318,7 @@ function CronJobSidebarRow({
                   )}
                 />
               </span>
-              <span className="min-w-0 truncate text-[0.8125rem] text-(--ui-text-secondary) group-hover/cron:text-foreground">
+              <span className="min-w-0 truncate text-[length:var(--app-font-size,0.875rem)] text-(--ui-text-secondary) group-hover/cron:text-foreground">
                 {label}
               </span>
               <DisclosureCaret

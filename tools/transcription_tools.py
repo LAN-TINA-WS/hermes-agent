@@ -304,6 +304,7 @@ def _try_lazy_install_stt() -> bool:
     installs it. This function re-checks dynamically after installation so
     the provider can use it immediately without a process restart.
     """
+    global _HAS_FASTER_WHISPER
     try:
         from tools.lazy_deps import ensure
         # prompt=False: never raise a blocking input() prompt mid-session.
@@ -314,6 +315,7 @@ def _try_lazy_install_stt() -> bool:
         # Re-check dynamically after install
         import importlib.util as _iu
         if _iu.find_spec("faster_whisper"):
+            _HAS_FASTER_WHISPER = True
             return True
         logger.warning(
             "faster-whisper was installed but importlib still cannot find it "
@@ -1023,11 +1025,10 @@ def _get_provider(stt_config: dict) -> str:
             return "none"
 
         if provider == "mistral":
-            if _HAS_MISTRAL and _resolve_provider_key("MISTRAL_API_KEY", "mistral"):
+            if _resolve_provider_key("MISTRAL_API_KEY", "mistral"):
                 return "mistral"
             logger.warning(
-                "STT provider 'mistral' configured but mistralai package "
-                "not installed or MISTRAL_API_KEY not set"
+                "STT provider 'mistral' configured but MISTRAL_API_KEY not set"
             )
             return "none"
 
@@ -1629,23 +1630,24 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
     try:
         local_cfg = _load_stt_config().get("local") or {}
         # Lazy-load the model (downloads on first use, ~150 MB for 'base').
-        # Double-checked lock: concurrent voice messages must not both
-        # download/load the model (#24767).
-        if _local_model is None or _local_model_name != model_name:
-            with _local_model_lock:
-                if _local_model is None or _local_model_name != model_name:
-                    logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
-                    # Honour stt.local.device / stt.local.compute_type from config so
-                    # users on hosts where ``auto`` mis-detects (NVIDIA libs present but
-                    # not usable, etc.) can pin a working configuration (#9088).
-                    # _load_local_whisper_model retains the CUDA→CPU fallback for the
-                    # auto/CUDA paths.
-                    _local_model = _load_local_whisper_model(
-                        model_name,
-                        device=local_cfg.get("device", "auto"),
-                        compute_type=local_cfg.get("compute_type", "auto"),
-                    )
-                    _local_model_name = model_name
+        # Always acquire a local snapshot under _local_model_lock so a
+        # concurrent CUDA fallback reload can never leave another thread
+        # calling transcribe() on None.
+        with _local_model_lock:
+            if _local_model is None or _local_model_name != model_name:
+                logger.info("Loading faster-whisper model '%s' (first load downloads the model)...", model_name)
+                # Honour stt.local.device / stt.local.compute_type from config so
+                # users on hosts where ``auto`` mis-detects (NVIDIA libs present but
+                # not usable, etc.) can pin a working configuration (#9088).
+                # _load_local_whisper_model retains the CUDA→CPU fallback for the
+                # auto/CUDA paths.
+                _local_model = _load_local_whisper_model(
+                    model_name,
+                    device=local_cfg.get("device", "auto"),
+                    compute_type=local_cfg.get("compute_type", "auto"),
+                )
+                _local_model_name = model_name
+            model = _local_model
 
         # Shared hardened kwargs: VAD filter (default on), no cross-window
         # conditioning, language/initial_prompt resolution — one owner for
@@ -1655,7 +1657,7 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
         transcribe_kwargs = build_local_transcribe_kwargs(stt_config)
 
         try:
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
+            segments, info = model.transcribe(file_path, **transcribe_kwargs)
             transcript = _join_confident_segments(segments, local_config)
         except Exception as exc:
             # CUDA runtime libs sometimes only fail at dlopen-on-first-use,
@@ -1670,12 +1672,13 @@ def _transcribe_local(file_path: str, model_name: str) -> Dict[str, Any]:
                 "evicting cached model and retrying on CPU (int8).",
                 exc,
             )
-            _local_model = None
-            _local_model_name = None
-            from faster_whisper import WhisperModel
-            _local_model = WhisperModel(model_name, device="cpu", compute_type="int8")
-            _local_model_name = model_name
-            segments, info = _local_model.transcribe(file_path, **transcribe_kwargs)
+            with _local_model_lock:
+                if _local_model is model or _local_model is None or _local_model_name != model_name:
+                    from faster_whisper import WhisperModel
+                    _local_model = WhisperModel(model_name, device="cpu", compute_type="int8")
+                    _local_model_name = model_name
+                cpu_model = _local_model
+            segments, info = cpu_model.transcribe(file_path, **transcribe_kwargs)
             transcript = _join_confident_segments(segments, local_config)
 
         logger.info(
@@ -1716,9 +1719,12 @@ def _prepare_local_audio(file_path: str, work_dir: str) -> tuple[Optional[str], 
 
 
 def _convert_caf_to_wav(file_path: str) -> Optional[str]:
-    """Convert CAF to WAV using ffmpeg or afconvert (macOS)."""
-    audio_path = Path(file_path)
-    wav_path = os.path.join(audio_path.parent, f"{audio_path.stem}.wav")
+    """Convert CAF to a temporary WAV file using ffmpeg or afconvert (macOS).
+
+    Caller owns deletion of the returned temp path.
+    """
+    fd, wav_path = tempfile.mkstemp(prefix="hermes-caf-", suffix=".wav")
+    os.close(fd)
     ffmpeg = _find_ffmpeg_binary()
     if ffmpeg:
         try:
@@ -1738,6 +1744,10 @@ def _convert_caf_to_wav(file_path: str) -> Optional[str]:
             return wav_path
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
             logger.warning("afconvert CAF to WAV failed for %s: %s", file_path, e)
+    try:
+        os.unlink(wav_path)
+    except OSError:
+        pass
     return None
 
 
@@ -2401,15 +2411,33 @@ def _transcribe_prepared_audio(file_path: str, model: Optional[str] = None) -> D
         if error:
             return error
 
-    # Convert CAF (iMessage voice notes) to WAV for cloud STT providers.
+    # Convert CAF (iMessage voice notes) to a temporary WAV for cloud STT providers.
+    caf_temp_wav: Optional[str] = None
     if Path(file_path).suffix.lower() == ".caf" and provider not in ("local", "local_command"):
         converted = _convert_caf_to_wav(file_path)
         if converted:
+            caf_temp_wav = converted
             file_path = converted
         else:
             return {"success": False, "transcript": "",
                     "error": "CAF audio could not be converted to WAV."}
 
+    try:
+        return _dispatch_prepared_stt_provider(file_path, model, provider, stt_config)
+    finally:
+        if caf_temp_wav:
+            try:
+                os.unlink(caf_temp_wav)
+            except OSError:
+                pass
+
+
+def _dispatch_prepared_stt_provider(
+    file_path: str,
+    model: Optional[str],
+    provider: str,
+    stt_config: dict,
+) -> Dict[str, Any]:
     if provider == "local":
         local_cfg = stt_config.get("local") or {}
         model_name = _normalize_local_model(
@@ -2637,7 +2665,7 @@ def _resolve_openai_audio_client_config() -> tuple[str, str]:
 
     direct_api_key = resolve_openai_audio_api_key()
     if direct_api_key:
-        return direct_api_key, OPENAI_BASE_URL
+        return direct_api_key, (cfg_base_url or OPENAI_BASE_URL)
 
     managed_gateway = resolve_managed_tool_gateway("openai-audio")
     if managed_gateway is None:

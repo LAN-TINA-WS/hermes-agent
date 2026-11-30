@@ -1,6 +1,9 @@
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import type { AutomationBlueprint, AutomationBlueprintField } from '@/hermes'
+import { useI18n } from '@/i18n'
+import { localizeCronOption, localizeCronSlot } from '@/i18n/catalogs'
+import type { Locale } from '@/i18n/types'
 
 // The blueprint catalog is shared with the dashboard, so its deliver slot
 // defaults to "origin" (the chat/home-channel a dashboard or gateway job was
@@ -19,12 +22,21 @@ function isDeliverField(field: AutomationBlueprintField): boolean {
 // suite can assert the form seeds correctly without mounting React. The deliver
 // slot is special-cased: an "origin" default (or empty) becomes "local" so a
 // desktop-created job delivers to This desktop instead of nowhere.
-export function initialBlueprintValues(blueprint: AutomationBlueprint): Record<string, string> {
+export function initialBlueprintValues(blueprint: AutomationBlueprint, locale?: Locale): Record<string, string> {
   const out: Record<string, string> = {}
 
   for (const field of blueprint.fields) {
-    const seeded = field.default ?? ''
-    out[field.name] = isDeliverField(field) && (seeded === '' || seeded === 'origin') ? DESKTOP_DELIVER_DEFAULT : seeded
+    const rawDefault = field.default ?? ''
+
+    if (isDeliverField(field)) {
+      out[field.name] = rawDefault === '' || rawDefault === 'origin' ? DESKTOP_DELIVER_DEFAULT : rawDefault
+    } else if (rawDefault && field.type === 'text') {
+      out[field.name] =
+        localizeCronSlot(blueprint.key, field.name, { label: field.label, defaultValue: rawDefault }, locale)
+          .defaultValue ?? rawDefault
+    } else {
+      out[field.name] = rawDefault
+    }
   }
 
   return out
@@ -40,24 +52,36 @@ export function cleanBlueprintFieldError(message: string): string {
 // origin/dashboard-centric and even contradicts desktop semantics ("local =
 // save only" vs. This desktop), and the DeliverSelect is self-explanatory —
 // skip it for the deliver slot.
-export function blueprintSlotHelp(field: AutomationBlueprintField): string | undefined {
-  return field.help && field.type !== 'text' && !isDeliverField(field) ? field.help : undefined
+export function blueprintSlotHelp(
+  field: AutomationBlueprintField,
+  blueprintKey = '',
+  locale?: Locale
+): string | undefined {
+  if (!field.help || field.type === 'text' || isDeliverField(field)) {
+    return undefined
+  }
+
+  return localizeCronSlot(blueprintKey, field.name, { label: field.label, help: field.help }, locale).help
 }
 
 // Renders one blueprint slot's control (enum/weekdays → Select, time → time
 // input, else text). The deliver slot is handled separately by the dialog's
 // shared DeliverSelect, so it's not rendered here.
 export function BlueprintSlotControl({
+  blueprintKey = '',
   field,
   id,
   onChange,
   value
 }: {
+  blueprintKey?: string
   field: AutomationBlueprintField
   id: string
   onChange: (next: string) => void
   value: string
 }) {
+  const { locale } = useI18n()
+
   if (field.type === 'enum' || field.type === 'weekdays') {
     return (
       <Select onValueChange={onChange} value={value}>
@@ -67,7 +91,7 @@ export function BlueprintSlotControl({
         <SelectContent>
           {field.options.map(option => (
             <SelectItem key={option} value={option}>
-              {option}
+              {localizeCronOption(field.name, option, locale)}
             </SelectItem>
           ))}
         </SelectContent>
@@ -79,11 +103,18 @@ export function BlueprintSlotControl({
     return <Input id={id} onChange={event => onChange(event.target.value)} type="time" value={value} />
   }
 
+  const localized = localizeCronSlot(
+    blueprintKey,
+    field.name,
+    { label: field.label, help: field.help || undefined },
+    locale
+  )
+
   return (
     <Input
       id={id}
       onChange={event => onChange(event.target.value)}
-      placeholder={field.help || field.label}
+      placeholder={localized.help || localized.label}
       type="text"
       value={value}
     />

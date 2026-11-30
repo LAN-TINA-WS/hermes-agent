@@ -2816,6 +2816,8 @@ class BasePlatformAdapter(ABC):
         # mitigating indirect prompt injection from third parties in a shared
         # thread/channel.
         self._authorization_check: Optional[Callable[[str, Optional[str], Optional[str]], bool]] = None
+        self._gateway_runner: Optional[Any] = None
+        self._profile_name: Optional[str] = None
         # Auto-TTS on voice input: ``_auto_tts_default`` is the global default
         # (``voice.auto_tts`` in config.yaml, pushed by GatewayRunner on connect).
         # Per-chat overrides live in two sets populated from ``_voice_mode``:
@@ -3378,6 +3380,23 @@ class BasePlatformAdapter(ABC):
         as unverified background reference rather than authoritative input.
         """
         self._authorization_check = callback
+
+    def _resolve_gateway_runner(self) -> Optional[Any]:
+        """Return the owning GatewayRunner even when message handlers are closures.
+
+        Under ``multiplex_profiles=True``, ``GatewayRunner`` wraps
+        ``_handle_message`` in a profile-scoped closure that has no
+        ``__self__`` attribute. Resolve the explicit runner reference first so
+        adapter-side auth checks (Telegram inline buttons, Slack DM prefilter
+        and interactive actions) never silently degrade to env-only auth.
+        """
+        runner = getattr(self, "_gateway_runner", None) or getattr(self, "gateway_runner", None)
+        if runner is not None:
+            return runner
+        handler = getattr(self, "_message_handler", None)
+        if handler is not None:
+            return getattr(handler, "_gateway_runner", None) or getattr(handler, "__self__", None)
+        return None
 
     def _is_sender_authorized(
         self,
@@ -6612,7 +6631,7 @@ class BasePlatformAdapter(ABC):
 
         # Resolve profile from configured routes (None when no match / no routes)
         profile = None
-        runner = getattr(self, "gateway_runner", None)
+        runner = getattr(self, "gateway_runner", None) or getattr(self, "_gateway_runner", None)
         if runner is not None:
             try:
                 profile = runner._profile_name_for_source(
@@ -6639,6 +6658,8 @@ class BasePlatformAdapter(ABC):
                     "Profile resolution failed for %s/%s, defaulting to active profile",
                     self.platform, chat_id, exc_info=True,
                 )
+        if not profile:
+            profile = getattr(self, "_profile_name", None) or None
 
         source = SessionSource(
             platform=self.platform,

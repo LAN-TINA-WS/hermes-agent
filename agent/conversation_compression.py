@@ -1912,6 +1912,38 @@ _SYNTHETIC_USER_FLAGS = (
     "_dropped_toolcall_nudge",
 )
 
+_COMPACTION_EPHEMERAL_SCAFFOLDING_FLAGS = (
+    "_empty_recovery_synthetic",
+    "_empty_terminal_sentinel",
+    "_thinking_prefill",
+    "_verification_stop_synthetic",
+    "_pre_verify_synthetic",
+    "_kanban_stop_synthetic",
+    "_dropped_toolcall_nudge",
+)
+
+
+def _strip_ephemeral_scaffolding_for_compaction(
+    messages: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Drop in-memory retry/empty-recovery scaffolding before compaction commits.
+
+    ``_flush_messages_to_session_db`` already skips these flagged rows, but
+    they remain in the live in-memory ``messages`` list during a session.
+    Without stripping them before ``archive_and_compact``, compaction freezes
+    synthetic ``assistant("(empty)")`` + nudge pairs into durable SQLite rows
+    (losing their ``_``-prefixed flags), poisoning later turns into parroting
+    ``"(empty)"`` as a few-shot pattern.
+    """
+    return [
+        m
+        for m in messages
+        if not (
+            isinstance(m, dict)
+            and any(m.get(flag) for flag in _COMPACTION_EPHEMERAL_SCAFFOLDING_FLAGS)
+        )
+    ]
+
 
 def _is_real_user_message(message: Any) -> bool:
     """Distinguish human intent from user-role runtime scaffolding.
@@ -3075,6 +3107,8 @@ def compress_context(
                         f"({_aux_fail_err or 'unknown error'}). Recovered using main model — "
                         "check auxiliary.compression.model in config.yaml."
                     )
+
+        compressed = _strip_ephemeral_scaffolding_for_compaction(compressed)
 
         todo_snapshot = agent._todo_store.format_for_injection()
         if todo_snapshot:

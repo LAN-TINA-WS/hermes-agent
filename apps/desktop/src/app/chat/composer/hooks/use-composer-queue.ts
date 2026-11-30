@@ -95,9 +95,12 @@ export function useComposerQueue({
 
   const prevQueueKeyRef = useRef(activeQueueSessionKey)
   const drainingQueueRef = useRef(false)
+  const cancellingSessionsRef = useRef(new Set<string>())
+  const mountedRef = useRef(true)
   const drainFailuresRef = useRef(new Map<string, number>())
   const retryTimerRef = useRef<number | null>(null)
   const [retryTick, setRetryTick] = useState(0)
+  const [cancelTick, setCancelTick] = useState(0)
 
   const clearRetryTimer = useCallback(() => {
     if (retryTimerRef.current !== null && typeof window !== 'undefined') {
@@ -106,7 +109,15 @@ export function useComposerQueue({
     }
   }, [])
 
-  useEffect(() => () => clearRetryTimer(), [clearRetryTimer])
+  // eslint-disable-next-line no-restricted-syntax -- lifecycle unmount guard ref, not an atom mirror
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+      clearRetryTimer()
+    }
+  }, [clearRetryTimer])
 
   const beginQueuedEdit = (entry: QueuedPromptEntry) => {
     if (!activeQueueSessionKey || queueEdit) {
@@ -274,15 +285,28 @@ export function useComposerQueue({
       }
 
       if (busy) {
-        // Promote to the head, then interrupt. The gateway always emits a
-        // settle (message.complete + session.info running:false) when the
-        // turn unwinds, and the busy→false auto-drain below sends this entry.
-        // Unpark first: this interrupt exists to REACH the queue, so the
-        // settle drain must flow — unlike a Stop/Esc halt, which parks.
-        promoteQueuedPrompt(activeQueueSessionKey, id)
-        unparkQueuedPrompts(activeQueueSessionKey)
+        // Promote to the head, then interrupt. Hold auto-drain while an async
+        // `onCancel` (sending `session.interrupt`) is still in flight so Turn 2's
+        // `prompt.submit` doesn't race Turn 1's interrupt RPC or let Turn 1's
+        // settle clobber Turn 2's `busy=true`. Unpark first: this interrupt
+        // exists to REACH the queue, so the settle drain must flow — unlike a
+        // Stop/Esc halt.
+        const cancelKey = activeQueueSessionKey
+        promoteQueuedPrompt(cancelKey, id)
+        unparkQueuedPrompts(cancelKey)
         triggerHaptic('selection')
-        void Promise.resolve(onCancel())
+        const cancelResult = onCancel()
+
+        if (cancelResult && typeof (cancelResult as PromiseLike<unknown>).then === 'function') {
+          cancellingSessionsRef.current.add(cancelKey)
+          void Promise.resolve(cancelResult).finally(() => {
+            cancellingSessionsRef.current.delete(cancelKey)
+
+            if (mountedRef.current) {
+              setCancelTick(tick => tick + 1)
+            }
+          })
+        }
 
         return true
       }
@@ -302,7 +326,14 @@ export function useComposerQueue({
   // a stale-session 404) can't strand the entry permanently nor spin-loop. The
   // drain lock serializes sends; a remount/reconnect resets the failure counts.
   const autoDrainNext = useCallback(() => {
-    if (busy || queueParked || drainingQueueRef.current || !activeQueueSessionKey || retryTimerRef.current !== null) {
+    if (
+      busy ||
+      queueParked ||
+      drainingQueueRef.current ||
+      !activeQueueSessionKey ||
+      cancellingSessionsRef.current.has(activeQueueSessionKey) ||
+      retryTimerRef.current !== null
+    ) {
       return
     }
 
@@ -371,7 +402,7 @@ export function useComposerQueue({
     } else {
       clearRetryTimer()
     }
-  }, [autoDrainNext, busy, clearRetryTimer, queueParked, queuedPrompts.length, retryTick])
+  }, [autoDrainNext, busy, cancelTick, clearRetryTimer, queueParked, queuedPrompts.length, retryTick])
 
   // Queue-edit cleanup: on session swap the scope effect already stashed the
   // edit snapshot; only restore into the composer when still on the same scope.

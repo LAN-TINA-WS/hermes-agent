@@ -1,13 +1,20 @@
 import { useStore } from '@nanostores/react'
 import { atom, computed } from 'nanostores'
-import type { CSSProperties, ReactElement, PointerEvent as ReactPointerEvent } from 'react'
+import {
+  type CSSProperties,
+  type ReactElement,
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useState
+} from 'react'
 
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
 import { PALETTE_AREA, type PaletteContribution, paletteToggle } from '@/app/command-palette/contrib'
 import { type StatusbarItem } from '@/app/shell/statusbar-controls'
+import { TitlebarCenter } from '@/app/shell/titlebar-center'
 import { IdleMount } from '@/components/idle-mount'
 import { $layoutEditMode, toggleLayoutEditMode } from '@/components/pane-shell/edit-mode'
-import { allPaneIds, group, groupLeafIds, split } from '@/components/pane-shell/tree/model'
+import { allPaneIds, findGroupOfPane, group, groupLeafIds, split } from '@/components/pane-shell/tree/model'
 import { LayoutTreeRoot } from '@/components/pane-shell/tree/renderer'
 import type { DoubleTapContext } from '@/components/pane-shell/tree/renderer/drag-session'
 import {
@@ -36,6 +43,9 @@ import { Slot } from '@/contrib/react/slot'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
 import { discoverRuntimePlugins } from '@/contrib/runtime-loader'
+import type { Contribution } from '@/contrib/types'
+import { translateNow, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { sessionTitle as storedSessionTitle } from '@/lib/chat-runtime'
 import { Download, FileText, LayoutDashboard, PanelBottom, Terminal, Upload, Zap } from '@/lib/icons'
 import { type KeybindContribution, KEYBINDS_AREA } from '@/lib/keybinds/actions'
@@ -55,9 +65,17 @@ import {
 } from '@/store/layout'
 import { runExportProfileFlow, runImportProfileFlow } from '@/store/profile-share'
 import { $reviewOpen, closeReview, openReview, REVIEW_PANE_ID } from '@/store/review'
-import { $currentCwd, $selectedStoredSessionId, $sessions, $yoloActive, sessionMatchesStoredId } from '@/store/session'
+import {
+  $connection,
+  $currentCwd,
+  $selectedStoredSessionId,
+  $sessions,
+  $yoloActive,
+  sessionMatchesStoredId
+} from '@/store/session'
 import { watchSessionPins } from '@/store/session-pin-sync'
 import { $statusbarVisible } from '@/store/statusbar-prefs'
+import { $titlebarAlign } from '@/store/titlebar-align'
 
 import type { SessionDragPayload } from '../chat/composer/inline-refs'
 import { watchPreviewTiles } from '../chat/preview-tile'
@@ -94,9 +112,30 @@ import { ContribWiring, WiredPane } from './wiring'
 // toggles its header either way.
 // ---------------------------------------------------------------------------
 
-// ONE render identity for the workspace pane — syncWorkspaceTitle re-registers
-// the contribution (new title) and a fresh closure would remount the chat.
+// ONE render identity for the workspace pane — the contribution reads its live
+// title, headerVeto, and tabLead dynamically so switching sessions never
+// remounts the chat or churns `'panes'` when the main zone has no tab strip.
 const renderWorkspacePane = () => <WiredPane part="chatRoutes" />
+
+/** Live title of the primary workspace pane (updated without re-registering `'panes'`). */
+export const $workspaceTitle = atom(translateNow('chatExtras.newSession'))
+
+/** Self-subscribing tab status dot for the workspace pane (mounted only when
+ *  the main zone's tab strip is visible). */
+function WorkspaceTabLead() {
+  const selected = useStore($selectedStoredSessionId)
+  const sessions = useStore($sessions)
+
+  if (!selected) {
+    return null
+  }
+
+  const stored = sessions.find(s => sessionMatchesStoredId(s, selected)) ?? null
+
+  return <SessionStatusDot session={stored} storedSessionId={selected} />
+}
+
+const renderWorkspaceTabLead = () => <WorkspaceTabLead />
 
 // Boot-hidden panes mount behind display:none (instant-toggle contract) — defer
 // them to idle so they're off the first-paint path, warm before reveal.
@@ -134,11 +173,37 @@ const workspaceTabDrag = (event: ReactPointerEvent<HTMLElement>, onTap: () => vo
   return true
 }
 
+const workspaceContribution: Contribution = {
+  id: 'workspace',
+  area: 'panes',
+  // Live-retitled to the loaded session via $workspaceTitle without forcing a
+  // full `'panes'` re-registration on every session switch.
+  get title() {
+    return $workspaceTitle.get()
+  },
+  data: {
+    get headerVeto() {
+      return $workspaceIsPage.get()
+    },
+    get tabLead() {
+      return $selectedStoredSessionId.get() ? renderWorkspaceTabLead : undefined
+    },
+    placement: 'main',
+    minWidth: '22vw',
+    tabDrag: workspaceTabDrag,
+    tabWrap: wrapWorkspaceTab,
+    uncloseable: true
+  },
+  render: renderWorkspacePane
+}
+
 registry.registerMany([
   {
     id: 'sessions',
     area: 'panes',
-    title: 'sessions',
+    get title() {
+      return translateNow('shellExtras.paneTitles.sessions')
+    },
     // Collapsible: leaves the grid on narrow viewports (edge overlay instead).
     // dock: where a RE-ADOPTED pane lands (healed from a stale dismissal) —
     // its default-ish spot beside main, not a random same-placement stack.
@@ -153,24 +218,13 @@ registry.registerMany([
     },
     render: () => <WiredPane part="sidebar" />
   },
-  {
-    id: 'workspace',
-    area: 'panes',
-    // Live-retitled to the loaded session by syncWorkspaceTitle below.
-    title: 'New session',
-    data: {
-      placement: 'main',
-      minWidth: '22vw',
-      tabDrag: workspaceTabDrag,
-      tabWrap: wrapWorkspaceTab,
-      uncloseable: true
-    },
-    render: renderWorkspacePane
-  },
+  workspaceContribution,
   {
     id: 'terminal',
     area: 'panes',
-    title: 'terminal',
+    get title() {
+      return translateNow('shellExtras.paneTitles.terminal')
+    },
     // revealOnPreset: choosing a layout that places the terminal (e.g.
     // "Terminal deck") turns takeover on so the zone actually shows, instead of
     // staying collapsed behind the ⌃` toggle. height sizes the fixed track (a
@@ -180,13 +234,21 @@ registry.registerMany([
     // NO minHeight: a tool panel drags all the way down to its collapsed
     // header (the sash floors it at COLLAPSED_ZONE_PX and folds the zone to
     // its rail there). A real floor left a sliver of unusable terminal.
-    data: { placement: 'bottom', height: '20vh', maxHeight: '80vh', revealOnPreset: true },
+    data: {
+      placement: 'bottom',
+      height: '20vh',
+      maxHeight: '80vh',
+      revealOnPreset: true,
+      tabLead: () => <Terminal className="size-3.5 text-(--ui-text-tertiary)" />
+    },
     render: () => <WiredPane part="terminal" />
   },
   {
     id: 'files',
     area: 'panes',
-    title: 'files',
+    get title() {
+      return translateNow('shellExtras.paneTitles.files')
+    },
     // dock: re-adoption target after a stale dismissal (see sessions).
     data: {
       placement: 'right',
@@ -202,7 +264,9 @@ registry.registerMany([
   {
     id: 'review',
     area: 'panes',
-    title: 'review',
+    get title() {
+      return translateNow('shellExtras.paneTitles.review')
+    },
     // The second right sidebar: hidden until ⌘G ($reviewOpen) — bound below
     // like the other chrome toggles; its zone collapses while hidden.
     data: {
@@ -214,112 +278,6 @@ registry.registerMany([
       maxWidth: FILE_BROWSER_MAX_WIDTH
     },
     render: () => idle(<ReviewPaneContent />)
-  }
-])
-
-// ---------------------------------------------------------------------------
-// Chrome contributions. The title bar and status bar are fixed chrome outside
-// the grid, composable through these areas. Everything real lives in the real
-// components (TitlebarControls / useStatusbarItems). Sample PLUGIN
-// contributions don't live here — they're their own files under `src/plugins/`,
-// auto-discovered by discoverBundledPlugins() below.
-// ---------------------------------------------------------------------------
-
-registry.registerMany([
-  // Titlebar center stays empty on purpose: session title lives in tabs +
-  // sidebar; place/cwd lives in the sidebar project tree. Center is drag
-  // chrome (plugins can still contribute to titleBar.center if needed).
-  // Layout edit mode registers through the SAME declarative surfaces plugins
-  // use: a rebindable keybind (collision-checked in the panel) + a ⌘K row
-  // whose hotkey hint tracks the live binding.
-  {
-    id: 'layout.editMode',
-    area: KEYBINDS_AREA,
-    data: {
-      id: 'layout.editMode',
-      label: 'Toggle layout edit mode',
-      defaults: ['mod+shift+\\'],
-      run: toggleLayoutEditMode
-    } satisfies KeybindContribution
-  },
-  paletteToggle({
-    id: 'layout.editMode',
-    label: 'Toggle layout edit mode',
-    action: 'layout.editMode',
-    icon: LayoutDashboard,
-    keywords: ['layout', 'zones', 'panes', 'edit', 'rearrange'],
-    get: () => $layoutEditMode.get(),
-    set: enabled => $layoutEditMode.set(enabled)
-  }),
-  // The agent's write -> see loop: rescan <hermes home>/desktop-plugins
-  // without relaunching (same-id reloads dispose the previous incarnation).
-  {
-    id: 'plugins.reload',
-    area: PALETTE_AREA,
-    data: {
-      id: 'plugins.reload',
-      label: 'Reload desktop plugins',
-      keywords: ['plugins', 'reload', 'refresh', 'desktop'],
-      run: () => void discoverRuntimePlugins()
-    } satisfies PaletteContribution
-  },
-  {
-    id: 'layout.reset',
-    area: PALETTE_AREA,
-    data: {
-      id: 'layout.reset',
-      label: 'Reset layout',
-      icon: LayoutDashboard,
-      keywords: ['layout', 'reset', 'default', 'panes'],
-      run: resetLayoutTree
-    } satisfies PaletteContribution
-  },
-  // Hiding the bar removes the surface that would otherwise offer it back, so
-  // ⌘K is the guaranteed door in (alongside the rebindable ⌘⇧S).
-  paletteToggle({
-    id: 'view.toggleStatusbar',
-    label: 'Toggle status bar',
-    action: 'view.toggleStatusbar',
-    icon: PanelBottom,
-    keywords: ['status bar', 'statusbar', 'bottom bar', 'hide', 'show', 'chrome'],
-    get: () => $statusbarVisible.get(),
-    set: enabled => $statusbarVisible.set(enabled)
-  }),
-  // The keybind panel's non-titlebar door (the keyboard icon is gone).
-  {
-    id: 'keybinds.panel',
-    area: PALETTE_AREA,
-    data: {
-      id: 'keybinds.panel',
-      label: 'Keyboard shortcuts',
-      keywords: ['keybinds', 'shortcuts', 'hotkeys', 'keyboard'],
-      run: () => window.dispatchEvent(new CustomEvent('hermes:open-keybinds'))
-    } satisfies PaletteContribution
-  },
-  // Profile sharing: bundle the active profile (config, skills, theme, layout)
-  // into a portable archive, or adopt someone else's. Both open native dialogs,
-  // so the palette closing on select is correct.
-  {
-    id: 'profile.export',
-    area: PALETTE_AREA,
-    data: {
-      id: 'profile.export',
-      label: 'Export profile…',
-      icon: Upload,
-      keywords: ['profile', 'export', 'share', 'bundle', 'theme', 'settings', 'backup'],
-      run: () => void runExportProfileFlow()
-    } satisfies PaletteContribution
-  },
-  {
-    id: 'profile.import',
-    area: PALETTE_AREA,
-    data: {
-      id: 'profile.import',
-      label: 'Import profile…',
-      icon: Download,
-      keywords: ['profile', 'import', 'share', 'bundle', 'archive', 'restore'],
-      run: () => void runImportProfileFlow()
-    } satisfies PaletteContribution
   }
 ])
 
@@ -380,12 +338,177 @@ const QUAD_TREE = split(
   [3, 1]
 )
 
-registry.registerMany([
-  { id: 'default', area: 'layouts', title: 'Default', order: 0, data: DEFAULT_TREE },
-  { id: 'focus', area: 'layouts', title: 'Focus', order: 10, data: FOCUS_TREE },
-  { id: 'terminal-deck', area: 'layouts', title: 'Terminal deck', order: 20, data: TERMINAL_TREE },
-  { id: 'quad', area: 'layouts', title: 'Quad', order: 30, data: QUAD_TREE }
-])
+// ---------------------------------------------------------------------------
+// Chrome contributions. The title bar and status bar are fixed chrome outside
+// the grid, composable through these areas. Everything real lives in the real
+// components (TitlebarControls / useStatusbarItems). Sample PLUGIN
+// contributions don't live here — they're their own files under `src/plugins/`,
+// auto-discovered by discoverBundledPlugins() below.
+// ---------------------------------------------------------------------------
+
+let lastRegisteredChromeLocale: string | null = null
+
+function registerLocalizedChromeContributions(locale: string) {
+  if (lastRegisteredChromeLocale === locale) {
+    return
+  }
+
+  lastRegisteredChromeLocale = locale
+
+  registry.registerMany([
+    // Layout edit mode registers through the SAME declarative surfaces plugins
+    // use: a rebindable keybind (collision-checked in the panel) + a ⌘K row
+    // whose hotkey hint tracks the live binding.
+    {
+      id: 'layout.editMode',
+      area: KEYBINDS_AREA,
+      data: {
+        id: 'layout.editMode',
+        label: translateNow('shellExtras.chromeContributions.toggleLayoutEditMode'),
+        defaults: ['mod+shift+\\'],
+        run: toggleLayoutEditMode
+      } satisfies KeybindContribution
+    },
+    paletteToggle({
+      id: 'layout.editMode',
+      label: translateNow('shellExtras.chromeContributions.toggleLayoutEditMode'),
+      action: 'layout.editMode',
+      icon: LayoutDashboard,
+      keywords: ['layout', 'zones', 'panes', 'edit', 'rearrange', '布局', '编辑'],
+      get: () => $layoutEditMode.get(),
+      set: enabled => $layoutEditMode.set(enabled)
+    }),
+    // The agent's write -> see loop: rescan <hermes home>/desktop-plugins
+    // without relaunching (same-id reloads dispose the previous incarnation).
+    {
+      id: 'plugins.reload',
+      area: PALETTE_AREA,
+      data: {
+        id: 'plugins.reload',
+        label: translateNow('shellExtras.chromeContributions.reloadDesktopPlugins'),
+        keywords: ['plugins', 'reload', 'refresh', 'desktop', '插件', '重载'],
+        run: () => void discoverRuntimePlugins()
+      } satisfies PaletteContribution
+    },
+    {
+      id: 'layout.reset',
+      area: PALETTE_AREA,
+      data: {
+        id: 'layout.reset',
+        label: translateNow('shellExtras.chromeContributions.resetLayout'),
+        icon: LayoutDashboard,
+        keywords: ['layout', 'reset', 'default', 'panes', '重置', '布局'],
+        run: resetLayoutTree
+      } satisfies PaletteContribution
+    },
+    // Hiding the bar removes the surface that would otherwise offer it back, so
+    // ⌘K is the guaranteed door in (alongside the rebindable ⌘⇧S).
+    paletteToggle({
+      id: 'view.toggleStatusbar',
+      label: translateNow('shellExtras.chromeContributions.toggleStatusBar'),
+      action: 'view.toggleStatusbar',
+      icon: PanelBottom,
+      keywords: ['status bar', 'statusbar', 'bottom bar', 'hide', 'show', 'chrome', '状态栏'],
+      get: () => $statusbarVisible.get(),
+      set: enabled => $statusbarVisible.set(enabled)
+    }),
+    // The keybind panel's non-titlebar door (the keyboard icon is gone).
+    {
+      id: 'keybinds.panel',
+      area: PALETTE_AREA,
+      data: {
+        id: 'keybinds.panel',
+        label: translateNow('shellExtras.chromeContributions.keyboardShortcuts'),
+        keywords: ['keybinds', 'shortcuts', 'hotkeys', 'keyboard', '快捷键'],
+        run: () => window.dispatchEvent(new CustomEvent('hermes:open-keybinds'))
+      } satisfies PaletteContribution
+    },
+    // Profile sharing: bundle the active profile (config, skills, theme, layout)
+    // into a portable archive, or adopt someone else's. Both open native dialogs,
+    // so the palette closing on select is correct.
+    {
+      id: 'profile.export',
+      area: PALETTE_AREA,
+      data: {
+        id: 'profile.export',
+        label: translateNow('shellExtras.chromeContributions.exportProfile'),
+        icon: Upload,
+        keywords: ['profile', 'export', 'share', 'bundle', 'theme', 'settings', 'backup', '导出', '配置档案'],
+        run: () => void runExportProfileFlow()
+      } satisfies PaletteContribution
+    },
+    {
+      id: 'profile.import',
+      area: PALETTE_AREA,
+      data: {
+        id: 'profile.import',
+        label: translateNow('shellExtras.chromeContributions.importProfile'),
+        icon: Download,
+        keywords: ['profile', 'import', 'share', 'bundle', 'archive', 'restore', '导入', '配置档案'],
+        run: () => void runImportProfileFlow()
+      } satisfies PaletteContribution
+    },
+    // ⌘K door onto the same pane the keybind and statusbar pill flip — reads
+    // the TREE like every other pane toggle.
+    paletteToggle({
+      id: 'view.showTerminal',
+      label: translateNow('shellExtras.chromeContributions.toggleTerminal'),
+      action: 'view.showTerminal',
+      icon: Terminal,
+      keywords: ['terminal', 'shell', 'console', 'pty', '终端'],
+      get: () => isPaneVisible('terminal'),
+      set: () => togglePaneVisible('terminal')
+    }),
+    paletteToggle({
+      id: 'logs.toggle',
+      label: translateNow('shellExtras.chromeContributions.toggleLogs'),
+      icon: FileText,
+      keywords: ['logs', 'agent log', 'tail', 'debug', '日志'],
+      get: () => isPaneVisible('logs'),
+      set: () => togglePaneVisible('logs')
+    }),
+    // YOLO (dangerous-command approval bypass) is a status-bar zap and a /yolo
+    // command; ⌘K is the third door onto the SAME store function.
+    paletteToggle({
+      id: 'session.yolo',
+      label: translateNow('shellExtras.chromeContributions.toggleYolo'),
+      icon: Zap,
+      keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands', '审批'],
+      get: () => $yoloActive.get(),
+      set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
+    }),
+    {
+      id: 'default',
+      area: 'layouts',
+      title: translateNow('shellExtras.chromeContributions.presets.default'),
+      order: 0,
+      data: DEFAULT_TREE
+    },
+    {
+      id: 'focus',
+      area: 'layouts',
+      title: translateNow('shellExtras.chromeContributions.presets.focus'),
+      order: 10,
+      data: FOCUS_TREE
+    },
+    {
+      id: 'terminal-deck',
+      area: 'layouts',
+      title: translateNow('shellExtras.chromeContributions.presets.terminalDeck'),
+      order: 20,
+      data: TERMINAL_TREE
+    },
+    {
+      id: 'quad',
+      area: 'layouts',
+      title: translateNow('shellExtras.chromeContributions.presets.quad'),
+      order: 30,
+      data: QUAD_TREE
+    }
+  ])
+}
+
+registerLocalizedChromeContributions(getRuntimeI18nLocale())
 
 declareDefaultTree(DEFAULT_TREE)
 
@@ -419,31 +542,50 @@ watchSessionPins()
 
 // The main tab reads as its SESSION (the loaded title, "New session" on a
 // fresh draft) — a stack of main + tiles is then just a row of session names.
-// register() replaces same-id in place; the render fn is the shared constant
-// above, so the pane content never remounts.
+// `$workspaceTitle` + the getters on `workspaceContribution` keep the metadata
+// always current without re-registering `'panes'` in normal single-pane mode
+// (no tab strip). Only notify `'panes'` when the workspace zone actually has a
+// header strip or edit veil that needs a re-render for the new label/headerVeto.
+let lastWorkspaceHeaderSync: { hasSelected: boolean; headerVeto: boolean; title: string } | null = null
+
+const workspaceZoneShowsHeader = (): boolean => {
+  if ($layoutEditMode.get()) {
+    return true
+  }
+
+  const tree = $layoutTree.get()
+  const groupNode = tree ? findGroupOfPane(tree, 'workspace') : null
+
+  return Boolean(groupNode && (groupNode.panes.length > 1 || groupNode.headerHidden === false || groupNode.minimized))
+}
+
 const syncWorkspaceTitle = () => {
   const selected = $selectedStoredSessionId.get()
   const stored = selected ? $sessions.get().find(s => sessionMatchesStoredId(s, selected)) : null
+  const title = stored ? storedSessionTitle(stored) : translateNow('chatExtras.newSession')
 
-  registry.register({
-    id: 'workspace',
-    area: 'panes',
-    title: stored ? storedSessionTitle(stored) : 'New session',
-    data: {
-      // The tab's status dot — the SAME primitive the sidebar row and session
-      // tiles render, so the main tab never disagrees with its sidebar row. No
-      // dot on a fresh draft (no session yet).
-      tabLead: selected ? () => <SessionStatusDot session={stored} storedSessionId={selected} /> : undefined,
-      // Pages aren't tab-able: the main zone's bar stands down while one shows.
-      headerVeto: $workspaceIsPage.get(),
-      placement: 'main',
-      minWidth: '22vw',
-      tabDrag: workspaceTabDrag,
-      tabWrap: wrapWorkspaceTab,
-      uncloseable: true
-    },
-    render: renderWorkspacePane
-  })
+  if ($workspaceTitle.get() !== title) {
+    $workspaceTitle.set(title)
+  }
+
+  if (!workspaceZoneShowsHeader()) {
+    return
+  }
+
+  const hasSelected = Boolean(selected)
+  const headerVeto = $workspaceIsPage.get()
+
+  if (
+    lastWorkspaceHeaderSync &&
+    lastWorkspaceHeaderSync.hasSelected === hasSelected &&
+    lastWorkspaceHeaderSync.title === title &&
+    lastWorkspaceHeaderSync.headerVeto === headerVeto
+  ) {
+    return
+  }
+
+  lastWorkspaceHeaderSync = { hasSelected, headerVeto, title }
+  registry.register(workspaceContribution)
 }
 
 $selectedStoredSessionId.listen(syncWorkspaceTitle)
@@ -548,22 +690,6 @@ bindToolPaneCollapse(
   () => setTerminalTakeover(false),
   () => setTerminalTakeover(true)
 )
-// ⌘K door onto the same pane the keybind and statusbar pill flip — was a
-// one-way "open" row under Go to, so it never showed on/off and couldn't hide.
-// Reads the TREE like every other pane toggle: `$terminalTakeover` stays true
-// behind a stacked sibling tab or a minimized zone, which would light the row
-// "on" for a terminal that isn't on screen.
-registry.register(
-  paletteToggle({
-    id: 'view.showTerminal',
-    label: 'Toggle terminal',
-    action: 'view.showTerminal',
-    icon: Terminal,
-    keywords: ['terminal', 'shell', 'console', 'pty'],
-    get: () => isPaneVisible('terminal'),
-    set: () => togglePaneVisible('terminal')
-  })
-)
 
 // Logs are ⌘K-ONLY chrome: the pane contribution EXISTS only while $logsOpen
 // is on. Off (the default) keeps logs out of the registry and the tree
@@ -580,7 +706,9 @@ const syncLogsPane = (open: boolean) => {
     unregisterLogsPane ??= registry.register({
       id: 'logs',
       area: 'panes',
-      title: 'logs',
+      get title() {
+        return translateNow('shellExtras.paneTitles.logs')
+      },
       // Same tool-panel sizing rule as the terminal above — no minHeight, so
       // the sash floors it at COLLAPSED_ZONE_PX and folds the zone to its rail
       // rather than leaving a sliver. dock: its OWN zone beside the terminal —
@@ -620,36 +748,6 @@ registerPaneOpener('logs', () => $logsOpen.set(true))
 syncLogsPane($logsOpen.get())
 $logsOpen.listen(syncLogsPane)
 
-registry.register(
-  paletteToggle({
-    id: 'logs.toggle',
-    label: 'Toggle logs',
-    icon: FileText,
-    keywords: ['logs', 'agent log', 'tail', 'debug'],
-    // On-screen, not the store's boolean. Summon-only keeps the two in step
-    // while logs sits in its own zone, but the user can still drag it into the
-    // terminal's strip or minimize its zone — and then `$logsOpen` reads true
-    // with nothing visible, so the row would show "on" and its press would
-    // spend itself re-asserting a value it already held.
-    get: () => isPaneVisible('logs'),
-    set: () => togglePaneVisible('logs')
-  })
-)
-
-// YOLO (dangerous-command approval bypass) is a status-bar zap and a /yolo
-// command; ⌘K is the third door onto the SAME store function, so a user who
-// lives in the palette never has to hunt for the pill.
-registry.register(
-  paletteToggle({
-    id: 'session.yolo',
-    label: 'Toggle yolo',
-    icon: Zap,
-    keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands'],
-    get: () => $yoloActive.get(),
-    set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
-  })
-)
-
 // Sessions/files Close = collapse their SIDE (⌘B/⌘J truthful, titlebar button
 // flips back) — but only while the pane actually lives in that root side
 // column. Dragged next to main, a side collapse can't hide it (the collapse
@@ -684,9 +782,80 @@ function TitlebarSlot({ area, className, style }: TitlebarSlotProps) {
   )
 }
 
+const TITLEBAR_SAFE_BOUNDS_STYLE = {
+  '--tb-safe-left':
+    'max(calc(var(--workspace-left, 0px) + 0.5rem), calc(var(--titlebar-controls-left, 14px) + var(--titlebar-left-width, calc(2 * var(--titlebar-control-size, 1.25rem) + 0.875rem)) + 0.75rem))',
+  '--tb-safe-right':
+    'max(calc(var(--workspace-right, 0px) + 0.5rem), calc(var(--titlebar-tools-right, 0.75rem) + var(--titlebar-tools-width, 9rem) + 0.75rem))'
+} as CSSProperties
+
+const TITLEBAR_CENTER_MAX_WIDTH = 'min(32rem, max(0px, calc(100% - var(--tb-safe-left) - var(--tb-safe-right))))'
+
+function ChromeLocaleSync() {
+  const { locale } = useI18n()
+
+  useEffect(() => {
+    registerLocalizedChromeContributions(locale)
+    syncWorkspaceTitle()
+  }, [locale])
+
+  return null
+}
+
+function TitlebarCenterSlot() {
+  const titlebarAlign = useStore($titlebarAlign)
+
+  const anchorStyle: CSSProperties =
+    titlebarAlign === 'left'
+      ? { left: 'var(--tb-safe-left)', maxWidth: TITLEBAR_CENTER_MAX_WIDTH }
+      : titlebarAlign === 'right'
+        ? { right: 'var(--tb-safe-right)', maxWidth: TITLEBAR_CENTER_MAX_WIDTH }
+        : {
+            left: 'calc(var(--tb-safe-left) + (100% - var(--tb-safe-left) - var(--tb-safe-right)) / 2)',
+            maxWidth: TITLEBAR_CENTER_MAX_WIDTH
+          }
+
+  return (
+    <div
+      className={`pointer-events-auto absolute top-1/2 z-10 flex w-max -translate-y-1/2 items-center gap-2 overflow-hidden [-webkit-app-region:no-drag]${
+        titlebarAlign === 'center' ? ' -translate-x-1/2' : ''
+      }`}
+      data-align={titlebarAlign}
+      data-slot="titlebar-center"
+      style={anchorStyle}
+    >
+      <TitlebarCenter />
+      <TitlebarSlot area="titleBar.center" className="flex w-max items-center gap-2 empty:hidden" />
+    </div>
+  )
+}
+
 export function ContribController() {
   const sidebarOpen = useStore($sidebarOpen)
   const statusbarVisible = useStore($statusbarVisible)
+  const connection = useStore($connection)
+
+  const [htmlFullscreen, setHtmlFullscreen] = useState(
+    () => typeof document !== 'undefined' && document.fullscreenElement !== null
+  )
+
+  useEffect(() => {
+    if (typeof document === 'undefined') {
+      return
+    }
+
+    const syncFullscreen = () => {
+      setHtmlFullscreen(document.fullscreenElement !== null)
+    }
+
+    document.addEventListener('fullscreenchange', syncFullscreen)
+
+    return () => document.removeEventListener('fullscreenchange', syncFullscreen)
+  }, [])
+
+  // Disable top-34px drag regions during OS or HTML (<video>) fullscreen so
+  // Windows HTCAPTION does not intercept pointer clicks in the top 34px strip.
+  const isFullscreen = Boolean(connection?.isFullscreen) || htmlFullscreen
 
   return (
     <SidebarProvider
@@ -695,6 +864,7 @@ export function ContribController() {
       open={sidebarOpen}
       style={{ '--sidebar-width': '100%' } as CSSProperties}
     >
+      <ChromeLocaleSync />
       <ContribWiring>
         <div
           className="flex h-screen min-h-0 w-screen flex-col bg-(--ui-bg-chrome) text-(--ui-text-primary)"
@@ -711,38 +881,44 @@ export function ContribController() {
                   tree-published --workspace-left/right vars (pure CSS, no rect
                   threading), clamped to clear the REAL TitlebarControls
                   clusters (fixed, z-70); center is truly window-centered. */}
-          <div className="relative flex h-[34px] shrink-0 items-center bg-(--ui-sidebar-surface-background) text-xs">
+          <div
+            className={`relative flex h-[34px] shrink-0 items-center bg-(--ui-sidebar-surface-background) text-xs${
+              isFullscreen ? ' [-webkit-app-region:no-drag]' : ''
+            }`}
+            style={TITLEBAR_SAFE_BOUNDS_STYLE}
+          >
             {/* Drag strips, AppShell-style: cut to AVOID the fixed control
                 clusters instead of overlapping them — Electron's no-drag
                 carve-out of fixed/transformed elements is unreliable, so a
                 full-bar drag base kills their clicks. In-flow slot content
                 still carves via its own no-drag wrapper (the same pattern as
                 the app's session-title button). */}
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-0 w-(--titlebar-controls-left,14px) [-webkit-app-region:drag]"
-            />
-            <div
-              aria-hidden="true"
-              className="pointer-events-none absolute inset-y-0 left-[calc(var(--titlebar-controls-left,14px)+(var(--titlebar-control-size,1.25rem)*2)+0.75rem)] right-[calc(var(--titlebar-tools-right,0.75rem)+var(--titlebar-tools-width,5.5rem)+0.75rem)] [-webkit-app-region:drag]"
-            />
+            {!isFullscreen && (
+              <>
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 left-0 w-(--titlebar-controls-left,14px) [-webkit-app-region:drag]"
+                />
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-y-0 left-[calc(var(--titlebar-controls-left,14px)+var(--titlebar-left-width,calc(var(--titlebar-control-size,1.25rem)*2+0.875rem))+0.5rem)] right-[calc(var(--titlebar-tools-right,0.75rem)+var(--titlebar-tools-width,5.5rem)+0.75rem)] [-webkit-app-region:drag]"
+                />
+              </>
+            )}
             <TitlebarSlot
               area="titleBar.left"
               className="pointer-events-auto absolute z-10 flex w-max items-center gap-2 [-webkit-app-region:no-drag]"
               style={{
-                left: 'max(calc(var(--workspace-left, 0px) + 0.5rem), calc(var(--titlebar-controls-left, 14px) + 2 * var(--titlebar-control-size, 1.25rem) + 1rem))'
+                left: 'max(calc(var(--workspace-left, 0px) + 0.5rem), calc(var(--titlebar-controls-left, 14px) + var(--titlebar-left-width, calc(2 * var(--titlebar-control-size, 1.25rem) + 0.875rem)) + 0.5rem))'
               }}
             />
-            <TitlebarSlot
-              area="titleBar.center"
-              className="pointer-events-auto absolute left-1/2 top-1/2 z-10 flex w-max -translate-x-1/2 -translate-y-1/2 items-center gap-2 [-webkit-app-region:no-drag]"
-            />
+            <TitlebarCenterSlot />
             <TitlebarSlot
               area="titleBar.right"
               className="pointer-events-auto absolute z-10 flex w-max items-center gap-2 [-webkit-app-region:no-drag]"
               style={{
                 right:
-                  'max(calc(var(--workspace-right, 0px) + 0.5rem), calc(var(--titlebar-tools-right, 0.75rem) + 4 * (var(--titlebar-control-size, 1.25rem) + 0.25rem) + 0.5rem))'
+                  'max(calc(var(--workspace-right, 0px) + 0.5rem), calc(var(--titlebar-tools-right, 0.75rem) + 5 * (var(--titlebar-control-size, 1.25rem) + 0.25rem) + 1rem))'
               }}
             />
           </div>

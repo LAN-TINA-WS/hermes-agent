@@ -125,15 +125,19 @@ export function useVoiceConversation({
     }
   }
 
-  const dropSpeechSession = () => {
+  const stopBargeMonitor = useCallback(() => {
     stopBargeMonitorRef.current?.()
     stopBargeMonitorRef.current = null
     bargeCapturePendingRef.current = false
+  }, [])
+
+  const dropSpeechSession = useCallback(() => {
+    stopBargeMonitor()
     bargedRef.current = false
     speechSessionRef.current = null
     responseIdRef.current = null
     spokenSourceLengthRef.current = 0
-  }
+  }, [stopBargeMonitor])
 
   const handleTurn = useCallback(
     async (forceTranscribe = false) => {
@@ -221,7 +225,7 @@ export function useVoiceConversation({
         turnClosingRef.current = false
       }
     },
-    [handle, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [dropSpeechSession, handle, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   const startListening = useCallback(async () => {
@@ -325,7 +329,7 @@ export function useVoiceConversation({
 
       setStatus('idle')
     },
-    [consumePendingResponse]
+    [consumePendingResponse, dropSpeechSession]
   )
 
   /**
@@ -410,7 +414,7 @@ export function useVoiceConversation({
         resumeListening()
       }
     },
-    [consumePendingResponse, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
+    [consumePendingResponse, dropSpeechSession, onSubmit, onTranscribeAudio, voiceCopy.transcriptionFailed]
   )
 
   /**
@@ -428,7 +432,7 @@ export function useVoiceConversation({
    * all call this).
    */
   const ensureBargeMonitor = useCallback(() => {
-    if (stopBargeMonitorRef.current) {
+    if (stopBargeMonitorRef.current || mutedRef.current) {
       return
     }
 
@@ -633,6 +637,7 @@ export function useVoiceConversation({
       return
     }
 
+    mutedRef.current = false
     setMuted(false)
     awaitingSpokenResponseRef.current = false
     dropSpeechSession()
@@ -641,6 +646,7 @@ export function useVoiceConversation({
     await startListening()
   }, [
     consumePendingResponse,
+    dropSpeechSession,
     onFatalError,
     onTranscribeAudio,
     startListening,
@@ -657,9 +663,10 @@ export function useVoiceConversation({
     awaitingSpokenResponseRef.current = false
     dropSpeechSession()
     consumePendingResponse()
+    mutedRef.current = false
     setMuted(false)
     setStatus('idle')
-  }, [consumePendingResponse, handle])
+  }, [consumePendingResponse, dropSpeechSession, handle])
 
   const stopTurn = useCallback(() => {
     if (statusRef.current === 'listening') {
@@ -668,20 +675,22 @@ export function useVoiceConversation({
   }, [handleTurn])
 
   const toggleMute = useCallback(() => {
-    setMuted(value => {
-      const next = !value
+    const next = !mutedRef.current
+    mutedRef.current = next
+    setMuted(next)
 
-      if (next) {
-        clearTurnTimeout()
-        handle.cancel()
+    if (next) {
+      clearTurnTimeout()
+      handle.cancel()
+      stopBargeMonitor()
+
+      if (statusRef.current === 'listening') {
         setStatus('idle')
-      } else if (enabledRef.current && !busyRef.current && statusRef.current === 'idle') {
-        pendingStartRef.current = true
       }
-
-      return next
-    })
-  }, [handle])
+    } else if (enabledRef.current && !busyRef.current && statusRef.current === 'idle') {
+      pendingStartRef.current = true
+    }
+  }, [handle, stopBargeMonitor])
 
   useEffect(() => {
     if (!enabled) {
@@ -779,7 +788,7 @@ export function useVoiceConversation({
     if (pendingStartRef.current) {
       void startListening()
     }
-  }, [busy, enabled, muted, ensureBargeMonitor, openLiveSpeech, pendingResponse, startListening, status])
+  }, [busy, dropSpeechSession, enabled, muted, ensureBargeMonitor, openLiveSpeech, pendingResponse, startListening, status])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {

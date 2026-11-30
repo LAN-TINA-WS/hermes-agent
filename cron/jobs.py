@@ -342,7 +342,39 @@ def _jobs_lock():
                                 break
                             time.sleep(0.1)
                 elif msvcrt is not None:
-                    getattr(msvcrt, "locking")(lock_fd.fileno(), getattr(msvcrt, "LK_LOCK"), 1)
+                    # Blocking msvcrt.LK_LOCK only retries 10 times (~10s) and
+                    # raises EDEADLK (errno 36) instead of honoring
+                    # _JOBS_LOCK_TIMEOUT_SECONDS. Poll LK_NBLCK against the
+                    # same 30s deadline as the fcntl path above; if a test stub
+                    # exposes only LK_LOCK, honor it directly.
+                    _locking = getattr(msvcrt, "locking")
+                    _lk_nblck = getattr(msvcrt, "LK_NBLCK", None)
+                    if _lk_nblck is None:
+                        _locking(lock_fd.fileno(), getattr(msvcrt, "LK_LOCK"), 1)
+                    else:
+                        _deadline = time.monotonic() + _JOBS_LOCK_TIMEOUT_SECONDS
+                        while True:
+                            try:
+                                lock_fd.seek(0)
+                                _locking(lock_fd.fileno(), _lk_nblck, 1)
+                                break
+                            except (OSError, IOError):
+                                if time.monotonic() >= _deadline:
+                                    logger.error(
+                                        "Timed out after %.0fs waiting for the cron "
+                                        "jobs lock (%s) — another process is holding "
+                                        "it. Proceeding with in-process locking only "
+                                        "so the scheduler stays alive (#60703).",
+                                        _JOBS_LOCK_TIMEOUT_SECONDS,
+                                        _jobs_lock_file(),
+                                    )
+                                    try:
+                                        lock_fd.close()
+                                    except OSError:
+                                        pass
+                                    lock_fd = None
+                                    break
+                                time.sleep(0.1)
             except (OSError, IOError) as e:
                 # Never let a locking failure take down cron writes — fall back to
                 # in-process-only protection (still held via _jobs_file_lock).
@@ -562,8 +594,12 @@ def parse_duration(s: str) -> int:
         raise ValueError(f"Invalid duration: '{s}'. Use format like '30m', '2h', or '1d'")
     
     value = int(match.group(1))
+    if value <= 0:
+        raise ValueError(
+            f"Invalid duration: '{s}'. Duration must be greater than zero."
+        )
     unit = match.group(2)[0]  # First char: m, h, or d
-    
+
     multipliers = {'m': 1, 'h': 60, 'd': 1440}
     return value * multipliers[unit]
 
@@ -637,8 +673,8 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
             # the configured zone makes "20:07" mean 20:07 on the same clock the
             # scheduler checks against (#51021).
             if dt.tzinfo is None:
-                hermes_tz = _hermes_now().tzinfo
-                dt = dt.replace(tzinfo=hermes_tz)
+                hermes_tz = _resolve_schedule_tz()
+                dt = _localize_wall_clock(dt, hermes_tz)
             return {
                 "kind": "once",
                 "run_at": dt.isoformat(),
@@ -666,6 +702,73 @@ def parse_schedule(schedule: str) -> Dict[str, Any]:
         f"  - Cron: '0 9 * * *' (cron expression)\n"
         f"  - Timestamp: '2026-02-03T14:00:00' (one-shot at time)"
     )
+
+
+def _resolve_schedule_tz(ref: Optional[datetime] = None):
+    """Resolve an IANA ``ZoneInfo`` for wall-clock schedule math when available.
+
+    When ``HERMES_TIMEZONE`` / ``config.yaml`` specifies a timezone,
+    ``_hermes_now().tzinfo`` is already a ``ZoneInfo``. When unconfigured
+    (e.g. default Windows installs), ``datetime.now().astimezone().tzinfo`` is
+    a fixed-offset ``datetime.timezone`` for *today's* offset only, which
+    drifts by 1 hour across DST transitions and stamps future ISO timestamps
+    with today's offset instead of the target date's offset. Resolve the real
+    IANA local zone via ``tzlocal`` when unconfigured, while preserving any
+    explicit or test-monkeypatched timezone on ``ref`` / ``_hermes_now()``.
+    """
+    try:
+        from zoneinfo import ZoneInfo
+    except ImportError:  # pragma: no cover
+        ZoneInfo = None  # type: ignore[assignment]
+
+    now = ref if ref is not None else _hermes_now()
+    tz = now.tzinfo
+    if ZoneInfo is not None and isinstance(tz, ZoneInfo):
+        return tz
+
+    try:
+        import hermes_time
+
+        configured_tz = hermes_time.get_timezone()
+        if configured_tz is not None and (
+            ref is None or tz is None or now.utcoffset() == now.astimezone(configured_tz).utcoffset()
+        ):
+            return configured_tz
+    except Exception:
+        pass
+
+    # Only upgrade to IANA local zone when the current tzinfo actually matches
+    # the host's local offset (so tests monkeypatching _hermes_now to UTC or a
+    # synthetic fixed offset keep their exact test timezone).
+    try:
+        local_offset = datetime.now().astimezone().utcoffset()
+        if tz is None or now.utcoffset() == local_offset:
+            import tzlocal
+
+            local_tz = tzlocal.get_localzone()
+            if local_tz is not None:
+                return local_tz
+    except Exception:
+        pass
+    return tz or datetime.now().astimezone().tzinfo
+
+
+def _localize_wall_clock(naive_dt: datetime, tz) -> datetime:
+    """Attach *tz* to a naive wall-clock datetime, resolving DST gaps cleanly.
+
+    If ``naive_dt`` falls inside a spring-forward nonexistent gap (e.g.
+    ``02:30`` on US spring-forward day), round-tripping through UTC shifts it
+    forward to the first valid post-transition instant (``03:30``). For
+    ambiguous fall-back times, ``fold=0`` selects the first occurrence.
+    """
+    cand = naive_dt.replace(tzinfo=tz, fold=0)
+    try:
+        roundtrip = cand.astimezone(timezone.utc).astimezone(tz)
+        if roundtrip.replace(tzinfo=None) != naive_dt:
+            return roundtrip
+    except Exception:
+        pass
+    return cand
 
 
 def _ensure_aware(dt: datetime) -> datetime:
@@ -808,7 +911,7 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
 
     elif kind == "interval":
         minutes = schedule.get("minutes")
-        if minutes is None:
+        if minutes is None or not isinstance(minutes, (int, float)) or minutes <= 0:
             return None
         delta = timedelta(minutes=minutes)
         if last_run_at:
@@ -845,8 +948,23 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
                 base_time = _ensure_aware(datetime.fromisoformat(last_run_at))
             except Exception:
                 base_time = now
-        cron = croniter(expr, base_time)
-        next_run = cron.get_next(datetime)
+        # Evaluate croniter on naive wall-clock datetimes and re-localize into
+        # an IANA ZoneInfo. Passing a ZoneInfo-aware datetime directly to
+        # croniter 6.0.0 produces a 1h-early + double-fire on spring-forward
+        # and a 1h-late fire on fall-back.
+        tz = _resolve_schedule_tz(base_time)
+        base_local = base_time.astimezone(tz)
+        base_utc = base_time.astimezone(timezone.utc)
+        cron = croniter(expr, base_local.replace(tzinfo=None))
+        next_run = None
+        for _ in range(16):
+            cand_naive = cron.get_next(datetime)
+            cand_aware = _localize_wall_clock(cand_naive, tz)
+            if cand_aware.astimezone(timezone.utc) > base_utc:
+                next_run = cand_aware
+                break
+        if next_run is None:
+            return None
         return next_run.isoformat()
 
     return None
@@ -1527,10 +1645,12 @@ def list_jobs(include_disabled: bool = False) -> List[Dict[str, Any]]:
 
 def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Update a job by ID, refreshing derived schedule fields when needed."""
+    # Work on a shallow copy so we never mutate the caller's dict in place.
+    updates = dict(updates or {})
     # Block mutation of immutable fields. ``id`` in particular is a filesystem
     # path component under OUTPUT_DIR — letting an update change it leaks
     # path-escape values into output writes/deletes.
-    bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates or {})
+    bad_fields = _IMMUTABLE_JOB_FIELDS.intersection(updates)
     if bad_fields:
         raise ValueError(
             f"Cron job field(s) cannot be updated: {', '.join(sorted(bad_fields))}"
@@ -1551,12 +1671,32 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                 else:
                     updates["workdir"] = _normalize_workdir(_wd)
 
+            if "script" in updates:
+                _sc = updates["script"]
+                updates["script"] = (str(_sc).strip() or None) if isinstance(_sc, str) else None
+
             previous_inference_axes = _normalized_inference_axes(job)
             updated = _apply_skill_fields({**job, **updates})
             schedule_changed = "schedule" in updates
             inference_fields_changed = bool(
                 {"provider", "model", "base_url", "no_agent"}.intersection(updates)
             ) and _normalized_inference_axes(updated) != previous_inference_axes
+
+            # Enforce no_agent + script invariant on updates just like create_job().
+            if bool(updated.get("no_agent")) and not str(updated.get("script") or "").strip():
+                raise ValueError(
+                    "no_agent=True requires a script — with no agent and no script "
+                    "there is nothing for the job to run."
+                )
+
+            # Enforce gateway-lifecycle command guard on prompt/script updates.
+            if "prompt" in updates or "script" in updates:
+                from cron.lifecycle_guard import check_gateway_lifecycle
+
+                check_gateway_lifecycle(
+                    _coerce_job_text(updated.get("prompt")),
+                    updated.get("script"),
+                )
 
             if "skills" in updates or "skill" in updates:
                 normalized_skills = _normalize_skill_list(updated.get("skill"), updated.get("skills"))
@@ -1571,6 +1711,15 @@ def update_job(job_id: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]
                 if isinstance(updated_schedule, str):
                     updated_schedule = parse_schedule(updated_schedule)
                     updated["schedule"] = updated_schedule
+                elif (
+                    isinstance(updated_schedule, dict)
+                    and updated_schedule.get("kind") == "interval"
+                ):
+                    mins = updated_schedule.get("minutes")
+                    if not isinstance(mins, (int, float)) or mins <= 0:
+                        raise ValueError(
+                            f"Invalid interval schedule: minutes must be greater than zero (got {mins!r})."
+                        )
                 updated["schedule_display"] = updates.get(
                     "schedule_display",
                     updated_schedule.get("display", updated.get("schedule_display")),
@@ -2111,51 +2260,47 @@ def _machine_id() -> str:
     return f"{host}:{os.getpid()}"
 
 
+def _claim_is_fresh(claim: Any, now: datetime, ttl_seconds: float) -> bool:
+    """Return True if *claim* is a valid non-future claim younger than *ttl_seconds*."""
+    if not isinstance(claim, dict) or ttl_seconds <= 0:
+        return False
+    raw_at = claim.get("at")
+    if not raw_at:
+        return False
+    try:
+        claimed_at = _ensure_aware(datetime.fromisoformat(raw_at))
+        age = (now - claimed_at).total_seconds()
+        return 0 <= age < ttl_seconds
+    except Exception:
+        return False
+
+
 def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
 
-    Used by the external-provider fire path (``CronScheduler.fire_due``) when an
-    external scheduler (Chronos) signals a job is due across N gateway replicas:
-    exactly one wins. Single-machine deployments always win.
-
-    Under the file lock: reject if the job is missing/disabled/paused. If a
-    fresh claim (younger than ``claim_ttl_seconds``) already exists, lose.
-    Otherwise stamp a ``fire_claim`` and, for recurring jobs, advance
-    ``next_run_at`` (mirrors ``advance_next_run``'s at-most-once bump so a stale
-    re-delivery for the old time can't re-fire). One-shots keep ``next_run_at``
-    but the fresh ``fire_claim`` blocks a duplicate retry for the same fire.
-    ``mark_job_run`` clears the claim on completion so a re-armed recurring job
-    is claimable again next fire.
-
-    The stale-claim TTL means a machine that crashed after claiming but before
-    completing doesn't wedge the job forever — after the TTL another fire can
-    reclaim it.
+    Used by the external-provider fire path (``CronScheduler.fire_due``) and
+    manual runs (``cronjob(action="run")``). Checks BOTH ``fire_claim`` and
+    ``run_claim`` atomically under ``_jobs_lock()`` and stamps both so the
+    in-process ticker (``get_due_jobs``) and external/manual fires cannot
+    concurrently double-fire the same job.
     """
     with _jobs_lock():
         jobs = load_jobs()
+        run_claim_ttl = _oneshot_run_claim_ttl_seconds() if claim_ttl_seconds > 0 else 0
         for job in jobs:
             if job["id"] != job_id:
                 continue
             if not job.get("enabled", True) or job.get("state") == "paused":
                 return False
             now = _hermes_now()
-            existing = job.get("fire_claim")
-            if existing:
-                try:
-                    claimed_at = _ensure_aware(datetime.fromisoformat(existing["at"]))
-                    # Bounded on BOTH sides (#60703): a claim stamped in the
-                    # future (clock/TZ skew across a restart, or a corrupted
-                    # timestamp) would otherwise have a negative age and stay
-                    # "fresh" forever — the job becomes permanently unfireable
-                    # and every manual `cron run` reports "already being
-                    # fired". Treat future-dated claims as stale/overwritable.
-                    _age = (now - claimed_at).total_seconds()
-                    if 0 <= _age < claim_ttl_seconds:
-                        return False  # someone holds a fresh claim
-                except Exception:
-                    pass  # malformed claim → overwrite
-            job["fire_claim"] = {"at": now.isoformat(), "by": _machine_id()}
+            if _claim_is_fresh(job.get("fire_claim"), now, claim_ttl_seconds):
+                return False  # someone holds a fresh fire_claim
+            if _claim_is_fresh(job.get("run_claim"), now, run_claim_ttl):
+                return False  # in-process ticker already holds a fresh run_claim
+            claim = {"at": now.isoformat(), "by": _machine_id()}
+            job["fire_claim"] = claim
+            job["run_claim"] = dict(claim)
             kind = job.get("schedule", {}).get("kind")
             if kind in {"cron", "interval"}:
                 nxt = compute_next_run(job["schedule"], now.isoformat())
@@ -2381,27 +2526,15 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
             if not job.get("enabled", True):
                 continue
 
-            # Cross-process running-claim guard (#59229): if another scheduler
-            # process already claimed this job and its run is still in flight
-            # (claim younger than the TTL), skip it — do NOT re-dispatch. The
-            # claim is stamped just before we return the job as due (below) and
-            # cleared by mark_job_run() on completion. A claim older than the TTL
-            # is treated as stale (the claiming tick died mid-run) and allowed
-            # through so the job is recovered rather than wedged forever.
-            existing_claim = job.get("run_claim")
-            if existing_claim and job.get("schedule", {}).get("kind") in {"once", "cron", "interval"}:
-                try:
-                    claimed_at = _ensure_aware(
-                        datetime.fromisoformat(existing_claim["at"])
-                    )
-                    # 0 <= age: a future-dated claim (clock/TZ skew across a
-                    # restart) must be treated as stale, not eternally fresh,
-                    # or the one-shot is skipped forever (#60703).
-                    _age = (now - claimed_at).total_seconds()
-                    if 0 <= _age < _run_claim_ttl:
-                        continue  # a fresh claim is held by an in-flight run
-                except (KeyError, ValueError, TypeError):
-                    pass  # malformed claim → fall through and (re)claim
+            # Cross-process running-claim guard (#59229): skip if either
+            # ``run_claim`` (from a ticker) or ``fire_claim`` (from manual run /
+            # external provider ``fire_due``) is fresh. Both are cleared by
+            # mark_job_run() on completion.
+            if job.get("schedule", {}).get("kind") in {"once", "cron", "interval"}:
+                if _claim_is_fresh(job.get("run_claim"), now, _run_claim_ttl) or _claim_is_fresh(
+                    job.get("fire_claim"), now, _run_claim_ttl
+                ):
+                    continue  # a fresh claim is held by an in-flight run
 
             next_run = job.get("next_run_at")
             if not next_run:

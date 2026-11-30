@@ -281,6 +281,9 @@ test('buildWindowsCleanupScript uses ping instead of timeout in both waitloop an
 
   assert.equal(pingMatches.length, 2)
   assert.doesNotMatch(script, /timeout\s+\/t/i)
+  assert.match(script, /chcp 65001 >nul/)
+  assert.match(script, /cd \/d "%TEMP%"/)
+  assert.doesNotMatch(script, /cd \/d "C:\\hermes"/)
 })
 
 function makeUninstallDeps(overrides: Partial<DesktopUninstallExecutionDeps> = {}): {

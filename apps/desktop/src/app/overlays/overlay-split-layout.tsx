@@ -63,7 +63,7 @@ export function OverlaySidebar({ children, className }: OverlaySidebarProps) {
         // they ride up via the shorter shared OVERLAY_TOP_CLEARANCE (same line
         // as a Panel header) instead of main's taller X-clearance. The bg still
         // fills from the card's top edge, so there's no gap above the sidebar.
-        'flex min-h-0 flex-col gap-0.5 overflow-y-auto bg-(--ui-sidebar-surface-background) px-2.5 pb-3',
+        'relative z-20 flex min-h-0 flex-col gap-0.5 overflow-y-auto border-r border-(--ui-stroke-tertiary)/60 bg-(--ui-sidebar-surface-background) px-2.5 pb-3 [-webkit-app-region:no-drag]',
         OVERLAY_TOP_CLEARANCE,
         className
       )}
@@ -77,14 +77,12 @@ export function OverlayMain({ children, className }: OverlayMainProps) {
   return (
     <main
       className={cn(
-        // Main sits UNDER the floating close button (top-right), so it keeps the
-        // taller top pad to clear the X — unlike the sidebar / Panel header,
-        // which sit to its left and ride up via OVERLAY_TOP_CLEARANCE. All four
-        // paddings are 1/3 tighter than the raw values (×2/3): the wide/narrow
-        // top clearance, the bottom gutter, and the horizontal clamp gutter
-        // (inlined from PAGE_INSET_X so only overlay panes tighten, not the
-        // shared page gutter). Narrow top drops toward the OverlayNav bar.
-        'mx-auto flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-transparent pb-2 pt-[calc((var(--titlebar-height)/2+1rem)*2/3)] max-[47.5rem]:pt-[calc(0.5rem*2/3)] px-[clamp(0.8333rem,2.6667vw,2.6667rem)]',
+        // Main sits UNDER the floating close button and the Win32 top drag strip
+        // (TITLEBAR_HEIGHT + 3px = 37px), so wide top padding clears the full
+        // drag strip (`var(--titlebar-height) + 0.375rem` = 40px) and header
+        // controls are never swallowed by WM_NCHITTEST. On narrow viewports,
+        // OverlayNav already occupies the titlebar row above main.
+        'mx-auto flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-transparent pb-2 pt-[calc(var(--titlebar-height)+0.375rem)] max-[47.5rem]:pt-[calc(0.5rem*2/3)] px-[clamp(0.8333rem,2.6667vw,2.6667rem)]',
         PAGE_MAX_W,
         className
       )}
@@ -105,7 +103,7 @@ export const OverlayNavItem = memo(function OverlayNavItem({
   return (
     <button
       className={cn(
-        'flex h-7 w-full items-center justify-start gap-2 rounded-md border px-2 text-left text-[length:var(--conversation-text-font-size)] font-normal transition-colors',
+        'flex h-7 w-full items-center justify-start gap-2 rounded-md border pl-3 pr-2.5 text-left text-[length:var(--conversation-text-font-size)] font-normal transition-colors',
         nested
           ? active
             ? 'border-transparent bg-(--chrome-action-hover) font-medium text-foreground'
@@ -145,6 +143,8 @@ export interface OverlayNavGroup extends OverlayNavLink {
   /** Visual break before this group — a spacer on the rail, a separator in
    *  the dropdown. */
   gapBefore?: boolean
+  /** Optional subtle category heading printed above this group on the rail. */
+  sectionHeading?: string
 }
 
 // Data-driven pane nav: one model renders a persistent left rail on wide
@@ -156,9 +156,20 @@ export function OverlayNav({ footer, groups }: { footer?: ReactNode; groups: Ove
   return (
     <>
       <OverlaySidebar className={RAIL_HIDDEN}>
-        {groups.map(group => (
+        {groups.map((group, index) => (
           <Fragment key={group.id}>
-            {group.gapBefore && <div aria-hidden className="h-2" />}
+            {group.sectionHeading ? (
+              <div
+                className={cn(
+                  'select-none px-3 pb-1 text-[0.6875rem] font-semibold tracking-[0.06em] text-(--ui-text-tertiary)',
+                  index === 0 ? 'pt-0.5' : 'pt-3'
+                )}
+              >
+                {group.sectionHeading}
+              </div>
+            ) : (
+              group.gapBefore && <div aria-hidden className="h-2" />
+            )}
             <OverlayNavItem active={group.active} icon={group.icon} label={group.label} onClick={group.onSelect} />
             {group.children && group.active && (
               <div className="ml-3.5 flex flex-col gap-0.5 pl-1.5">

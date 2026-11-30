@@ -61,6 +61,19 @@ function resolveProbeTimeoutMs(env: NodeJS.ProcessEnv = process.env): number {
 
 const PROBE_TIMEOUT_MS = resolveProbeTimeoutMs()
 
+// Windows process termination status codes observed during OS shutdown /
+// logoff / console teardown when synchronous probes are forcefully killed:
+//   0x40010004 (1073807364) — DBG_TERMINATE_PROCESS
+//   0xC000013A (3221225786 / -1073741510) — STATUS_CONTROL_C_EXIT
+//   0xC0000142 (3221225794 / -1073741502) — STATUS_DLL_INIT_FAILED
+const WINDOWS_TRANSIENT_TERMINATION_STATUSES = new Set([
+  0x40010004,
+  0xc000013a,
+  -1073741510,
+  0xc0000142,
+  -1073741502
+])
+
 function isTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
     return false
@@ -85,6 +98,62 @@ function isTimeoutError(err: unknown): boolean {
 }
 
 /**
+ * True when a probe failure indicates a transient interruption (timeout,
+ * signal kill, or OS shutdown termination) rather than a genuinely missing
+ * binary or broken Python import.
+ */
+function isTransientProbeError(err: unknown): boolean {
+  if (isTimeoutError(err)) {
+    return true
+  }
+
+  if (!err || typeof err !== 'object') {
+    return false
+  }
+
+  const e = err as { signal?: string | null; status?: number | null }
+
+  if (typeof e.signal === 'string' && e.signal.length > 0) {
+    return true
+  }
+
+  if (typeof e.status === 'number' && WINDOWS_TRANSIENT_TERMINATION_STATUSES.has(e.status)) {
+    return true
+  }
+
+  return false
+}
+
+export interface ProbeOutcome {
+  ok: boolean
+  reason?: string
+  transient: boolean
+}
+
+function describeProbeError(err: unknown): string {
+  if (!err || typeof err !== 'object') {
+    return String(err ?? 'unknown error')
+  }
+
+  const e = err as { code?: string; message?: string; signal?: string | null; status?: number | null }
+  const parts: string[] = []
+
+  if (e.code) {
+    parts.push(`code=${e.code}`)
+  }
+
+  if (e.signal) {
+    parts.push(`signal=${e.signal}`)
+  }
+
+  if (typeof e.status === 'number') {
+    parts.push(`status=${e.status}`)
+  }
+
+  return parts.length > 0 ? parts.join(', ') : e.message || 'probe failed'
+}
+
+/**
  * Run execFileSync; on timeout only, retry once before failing.
  * Non-timeout failures (ENOENT, non-zero exit) fail immediately.
  */
@@ -98,6 +167,7 @@ function execProbeSync(
     timeout: number
     shell?: boolean
     windowsHide?: boolean
+    windowsVerbatimArguments?: boolean
   }
 ): void {
   try {
@@ -141,9 +211,9 @@ function hermesRuntimeImportProbe() {
  * @param {object} [opts.env] - Additional environment for the probe.
  * @returns {boolean}
  */
-function canImportHermesCli(pythonPath: string, opts: { env?: Record<string, string> } = {}) {
+function probeHermesCliImport(pythonPath: string, opts: { env?: Record<string, string> } = {}): ProbeOutcome {
   if (!pythonPath) {
-    return false
+    return { ok: false, transient: false, reason: 'missing python path' }
   }
 
   try {
@@ -154,10 +224,14 @@ function canImportHermesCli(pythonPath: string, opts: { env?: Record<string, str
       windowsHide: true
     })
 
-    return true
-  } catch {
-    return false
+    return { ok: true, transient: false }
+  } catch (err) {
+    return { ok: false, transient: isTransientProbeError(err), reason: describeProbeError(err) }
   }
+}
+
+function canImportHermesCli(pythonPath: string, opts: { env?: Record<string, string> } = {}) {
+  return probeHermesCliImport(pythonPath, opts).ok
 }
 
 /**
@@ -190,23 +264,42 @@ function shouldTrustHermesOverride(hermesOverride?: string) {
   return typeof hermesOverride === 'string' && hermesOverride.trim().length > 0
 }
 
-function verifyHermesCli(hermesCommand: string, opts?: { shell?: boolean }) {
+function probeHermesCliVersion(hermesCommand: string, opts?: { shell?: boolean }): ProbeOutcome {
   if (!hermesCommand) {
-    return false
+    return { ok: false, transient: false, reason: 'missing command' }
   }
 
   try {
-    execProbeSync(hermesCommand, ['--version'], {
-      stdio: 'ignore',
-      timeout: PROBE_TIMEOUT_MS,
-      shell: Boolean(opts?.shell),
-      windowsHide: true
-    })
+    if (process.platform === 'win32' && opts?.shell) {
+      // `execFileSync(cmdPath, ['--version'], { shell: true })` splits paths
+      // containing spaces (e.g. `C:\Program Files\...\hermes.cmd`). Invoke
+      // `cmd.exe /d /s /c "\"<path>\" --version"` with verbatim arguments.
+      const comSpec = process.env.ComSpec || 'cmd.exe'
+      const safeCmd = hermesCommand.replace(/"/g, '')
 
-    return true
-  } catch {
-    return false
+      execProbeSync(comSpec, ['/d', '/s', '/c', `""${safeCmd}" --version"`], {
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        windowsVerbatimArguments: true
+      })
+    } else {
+      execProbeSync(hermesCommand, ['--version'], {
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        shell: Boolean(opts?.shell),
+        windowsHide: true
+      })
+    }
+
+    return { ok: true, transient: false }
+  } catch (err) {
+    return { ok: false, transient: isTransientProbeError(err), reason: describeProbeError(err) }
   }
+}
+
+function verifyHermesCli(hermesCommand: string, opts?: { shell?: boolean }) {
+  return probeHermesCliVersion(hermesCommand, opts).ok
 }
 
 export {
@@ -214,7 +307,10 @@ export {
   DEFAULT_PROBE_TIMEOUT_MS,
   execProbeSync,
   hermesRuntimeImportProbe,
+  isTransientProbeError,
   PROBE_TIMEOUT_MS,
+  probeHermesCliImport,
+  probeHermesCliVersion,
   resolveProbeTimeoutMs,
   shouldTrustHermesOverride,
   verifyHermesCli

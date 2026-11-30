@@ -20,21 +20,27 @@ interface ModelPickerOverlayProps {
   profile: string
 }
 
-export function ModelPickerOverlay({ gateway, onSelect, profile }: ModelPickerOverlayProps) {
+export function ModelPickerOverlay(props: ModelPickerOverlayProps) {
+  const open = useStore($modelPickerOpen)
+
+  if (!open) {
+    return null
+  }
+
+  return <ModelPickerOverlayInner {...props} />
+}
+
+function ModelPickerOverlayInner({ gateway, onSelect, profile }: ModelPickerOverlayProps) {
   const primarySessionId = useStore($activeSessionId)
   const primaryModel = useStore($currentModel)
   const primaryProvider = useStore($currentProvider)
   const focusedRuntimeId = useStore($focusedRuntimeId)
   // `$focusedSessionState` is a projection of `$sessionStates`, republished on
-  // EVERY message delta — and this overlay is mounted app-wide. Only two
-  // fields are read off it, so subscribing to the whole object re-rendered
-  // this component (and the un-memoized closed dialog below) per token while
-  // the focused session streamed. Select each scalar so an unchanged
-  // model/provider bails out instead — same fix as the statusbar (#72163).
+  // EVERY message delta. Only read the two scalars needed so an unchanged
+  // model/provider bails out while the picker is open (#72163).
   const focusedModel = useStoreSelector($focusedSessionState, state => state?.model ?? null)
   const focusedProvider = useStoreSelector($focusedSessionState, state => state?.provider ?? null)
   const gatewayOpen = useStore($gatewayState) === 'open'
-  const open = useStore($modelPickerOpen)
 
   // Prefer the focused tile's runtime when the overlay opens from a tile that
   // lacked a live menu (gateway closed → fallback path).
@@ -53,7 +59,7 @@ export function ModelPickerOverlay({ gateway, onSelect, profile }: ModelPickerOv
       gw={gateway}
       onOpenChange={setModelPickerOpen}
       onSelect={selection => onSelect({ ...selection, sessionId })}
-      open={open}
+      open
       profile={profile}
       sessionId={sessionId}
     />

@@ -8,9 +8,12 @@ Handles loading and validating configuration for:
 - Delivery preferences
 """
 
+import copy
 import logging
 import os
 import json
+import threading
+import time
 from pathlib import Path
 from dataclasses import asdict, dataclass, field, is_dataclass
 from typing import Dict, List, Optional, Any, Callable
@@ -480,6 +483,7 @@ def persist_home_channel(home: HomeChannel, *, enabled_if_new: bool = False) -> 
         platform_config.setdefault("enabled", True)
     platform_config["home_channel"] = home.to_dict()
     save_config(config)
+    invalidate_gateway_config_cache()
 
 
 @dataclass
@@ -1246,6 +1250,58 @@ class GatewayConfig:
         return "public"
 
 
+_GATEWAY_CONFIG_CACHE_TTL_SECONDS = 5.0
+_gateway_config_cache_lock = threading.Lock()
+_gateway_config_cache: Dict[str, tuple[float, tuple[Any, ...], "GatewayConfig"]] = {}
+
+
+def _file_stat_sig(path: Path) -> tuple[bool, int, int]:
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, 0, 0)
+
+
+def _gateway_config_cache_key(home: Path) -> tuple[Any, ...]:
+    managed_cfg_sig: tuple[bool, int, int] = (False, 0, 0)
+    managed_env_sig: tuple[bool, int, int] = (False, 0, 0)
+    try:
+        from hermes_cli import managed_scope
+
+        managed_dir = managed_scope.get_managed_dir()
+        if managed_dir is not None:
+            managed_cfg_sig = _file_stat_sig(managed_dir / "config.yaml")
+            managed_env_sig = _file_stat_sig(managed_dir / ".env")
+    except Exception:
+        pass
+    plugin_sig: tuple[str, ...] = ()
+    try:
+        import sys
+        reg_mod = sys.modules.get("gateway.platform_registry")
+        if reg_mod is not None:
+            reg = getattr(reg_mod, "platform_registry", None)
+            if reg is not None:
+                plugin_sig = tuple(e.name for e in reg.plugin_entries())
+    except Exception:
+        pass
+    return (
+        _file_stat_sig(home / "config.yaml"),
+        _file_stat_sig(home / "gateway.json"),
+        _file_stat_sig(home / ".env"),
+        managed_cfg_sig,
+        managed_env_sig,
+        plugin_sig,
+        tuple(sorted(os.environ.items())),
+    )
+
+
+def invalidate_gateway_config_cache() -> None:
+    """Clear the short-lived mtime-keyed cache for ``load_gateway_config()``."""
+    with _gateway_config_cache_lock:
+        _gateway_config_cache.clear()
+
+
 def load_gateway_config() -> GatewayConfig:
     """
     Load gateway configuration from multiple sources.
@@ -1257,6 +1313,20 @@ def load_gateway_config() -> GatewayConfig:
     4. Built-in defaults
     """
     _home = get_hermes_home()
+    _home_key = str(_home)
+    _can_cache = current_secret_scope() is None
+    if _can_cache:
+        _cache_sig = _gateway_config_cache_key(_home)
+        _now = time.monotonic()
+        with _gateway_config_cache_lock:
+            _entry = _gateway_config_cache.get(_home_key)
+            if (
+                _entry is not None
+                and _now - _entry[0] < _GATEWAY_CONFIG_CACHE_TTL_SECONDS
+                and _entry[1] == _cache_sig
+            ):
+                return copy.deepcopy(_entry[2])
+
     gw_data: dict = {}
 
     # Legacy fallback: gateway.json provides the base layer.
@@ -1276,10 +1346,11 @@ def load_gateway_config() -> GatewayConfig:
     # Primary source: config.yaml
     try:
         import yaml
+        _yaml_loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
         config_yaml_path = _home / "config.yaml"
         if config_yaml_path.exists():
             with open(config_yaml_path, encoding="utf-8") as f:
-                yaml_cfg = yaml.safe_load(f) or {}
+                yaml_cfg = yaml.load(f, Loader=_yaml_loader) or {}
 
             # Managed scope: overlay administrator-pinned values so the gateway
             # honors them too. This loader builds its own dict instead of going
@@ -1746,6 +1817,15 @@ def load_gateway_config() -> GatewayConfig:
     
     # --- Validate loaded values ---
     _validate_gateway_config(config)
+
+    if _can_cache:
+        _post_sig = _gateway_config_cache_key(_home)
+        with _gateway_config_cache_lock:
+            _gateway_config_cache[_home_key] = (
+                time.monotonic(),
+                _post_sig,
+                copy.deepcopy(config),
+            )
 
     return config
 

@@ -63,7 +63,7 @@ interface GatewayBootOptions {
     connection: Awaited<ReturnType<NonNullable<typeof window.hermesDesktop>['getConnection']>> | null
   ) => void
   onGatewayReady: (gateway: HermesGateway | null) => void
-  onReconnect?: () => void
+  onReconnect?: (profile?: string) => void
   refreshHermesConfig: () => Promise<void>
   refreshSessions: () => Promise<void>
 }
@@ -97,10 +97,9 @@ export function useGatewayBoot({
     refreshSessions
   }
 
-  const primaryProfileRef = useRef<string>(normalizeProfileKey($activeGatewayProfile.get()))
-
   useEffect(() => {
     let cancelled = false
+    let primaryProfile = normalizeProfileKey($activeGatewayProfile.get())
     const desktop = window.hermesDesktop
 
     const publish = (next: HermesConnection | null) => {
@@ -109,7 +108,7 @@ export function useGatewayBoot({
     }
 
     if (!desktop) {
-      failDesktopBoot('Desktop IPC bridge is unavailable.')
+      failDesktopBoot(translateNow('boot.errors.ipcBridgeUnavailable'))
       setSessionsLoading(false)
 
       return () => void (cancelled = true)
@@ -124,9 +123,13 @@ export function useGatewayBoot({
     // signals that fire around wake (power resume, network online, the window
     // becoming visible).
     let bootCompleted = false
+    let primaryWasDisconnected = false
     let reconnecting = false
+    let reconnectEpoch = 0
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null
     let reconnectAttempt = 0
+    let softSwitchPromise: Promise<void> | null = null
+    let softSwitchPending = false
     // Wall-clock start of the current disconnect episode (first failed
     // reconnect attempt); null while healthy. Drives the time-based
     // escalation below. Reset on a clean open or a manual/wake reconnect.
@@ -146,6 +149,25 @@ export function useGatewayBoot({
     // genuinely changes between reads).
     const gatewayOpen = () => gateway.connectionState === 'open'
 
+    // Unified profile-scoped reconnect hook (primary via attemptReconnect or
+    // ensureGatewayOpen, and secondary pool backends via gateway store).
+    const handleProfileReconnect = (profile: string) => {
+      if (cancelled || $gatewaySwitching.get()) {
+        return
+      }
+
+      const normalized = normalizeProfileKey(profile)
+      // A respawned backend re-mints runtime ids; only drop tile bindings and
+      // cached session states belonging to the profile that actually reconnected.
+      resetTileRuntimeBindings(normalized)
+      callbacksRef.current.onReconnect?.(normalized)
+
+      if (normalized === normalizeProfileKey($activeGatewayProfile.get())) {
+        void callbacksRef.current.refreshHermesConfig().catch(() => undefined)
+        void callbacksRef.current.refreshSessions().catch(() => undefined)
+      }
+    }
+
     const clearReconnectTimer = () => {
       if (reconnectTimer !== null) {
         clearTimeout(reconnectTimer)
@@ -158,6 +180,8 @@ export function useGatewayBoot({
         return
       }
 
+      const epoch = reconnectEpoch
+      const isStaleAttempt = () => cancelled || $gatewaySwitching.get() || epoch !== reconnectEpoch
       reconnecting = true
 
       try {
@@ -168,9 +192,13 @@ export function useGatewayBoot({
         // "Starting Hermes…". The probe is a no-op for a healthy or local backend.
         await desktop.revalidateConnection?.().catch(() => undefined)
 
-        const conn = await desktop.getConnection(primaryProfileRef.current)
+        if (isStaleAttempt()) {
+          return
+        }
 
-        if (cancelled) {
+        const conn = await desktop.getConnection(primaryProfile)
+
+        if (isStaleAttempt()) {
           return
         }
 
@@ -179,6 +207,7 @@ export function useGatewayBoot({
         } else {
           callbacksRef.current.onConnectionReady(conn)
         }
+
         // Re-mint the WS URL before reconnecting. OAuth tickets are single-use
         // with a short TTL, so the ticket baked into the cached conn.wsUrl is
         // dead on every reconnect after the initial boot — reusing it surfaces
@@ -188,34 +217,35 @@ export function useGatewayBoot({
         // this reconnect loop. For local/token gateways the URL carries a
         // long-lived token and the re-mint is a cheap no-op.
         const wsUrl = await resolveGatewayWsUrl(desktop, conn)
+
+        if (isStaleAttempt() || gatewayOpen()) {
+          return
+        }
+
         await gateway.connect(wsUrl)
 
-        if (cancelled) {
+        if (isStaleAttempt()) {
           return
         }
 
         reconnectAttempt = 0
         reconnectFailingSince = null
-        // A respawned backend re-mints (recycles) runtime ids, so any tile's
-        // bound runtime id is now stale — drop them so each tile re-resumes.
-        resetTileRuntimeBindings()
-        callbacksRef.current.onReconnect?.()
-        // Resync state that may have moved on the backend while we were asleep.
-        await callbacksRef.current.refreshHermesConfig().catch(() => undefined)
-        await callbacksRef.current.refreshSessions().catch(() => undefined)
+        // Tile/cache eviction and config/session refresh run in gateway.onState('open')
+        // via handleProfileReconnect so both attemptReconnect and ensureGatewayOpen
+        // share one profile-scoped recovery path.
       } catch (err) {
         // OAuth session expired mid-reconnect: surface the actionable "sign in
         // again" message once instead of silently looping the backoff against a
         // ticket that can never succeed. Transport failures fall through to the
         // backoff in the finally block below.
-        if (!cancelled && isGatewayReauthRequired(err) && !reauthNotified) {
+        if (!isStaleAttempt() && isGatewayReauthRequired(err) && !reauthNotified) {
           reauthNotified = true
           notifyError(err, translateNow('boot.errors.gatewaySignInRequired'))
         }
       } finally {
         reconnecting = false
 
-        if (!cancelled && !gatewayOpen() && !$gatewaySwitching.get()) {
+        if (!cancelled && !gatewayOpen() && !$gatewaySwitching.get() && epoch === reconnectEpoch) {
           if (reconnectFailingSince === null) {
             reconnectFailingSince = Date.now()
           }
@@ -277,7 +307,7 @@ export function useGatewayBoot({
         profileKey = 'default'
       }
 
-      primaryProfileRef.current = profileKey
+      primaryProfile = profileKey
       $activeGatewayProfile.set(profileKey)
       setPrimaryGateway(gateway, profileKey)
       void ensureGatewayForProfile(profileKey)
@@ -297,12 +327,11 @@ export function useGatewayBoot({
 
     // Soft gateway-mode apply: main tore down the primary without reloading.
     // Wipe session lists so skeletons retrigger, then re-dial in place.
-    const softSwitch = async () => {
-      if (cancelled) {
-        return
-      }
-
-      $gatewaySwitching.set(true)
+    // Serialized + coalesced so overlapping onConnectionApplied events cannot
+    // race or clear $gatewaySwitching prematurely.
+    const runSoftSwitchOnce = async () => {
+      reconnectEpoch += 1
+      primaryWasDisconnected = false
       clearReconnectTimer()
       reconnectAttempt = 0
       reconnectFailingSince = null
@@ -323,6 +352,7 @@ export function useGatewayBoot({
         }
 
         publish(conn)
+
         const [wsUrl, pref] = await Promise.all([
           resolveGatewayWsUrl(desktop, conn),
           desktop.profile?.get?.().catch(() => null) ?? Promise.resolve(null)
@@ -333,7 +363,7 @@ export function useGatewayBoot({
         }
 
         if (pref?.profile || conn?.profile) {
-          primaryProfileRef.current = normalizeProfileKey(pref?.profile ?? conn?.profile)
+          primaryProfile = normalizeProfileKey(pref?.profile ?? conn?.profile)
         }
 
         await gateway.connect(wsUrl)
@@ -359,9 +389,35 @@ export function useGatewayBoot({
           notifyError(err, translateNow('boot.errors.desktopBootFailed'))
           setSessionsLoading(false)
         }
-      } finally {
-        $gatewaySwitching.set(false)
       }
+    }
+
+    const softSwitch = async () => {
+      if (cancelled) {
+        return
+      }
+
+      if (softSwitchPromise) {
+        softSwitchPending = true
+
+        return softSwitchPromise
+      }
+
+      $gatewaySwitching.set(true)
+
+      softSwitchPromise = (async () => {
+        try {
+          do {
+            softSwitchPending = false
+            await runSoftSwitchOnce()
+          } while (softSwitchPending && !cancelled)
+        } finally {
+          softSwitchPromise = null
+          $gatewaySwitching.set(false)
+        }
+      })()
+
+      return softSwitchPromise
     }
 
     const offBootProgress = desktop.onBootProgress(payload => {
@@ -409,13 +465,16 @@ export function useGatewayBoot({
 
     const gateway = adoptedFromHmr ? survivor!.gateway : new HermesGateway()
 
-    primaryProfileRef.current = adoptedFromHmr
+    primaryProfile = adoptedFromHmr
       ? normalizeProfileKey(survivor!.profile)
       : normalizeProfileKey($activeGatewayProfile.get())
     callbacksRef.current.onGatewayReady(gateway)
-    setPrimaryGateway(gateway, primaryProfileRef.current)
+    setPrimaryGateway(gateway, primaryProfile)
     // Secondary (background-profile) sockets funnel into the same handler.
-    configureGatewayRegistry({ onEvent: event => callbacksRef.current.handleGatewayEvent(event) })
+    configureGatewayRegistry({
+      onEvent: event => callbacksRef.current.handleGatewayEvent(event),
+      onProfileReconnect: handleProfileReconnect
+    })
 
     const offState = gateway.onState(st => {
       // Mirror to the composer only while the primary is the active profile —
@@ -436,16 +495,22 @@ export function useGatewayBoot({
         // at ~94%. A no-op on a normal (non-rebuild) reconnect.
         if (bootCompleted) {
           completeDesktopBoot()
+
+          if (primaryWasDisconnected && !$gatewaySwitching.get()) {
+            primaryWasDisconnected = false
+            handleProfileReconnect(primaryProfile)
+          }
         }
       } else if (bootCompleted && !$gatewaySwitching.get() && (st === 'closed' || st === 'error')) {
         // The socket dropped after a healthy boot (typically sleep/wake). Try
         // to bring it back instead of leaving the composer stuck disabled.
+        primaryWasDisconnected = true
         scheduleReconnect()
       }
     })
 
     const offEvent = gateway.onEvent(event =>
-      callbacksRef.current.handleGatewayEvent({ ...event, profile: primaryProfileRef.current })
+      callbacksRef.current.handleGatewayEvent({ ...event, profile: primaryProfile })
     )
 
     // Wake signals: power resume (macOS/Windows), network coming back, and the
@@ -534,6 +599,7 @@ export function useGatewayBoot({
           progress: 95
         })
         publish(conn)
+
         // Mint a fresh WS URL right before connecting. For OAuth gateways the
         // ticket is single-use with a short TTL, so the ticket baked into
         // conn.wsUrl is stale; resolveGatewayWsUrl() re-mints it rather than
@@ -549,7 +615,7 @@ export function useGatewayBoot({
         }
 
         if (pref?.profile || conn?.profile) {
-          primaryProfileRef.current = normalizeProfileKey(pref?.profile ?? conn?.profile)
+          primaryProfile = normalizeProfileKey(pref?.profile ?? conn?.profile)
         }
 
         await gateway.connect(wsUrl)
@@ -616,7 +682,7 @@ export function useGatewayBoot({
       }
 
       const profile = normalizeProfileKey(survivor?.profile ?? $activeGatewayProfile.get())
-      primaryProfileRef.current = profile
+      primaryProfile = profile
       $activeGatewayProfile.set(profile)
       setPrimaryGateway(gateway, profile)
       void ensureGatewayForProfile(profile)
@@ -667,7 +733,7 @@ export function useGatewayBoot({
       if (import.meta.hot && gateway.connectionState === 'open') {
         stashGatewaySurvivor({
           gateway,
-          profile: primaryProfileRef.current,
+          profile: primaryProfile,
           connection: $connection.get()
         })
 

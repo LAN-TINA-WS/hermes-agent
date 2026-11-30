@@ -1,7 +1,7 @@
 import { type MutableRefObject, useCallback } from 'react'
 
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
-import type { Translations } from '@/i18n'
+import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
 import { optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
@@ -39,6 +39,7 @@ import { resolveSessionProfile } from '../use-session-actions/utils'
 import { finalizeInterruptedMessages } from './rewind'
 import {
   _submitInFlight,
+  canonicalSubmitLockKey,
   type GatewayRequest,
   inlineErrorMessage,
   isGatewayTimeoutError,
@@ -55,10 +56,12 @@ interface SubmitPromptDeps {
   busyRef: MutableRefObject<boolean>
   copy: Translations['desktop']
   createBackendSessionForSend: (preview?: string | null) => Promise<string | null>
-  evictSessionRuntime?: (runtimeId: string) => void
+  discardQueuedDeltas?: (sessionId: string) => void
+  evictSessionRuntime?: (runtimeId: string, options?: { preserveStoredResources?: boolean }) => void
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
+  onTurnStart?: (sessionId: string) => void
   requestGateway: GatewayRequest
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
   selectedStoredSessionIdRef: MutableRefObject<string | null>
@@ -104,10 +107,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
     busyRef,
     copy,
     createBackendSessionForSend,
+    discardQueuedDeltas,
     evictSessionRuntime,
     getRoutedStoredSessionId,
     getRuntimeIdForStoredSession,
     getRouteToken,
+    onTurnStart,
     requestGateway,
     resumeStoredSession,
     selectedStoredSessionIdRef,
@@ -152,7 +157,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         return (
           [contextRefs, terminalContextBlocks, visibleText].filter(Boolean).join('\n\n') ||
-          (present.some(a => a.kind === 'image') ? 'What do you see in this image?' : '')
+          (present.some(a => a.kind === 'image') ? translateNow('chatExtras.defaultImagePrompt') : '')
         )
       }
 
@@ -299,7 +304,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // stalled turn can't stack the same prompt into multiple real turns. The
       // foreground ChatBar and background drainers can briefly overlap during a
       // session switch; this per-session lock makes that safe.
-      const submitLockKey = targetStoredSessionId || sessionId || startingActiveSessionId || '__pending_new__'
+      const submitLockKey = canonicalSubmitLockKey(targetStoredSessionId, sessionId, startingActiveSessionId)
 
       if (_submitInFlight.has(submitLockKey)) {
         return false
@@ -357,6 +362,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           touchSessionActivity(targetStoredSessionId, activity)
         }
 
+        // Discard any buffered streaming deltas from a previously cancelled
+        // turn BEFORE clearing `interrupted: false` so stale tokens can never
+        // flush into Turn 2's bubble.
+        discardQueuedDeltas?.(sid)
+        onTurnStart?.(sid)
+
         updateSessionState(
           sid,
           state => ({
@@ -376,7 +387,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // Fresh submit = new turn — clear any leftover interrupt flag, else
             // mutateStream/completeAssistantMessage drop every delta of this turn
             // (what made drained-after-interrupt sends go silent).
-            interrupted: false
+            interrupted: false,
+            turnConfirmedByServer: false,
+            turnStartedAt: Date.now()
           }),
           targetStoredSessionId,
           profile ?? resolvedTargetProfile
@@ -429,6 +442,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // Foreground-only state: a background queue drain must never write the
       // selected view's busy/awaiting flags or clear its notifications.
       if (targetIsCurrentView()) {
+        if (sessionId) {
+          onTurnStart?.(sessionId)
+        } else if (activeSessionIdRef.current) {
+          onTurnStart?.(activeSessionIdRef.current)
+        }
+
         setMutableRef(busyRef, true)
         scope.setBusy(true)
         scope.setAwaitingResponse(true)
@@ -674,13 +693,24 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             if (recoveredId) {
               const previousSessionId = sessionId
 
+              // Update the active runtime ref BEFORE `updateSessionState` so
+              // foreground view sync runs for `recoveredId` instead of being
+              // skipped against the dead `previousSessionId`.
+              if (targetIsCurrentView()) {
+                activeSessionIdRef.current = recoveredId
+                scope.onRuntimeRecovered?.(recoveredId, recoverStoredSessionId)
+              }
+
               if (recoveredId !== previousSessionId) {
                 const previousState = $sessionStates.get()[previousSessionId]
+
                 const recoveredProfile = resumeProfile
                   ? normalizeProfileKey(resumeProfile)
                   : (previousState?.profile ?? resolvedTargetProfile)
 
                 if (previousState) {
+                  discardQueuedDeltas?.(recoveredId)
+                  onTurnStart?.(recoveredId)
                   updateSessionState(
                     recoveredId,
                     state => ({
@@ -688,7 +718,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                       storedSessionId: recoverStoredSessionId ?? previousState.storedSessionId ?? state.storedSessionId,
                       busy: true,
                       awaitingResponse: true,
-                      interrupted: false
+                      interrupted: false,
+                      turnConfirmedByServer: false,
+                      turnStartedAt: Date.now()
                     }),
                     recoverStoredSessionId,
                     recoveredProfile
@@ -699,6 +731,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                   seedOptimistic(recoveredId, recoveredProfile)
                 }
 
+                // Evict the dead runtime entry; `updateSessionState(recoveredId)`
+                // above already moved `runtimeIdByStoredSessionIdRef` to
+                // `recoveredId`, so `evictSessionRuntime` automatically preserves
+                // scroll/journal resources keyed by the live stored session id.
                 evictSessionRuntime?.(previousSessionId)
 
                 if (!evictSessionRuntime) {
@@ -707,11 +743,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               }
 
               sessionId = recoveredId
-
-              if (targetIsCurrentView()) {
-                activeSessionIdRef.current = recoveredId
-                scope.onRuntimeRecovered?.(recoveredId, recoverStoredSessionId)
-              }
 
               await withSessionBusyRetry(() =>
                 requestGateway('prompt.submit', submitParams(recoveredId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
@@ -807,9 +838,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       busyRef,
       copy,
       createBackendSessionForSend,
+      discardQueuedDeltas,
+      evictSessionRuntime,
       getRoutedStoredSessionId,
       getRuntimeIdForStoredSession,
       getRouteToken,
+      onTurnStart,
       requestGateway,
       resumeStoredSession,
       scope,

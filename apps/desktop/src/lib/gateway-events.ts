@@ -1,4 +1,5 @@
 import type { StatusbarMenuItem } from '@/app/shell/statusbar-controls'
+import { translateNow } from '@/i18n/runtime'
 
 const LOG_TAIL = 5
 
@@ -149,7 +150,7 @@ export function buildGatewayLogItems(lines: readonly string[]): readonly Statusb
         className: 'text-muted-foreground',
         disabled: true,
         id: 'gateway-log-empty',
-        label: 'No recent gateway log lines'
+        label: translateNow('shellExtras.logsPane.noRecentLines')
       }
     ]
   }
@@ -158,6 +159,6 @@ export function buildGatewayLogItems(lines: readonly string[]): readonly Statusb
     className: 'font-mono text-[0.68rem] text-muted-foreground',
     disabled: true,
     id: `gateway-log:${index}`,
-    label: line.trim().slice(0, 120) || '(blank log line)'
+    label: line.trim().slice(0, 120) || translateNow('shellExtras.logsPane.blankLine')
   }))
 }

@@ -1,29 +1,38 @@
 import path from 'node:path'
 
 /** True when `dir` lives inside a packaged app bundle / install tree. */
-function isPackagedInstallPath(dir, { installRoots, isPackaged }: { installRoots: string[]; isPackaged: boolean }) {
+function isPackagedInstallPath(
+  dir,
+  {
+    installRoots,
+    isPackaged,
+    platform = process.platform
+  }: { installRoots: string[]; isPackaged: boolean; platform?: NodeJS.Platform }
+) {
   if (!isPackaged || !dir) {
     return false
   }
 
-  let resolved
+  const p = platform === 'win32' ? path.win32 : path
+  const fold = (value: string) => (platform === 'win32' ? value.toLowerCase() : value)
+  let resolved: string
 
   try {
-    resolved = path.resolve(String(dir))
+    resolved = fold(p.resolve(String(dir)))
   } catch {
     return false
   }
 
-  const roots = new Set((installRoots ?? []).filter(Boolean).map(candidate => path.resolve(String(candidate))))
+  const roots = new Set((installRoots ?? []).filter(Boolean).map(candidate => fold(p.resolve(String(candidate)))))
 
   for (const root of roots) {
     if (resolved === root) {
       return true
     }
 
-    const rel = path.relative(root, resolved) as any
+    const rel = p.relative(root, resolved)
 
-    if (rel && !rel.startsWith('..') && !path.isAbsolute(rel)) {
+    if (rel && !rel.startsWith('..') && !p.isAbsolute(rel)) {
       return true
     }
   }

@@ -1,12 +1,24 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+
 import { isUncPath } from './external-url-guard'
 import { resolveRequestedPathForIpc, sensitiveFileBlockReason } from './hardening'
 
 const WINDOWS_RESERVED_BASENAME_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i
 const WINDOWS_INVALID_FILENAME_CHARS_RE = /[<>:"|?*]/
-const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/
+
+function hasControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+
+    if (code <= 0x1f || code === 0x7f) {
+      return true
+    }
+  }
+
+  return false
+}
 
 function isPrivateIpv4Octets(a: number, b: number): boolean {
   if (a === 0 || a === 10 || a === 127) {
@@ -117,7 +129,7 @@ function isBlockedLinkTitleHost(rawHostname: string): boolean {
 export function validateLinkTitleUrl(rawUrl: unknown): string | null {
   const raw = typeof rawUrl === 'string' ? rawUrl.trim() : ''
 
-  if (!raw || raw.startsWith('-') || CONTROL_CHARS_RE.test(raw)) {
+  if (!raw || raw.startsWith('-') || hasControlChar(raw)) {
     return null
   }
 
@@ -154,7 +166,7 @@ export function buildSafeBackendApiUrl(baseUrl: string, requestPath: unknown): s
     throw new Error('Invalid API request path: must be a string.')
   }
 
-  if (!/^\/(?!\/)/.test(requestPath) || requestPath.includes('\\') || CONTROL_CHARS_RE.test(requestPath)) {
+  if (!/^\/(?!\/)/.test(requestPath) || requestPath.includes('\\') || hasControlChar(requestPath)) {
     throw new Error('Invalid API request path: must start with a single "/".')
   }
 
@@ -202,6 +214,19 @@ export function isPathInsideRoot(targetPath: string, rootPath: string, platform:
   return normTarget === normRoot || normTarget.startsWith(cleanRoot)
 }
 
+export function isFilesystemRoot(targetPath: string, platform: NodeJS.Platform = process.platform): boolean {
+  const raw = String(targetPath || '').trim()
+
+  if (!raw) {
+    return false
+  }
+
+  const p = platform === 'win32' ? path.win32 : path.posix
+  const resolved = p.resolve(raw)
+
+  return p.dirname(resolved) === resolved
+}
+
 export function dangerousWriteTargetBlockReason(
   filePath: string,
   options: { hermesHome?: string | null; userData?: string | null; platform?: NodeJS.Platform } = {}
@@ -213,11 +238,15 @@ export function dangerousWriteTargetBlockReason(
     return sensitive
   }
 
-  const normalized = String(filePath || '')
+  const replaced = String(filePath || '')
     .replace(/\\/g, '/')
     .toLowerCase()
-
-  const basename = path.posix.basename(normalized)
+  const lastSlash = replaced.lastIndexOf('/')
+  const dirPart = lastSlash >= 0 ? replaced.slice(0, lastSlash + 1) : ''
+  const rawBase = lastSlash >= 0 ? replaced.slice(lastSlash + 1) : replaced.replace(/^[a-z]:/, '')
+  // Strip Windows NTFS ADS suffix (`::$DATA`) and trailing dots/spaces on final segment.
+  const basename = rawBase.replace(/:.*$/, '').replace(/[. ]+$/, '')
+  const normalized = `${dirPart}${basename}`
 
   if (normalized.includes('/.git/hooks/') || normalized.endsWith('/.git/config')) {
     return 'Git hooks and config files cannot be overwritten.'
@@ -254,7 +283,7 @@ export function dangerousWriteTargetBlockReason(
     return 'Writing directly inside Electron userData is blocked.'
   }
 
-  if (normalized.includes('/.hermes/')) {
+  if (normalized.includes('/.hermes/') || normalized.endsWith('/.hermes')) {
     return 'Writing directly inside .hermes is blocked.'
   }
 
@@ -373,9 +402,36 @@ export async function resolveWritableTextPathForIpc(
 }
 
 export interface RenamePathOptions {
+  allowedRoots?: Iterable<string>
+  hermesHome?: string | null
+  userData?: string | null
   fsImpl?: typeof fs
   platform?: NodeJS.Platform
   expandUserPath?: (p: string) => string
+}
+
+async function resolveCanonicalRoots(
+  allowedRoots: Iterable<string>,
+  fsImpl: typeof fs
+): Promise<string[]> {
+  const canonicalRoots: string[] = []
+
+  for (const root of allowedRoots) {
+    const trimmed = String(root || '').trim()
+
+    if (!trimmed) {
+      continue
+    }
+
+    try {
+      const realRoot = await fsImpl.promises.realpath(trimmed)
+      canonicalRoots.push(realRoot)
+    } catch {
+      // Ignore missing or unreadable root candidates.
+    }
+  }
+
+  return canonicalRoots
 }
 
 export function validateRenameBasename(rawName: unknown, platform: NodeJS.Platform = process.platform): string {
@@ -388,7 +444,7 @@ export function validateRenameBasename(rawName: unknown, platform: NodeJS.Platfo
     name.includes('/') ||
     name.includes('\\') ||
     name.includes(':') ||
-    CONTROL_CHARS_RE.test(name)
+    hasControlChar(name)
   ) {
     throw new Error('Invalid rename')
   }
@@ -427,18 +483,55 @@ export async function renamePathForIpc(
     throw new Error('Rename blocked: UNC paths are not allowed.')
   }
 
+  if (isFilesystemRoot(src, platform)) {
+    throw new Error('Rename blocked: cannot rename a filesystem root.')
+  }
+
   const name = validateRenameBasename(newName, platform)
   const parentDir = path.dirname(src)
+  const realParent = await fsImpl.promises.realpath(parentDir)
+
+  if (isUncPath(realParent)) {
+    throw new Error('Rename blocked: UNC paths are not allowed.')
+  }
+
+  const realSrc = path.join(realParent, path.basename(src))
+  const realDst = path.join(realParent, name)
   const dst = path.join(parentDir, name)
+
+  const blockOpts = {
+    hermesHome: options.hermesHome,
+    platform,
+    userData: options.userData
+  }
+
+  for (const candidate of [src, realSrc, dst, realDst]) {
+    const reason = dangerousWriteTargetBlockReason(candidate, blockOpts)
+
+    if (reason) {
+      throw new Error(`Rename blocked: ${reason}`)
+    }
+  }
+
+  if (options.allowedRoots) {
+    const canonicalRoots = await resolveCanonicalRoots(options.allowedRoots, fsImpl)
+
+    if (
+      !canonicalRoots.some(root => isPathInsideRoot(realSrc, root, platform)) ||
+      !canonicalRoots.some(root => isPathInsideRoot(realDst, root, platform))
+    ) {
+      throw new Error('Rename blocked: target path is outside allowed workspace roots.')
+    }
+  }
 
   if (dst === src) {
     return { path: dst }
   }
 
   const isCaseInsensitivePlatform = platform === 'win32' || platform === 'darwin'
-  const isCaseOnlyRename = isCaseInsensitivePlatform && dst.toLowerCase() === src.toLowerCase()
+  const isCaseOnlyRename = isCaseInsensitivePlatform && realDst.toLowerCase() === realSrc.toLowerCase()
 
-  if (!isCaseOnlyRename && fsImpl.existsSync(dst)) {
+  if (!isCaseOnlyRename && fsImpl.existsSync(realDst)) {
     throw new Error(`"${name}" already exists`)
   }
 
@@ -446,15 +539,15 @@ export async function renamePathForIpc(
     // Two-step rename through a unique sibling temp name ensures Windows NTFS
     // and macOS APFS reliably update the directory entry's letter casing.
     const tmpName = `.hermes-rename-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
-    const tmpPath = path.join(parentDir, tmpName)
+    const tmpPath = path.join(realParent, tmpName)
 
-    await fsImpl.promises.rename(src, tmpPath)
+    await fsImpl.promises.rename(realSrc, tmpPath)
 
     try {
-      await fsImpl.promises.rename(tmpPath, dst)
+      await fsImpl.promises.rename(tmpPath, realDst)
     } catch (error) {
       try {
-        await fsImpl.promises.rename(tmpPath, src)
+        await fsImpl.promises.rename(tmpPath, realSrc)
       } catch {
         // Best-effort rollback
       }
@@ -465,9 +558,198 @@ export async function renamePathForIpc(
     return { path: dst }
   }
 
-  await fsImpl.promises.rename(src, dst)
+  await fsImpl.promises.rename(realSrc, realDst)
 
   return { path: dst }
+}
+
+export interface ResolveTrashPathOptions {
+  allowedRoots?: Iterable<string>
+  hermesHome?: string | null
+  userData?: string | null
+  homeDir?: string | null
+  fsImpl?: typeof fs
+  platform?: NodeJS.Platform
+  expandUserPath?: (p: string) => string
+}
+
+/**
+ * Validate and normalize a path before handing it to `shell.trashItem()`.
+ * Blocks UNC/device/ADS paths, filesystem roots, home directory itself,
+ * `HERMES_HOME`, `userData`, `.ssh`/`.gnupg`/`.aws`/`.hermes`, and (when
+ * `allowedRoots` is provided) targets outside allowed workspace roots.
+ */
+export async function resolveTrashPathForIpc(
+  targetPath: unknown,
+  options: ResolveTrashPathOptions = {}
+): Promise<string> {
+  const raw = typeof targetPath === 'string' ? targetPath.trim() : ''
+
+  if (!raw) {
+    throw new Error('Invalid delete')
+  }
+
+  const fsImpl = options.fsImpl ?? fs
+  const platform = options.platform ?? process.platform
+  const expanded = options.expandUserPath ? options.expandUserPath(raw) : raw
+  const resolved = resolveRequestedPathForIpc(expanded, { purpose: 'Trash' })
+
+  if (isUncPath(resolved)) {
+    throw new Error('Trash blocked: UNC paths are not allowed.')
+  }
+
+  if (isFilesystemRoot(resolved, platform)) {
+    throw new Error('Trash blocked: cannot trash a filesystem root.')
+  }
+
+  const parentDir = path.dirname(resolved)
+  let realParent: string
+
+  try {
+    realParent = await fsImpl.promises.realpath(parentDir)
+  } catch {
+    throw new Error('Trash failed: target directory does not exist.')
+  }
+
+  if (isUncPath(realParent)) {
+    throw new Error('Trash blocked: UNC paths are not allowed.')
+  }
+
+  const realTarget = path.join(realParent, path.basename(resolved))
+  const candidates = [resolved, realTarget]
+
+  try {
+    const st = await fsImpl.promises.lstat(realTarget)
+
+    if (!st.isSymbolicLink()) {
+      const canonicalSelf = await fsImpl.promises.realpath(realTarget)
+
+      if (isUncPath(canonicalSelf)) {
+        throw new Error('Trash blocked: UNC paths are not allowed.')
+      }
+
+      candidates.push(canonicalSelf)
+    }
+  } catch (error: any) {
+    if (error && error.code === 'ENOENT') {
+      throw new Error('Trash failed: path does not exist.')
+    }
+
+    throw error
+  }
+
+  const sensitiveRoots: string[] = []
+
+  if (options.hermesHome) {
+    sensitiveRoots.push(options.hermesHome)
+  }
+
+  if (options.userData) {
+    sensitiveRoots.push(options.userData)
+  }
+
+  if (options.homeDir) {
+    sensitiveRoots.push(
+      path.join(options.homeDir, '.ssh'),
+      path.join(options.homeDir, '.gnupg'),
+      path.join(options.homeDir, '.aws'),
+      path.join(options.homeDir, '.hermes')
+    )
+  }
+
+  for (const candidate of candidates) {
+    if (isFilesystemRoot(candidate, platform)) {
+      throw new Error('Trash blocked: cannot trash a filesystem root.')
+    }
+
+    if (options.homeDir) {
+      const normCand = normalizeForContainment(candidate, platform)
+      const normHome = normalizeForContainment(options.homeDir, platform)
+
+      if (normCand === normHome) {
+        throw new Error('Trash blocked: cannot trash the user home directory.')
+      }
+    }
+
+    const normalized = candidate.replace(/\\/g, '/').toLowerCase()
+
+    if (
+      normalized.includes('/.ssh/') ||
+      normalized.endsWith('/.ssh') ||
+      normalized.includes('/.gnupg/') ||
+      normalized.endsWith('/.gnupg') ||
+      normalized.includes('/.aws/') ||
+      normalized.endsWith('/.aws') ||
+      normalized.includes('/.hermes/') ||
+      normalized.endsWith('/.hermes')
+    ) {
+      throw new Error('Trash blocked: sensitive directory or file cannot be trashed.')
+    }
+
+    for (const root of sensitiveRoots) {
+      if (isPathInsideRoot(candidate, root, platform) || isPathInsideRoot(root, candidate, platform)) {
+        throw new Error('Trash blocked: protected Hermes or credential root cannot be trashed.')
+      }
+    }
+  }
+
+  if (options.allowedRoots) {
+    const canonicalRoots = await resolveCanonicalRoots(options.allowedRoots, fsImpl)
+
+    if (!canonicalRoots.some(root => isPathInsideRoot(realTarget, root, platform))) {
+      throw new Error('Trash blocked: target path is outside allowed workspace roots.')
+    }
+  }
+
+  return path.normalize(realTarget)
+}
+
+export interface ResolveDefaultProjectDirOptions {
+  hermesHome?: string | null
+  userData?: string | null
+  platform?: NodeJS.Platform
+  expandUserPath?: (p: string) => string
+}
+
+/**
+ * Validate a user-supplied default project directory before creating it and
+ * persisting it (and before trusting it as an `allowedRoot` for `fs:writeText`).
+ * Blocks UNC/device/ADS paths, filesystem roots (`C:\`, `/`), and protected
+ * Hermes/credential roots.
+ */
+export function resolveSafeDefaultProjectDir(
+  rawDir: unknown,
+  options: ResolveDefaultProjectDirOptions = {}
+): string | null {
+  const raw = typeof rawDir === 'string' ? rawDir.trim() : ''
+
+  if (!raw) {
+    return null
+  }
+
+  const platform = options.platform ?? process.platform
+  const expanded = options.expandUserPath ? options.expandUserPath(raw) : raw
+  const resolved = resolveRequestedPathForIpc(expanded, { purpose: 'Default project directory' })
+
+  if (isUncPath(resolved)) {
+    throw new Error('Default project directory blocked: UNC paths are not allowed.')
+  }
+
+  if (isFilesystemRoot(resolved, platform)) {
+    throw new Error('Default project directory cannot be a filesystem root.')
+  }
+
+  const blockReason = dangerousWriteTargetBlockReason(resolved, {
+    hermesHome: options.hermesHome,
+    platform,
+    userData: options.userData
+  })
+
+  if (blockReason) {
+    throw new Error(`Default project directory blocked: ${blockReason}`)
+  }
+
+  return path.normalize(resolved)
 }
 
 /**

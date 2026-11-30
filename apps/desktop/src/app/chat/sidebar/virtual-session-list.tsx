@@ -1,13 +1,14 @@
 import { useSortable } from '@dnd-kit/sortable'
-import { CSS } from '@dnd-kit/utilities'
+import { useStore } from '@nanostores/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { type FC, useCallback, useRef } from 'react'
+import { type CSSProperties, type FC, type ReactNode, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type SidebarListRow } from '@/lib/session-date-groups'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
+import { $fontSize } from '@/store/font-size'
 import { sessionPinId } from '@/store/session'
 
 import { SidebarDateDivider } from './chrome'
@@ -37,12 +38,13 @@ export interface VirtualSessionListProps {
   onResumeSession: (sessionId: string) => void
   onTogglePin: (sessionId: string) => void
   pinned: boolean
+  isSessionPinned?: (session: SessionInfo) => boolean
+  scrollFooter?: ReactNode
   showProfileTags?: boolean
   sortable: boolean
   workingSessionIdSet: Set<string>
 }
 
-const ROW_ESTIMATE_PX = 28
 const OVERSCAN_ROWS = 12
 
 export const VirtualSessionList: FC<VirtualSessionListProps> = ({
@@ -55,18 +57,44 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   onResumeSession,
   onTogglePin,
   pinned,
+  isSessionPinned,
+  scrollFooter,
   showProfileTags = false,
   sortable,
   workingSessionIdSet
 }) => {
   const { t } = useI18n()
   const dividerLabels = t.sidebar.dateDivider
+  const fontSize = useStore($fontSize)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+
+  // Toggle data-scrolled-top directly on the DOM node (zero React re-renders on scroll)
+  // so the top scroll feather activates smoothly only once scrolled past 2px.
+  useEffect(() => {
+    const node = scrollerRef.current
+
+    if (!node) {
+      return
+    }
+
+    const syncScrollTop = () => {
+      const next = node.scrollTop > 2 ? 'true' : 'false'
+
+      if (node.dataset.scrolledTop !== next) {
+        node.dataset.scrolledTop = next
+      }
+    }
+
+    syncScrollTop()
+    node.addEventListener('scroll', syncScrollTop, { passive: true })
+
+    return () => node.removeEventListener('scroll', syncScrollTop)
+  }, [])
 
   const virtualizer = useVirtualizer({
     count: listRows.length,
-    estimateSize: () => ROW_ESTIMATE_PX,
-    gap: 1,
+    estimateSize: () => Math.max(28, Math.ceil(fontSize * 1.375) + 6),
+    gap: 2,
     getItemKey: index => {
       const row = listRows[index]
 
@@ -77,6 +105,8 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     initialRect: { height: 600, width: 240 },
     overscan: OVERSCAN_ROWS
   })
+
+  useEffect(() => $fontSize.listen(() => virtualizer.measure()), [virtualizer])
 
   const virtualItems = virtualizer.getVirtualItems()
   const totalSize = virtualizer.getTotalSize()
@@ -107,7 +137,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
 
     const commonProps: SessionRowCommonProps = {
       branchStem,
-      isPinned: pinned,
+      isPinned: isSessionPinned ? isSessionPinned(session) : pinned,
       isSelected: session.id === activeSessionId,
       isWorking: workingSessionIdSet.has(session.id),
       onArchive: () => onArchiveSession(session.id),
@@ -138,11 +168,11 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     )
   })
 
-  // Strip compact/overflow overrides so VirtualSessionList always keeps its own
-  // scrollable container even when embedded inside a compact-mode section.
+  // Strip compact/overflow/fade/bottom-padding overrides so VirtualSessionList
+  // owns a single scroller, single scroll fade, and single bottom padding.
   const scrollerClassName = className
     ?.split(/\s+/)
-    .filter(token => token && !/^(?:compact:|overflow-)/.test(token))
+    .filter(token => token && !/^(?:compact:|overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
     .join(' ')
 
   // When sortable, the caller wraps this in a ReorderableList that owns the
@@ -150,12 +180,22 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   // just consume that context via useSortable.
   return (
     <div
-      className={cn('relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain', scrollerClassName)}
+      className={cn(
+        'sidebar-scroll-fade relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain',
+        scrollerClassName
+      )}
       ref={scrollerRef}
     >
-      <div className="grid gap-px" style={{ paddingBottom: `${paddingBottom}px`, paddingTop: `${paddingTop}px` }}>
+      <div
+        className="grid gap-0.5 pt-1"
+        style={{
+          paddingBottom: `${paddingBottom + (scrollFooter ? 4 : 20)}px`,
+          paddingTop: paddingTop > 0 ? `${paddingTop + 4}px` : undefined
+        }}
+      >
         {rows}
       </div>
+      {scrollFooter ? <div className="pb-5">{scrollFooter}</div> : null}
     </div>
   )
 }
@@ -181,16 +221,32 @@ function VirtualSortableRow({ index, measureRef, rowProps, session }: VirtualSor
     [measureRef, setNodeRef]
   )
 
+  const dragHandleProps = useMemo(() => ({ ...attributes, ...listeners }), [attributes, listeners])
+  const transformY = transform ? Math.round(transform.y) : null
+  const resolvedTransition = isDragging ? undefined : transition
+
+  const style = useMemo<CSSProperties | undefined>(() => {
+    if (transformY === null && !resolvedTransition && !isDragging) {
+      return undefined
+    }
+
+    return {
+      transform: transformY !== null ? `translate3d(0px, ${transformY}px, 0)` : undefined,
+      transition: resolvedTransition,
+      willChange: isDragging ? 'transform' : undefined
+    }
+  }, [isDragging, resolvedTransition, transformY])
+
   return (
     <SidebarSessionRow
       {...rowProps}
       data-index={index}
       dragging={isDragging}
-      dragHandleProps={{ ...attributes, ...listeners }}
+      dragHandleProps={dragHandleProps}
       ref={refMerged}
       reorderable
       session={session}
-      style={{ transform: CSS.Transform.toString(transform), transition }}
+      style={style}
     />
   )
 }

@@ -431,6 +431,29 @@ export function ChatSidebar({
     [pinnedRealIdSet, pinnedIdSet]
   )
 
+  const toggleSearchSessionPin = useCallback(
+    (pinId: string) => {
+      if (pinnedIdSet.has(pinId)) {
+        unpinSession(pinId)
+
+        return
+      }
+
+      const session = sessionByAnyId.get(pinId)
+
+      const matchingPinId = session
+        ? pinnedSessionIds.find(id => sessionByAnyId.get(id)?.id === session.id)
+        : undefined
+
+      if (matchingPinId) {
+        unpinSession(matchingPinId)
+      } else {
+        pinSession(pinId)
+      }
+    },
+    [pinnedIdSet, pinnedSessionIds, sessionByAnyId]
+  )
+
   // Full-text search across *all* sessions (not just the loaded page) so 699
   // sessions stay findable. Debounced; loaded sessions are matched instantly
   // client-side and merged ahead of the server hits.
@@ -559,27 +582,33 @@ export function ChatSidebar({
 
   // Out-of-band repo changes (a `git init` / `rm -rf` in another terminal) emit
   // no git events, so — like every git GUI — re-pull on window focus / tab
-  // visibility instead of stranding the tree until a hard reload. The tree
-  // fetch is cheap and runs every focus (picks up explicit create/delete +
-  // session regrouping); the heavy disk crawl that surfaces brand-new repos is
-  // throttled. Agent-driven changes already refresh via $workspaceChangeTick.
+  // visibility instead of stranding the tree until a hard reload. Both signals
+  // share a single 15s cooldown so rapid Alt-Tab / focus+visibility pairs never
+  // burst duplicate RPCs; the heavy disk crawl is throttled to 15 min.
   useEffect(() => {
     if (!worktreeGroupingActive || !gatewayReady) {
       return
     }
 
+    let lastRefreshAt = 0
     let lastScanAt = 0
-    const SCAN_THROTTLE_MS = 30_000
+    const FOCUS_REFRESH_COOLDOWN_MS = 15_000
+    const SCAN_THROTTLE_MS = 15 * 60_000
 
     const onActive = () => {
       if (document.visibilityState === 'hidden') {
         return
       }
 
+      const now = Date.now()
+
+      if (now - lastRefreshAt < FOCUS_REFRESH_COOLDOWN_MS) {
+        return
+      }
+
+      lastRefreshAt = now
       void refreshProjects()
       void refreshProjectTree()
-
-      const now = Date.now()
 
       if (now - lastScanAt >= SCAN_THROTTLE_MS) {
         lastScanAt = now
@@ -764,7 +793,20 @@ export function ChatSidebar({
       return
     }
 
-    const onFocus = () => refreshWorktrees()
+    let lastFocusRefreshAt = 0
+    const WORKTREE_FOCUS_COOLDOWN_MS = 15_000
+
+    const onFocus = () => {
+      const now = Date.now()
+
+      if (now - lastFocusRefreshAt < WORKTREE_FOCUS_COOLDOWN_MS) {
+        return
+      }
+
+      lastFocusRefreshAt = now
+      refreshWorktrees()
+    }
+
     window.addEventListener('focus', onFocus)
 
     return () => window.removeEventListener('focus', onFocus)
@@ -1093,7 +1135,87 @@ export function ChatSidebar({
 
   const showSessionSkeletons = sessionsLoading && sortedSessions.length === 0
 
-  const showSessionSections = showSessionSkeletons || sortedSessions.length > 0 || projectModel.length > 0
+  const showSessionSections =
+    showSessionSkeletons || sortedSessions.length > 0 || projectModel.length > 0 || messagingGroups.length > 0
+
+  const messagingSectionRefs = useRef<Record<string, HTMLDivElement | null>>({})
+
+  const renderMessagingGroups = (inScrollFooter: boolean) => (
+    <div
+      className={
+        inScrollFooter
+          ? 'mt-2 flex flex-col gap-0.5 border-t border-(--ui-stroke-tertiary)/55 pt-2'
+          : 'mt-1.5 flex shrink-0 flex-col gap-0.5 border-t border-(--ui-stroke-tertiary)/60 pt-2'
+      }
+    >
+      {messagingGroups.map(group => {
+        const visible = messagingVisible[group.sourceId] ?? NON_SESSION_INITIAL_ROWS
+        const shownSessions = group.sessions.slice(0, visible)
+        const canRevealMore = visible < group.sessions.length || group.hasMore
+        const isOpen = messagingOpenIds.includes(group.sourceId)
+
+        return (
+          <div
+            key={group.sourceId}
+            ref={el => {
+              messagingSectionRefs.current[group.sourceId] = el
+            }}
+          >
+            <SidebarSessionsSection
+              activeSessionId={activeSidebarSessionId}
+              contentClassName={
+                inScrollFooter
+                  ? 'flex flex-col gap-px pb-1.5'
+                  : cn('flex max-h-56 flex-col gap-px pb-1.75', GROUP_BODY)
+              }
+              emptyState={null}
+              footer={
+                canRevealMore ? (
+                  <SidebarLoadMoreRow
+                    loading={Boolean(messagingLoadMorePending[group.sourceId])}
+                    onClick={() => revealMoreMessaging(group.sourceId, group.sessions.length, group.hasMore)}
+                    step={Math.min(NON_SESSION_LOAD_STEP, Math.max(0, group.total - shownSessions.length))}
+                  />
+                ) : null
+              }
+              label={group.label}
+              labelIcon={
+                <PlatformAvatar
+                  className="ml-1 size-4 rounded-[4px] text-[0.5625rem] [&_svg]:size-3"
+                  platformId={group.sourceId}
+                  platformName={group.label}
+                  tone="theme"
+                />
+              }
+              onArchiveSession={onArchiveSession}
+              onDeleteSession={onDeleteSession}
+              onResumeSession={onResumeSession}
+              onToggle={() => {
+                const willOpen = !isOpen
+                toggleSidebarMessagingOpen(group.sourceId)
+
+                if (inScrollFooter && willOpen) {
+                  const targetId = group.sourceId
+                  window.requestAnimationFrame(() => {
+                    messagingSectionRefs.current[targetId]?.scrollIntoView({
+                      behavior: 'smooth',
+                      block: 'nearest'
+                    })
+                  })
+                }
+              }}
+              onTogglePin={pinSession}
+              open={isOpen}
+              pinned={false}
+              rootClassName="shrink-0 p-0"
+              sessions={shownSessions}
+              workingSessionIdSet={workingSessionIdSet}
+            />
+          </div>
+        )
+      })}
+    </div>
+  )
 
   // Each reorderable list reports its OWN new id order; persisting is a direct,
   // typed write — no id-prefix sniffing to figure out which level moved.
@@ -1156,7 +1278,7 @@ export function ChatSidebar({
                       // resolved region has been observed to swallow clicks on the
                       // top rows. Same carve-out as USER_BUBBLE_BASE_CLASS in
                       // thread.tsx.
-                      'flex h-7 w-full justify-start gap-2 rounded-md border border-transparent px-2 text-left text-[0.8125rem] font-medium text-(--ui-text-secondary) transition-colors duration-100 ease-out [-webkit-app-region:no-drag] hover:bg-(--ui-control-hover-background) hover:text-foreground hover:transition-none',
+                      'flex h-auto min-h-8 w-full justify-start gap-2 rounded-lg border border-transparent px-2 py-1 text-left text-[length:var(--app-font-size,0.875rem)] leading-snug font-medium text-(--ui-text-secondary) transition-colors duration-100 ease-out [-webkit-app-region:no-drag] hover:bg-(--ui-control-hover-background) hover:text-foreground hover:transition-none',
                       active &&
                         'border-(--ui-stroke-tertiary) bg-(--ui-control-active-background) text-foreground shadow-none hover:border-(--ui-stroke-tertiary)!',
                       !isInteractive &&
@@ -1188,9 +1310,10 @@ export function ChatSidebar({
                     <span className="min-w-0 flex-1 truncate">{s.nav[item.id] ?? item.label}</span>
                     {isNewSession && (
                       <KbdGroup
-                        className={cn('ml-auto opacity-55', newSessionKbdFlash && 'opacity-100!')}
+                        className={cn('ml-auto opacity-85', newSessionKbdFlash && 'opacity-100!')}
                         keys={newSessionKbd}
                         size="sm"
+                        variant="inverted"
                       />
                     )}
                   </SidebarMenuButton>
@@ -1254,13 +1377,14 @@ export function ChatSidebar({
                     </div>
                   )
                 }
+                isSessionPinned={isPinnedSession}
                 label={s.results}
                 onArchiveSession={onArchiveSession}
                 onBranchSession={onBranchSession}
                 onDeleteSession={onDeleteSession}
                 onResumeSession={onResumeSession}
                 onToggle={() => undefined}
-                onTogglePin={pinSession}
+                onTogglePin={toggleSearchSessionPin}
                 open
                 pinned={false}
                 rootClassName="min-h-32 flex-1 overflow-hidden p-0"
@@ -1300,11 +1424,11 @@ export function ChatSidebar({
                 activeSessionId={activeSidebarSessionId}
                 collapsible={!inProject}
                 contentClassName={cn(
-                  'flex min-h-0 flex-1 flex-col pb-1.75',
+                  'sidebar-scroll-fade flex min-h-0 flex-1 flex-col pb-6',
                   SCROLL_Y,
                   // Separate profile sections clearly in the ALL view; rows inside
                   // each group keep their own tight gap-px rhythm.
-                  showAllProfiles ? 'gap-3' : 'gap-px',
+                  showAllProfiles ? 'gap-3' : 'gap-0.5',
                   // Flatten into the single scroll when compact — unless this is the
                   // virtualized long list, which must keep its own scroller.
                   !recentsVirtualizes && COMPACT_FLAT
@@ -1391,7 +1515,7 @@ export function ChatSidebar({
                         </Tip>
                       ) : null}
                       <div className="grid size-6 place-items-center">
-                        {!showAllProfiles && agentSessions.length > 0 ? (
+                        {!showAllProfiles && (agentSessions.length > 0 || agentsGrouped) ? (
                           <Tip label={agentsGrouped ? s.showSessions : s.showProjects}>
                             <Button
                               aria-label={agentsGrouped ? s.showSessions : s.showProjects}
@@ -1446,78 +1570,39 @@ export function ChatSidebar({
                 projectsLoading={worktreeGroupingActive ? projectTreeLoading : false}
                 removedSessionIds={inProject ? removedSessionIds : undefined}
                 rootClassName={cn(
-                  'min-h-32 flex-1 overflow-hidden p-0',
-                  !recentsVirtualizes && 'compact:min-h-0 compact:flex-none compact:overflow-visible'
+                  agentsOpen ? 'min-h-32 flex-1 overflow-hidden p-0' : 'shrink-0 p-0',
+                  agentsOpen && !recentsVirtualizes && 'compact:min-h-0 compact:flex-none compact:overflow-visible'
                 )}
+                scrollFooter={
+                  !worktreeGroupingActive && messagingGroups.length > 0 ? renderMessagingGroups(true) : undefined
+                }
                 sessions={displayAgentSessions}
                 sortable={!showAllProfiles && agentSessions.length > 1}
                 workingSessionIdSet={workingSessionIdSet}
               />
             )}
 
-            {!trimmedQuery &&
-              !worktreeGroupingActive &&
-              messagingGroups.map(group => {
-                const visible = messagingVisible[group.sourceId] ?? NON_SESSION_INITIAL_ROWS
-                const shownSessions = group.sessions.slice(0, visible)
-                // More to show if rows are hidden behind the cap, or the backend
-                // still has older threads on disk.
-                const canRevealMore = visible < group.sessions.length || group.hasMore
-
-                return (
-                  <SidebarSessionsSection
-                    activeSessionId={activeSidebarSessionId}
-                    contentClassName={cn('flex max-h-56 flex-col gap-px pb-1.75', GROUP_BODY)}
-                    emptyState={null}
-                    footer={
-                      canRevealMore ? (
-                        <SidebarLoadMoreRow
-                          loading={Boolean(messagingLoadMorePending[group.sourceId])}
-                          onClick={() => revealMoreMessaging(group.sourceId, group.sessions.length, group.hasMore)}
-                          step={Math.min(NON_SESSION_LOAD_STEP, Math.max(0, group.total - shownSessions.length))}
-                        />
-                      ) : null
-                    }
-                    key={group.sourceId}
-                    label={group.label}
-                    labelIcon={
-                      <PlatformAvatar
-                        className="size-4 rounded-[4px] text-[0.5625rem] [&_svg]:size-3"
-                        platformId={group.sourceId}
-                        platformName={group.label}
-                      />
-                    }
-                    onArchiveSession={onArchiveSession}
-                    onDeleteSession={onDeleteSession}
-                    onResumeSession={onResumeSession}
-                    onToggle={() => toggleSidebarMessagingOpen(group.sourceId)}
-                    onTogglePin={pinSession}
-                    open={messagingOpenIds.includes(group.sourceId)}
-                    pinned={false}
-                    rootClassName="shrink-0 p-0"
-                    sessions={shownSessions}
-                    workingSessionIdSet={workingSessionIdSet}
-                  />
-                )
-              })}
+            {!trimmedQuery && !worktreeGroupingActive && !agentsOpen && messagingGroups.length > 0 && renderMessagingGroups(false)}
 
             {!trimmedQuery && !worktreeGroupingActive && cronJobs.length > 0 && (
-              <SidebarCronJobsSection
-                jobs={cronJobs}
-                label={s.cronJobs}
-                onManageJob={onManageCronJob}
-                onOpenRun={onResumeSession}
-                onToggle={() => setSidebarCronOpen(!cronOpen)}
-                onTriggerJob={onTriggerCronJob}
-                open={cronOpen}
-              />
+              <div className="mt-1 shrink-0 border-t border-(--ui-stroke-tertiary)/55 pt-1.5">
+                <SidebarCronJobsSection
+                  jobs={cronJobs}
+                  label={s.cronJobs}
+                  onManageJob={onManageCronJob}
+                  onOpenRun={onResumeSession}
+                  onToggle={() => setSidebarCronOpen(!cronOpen)}
+                  onTriggerJob={onTriggerCronJob}
+                  open={cronOpen}
+                />
+              </div>
             )}
           </div>
         )}
 
         {!showSessionSections && <SidebarBlankState onNewProject={openProjectCreate} />}
 
-        <div className="shrink-0 px-0.5 pb-1 pt-0.5">
+        <div className="shrink-0 border-t border-(--ui-stroke-tertiary)/55 px-2 pb-1.5 pt-1.5">
           <ProfileRail />
         </div>
       </SidebarContent>

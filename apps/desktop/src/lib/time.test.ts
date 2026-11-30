@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
+
+import { setRuntimeI18nLocale } from '@/i18n/runtime'
 
 import { calendarBucket, DAY, formatAgo, HOUR, MINUTE, nominalDayStart, SECOND, sessionBucketLabel } from './time'
 
@@ -116,9 +118,20 @@ describe('sessionBucketLabel', () => {
     expect(labelAt(2026, 5, 2)).toBe('Earlier this month')
   })
 
+  afterEach(() => {
+    setRuntimeI18nLocale('en')
+  })
+
   it('formats month (same year) and month + year (prior year) via Intl', () => {
     // en-US default in the test env: month name, plus year for the prior year.
     expect(labelAt(2026, 2, 3)).toBe('March')
     expect(labelAt(2025, 11, 3)).toBe('December 2025')
+  })
+
+  it('switches Intl month formatting when runtime app locale changes to zh', () => {
+    setRuntimeI18nLocale('zh')
+    expect(labelAt(2026, 2, 3)).toMatch(/3月|三月/)
+    expect(labelAt(2025, 11, 3)).toContain('2025')
+    expect(labelAt(2025, 11, 3)).toMatch(/12月|十二月/)
   })
 })

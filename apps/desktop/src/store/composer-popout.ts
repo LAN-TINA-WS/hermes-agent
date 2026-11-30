@@ -248,6 +248,12 @@ export function pruneComposerPopoutZones(liveGroupIds: Iterable<string>) {
   const zones = $composerPopoutZones.get()
   const next = Object.fromEntries(Object.entries(zones).filter(([id]) => live.has(id)))
 
+  for (const id of zoneCache.keys()) {
+    if (!live.has(id)) {
+      zoneCache.delete(id)
+    }
+  }
+
   if (Object.keys(next).length !== Object.keys(zones).length) {
     $composerPopoutZones.set(next)
     persistZones()

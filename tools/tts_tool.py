@@ -2507,8 +2507,8 @@ def _generate_neutts(text: str, output_path: str, tts_config: Dict[str, Any]) ->
             subprocess.run(conv_cmd, check=True, timeout=30, stdin=subprocess.DEVNULL, creationflags=windows_hide_flags())
             os.remove(wav_path)
         else:
-            # No ffmpeg — just rename the WAV to the expected path
-            os.rename(wav_path, output_path)
+            # No ffmpeg — replace destination atomically (Windows-safe)
+            os.replace(wav_path, output_path)
 
     return output_path
 
@@ -2523,24 +2523,28 @@ def _generate_neutts(text: str, output_path: str, tts_config: Dict[str, Any]) ->
 # each cache with a small LRU — most sessions use one or two voices, and a
 # reload on a cold miss is cheap next to keeping every model resident.
 _TTS_MODEL_CACHE_MAX = 3
+_tts_model_cache_lock = threading.Lock()
 
 
 def _tts_cache_get_or_load(cache: Dict[str, Any], key: str, load: Callable[[], Any]) -> Any:
     """Get ``key`` from ``cache`` or load it, keeping the cache LRU-bounded.
 
-    Refreshes recency on a hit (insertion-ordered dict: pop + reinsert), loads
-    on a miss, then evicts least-recently-used entries beyond the cap. An entry
-    evicted while a caller still holds its returned reference stays alive for
-    that caller; only the cache slot is released.
+    Thread-safe: protects dict reads/writes/evictions under
+    ``_tts_model_cache_lock`` without holding the lock across slow model loads.
     """
-    if key in cache:
-        cache[key] = cache.pop(key)
-        return cache[key]
+    with _tts_model_cache_lock:
+        if key in cache:
+            cache[key] = cache.pop(key)
+            return cache[key]
     value = load()
-    cache[key] = value
-    while len(cache) > _TTS_MODEL_CACHE_MAX:
-        cache.pop(next(iter(cache)), None)
-    return value
+    with _tts_model_cache_lock:
+        if key in cache:
+            cache[key] = cache.pop(key)
+            return cache[key]
+        cache[key] = value
+        while len(cache) > _TTS_MODEL_CACHE_MAX:
+            cache.pop(next(iter(cache)), None)
+        return value
 
 
 # Module-level cache for Piper voice instances. Voices are keyed on their
@@ -2718,8 +2722,8 @@ def _generate_piper_tts(text: str, output_path: str, tts_config: Dict[str, Any])
             except OSError:
                 pass
         else:
-            # No ffmpeg — keep WAV and return that path
-            os.rename(wav_path, output_path)
+            # No ffmpeg — replace destination atomically (Windows-safe)
+            os.replace(wav_path, output_path)
 
     return output_path
 
@@ -2781,8 +2785,8 @@ def _generate_kittentts(text: str, output_path: str, tts_config: Dict[str, Any])
             subprocess.run(conv_cmd, check=True, timeout=30, stdin=subprocess.DEVNULL, creationflags=windows_hide_flags())
             os.remove(wav_path)
         else:
-            # No ffmpeg — rename the WAV to the expected path
-            os.rename(wav_path, output_path)
+            # No ffmpeg — replace destination atomically (Windows-safe)
+            os.replace(wav_path, output_path)
 
     return output_path
 
@@ -3062,14 +3066,31 @@ def text_to_speech_tool(
 
             if edge_available:
                 logger.info("Generating speech with Edge TTS...")
+                has_running_loop = False
                 try:
-                    import concurrent.futures
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                        pool.submit(
-                            lambda: asyncio.run(_generate_edge_tts(text, file_str, tts_config))
-                        ).result(timeout=60)
+                    asyncio.get_running_loop()
+                    has_running_loop = True
                 except RuntimeError:
-                    asyncio.run(_generate_edge_tts(text, file_str, tts_config))
+                    has_running_loop = False
+
+                if has_running_loop:
+                    import concurrent.futures
+
+                    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                    fut = pool.submit(
+                        lambda: asyncio.run(_generate_edge_tts(text, file_str, tts_config))
+                    )
+                    try:
+                        fut.result(timeout=60)
+                    finally:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    asyncio.run(
+                        asyncio.wait_for(
+                            _generate_edge_tts(text, file_str, tts_config),
+                            timeout=60,
+                        )
+                    )
             elif _check_neutts_available():
                 logger.info("Edge TTS not available, falling back to NeuTTS (local)...")
                 provider = "neutts"
@@ -3414,18 +3435,41 @@ class _SyncSentencePipeline:
         if self._stop.is_set():
             return None
         tmp_path = None
+        actual_path = None
         try:
             fd, tmp_path = tempfile.mkstemp(suffix=".mp3")
             os.close(fd)
-            text_to_speech_tool(text=cleaned, output_path=tmp_path)
-            return tmp_path
-        except Exception as exc:
-            logger.warning("Sync per-sentence TTS synthesis failed: %s", exc)
-            if tmp_path:
+            raw_res = text_to_speech_tool(text=cleaned, output_path=tmp_path)
+            actual_path = tmp_path
+            if isinstance(raw_res, str) and raw_res.strip():
+                try:
+                    parsed = json.loads(raw_res)
+                    if isinstance(parsed, dict):
+                        if parsed.get("success") is False:
+                            try:
+                                os.unlink(tmp_path)
+                            except OSError:
+                                pass
+                            return None
+                        returned_path = parsed.get("file_path")
+                        if isinstance(returned_path, str) and returned_path.strip():
+                            actual_path = returned_path.strip()
+                except (ValueError, TypeError):
+                    pass
+            if actual_path != tmp_path and tmp_path:
                 try:
                     os.unlink(tmp_path)
                 except OSError:
                     pass
+            return actual_path
+        except Exception as exc:
+            logger.warning("Sync per-sentence TTS synthesis failed: %s", exc)
+            for p_clean in {tmp_path, actual_path}:
+                if p_clean:
+                    try:
+                        os.unlink(p_clean)
+                    except OSError:
+                        pass
             return None
 
     def _drain(self) -> None:
@@ -3556,6 +3600,14 @@ def stream_tts_to_speaker(
             new_stream.start()
             return new_stream
 
+        def _drain_chunk_queue(cq: "queue.Queue[Optional[bytes]]") -> None:
+            """Drain buffered chunks so blocked prefetch producers unblock immediately."""
+            while True:
+                try:
+                    cq.get_nowait()
+                except queue.Empty:
+                    break
+
         def _consume_to_queue(
             audio_iter: Iterator[bytes],
             chunk_queue: "queue.Queue[Optional[bytes]]",
@@ -3569,7 +3621,18 @@ def stream_tts_to_speaker(
                             "mid-sentence) — partial audio only"
                         )
                         break
-                    chunk_queue.put(chunk, timeout=30.0)
+                    deadline = time.monotonic() + 30.0
+                    enqueued = False
+                    while not stop_event.is_set():
+                        try:
+                            chunk_queue.put(chunk, timeout=0.1)
+                            enqueued = True
+                            break
+                        except queue.Full:
+                            if time.monotonic() >= deadline:
+                                raise queue.Full("chunk_queue put timed out")
+                    if not enqueued:
+                        break
             except Exception as exc:
                 logger.warning(
                     "TTS CUT: streaming TTS prefetch failed mid-sentence "
@@ -3577,7 +3640,28 @@ def stream_tts_to_speaker(
                     exc,
                 )
             finally:
-                chunk_queue.put(None)  # sentinel: no more chunks
+                # Never block indefinitely on a full chunk_queue during barge-in;
+                # freeing _prefetch_sem is mandatory to avoid deadlocking enqueue.
+                while True:
+                    try:
+                        chunk_queue.put_nowait(None)
+                        break
+                    except queue.Full:
+                        if stop_event.is_set():
+                            try:
+                                chunk_queue.get_nowait()
+                            except queue.Empty:
+                                pass
+                            try:
+                                chunk_queue.put_nowait(None)
+                            except queue.Full:
+                                pass
+                            break
+                        try:
+                            chunk_queue.put(None, timeout=0.1)
+                            break
+                        except queue.Full:
+                            continue
                 _prefetch_sem.release()  # free a prefetch slot
 
         def _reinit_output_stream():
@@ -3625,6 +3709,7 @@ def stream_tts_to_speaker(
                         if chunk_queue is None:
                             break
                         if stop_event.is_set():
+                            _drain_chunk_queue(chunk_queue)
                             continue
                         if _current_stream is None:
                             _chunks = []
@@ -3643,6 +3728,7 @@ def stream_tts_to_speaker(
                             if chunk is None:
                                 break
                             if stop_event.is_set():
+                                _drain_chunk_queue(chunk_queue)
                                 break
                             _buf = _pcm_leftover + chunk
                             _aligned_len = len(_buf) - (len(_buf) % 2)
@@ -3699,6 +3785,7 @@ def stream_tts_to_speaker(
                     if chunk_queue is None:
                         break
                     if stop_event.is_set():
+                        _drain_chunk_queue(chunk_queue)
                         continue
                     _chunks = []
                     while True:
@@ -3718,7 +3805,12 @@ def stream_tts_to_speaker(
             except Exception as exc:
                 logger.warning("Streaming TTS synthesis failed: %s", exc)
                 return
-            _prefetch_sem.acquire()
+            while not _prefetch_sem.acquire(timeout=0.1):
+                if stop_event.is_set():
+                    return
+            if stop_event.is_set():
+                _prefetch_sem.release()
+                return
             chunk_queue: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=_CHUNK_QUEUE_MAX)
             _audio_queue.put(chunk_queue)
             t = threading.Thread(

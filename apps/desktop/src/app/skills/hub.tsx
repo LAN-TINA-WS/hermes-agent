@@ -1,9 +1,10 @@
 import { useStore } from '@nanostores/react'
 import { useQueries, useQuery } from '@tanstack/react-query'
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useMemo, useRef, useState } from 'react'
 
 import { useDebounced } from '@/app/hooks/use-debounced'
 import { DetailPane } from '@/app/master-detail'
+import { PanelEmpty } from '@/app/overlays/panel'
 import { LogTail } from '@/components/chat/log-tail'
 import { PageLoader } from '@/components/page-loader'
 import { Badge } from '@/components/ui/badge'
@@ -26,6 +27,7 @@ import {
   type SkillHubScanResult
 } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { localizeSkillHubSource } from '@/i18n/catalogs'
 import { stripAnsi } from '@/lib/ansi'
 import { Loader2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
@@ -52,23 +54,23 @@ function trustTone(level: string): string {
       return 'bg-(--ui-bg-tertiary) text-(--ui-text-secondary)'
 
     case 'trusted':
-      return 'bg-emerald-500/15 text-emerald-400'
+      return 'bg-(--ui-green)/15 text-(--ui-green)'
 
     default:
-      return 'bg-amber-500/15 text-amber-400'
+      return 'bg-(--ui-yellow)/15 text-(--ui-yellow)'
   }
 }
 
 function verdictTone(policy: string): string {
   switch (policy) {
     case 'allow':
-      return 'text-emerald-400'
+      return 'text-(--ui-green)'
 
     case 'block':
       return 'text-destructive'
 
     default:
-      return 'text-amber-400'
+      return 'text-(--ui-yellow)'
   }
 }
 
@@ -112,7 +114,7 @@ function HubSkillRow({
           <span className={cn('rounded px-1.5 py-0.5 text-[0.6rem]', trustTone(skill.trust_level))}>
             {h.trust[skill.trust_level] ?? skill.trust_level}
           </span>
-          {installed && <span className="text-[0.6rem] text-emerald-400">{h.installed}</span>}
+          {installed && <span className="text-[0.6rem] text-(--ui-green)">{h.installed}</span>}
         </div>
         <p className="mt-0.5 line-clamp-2 text-[0.68rem] text-muted-foreground/70">{skill.description}</p>
       </div>
@@ -141,7 +143,7 @@ interface SkillsHubProps {
 }
 
 export function SkillsHub({ query }: SkillsHubProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const h = t.skills.hub
 
   // Sources + featured + the installed map — one cached fetch, revalidated on
@@ -189,6 +191,8 @@ export function SkillsHub({ query }: SkillsHubProps) {
   const [detail, setDetail] = useState<null | SkillHubResult>(null)
   const [scan, setScan] = useState<null | SkillHubScanResult>(null)
   const [scanning, setScanning] = useState(false)
+  const scanRequestRef = useRef(0)
+  const detailIdRef = useRef<string | null>(null)
 
   const previewQuery = useQuery({
     queryKey: ['skill-hub-preview', detail?.identifier],
@@ -197,13 +201,21 @@ export function SkillsHub({ query }: SkillsHubProps) {
     staleTime: 5 * 60_000
   })
 
+  const closeDetail = useCallback(() => {
+    scanRequestRef.current += 1
+    detailIdRef.current = null
+    setDetail(null)
+    setScan(null)
+    setScanning(false)
+  }, [])
+
   const install = useCallback(
     (identifier: string, name: string) => {
-      setDetail(null)
+      closeDetail()
       notify({ kind: 'success', title: h.installStarted(name), message: h.actionLog })
       void installHubSkill(identifier).catch(err => notifyError(err, h.actionFailed))
     },
-    [h]
+    [closeDetail, h]
   )
 
   const updateAll = useCallback(() => {
@@ -213,18 +225,34 @@ export function SkillsHub({ query }: SkillsHubProps) {
 
   const runScan = useCallback(
     (identifier: string) => {
+      const reqId = ++scanRequestRef.current
       setScanning(true)
       scanSkillHub(identifier)
-        .then(setScan)
-        .catch(err => notifyError(err, h.scanFailed))
-        .finally(() => setScanning(false))
+        .then(result => {
+          if (scanRequestRef.current === reqId && detailIdRef.current === identifier) {
+            setScan(result)
+          }
+        })
+        .catch(err => {
+          if (scanRequestRef.current === reqId && detailIdRef.current === identifier) {
+            notifyError(err, h.scanFailed)
+          }
+        })
+        .finally(() => {
+          if (scanRequestRef.current === reqId) {
+            setScanning(false)
+          }
+        })
     },
     [h]
   )
 
   const openDetail = useCallback((skill: SkillHubResult) => {
+    scanRequestRef.current += 1
+    detailIdRef.current = skill.identifier
     setDetail(skill)
     setScan(null)
+    setScanning(false)
   }, [])
 
   // Per-source progress, keyed by source id (drives the connected-hub chips'
@@ -297,7 +325,7 @@ export function SkillsHub({ query }: SkillsHubProps) {
                   <span
                     className={cn(
                       'relative rounded px-1.5 py-0.5 text-[0.6rem] transition-opacity',
-                      degraded ? 'bg-amber-500/15 text-amber-400' : 'bg-(--ui-bg-tertiary) text-(--ui-text-secondary)',
+                      degraded ? 'bg-(--ui-yellow)/15 text-(--ui-yellow)' : 'bg-(--ui-bg-tertiary) text-(--ui-text-secondary)',
                       // While searching, un-hit sources dim so the active ones read clearly.
                       term.length > 0 && !fetching && !state?.failed && 'opacity-55'
                     )}
@@ -305,7 +333,9 @@ export function SkillsHub({ query }: SkillsHubProps) {
                   >
                     {/* Spinner overlays the (dimmed) label rather than pushing it,
                         so a chip never resizes as its search starts/finishes. */}
-                    <span className={cn(fetching && 'opacity-30')}>{source.label}</span>
+                    <span className={cn(fetching && 'opacity-30')}>
+                      {localizeSkillHubSource(source.id, source.label, locale)}
+                    </span>
                     {fetching && (
                       <span className="absolute inset-0 grid place-items-center">
                         <Loader2 className="size-2.5 animate-spin" />
@@ -345,7 +375,24 @@ export function SkillsHub({ query }: SkillsHubProps) {
 
       {/* Scrollable results. */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-4 [scrollbar-gutter:stable]">
-        {searching ? (
+        {sourcesQuery.isLoading ? (
+          <div className="grid min-h-40 place-items-center">
+            <PageLoader label={h.connectingHubs} />
+          </div>
+        ) : sourcesQuery.isError ? (
+          <div className="flex h-full min-h-40">
+            <PanelEmpty
+              action={
+                <Button onClick={() => void sourcesQuery.refetch()} size="sm">
+                  {t.skills.refresh}
+                </Button>
+              }
+              description={sourcesQuery.error instanceof Error ? sourcesQuery.error.message : undefined}
+              icon="error"
+              title={h.loadFailed}
+            />
+          </div>
+        ) : searching ? (
           <div className="grid min-h-40 place-items-center">
             <PageLoader label={h.searching} />
           </div>
@@ -390,8 +437,8 @@ export function SkillsHub({ query }: SkillsHubProps) {
         </DetailPane>
       )}
 
-      <Dialog onOpenChange={open => !open && setDetail(null)} open={detail !== null}>
-        <DialogContent bodyClassName="overflow-hidden" className="max-h-[80vh] max-w-2xl">
+      <Dialog onOpenChange={open => !open && closeDetail()} open={detail !== null}>
+        <DialogContent bodyClassName="flex flex-col overflow-hidden" className="max-h-[80vh] max-w-2xl">
           {detail && (
             <>
               <DialogHeader>
@@ -404,7 +451,7 @@ export function SkillsHub({ query }: SkillsHubProps) {
                 <DialogDescription className="truncate">{detail.identifier}</DialogDescription>
               </DialogHeader>
 
-              <div className="min-h-0 space-y-3 overflow-y-auto">
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
                 {scan && (
                   <div className="rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) p-3 text-xs">
                     <div className={cn('font-medium', verdictTone(scan.policy))}>
@@ -430,6 +477,17 @@ export function SkillsHub({ query }: SkillsHubProps) {
 
                 {previewQuery.isLoading ? (
                   <PageLoader className="min-h-32" label={h.searching} />
+                ) : previewQuery.isError ? (
+                  <PanelEmpty
+                    action={
+                      <Button onClick={() => void previewQuery.refetch()} size="sm">
+                        {t.skills.refresh}
+                      </Button>
+                    }
+                    description={previewQuery.error instanceof Error ? previewQuery.error.message : undefined}
+                    icon="error"
+                    title={h.previewFailed}
+                  />
                 ) : previewQuery.data ? (
                   <>
                     <pre

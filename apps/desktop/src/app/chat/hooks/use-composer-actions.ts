@@ -8,10 +8,12 @@ import { attachmentId, contextPath, pathLabel } from '@/lib/chat-runtime'
 import { readDesktopFileDataUrl, selectDesktopPaths } from '@/lib/desktop-fs'
 import { normalize } from '@/lib/text'
 import {
+  $composerAttachments,
   addComposerAttachment,
   type ComposerAttachment,
   removeComposerAttachment,
-  setComposerTerminalSelection
+  setComposerTerminalSelection,
+  updateComposerAttachment
 } from '@/store/composer'
 import { notify, notifyError } from '@/store/notifications'
 
@@ -30,7 +32,65 @@ const BLOB_MIME_EXTENSION: Record<string, string> = {
   'image/x-icon': '.ico'
 }
 
-function blobExtension(blob: Blob): string {
+function sniffImageExtension(bytes: Uint8Array): string | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return '.jpg'
+  }
+
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return '.png'
+  }
+
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38 &&
+    (bytes[4] === 0x37 || bytes[4] === 0x39) &&
+    bytes[5] === 0x61
+  ) {
+    return '.gif'
+  }
+
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return '.webp'
+  }
+
+  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
+    return '.bmp'
+  }
+
+  return null
+}
+
+function blobExtension(blob: Blob, bytes?: Uint8Array): string {
+  const sniffed = bytes ? sniffImageExtension(bytes) : null
+
+  if (sniffed) {
+    return sniffed
+  }
+
   const mime = normalize(blob.type.split(';')[0])
 
   return BLOB_MIME_EXTENSION[mime] || '.png'
@@ -259,14 +319,18 @@ export function partitionDroppedFiles(candidates: DroppedFile[]): {
  *  session tiles pass their own so picks/drops/pastes land in THEIR chips. */
 interface ComposerActionsScope {
   add: (attachment: ComposerAttachment) => void
+  get?: () => ComposerAttachment[]
   remove: (id: string) => ComposerAttachment | null
   target: string
+  update?: (attachment: ComposerAttachment) => boolean
 }
 
 const MAIN_ACTIONS_SCOPE: ComposerActionsScope = {
   add: addComposerAttachment,
+  get: () => $composerAttachments.get(),
   remove: removeComposerAttachment,
-  target: 'main'
+  target: 'main',
+  update: updateComposerAttachment
 }
 
 interface ComposerActionsOptions {
@@ -334,7 +398,7 @@ export function useComposerActions({
   const pickContextPaths = useCallback(
     async (kind: 'file' | 'folder') => {
       const paths = await selectDesktopPaths({
-        title: kind === 'file' ? 'Add files as context' : 'Add folders as context',
+        title: kind === 'file' ? t.composerExtras.dialogAddFiles : t.composerExtras.dialogAddFolders,
         defaultPath: currentCwd || undefined,
         directories: kind === 'folder'
       })
@@ -356,7 +420,7 @@ export function useComposerActions({
         })
       }
     },
-    [attachToMain, currentCwd]
+    [attachToMain, currentCwd, t.composerExtras.dialogAddFiles, t.composerExtras.dialogAddFolders]
   )
 
   const insertContextPathInlineRef = useCallback(
@@ -420,8 +484,14 @@ export function useComposerActions({
       try {
         const previewUrl = await attachmentPreviewDataUrl(filePath)
 
-        if (previewUrl) {
-          scope.add({ ...baseAttachment, previewUrl })
+        if (previewUrl && scope.update) {
+          const existing = scope.get?.().find(item => item.id === baseAttachment.id)
+
+          if (existing) {
+            scope.update({ ...existing, previewUrl })
+          } else if (!scope.get) {
+            scope.update({ ...baseAttachment, previewUrl })
+          }
         }
 
         return true
@@ -447,7 +517,7 @@ export function useComposerActions({
       try {
         const buffer = await blob.arrayBuffer()
         const data = new Uint8Array(buffer)
-        const savedPath = await window.hermesDesktop?.saveImageBuffer(data, blobExtension(blob))
+        const savedPath = await window.hermesDesktop?.saveImageBuffer(data, blobExtension(blob, data))
 
         if (!savedPath) {
           notify({ kind: 'error', title: copy.imageAttach, message: copy.imageWriteFailed })
@@ -560,7 +630,7 @@ export function useComposerActions({
               continue
             }
 
-            lastFailure = `Could not attach folder ${knownPath || ''}`
+            lastFailure = t.composerExtras.attachFolderFailed(knownPath || '')
 
             continue
           }
@@ -572,7 +642,7 @@ export function useComposerActions({
               continue
             }
 
-            lastFailure = `Could not attach ${knownPath}`
+            lastFailure = t.composerExtras.attachPathFailed(knownPath)
 
             continue
           }
@@ -583,7 +653,7 @@ export function useComposerActions({
             continue
           }
 
-          lastFailure = `Could not attach ${knownPath || 'file'}`
+          lastFailure = t.composerExtras.attachItemFailed(knownPath || t.composerExtras.fileFallback)
 
           continue
         }
@@ -601,7 +671,7 @@ export function useComposerActions({
             continue
           }
 
-          lastFailure = `Could not attach ${file.name || 'image'}`
+          lastFailure = t.composerExtras.attachItemFailed(file.name || t.composerExtras.imageFallback)
 
           continue
         }
@@ -612,7 +682,7 @@ export function useComposerActions({
           continue
         }
 
-        lastFailure = `Could not attach ${file.name || 'file'}`
+        lastFailure = t.composerExtras.attachItemFailed(file.name || t.composerExtras.fileFallback)
       }
 
       if (!attached && lastFailure) {
@@ -621,7 +691,7 @@ export function useComposerActions({
 
       return attached
     },
-    [attachContextFilePath, attachContextFolderPath, attachImageBlob, attachImagePath, copy.dropFiles]
+    [attachContextFilePath, attachContextFolderPath, attachImageBlob, attachImagePath, copy.dropFiles, t.composerExtras]
   )
 
   const removeAttachment = useCallback(

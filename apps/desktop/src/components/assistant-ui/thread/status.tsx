@@ -44,9 +44,6 @@ const StatusRow: FC<{ children: ReactNode; label: string } & React.ComponentProp
   </div>
 )
 
-// Fixed label while auto-compaction runs — decoupled from backend status text.
-const COMPACTION_LABEL = 'Summarizing thread'
-
 const HintText: FC<{ children: ReactNode }> = ({ children }) => (
   <span className={cn(SCAFFOLD_LABEL_CLASS, 'shimmer min-w-0 truncate')}>{children}</span>
 )
@@ -83,6 +80,7 @@ const DRAFTING_REVEAL_MS = 200
  * notice (429 backoff / slow response / failover), which outranks a tool draft.
  */
 function useStatusHint(compacting: boolean, drafting: DraftingTool | null, waitStatus: WaitStatus | null): string {
+  const { t } = useI18n()
   const [revealed, setRevealed] = useState(false)
   const name = drafting?.name ?? ''
 
@@ -99,7 +97,7 @@ function useStatusHint(compacting: boolean, drafting: DraftingTool | null, waitS
   }, [name])
 
   if (compacting) {
-    return COMPACTION_LABEL
+    return t.assistantExtras.status.summarizingThread
   }
 
   if (waitStatus?.text) {
@@ -140,7 +138,7 @@ export const ResponseLoadingIndicator: FC = () => {
     <StatusRow data-slot="aui_response-loading" label={hint || t.assistant.thread.loadingResponse}>
       <StatusPulse
         aria-hidden="true"
-        className="dither inline-block size-3 rounded-[2px] text-midground/80"
+        className="inline-block size-2 rounded-full bg-primary/75"
         kind="opacity"
       />
       {hint && <HintText>{hint}</HintText>}
@@ -231,6 +229,8 @@ export const StreamStallIndicator: FC = () => {
   // A named wait doesn't have to earn the stall threshold first — we already
   // know what the turn is doing, so say it as soon as the label is ready rather
   // than leaving the transcript silent for STREAM_STALL_S.
+  const { t } = useI18n()
+  const thinkingFallbackLabel = t.assistantExtras.status.thinking
   const active = (quietSince !== undefined || Boolean(hint)) && !awaitingInput && !toolNarrating
 
   // Compaction owns the whole turn, so it keeps counting from the turn's start;
@@ -247,10 +247,10 @@ export const StreamStallIndicator: FC = () => {
   }
 
   return (
-    <StatusRow data-slot="aui_stream-stall" label={hint || 'Hermes is thinking'}>
+    <StatusRow data-slot="aui_stream-stall" label={hint || thinkingFallbackLabel}>
       <StatusPulse
         aria-hidden="true"
-        className="dither inline-block size-3 rounded-[2px] text-midground/80"
+        className="inline-block size-2 rounded-full bg-primary/75"
         kind="opacity"
       />
       {hint && <HintText>{hint}</HintText>}

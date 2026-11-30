@@ -146,6 +146,7 @@ function createSessionWindowRegistry() {
     openOrFocus,
     get: key => windows.get(key),
     has: key => windows.has(key),
+    values: () => [...windows.values()],
     get size() {
       return windows.size
     }

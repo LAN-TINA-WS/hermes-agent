@@ -81,10 +81,11 @@ def _truly_empty_response():
     )
 
 
-def test_exhausted_reasoning_only_delivers_labeled_excerpt(tmp_path, monkeypatch):
-    """After the full ladder is exhausted on reasoning-only responses, the
-    delivered text is the labeled excerpt — not a bare '(empty)' — while the
-    transcript keeps its existing sentinel-scaffolding semantics."""
+def test_exhausted_reasoning_only_suppresses_warning_banner(tmp_path, monkeypatch):
+    """After the full ladder is exhausted on reasoning-only responses, do NOT
+    inject the intrusive 'only internal reasoning' or '⚠️ No reply' warning
+    banners into final_response (reasoning is already surfaced in the
+    collapsible thinking panel, and diagnostics remain in agent.log)."""
     agent = _build_agent(tmp_path, monkeypatch)
     monkeypatch.setattr(
         agent, "_interruptible_api_call",
@@ -94,14 +95,9 @@ def test_exhausted_reasoning_only_delivers_labeled_excerpt(tmp_path, monkeypatch
     result = agent.run_conversation("what is the answer?")
 
     final = result["final_response"]
-    assert "(empty)" != final
-    assert "only internal reasoning" in final
-    assert "The answer is 42" in final
-
-    # Persistence semantics unchanged: the delivered excerpt is
-    # delivery-only. The turn finalizer strips the "(empty)" terminal
-    # sentinel from the transcript tail (replay safety, existing design),
-    # and the labeled excerpt must never be persisted as assistant content.
+    assert final == ""
+    assert "only internal reasoning" not in final
+    assert "No reply" not in final
     assert not any(
         m.get("role") == "assistant"
         and "only internal reasoning" in (m.get("content") or "")

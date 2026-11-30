@@ -12,16 +12,19 @@
 import { useStore } from '@nanostores/react'
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 
-import { $registryVersion } from '@/contrib/registry'
+import { getAreaVersionAtom } from '@/contrib/registry'
 import { matchesQuery, useMediaQuery } from '@/hooks/use-media-query'
+import { notifyThemeRepaint } from '@/hooks/use-theme-epoch'
 import { persistString, persistStringRecord, storedString, storedStringRecord } from '@/lib/storage'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 
 import { $backendThemes, $pendingSkinApply } from './backend-sync'
-import { hexToRgb, mix, readableOn } from './color'
+import { contrastRatio, hexToRgb, mix, readableOn } from './color'
 import { BUILTIN_THEME_LIST, DEFAULT_SKIN_NAME, DEFAULT_TYPOGRAPHY, nousTheme } from './presets'
 import type { DesktopTheme, DesktopThemeColors } from './types'
-import { $userThemes, listAllThemes, resolveTheme } from './user-themes'
+import { $userThemes, listAllThemes, resolveTheme, THEMES_AREA } from './user-themes'
+
+const $themesAreaVersion = getAreaVersionAtom(THEMES_AREA)
 
 // Legacy global skin (pre per-profile themes). Still the inheritance fallback
 // for any profile without its own assignment, so single-profile users and old
@@ -40,6 +43,24 @@ const RETIRED_SKINS = new Set(['nous-light', 'default', 'gold'])
 export type ThemeMode = 'light' | 'dark' | 'system'
 
 const INJECTED_FONT_URLS = new Set<string>()
+
+// Electron's CSP restricts `style-src 'self' 'unsafe-inline'` and `font-src
+// 'self' data: blob:`, so injecting external Google Fonts `<link>` tags fails
+// with noisy CSP violations on every boot. Only allow same-origin stylesheets;
+// themes fall back cleanly to bundled/system font stacks.
+function isAllowedFontStylesheetUrl(url: string): boolean {
+  if (!url || typeof window === 'undefined') {
+    return false
+  }
+
+  try {
+    const resolved = new URL(url, window.location.href)
+
+    return resolved.origin === window.location.origin
+  } catch {
+    return false
+  }
+}
 
 const resolveMode = (mode: ThemeMode, systemDark = matchesQuery('(prefers-color-scheme: dark)')): 'light' | 'dark' =>
   mode === 'system' ? (systemDark ? 'dark' : 'light') : mode
@@ -78,12 +99,28 @@ const rememberActiveProfileKey = (profile: string) => persistString(LAST_PROFILE
 // hexToRgb / mix / readableOn live in ./color so the VS Code converter shares
 // the exact same math.
 
+function darkenForLightSurface(color: string, minContrast = 4.5): string {
+  if (contrastRatio(color, '#ffffff') >= minContrast) {
+    return color
+  }
+
+  for (let step = 1; step <= 25; step++) {
+    const candidate = mix(color, '#000000', step / 25)
+
+    if (contrastRatio(candidate, '#ffffff') >= minContrast) {
+      return candidate
+    }
+  }
+
+  return '#000000'
+}
+
 function synthLightColors(seed: DesktopTheme): DesktopThemeColors {
-  const accent = seed.colors.ring || seed.colors.primary
+  const accent = darkenForLightSurface(seed.colors.ring || seed.colors.primary, 4.5)
   const soft = mix('#ffffff', accent, 0.1)
   const softer = mix('#ffffff', accent, 0.06)
   const border = mix('#ececef', accent, 0.14)
-  const midground = seed.colors.midground ?? accent
+  const midground = accent
 
   return {
     background: '#ffffff',
@@ -162,7 +199,7 @@ function renderedModeFor(colors: DesktopThemeColors, mode: 'light' | 'dark'): 'l
 // styles.css --theme-neutral-chrome — keep in sync.
 const NEUTRAL_CHROME = { light: '#f3f3f3', dark: '#0d0d0e' } as const
 
-const chromeBackground = (background: string, isDark: boolean) =>
+export const chromeBackground = (background: string, isDark: boolean) =>
   mix(background, NEUTRAL_CHROME[isDark ? 'dark' : 'light'], isDark ? 0.26 : 0.08)
 
 const mixesFor = (isDark: boolean): Record<string, string> => ({
@@ -172,6 +209,8 @@ const mixesFor = (isDark: boolean): Record<string, string> => ({
   '--theme-mix-elevated': isDark ? '46%' : '28%',
   '--theme-mix-bubble': isDark ? '46%' : '0%'
 })
+
+let lastAppliedSignature: string | null = null
 
 function applyTheme(theme: DesktopTheme, mode: 'light' | 'dark') {
   if (typeof document === 'undefined') {
@@ -185,11 +224,6 @@ function applyTheme(theme: DesktopTheme, mode: 'light' | 'dark') {
   const isDark = rendered === 'dark'
   const midground = c.midground ?? c.ring
   const skinName = theme.name.endsWith(`-${mode}`) ? theme.name.slice(0, -mode.length - 1) : theme.name
-
-  root.style.setProperty('color-scheme', rendered)
-  root.dataset.hermesTheme = skinName
-  root.dataset.hermesMode = rendered
-  root.classList.toggle('dark', isDark)
 
   // Brand seeds feed every glass + shadcn token via `color-mix()` in styles.css.
   const seeds: Record<string, string> = {
@@ -226,11 +260,30 @@ function applyTheme(theme: DesktopTheme, mode: 'light' | 'dark') {
     '--noise-opacity-mul': isDark ? 'calc(0.04 / 0.21)' : 'calc(0.34 / 0.21)'
   }
 
-  for (const [k, v] of Object.entries({ ...seeds, ...mixesFor(isDark), ...palette })) {
-    root.style.setProperty(k, v)
+  const tokenEntries = Object.entries({ ...seeds, ...mixesFor(isDark), ...palette })
+  const chromeBg = chromeBackground(c.background, isDark)
+  const fontUrl = typo.fontUrl ?? ''
+  const signature = `${skinName}\0${mode}\0${rendered}\0${chromeBg}\0${fontUrl}\0${tokenEntries.map(([, v]) => v).join('\0')}`
+
+  if (
+    signature === lastAppliedSignature &&
+    root.dataset.hermesTheme === skinName &&
+    root.dataset.hermesMode === rendered &&
+    root.classList.contains('dark') === isDark
+  ) {
+    return
   }
 
-  const chromeBg = chromeBackground(c.background, isDark)
+  lastAppliedSignature = signature
+
+  root.style.setProperty('color-scheme', rendered)
+  root.dataset.hermesTheme = skinName
+  root.dataset.hermesMode = rendered
+  root.classList.toggle('dark', isDark)
+
+  for (const [k, v] of tokenEntries) {
+    root.style.setProperty(k, v)
+  }
 
   window.hermesDesktop?.setTitleBarTheme?.({
     background: chromeBg,
@@ -248,14 +301,16 @@ function applyTheme(theme: DesktopTheme, mode: 'light' | 'dark') {
     // falls back to prefers-color-scheme.
   }
 
-  if (typo.fontUrl && !INJECTED_FONT_URLS.has(typo.fontUrl)) {
+  if (fontUrl && isAllowedFontStylesheetUrl(fontUrl) && !INJECTED_FONT_URLS.has(fontUrl)) {
     const link = document.createElement('link')
     link.rel = 'stylesheet'
-    link.href = typo.fontUrl
+    link.href = fontUrl
     link.dataset.hermesThemeFont = 'true'
     document.head.appendChild(link)
-    INJECTED_FONT_URLS.add(typo.fontUrl)
+    INJECTED_FONT_URLS.add(fontUrl)
   }
+
+  notifyThemeRepaint()
 }
 
 // Pin Electron's nativeTheme to the app's mode so the NATIVE window chrome
@@ -316,12 +371,12 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // behavior is unchanged.
   const profileKey = normalizeProfileKey(useStore($activeGatewayProfile))
 
-  // Built-ins + user-installed + registry-contributed themes. Reactive so an
-  // import or a plugin registration shows up live in the palette, settings
-  // grid, and `/skin` without a reload.
+  // Built-ins + user-installed + registry-contributed themes. Reactive ONLY to
+  // the `'themes'` area version so churn in panes/statusbar/etc. never wakes
+  // ThemeProvider or repaints `:root`.
   const userThemes = useStore($userThemes)
   const backendThemes = useStore($backendThemes)
-  const registryVersion = useStore($registryVersion)
+  const themesAreaVersion = useStore($themesAreaVersion)
 
   const availableThemes = useMemo(
     () =>
@@ -330,9 +385,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         label,
         description
       })),
-    // userThemes + backendThemes + registryVersion ARE listAllThemes' reactivity.
+    // userThemes + backendThemes + themesAreaVersion ARE listAllThemes' reactivity.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [userThemes, backendThemes, registryVersion]
+    [userThemes, backendThemes, themesAreaVersion]
   )
 
   const [themeName, setThemeNameState] = useState(() =>
@@ -360,7 +415,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     // stores are its reactivity too — an in-place palette edit of the ACTIVE
     // skin (live theme authoring) must repaint, not just a name switch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [themeName, resolvedMode, userThemes, backendThemes, registryVersion]
+    [themeName, resolvedMode, userThemes, backendThemes, themesAreaVersion]
   )
 
   // What actually gets painted (matches the `.dark` class applyTheme toggles).

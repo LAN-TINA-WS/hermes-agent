@@ -287,6 +287,8 @@ async def preview_skill_hub(identifier: str = "", profile: Optional[str] = None)
 
     try:
         result = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("skills hub preview failed")
         raise HTTPException(status_code=502, detail=f"Hub preview failed: {exc}")
@@ -382,6 +384,8 @@ async def scan_skill_hub(identifier: str = "", profile: Optional[str] = None):
 
     try:
         result = await asyncio.to_thread(_run)
+    except HTTPException:
+        raise
     except Exception as exc:
         _log.exception("skills hub scan failed")
         raise HTTPException(status_code=502, detail=f"Hub scan failed: {exc}")
@@ -429,6 +433,7 @@ async def get_skills(profile: Optional[str] = None):
 @router.put("/api/skills/toggle")
 async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
     from hermes_cli.skills_config import get_disabled_skills, save_disabled_skills
+    from tools.skills_tool import invalidate_skills_cache
 
     def _run():
         with _config_profile_scope(body.profile or profile):
@@ -439,6 +444,8 @@ async def toggle_skill(body: SkillToggle, profile: Optional[str] = None):
             else:
                 disabled.add(body.name)
             save_disabled_skills(config, disabled)
+        invalidate_skills_cache()
+        _clear_skills_prompt_cache()
         return {"ok": True, "name": body.name, "enabled": body.enabled}
 
     return await asyncio.to_thread(_run)
@@ -467,7 +474,7 @@ async def get_skill_content(name: str, profile: Optional[str] = None):
 
 
 @router.post("/api/skills")
-async def create_skill(body: SkillCreate):
+async def create_skill(body: SkillCreate, profile: Optional[str] = None):
     """Create a new custom skill (SKILL.md) from the dashboard editor.
 
     Calls the same validated write path as the agent's ``skill_manage``
@@ -476,12 +483,14 @@ async def create_skill(body: SkillCreate):
     a write from the authenticated dashboard IS the user acting directly.
     """
     from tools.skill_manager_tool import _create_skill
+    from tools.skills_tool import invalidate_skills_cache
 
     def _run():
-        with _config_profile_scope(body.profile):
+        with _config_profile_scope(body.profile or profile):
             result = _create_skill(body.name, body.content, body.category or None)
         if not result.get("success"):
             raise HTTPException(status_code=400, detail=result.get("error", "Failed to create skill."))
+        invalidate_skills_cache()
         _clear_skills_prompt_cache()
         return result
 
@@ -489,17 +498,19 @@ async def create_skill(body: SkillCreate):
 
 
 @router.put("/api/skills/content")
-async def update_skill_content(body: SkillContentUpdate):
+async def update_skill_content(body: SkillContentUpdate, profile: Optional[str] = None):
     """Replace the SKILL.md of an existing skill (full rewrite) from the editor."""
     from tools.skill_manager_tool import _edit_skill
+    from tools.skills_tool import invalidate_skills_cache
 
     def _run():
-        with _config_profile_scope(body.profile):
+        with _config_profile_scope(body.profile or profile):
             result = _edit_skill(body.name, body.content)
         if not result.get("success"):
             err = result.get("error", "Failed to update skill.")
             status = 404 if "not found" in str(err).lower() else 400
             raise HTTPException(status_code=status, detail=err)
+        invalidate_skills_cache()
         _clear_skills_prompt_cache()
         return result
 

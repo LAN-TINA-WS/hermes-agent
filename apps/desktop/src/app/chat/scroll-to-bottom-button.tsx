@@ -3,6 +3,7 @@ import { useMemo, useRef } from 'react'
 
 import { useComposerScope } from '@/app/chat/composer/scope'
 import { Codicon } from '@/components/ui/codicon'
+import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { cn } from '@/lib/utils'
@@ -49,29 +50,31 @@ export function ScrollToBottomButton() {
   const label = approval ? t.assistant.approval.jumpToApproval : t.assistant.thread.scrollToBottom
 
   return (
-    <button
-      aria-hidden={!visible}
-      aria-label={label}
-      className={cn(
-        'thread-jump-button absolute left-1/2 z-20 grid place-items-center shadow-sm',
-        approval
-          ? 'h-8 grid-flow-col gap-1.5 rounded-full border border-primary/40 bg-(--composer-fill) px-3 text-primary hover:bg-primary/10'
-          : 'size-8 rounded-full border border-border/65 bg-(--composer-fill) text-muted-foreground hover:text-foreground',
-        !visible && 'pointer-events-none'
-      )}
-      data-state={state}
-      onClick={() => {
-        triggerHaptic('selection')
-        requestScrollToBottom(scrollScope)
-      }}
-      style={{
-        bottom: 'calc(var(--composer-measured-height) + 0.625rem)'
-      }}
-      tabIndex={visible ? 0 : -1}
-      type="button"
-    >
-      <Codicon name="arrow-down" size={approval ? '0.875rem' : '1rem'} />
-      {approval && <span className="text-xs font-medium">{label}</span>}
-    </button>
+    <Tip label={label}>
+      <button
+        aria-hidden={!visible}
+        aria-label={label}
+        className={cn(
+          'thread-jump-button absolute left-1/2 z-20 grid place-items-center shadow-md transition-transform hover:scale-105',
+          approval
+            ? 'h-8 grid-flow-col gap-1.5 rounded-full border border-primary/40 bg-(--composer-fill) px-3 text-primary hover:bg-primary/10'
+            : 'size-8 rounded-full border border-border/65 bg-(--composer-fill) text-muted-foreground hover:text-foreground',
+          !visible && 'pointer-events-none'
+        )}
+        data-state={state}
+        onClick={() => {
+          triggerHaptic('selection')
+          requestScrollToBottom(scrollScope)
+        }}
+        style={{
+          bottom: 'calc(var(--composer-measured-height) + 1.25rem)'
+        }}
+        tabIndex={visible ? 0 : -1}
+        type="button"
+      >
+        <Codicon name="arrow-down" size={approval ? '0.875rem' : '1rem'} />
+        {approval && <span className="text-xs font-medium">{label}</span>}
+      </button>
+    </Tip>
   )
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { type ChangeEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router'
 
 import { codiconIcon } from '@/components/ui/codicon'
@@ -22,8 +22,10 @@ import {
   Wrench,
   Zap
 } from '@/lib/icons'
-import { notifyError } from '@/store/notifications'
+import { notify, notifyError } from '@/store/notifications'
+import type { HermesConfigRecord } from '@/types/hermes'
 
+import { setHermesConfigCache } from '../hooks/use-config-record'
 import { useRouteEnumParam } from '../hooks/use-route-enum-param'
 import { OverlayIconButton } from '../overlays/overlay-chrome'
 import { OverlayMain, OverlayNav, type OverlayNavGroup, OverlaySplitLayout } from '../overlays/overlay-split-layout'
@@ -110,6 +112,50 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
   const openKeysView = useCallback((view: KeysView) => openSubView('keys', 'kview', view, 'tools'), [openSubView])
 
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const [configRevision, setConfigRevision] = useState(0)
+
+  const handleImport = (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+
+    if (!file) {
+      return
+    }
+
+    const reader = new FileReader()
+
+    reader.onerror = () => notifyError(reader.error, t.settings.config.invalidJson)
+
+    reader.onload = () => {
+      void (async () => {
+        try {
+          const parsed: unknown = JSON.parse(String(reader.result))
+
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error(t.settings.config.invalidJson)
+          }
+
+          const record = parsed as HermesConfigRecord
+          const result = await saveHermesConfig(record)
+
+          if (!result.ok) {
+            throw new Error(t.settings.config.autosaveFailed)
+          }
+
+          const fresh = await getHermesConfigRecord().catch(() => record)
+          setHermesConfigCache(fresh)
+          setConfigRevision(rev => rev + 1)
+          triggerHaptic('success')
+          notify({ kind: 'success', title: t.settings.config.imported, message: '' })
+          onConfigSaved?.()
+        } catch (err) {
+          notifyError(err, t.settings.config.invalidJson)
+        }
+      })()
+    }
+
+    reader.readAsText(file)
+  }
 
   const exportConfig = async () => {
     try {
@@ -133,7 +179,16 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
     }
 
     try {
-      await saveHermesConfig(await getHermesConfigDefaults())
+      const defaults = await getHermesConfigDefaults()
+      const result = await saveHermesConfig(defaults)
+
+      if (!result.ok) {
+        throw new Error(t.settings.resetFailed)
+      }
+
+      const fresh = await getHermesConfigRecord().catch(() => defaults)
+      setHermesConfigCache(fresh)
+      setConfigRevision(rev => rev + 1)
       triggerHaptic('success')
       onConfigSaved?.()
     } catch (err) {
@@ -143,7 +198,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
 
   const navGroups: OverlayNavGroup[] = useMemo(
     () => [
-      ...SECTIONS.map(s => {
+      ...SECTIONS.map((s, idx) => {
         const view = `config:${s.id}` as SettingsViewId
 
         return {
@@ -151,7 +206,13 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
           icon: s.icon,
           id: view,
           label: t.settings.sections[s.id] ?? s.label,
-          onSelect: () => setActiveView(view)
+          onSelect: () => setActiveView(view),
+          sectionHeading:
+            idx === 0
+              ? t.settings.navGroups.general
+              : s.id === 'safety'
+                ? t.settings.navGroups.intelligence
+                : undefined
         }
       }),
       {
@@ -197,7 +258,8 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
         icon: Zap,
         id: 'providers',
         label: t.settings.nav.providers,
-        onSelect: () => setActiveView('providers')
+        onSelect: () => setActiveView('providers'),
+        sectionHeading: t.settings.navGroups.connections
       },
       {
         active: activeView === 'gateway',
@@ -256,7 +318,8 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
         icon: Info,
         id: 'about',
         label: t.settings.nav.about,
-        onSelect: () => setActiveView('about')
+        onSelect: () => setActiveView('about'),
+        sectionHeading: t.settings.navGroups.system
       }
     ],
     [activeView, keysView, providerView, t, setActiveView, openProviderView, openKeysView]
@@ -265,12 +328,13 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
   const navFooter = (
     <>
       <Tip label={t.settings.exportConfig}>
-        <OverlayIconButton onClick={() => void exportConfig()}>
+        <OverlayIconButton aria-label={t.settings.exportConfig} onClick={() => void exportConfig()}>
           <Download />
         </OverlayIconButton>
       </Tip>
       <Tip label={t.settings.importConfig}>
         <OverlayIconButton
+          aria-label={t.settings.importConfig}
           onClick={() => {
             triggerHaptic('open')
             importInputRef.current?.click()
@@ -281,6 +345,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
       </Tip>
       <Tip label={t.settings.resetToDefaults}>
         <OverlayIconButton
+          aria-label={t.settings.resetToDefaults}
           className="hover:text-destructive"
           onClick={() => {
             triggerHaptic('warning')
@@ -293,18 +358,22 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
     </>
   )
 
-  const panelRevealKey =
-    activeView.startsWith('config:') && activeView !== 'config:appearance' ? 'config-sections' : activeView
-
   return (
     <OverlayView closeLabel={t.settings.closeSettings} onClose={onClose}>
+      <input
+        accept=".json,application/json"
+        className="hidden"
+        onChange={handleImport}
+        ref={importInputRef}
+        type="file"
+      />
       <OverlaySplitLayout>
         <OverlayNav footer={navFooter} groups={navGroups} />
 
         <OverlayMain className="px-0 pb-0">
-          <div className="hermes-tab-reveal flex min-h-0 flex-1 flex-col overflow-hidden" key={panelRevealKey}>
+          <div className="hermes-tab-reveal flex min-h-0 flex-1 flex-col overflow-hidden">
             {activeView === 'config:appearance' ? (
-              <AppearanceSettings />
+              <AppearanceSettings configRevision={configRevision} />
             ) : activeView === 'about' ? (
               <AboutSettings />
             ) : activeView === 'gateway' ? (
@@ -314,7 +383,7 @@ export function SettingsView({ onClose, onConfigSaved, onMainModelChanged }: Set
             ) : activeView.startsWith('config:') ? (
               <ConfigSettings
                 activeSectionId={activeView.slice('config:'.length)}
-                importInputRef={importInputRef}
+                key={configRevision}
                 onConfigSaved={onConfigSaved}
                 onMainModelChanged={onMainModelChanged}
               />

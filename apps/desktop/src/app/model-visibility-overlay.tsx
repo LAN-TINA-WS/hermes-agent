@@ -11,10 +11,19 @@ interface ModelVisibilityOverlayProps {
   profile: string
 }
 
-export function ModelVisibilityOverlay({ gateway, onOpenProviders, profile }: ModelVisibilityOverlayProps) {
+export function ModelVisibilityOverlay(props: ModelVisibilityOverlayProps) {
+  const open = useStore($modelVisibilityOpen)
+
+  if (!open) {
+    return null
+  }
+
+  return <ModelVisibilityOverlayInner {...props} />
+}
+
+function ModelVisibilityOverlayInner({ gateway, onOpenProviders, profile }: ModelVisibilityOverlayProps) {
   const activeSessionId = useStore($activeSessionId)
   const gatewayOpen = useStore($gatewayState) === 'open'
-  const open = useStore($modelVisibilityOpen)
 
   if (!gatewayOpen) {
     return null
@@ -25,7 +34,7 @@ export function ModelVisibilityOverlay({ gateway, onOpenProviders, profile }: Mo
       gw={gateway}
       onOpenChange={setModelVisibilityOpen}
       onOpenProviders={onOpenProviders}
-      open={open}
+      open
       profile={profile}
       sessionId={activeSessionId}
     />

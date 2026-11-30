@@ -12,7 +12,7 @@ import { Codecs, persistentAtom } from '@/lib/persisted'
 
 import { refreshRepoStatus } from './coding-status'
 import { $busy, $currentCwd } from './session'
-import { $workspaceChangeTick } from './workspace-events'
+import { $workspaceChangeTick, notifyWorkspaceChanged } from './workspace-events'
 
 // State for the review pane: the working-tree changed-file list, the selected
 // file's diff, and the git mutations (stage / unstage / revert). The active
@@ -98,6 +98,7 @@ const repoCwd = reviewRepoCwd
 
 type ReviewBridge = NonNullable<NonNullable<NonNullable<Window['hermesDesktop']>['git']>['review']>
 let reviewRefreshSeq = 0
+let reviewDiffSeq = 0
 let reviewRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let shipInfoSeq = 0
 let shipInfoLastCheckedAt = 0
@@ -188,12 +189,14 @@ function scheduleReviewRefresh(): void {
 }
 
 export async function selectReviewFile(file: HermesReviewFile): Promise<void> {
+  const seq = (reviewDiffSeq += 1)
   $reviewSelectedPath.set(file.path)
 
   const ctx = reviewCtx()
 
   if (!ctx) {
     $reviewDiff.set(null)
+    $reviewDiffLoading.set(false)
 
     return
   }
@@ -203,21 +206,22 @@ export async function selectReviewFile(file: HermesReviewFile): Promise<void> {
   try {
     const diff = await ctx.review.diff(ctx.cwd, file.path, 'uncommitted', null, file.staged)
 
-    if ($reviewSelectedPath.get() === file.path) {
+    if (seq === reviewDiffSeq && $reviewSelectedPath.get() === file.path) {
       $reviewDiff.set(diff || '')
     }
   } catch {
-    if ($reviewSelectedPath.get() === file.path) {
+    if (seq === reviewDiffSeq && $reviewSelectedPath.get() === file.path) {
       $reviewDiff.set('')
     }
   } finally {
-    if ($reviewSelectedPath.get() === file.path) {
+    if (seq === reviewDiffSeq && $reviewSelectedPath.get() === file.path) {
       $reviewDiffLoading.set(false)
     }
   }
 }
 
 export function clearReviewSelection(): void {
+  reviewDiffSeq += 1
   $reviewSelectedPath.set(null)
   $reviewDiff.set(null)
   $reviewDiffLoading.set(false)
@@ -385,6 +389,7 @@ export async function unstageReviewFile(path: null | string): Promise<void> {
 
 export async function revertReviewFile(path: null | string): Promise<void> {
   await desktopGit()?.review?.revert(repoCwd() ?? '', path)
+  notifyWorkspaceChanged()
   await afterMutation()
 }
 

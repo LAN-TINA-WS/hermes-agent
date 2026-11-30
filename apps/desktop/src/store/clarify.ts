@@ -1,7 +1,8 @@
 import { atom, computed } from 'nanostores'
 
-import { $gateway } from './gateway'
+import { $gateway, getGatewayForProfile } from './gateway'
 import { $activeSessionId } from './session'
+import { $sessionStates } from './session-states'
 
 export interface ClarifyRequest {
   requestId: string
@@ -134,7 +135,9 @@ export async function skipClarifyRequest(sessionId: string | null | undefined): 
   clearClarifyRequest(request.requestId, request.sessionId)
 
   try {
-    await $gateway.get()?.request('clarify.respond', { request_id: request.requestId, answer: '' })
+    const profile = request.sessionId ? $sessionStates.get()[request.sessionId]?.profile : undefined
+    const gateway = (profile ? getGatewayForProfile(profile) : null) ?? $gateway.get()
+    await gateway?.request('clarify.respond', { request_id: request.requestId, answer: '' })
   } catch {
     // The tool times out on its own; a failed skip must never swallow the
     // message the user is actually sending.

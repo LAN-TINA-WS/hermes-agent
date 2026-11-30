@@ -19,6 +19,8 @@
 // - Detection is a windowed majority (>=80% of the last SUSTAINED_MS above
 //   trigger) so intra-word energy dips don't reset progress.
 
+import { buildMicAudioConstraints } from '@/store/microphone'
+
 const CALIBRATION_MS = 400
 const SUSTAINED_MS = 300
 const SUSTAINED_MAJORITY = 0.8
@@ -30,7 +32,8 @@ const PLAYBACK_MIN_TRIGGER_LEVEL = 0.14
 const TRIGGER_CEILING_LEVEL = 0.37
 const PLAYBACK_GRACE_MS = 500
 const PLAYBACK_GAP_FOR_GRACE_MS = 1_000
-const FLOOR_SAMPLE_CAP = 200 // ~3s of quiet-phase levels at rAF cadence
+const VAD_POLL_INTERVAL_MS = 50
+const FLOOR_SAMPLE_CAP = 60 // ~3s of quiet-phase levels at 50ms cadence
 const PRE_ROLL_RESTART_MS = 5_000 // cap pre-roll: restart the recorder while quiet
 const UTTERANCE_SILENCE_MS = 1_250 // matches the voice loop's silenceMs
 const UTTERANCE_MAX_MS = 30_000
@@ -56,27 +59,33 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
   let disposed = false
   let stream: MediaStream | null = null
   let context: AudioContext | null = null
-  let frame: number | null = null
+  let pollTimer: number | null = null
   let recorder: MediaRecorder | null = null
   let chunks: Blob[] = []
   let mimeType = ''
 
+  const stopPolling = () => {
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer)
+      pollTimer = null
+    }
+  }
+
   const cleanup = () => {
     disposed = true
+    stopPolling()
 
-    if (frame !== null) {
-      window.cancelAnimationFrame(frame)
-      frame = null
-    }
-
-    if (recorder && recorder.state !== 'inactive') {
+    if (recorder) {
       recorder.ondataavailable = null
       recorder.onstop = null
+      recorder.onerror = null
 
-      try {
-        recorder.stop()
-      } catch {
-        // already stopped
+      if (recorder.state !== 'inactive') {
+        try {
+          recorder.stop()
+        } catch {
+          // already stopped
+        }
       }
     }
 
@@ -89,7 +98,7 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
   }
 
   const startSegment = () => {
-    if (!stream || typeof MediaRecorder === 'undefined') {
+    if (disposed || !stream || typeof MediaRecorder === 'undefined') {
       return
     }
 
@@ -114,7 +123,11 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
       }
     }
 
-    recorder.start(250)
+    try {
+      recorder.start(250)
+    } catch {
+      cleanup()
+    }
   }
 
   /** Restart the recorder to drop stale pre-roll — only valid while quiet. */
@@ -125,6 +138,7 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
 
     recorder.ondataavailable = null
     recorder.onstop = null
+    recorder.onerror = null
 
     try {
       recorder.stop()
@@ -136,29 +150,44 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
   }
 
   const finishCapture = () => {
+    stopPolling()
     const active = recorder
     const type = active?.mimeType || mimeType || 'audio/webm'
 
     if (!active || active.state === 'inactive') {
+      const audio = chunks.length ? new Blob(chunks, { type }) : null
+
       cleanup()
-      callbacks.onUtterance?.(chunks.length ? new Blob(chunks, { type }) : null)
+      callbacks.onUtterance?.(audio)
 
       return
     }
 
     active.onstop = () => {
+      if (disposed) {
+        return
+      }
+
       const audio = chunks.length ? new Blob(chunks, { type }) : null
 
       cleanup()
       callbacks.onUtterance?.(audio)
     }
 
-    active.stop()
+    try {
+      active.stop()
+    } catch {
+      const audio = chunks.length ? new Blob(chunks, { type }) : null
+
+      cleanup()
+      callbacks.onUtterance?.(audio)
+    }
   }
+
   void (async () => {
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true }
+        audio: buildMicAudioConstraints({ echoCancellation: true, noiseSuppression: true })
       })
 
       if (disposed) {
@@ -169,7 +198,22 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
 
       startSegment()
 
+      if (disposed) {
+        return
+      }
+
       context = new AudioContext()
+
+      if (context.state === 'suspended') {
+        await context.resume().catch(() => undefined)
+      }
+
+      if (disposed || !stream) {
+        cleanup()
+
+        return
+      }
+
       const analyser = context.createAnalyser()
       analyser.fftSize = 256
       context.createMediaStreamSource(stream).connect(analyser)
@@ -312,10 +356,9 @@ export function monitorSpeechDuringPlayback(callbacks: BargeMonitorCallbacks): (
             return
           }
         }
-
-        frame = window.requestAnimationFrame(tick)
       }
 
+      pollTimer = window.setInterval(tick, VAD_POLL_INTERVAL_MS)
       tick()
     } catch {
       cleanup()

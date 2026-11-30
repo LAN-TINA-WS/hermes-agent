@@ -210,7 +210,7 @@ def _endpoint_blackholed(base_url: str) -> bool:
     if seen is None:
         return False
     if (time.monotonic() - seen) >= _ENDPOINT_BLACKHOLE_TTL_SECONDS:
-        del _endpoint_blackhole_cache[key]
+        _endpoint_blackhole_cache.pop(key, None)
         return False
     return True
 
@@ -1462,6 +1462,38 @@ def _context_cache_key(model: str, base_url: str) -> str:
     return f"{model}@{(base_url or '').rstrip('/')}"
 
 
+def _atomic_write_context_cache(path: Path, cache: Dict[str, Any]) -> None:
+    """Atomically write ``context_length_cache.yaml`` via sibling temp file + ``os.replace``."""
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[str] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            yaml.dump({"context_lengths": cache}, f, default_flow_style=False)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def save_context_length(model: str, base_url: str, length: int) -> None:
     """Persist a discovered context length for a model+provider combo.
 
@@ -1475,9 +1507,7 @@ def save_context_length(model: str, base_url: str, length: int) -> None:
     cache[key] = length
     path = _get_context_cache_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.dump({"context_lengths": cache}, f, default_flow_style=False)
+        _atomic_write_context_cache(path, cache)
         logger.info("Cached context length %s -> %s tokens", key, f"{length:,}")
     except Exception as e:
         logger.debug("Failed to save context length cache: %s", e)
@@ -1524,9 +1554,7 @@ def _invalidate_cached_context_length(model: str, base_url: str) -> None:
         cache.pop(k, None)
     path = _get_context_cache_path()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            yaml.dump({"context_lengths": cache}, f, default_flow_style=False)
+        _atomic_write_context_cache(path, cache)
     except Exception as e:
         logger.debug("Failed to invalidate context length cache entry %s: %s", key, e)
 
@@ -1943,14 +1971,19 @@ def _query_ollama_api_show(model: str, base_url: str, api_key: str = "") -> Opti
     # Namespaced cache key: shares the TTL store with
     # _query_local_context_length but never collides with its (model, url)
     # keys — the two probes can return different values for the same pair.
-    cache_key = ("ollama_show", _strip_provider_prefix(model), base_url.rstrip("/"))
+    norm_base = base_url.rstrip("/")
+    cache_key = ("ollama_show", _strip_provider_prefix(model), norm_base)
+    neg_key = ("ollama_unsupported", norm_base)
     now = _time.monotonic()
     cached = _LOCAL_CTX_PROBE_CACHE.get(cache_key)
     if cached is not None and (now - cached[1]) < _LOCAL_CTX_PROBE_TTL_SECONDS:
         return cached[0]
+    neg_cached = _LOCAL_CTX_PROBE_CACHE.get(neg_key)
+    if neg_cached is not None and (now - neg_cached[1]) < 600.0:
+        return None
 
     result = _query_ollama_api_show_uncached(model, base_url, api_key=api_key)
-    if result:  # positive-only — never memoize a failed probe
+    if result:  # positive-only — never memoize a transient network failure
         _LOCAL_CTX_PROBE_CACHE[cache_key] = (result, now)
     return result
 
@@ -1972,6 +2005,9 @@ def _query_ollama_api_show_uncached(model: str, base_url: str, api_key: str = ""
         with httpx.Client(timeout=5.0, headers=headers) as client:
             resp = client.post(f"{server_url}/api/show", json={"name": model})
             if resp.status_code != 200:
+                if resp.status_code in (400, 401, 403, 404, 405, 422):
+                    import time as _time
+                    _LOCAL_CTX_PROBE_CACHE[("ollama_unsupported", base_url.rstrip("/"))] = (0, _time.monotonic())
                 return None
             data = resp.json()
 
@@ -2814,7 +2850,7 @@ def get_model_context_length(
                 key=lambda x: len(x[0]),
                 reverse=True,
             ):
-                if default_model in model_lower:
+                if default_model.lower() in model_lower:
                     logger.info(
                         "Using hardcoded context length %s for model %r "
                         "(custom endpoint, catalog match on %r)",
@@ -2993,7 +3029,7 @@ def get_model_context_length(
     for default_model, length in sorted(
         DEFAULT_CONTEXT_LENGTHS.items(), key=lambda x: len(x[0]), reverse=True
     ):
-        if default_model in model_lower:
+        if default_model.lower() in model_lower:
             return length
 
     # 9. Default fallback — warn (deduped per model+endpoint) so
@@ -3184,8 +3220,45 @@ def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
     return tokens
 
 
+def _has_inline_media_payload(part: Dict[str, Any]) -> bool:
+    """Return True when a non-image media/document part embeds raw inline/base64 data."""
+    ptype = part.get("type")
+    if ptype == "input_audio":
+        audio = part.get("input_audio")
+        return (
+            (isinstance(audio, dict) and isinstance(audio.get("data"), str) and bool(audio.get("data")))
+            or (isinstance(part.get("data"), str) and bool(part.get("data")))
+        )
+    if ptype in {"audio_url", "video_url"}:
+        val = part.get(ptype)
+        url = val.get("url") if isinstance(val, dict) else val
+        return isinstance(url, str) and (url.startswith("data:") or len(url) > 512)
+    if ptype == "file":
+        fobj = part.get("file")
+        if isinstance(fobj, dict):
+            for fk in ("file_data", "data"):
+                fv = fobj.get(fk)
+                if isinstance(fv, str) and fv:
+                    return True
+        for fk in ("file_data", "data"):
+            fv = part.get(fk)
+            if isinstance(fv, str) and fv:
+                return True
+        return False
+    if ptype == "document":
+        src = part.get("source")
+        if isinstance(src, dict):
+            src_type = src.get("type")
+            if src_type == "base64":
+                return True
+            if src_type != "text" and isinstance(src.get("data"), str) and len(src.get("data")) > 256:
+                return True
+        return isinstance(part.get("data"), str) and len(part.get("data")) > 256
+    return False
+
+
 def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
-    """Count image-like content parts in a message; return their token cost."""
+    """Count image-like and inline binary media parts in a message; return their token cost."""
     count = 0
     content = msg.get("content") if isinstance(msg, dict) else None
     if isinstance(content, list):
@@ -3193,19 +3266,24 @@ def _count_image_tokens(msg: Dict[str, Any], cost_per_image: int) -> int:
             if not isinstance(part, dict):
                 continue
             ptype = part.get("type")
-            if ptype in {"image", "image_url", "input_image"}:
+            if ptype in {"image", "image_url", "input_image"} or _has_inline_media_payload(part):
                 count += 1
     stashed = msg.get("_anthropic_content_blocks") if isinstance(msg, dict) else None
     if isinstance(stashed, list):
         for part in stashed:
-            if isinstance(part, dict) and part.get("type") == "image":
+            if isinstance(part, dict) and (
+                part.get("type") == "image" or _has_inline_media_payload(part)
+            ):
                 count += 1
     # Multimodal tool results that haven't been converted yet.
     if isinstance(content, dict) and content.get("_multimodal"):
         inner = content.get("content")
         if isinstance(inner, list):
             for part in inner:
-                if isinstance(part, dict) and part.get("type") in {"image", "image_url"}:
+                if isinstance(part, dict) and (
+                    part.get("type") in {"image", "image_url", "input_image"}
+                    or _has_inline_media_payload(part)
+                ):
                     count += 1
     return count * cost_per_image
 
@@ -3227,9 +3305,9 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
       touching ``content``, so a shadow that substituted unconditionally
       would UNDERcount those rows — the dangerous direction, since it makes
       compaction fire too late and the turn dies on a hard context error.
-    * Base64 image payloads are replaced with a placeholder; they are charged
-      separately at a flat rate by ``_count_image_tokens``, and counting their
-      raw chars here would massively overestimate usage.
+    * Base64 image and inline media payloads are replaced with a placeholder;
+      they are charged separately at a flat rate by ``_count_image_tokens``,
+      and counting their raw chars here would massively overestimate usage.
     """
     sidecar = msg.get("api_content")
     sidecar_wins = (
@@ -3239,7 +3317,7 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
     )
     shadow: Dict[str, Any] = {}
     for k, v in msg.items():
-        if k in ("_anthropic_content_blocks", "reasoning_details"):
+        if k in ("_anthropic_content_blocks", "anthropic_content_blocks", "reasoning_details"):
             continue
         if k == "api_content":
             # Always popped before the request is built; only counted when it
@@ -3258,6 +3336,8 @@ def _wire_message_shadow(msg: Dict[str, Any]) -> Dict[str, Any]:
                     if isinstance(part, dict):
                         if part.get("type") in {"image", "image_url", "input_image"}:
                             cleaned.append({"type": part.get("type"), "image": "[stripped]"})
+                        elif _has_inline_media_payload(part):
+                            cleaned.append({"type": part.get("type"), "media": "[stripped]"})
                         else:
                             cleaned.append(part)
                     else:
@@ -3385,7 +3465,10 @@ def _estimate_tools_tokens_rough(tools: List[Dict[str, Any]]) -> int:
     # Bound the cache: drop the oldest entry when the cap is exceeded so a
     # long-running process can't accumulate an unbounded number of stale
     # ``id(tools)`` entries (id values are recycled after GC anyway).
-    if len(_TOOLS_TOKENS_CACHE) >= _TOOLS_TOKENS_CACHE_MAX:
-        _TOOLS_TOKENS_CACHE.pop(next(iter(_TOOLS_TOKENS_CACHE)), None)
+    while len(_TOOLS_TOKENS_CACHE) >= _TOOLS_TOKENS_CACHE_MAX:
+        try:
+            _TOOLS_TOKENS_CACHE.pop(next(iter(_TOOLS_TOKENS_CACHE)), None)
+        except (StopIteration, KeyError, RuntimeError):
+            break
     _TOOLS_TOKENS_CACHE[key] = (n, first, last, tokens)
     return tokens

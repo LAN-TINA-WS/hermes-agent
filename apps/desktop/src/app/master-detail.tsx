@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
-import { type ReactNode, type PointerEvent as ReactPointerEvent, useEffect, useState } from 'react'
+import { memo, type ReactNode, type PointerEvent as ReactPointerEvent, type Ref, useEffect, useRef, useState } from 'react'
 
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
@@ -14,14 +15,13 @@ import { $paneHeightOverride, $paneState, setPaneHeightOverride } from '@/store/
 // Monospace capability chip (tool name, transport, …). Shared by the Skills
 // and MCP tabs so the pill reads identically everywhere.
 export function ToolChip({ children, title }: { children: ReactNode; title?: string }) {
-  return (
-    <span
-      className="rounded-md bg-(--ui-bg-quinary) px-1.5 py-0.5 font-mono text-[0.65rem] text-(--ui-text-tertiary)"
-      title={title}
-    >
+  const chip = (
+    <span className="rounded-md bg-(--ui-bg-quinary) px-1.5 py-0.5 font-mono text-[0.65rem] text-(--ui-text-tertiary)">
       {children}
     </span>
   )
+
+  return title ? <Tip label={title}>{chip}</Tip> : chip
 }
 
 // Master–detail page scaffolding (14rem rail, p-2, centered max-w-2xl detail):
@@ -63,11 +63,24 @@ export function MasterDetail({
   )
 }
 
-export function ListColumn({ children, header }: { children: ReactNode; header?: ReactNode }) {
+export function ListColumn({
+  children,
+  header,
+  scrollRef
+}: {
+  children: ReactNode
+  header?: ReactNode
+  scrollRef?: Ref<HTMLDivElement>
+}) {
   return (
-    <aside className="flex min-h-0 flex-col p-2">
+    <aside className="flex min-h-0 flex-col border-r border-(--ui-stroke-tertiary)/60 px-2.5 py-2">
       {header}
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">{children}</div>
+      <div
+        className="sidebar-scroll-fade min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain pb-6 pr-1.5 pt-1 [scrollbar-gutter:stable]"
+        ref={scrollRef}
+      >
+        {children}
+      </div>
     </aside>
   )
 }
@@ -75,6 +88,9 @@ export function ListColumn({ children, header }: { children: ReactNode; header?:
 // `footer` pins one quiet caption below the scroll (e.g. "changes apply to
 // new sessions") so per-item detail components never repeat it themselves.
 // `actionBar` pins a real control row (save/toggle) below the scroll instead.
+// Do NOT key the inner container on `revealKey` — unmounting and remounting
+// the entire detail subtree on every row click stalls the main thread when
+// inspecting large markdown skills or provider panels.
 export function DetailColumn({
   actionBar,
   children,
@@ -86,24 +102,27 @@ export function DetailColumn({
   footer?: ReactNode
   revealKey?: string
 }) {
+  const scrollRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0
+    }
+  }, [revealKey])
+
   return (
     <main className="flex min-h-0 flex-col overflow-hidden">
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]">
-        <div
-          className={cn('mx-auto max-w-2xl space-y-5 px-5 py-4', revealKey && 'hermes-tab-reveal')}
-          key={revealKey ?? 'detail'}
-        >
-          {children}
-        </div>
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain [scrollbar-gutter:stable]" ref={scrollRef}>
+        <div className="mx-auto max-w-3xl space-y-5 px-7 pt-5 pb-12 transition-opacity duration-100">{children}</div>
       </div>
       {footer && (
-        <div className="mx-auto w-full max-w-2xl shrink-0 px-5 pb-3 pt-1.5 text-right text-[0.65rem] text-muted-foreground/50">
+        <div className="mx-auto w-full max-w-3xl shrink-0 px-7 pb-3 pt-1.5 text-right text-[0.6875rem] text-muted-foreground/65">
           {footer}
         </div>
       )}
       {actionBar && (
-        <footer className="shrink-0 bg-(--ui-chat-surface-background) px-5 py-2.5">
-          <div className="mx-auto flex max-w-2xl flex-wrap items-center gap-2">{actionBar}</div>
+        <footer className="shrink-0 bg-(--ui-chat-surface-background) px-7 py-2.5">
+          <div className="mx-auto flex max-w-3xl flex-wrap items-center gap-2">{actionBar}</div>
         </footer>
       )}
     </main>
@@ -165,9 +184,19 @@ export function DetailPane({
   // Sash drag mirrors the shell's y-axis pane resize: pointer capture on the
   // top edge, clamped to [0, 70vh]; double-click resets to the default.
   const [dragging, setDragging] = useState(false)
+  const dragCleanupRef = useRef<(() => void) | null>(null)
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.()
+      dragCleanupRef.current = null
+    }
+  }, [])
 
   const startDrag = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault()
+    dragCleanupRef.current?.()
     const startY = event.clientY
     const startHeight = height
     const max = Math.round(window.innerHeight * DETAIL_PANE_MAX_VH)
@@ -177,13 +206,22 @@ export function DetailPane({
       setPaneHeightOverride(id, Math.min(max, Math.max(0, Math.round(startHeight + (startY - move.clientY)))))
     }
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onEnd)
+      window.removeEventListener('pointercancel', onEnd)
+      dragCleanupRef.current = null
+    }
+
+    const onEnd = () => {
+      cleanup()
       setDragging(false)
     }
 
+    dragCleanupRef.current = cleanup
     window.addEventListener('pointermove', onMove)
-    window.addEventListener('pointerup', onUp, { once: true })
+    window.addEventListener('pointerup', onEnd)
+    window.addEventListener('pointercancel', onEnd)
   }
 
   return (
@@ -217,9 +255,11 @@ export function DetailPane({
             </Button>
           </Tip>
           {onClose && (
-            <Button aria-label={t.common.close} className={ICON_BUTTON} onClick={onClose} size="icon" variant="ghost">
-              <Codicon name="close" size="0.8125rem" />
-            </Button>
+            <Tip label={t.common.close}>
+              <Button aria-label={t.common.close} className={ICON_BUTTON} onClick={onClose} size="icon" variant="ghost">
+                <Codicon name="close" size="0.8125rem" />
+              </Button>
+            </Tip>
           )}
         </div>
       </header>
@@ -338,11 +378,14 @@ export function ListStripButton({
 
 interface CapRowProps {
   active: boolean
+  badgeLabel?: string
+  badgeVariant?: 'default' | 'muted'
   busy?: boolean
   enabled: boolean
+  itemId?: string
   meta?: ReactNode
-  onSelect: () => void
-  onToggle: (checked: boolean) => void
+  onSelect: (id: string) => void
+  onToggle: (id: string, checked: boolean) => void
   rowId?: string
   /** Second line under the name (category, description, status). Rows grow to h-11. */
   subtitle?: ReactNode
@@ -350,13 +393,16 @@ interface CapRowProps {
   toggleLabel: string
 }
 
-// The one row used by all three lists. Fixed height, always-visible switch —
-// state reads from the switch + dimmed title, toggling never requires
-// selecting first. Off rows dim; the switch itself dims when off.
-export function CapRow({
+// The one row used by capability lists. Memoized with a native switch button
+// instead of Radix SwitchPrimitive so mounting and scrolling hundreds of rows
+// stays off the main thread while keeping identical styling and a11y semantics.
+export const CapRow = memo(function CapRow({
   active,
+  badgeLabel,
+  badgeVariant = 'default',
   busy,
   enabled,
+  itemId,
   meta,
   onSelect,
   onToggle,
@@ -365,49 +411,70 @@ export function CapRow({
   title,
   toggleLabel
 }: CapRowProps) {
+  const resolvedId = itemId ?? title
+  const switchState = enabled ? 'checked' : 'unchecked'
+
   return (
     <div
       className={cn(
-        'group/row row-hover flex w-full shrink-0 items-center rounded-md hover:text-foreground',
-        subtitle ? 'h-11' : 'h-8',
+        'group/row row-hover flex w-full shrink-0 items-center rounded-lg hover:text-foreground',
+        subtitle != null || badgeLabel ? 'min-h-[3.125rem] py-1' : 'min-h-9 py-0.5',
         active ? 'bg-(--ui-row-active-background) text-foreground' : 'text-(--ui-text-secondary)'
       )}
       id={rowId}
     >
       <RowButton
-        className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md pl-2 pr-1.5 text-left"
-        onClick={onSelect}
+        className="flex h-full min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-lg pl-3.5 pr-2 text-left"
+        onClick={() => onSelect(resolvedId)}
       >
-        <span className="min-w-0 flex-1">
+        <span className="min-w-0 flex-1 space-y-0.5">
           <span
             className={cn(
-              'block truncate text-[0.78rem]',
-              enabled ? 'font-medium text-foreground/85' : 'font-normal text-muted-foreground/60'
+              'block truncate text-[0.8125rem]',
+              enabled ? 'font-medium text-foreground/92' : 'font-normal text-muted-foreground/65'
             )}
           >
             {title}
           </span>
-          {subtitle != null && (
-            <span className="flex min-w-0 items-center gap-1 text-[0.62rem] text-muted-foreground/50">
-              {typeof subtitle === 'string' ? <span className="truncate">{subtitle}</span> : subtitle}
+          {(subtitle != null || badgeLabel) && (
+            <span className="flex min-w-0 items-center gap-1.5 text-[0.6875rem] text-(--ui-text-tertiary)">
+              {subtitle != null && (typeof subtitle === 'string' ? <span className="truncate">{subtitle}</span> : subtitle)}
+              {badgeLabel && (
+                <Badge className="shrink-0 normal-case" variant={badgeVariant}>
+                  {badgeLabel}
+                </Badge>
+              )}
             </span>
           )}
         </span>
         {meta != null && (
-          <span className="shrink-0 rounded bg-(--ui-bg-quinary) px-1 py-px text-[0.6rem] tabular-nums leading-3.5 text-(--ui-text-tertiary)">
+          <span className="shrink-0 rounded-md bg-(--ui-bg-quinary) px-1.5 py-0.5 text-[0.625rem] tabular-nums leading-3.5 text-(--ui-text-secondary)">
             {meta}
           </span>
         )}
       </RowButton>
-      <Switch
-        aria-label={toggleLabel}
-        checked={enabled}
-        className={cn('mr-1.5 shrink-0 cursor-pointer', !enabled && 'opacity-60')}
-        disabled={busy}
-        onCheckedChange={onToggle}
-        size="xs"
-        title={toggleLabel}
-      />
+      <Tip label={toggleLabel}>
+        <button
+          aria-checked={enabled}
+          aria-label={toggleLabel}
+          className={cn(
+            'peer mr-2 inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-[color-mix(in_srgb,var(--dt-foreground)_18%,transparent)] bg-[color-mix(in_srgb,var(--dt-background)_58%,var(--dt-input))] shadow-[inset_0_0_0_0.0625rem_color-mix(in_srgb,var(--dt-foreground)_8%,transparent)] transition-colors outline-none focus-visible:border-ring focus-visible:ring-[0.1875rem] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:border-transparent data-[state=checked]:bg-primary',
+            !enabled && 'opacity-60'
+          )}
+          data-slot="switch"
+          data-state={switchState}
+          disabled={busy}
+          onClick={() => onToggle(resolvedId, !enabled)}
+          role="switch"
+          type="button"
+        >
+          <span
+            className="pointer-events-none block size-3 rounded-full bg-foreground shadow-[0_0.0625rem_0.1875rem_color-mix(in_srgb,var(--dt-background)_50%,transparent)] ring-0 transition-transform data-[state=unchecked]:translate-x-0 data-[state=checked]:translate-x-3.5 data-[state=checked]:bg-background"
+            data-slot="switch-thumb"
+            data-state={switchState}
+          />
+        </button>
+      </Tip>
     </div>
   )
-}
+})

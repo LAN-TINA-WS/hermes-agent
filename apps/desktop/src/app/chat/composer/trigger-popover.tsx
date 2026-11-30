@@ -1,5 +1,5 @@
 import type { Unstable_TriggerItem } from '@assistant-ui/core'
-import { Fragment } from 'react'
+import { Fragment, useEffect, useRef } from 'react'
 
 import { referenceKind, referenceStyle } from '@/components/assistant-ui/reference-kinds'
 import { Codicon } from '@/components/ui/codicon'
@@ -91,8 +91,13 @@ export function ComposerTriggerPopover({
 }: ComposerTriggerPopoverProps) {
   const { t } = useI18n()
   const copy = t.composer
+  const listRef = useRef<HTMLDivElement | null>(null)
   const isSlash = kind === '/'
   const isEmoji = kind === ':'
+
+  useEffect(() => {
+    listRef.current?.querySelector<HTMLElement>('[data-highlighted]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [activeIndex, items])
 
   let lastGroup: string | undefined
 
@@ -102,11 +107,12 @@ export function ComposerTriggerPopover({
       data-slot="composer-completion-drawer"
       data-state="open"
       onMouseDown={event => event.preventDefault()}
+      ref={listRef}
       role="listbox"
     >
       {scope && (
         <div className={cn(GROUP_HEADER_CLASS, 'pt-0.5')}>
-          {copy.referenceKinds[referenceStyle(scope).label] ?? referenceStyle(scope).label}
+          {copy.referenceKinds?.[referenceStyle(scope).label] ?? referenceStyle(scope).label}
         </div>
       )}
       {items.length === 0 ? (
@@ -137,18 +143,23 @@ export function ComposerTriggerPopover({
         items.map((item, index) => {
           const meta = item.metadata as RowMeta | undefined
           const rawDisplay = meta?.display ?? (isSlash ? `/${item.label}` : item.label)
-          const display = isSlash && meta?.action === 'session-picker' ? copy.slashBrowseAllSessions : rawDisplay
+
+          const display =
+            isSlash && meta?.action === 'session-picker' ? (copy.slashBrowseAllSessions ?? rawDisplay) : rawDisplay
+
           const rawDescription = meta?.meta || item.description
+
           const description =
             isSlash && rawDisplay === '/skin list'
-              ? copy.slashSkinList
+              ? (copy.slashSkinList ?? rawDescription)
               : isSlash && rawDisplay === '/skin next'
-                ? copy.slashSkinNext
+                ? (copy.slashSkinNext ?? rawDescription)
                 : isSlash && rawDisplay.startsWith('/') && !rawDisplay.includes(' ')
-                  ? (copy.slashDescriptions[canonicalDesktopSlashCommand(rawDisplay)] ?? rawDescription)
+                  ? (copy.slashDescriptions?.[canonicalDesktopSlashCommand(rawDisplay)] ?? rawDescription)
                   : rawDescription
+
           const group = meta?.group?.trim()
-          const groupLabel = group ? (copy.slashGroups[group] ?? group) : ''
+          const groupLabel = group ? (copy.slashGroups?.[group] ?? group) : ''
           const showHeader = isSlash && Boolean(group) && group !== lastGroup
           const isFirstHeader = lastGroup === undefined
           lastGroup = group || lastGroup

@@ -57,7 +57,7 @@ export const zh: Translations = {
     renameTitle: '重命名',
     renameLabel: '新名称',
     deleteTitle: name => `删除 ${name}？`,
-    deleteBody: '将移至废纸篓，你可以从那里恢复。',
+    deleteBody: '将移至回收站（macOS 为废纸篓），可随时从中恢复。',
     pathCopied: '已复制路径'
   },
 
@@ -106,7 +106,24 @@ export const zh: Translations = {
       signInToRemoteGateway: '登录远程网关',
       signInWithProvider: provider => `使用 ${provider} 登录`,
       identityProvider: '你的身份提供方'
-    }
+    },
+    phases: {
+      'backend.resolve': '正在解析 Hermes 后端',
+      'backend.remote': '正在连接远程 Hermes 后端',
+      'backend.runtime': '正在解析 Hermes 运行环境',
+      'backend.spawn': '正在启动 Hermes 后端',
+      'backend.port': '正在等待 Hermes 后端启动',
+      'backend.wait': '正在等待 Hermes 后端就绪',
+      'backend.ready': 'Hermes 后端已就绪，正在完成桌面启动',
+      'backend.update-wait': '更新即将完成——完成后 Hermes 将自动启动…',
+      'backend.error': 'Hermes 后端启动出错',
+      'bootstrap.choice': '正在等待首次启动安装选择',
+      'runtime.external': '正在使用已有 Hermes 运行环境',
+      'runtime.ready': 'Hermes 运行环境已就绪',
+      waiting: '正在等待启动 Hermes 后端',
+      restarting: '正在重启桌面连接'
+    },
+    gatewayUnavailable: 'Hermes 网关不可用'
   },
 
   notifications: {
@@ -128,13 +145,13 @@ export const zh: Translations = {
     seeWhatsNew: '查看更新内容',
     errors: {
       elevenLabsNeedsKey: 'ElevenLabs STT 需要 ELEVENLABS_API_KEY。',
-      elevenLabsRejectedKey: 'ElevenLabs 拒绝了该 API key (401)。',
+      elevenLabsRejectedKey: 'ElevenLabs 拒绝了该 API 密钥 (401)。',
       diskFull: '磁盘已满 — 请腾出一些空间后再试。',
       gatewayAuthFailed: '网关认证失败 — 请检查你的 API_SERVER_KEY。',
-      methodNotAllowed: '桌面后端拒绝了该请求 (405 Method Not Allowed)。请尝试重启 Hermes Desktop。',
+      methodNotAllowed: '桌面后端拒绝了该请求 (405 Method Not Allowed)。请尝试重启 Hermes 桌面版。',
       microphonePermission: '麦克风权限已被拒绝。',
-      openaiRejectedApiKey: 'OpenAI 拒绝了该 API key。',
-      openaiRejectedApiKeyWithStatus: status => `OpenAI 拒绝了该 API key (${status} invalid_api_key)。`,
+      openaiRejectedApiKey: 'OpenAI 拒绝了该 API 密钥。',
+      openaiRejectedApiKeyWithStatus: status => `OpenAI 拒绝了该 API 密钥 (${status} invalid_api_key)。`,
       openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。'
     },
     voice: {
@@ -227,7 +244,7 @@ export const zh: Translations = {
       'nav.profiles': '打开配置',
       'nav.skills': '打开技能',
       'nav.messaging': '打开消息',
-      'nav.artifacts': '打开制品',
+      'nav.artifacts': '打开产物',
       'nav.cron': '打开定时任务',
       'nav.agents': '打开智能体',
       'session.new': '新建会话',
@@ -341,11 +358,17 @@ export const zh: Translations = {
       keysTools: '工具',
       keysSettings: '设置',
       mcp: 'MCP',
-      archivedChats: '已归档对话',
+      archivedChats: '已归档会话',
       about: '关于',
       billing: '账单',
       notifications: '通知',
       plugins: '插件'
+    },
+    navGroups: {
+      general: '常规与交互',
+      intelligence: '智能与安全',
+      connections: '连接与扩展',
+      system: '系统'
     },
     plugins: {
       title: '桌面插件',
@@ -417,7 +440,7 @@ export const zh: Translations = {
       advanced: '高级'
     },
     searchPlaceholder: {
-      about: '关于 Hermes Desktop',
+      about: '关于 Hermes 桌面版',
       config: '搜索设置…',
       gateway: '网关连接…',
       keys: '搜索 API 密钥…',
@@ -431,7 +454,7 @@ export const zh: Translations = {
     },
     appearance: {
       title: '外观',
-      intro: '这些是仅桌面端的显示偏好。模式控制明暗；主题控制强调色与对话界面样式。',
+      intro: '以下为桌面端专属显示偏好。模式控制明暗切换，主题控制强调色与界面风格。',
       colorMode: '颜色模式',
       colorModeDesc: '选择固定模式，或让 Hermes 跟随系统设置。',
       toolViewTitle: '工具调用显示',
@@ -463,11 +486,11 @@ export const zh: Translations = {
       technical: '技术',
       technicalDesc: '包含原始工具参数/结果及底层细节。',
       themeTitle: '主题',
-      themeDesc: '仅桌面端调色板。所选模式叠加其上。',
+      themeDesc: '桌面端专属配色方案，将与所选明暗模式叠加生效。',
       themeProfileNote: profile => `已为「${profile}」配置文件保存——每个配置文件保留各自的主题。`,
       installTitle: '从 VS Code 安装',
-      installDesc: '粘贴 Marketplace 扩展 ID（例如 dracula-theme.theme-dracula），将其配色主题转换为桌面调色板。',
-      installPlaceholder: 'publisher.extension',
+      installDesc: '粘贴扩展商店扩展 ID（例如 dracula-theme.theme-dracula），将其配色主题转换为桌面调色板。',
+      installPlaceholder: '发布者.扩展名',
       installButton: '安装',
       installing: '安装中…',
       installError: '无法安装该主题。',
@@ -696,9 +719,11 @@ export const zh: Translations = {
       timezone: '当 Hermes 需要本地时间上下文时使用。留空则使用系统时区。',
       agent: {
         imageInputMode: '控制图片附件如何发送给模型。',
-        maxTurns: 'Hermes 停止一次运行前工具调用轮次的上限。'
+        maxTurns: 'Hermes 停止一次运行前工具调用轮次的上限。',
+        serviceTier: 'API 服务等级（适用于 OpenAI / Anthropic）。'
       },
       terminal: {
+        backend: '终端命令的执行后端环境。',
         cwd: '工具与终端操作的默认项目目录。',
         dockerImage: '执行后端为 Docker 时使用的容器镜像。',
         singularityImage: '执行后端为 Singularity 时使用的镜像。',
@@ -722,6 +747,7 @@ export const zh: Translations = {
         enabled: '在文件编辑前创建可回滚的快照。'
       },
       memory: {
+        provider: '外部记忆提供方插件。',
         memoryEnabled: '保存有助于未来会话的持久记忆。',
         userProfileEnabled: '维护一份精简的用户偏好画像。'
       },
@@ -735,13 +761,25 @@ export const zh: Translations = {
         autoTts: '自动朗读助手回复。'
       },
       stt: {
+        provider: '语音转文字（STT）提供方。',
         enabled: '启用本地或提供方支持的语音转写。',
         echoTranscripts: '将语音消息的原始转写文本回发到对话中。',
+        local: {
+          model: '本地 faster-whisper 转写模型规格。'
+        },
+        openai: {
+          model: 'OpenAI 语音转写模型。'
+        },
+        groq: {
+          model: 'Groq Whisper 语音转写模型。'
+        },
         elevenlabs: {
+          modelId: 'ElevenLabs Scribe 语音转写模型。',
           languageCode: '可选的 ISO-639-3 语言代码。留空让 ElevenLabs 自动检测。'
         }
       },
       tts: {
+        provider: '文字转语音（TTS）提供方。',
         xai: {
           voiceId: 'xAI 音色 ID（例如 eve）或自定义音色 ID。',
           language: '口语语言代码（例如 en、pt-BR），或填 "auto" 自动检测。',
@@ -755,13 +793,752 @@ export const zh: Translations = {
           device: 'NeuTTS 的本地推理设备。'
         }
       },
+      delegation: {
+        reasoningEffort: '委派子智能体默认使用的推理强度。'
+      },
       updates: {
         nonInteractiveLocalChanges:
           'Hermes 从应用内更新时（无终端提示），保留本地源码修改（暂存）或丢弃（放弃）。通过终端更新时始终会询问。'
       }
     }),
+    fieldOptionLabels: {
+      'display.personality': {
+        helpful: '乐于助人',
+        concise: '简明扼要',
+        technical: '技术极客',
+        creative: '富有创意',
+        teacher: '耐心导师',
+        kawaii: '可爱活泼',
+        catgirl: '猫娘风格',
+        pirate: '海盗船长',
+        shakespeare: '莎士比亚',
+        surfer: '冲浪达人',
+        noir: '冷硬侦探',
+        uwu: '软萌 UwU',
+        philosopher: '哲学家',
+        hype: '热血应援'
+      },
+      'agent.image_input_mode': {
+        auto: '自动',
+        native: '原生直传',
+        text: '转文字描述'
+      },
+      'code_execution.mode': {
+        project: '项目范围',
+        strict: '严格隔离'
+      },
+      'approvals.mode': {
+        manual: '手动审批',
+        smart: '智能审批',
+        off: '关闭审批'
+      },
+      'context.engine': {
+        compressor: '摘要压缩器',
+        default: '默认',
+        custom: '自定义'
+      },
+      'stt.provider': {
+        local: '本地模型',
+        openai: 'OpenAI',
+        groq: 'Groq',
+        xai: 'xAI',
+        elevenlabs: 'ElevenLabs',
+        mistral: 'Mistral',
+        deepinfra: 'DeepInfra'
+      },
+      'tts.provider': {
+        edge: 'Microsoft Edge',
+        openai: 'OpenAI',
+        xai: 'xAI',
+        elevenlabs: 'ElevenLabs',
+        minimax: 'MiniMax',
+        mistral: 'Mistral',
+        gemini: 'Gemini',
+        neutts: 'NeuTTS',
+        kittentts: 'KittenTTS',
+        piper: 'Piper',
+        deepinfra: 'DeepInfra'
+      },
+      'stt.local.model': {
+        tiny: '极简（tiny）',
+        base: '基础（base）',
+        small: '轻量（small）',
+        medium: '中等（medium）',
+        'large-v3': '大型 v3（large-v3）'
+      },
+      'tts.neutts.device': {
+        cpu: 'CPU',
+        cuda: 'CUDA',
+        mps: 'MPS'
+      },
+      'terminal.backend': {
+        local: '本地',
+        docker: 'Docker',
+        singularity: 'Singularity',
+        modal: 'Modal',
+        daytona: 'Daytona',
+        ssh: 'SSH'
+      },
+      'agent.service_tier': {
+        auto: '自动',
+        default: '标准',
+        flex: '弹性（Flex）'
+      },
+      'delegation.reasoning_effort': {
+        minimal: '极低',
+        low: '低',
+        medium: '中',
+        high: '高',
+        xhigh: '超高',
+        max: '最大',
+        ultra: '极致'
+      },
+      'updates.non_interactive_local_changes': {
+        stash: '暂存（Stash）',
+        discard: '放弃（Discard）'
+      },
+      'memory.provider': {
+        byterover: 'ByteRover',
+        hindsight: 'Hindsight',
+        holographic: 'Holographic',
+        honcho: 'Honcho',
+        mem0: 'Mem0',
+        openviking: 'OpenViking',
+        retaindb: 'RetainDB',
+        supermemory: 'Supermemory'
+      }
+    },
+    providerDescriptions: {
+      NOUS_: '托管的 Hermes 与 Nous 训练模型',
+      FIREWORKS_: '兼容 OpenAI 的直连模型 API',
+      OPENROUTER_: '汇聚数百款前沿模型的聚合平台',
+      ANTHROPIC_: 'Claude API 访问（Sonnet、Opus、Haiku）',
+      XAI_: 'Grok 系列模型（SuperGrok / Premium+ 请使用 OAuth）',
+      GOOGLE_: 'Google AI Studio（Gemini 1.5 / 2.0 / 2.5）',
+      DEEPSEEK_: 'DeepSeek 官方直连 API（V3.x、R1）',
+      DASHSCOPE_: '阿里云 DashScope — 通义千问及多厂商模型',
+      GLM_: '智谱 GLM-4.6 与 Z.AI 托管端点',
+      KIMI_: '月之暗面 Kimi K2 / 编程端点',
+      KIMI_CN_: '月之暗面中国区端点',
+      MINIMAX_: 'MiniMax-M2 与海螺国际版端点',
+      MINIMAX_CN_: 'MiniMax 中国大陆端点',
+      HF_: '推理提供方 — 通过 router.huggingface.co 使用 20+ 开源模型',
+      OPENCODE_ZEN_: '按量付费访问精选编程模型',
+      OPENCODE_GO_: '10 美元/月开源编程模型订阅',
+      NVIDIA_: 'build.nvidia.com 或你自建的本地 NIM 端点',
+      OLLAMA_: 'ollama.com 云端托管开源模型',
+      LM_: '本地 LM Studio 服务（兼容 OpenAI 接口）',
+      STEPFUN_: '阶跃星辰 Step Plan 编程模型',
+      XIAOMI_: 'MiMo-V2.5 与小米自研模型',
+      ARCEEAI_: 'Arcee 托管的中小型高效模型',
+      GMI_: 'GMI Cloud GPU 与模型推理服务',
+      AZURE_FOUNDRY_: 'Azure AI Foundry 自定义端点（兼容 OpenAI / Anthropic）',
+      AWS_: '通过 AWS 配置文件与区域进行认证'
+    },
+    providerGroupNames: {
+      KIMI_CN_: 'Kimi（中国区）',
+      MINIMAX_CN_: 'MiniMax（中国区）'
+    },
+    soundNames: {
+      '1': '双音舒缓',
+      '2': '清脆玻璃音',
+      '3': '柔和马林巴',
+      '4': '三音消息提示',
+      '5': '轻风拂过',
+      '6': '星云和弦',
+      '7': '系统上线',
+      '8': '复古终端',
+      '9': '调制解调器啾鸣',
+      '10': '清风风铃',
+      '11': '颂钵余韵',
+      '12': '竖琴轻扬',
+      '13': '声呐回响',
+      '14': '八音盒'
+    },
+    appearanceExtras: {
+      fromMarketplace: '来自 VS Code 主题商店',
+      chatWidthTitle: '对话宽度',
+      chatWidthDesc: '自定义聊天正文与底部输入框的最大宽度，可点预设或拖动滑块实时调节。',
+      chatWidthAria: '自定义对话宽度',
+      chatWidthPresets: {
+        '720': '紧凑',
+        '832': '标准',
+        '976': '较宽',
+        '1136': '宽屏',
+        full: '铺满'
+      },
+      fontSizeTitle: '字体大小',
+      fontSizeDesc: '同步调节侧边栏会话、聊天正文与底部输入框的字号（默认 14px），左右始终保持齐平。',
+      fontSizeAria: '自定义字体大小',
+      reset: '重置',
+      titlebarAlignTitle: '顶栏标题位置',
+      titlebarAlignDesc: '调节顶栏当前会话与工作区标题胶囊的位置，也可以直接点击胶囊右侧小图标快速切换。',
+      titlebarAlignOptions: {
+        left: '居左',
+        center: '居中',
+        right: '居右'
+      },
+      searchThemesPlaceholder: '搜索已安装主题或 VS Code 主题商店…',
+      noMatchingThemes: query => `没有匹配“${query}”的已安装主题。`,
+      active: '使用中',
+      themeDescriptions: {
+        cyberpunk: '霓虹绿配深黑底 · 赛博矩阵终端风',
+        ember: '暖绯红与古铜质感 · 炉火锻造氛围',
+        midnight: '深邃蓝紫基调 · 冷静夜幕强调色',
+        mono: '纯净灰阶单色 · 极简专注无干扰',
+        nous: '通透中性玻璃质感 · Nous 经典蓝调',
+        slate: '冷调石板灰蓝 · 专注开发者主题'
+      }
+    },
+    computerUse: {
+      platformNotes: {
+        linux: '通过 X11/XWayland 辅助功能栈驱动桌面，无需系统权限弹窗。',
+        win32: '首次运行可能会触发 Windows SmartScreen 对 cua-driver UIAccess 进程的提示，选择允许即可。'
+      },
+      granted: '已授权',
+      notGranted: '未授权',
+      unknown: '未知',
+      readStatusFailed: '无法读取桌面操控状态',
+      spawnFailed: '无法启动权限授权进程',
+      requestPermissionsFailed: '无法请求权限',
+      approveTitle: '请在系统设置中批准',
+      approveMessage: 'macOS 将弹出归属于 CuaDriver 的权限对话框，批准后返回此处即可。',
+      checkingStatus: '正在检查桌面操控状态…',
+      platformUnsupported: platform => `当前平台暂不支持桌面操控（${platform}）。`,
+      installDriverHint: '请在下方安装 cua-driver 后端以操控当前设备。',
+      grantPermissionsHint: '然后在此授予辅助功能与录屏权限。',
+      macIdentityNote:
+        '权限将授予 CuaDriver 自身身份（com.trycua.driver）而非 Hermes，因此系统弹窗会显示实际操控 Mac 的进程名。',
+      recheck: '重新检查',
+      accessibilityLabel: '辅助功能',
+      accessibilityHint: '允许 cua-driver 发送点击、键盘输入并读取辅助功能树。',
+      screenRecordingLabel: '屏幕录制',
+      screenRecordingHint: '允许 cua-driver 捕获应用窗口截图。',
+      driverHealth: '驱动状态',
+      ready: '就绪',
+      notReady: '未就绪',
+      readyHint: '桌面操控已就绪，现在可以让智能体截屏并操作应用界面。',
+      waitingApproval: '正在等待授权…',
+      grantPermissions: '授予权限'
+    },
+    uninstall: {
+      dangerZone: '危险操作',
+      checkingInstalled: '正在检测已安装组件…',
+      confirmTitle: '确认卸载',
+      confirmConsequence: consequence => `此操作将移除${consequence}，且无法撤销。`,
+      appPathPrefix: '应用路径：',
+      uninstalling: '正在卸载…',
+      confirmButton: '确认卸载',
+      cancel: '取消',
+      title: '卸载 Hermes',
+      description: '选择要移除的范围。卸载前应用会自动关闭；之后随时可以通过安装包重新安装。',
+      couldNotStart: '无法启动卸载程序。',
+      modes: {
+        gui: {
+          title: '仅卸载桌面客户端',
+          description: '仅移除此桌面应用，保留 Hermes 智能体、配置文件与历史对话。',
+          consequence: '桌面客户端（本应用及其应用数据）'
+        },
+        lite: {
+          title: '卸载客户端与智能体，保留我的数据',
+          description: '移除桌面应用与 Hermes 智能体，但保留配置、历史对话与密钥，方便日后重新安装。',
+          consequence: '桌面客户端与 Hermes 智能体（配置、对话与密钥将会保留）'
+        },
+        full: {
+          title: '完全卸载（含全部数据）',
+          description: '移除桌面应用、智能体以及全部用户数据——配置、对话、定时任务、密钥与日志。',
+          consequence: '全部内容——桌面客户端、Hermes 智能体，以及你的所有配置、对话、密钥与日志'
+        }
+      }
+    },
+    customEndpoints: {
+      title: '自定义端点',
+      loadFailed: '无法加载自定义端点',
+      saved: '自定义端点已保存。',
+      saveFailed: '保存失败',
+      reachableWithCount: count => `端点可访问，共发现 ${count} 个模型。`,
+      reachable: '端点可访问。',
+      validationFailedMessage: '端点校验失败。',
+      validationFailed: '校验失败',
+      activationFailed: '启用失败',
+      deleteConfirm: name => `确定删除 ${name} 吗？`,
+      deleteFailed: '删除失败',
+      active: '使用中',
+      apiKeySet: '已设置 API 密钥',
+      use: '使用',
+      deleteEndpoint: '删除端点',
+      emptyTitle: '暂无自定义端点',
+      emptyDesc: '在下方添加任意兼容 OpenAI 的模型端点。',
+      editTitle: '编辑端点',
+      addTitle: '添加端点',
+      nameLabel: '名称',
+      namePlaceholder: '例如 Axet Proxy',
+      providerIdLabel: '提供方 ID',
+      providerIdPlaceholder: '例如 axet-proxy',
+      endpointUrlLabel: '端点 URL',
+      defaultModelLabel: '默认模型',
+      contextLabel: '上下文长度',
+      contextPlaceholder: '自动',
+      apiKeyLabel: 'API 密钥',
+      apiKeyKeepPlaceholder: '留空以保留当前密钥',
+      apiKeyOptionalPlaceholder: '可选',
+      useForNewChats: '用于新对话',
+      discoverModels: '发现模型',
+      test: '测试连接',
+      save: '保存',
+      newEndpoint: '新建端点'
+    },
+    memoryConfig: {
+      loadFailed: '记忆提供方设置加载失败',
+      loadFailedWithError: err => `记忆提供方设置加载失败：${err}`,
+      saveFieldFailed: label => `保存 ${label} 失败`,
+      retry: '重试',
+      loading: '正在加载记忆提供方设置…',
+      providerSettingsTitle: label => `${label} 设置`,
+      fieldSet: label => `${label} 已设置`,
+      fieldNotSet: label => `${label} 未设置`,
+      fullConfig: '完整配置…',
+      otherGroup: '其他',
+      savedTitle: label => `${label} 已保存`,
+      savedMessage: '记忆提供方配置已更新。',
+      saveFailed: label => `保存 ${label} 设置失败`,
+      fullConfigTitle: label => `${label} — 完整配置`,
+      fullConfigDesc: (label, profile) =>
+        `配置档案“${profile}”下的全部 ${label} 选项。留空字段将回退至解析的主机值或内置默认值。`,
+      configReference: label => `${label} 配置参考文档`,
+      cancel: '取消',
+      saveChanges: '保存更改',
+      startConnectFailed: '无法启动连接流程。',
+      startConnectFailedTitle: '启动连接失败',
+      connectTimedOut: '连接超时，请重试。',
+      connectFailed: '连接失败。',
+      connectViaOAuth: '通过 OAuth 连接',
+      reconnect: '重新连接',
+      connect: '连接',
+      apiKeySet: '已配置 API 密钥',
+      oauthSet: '已配置 OAuth',
+      waitingBrowserConsent: '正在等待浏览器授权…',
+      aboutFieldAria: label => `关于 ${label}`,
+      secretKeepPlaceholder: '留空以保留当前值',
+      secretSetBadge: '已设置',
+      groups: {
+        Connection: '连接配置',
+        Identity: '身份标识',
+        Session: '会话映射',
+        'Message writing': '消息写入',
+        Dialectic: '辩证推理',
+        Reasoning: '推理策略',
+        Recall: '记忆召回',
+        Limits: '长度限制',
+        Observation: '观察模式'
+      },
+      fields: {
+        'hindsight.mode': {
+          label: '连接模式',
+          description: 'Hermes 连接 Hindsight 的方式。',
+          options: {
+            cloud: { label: '云端（Cloud）', description: 'Hindsight Cloud API（轻量接入，仅需 API 密钥）' },
+            local_external: { label: '本地 / 外部实例', description: '连接到已有的 Hindsight 实例' }
+          }
+        },
+        'hindsight.api_key': {
+          label: 'API 密钥',
+          description: '用于访问 Hindsight API 的身份凭据。',
+          placeholder: '输入 Hindsight API 密钥'
+        },
+        'hindsight.api_url': { label: 'API 地址' },
+        'hindsight.bank_id': { label: '记忆库 ID（Bank ID）' },
+        'hindsight.recall_budget': {
+          label: '召回预算',
+          options: {
+            low: { label: '低' },
+            mid: { label: '中' },
+            high: { label: '高' }
+          }
+        },
+        'honcho.apiKey': {
+          label: 'API 密钥',
+          description: '用于验证 Honcho Cloud。使用自托管地址时无需填写。',
+          placeholder: '输入 Honcho API 密钥'
+        },
+        'honcho.baseUrl': {
+          label: '基础 URL',
+          description: '自托管 Honcho 地址。设置后将覆盖下方环境选项。',
+          placeholder: 'https://…（自托管地址）'
+        },
+        'honcho.environment': {
+          label: '运行环境',
+          description: 'Honcho 环境。设置基础 URL 时此项将被忽略。',
+          options: {
+            production: { label: '云端' },
+            local: { label: '本地' }
+          }
+        },
+        'honcho.workspace': {
+          label: '工作区',
+          description: 'Honcho 工作区 ID。默认使用当前配置档案主机名。'
+        },
+        'honcho.timeout': {
+          label: '请求超时',
+          description: 'Honcho HTTP 调用的超时秒数。留空使用默认值。',
+          placeholder: '30'
+        },
+        'honcho.peerName': {
+          label: '用户标识（Peer 名称）',
+          description: '稳定的用户标识，可在单人多平台场景下统一记忆。',
+          placeholder: '例如 eri'
+        },
+        'honcho.aiPeer': {
+          label: 'AI 侧标识',
+          description: 'AI 侧的 Peer 名称。默认使用配置档案主机名。'
+        },
+        'honcho.pinUserPeer': {
+          label: '固定用户标识',
+          description: '始终固定使用上方用户标识，忽略网关运行时身份，便于单人统一记忆。'
+        },
+        'honcho.runtimePeerPrefix': {
+          label: '运行时标识前缀',
+          description: '为未知的网关运行时用户 ID 添加的前缀。',
+          placeholder: '例如 telegram_'
+        },
+        'honcho.userPeerAliases': {
+          label: '用户标识别名映射',
+          description: '将网关运行时用户 ID 映射为稳定的 Honcho Peer（JSON 对象）。',
+          placeholder: '{"telegram_123": "eri"}'
+        },
+        'honcho.sessionStrategy': {
+          label: '会话映射策略',
+          description: '对话如何映射到 Honcho 会话。',
+          info: '按会话：每次对话对应独立 Honcho 会话。按目录：同一工作目录共享会话。按仓库：同一 Git 仓库共享会话。全局：所有对话共享单一会话。',
+          options: {
+            'per-session': { label: '按会话' },
+            'per-directory': { label: '按目录' },
+            'per-repo': { label: '按仓库' },
+            global: { label: '全局共享' }
+          }
+        },
+        'honcho.sessionPeerPrefix': {
+          label: '会话 Peer 前缀',
+          description: '为会话 Peer 名称添加主机前缀。'
+        },
+        'honcho.sessions': {
+          label: '会话 ID 覆盖',
+          description: '按解析器键显式指定会话 ID 覆盖（JSON 对象）。',
+          placeholder: '{"key": "session-id"}'
+        },
+        'honcho.saveMessages': {
+          label: '保存对话消息',
+          description: '将对话消息持久化写入 Honcho。'
+        },
+        'honcho.writeFrequency': {
+          label: '写入频率',
+          description: '刷新写入时机：async、turn、session 或每隔 N 轮。',
+          info: 'async：消息到达时后台异步写入。turn：每轮结束写入。session：会话结束时写入。填数字 N 则每 N 轮写入一次。',
+          placeholder: 'async | turn | session | N'
+        },
+        'honcho.dialecticReasoningLevel': {
+          label: '辩证推理级别',
+          description: 'dialectic（peer.chat）调用使用的推理强度。',
+          options: {
+            minimal: { label: '极低' },
+            low: { label: '低' },
+            medium: { label: '中' },
+            high: { label: '高' },
+            max: { label: '最大' }
+          }
+        },
+        'honcho.dialecticDynamic': {
+          label: '动态推理级别',
+          description: '允许模型按每次调用动态覆写推理强度。'
+        },
+        'honcho.dialecticMaxChars': {
+          label: '最大结果字符数',
+          description: '注入系统提示词的辩证结果字符数上限。',
+          placeholder: '1200'
+        },
+        'honcho.dialecticDepth': {
+          label: '辩证深度',
+          description: '每周期执行的辩证轮次（1–3）。',
+          placeholder: '1'
+        },
+        'honcho.dialecticDepthLevels': {
+          label: '各轮推理级别',
+          description: '每轮对应的推理级别 JSON 数组，长度需与深度一致。',
+          placeholder: '["low", "medium"]'
+        },
+        'honcho.dialecticMaxInputChars': {
+          label: '最大输入字符数',
+          description: '发送到 peer.chat() 的查询输入字符数上限。',
+          placeholder: '10000'
+        },
+        'honcho.reasoningHeuristic': {
+          label: '启发式推理增强',
+          description: '在较长查询上自动提高推理级别。'
+        },
+        'honcho.reasoningLevelCap': {
+          label: '推理级别上限',
+          description: '启发式算法可选择的最高推理级别。',
+          options: {
+            minimal: { label: '极低' },
+            low: { label: '低' },
+            medium: { label: '中' },
+            high: { label: '高' },
+            max: { label: '最大' }
+          }
+        },
+        'honcho.recallMode': {
+          label: '召回模式',
+          description: '记忆检索方式：混合、仅注入上下文或仅工具按需调用。',
+          info: '混合模式：自动注入上下文并提供按需记忆工具。仅上下文：仅自动注入，不暴露记忆工具。仅工具：不自动注入，由模型显式调用工具查询。',
+          options: {
+            hybrid: { label: '混合模式' },
+            context: { label: '仅注入上下文' },
+            tools: { label: '仅工具调用' }
+          }
+        },
+        'honcho.contextTokens': {
+          label: '上下文 Token 上限',
+          description: '自动注入上下文的 Token 上限。留空则不设上限。',
+          placeholder: '（不限）'
+        },
+        'honcho.initOnSessionStart': {
+          label: '会话启动即初始化',
+          description: '在仅工具模式下于会话开始时即初始化，而非等到首次工具调用。'
+        },
+        'honcho.messageMaxChars': {
+          label: '单条消息最大字符数',
+          description: '发送到 Honcho 的单条消息字符上限。',
+          placeholder: '25000'
+        },
+        'honcho.observationMode': {
+          label: '观察模式',
+          description: 'Peer 观察预设：定向模式分别观察各方，统一模式共享单一视图。',
+          options: {
+            directional: { label: '定向观察' },
+            unified: { label: '统一视图' }
+          }
+        }
+      }
+    },
+    billing: {
+      pageTitle: '账单与用量',
+      sections: {
+        plan: '订阅方案',
+        paymentAndCredits: '支付与额度',
+        usage: '用量统计',
+        invoices: '账单发票'
+      },
+      summary: {
+        balance: '账户余额',
+        plan: '当前方案',
+        autoRefill: '自动续充',
+        enabled: '已开启',
+        off: '已关闭'
+      },
+      loggedOut: {
+        title: '连接你的 Nous 账号',
+        description: '在终端中运行 /portal 或打开 Nous 门户以连接账号。',
+        openPortal: '打开门户 ↗'
+      },
+      noCard: {
+        title: '尚未绑定支付方式',
+        description: '购买充值额度与开启自动续充需要先绑定银行卡，请前往门户添加。',
+        addCard: '添加银行卡 ↗'
+      },
+      plan: {
+        free: '免费版',
+        perMonth: '/月',
+        creditsPerMonth: credits => `每月 $${credits} 额度`,
+        unavailableCaption: '暂时无法获取订阅详情，但仍可前往门户查看。',
+        changesTo: (tier, when) => `将于 ${when} 变更为 ${tier}。`,
+        cancelsOn: when => `将于 ${when} 取消订阅。`,
+        renewsOn: when => `续费日期：${when}`,
+        noActiveSubscription: '当前无生效订阅 — 付费模型将扣除充值额度。',
+        changePlan: '更改方案',
+        viewPlans: '查看方案',
+        adjustPlan: '调整方案 ↗',
+        choose: '选择 ↗',
+        undo: '撤销',
+        undoing: '正在撤销…'
+      },
+      payment: {
+        addPaymentMethod: '添加支付方式',
+        paymentMethod: '支付方式',
+        update: '更新',
+        description: '管理用于充值和订阅续费的银行卡。'
+      },
+      buy: {
+        title: '立即购买额度',
+        description: '从你的银行卡单次扣款，立即计入当前余额。',
+        button: '购买',
+        customAmountAria: '自定义充值金额',
+        processingSettlement: '处理中…正在确认结算状态',
+        addedRefreshing: amount => `已充值 ${amount}，正在刷新余额。`
+      },
+      autoRefill: {
+        title: '余额不足自动续充',
+        description: '当余额低于设定阈值时自动补充额度。',
+        manage: '管理',
+        manageFromPortal: '在门户中管理自动续充。',
+        turnOnFromPortal: '在门户中开启自动续充',
+        off: '已关闭',
+        enabled: '已开启',
+        differentCard: '另一张银行卡',
+        reconcile: '前往核对 ↗',
+        chargesOtherCard: cardLabel => `自动续充绑定了 ${cardLabel} — 请在门户中核对`,
+        chargesAutomatically: (reloadTo, threshold) => `当余额低于 ${threshold} 时，自动补充至 ${reloadTo}。`,
+        updated: '自动续充已更新。',
+        turnedOff: '自动续充已关闭。',
+        thresholdLabel: '触发阈值',
+        thresholdAria: '自动续充触发阈值',
+        reloadToLabel: '补充至',
+        reloadToAria: '自动续充目标金额',
+        turnOffConfirm: '确定关闭自动续充吗？',
+        turnOff: '关闭',
+        disable: '停用',
+        cancel: '取消',
+        save: '保存',
+        saving: '保存中…'
+      },
+      usage: {
+        subscriptionRemainingOver: (zero, monthly, over) => `剩余 ${zero} / ${monthly} · 超出 ${over}`,
+        subscriptionRemaining: (remaining, monthly) => `剩余 ${remaining} / ${monthly}`,
+        subscriptionCreditsRemaining: '订阅剩余额度',
+        resetsOn: when => `重置日期：${when}`,
+        subscriptionCredits: '订阅额度',
+        doesNotExpire: '永久有效',
+        topUpCredits: '充值额度',
+        spentOfLimit: (spent, limit) => `已用 ${spent} / ${limit}`,
+        monthlySpendCapUsed: '本月消费上限已用',
+        defaultCeiling: '默认上限',
+        monthlyRemoteSpending: '本月远程消费',
+        monthlySpendCap: '本月消费上限',
+        progressAria: label => `${label} 用量`
+      },
+      cardProvenance: {
+        autoRefillCard: '自动续充卡',
+        customerDefault: '账户默认卡',
+        subscriptionCard: '订阅扣款卡'
+      },
+      actions: {
+        openPortal: '打开门户',
+        openPortalExternal: '打开门户 ↗',
+        retry: '重试',
+        dismiss: '关闭'
+      },
+      plansView: {
+        backAria: '返回账单',
+        title: '订阅方案',
+        empty: '当前暂无可切换的订阅方案。',
+        checkingChange: '正在检查变更信息…',
+        cannotMakeChangeHere: '无法在此直接执行该变更。',
+        alreadyOnPlan: tier => `你当前已处于 ${tier} 方案，无需变更。`,
+        changePreview: (tier, effectiveAt) =>
+          `将变更为 ${tier}，生效时间：${effectiveAt}。现在不会扣费，在此之前保留当前方案。`,
+        monthlyCreditsChange: delta => ` 每月额度变动：${delta}。`,
+        cannotScheduleHere: '无法在此预约该变更。',
+        tryAgain: '重试',
+        scheduling: '正在预约…',
+        confirmDowngrade: '确认降级',
+        cancel: '取消',
+        currentPlan: '当前方案',
+        scheduled: '已预约',
+        downgrade: '降级'
+      },
+      poller: {
+        amountAdded: amount => `已成功充值 $${amount}。`,
+        creditsAdded: '额度已到账。',
+        chargeFailed: '扣款失败',
+        outcomeUnconfirmedTitle: '扣款结果待确认',
+        outcomeUnconfirmedBody: message => `${message} 上一笔扣款结果尚未确认，请在重试前先核对余额与账单记录。`,
+        couldNotCheckTitle: '无法查询扣款状态',
+        couldNotCheckBody: '无法查询该笔扣款状态。',
+        untrackedTitle: '无法跟踪该笔扣款',
+        untrackedBody: '计费服务已受理请求，但未返回扣款 ID。',
+        stillProcessingTitle: '超过 5 分钟仍在处理中',
+        stillProcessingBody: '扣款可能仍在结算，请在重试前先前往门户确认。',
+        bankVerificationRequired: '你的发卡行要求进行 3DS 验证，请前往门户完成验证以结束本次购买。',
+        cardExpired: '你的银行卡已过期，请前往门户更新。',
+        cardDeclined: '银行卡扣款被拒，请在门户中更换其他银行卡。',
+        didNotGoThrough: reason => `扣款未能完成（${reason || 'processing_error'}）。`
+      },
+      feedback: {
+        openVerificationPage: '打开验证页面',
+        waitingVerificationLink: '正在等待验证链接…',
+        verifyToContinue: '请完成验证以继续'
+      },
+      amounts: {
+        threshold: '触发阈值',
+        reloadTo: '补充金额',
+        reloadMustExceedThreshold: '补充目标金额必须大于触发阈值。',
+        maxTwoDecimals: label => `${label}：请输入最多保留两位小数的美元金额。`,
+        mustExceedZero: label => `${label}：金额必须大于 $0。`,
+        minimumIs: (label, min) => `${label}：最低为 ${min}。`,
+        maximumIs: (label, max) => `${label}：最高为 ${max}。`
+      },
+      stepUp: {
+        notApprovedTitle: '验证未获批准',
+        notApprovedBody: '验证已结束，但未允许此终端使用远程消费权限。',
+        completeTitle: '验证已完成',
+        completeBody: '已允许此终端使用远程消费权限。'
+      },
+      errors: {
+        tryAgainInMins: mins => `（请约 ${mins} 分钟后重试）`,
+        tooManyChargesTitle: '当前扣款请求过于频繁',
+        tooManyChargesBody: suffix => `当前扣款请求过于频繁${suffix}，并非支付失败。`,
+        stripeTroubleTitle: 'Stripe 支付服务暂时异常',
+        stripeTroubleBody: suffix => `Stripe 支付服务暂时异常，请稍后重试${suffix}`,
+        cardConfirmationTitle: '需要确认银行卡',
+        cardConfirmationBody: '请在门户中确认该银行卡可用于终端扣款。',
+        remoteSpendingApprovalTitle: '远程消费需要授权',
+        remoteSpendingApprovalBody: '此操作需要开启远程消费权限。请先发起一次充值以完成授权，然后重试。',
+        adminStoppedRemote: '管理员已停用此终端的远程消费权限。',
+        youStoppedRemote: '你已停用此终端的远程消费权限。',
+        remoteStoppedTitle: '远程消费已停用',
+        remoteStoppedBody: who => `${who} 请前往“设置 → 网关”重新连接以再次授权此设备。`,
+        sessionLoggedOutTitle: '会话已退出登录',
+        sessionLoggedOutBody: '你的登录状态已失效，请前往“设置 → 网关”重新登录。',
+        remoteSpendingOffTitle: '远程消费未开启',
+        remoteSpendingOffBody: '此账号已关闭远程消费功能 — 账单管理员可在门户的 Hermes Agent 页面中开启。',
+        adminRoleRequiredTitle: '需要管理员权限',
+        adminRoleRequiredBody: '充值额度需要组织管理员或所有者权限。请联系管理员或在门户中操作。',
+        freshTopUpTitle: '请重新发起充值',
+        freshTopUpBody: '该扣款密钥已被用于其他金额，请重新发起一笔新的充值。',
+        noSavedCardTitle: '尚未保存可用银行卡',
+        noSavedCardBody: '尚无可用于终端扣款的已保存银行卡，请前往门户绑定（单次购买不会保存可复用卡片）。',
+        orgAccessDeniedTitle: '无组织管理权限',
+        orgAccessDeniedBody: '此令牌未绑定到你有权管理的组织。',
+        spendCapReachedTitle: '已达本月消费上限',
+        spendCapReachedWithHeadroom: remaining => `已达本月消费上限 — 剩余可用额度 $${remaining}。`,
+        spendCapReachedBody: '已达本月消费上限。',
+        dailyPlanLimitTitle: '已达每日方案变更次数上限',
+        dailyPlanLimitBody: '已达每日方案变更次数上限，请明天再试。',
+        endpointUnavailableTitle: '计费接口不可用',
+        endpointUnavailableBody: '计费接口返回了非 JSON 响应（当前部署可能未启用该功能）。',
+        timedOutTitle: '计费请求超时',
+        timedOutBody: '计费请求超时。',
+        connectionFailedTitle: '计费连接失败',
+        connectionFailedBody: '计费请求在到达网关前失败。',
+        requestFailedTitle: '计费请求失败',
+        requestFailedBody: '计费请求失败。'
+      }
+    },
+    misc: {
+      pluginsUnavailable: '桌面插件功能不可用',
+      resolvePluginsFolderFailed: '无法定位插件文件夹',
+      openPluginsFolderFailed: '无法打开插件文件夹',
+      unknownError: '未知错误',
+      showOptionsAria: '展开选项',
+      searchDefaultPlaceholder: '搜索…',
+      searchEmptyDefault: '未找到匹配结果。',
+      unknownValue: '未知',
+      unexpectedFlow: flow => `意外的授权流程：${flow}`,
+      signInStatus: status => `登录状态：${status}`,
+      getUserMediaUnavailable: '麦克风采集接口 getUserMedia 不可用',
+      spawnFailed: '启动子进程失败'
+    },
     about: {
-      heading: 'Hermes Desktop',
+      heading: 'Hermes 桌面版',
       version: value => `版本 ${value}`,
       versionUnavailable: '版本不可用',
       updates: '更新',
@@ -774,9 +1551,9 @@ export const zh: Translations = {
       installing: '正在安装更新。',
       cantUpdate: '此版本无法在应用内自我更新。',
       cantReach: '无法连接更新服务器。',
-      tapCheck: '点击"立即检查"以查找更新。',
+      tapCheck: '点击“立即检查”以查找更新。',
       updateReady: count => `已准备好新更新 (包含 ${count} 项更改)。`,
-      lastChecked: age => `上次检查:${age}`,
+      lastChecked: age => `上次检查：${age}`,
       justNowSuffix: ' · 刚刚',
       automaticUpdates: '自动更新',
       automaticUpdatesDesc: 'Hermes 会在后台自动检查更新，并在有可用更新时通知你。',
@@ -820,6 +1597,64 @@ export const zh: Translations = {
       takenBy: '此快捷键已被其他应用占用，请换一个。',
       invalidShortcut: '不是有效的快捷键。请至少包含一个修饰键。'
     },
+    voiceStudio: {
+      micSectionTitle: '麦克风输入',
+      refreshDevices: '刷新设备',
+      browserMicTitle: '听写与语音对话麦克风',
+      browserMicDesc: '用于语音听写、免提语音对话和说话打断；若所选耳机断开，会自动回退到系统默认设备。',
+      systemDefaultMic: '跟随系统默认麦克风',
+      grantMicLabel: '获取设备名',
+      testMic: '测试音量',
+      stopTestMic: '停止测试',
+      micTestFailed: '无法打开麦克风进行音量测试',
+      wakeMicTitle: '语音唤醒麦克风（后端 PortAudio）',
+      wakeMicDesc: '离线唤醒词监听使用的独立音频输入；Windows 推荐优先选择 16 kHz 的 WASAPI 实体耳机设备。',
+      wakeMicAuto: '跟随系统默认（PortAudio）',
+      wakeMicRecommended16k: '16 kHz · 推荐',
+      wakeMicDefaultTag: '默认',
+      wakeMicVirtualWarning: deviceName =>
+        `当前命中「${deviceName}」，疑似虚拟声卡 — 建议在上方下拉框中切换为实体耳机麦克风。`,
+      wakeMicFallbackPlaceholder: '例如：耳机 (P3 PRO), Windows WASAPI（留空为默认）',
+      wakeMicCurrentLabel: label => `当前解析设备：${label}`,
+      wakeSectionTitle: '语音唤醒',
+      statusListening: '正在监听',
+      statusSilent: '麦克风静音',
+      statusOff: '已关闭',
+      statusPending: '正在启动…',
+      applyRestart: '应用并重启监听',
+      restarting: '正在重启…',
+      enableWakeTitle: '启用语音唤醒',
+      enableWakeDesc: '在本地离线监听唤醒词，说出唤醒词后自动进入免提语音对话（需保持 STT 与 TTS 可用）。',
+      providerTitle: '唤醒检测引擎',
+      providerDesc: '所有引擎均在本地运行，不上传录音也不消耗模型额度。',
+      providerOpenWakeWord: 'openWakeWord（本地 ONNX · 免费默认）',
+      providerSherpa: 'Sherpa-ONNX（免费 · 支持自定义中/英文唤醒词）',
+      providerPorcupine: 'Porcupine（Picovoice · 需 Access Key）',
+      owwModelTitle: '唤醒词模型',
+      owwModelDesc:
+        'openWakeWord 由模型文件决定实际触发词；若想免训练自定义任意中文或英文唤醒词，请将引擎切换为 Sherpa-ONNX。',
+      owwModelCustomOption: '自定义 .onnx 模型路径…',
+      owwCustomPathPlaceholder: '填写自定义 .onnx 模型文件的绝对路径',
+      phraseTitle: '自定义唤醒词',
+      phraseDescSherpa: '直接输入任意中文或英文短语（免训练），例如「你好星猫」或「hey star cat」。',
+      phraseDescLabel: '仅用于界面提示文案的显示名称。',
+      phrasePlaceholder: '例如：你好星猫 或 hey hermes',
+      sherpaLangTitle: 'Sherpa 语言模型',
+      sherpaLangDesc: '自动模式会根据唤醒词自动选择中文 WenetSpeech（拼音）或英文 GigaSpeech（首次使用自动下载约 13 MB）。',
+      sherpaLangAuto: '自动识别（中 / 英）',
+      sherpaLangZh: '中文（WenetSpeech 拼音）',
+      sherpaLangEn: '英文（GigaSpeech）',
+      porcupineKeywordTitle: 'Porcupine 关键词或 .ppn 路径',
+      porcupineKeywordDesc: '填内置词（如 jarvis）或自定义 .ppn 文件路径，需同时配置环境变量 PORCUPINE_ACCESS_KEY。',
+      porcupineModelPathTitle: '语言参数 .pv 路径（可选）',
+      porcupineModelPathDesc: '使用中文等非英文 .ppn 模型时必填（例如 porcupine_params_zh.pv）。',
+      sensitivityTitle: '触发严格度阈值',
+      sensitivityDesc: '数值越低越灵敏，越高越严格防误触（默认 0.60）。',
+      sensitivityLoose: '更灵敏',
+      sensitivityStrict: '更防误触',
+      startNewSessionTitle: '唤醒时自动新建会话',
+      startNewSessionDesc: '检测到唤醒词时自动开启一段新对话，而不是接在当前对话末尾。'
+    },
     credentials: {
       pasteKey: '粘贴密钥',
       pasteLabelKey: label => `粘贴 ${label} 密钥`,
@@ -847,21 +1682,21 @@ export const zh: Translations = {
       title: '网关连接',
       envOverride: '环境变量覆盖',
       intro:
-        'Hermes Desktop 默认会启动自己的本地网关。当你希望此应用控制另一台机器上或可信代理后的现有 Hermes 后端时，可以使用远程网关。下面可按 profile 指定各自的远程主机。',
+        'Hermes 桌面版默认会启动自己的本地网关。当你希望此应用控制另一台机器上或可信代理后的现有 Hermes 后端时，可以使用远程网关。下面可按配置档案指定各自的远程主机。',
       appliesTo: '应用于',
-      allProfiles: '所有 profile',
-      defaultConnection: '默认连接会用于所有没有自定义覆盖的 profile。',
-      profileConnection: profile => `仅当“${profile}”是当前 profile 时使用此连接。选择“使用默认网关”可移除其覆盖。`,
+      allProfiles: '所有配置档案',
+      defaultConnection: '默认连接会用于所有没有自定义覆盖的配置档案。',
+      profileConnection: profile => `仅当“${profile}”是当前配置档案时使用此连接。选择“使用默认网关”可移除其覆盖。`,
       envOverrideTitle: '环境变量正在控制此桌面会话。',
       envOverrideDesc: '取消设置 HERMES_DESKTOP_REMOTE_URL 和 HERMES_DESKTOP_REMOTE_TOKEN 后才会使用下面保存的设置。',
       modeTitle: '连接模式',
       localTitle: '本地网关',
       localDesc: '在 localhost 启动私有 Hermes 后端。这是默认方式，并且可离线工作。',
       inheritTitle: '使用默认网关',
-      inheritDesc: '移除此 profile 的自定义覆盖并使用默认连接。',
+      inheritDesc: '移除此配置档案的自定义覆盖并使用默认连接。',
       remoteTitle: '远程网关',
       remoteDesc: '将此桌面外壳连接到远程 Hermes 后端。',
-      remoteAuthHint: '托管网关使用 OAuth 或用户名密码；自托管网关也可能使用会话 token。',
+      remoteAuthHint: '托管网关使用 OAuth 或用户名密码；自托管网关也可能使用会话令牌。',
       cloudTitle: 'Hermes Cloud',
       cloudDesc: '只需登录 Hermes Cloud 一次，即可从你账户下的智能体中选择——无需粘贴 URL。',
       cloudSignInTitle: 'Hermes Cloud',
@@ -894,7 +1729,7 @@ export const zh: Translations = {
       cloudAgentProvisioning: '正在配置…',
       cloudStatusLabel: status => `状态：${status}`,
       remoteUrlTitle: '远程 URL',
-      remoteUrlDesc: '远程 dashboard 后端的基础 URL。支持路径前缀，例如 /hermes。',
+      remoteUrlDesc: '远程控制台后端的基础 URL。支持路径前缀，例如 /hermes。',
       probing: '正在检查此网关的认证方式…',
       probeError: '暂时无法访问此网关。请检查 URL；网关响应后会显示认证方式。',
       signedIn: '已登录',
@@ -906,11 +1741,11 @@ export const zh: Translations = {
       authSignedInOauth: '此网关使用 OAuth。你已登录，会话会自动刷新。',
       authNeedsPassword: '此网关使用用户名和密码。请登录以授权此桌面应用。',
       authNeedsOauth: provider => `此网关使用 OAuth。请使用 ${provider} 登录以授权此桌面应用。`,
-      tokenTitle: '会话 token',
-      tokenDesc: '用于 REST 和 WebSocket 访问的 dashboard 会话 token。留空则保留已保存的 token。',
-      existingToken: value => `现有 token ${value}`,
+      tokenTitle: '会话令牌',
+      tokenDesc: '用于 REST 和 WebSocket 访问的控制台会话令牌。留空则保留已保存的令牌。',
+      existingToken: value => `现有令牌 ${value}`,
       savedToken: '已保存',
-      pasteSessionToken: '粘贴会话 token',
+      pasteSessionToken: '粘贴会话令牌',
       testRemote: '测试远程',
       saveForRestart: '保存到下次重启',
       saveAndReconnect: '保存并重连',
@@ -919,13 +1754,13 @@ export const zh: Translations = {
       openLogs: '打开日志',
       incompleteTitle: '远程网关配置不完整',
       incompleteSignIn: '切换到远程前，请输入远程 URL 并完成登录。',
-      incompleteToken: '切换到远程前，请输入远程 URL 和会话 token。',
+      incompleteToken: '切换到远程前，请输入远程 URL 和会话令牌。',
       incompleteSignInTest: '测试前，请输入远程 URL 并完成登录。',
-      incompleteTokenTest: '测试前，请输入远程 URL 和会话 token。',
+      incompleteTokenTest: '测试前，请输入远程 URL 和会话令牌。',
       enterUrlFirst: '请先输入远程 URL。',
       restartingTitle: '网关连接正在重启',
       savedTitle: '网关设置已保存',
-      restartingMessage: 'Hermes Desktop 将使用已保存设置重新连接（界面保持打开）。',
+      restartingMessage: 'Hermes 桌面版将使用已保存设置重新连接（界面保持打开）。',
       savedMessage: '已保存，下一次重启生效。',
       connectedTo: (baseUrl, version) => `已连接到 ${baseUrl}${version ? ` · Hermes ${version}` : ''}`,
       reachableTitle: '远程网关可访问',
@@ -945,7 +1780,7 @@ export const zh: Translations = {
       sshHostDesc: 'user@host，或 ~/.ssh/config 中的 Host 别名。',
       sshHostPick: '选择主机…',
       sshHostPickTitle: '主机',
-      sshHostPickDesc: '~/.ssh/config 中的 Host 别名，或选择"自定义"手动输入。',
+      sshHostPickDesc: '~/.ssh/config 中的 Host 别名，或选择“自定义”手动输入。',
       sshHostCustom: '自定义（手动输入）…',
       sshUserTitle: '用户',
       sshUserDesc: '留空 = ~/.ssh/config 或当前用户。',
@@ -957,8 +1792,8 @@ export const zh: Translations = {
       sshHermesPathTitle: 'Hermes 路径（可选）',
       sshHermesPathDesc: '远程 hermes 可执行文件的完整路径。留空 = 自动检测。',
       sshHermesPathPlaceholder: '自动检测',
-      sshRemoteProfileTitle: '远程配置文件（可选）',
-      sshRemoteProfileDesc: '远程主机上的配置文件名称。留空 = 使用 Desktop 配置文件名称。',
+      sshRemoteProfileTitle: '远程配置档案（可选）',
+      sshRemoteProfileDesc: '远程主机上的配置档案名称。留空 = 使用桌面版配置档案名称。',
       sshTestConnection: '测试 SSH',
       sshConnect: '连接',
       sshButtonsHint: '“保存”将在下次启动时生效，“连接”则立即重新连接。',
@@ -970,9 +1805,9 @@ export const zh: Translations = {
       sshErrHostKey: '自上次连接以来主机密钥已更改。请确认这是预期的，然后运行 ssh-keygen -R <host> 并重新连接。',
       sshErrNotInstalled:
         '远程主机上未安装 Hermes。请在远程安装（curl -fsSL https://hermes-agent.nousresearch.com/install.sh | sh）或设置 Hermes 路径。',
-      sshErrPlatform: '不支持的远程平台。Hermes Desktop 的 SSH 模式支持 Linux、macOS 和 Windows 远程主机。',
+      sshErrPlatform: '不支持的远程平台。Hermes 桌面版的 SSH 模式支持 Linux、macOS 和 Windows 远程主机。',
       sshErrTimeout: 'SSH 连接超时。主机可能无法访问或处于休眠状态。',
-      sshErrUpdateRequired: '使用 Desktop SSH 连接前，请更新远程主机上的 Hermes。',
+      sshErrUpdateRequired: '使用桌面版 SSH 连接前，请更新远程主机上的 Hermes。',
       sshErrUnknown: 'SSH 连接失败。'
     },
     keys: {
@@ -992,7 +1827,7 @@ export const zh: Translations = {
       gatewayUnavailableTitle: '网关不可用',
       gatewayUnavailableMessage: '重新加载 MCP 前请先重连网关。',
       reloadedTitle: 'MCP 工具已重新加载',
-      reloadedMessage: '新的工具 schema 将应用到后续回合。',
+      reloadedMessage: '新的工具结构定义将应用到后续回合。',
       reloadFailed: 'MCP 重新加载失败',
       savedTitle: 'MCP 服务器已保存',
       savedMessage: name => `${name} 会在 MCP 重新加载后生效。`,
@@ -1075,6 +1910,30 @@ export const zh: Translations = {
         mcp: { label: 'MCP', hint: 'MCP 工具路由' },
         title_generation: { label: '标题生成', hint: '会话标题' },
         curator: { label: '维护器', hint: '技能使用审查' }
+      },
+      staleAuxWarning: (count, names, providerLabel) =>
+        `仍有 ${count} 个辅助任务（${names}）在 ${providerLabel} 上运行，未使用当前主模型。`,
+      otherProviders: '其他提供方',
+      pasteKeyPlaceholder: keyEnv => `粘贴 ${keyEnv}`,
+      activate: '启用',
+      activating: '启用中…',
+      setUpProvider: name => `配置 ${name}`,
+      needsApiKeyHint: name => `${name} 需要 API 密钥 — 配置后即可选择模型。`,
+      browserSignInHint: name => `${name} 通过浏览器登录 — Hermes 会为你启动授权流程。`,
+      fallbackProviderName: '提供方',
+      moa: {
+        title: '混合代理（Mixture of Agents）',
+        description: '配置命名预设，它们将作为模型显示在混合代理提供方下。汇总模型负责最终输出。',
+        presetPlaceholder: '选择预设',
+        enabled: '已启用',
+        setDefault: '设为默认',
+        newPresetPlaceholder: '新预设名称',
+        addPreset: '添加预设',
+        defaultLabel: '默认：',
+        referenceTitle: index => `参考模型 ${index}`,
+        toggleReferenceAria: (enabled, index) => `${enabled ? '禁用' : '启用'}参考模型 ${index}`,
+        addReferenceModel: '添加参考模型',
+        aggregator: '汇总模型'
       }
     },
     providers: {
@@ -1089,7 +1948,7 @@ export const zh: Translations = {
       disconnectInTerminal: '断开连接（在终端中运行移除命令）',
       removeConfirm: provider => `移除 ${provider}？`,
       removeExternalGeneric: provider => `${provider} 由其自身的 CLI 管理 — 请在那里移除。`,
-      removeKeyManaged: provider => `${provider} 由 API 密钥配置。请从 API Keys 中移除。`,
+      removeKeyManaged: provider => `${provider} 由 API 密钥配置。请从 API 密钥中移除。`,
       removeTerminalConfirm: (provider, command) => `断开 ${provider}？这将在终端中运行 "${command}" 以清除凭据。`,
       removeTerminalRunning: provider => `正在终端中断开 ${provider}…`,
       removedTitle: '账号已移除',
@@ -1107,7 +1966,7 @@ export const zh: Translations = {
     sessions: {
       loading: '正在加载已归档会话…',
       archivedTitle: '已归档会话',
-      archivedIntro: '已归档对话会从侧边栏隐藏，但会保留全部消息。在侧边栏 Ctrl/⌘ 点击对话即可归档。',
+      archivedIntro: '已归档会话会从侧边栏隐藏，但会保留全部消息。在侧边栏 Ctrl/⌘ 点击会话即可归档。',
       emptyArchivedTitle: '暂无归档',
       emptyArchivedDesc: '归档一个对话后会显示在这里。',
       unarchive: '取消归档',
@@ -1122,7 +1981,7 @@ export const zh: Translations = {
       autoArchiveDaysUnit: '天无活动',
       autoArchiveFailed: '无法更新自动归档设置',
       defaultDirTitle: '默认项目目录',
-      defaultDirDesc: '新会话默认从此文件夹开始，除非你选择其他目录。留空则使用你的 home 目录。',
+      defaultDirDesc: '新会话默认从此文件夹开始，除非你选择其他目录。留空则使用你的主目录。',
       defaultDirUpdated: '默认项目目录已更新',
       defaultsTo: label => `默认使用 ${label}。`,
       change: '更改',
@@ -1232,7 +2091,7 @@ export const zh: Translations = {
     noDescription: '暂无描述。',
     configured: '已配置',
     needsKeys: '需要密钥',
-    visionModelHint: '视觉功能使用你的辅助模型配置——支持图像的模型在那里选择，而不是在此处按提供商选择。',
+    visionModelHint: '视觉功能使用你的辅助模型配置——支持图像的模型在那里选择，而不是在此处按提供方选择。',
     visionModelLink: '在 设置 → 模型 中选择视觉模型',
     toolsetsEnabled: (enabled, total) => `已启用 ${enabled}/${total} 个工具集`,
     configureToolset: label => `配置 ${label}`,
@@ -1269,6 +2128,8 @@ export const zh: Translations = {
     archive: '归档',
     skillArchivedTitle: '技能已归档',
     skillArchivedMessage: '可通过 hermes curator restore 恢复。',
+    showFullDocument: sizeLabel => `展开完整文档 (${sizeLabel})`,
+    collapseDocument: '收起正文',
     hub: {
       searchPlaceholder: '搜索技能中心',
       search: '搜索',
@@ -1315,6 +2176,61 @@ export const zh: Translations = {
       previewFailed: '技能预览失败',
       scanFailed: '安全扫描失败',
       searchFailed: '技能中心搜索失败'
+    },
+    categories: {
+      general: '通用',
+      apple: 'Apple 生态',
+      'autonomous-ai-agents': '自主智能体',
+      blockchain: '区块链',
+      communication: '沟通协作',
+      creative: '创意设计',
+      'data-science': '数据科学',
+      devops: '运维与 DevOps',
+      diagramming: '图表绘制',
+      documentation: '文档撰写',
+      dogfood: '内部体验测试',
+      email: '邮件处理',
+      finance: '金融财务',
+      gaming: '游戏开发',
+      github: 'GitHub',
+      health: '健康生活',
+      'index-cache': '索引缓存',
+      mcp: 'MCP 集成',
+      media: '多媒体',
+      migration: '系统迁移',
+      mlops: 'MLOps',
+      'note-taking': '笔记知识库',
+      payments: '支付结算',
+      productivity: '效率工具',
+      'red-teaming': '红队安全测试',
+      research: '调研检索',
+      security: '安全审计',
+      'smart-home': '智能家居',
+      'social-media': '社交媒体',
+      'software-development': '软件开发',
+      testing: '测试质量',
+      'web-development': 'Web 开发',
+      writing: '写作编辑',
+      yuanbao: '腾讯元宝'
+    },
+    detailExtras: {
+      toolsCount: count => `${count} 项工具`,
+      usedTimes: formatted => `已调用 ${formatted} 次`,
+      enabled: '已启用',
+      disabled: '已停用',
+      clickToCopyPath: '点击复制路径',
+      copied: '已复制',
+      copyPath: '复制路径',
+      instructionsHeading: '技能说明 (SKILL.md)',
+      noInstructions: '该技能暂无详细 Markdown 说明正文。',
+      mcpLogTabs: {
+        stdio: '标准输出 (stdio)',
+        agent: '智能体日志'
+      },
+      mcpApiKey: 'API 密钥',
+      mcpOAuth: 'OAuth',
+      mcpInvalidObject: '需要输入 JSON 对象',
+      mcpWrapServer: '请将服务器配置包裹在 {"mcpServers": {"name": …}} 中以指定名称'
     }
   },
 
@@ -1343,7 +2259,32 @@ export const zh: Translations = {
     importEmpty: '粘贴图谱代码以加载。',
     importSuccess: nodes => `已加载包含 ${nodes} 个节点的图谱。`,
     importedBadge: '导入的图谱',
-    resetToMine: '返回我的图谱'
+    resetToMine: '返回我的图谱',
+    skill: '技能',
+    memoryNoun: '记忆',
+    editItem: noun => `编辑${noun}…`,
+    archiveSkill: '归档技能',
+    deleteMemory: '删除记忆',
+    editDialogTitle: label => `编辑 ${label}`,
+    deleteDialogTitle: label => `删除 ${label}？`,
+    deleteMemoryDesc: '此记忆将被永久删除，无法恢复。',
+    deleteConfirm: '删除',
+    cancel: '取消',
+    save: '保存',
+    saving: '保存中…',
+    invalidMapCode: '无法解析该星图代码。',
+    mapCodeNoun: '星图代码',
+    legendSkill: '技能',
+    legendMemory: '记忆',
+    legendCaption: '内圈 = 较早 · 外圈 = 较新',
+    unknownDate: '未知',
+    badgeProfileMemory: '画像记忆',
+    badgeMemory: '记忆',
+    badgeLearned: '已习得',
+    badgePinned: '已置顶',
+    timelinePauseAria: '暂停',
+    timelinePlayAria: '播放时间轴',
+    timelineScrubberAria: '时间轴进度滑块'
   },
   agents: {
     close: '关闭代理',
@@ -1442,9 +2383,9 @@ export const zh: Translations = {
     installTheme: {
       title: '安装主题…',
       pageTitle: '安装主题',
-      placeholder: '搜索 VS Code Marketplace...',
-      loading: '正在搜索 Marketplace...',
-      error: '无法连接到 Marketplace。',
+      placeholder: '搜索 VS Code 主题商店…',
+      loading: '正在搜索主题商店…',
+      error: '无法连接到主题商店。',
       empty: '没有匹配的主题。',
       install: '安装',
       installing: '安装中...',
@@ -1453,7 +2394,7 @@ export const zh: Translations = {
     },
     settingsFields: '设置字段',
     mcpServers: 'MCP 服务器',
-    archivedChats: '已归档对话',
+    archivedChats: '已归档会话',
     sections: { maintenance: '维护', sessions: '会话', system: '系统', usage: '用量' },
     sectionDescriptions: {
       maintenance: '诊断、备份、维护器与记忆数据',
@@ -1463,7 +2404,7 @@ export const zh: Translations = {
     },
     nav: {
       newChat: { title: '新建会话', detail: '开始一个新会话' },
-      settings: { title: '设置', detail: '配置 Hermes 桌面端' },
+      settings: { title: '设置', detail: '配置 Hermes 桌面版' },
       skills: { title: '技能与工具', detail: '启用技能、工具集与提供方' },
       messaging: { title: '消息平台', detail: '配置 Telegram、Slack、Discord 等' },
       artifacts: { title: '产物', detail: '浏览生成的输出' }
@@ -1516,15 +2457,23 @@ export const zh: Translations = {
     days: count => `${count} 天`,
     statSessions: '会话',
     statApiCalls: 'API 调用',
-    statTokens: '输入/输出词元',
+    statTokens: '总输入 / 输出词元',
+    statCached: '缓存命中',
+    cacheHitRate: percent => `命中率 ${percent}%`,
+    uncachedInputHint: count => `未缓存输入 ${count}`,
     statCost: '预估成本',
     actualCost: cost => `实际 ${cost}`,
     loadingUsage: '正在加载用量…',
+    refreshingUsage: '刷新中…',
     noUsage: period => `最近 ${period} 天暂无用量。`,
     retry: '重试',
     dailyTokens: '每日词元',
     input: '输入',
+    uncachedInput: '未缓存输入',
+    cachedTokens: '缓存词元',
     output: '输出',
+    totalTokensLabel: '总计',
+    cachedShare: percent => `${percent}% 缓存`,
     noDailyActivity: '暂无每日活动。',
     topModels: '常用模型',
     noModelUsage: '暂无模型用量。',
@@ -1577,6 +2526,18 @@ export const zh: Translations = {
       actionFailed: name => `${name} 启动失败`,
       running: '运行中…',
       viewLog: '操作日志'
+    },
+    logFiles: {
+      agent: '智能体',
+      errors: '错误',
+      gateway: '网关',
+      desktop: '桌面端'
+    },
+    logLevels: {
+      ALL: '全部',
+      INFO: '信息',
+      WARNING: '警告',
+      ERROR: '错误'
     }
   },
 
@@ -1647,48 +2608,76 @@ export const zh: Translations = {
     waitingSince: minutes => (minutes < 1 ? '刚刚' : `${minutes} 分钟前`),
     fieldCopy: {
       TELEGRAM_BOT_TOKEN: {
-        label: 'Bot 令牌',
+        label: '机器人令牌',
         help: '用 @BotFather 创建一个机器人，然后粘贴它给你的令牌。',
-        placeholder: '粘贴 Telegram bot 令牌'
+        placeholder: '粘贴 Telegram 机器人令牌'
       },
       TELEGRAM_ALLOWED_USERS: {
         label: '允许的 Telegram 用户 ID',
         help: '推荐。来自 @userinfobot 的逗号分隔数字 ID。不设置则任何人都能私信你的机器人。'
       },
+      TELEGRAM_ALLOW_ALL_USERS: {
+        label: '允许所有 Telegram 用户',
+        help: '仅用于开发。为 true 时，任何 Telegram 用户均可触发机器人。'
+      },
+      TELEGRAM_HOME_CHANNEL: { label: '主页频道 ID', help: '用于定时任务与通知投递的默认聊天 ID。' },
+      TELEGRAM_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'Telegram 主页频道的显示名称。' },
       TELEGRAM_PROXY: { label: '代理 URL', help: '仅在 Telegram 被屏蔽的网络中需要。' },
-      DISCORD_BOT_TOKEN: { label: 'Bot 令牌', help: '在 Discord 开发者门户创建应用，添加机器人，然后粘贴其令牌。' },
+      DISCORD_BOT_TOKEN: { label: '机器人令牌', help: '在 Discord 开发者门户创建应用，添加机器人，然后粘贴其令牌。' },
       DISCORD_ALLOWED_USERS: { label: '允许的 Discord 用户 ID', help: '推荐。逗号分隔的 Discord 用户 ID。' },
       DISCORD_REPLY_TO_MODE: { label: '回复方式', help: 'first、all 或 off。' },
       DISCORD_ALLOW_ALL_USERS: {
         label: '允许所有 Discord 用户',
-        help: '仅用于开发。为 true 时，任何人都可以私信 bot，不需要允许列表。'
+        help: '仅用于开发。为 true 时，任何人都可以私信机器人，不需要允许列表。'
       },
-      DISCORD_HOME_CHANNEL: { label: '主页频道 ID', help: 'bot 主动发送消息的频道（cron 输出、提醒等）。' },
+      DISCORD_HOME_CHANNEL: { label: '主页频道 ID', help: '机器人主动发送消息的频道（定时任务输出、提醒等）。' },
       DISCORD_HOME_CHANNEL_NAME: { label: '主页频道名称', help: '日志和状态输出中显示的主页频道名称。' },
+      BLUEBUBBLES_SERVER_URL: {
+        label: 'BlueBubbles 服务器 URL',
+        help: '运行在 Mac 上的 BlueBubbles 服务器地址。',
+        placeholder: 'http://127.0.0.1:1234'
+      },
+      BLUEBUBBLES_PASSWORD: { label: '服务器密码', help: 'BlueBubbles 服务器 API 密码。' },
+      BLUEBUBBLES_ALLOWED_USERS: { label: '允许的 iMessage 用户', help: '逗号分隔的手机号或 Apple ID。' },
       BLUEBUBBLES_ALLOW_ALL_USERS: { label: '允许所有 iMessage 用户', help: '为 true 时跳过 BlueBubbles 允许列表。' },
       MATTERMOST_ALLOW_ALL_USERS: { label: '允许所有 Mattermost 用户' },
       MATTERMOST_HOME_CHANNEL: { label: '主页频道' },
+      MATTERMOST_ALLOWED_CHANNELS: { label: '允许的频道 ID', help: '逗号分隔的频道白名单。设置后机器人仅在这些频道回复。' },
+      MATTERMOST_FREE_RESPONSE_CHANNELS: { label: '免 @ 提及频道 ID', help: '逗号分隔的频道 ID，在这些频道中无需 @ 提及即可回复。' },
+      MATTERMOST_REPLY_MODE: { label: '回复模式', help: 'thread（嵌套讨论串）或 off（普通消息）。默认 off。' },
+      MATTERMOST_REQUIRE_MENTION: { label: '频道内需要 @ 提及', help: '默认 true；设为 false 则在所有频道自由回复。' },
+      QQ_APP_ID: { label: 'QQ App ID', help: 'QQ 开放平台注册的应用 App ID。' },
+      QQ_CLIENT_SECRET: { label: 'QQ Client Secret', help: 'QQ 开放平台应用的 Client Secret。' },
+      QQ_ALLOWED_USERS: { label: '允许的 QQ 用户', help: '逗号分隔的允许交互的 QQ 用户 ID。' },
       QQ_ALLOW_ALL_USERS: { label: '允许所有 QQ 用户' },
-      QQBOT_HOME_CHANNEL: { label: 'QQ 主页频道', help: 'cron 投递的默认频道或群组。' },
+      QQBOT_HOME_CHANNEL: { label: 'QQ 主页频道', help: '定时任务投递的默认频道或群组。' },
       QQBOT_HOME_CHANNEL_NAME: { label: 'QQ 主页频道名称' },
       SLACK_BOT_TOKEN: {
-        label: 'Slack bot 令牌',
-        help: '安装 Slack 应用后，在 OAuth & Permissions 中找到 bot 令牌。',
-        placeholder: '粘贴 Slack bot 令牌'
+        label: 'Slack 机器人令牌',
+        help: '安装 Slack 应用后，在 OAuth & Permissions 中找到机器人令牌。',
+        placeholder: '粘贴 Slack 机器人令牌'
       },
       SLACK_APP_TOKEN: {
-        label: 'Slack app 令牌',
-        help: 'Socket Mode 需要 app 级令牌。',
-        placeholder: '粘贴 Slack app 令牌'
+        label: 'Slack 应用令牌',
+        help: 'Socket Mode 需要应用级令牌。',
+        placeholder: '粘贴 Slack 应用令牌'
       },
       SLACK_ALLOWED_USERS: { label: '允许的 Slack 用户 ID', help: '推荐。逗号分隔的 Slack 用户 ID。' },
+      SLACK_ALLOW_ALL_USERS: { label: '允许所有 Slack 用户', help: '仅用于开发。为 true 时允许任意 Slack 用户触发机器人。' },
+      SLACK_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认频道 ID（以 C 开头）。' },
+      SLACK_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'Slack 主页频道的显示名称。' },
+      SLACK_THREAD_REQUIRE_MENTION: { label: '讨论串内需要 @ 提及', help: '在 Slack 讨论串中要求显式 @ 提及才回复。' },
       MATTERMOST_URL: { label: '服务器 URL', placeholder: 'https://mattermost.example.com' },
-      MATTERMOST_TOKEN: { label: 'Bot 令牌' },
+      MATTERMOST_TOKEN: { label: '机器人令牌' },
       MATTERMOST_ALLOWED_USERS: { label: '允许的用户 ID', help: '推荐。逗号分隔的 Mattermost 用户 ID。' },
-      MATRIX_HOMESERVER: { label: 'Homeserver URL', placeholder: 'https://matrix.org' },
+      MATRIX_HOMESERVER: { label: '主服务器 URL', placeholder: 'https://matrix.org' },
       MATRIX_ACCESS_TOKEN: { label: '访问令牌' },
-      MATRIX_USER_ID: { label: 'Bot 用户 ID', placeholder: '@hermes:example.org' },
+      MATRIX_USER_ID: { label: '机器人用户 ID', placeholder: '@hermes:example.org' },
+      MATRIX_PASSWORD: { label: 'Matrix 密码', help: 'Matrix 账户密码（可替代访问令牌）。' },
       MATRIX_ALLOWED_USERS: { label: '允许的 Matrix 用户 ID', help: '推荐。@user:server 格式的逗号分隔用户 ID。' },
+      MATRIX_ALLOW_ALL_USERS: { label: '允许所有 Matrix 用户', help: '仅用于开发。为 true 时允许任意 Matrix 用户触发机器人。' },
+      MATRIX_HOME_CHANNEL: { label: '主页房间 ID', help: '定时任务与通知投递的默认房间 ID。' },
+      MATRIX_HOME_CHANNEL_NAME: { label: '主页房间名称', help: 'Matrix 主页房间的显示名称。' },
       SIGNAL_HTTP_URL: {
         label: 'Signal 桥接 URL',
         placeholder: 'http://127.0.0.1:8080',
@@ -1698,33 +2687,258 @@ export const zh: Translations = {
       SIGNAL_ALLOWED_USERS: { label: '允许的 Signal 用户', help: '推荐。逗号分隔的 Signal 标识符。' },
       WHATSAPP_ENABLED: { label: '启用 WhatsApp 桥接', help: '由下方开关自动设置。除非确知需要，否则请勿改动。' },
       WHATSAPP_MODE: { label: '桥接模式' },
-      WHATSAPP_ALLOWED_USERS: { label: '允许的 WhatsApp 用户', help: '推荐。逗号分隔的电话号码或 WhatsApp ID。' }
+      WHATSAPP_DM_POLICY: { label: '私聊授权策略', help: '控制 WhatsApp 私聊消息的授权方式。' },
+      WHATSAPP_ALLOWED_USERS: { label: '允许的 WhatsApp 用户', help: '推荐。逗号分隔的电话号码或 WhatsApp ID。' },
+      WHATSAPP_ALLOW_ALL_USERS: { label: '允许所有 WhatsApp 用户', help: '仅用于开发。为 true 时允许任意 WhatsApp 用户触发机器人。' },
+      WHATSAPP_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认聊天 ID。' },
+      WHATSAPP_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'WhatsApp 主页频道的显示名称。' },
+      HASS_URL: {
+        label: 'Home Assistant 地址',
+        help: 'Home Assistant 基础 URL（例如 https://homeassistant.local:8123）。',
+        placeholder: 'http://homeassistant.local:8123'
+      },
+      HASS_TOKEN: {
+        label: 'Home Assistant 访问令牌',
+        help: '在 Home Assistant 的“个人资料 -> 安全”中创建的长期访问令牌。'
+      },
+      EMAIL_ADDRESS: { label: '邮箱地址', help: '用于收发消息的电子邮箱地址。' },
+      EMAIL_PASSWORD: { label: '邮箱密码 / 应用专用密码', help: '邮箱账户密码或应用专用密码。' },
+      EMAIL_IMAP_HOST: { label: 'IMAP 服务器', help: '用于拉取入站邮件的 IMAP 主机（例如 imap.gmail.com）。', placeholder: 'imap.gmail.com' },
+      EMAIL_SMTP_HOST: { label: 'SMTP 服务器', help: '用于发送回复邮件的 SMTP 主机（例如 smtp.gmail.com）。', placeholder: 'smtp.gmail.com' },
+      EMAIL_SMTP_PORT: { label: 'SMTP 端口', help: 'SMTP 服务端口（默认 587）。', placeholder: '587' },
+      EMAIL_ALLOWED_USERS: { label: '允许的邮箱地址', help: '逗号分隔的允许与机器人交互的发件人邮箱。' },
+      EMAIL_HOME_ADDRESS: { label: '默认收件邮箱', help: '定时任务与通知投递的默认邮箱地址。' },
+      TWILIO_ACCOUNT_SID: { label: 'Twilio Account SID', help: '在 Twilio 控制台获取的 Account SID。' },
+      TWILIO_AUTH_TOKEN: { label: 'Twilio Auth Token', help: '在 Twilio 控制台获取的 Auth Token。' },
+      TWILIO_PHONE_NUMBER: { label: 'Twilio 电话号码', help: '支持发送短信的 Twilio 号码（E.164 格式）。' },
+      SMS_ALLOWED_USERS: { label: '允许的短信用户号码', help: '逗号分隔的允许与机器人通信的手机号。' },
+      SMS_HOME_CHANNEL: { label: '默认接收号码', help: '定时任务与通知投递的默认手机号。' },
+      DINGTALK_CLIENT_ID: { label: '钉钉 Client ID（App Key）', help: '钉钉开放平台应用的 Client ID / App Key。' },
+      DINGTALK_CLIENT_SECRET: { label: '钉钉 Client Secret', help: '钉钉开放平台应用的 Client Secret。' },
+      DINGTALK_WEBHOOK_URL: { label: '钉钉机器人 Webhook URL', help: '可选。用于跨平台或定时任务推送的群机器人 Webhook 地址。' },
+      DINGTALK_ALLOWED_USERS: { label: '允许的钉钉用户', help: '逗号分隔的员工或发送者 ID（填 * 允许全部）。' },
+      DINGTALK_HOME_CHANNEL: { label: '主页会话 ID', help: '定时任务与通知投递的默认会话 ID。' },
+      DINGTALK_HOME_CHANNEL_NAME: { label: '主页会话名称', help: '钉钉主页会话的显示名称。' },
+      FEISHU_APP_ID: { label: '飞书 App ID', help: '飞书 / Lark 开放平台应用的 App ID。' },
+      FEISHU_APP_SECRET: { label: '飞书 App Secret', help: '飞书 / Lark 开放平台应用的 App Secret。' },
+      FEISHU_ENCRYPT_KEY: { label: '事件加密密钥（Encrypt Key）', help: '飞书 / Lark 事件订阅的加密密钥。' },
+      FEISHU_VERIFICATION_TOKEN: { label: '校验令牌（Verification Token）', help: '飞书 / Lark 事件订阅的校验令牌。' },
+      FEISHU_DOMAIN: { label: '服务区域（feishu / lark）', help: '填 feishu（中国区）或 lark（国际版）。', placeholder: 'feishu' },
+      FEISHU_ALLOWED_USERS: { label: '允许的飞书用户 ID', help: '逗号分隔的允许交互的飞书用户 ID。' },
+      FEISHU_ALLOW_ALL_USERS: { label: '允许所有飞书用户', help: '仅用于开发。为 true 时允许任意飞书用户触发机器人。' },
+      FEISHU_HOME_CHANNEL: { label: '主页会话 ID', help: '定时任务与通知投递的默认聊天 ID。' },
+      FEISHU_HOME_CHANNEL_NAME: { label: '主页会话名称', help: '飞书主页会话的显示名称。' },
+      WECOM_BOT_ID: { label: '企业微信机器人 ID', help: '企业微信智能机器人 ID 或群机器人 Webhook 密钥。' },
+      WECOM_SECRET: { label: '企业微信机器人密钥', help: '企业微信智能机器人密钥。' },
+      WECOM_WEBSOCKET_URL: { label: '企业微信 WebSocket 地址', help: '企业微信智能机器人 WebSocket 连接地址。' },
+      WECOM_ALLOWED_USERS: { label: '允许的企业微信用户', help: '逗号分隔的企业微信用户 ID。' },
+      WECOM_HOME_CHANNEL: { label: '主页会话 ID', help: '定时任务与通知投递的默认聊天 ID。' },
+      WECOM_CALLBACK_CORP_ID: { label: '企业 ID（Corp ID）', help: '企业微信自建应用的企业 ID。' },
+      WECOM_CALLBACK_CORP_SECRET: { label: '应用密钥（Corp Secret）', help: '企业微信自建应用的密钥。' },
+      WECOM_CALLBACK_AGENT_ID: { label: '应用 Agent ID', help: '企业微信自建应用的 Agent ID。' },
+      WECOM_CALLBACK_TOKEN: { label: '回调校验令牌（Token）', help: '企业微信回调配置的签名校验令牌。' },
+      WECOM_CALLBACK_ENCODING_AES_KEY: { label: '回调加密密钥（EncodingAESKey）', help: '用于企业微信回调消息加解密的 AES 密钥。' },
+      WEIXIN_ACCOUNT_ID: { label: 'iLink 机器人账号 ID', help: '通过 `hermes gateway setup` 扫码登录获取的账号 ID。' },
+      WEIXIN_TOKEN: { label: 'iLink 机器人令牌', help: '通过 `hermes gateway setup` 扫码登录获取的令牌。' },
+      WEIXIN_BASE_URL: {
+        label: 'iLink API 基础地址',
+        help: '扫码登录保存的 iLink API 地址（默认 https://ilinkai.weixin.qq.com）。',
+        placeholder: 'https://ilinkai.weixin.qq.com'
+      },
+      API_SERVER_ENABLED: { label: '启用 API 服务器', help: '开启兼容 OpenAI 的 HTTP API 服务器。' },
+      API_SERVER_KEY: { label: 'API 鉴权密钥', help: '访问本地 API 服务器所需的 Bearer 密钥。' },
+      API_SERVER_HOST: { label: '监听主机地址', help: 'API 服务器绑定的主机地址（默认 127.0.0.1）。', placeholder: '127.0.0.1' },
+      API_SERVER_PORT: { label: '监听端口', help: 'API 服务器监听的端口号。' },
+      API_SERVER_MODEL_NAME: { label: '对外暴露的模型名称', help: '在 OpenAI 兼容接口中展示的模型标识名。' },
+      WEBHOOK_ENABLED: { label: '启用 Webhook 接收器', help: '开启 HTTP Webhook 事件接收服务。' },
+      WEBHOOK_PORT: { label: 'Webhook 监听端口', help: 'Webhook 接收器监听的端口号。' },
+      WEBHOOK_SECRET: { label: 'Webhook 签名密钥', help: '用于校验入站 Webhook 请求签名的密钥。' },
+      GOOGLE_CHAT_SERVICE_ACCOUNT_JSON: {
+        label: '服务账号 JSON 路径或内容',
+        help: 'Google 服务账号密钥文件路径或内联 JSON；留空则在 Cloud Run / GCE 上使用 ADC。'
+      },
+      GOOGLE_CHAT_HTTP_EVENTS_URL: { label: 'HTTP 事件回调地址', help: '用于接收 Google Chat 消息事件的鉴权 HTTP 端点。' },
+      GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE: { label: 'HTTP 事件令牌受众（Audience）', help: 'Google 签名 Bearer 令牌的预期 Audience，默认与回调 URL 相同。' },
+      GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL: { label: '事件服务账号邮箱', help: 'HTTP 事件 Bearer 令牌对应的预期服务账号邮箱。' },
+      GOOGLE_CHAT_PROJECT_ID: { label: 'GCP 项目 ID', help: '用于 Pub/Sub 拉取模式的 Google Cloud 项目 ID。' },
+      GOOGLE_CHAT_SUBSCRIPTION_NAME: { label: 'Pub/Sub 订阅名称', help: '可选。用于拉取入站事件的 Pub/Sub 订阅路径。' },
+      GOOGLE_CHAT_ALLOWED_USERS: { label: '允许的用户邮箱', help: '逗号分隔的允许与机器人交互的用户邮箱。' },
+      GOOGLE_CHAT_HOME_CHANNEL: { label: '默认空间 ID', help: '定时任务与通知投递的默认空间（例如 spaces/AAAA...）。' },
+      TEAMS_CLIENT_ID: { label: 'Teams / Azure AD 客户端 ID', help: 'Azure AD Bot Framework 应用的 Client ID。' },
+      TEAMS_CLIENT_SECRET: { label: 'Teams / Azure AD 客户端密钥', help: 'Azure AD 应用的 Client Secret。' },
+      TEAMS_TENANT_ID: { label: 'Azure AD 租户 ID', help: '托管机器人应用的 Azure AD Tenant ID。' },
+      TEAMS_HOST: { label: 'Webhook 监听主机', help: 'Webhook 绑定主机（留空默认监听全部 IPv4/IPv6 接口）。' },
+      TEAMS_PORT: { label: 'Webhook 监听端口', help: 'Webhook 监听端口（Bot Framework 默认 3978）。', placeholder: '3978' },
+      TEAMS_ALLOWED_USERS: { label: '允许的 Teams 用户', help: '逗号分隔的 Teams 用户 ID 或 UPN。' },
+      TEAMS_ALLOW_ALL_USERS: { label: '允许所有 Teams 用户', help: '仅用于开发。为 true 时允许任意 Teams 用户触发机器人。' },
+      TEAMS_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认聊天或频道 ID。' },
+      TEAMS_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'Teams 主页频道的显示名称。' },
+      IRC_SERVER: { label: 'IRC 服务器', help: 'IRC 服务器主机名（例如 irc.libera.chat）。', placeholder: 'irc.libera.chat' },
+      IRC_CHANNEL: { label: 'IRC 频道', help: '要加入的频道名称（例如 #hermes，多个用逗号分隔）。', placeholder: '#hermes' },
+      IRC_NICKNAME: { label: '机器人昵称', help: '在 IRC 上的机器人昵称（默认 hermes-bot）。', placeholder: 'hermes-bot' },
+      IRC_PORT: { label: 'IRC 端口', help: '服务器端口（TLS 默认 6697，非 TLS 默认 6667）。', placeholder: '6697' },
+      IRC_USE_TLS: { label: '启用 TLS 加密', help: '设为 true 启用 TLS 连接（6697 端口默认开启）。' },
+      IRC_SERVER_PASSWORD: { label: '服务器密码（可选）', help: '用于 IRC PASS 命令的服务器密码。' },
+      IRC_NICKSERV_PASSWORD: { label: 'NickServ 密码（可选）', help: '连接时自动向 NickServ 验证身份的密码。' },
+      IRC_ALLOWED_USERS: { label: '允许的 IRC 昵称', help: '逗号分隔的允许与机器人对话的昵称。' },
+      IRC_ALLOW_ALL_USERS: { label: '允许频道内所有用户', help: '仅用于开发。为 true 时允许频道中任何人对话。' },
+      IRC_HOME_CHANNEL: { label: '主页频道', help: '定时任务与通知投递的目标频道（默认取 IRC_CHANNEL）。' },
+      LINE_CHANNEL_ACCESS_TOKEN: { label: 'LINE 频道访问令牌', help: '在 LINE Developers Console 获取的长期频道访问令牌。' },
+      LINE_CHANNEL_SECRET: { label: 'LINE 频道密钥', help: '用于验证 Webhook HMAC-SHA256 签名的频道密钥。' },
+      LINE_HOST: { label: 'Webhook 监听主机', help: 'Webhook 绑定主机地址。' },
+      LINE_PORT: { label: 'Webhook 监听端口', help: 'Webhook 监听端口（默认 8646）。', placeholder: '8646' },
+      LINE_PUBLIC_URL: { label: '公网 HTTPS 基础地址', help: '用于向 LINE 提供图片、音频、视频附件访问的公网 HTTPS URL。' },
+      LINE_ALLOWED_USERS: { label: '允许的 LINE 用户 ID', help: '逗号分隔的允许私聊的用户 ID（以 U 开头）。' },
+      LINE_ALLOWED_GROUPS: { label: '允许的 LINE 群组 ID', help: '逗号分隔的群组 ID（以 C 开头）。' },
+      LINE_ALLOWED_ROOMS: { label: '允许的 LINE 聊天室 ID', help: '逗号分隔的聊天室 ID（以 R 开头）。' },
+      LINE_ALLOW_ALL_USERS: { label: '允许所有 LINE 用户', help: '仅用于开发。为 true 时关闭允许列表限制。' },
+      LINE_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认用户、群组或聊天室 ID。' },
+      LINE_SLOW_RESPONSE_THRESHOLD: { label: '慢响应阈值（秒）', help: '触发延后拉取按钮的等待秒数（默认 45；设为 0 始终走 Push API）。' },
+      NTFY_SERVER_URL: { label: 'ntfy 服务器地址', help: 'ntfy 服务器 URL（默认 https://ntfy.sh）。', placeholder: 'https://ntfy.sh' },
+      NTFY_TOPIC: { label: '订阅主题', help: '要订阅的 ntfy 主题名（例如 hermes-in）。' },
+      NTFY_PUBLISH_TOPIC: { label: '发布主题（可选）', help: '发送回复的目标主题（默认与订阅主题相同）。' },
+      NTFY_TOKEN: { label: '认证令牌（可选）', help: 'Bearer 令牌或 Basic 认证的 user:pass。' },
+      NTFY_ALLOWED_USERS: { label: '允许的主题名称', help: '逗号分隔的主题白名单。' },
+      NTFY_ALLOW_ALL_USERS: { label: '允许所有主题', help: '仅用于开发。为 true 时禁用白名单。' },
+      NTFY_HOME_CHANNEL: { label: '主页主题', help: '定时任务与通知投递的默认主题。' },
+      NTFY_HOME_CHANNEL_NAME: { label: '主页主题名称', help: '主页主题的可读显示名称。' },
+      NTFY_MARKDOWN: { label: '启用 Markdown 格式', help: '发送回复时附带 X-Markdown: true 请求头。' },
+      PHOTON_PROJECT_ID: { label: 'Photon Spectrum 项目 ID', help: '通过 `hermes photon setup` 获取的项目 ID。' },
+      PHOTON_PROJECT_SECRET: { label: 'Photon 项目密钥', help: '与 Spectrum 项目 ID 配对的密钥。' },
+      PHOTON_ALLOWED_USERS: { label: '允许的手机号', help: '逗号分隔的 E.164 格式手机号。' },
+      PHOTON_ALLOW_ALL_USERS: { label: '允许所有发送者', help: '仅用于开发。为 true 时关闭允许列表。' },
+      PHOTON_HOME_CHANNEL: { label: '默认 Photon 目标', help: '定时任务投递目标：Spectrum 空间 ID、私聊 GUID 或 E.164 手机号。' },
+      PHOTON_HOME_CHANNEL_NAME: { label: '主页频道名称', help: '主页频道的可读显示名称。' },
+      RAFT_PROFILE: { label: 'Raft 智能体配置档', help: 'Raft 智能体配置档标识，设置后将自动启用适配器。' },
+      SIMPLEX_WS_URL: { label: 'SimpleX WebSocket 地址', help: '本地 simplex-chat 守护进程的 WebSocket URL（例如 ws://127.0.0.1:5225）。', placeholder: 'ws://127.0.0.1:5225' },
+      SIMPLEX_ALLOWED_USERS: { label: '允许的联系人 ID', help: '逗号分隔的 SimpleX 联系人 ID。' },
+      SIMPLEX_ALLOW_ALL_USERS: { label: '允许所有联系人', help: '仅用于开发。为 true 时禁用允许列表。' },
+      SIMPLEX_AUTO_ACCEPT: { label: '自动接受好友请求', help: '自动接受入站联系人请求（默认 true）。' },
+      SIMPLEX_GROUP_ALLOWED: { label: '允许的群组 ID', help: '逗号分隔的 SimpleX 群组 ID（填 * 允许全部；留空默认忽略群消息）。' },
+      SIMPLEX_HOME_CHANNEL: { label: '主页联系人 / 群组 ID', help: '定时任务与通知投递的默认目标 ID。' },
+      SIMPLEX_HOME_CHANNEL_NAME: { label: '主页频道名称', help: '主页频道的可读显示名称。' },
+      A2A_PEER_TOKENS: { label: 'A2A 对端令牌列表', help: '按对端分配的 Bearer 令牌（例如 alice:tok1,bob:tok2）。' },
+      A2A_BEARER_TOKEN: { label: 'A2A 共享 Bearer 令牌', help: '入站 A2A 调用的共享令牌；未设置时仅绑定本地 127.0.0.1。' },
+      A2A_HOST: { label: 'A2A 监听主机', help: '默认 127.0.0.1；仅在配置了令牌并明确开启时放宽至 0.0.0.0。' },
+      A2A_PORT: { label: 'A2A 监听端口', help: '入站 A2A 服务端口（默认 9900）。', placeholder: '9900' },
+      A2A_AGENT_NAME: { label: 'A2A 智能体名称', help: '发布在 Agent Card 上的对外名称。' },
+      A2A_ALLOW_ALL_USERS: { label: '允许所有已认证 A2A 对端', help: '仅用于开发。允许任意已认证对端访问。' },
+      A2A_HOME_CHANNEL: { label: 'A2A 默认投递目标', help: '定时任务与通知投递的任务或上下文 ID。' },
+      BUZZ_RELAY_URL: { label: 'Buzz 中继地址', help: 'Buzz 社区中继基础 URL。' },
+      BUZZ_PRIVATE_KEY: { label: 'Nostr 私钥（nsec 或 hex）', help: '智能体在 Buzz 上的 Nostr 身份私钥。' },
+      BUZZ_ALLOWED_USERS: { label: '允许的 Buzz 用户', help: '逗号分隔的 npub 或十六进制公钥。' },
+      BUZZ_ALLOW_ALL_USERS: { label: '允许所有社区成员', help: '为 true 时允许社区内任意成员对话。' },
+      BUZZ_HOME_CHANNEL: { label: '主页频道 UUID', help: '定时任务与通知投递的频道 UUID。' }
     },
     platformIntro: {
       telegram:
         '在 Telegram 中，与 @BotFather 对话，运行 /newbot，复制它给你的令牌。然后从 @userinfobot 获取你的数字用户 ID。',
       discord:
-        '打开 Discord 开发者门户，创建应用，添加 Bot，然后复制其令牌。用正确的权限范围把机器人邀请到你的服务器。',
-      slack: '创建 Slack 应用，启用 Socket Mode，安装到你的工作区，然后复制 bot 令牌和 app 级令牌。',
+        '打开 Discord 开发者门户，创建应用，添加机器人，然后复制其令牌。用正确的权限范围把机器人邀请到你的服务器。',
+      slack: '创建 Slack 应用，启用 Socket Mode，安装到你的工作区，然后复制机器人令牌和应用级令牌。',
       mattermost: '在你的 Mattermost 服务器上，创建机器人账户或个人访问令牌，然后在此粘贴服务器 URL 和令牌。',
-      matrix: '用机器人账户登录你的 homeserver，然后复制访问令牌、用户 ID 和 homeserver URL。',
+      matrix: '用机器人账户登录你的主服务器，然后复制访问令牌、用户 ID 和主服务器 URL。',
       signal: '在可访问的位置运行 signal-cli REST 桥接，然后把 Hermes 指向该 URL 和已注册的电话号码。',
       whatsapp: '启动 Hermes 自带的 WhatsApp 桥接，首次运行时扫描二维码，然后启用该平台。',
       bluebubbles:
         '在装有 iMessage 的 Mac 上运行 BlueBubbles Server，暴露其 API，然后用服务器密码把 Hermes 指向该 URL。',
       homeassistant: '在 Home Assistant 中打开你的个人资料并创建长期访问令牌。把它连同你的 HA URL 一起粘贴到这里。',
-      email: '使用专用邮箱。对于 Gmail/Workspace,创建应用专用密码并使用 imap.gmail.com / smtp.gmail.com。',
+      email: '使用专用邮箱。对于 Gmail/Workspace，创建应用专用密码并使用 imap.gmail.com / smtp.gmail.com。',
       sms: '从 Twilio 控制台获取你的 Account SID 和 Auth Token，以及一个可发送短信的电话号码。',
-      dingtalk: '在开发者控制台创建钉钉应用，然后在此复制 Client ID(App key) 和 Client Secret。',
-      feishu: '创建飞书 / Lark 应用，配置机器人能力，复制 App ID、App secret 和事件加密密钥。',
-      wecom: '在企业微信中添加群机器人，复制其 webhook key 作为 WECOM_BOT_ID。仅可发送——双向请用企业微信 (应用) 选项。',
-      wecom_callback: '设置一个企业微信自建应用，暴露其回调 URL，并提供 corp ID、secret、agent ID 和 AES key。',
+      dingtalk: '在开发者控制台创建钉钉应用，然后在此复制 Client ID（App Key）和 Client Secret。',
+      feishu: '创建飞书 / Lark 应用，配置机器人能力，复制 App ID、App Secret 和事件加密密钥。',
+      wecom: '在企业微信中添加群机器人，复制其 Webhook 密钥作为 WECOM_BOT_ID。仅可发送——双向请用企业微信（应用）选项。',
+      wecom_callback: '设置一个企业微信自建应用，暴露其回调 URL，并提供企业 ID、应用密钥、Agent ID 和加密 AES 密钥。',
       weixin:
         '运行 `hermes gateway setup`，选择 Weixin，然后使用个人微信账号扫描并确认二维码。Hermes 会通过腾讯 iLink Bot API 连接并保存凭据。',
       qqbot: '在 QQ 开放平台 (q.qq.com) 注册一个应用，复制 App ID 和 Client Secret。',
       api_server:
         '把 Hermes 暴露为兼容 OpenAI 的 API。设置一个鉴权密钥，然后把 Open WebUI / LobeChat 等指向 host:port。',
-      webhook: '运行一个 HTTP 服务器，供其他工具 (GitHub、GitLab、自定义应用)POST。用 secret 验证签名。'
+      webhook: '运行一个 HTTP 服务器，供其他工具（GitHub、GitLab、自定义应用）发送 POST 请求。使用签名密钥验证请求签名。',
+      google_chat: '配置 Google 服务账号密钥与 HTTP 回调或 Cloud Pub/Sub 订阅，将 Google Chat 空间消息接入 Hermes。',
+      teams: '在 Azure Portal 注册 Bot Framework 应用，填写客户端 ID、密钥与租户 ID，并配置回调端口。',
+      irc: '填写 IRC 服务器、频道与机器人昵称，Hermes 将直接通过标准异步协议接入频道或私信。',
+      line: '在 LINE Developers Console 创建 Messaging API 频道，填写长期访问令牌与频道密钥并配置 Webhook。',
+      ntfy: '填写 ntfy 服务器地址与订阅主题（可使用官方 ntfy.sh 或自建实例），即可通过推送主题收发消息。',
+      photon: '运行 `hermes photon setup` 获取 Spectrum 项目 ID 与密钥，即可通过 Photon 托管桥接使用 iMessage。',
+      raft: '填写你在 Raft 工作区中的外部智能体配置档标识，保存后启用适配器。',
+      simplex: '在本地启动 simplex-chat WebSocket 守护进程，并将 WebSocket 地址填入下方。',
+      yuanbao: '按照腾讯元宝接入说明完成授权配置后，启用该平台即可在元宝中与 Hermes 对话。',
+      msgraph_webhook: '配置 Microsoft Graph 变更通知回调，接收 Teams 会议、Outlook 邮件等实时事件。',
+      whatsapp_cloud: '接入 Meta 官方托管的 WhatsApp Cloud API，无需本地桥接进程。',
+      relay: '配置 Hermes Relay 通用中继连接器（实验性功能）。',
+      a2a: '配置 A2A 协议对端令牌或本地监听端口，使 Hermes 作为标准 A2A 智能体与其他智能体互通。',
+      buzz: '填写 Buzz 社区中继地址与 Nostr 私钥，通过 buzz CLI 桥接社区频道与私信。'
+    },
+    platformDescriptions: {
+      telegram: '通过 Telegram 私聊、群组和话题与 Hermes 对话。',
+      discord: '将 Hermes 连接到 Discord 私信、频道与讨论串。',
+      slack: '通过 Socket Mode 在 Slack 中使用 Hermes，并配置允许响应的成员 ID。',
+      mattermost: '将 Hermes 连接到 Mattermost 频道和私信。',
+      matrix: '在 Matrix 房间和私信中使用 Hermes。',
+      signal: '通过 signal-cli REST 桥接接入 Signal。',
+      whatsapp: '通过内置 WhatsApp 桥接扫码登录并使用 Hermes。',
+      bluebubbles: '通过 BlueBubbles 服务器在 iMessage 中使用 Hermes。',
+      homeassistant: '通过 Home Assistant 从 Hermes 控制智能家居。',
+      email: '通过 IMAP / SMTP 邮箱收发邮件与 Hermes 对话。',
+      sms: '通过 Twilio 发送和接收短信。',
+      dingtalk: '将 Hermes 连接到钉钉群聊与私聊。',
+      feishu: '在飞书 / Lark 中使用 Hermes。',
+      google_chat: '通过 HTTP 回调或 Cloud Pub/Sub 将 Hermes 连接到 Google Chat。',
+      wecom: '通过 Webhook 接入仅发送的企业微信群机器人。',
+      wecom_callback: '通过自建回调应用实现企业微信双向对话。',
+      weixin: '通过腾讯 iLink Bot API 绑定个人微信账号。',
+      qqbot: '将 Hermes 连接到 QQ 开放平台机器人。',
+      teams: '通过 Bot Framework 将 Hermes 连接到 Microsoft Teams。',
+      irc: '在 IRC 频道或私信与 Hermes 之间转发消息。',
+      line: '通过 LINE Messaging API Webhook 在 LINE 中使用 Hermes。',
+      ntfy: '通过 ntfy 推送主题（ntfy.sh 或自托管）与 Hermes 对话。',
+      photon: '通过 Photon 托管的 Spectrum 平台接入 iMessage。',
+      raft: '作为外部智能体加入 Raft 工作区。',
+      simplex: '通过本地 simplex-chat 守护进程在 SimpleX Chat 中与 Hermes 对话。',
+      yuanbao: '将 Hermes 连接到腾讯元宝。',
+      api_server: '将 Hermes 暴露为兼容 OpenAI 的 HTTP API，供 Open WebUI 等工具调用。',
+      webhook: '接收来自 GitHub、GitLab 及其他 Webhook 来源的 HTTP 事件。',
+      msgraph_webhook: '接收 Microsoft Graph 变更通知（Teams 会议、Outlook 等）。',
+      whatsapp_cloud: '通过 Meta 官方托管的 WhatsApp Cloud API 使用 Hermes（无需本地桥接）。',
+      relay: '由 Hermes Relay 连接器驱动的通用中继适配器。',
+      a2a: '支持开放标准的 A2A（Agent-to-Agent）双向智能体互联协议。',
+      buzz: '连接到基于 Nostr 的 Buzz 社区中继进行人机协作。'
+    },
+    platformNames: {
+      telegram: 'Telegram',
+      discord: 'Discord',
+      slack: 'Slack',
+      mattermost: 'Mattermost',
+      matrix: 'Matrix',
+      signal: 'Signal',
+      whatsapp: 'WhatsApp',
+      bluebubbles: 'BlueBubbles（iMessage）',
+      homeassistant: 'Home Assistant',
+      email: '电子邮箱',
+      sms: '短信（Twilio）',
+      dingtalk: '钉钉',
+      feishu: '飞书 / Lark',
+      google_chat: 'Google Chat',
+      wecom: '企业微信（群机器人）',
+      wecom_callback: '企业微信（自建应用）',
+      weixin: '微信（个人号）',
+      qqbot: 'QQ 机器人',
+      teams: 'Microsoft Teams',
+      irc: 'IRC',
+      line: 'LINE',
+      ntfy: 'ntfy',
+      photon: 'Photon（iMessage）',
+      raft: 'Raft',
+      simplex: 'SimpleX Chat',
+      yuanbao: '腾讯元宝',
+      api_server: 'API 服务器',
+      webhook: 'Webhook 接收器',
+      msgraph_webhook: 'Microsoft Graph Webhook',
+      whatsapp_cloud: 'WhatsApp Cloud API',
+      relay: '中继适配器（实验性）',
+      a2a: 'A2A 协议',
+      buzz: 'Buzz'
     }
   },
 
@@ -1823,7 +3037,7 @@ export const zh: Translations = {
     refreshing: '正在刷新配置档案',
     default: '默认',
     skills: count => `${count} 个技能`,
-    env: 'env',
+    env: '环境变量',
     defaultBadge: '默认',
     rename: '重命名',
     renameMenu: '重命名…',
@@ -1886,7 +3100,7 @@ export const zh: Translations = {
     loading: '正在加载定时任务…',
     states: {
       enabled: '已启用',
-      scheduled: '已排程',
+      scheduled: '已计划',
       running: '运行中',
       paused: '已暂停',
       disabled: '已禁用',
@@ -1936,9 +3150,9 @@ export const zh: Translations = {
     topOfHour: '每个整点',
     everyHourAt: minute => `每小时的 :${minute}`,
     newCron: '新建定时任务',
-    emptyDescNew: '按 cron 表达式排程一个提示词。Hermes 会运行它，并把结果发送到你选择的目的地。',
+    emptyDescNew: '按 cron 表达式计划一个提示词。Hermes 会按时运行它，并把结果发送到你选择的目的地。',
     emptyDescSearch: '尝试更宽泛的搜索词。',
-    emptyTitleNew: '暂无排程任务',
+    emptyTitleNew: '暂无定时任务',
     emptyTitleSearch: '无匹配项',
     last: '上次：',
     next: '下次：',
@@ -1972,8 +3186,8 @@ export const zh: Translations = {
     failedSave: '保存定时任务失败',
     editTitle: '编辑定时任务',
     createTitle: '新建定时任务',
-    editDesc: '更新排程、提示词或投递目标。更改将在下次运行时生效。',
-    createDesc: '排程一个提示词以自动运行。使用 cron 语法或类似"每 15 分钟"的自然语言。',
+    editDesc: '更新执行计划、提示词或投递目标。更改将在下次运行时生效。',
+    createDesc: '计划一个提示词以自动运行。使用 cron 语法或类似“每 15 分钟”的自然语言。',
     nameLabel: '名称',
     namePlaceholder: '晨间简报',
     promptLabel: '提示词',
@@ -1983,13 +3197,13 @@ export const zh: Translations = {
     deliverNeedsHomeChannel: '请先设置主频道',
     modelLabel: '模型',
     modelDefault: '默认（全局模型）',
-    customScheduleLabel: '自定义排程',
+    customScheduleLabel: '自定义计划',
     customPlaceholder: '0 9 * * * 或 weekdays at 9am',
-    customHint: 'Cron 表达式，或类似"每小时""工作日上午 9 点"的短语。',
+    customHint: 'Cron 表达式，或类似“每小时”“工作日上午 9 点”的短语。',
     optional: '可选',
     promptRequired: '提示词为必填项。',
-    promptScheduleRequired: '提示词和排程为必填项。',
-    scheduleRequired: '排程为必填项。',
+    promptScheduleRequired: '提示词和执行计划为必填项。',
+    scheduleRequired: '执行计划为必填项。',
     scriptOnlyEditHint: '仅脚本任务（无 AI 提示词）。任务 ID：',
     saveChanges: '保存更改',
     createAction: '创建定时任务',
@@ -2002,7 +3216,7 @@ export const zh: Translations = {
       startFrom: '从此开始',
       custom: '自定义',
       subtitle: '现成的自动化',
-      dialogDesc: '填写详细信息并进行排程。',
+      dialogDesc: '填写详细信息并安排执行计划。',
       scheduleIt: '安排任务',
       scheduling: '安排中...',
       scheduled: '蓝图已安排',
@@ -2031,8 +3245,8 @@ export const zh: Translations = {
     itemsFile: '个文件',
     itemsGeneric: '项',
     zero: '0',
-    rangeOf: (start, end, total) => `${start}-${end},共 ${total}`,
-    goToPage: (itemLabel, page) => `前往${itemLabel}第 ${page} 页`,
+    rangeOf: (start, end, total) => `${start}–${end} · 共 ${total}`,
+    goToPage: (itemLabel, page) => `前往第 ${page} 页（${itemLabel}）`,
     colTitleLink: '链接标题',
     colTitleFile: '名称',
     colTitleDefault: '标题 / 名称',
@@ -2078,7 +3292,7 @@ export const zh: Translations = {
     searchAria: '搜索会话',
     searchPlaceholder: '搜索会话…',
     clearSearch: '清除搜索',
-    noMatch: query => `没有会话匹配"${query}"。`,
+    noMatch: query => `没有会话匹配“${query}”。`,
     results: '结果',
     pinned: '已置顶',
     sessions: '会话',
@@ -2219,7 +3433,7 @@ export const zh: Translations = {
     placeholderReconnecting: '正在重新连接 Hermes…',
     placeholderFollowUp: '发送后续消息',
     newSessionPlaceholders: [
-      '我们要构建什么？',
+      '今天想做点什么？',
       '给 Hermes 一个任务',
       '你在想什么？',
       '描述你需要什么',
@@ -2258,9 +3472,15 @@ export const zh: Translations = {
     voiceDictation: '语音听写',
     speakReplies: '朗读回复',
     stopSpeakingReplies: '停止朗读回复',
-    wakeWordListening: phrase => `唤醒词:"${phrase}" — 正在监听`,
-    wakeWordOff: phrase => `唤醒词:"${phrase}" — 已关闭`,
-    wakeWordPausedVoice: phrase => `唤醒词:"${phrase}" — 语音对话期间暂停`,
+    wakeWordListening: phrase => `唤醒词：“${phrase}” — 正在监听`,
+    wakeWordOff: phrase => `唤醒词：“${phrase}” — 已关闭`,
+    wakeWordPausedVoice: phrase => `唤醒词：“${phrase}” — 语音对话期间暂停`,
+    wakeWordReasonDisabled: '点击启用',
+    wakeWordReasonDisabledForSurface: '仅限其他端使用（配置项 wake_word.surface）',
+    wakeWordReasonOwned: '已被其他端占用',
+    wakeWordReasonUnavailable: '当前不可用',
+    wakeWordArming: '正在启动 — 首次使用可能需要约一分钟以安装检测引擎',
+    wakeWordClientMicFailed: '无法打开客户端麦克风以启用唤醒词',
     lookupLoading: '查找中…',
     lookupNoMatches: '没有匹配项。',
     lookupTry: '试试',
@@ -2352,7 +3572,10 @@ export const zh: Translations = {
       '/codex-runtime': '切换 OpenAI/Codex 模型的 codex app-server 运行时',
       '/battery': '切换状态栏中的彩色电量指示器',
       '/timestamps': '切换消息与 /history 中的 [HH:MM] 时间戳',
-      '/focus': '切换专注视图（仅显示你的提示与最终回复）'
+      '/focus': '切换专注视图（仅显示你的提示与最终回复）',
+      '/model': '切换当前会话的模型',
+      '/reload-mcp': '重新加载 MCP 服务器',
+      '/reload-skills': '重新加载技能列表'
     },
     slashBrowseAllSessions: '浏览全部会话…',
     slashSkinList: '显示可用桌面主题',
@@ -2367,12 +3590,14 @@ export const zh: Translations = {
       Terminal: '终端',
       Sessions: '会话',
       Git: 'Git',
+      Changes: '变更',
       Diff: '差异',
       Staged: '已暂存',
       Commands: '命令',
       Skills: '技能',
       Themes: '主题',
-      Emoji: '表情'
+      Emoji: '表情',
+      Other: '其他'
     },
     attachUrlTitle: '附加 URL',
     attachUrlDesc: 'Hermes 将抓取该页面并作为本回合的上下文。',
@@ -2481,7 +3706,7 @@ export const zh: Translations = {
       scopeLastTurn: '上一轮',
       commit: '提交',
       commitAndPush: '提交并推送',
-      commitPlaceholder: '信息（⌘↵ 提交）',
+      commitPlaceholder: '输入提交信息（Ctrl/⌘+Enter 提交）',
       generateCommitMessage: '生成提交信息',
       stopGenerating: '停止生成',
       createPr: '创建 PR',
@@ -2571,16 +3796,16 @@ export const zh: Translations = {
     viewDocs: '查看安装文档',
     installTo: '将安装到',
     retryAfterRun: '我已运行 -- 重试',
-    setupChoiceTitle: '设置 Hermes Desktop',
+    setupChoiceTitle: '设置 Hermes 桌面版',
     setupChoiceDesc: '将此应用连接到你已运行的 Hermes 网关，或在这台电脑上本地安装 Hermes。',
     connectExistingTitle: '连接到现有 Hermes',
     connectExistingShort: '连接现有环境',
     connectExistingDesc: '使用会话令牌或浏览器登录连接远程后端。不会启动本地安装。',
     installLocalTitle: '本地安装 Hermes',
     installLocalDesc: '下载 Hermes，创建 Python 环境，并在这台电脑上运行后端。',
-    localStartUnavailable: '无法启动本地安装。请重启 Hermes Desktop 后重试。',
+    localStartUnavailable: '无法启动本地安装。请重启 Hermes 桌面版后重试。',
     remoteSetupTitle: '连接到现有 Hermes',
-    remoteSetupDesc: '输入网关 URL。Hermes Desktop 会检测需要令牌还是浏览器登录。',
+    remoteSetupDesc: '输入网关 URL。Hermes 桌面版会检测需要令牌还是浏览器登录。',
     remoteUrlTitle: '网关 URL',
     remoteUrlDesc: '使用 Hermes 网关的基础 URL；远程地址请包含 https://。',
     remoteUrlPlaceholder: 'https://gateway.example.com/hermes',
@@ -2608,11 +3833,11 @@ export const zh: Translations = {
     settingUpTitle: '正在设置 Hermes Agent',
     finishingTitle: '正在收尾',
     failedDesc:
-      '某个安装步骤失败。在 Windows 上，如果另一个 Hermes CLI 或桌面实例正在运行，可能会出现这种情况。请停止正在运行的 Hermes 实例后重试。可查看下面的详情或 desktop 日志中的完整记录。',
+      '某个安装步骤失败。在 Windows 上，如果另一个 Hermes CLI 或桌面实例正在运行，可能会出现这种情况。请停止正在运行的 Hermes 实例后重试。可查看下面的详情或桌面端日志中的完整记录。',
     activeDesc: '这是一次性设置。Hermes 安装器正在下载依赖并配置你的机器。之后启动会跳过此步骤。',
     progress: (completed, total) => `${completed}/${total} 个步骤已完成`,
     currentStage: stage => ` -- 当前：${stage}`,
-    fetchingManifest: '正在获取安装器 manifest...',
+    fetchingManifest: '正在获取安装器清单…',
     error: '错误',
     hideOutput: '隐藏安装器输出',
     showOutput: '显示安装器输出',
@@ -2689,7 +3914,7 @@ export const zh: Translations = {
     freeTier: '免费层',
     pro: 'Pro',
     free: '免费',
-    price: (input, output) => `${input} 输入 / ${output} 输出每 Mtok`,
+    price: (input, output) => `${input} 输入 / ${output} 输出（每百万词元）`,
     change: '更改',
     startChatting: '开始',
     docs: provider => `${provider} 文档`
@@ -2777,12 +4002,12 @@ export const zh: Translations = {
       update: '更新',
       updateInProgress: '正在更新',
       commitsBehind: (count, branch) => `落后 ${branch} ${count} 个提交`,
-      desktopVersion: version => `Hermes Desktop v${version}`,
+      desktopVersion: version => `Hermes 桌面版 v${version}`,
       backendVersion: version => `后端 v${version}`,
       clientLabel: version => `客户端 v${version}`,
       connectionSsh: host => `SSH: ${host}`,
-      connectionRemote: host => `远程: ${host}`,
-      connectionCloud: host => `云端: ${host}`,
+      connectionRemote: host => `远程：${host}`,
+      connectionCloud: host => `云端：${host}`,
       connectionCloudTooltip: host => `Hermes Cloud · ${host}`,
       connectionSshTooltip: host => `SSH · ${host}`,
       connectionRemoteTooltip: host => `远程 · ${host}`,
@@ -2818,8 +4043,8 @@ export const zh: Translations = {
       subagents: count => `${count} 个子代理`,
       failed: count => `${count} 个失败`,
       running: count => `${count} 个运行中`,
-      cron: '排程',
-      openCron: '打开排程任务',
+      cron: '定时任务',
+      openCron: '打开定时任务',
       webhooks: 'Webhook',
       openWebhooks: '打开 Webhook',
       starmap: '记忆图谱',
@@ -2843,8 +4068,11 @@ export const zh: Translations = {
         loading: '正在加载明细…',
         pendingTurn: '待本轮请求',
         percentFull: percent => `已用 ${percent}%`,
+        sessionCacheHit: '会话累计命中',
+        sessionTokenBreakdown: (uncached, output) => `未缓存 ${uncached} · 输出 ${output}`,
+        sessionTokens: '会话累计 Token',
         title: '上下文用量',
-        tokenSummary: (used, max) => `${used} / ${max} Tokens`,
+        tokenSummary: (used, max) => `${used} / ${max} Token`,
         vertexRegion: 'Vertex 区域'
       },
       session: '会话',
@@ -2907,7 +4135,7 @@ export const zh: Translations = {
     openPreview: '打开预览',
     openInBrowser: '在浏览器中打开',
     linkHint: '⌘/Ctrl+点击在预览面板打开',
-    sourceLineTitle: '点击选择 · shift 点击扩展 · 拖到输入框',
+    sourceLineTitle: '点击选择 · Shift 点击扩展 · 拖到输入框',
     source: '源码',
     renderedPreview: '预览',
     diff: '差异',
@@ -3041,7 +4269,7 @@ export const zh: Translations = {
       today: time => `今天，${time}`,
       yesterday: time => `昨天，${time}`,
       copy: '复制',
-      refresh: '刷新',
+      refresh: '重新生成',
       moreActions: '更多操作',
       branchNewChat: '在新对话中分支',
       react: '回应',
@@ -3092,7 +4320,7 @@ export const zh: Translations = {
       skip: '跳过',
       skipped: '已跳过',
       continueLabel: '继续',
-      lateAnswer: (question, choice) => `关于"${question}" — 我的回答: ${choice}`,
+      lateAnswer: (question, choice) => `关于“${question}” — 我的回答：${choice}`,
       lateAnswerTip: '将此回答起草为后续消息',
       lateAnswerHint: '此问题已不再等待回答。选择一个选项会将其起草为后续消息。'
     },
@@ -3177,7 +4405,7 @@ export const zh: Translations = {
     sudoSendFailed: '无法发送 sudo 密码',
     secretSendFailed: '无法发送密钥',
     sudoTitle: '管理员密码',
-    sudoDesc: 'Hermes 需要你的 sudo 密码来运行特权命令。它只会发送给你的本地 agent。',
+    sudoDesc: 'Hermes 需要你的 sudo 密码来运行特权命令。它只会发送给你的本地智能体。',
     sudoPlaceholder: 'sudo 密码',
     secretTitle: '需要密钥',
     secretDesc: 'Hermes 需要一个凭据才能继续。',
@@ -3190,11 +4418,11 @@ export const zh: Translations = {
     createSessionFailed: '无法创建新会话',
     promptFailed: '提示词发送失败',
     providerCredentialRequired: '发送第一条消息前请先添加提供方凭据。',
-    emptySlashCommand: '空 slash 命令',
+    emptySlashCommand: '空斜杠命令',
     desktopCommands: '桌面端命令',
     skillCommandsAvailable: count => `${count} 个技能命令可用。`,
     warningLine: message => `警告：${message}`,
-    yoloArmed: '此对话已启用 YOLO',
+    yoloArmed: '此会话已启用 YOLO',
     yoloOff: 'YOLO 已关闭',
     yoloSystem: active => `此会话 YOLO ${active ? '已开启' : '已关闭'}`,
     yoloTitle: 'YOLO',
@@ -3236,6 +4464,16 @@ export const zh: Translations = {
     openImage: '打开图片',
     downloadImage: '下载图片',
     savingImage: '正在保存图片',
+    copyImage: '复制图片',
+    imageCopied: '图片已复制',
+    copyImageFailed: '复制图片失败',
+    copyImagePath: '复制图片路径',
+    imagePathCopied: '图片路径已复制',
+    revealImageLocation: '打开图片所在路径',
+    revealImageLocationFailed: '无法打开图片所在路径',
+    enterFullscreen: '全屏',
+    exitFullscreen: '退出全屏',
+    resetZoom: '重置缩放',
     imagePreviewFailed: '图片预览失败',
     imageAttach: '附加图片',
     imageWriteFailed: '无法将图片写入磁盘。',
@@ -3286,7 +4524,7 @@ export const zh: Translations = {
     },
     systemMessage: {
       steered: '已引导',
-      interruptedByUser: '已由用户中断。',
+      interruptedByUser: '已由用户中断',
       modelChanged: '已切换模型'
     },
     reactions: {
@@ -3309,5 +4547,816 @@ export const zh: Translations = {
     tool: {
       searchLabel: '搜索'
     }
+  },
+
+  quickEntry: {
+    placeholder: '向 Hermes 提问…',
+    disconnectedPlaceholder: '未连接 — 请打开 Hermes 重新连接',
+    sendTo: '发送到',
+    currentChat: '当前对话',
+    newSession: '新建会话',
+    ariaLabel: '快速输入',
+    targetSessionAria: '目标会话'
+  },
+
+  pet: {
+    generateUnavailable: {
+      title: '请先添加图像生成后端',
+      description: '孵化自定义宠物需要支持基于参考图生成的图像提供方。',
+      setupButton: '配置图像生成',
+      grabKeyFrom: '获取密钥：'
+    },
+    emptyHint: {
+      examples: ['奶茶水獭', '袜子小精灵', '像素小龙', '办公室猫咪', '霓虹六角恐龙', '苔藓魔像'],
+      promptPrefix: example => `一只${example}`
+    },
+    referenceChip: {
+      fallbackName: '参考图',
+      removeAria: '移除参考图'
+    },
+    addReference: '添加参考图',
+    overlay: {
+      placeholder: '发消息…',
+      openInHermes: '在 Hermes 中打开'
+    },
+    eggHatch: {
+      progressAria: '孵化进度',
+      cancel: '取消'
+    },
+    sprite: {
+      ariaWithName: name => `${name} 宠物`,
+      ariaFallback: '宠物'
+    },
+    bubbles: {
+      run: [
+        '干活中…',
+        '包在我身上…',
+        '高速运转中…',
+        '敲敲打打…',
+        '正在烹制…',
+        '深入细节中…',
+        '正在接线…',
+        '推进中…',
+        '埋头苦干中…',
+        '全力以赴…'
+      ],
+      review: [
+        '思考中…',
+        '仔细阅读中…',
+        '复查中…',
+        '琢磨一下…',
+        '串起线索…',
+        '评估一下…',
+        '顺藤摸瓜…',
+        '权衡中…',
+        '构思方案…',
+        '嗯…'
+      ],
+      failed: ['遇到点状况', '哎呀', '这里出错了', '卡壳了', '碰壁啦'],
+      waiting: ['轮到你啦', '交给你了', '看你的了', '等你指示', '随时待命']
+    },
+    toasts: {
+      fallbackName: '宠物',
+      viewAction: '查看',
+      noDraftsError: '未能生成宠物草图',
+      customPetFallback: '一只自定义宠物',
+      draftsReadyTitle: '宠物草图已就绪',
+      draftsReadyMessage: '宠物方案已生成 — 挑选一只开始孵化吧。',
+      generateFailedError: '无法生成宠物草图。',
+      generateFailedTitle: '宠物生成失败',
+      generateFailedMessage: '请重新打开再试一次。',
+      noHatchPreviewError: '孵化未产出预览图',
+      hatchedTitle: '你的宠物孵化成功',
+      hatchedMessage: '重新打开即可为它取名并领养。',
+      hatchFailedError: '无法孵化该宠物。',
+      hatchFailedTitle: '孵化失败',
+      hatchFailedMessage: '请重新打开再试一次。',
+      adoptFailedError: '无法领养该宠物。',
+      adoptFailedMessage: '领养失败',
+      galleryUnreachable: '无法连接到 petdex 宠物画廊。'
+    }
+  },
+
+  chatExtras: {
+    newSession: '新会话',
+    untitledSession: '未命名会话',
+    addContext: '添加上下文',
+    preview: '预览',
+    browser: '浏览器',
+    artifacts: '产出物',
+    messaging: '消息通道',
+    capabilities: '能力中心',
+    kanbanGroup: '看板',
+    noPageAt: path => `未找到页面：${path}`,
+    splitDirections: {
+      right: '向右',
+      down: '向下',
+      left: '向左',
+      up: '向上'
+    },
+    reorderSessionAria: title => `调整顺序：${title}`,
+    voiceStop: '停止',
+    consoleLevels: {
+      log: '日志',
+      info: '信息',
+      warn: '警告',
+      error: '错误'
+    },
+    intro: {
+      fallbackPairs: [
+        {
+          headline: '今天想推进什么？',
+          body: '发来一个 Bug、分支、计划或初步想法。我会先检查仓库，再把它拆成下一步具体行动。'
+        },
+        {
+          headline: '正在琢磨什么？',
+          body: '把代码、问题或卡壳的地方丢给我，我会在动手修改前先摸清上下文。'
+        },
+        {
+          headline: '想让 Hermes 看看什么？',
+          body: '发送任务、报错路径或半成品方案，我来帮你把它落地执行。'
+        },
+        {
+          headline: '从哪里开始？',
+          body: '告诉我目标、问题或文件，我会先勘察现场，让每一步都扎实可执行。'
+        },
+        {
+          headline: '哪件事需要优先处理？',
+          body: '把现有上下文发过来，我来帮你梳理成清晰的方案或修复步骤。'
+        }
+      ],
+      personalityTemplates: [
+        {
+          headline: label => `${label}模式已开启，今天要处理什么？`,
+          body: () => '发来任务、文件或想法，我会以你设定的风格交流，并紧扣当前仓库推进工作。'
+        },
+        {
+          headline: label => `想让${label}风格的 Hermes 看点什么？`,
+          body: () => '把上下文或卡住的地方告诉我，我会按你配置的人格与你配合。'
+        },
+        {
+          headline: label => `${label}模式已就绪。`,
+          body: () => '把问题、文件或灵感发来，我会遵循你设定的人格风格作答。'
+        },
+        {
+          headline: label => `接下来交给${label} Hermes 攻克什么？`,
+          body: () => '把任务放在这里，我会立足仓库实际代码稳步推进。'
+        },
+        {
+          headline: () => '我们从哪儿开始？',
+          body: label => `提供上下文，我将以${label}模式为你解答。`
+        }
+      ],
+      quickStarters: [
+        {
+          label: '探索工作区',
+          prompt: '帮我检查当前工作区，总结项目结构和关键文件。'
+        },
+        {
+          label: '排查问题',
+          prompt: '帮我排查一个 Bug——先从查看最近的日志和相关代码上下文开始。'
+        },
+        {
+          label: '自动化任务',
+          prompt: '写一个简洁可靠的脚本来自动化这个流程：'
+        },
+        {
+          label: '规划下一步',
+          prompt: '评估当前进度，并提出清晰的分步行动计划：'
+        }
+      ]
+    },
+    previewErrors: {
+      openTargetFailed: target => `无法打开预览目标：${target}`,
+      bridgeUnavailable: '桌面桥接不可用',
+      writeArtifactFailed: '无法写入产物文件',
+      invalidPdfUrl: '无效的 PDF 数据 URL',
+      invalidPdfType: '无效的 PDF 数据 URL 类型',
+      invalidPdfPayload: '无效的 PDF 数据载荷',
+      invalidPdfHeader: '无效的 PDF 文件头',
+      pdfRequiresObjectUrl: 'PDF 预览需要浏览器支持 Object URL',
+      fetchImageFailed: status => `无法获取图片：HTTP ${status}`,
+      imageClipboardUnavailable: '图片剪贴板不可用',
+      clipboardUnavailable: '剪贴板不可用',
+      jsonFormattingDisabled: '当前编辑器未启用 JSON 格式化'
+    },
+    generatedImageAlt: '生成的图片',
+    defaultImagePrompt: '请描述这张图片里的内容。',
+    noActiveSessionRestore: '当前没有可恢复的活动会话。',
+    restoreUnavailable: '此消息无法恢复。',
+    restoreFailed: '恢复失败',
+    rewindQueued: '会话正忙 — 回退请求已排队，将在上一回合结束时执行',
+    rewindMessageNotFound: '找不到要恢复的消息。',
+    rewindEmptyMessage: '无法恢复空消息。',
+    noActiveSessionRestart: '没有可用于后台重启的活动会话',
+    restartNoTaskId: '后台重启未返回任务 ID',
+    hermesReportedError: 'Hermes 报告了错误',
+    hermesErrorTitle: 'Hermes 错误',
+    dangerousCommandFallback: '高危命令',
+    delegatedTask: '委派任务',
+    delegatedTaskIndexed: index => `任务 ${index}`,
+    moaReferenceIndexed: (index, total, label) => `◇ 参考模型 ${index}/${total} — ${label}`,
+    moaReference: label => `◇ 参考模型 — ${label}`,
+    moaReferenceFallback: '参考模型',
+    moaRefsProgressWithLabel: (done, total, label) => `◇ MoA 参考 ${done}/${total} — ${label}`,
+    moaRefsProgress: (done, total) => `◇ MoA 参考 ${done}/${total}`,
+    moaAggregating: '◇ 正在汇总各模型意见…\n',
+    systemEvents: {
+      resumedInterruptedTurn: '已恢复中断的回合',
+      backgroundWorkFinished: '后台智能体任务已完成',
+      backgroundAgentsFinished: count => `${count} 个后台智能体已完成`
+    },
+    mediaPrefixes: {
+      image: '图片',
+      audio: '音频',
+      video: '视频',
+      file: '文件',
+      preview: '预览'
+    },
+    gatewayNoFileData: '网关未返回文件数据',
+    speechOmittedCode: ' 已省略代码块 ',
+    speechLink: ' 链接 ',
+    projectIdeaTemplates: {
+      'Game jam': {
+        label: '周末小游戏',
+        idea: '一个周末就能做完的轻量网页小游戏。\n\n- 一个核心玩法，手感扎实反馈爽快\n- 零构建步骤 — 单文件 HTML/JS\n- 60 秒内即可上手开玩'
+      },
+      Novel: {
+        label: '长篇小说',
+        idea: '一部正在连载创作的小说项目。\n\n- 追踪章节、人物关系与时间线\n- 每日字数打卡目标\n- 将资料笔记与正文草稿并排整理'
+      },
+      'Discord bot': {
+        label: 'Discord 机器人',
+        idea: '面向小型社区的 Discord 机器人。\n\n- 斜杠命令 + 有趣的每日互动仪式\n- 轻量级数据持久化\n- 免费托管部署方案'
+      },
+      'Data viz': {
+        label: '数据可视化',
+        idea: '围绕我关心的数据集做一份交互式可视化。\n\n- 选定数据集与它要回答的核心问题\n- 清洗 -> 绘图 -> 标注洞察\n- 可作为单页轻松分享'
+      },
+      'Generative art': {
+        label: '生成艺术',
+        idea: '一件程序化生成艺术作品。\n\n- 一套算法配合丰富随机种子\n- 支持导出高清静帧\n- 精选佳作展示画廊'
+      },
+      'Recipe box': {
+        label: '私人菜谱箱',
+        idea: '个人私藏菜谱收集库。\n\n- 按食材和当天心情快速检索\n- 实时按人数换算食材份量\n- 一键汇总生成采购清单'
+      },
+      'Research log': {
+        label: '研究实验日志',
+        idea: '记录一个开放性课题的研究笔记本。\n\n- 记录实验过程、结果与踩坑死胡同\n- 行内标注参考来源\n- 每周沉淀阶段性认知总结'
+      },
+      'Budget tracker': {
+        label: '极简记账本',
+        idea: '直击重点的个人收支预算工具。\n\n- 快速导入账单并打标签\n- 月度消耗与预算计划对比\n- 一张说真话的核心趋势图'
+      },
+      'Habit tracker': {
+        label: '习惯打卡器',
+        idea: '真正能让人坚持下来的习惯追踪工具。\n\n- 每天寥寥几个核心勾选框\n- 鼓励连续打卡但不制造焦虑\n- 温和轻松的每周复盘'
+      },
+      'Trip planner': {
+        label: '旅行规划器',
+        idea: '为下一场旅程准备的行程规划工具。\n\n- 逐日行程时间表\n- 地点图钉与攻略笔记\n- 行李与预算核对清单'
+      },
+      'Music toy': {
+        label: '网页音乐玩具',
+        idea: '一款小巧有趣的互动音乐创作玩具。\n\n- 一件乐器或节奏音序器\n- 纯 Web Audio 实现，无需安装\n- 录制并分享循环乐段'
+      },
+      'Puzzle maker': {
+        label: '谜题生成器',
+        idea: '为你喜爱的益智谜题打造的自动生成器。\n\n- 程序化生成保证有解的题目\n- 可调节难度档位\n- 支持打印与网页在线游玩'
+      },
+      'Digital garden': {
+        label: '数字花园',
+        idea: '持续生长的数字花园 / 个人知识库。\n\n- 相互双向链接的原子笔记\n- 随时间演化，永不“完工”\n- 精选公开笔记一键发布'
+      },
+      'API wrapper': {
+        label: 'API 客户端封装',
+        idea: '为高频使用的第三方 API 打造优雅封装库。\n\n- 强类型客户端与合理默认参数\n- 每个接口配一个清晰示例\n- 打包发布便于复用'
+      },
+      'Workout plan': {
+        label: '健身训练记录',
+        idea: '个人健身计划与训练记录工具。\n\n- 编排每周分化训练计划\n- 移动端快速记录组数与重量\n- 追踪数月力量与体能进步'
+      },
+      Flashcards: {
+        label: '间隔重复记忆卡',
+        idea: '基于间隔重复算法的闪卡记忆应用。\n\n- 随手快速录入卡片\n- 简洁高效的 SM-2 复习调度\n- 每天 5 分钟即可完成当日复习'
+      },
+      Screenplay: {
+        label: '短片剧本',
+        idea: '一部短片剧本创作工作区。\n\n- 一句话梗概 -> 节拍表 -> 场景正文\n- 规范剧本排版，沉浸免打扰\n- 完稿后组织一次剧本围读'
+      },
+      'Learn-by-building': {
+        label: '以做促学项目',
+        idea: '用来攻克某个一直想学的技术点的实战项目。\n\n- 用最小真实项目把核心原理跑通\n- 随手记下每一个踩坑细节\n- 跑通后沉淀成一篇实战笔记'
+      }
+    }
+  },
+
+  assistantExtras: {
+    status: {
+      summarizingThread: '正在整理上下文摘要',
+      thinking: 'Hermes 正在思考'
+    },
+    reactions: {
+      searchPlaceholder: '搜索表情…',
+      loadingEmoji: '正在加载表情…',
+      noEmojiFound: '未找到匹配的表情。'
+    },
+    userMessage: {
+      outputSummary: '输出'
+    },
+    runSummary: {
+      categories: {
+        delegate: { past: '已委派', active: '正在委派', singular: '个任务', plural: '个任务' },
+        edit: { past: '已编辑', active: '正在编辑', singular: '个文件', plural: '个文件' },
+        explore: { past: '已浏览', active: '正在浏览', singular: '个文件', plural: '个文件' },
+        tool: { past: '已调用', active: '正在调用', singular: '个工具', plural: '个工具' },
+        command: { past: '已执行', active: '正在执行', singular: '条命令', plural: '条命令' }
+      },
+      listSeparator: '、'
+    },
+    tool: {
+      payload: '工具原始载荷',
+      argumentsLabel: '参数',
+      resultLabel: '结果',
+      searchResults: '搜索结果',
+      exitCode: code => `退出码 ${code}`,
+      stdout: '标准输出 (stdout)',
+      stderr: '标准错误 (stderr)',
+      toolCall: '工具调用',
+      errorDetails: '错误详情',
+      details: '详细信息',
+      snapshotSummary: '快照摘要',
+      durationLine: duration => `- 耗时：${duration}`,
+      durationPrefix: '耗时：',
+      truncatedNotice: omitted => `… 已截断其余 ${omitted} 个字符 — 点击“复制”获取完整输出。`,
+      returnedError: '工具返回了错误。',
+      returnedSuccessFalse: '工具返回 success=false。',
+      returnedStatus: status => `工具返回状态“${status}”。`,
+      commandFailedExit: code => `命令执行失败，退出码 ${code}。`,
+      buttonsCount: count => `${count} 个按钮`,
+      linksCount: count => `${count} 个链接`,
+      inputsCount: count => `${count} 个输入框`,
+      topControls: (stats, controls) => `${stats}\n主要控件：${controls}`,
+      noCronJobs: '暂无定时任务',
+      cronJobCount: count => `${count} 个定时任务`,
+      cronManageFallback: '管理',
+      cronAction: action => `定时任务：${action}`,
+      noCronJobsScheduled: '未安排定时任务',
+      cronJobFallback: '任务',
+      cronSchedule: '计划',
+      cronRepeat: '重复',
+      cronDelivery: '投递',
+      cronNextRun: '下次运行',
+      navigatedInBrowser: '已在浏览器中打开页面',
+      capturedSnapshot: '已捕获浏览器无障碍快照',
+      clickedOnPage: '已点击页面元素',
+      clickedInternalRef: ref => `已点击页面元素（内部引用 ${ref}）`,
+      clickedTarget: target => `已点击 ${target}`,
+      fieldLabel: field => `字段：${field}`,
+      valueLabel: value => `输入值：${value}`,
+      filledPageInput: '已填写页面输入框',
+      queryLabel: query => `查询：${query}`,
+      queriedWebSources: '已检索网页来源',
+      executedCommand: '已执行命令',
+      changedFile: '已修改文件',
+      fetchedWebpage: '已抓取网页',
+      countNouns: {
+        document: { singular: '篇文档', plural: '篇文档' },
+        entry: { singular: '条记录', plural: '条记录' },
+        file: { singular: '个文件', plural: '个文件' },
+        item: { singular: '项', plural: '项' },
+        match: { singular: '处匹配', plural: '处匹配' },
+        result: { singular: '条结果', plural: '条结果' },
+        row: { singular: '行', plural: '行' },
+        search: { singular: '次搜索', plural: '次搜索' },
+        source: { singular: '个来源', plural: '个来源' },
+        step: { singular: '个步骤', plural: '个步骤' },
+        todo: { singular: '项待办', plural: '项待办' }
+      },
+      summaryItemsCount: n => `${n} 项`,
+      summaryFieldsCount: n => `${n} 个字段`,
+      summaryMoreItems: n => `- … 另有 ${n} 项`,
+      summaryMoreFields: n => `- … 另有 ${n} 个字段`,
+      moreCommands: (first, extra) => `${first} + ${extra} 条命令`
+    },
+    markdown: {
+      fetchMediaFailed: name => `无法从网关获取 ${name}（文件缺失、不可读或体积过大）。`,
+      openMediaFile: kind => `打开${kind}文件`,
+      mediaKinds: { audio: '音频', video: '视频' },
+      openItem: name => `打开 ${name}`,
+      loadingItem: name => `正在加载 ${name}…`,
+      imageFallback: '图片',
+      loadImageFailed: name => `无法加载 ${name}。`,
+      openImage: '打开图片'
+    },
+    embeds: {
+      alerts: {
+        caution: '警示',
+        important: '重要',
+        note: '说明',
+        tip: '提示',
+        warning: '警告'
+      },
+      loadEmbed: label => `加载 ${label}`,
+      alwaysAllowEmbed: label => `始终允许 ${label}`,
+      failedToLoad: label => `无法加载 ${label} 内嵌内容`,
+      holdToZoom: modifier => `按住 ${modifier} 键缩放`,
+      embedFrameTitle: label => `${label} 内嵌预览`
+    },
+    uiFallbacks: {
+      actionsMenu: '操作菜单',
+      loading: '加载中',
+      moreActions: '更多操作',
+      openFullView: '查看大图',
+      clipboardApiUnavailable: '剪贴板 API 不可用'
+    }
+  },
+
+  composerExtras: {
+    atCompletions: {
+      file: '附加文件引用',
+      folder: '附加文件夹引用',
+      url: '附加网页链接引用',
+      image: '附加图片引用',
+      tool: '附加工具引用',
+      git: '附加 Git 上下文'
+    },
+    dialogAddFiles: '添加文件作为上下文',
+    dialogAddFolders: '添加文件夹作为上下文',
+    attachFolderFailed: path => `无法附加文件夹 ${path}`,
+    attachPathFailed: path => `无法附加 ${path}`,
+    attachItemFailed: name => `无法附加 ${name}`,
+    readItemFailed: label => `无法读取 ${label}`,
+    fileFallback: '文件',
+    imageFallback: '图片',
+    uploadTooLarge: (label, maxMb) => `${label} 体积过大，无法上传至远程网关${maxMb ? `（上限 ${maxMb} MB）` : ''}。`,
+    browseAllSessions: '浏览所有会话…',
+    desktopSlashCommands: {
+      new: '开始一段新的桌面对话',
+      branch: '从最新消息分叉出一段新对话',
+      yolo: '切换 YOLO 模式 — 自动批准高危命令',
+      wake: '控制桌面唤醒词监听 [on|off|status]',
+      handoff: '将当前会话移交到消息平台继续',
+      profile: '切换当前活动的 Hermes 配置档案',
+      skin: '切换桌面主题或轮换到下一个主题',
+      title: '重命名当前会话标题',
+      help: '显示桌面斜杠命令列表',
+      browser: '管理浏览器 CDP 连接 [connect|disconnect|status]（仅本地网关）',
+      journey: '打开记忆图谱 — 查看技能与记忆随时间的演化',
+      model: '为当前会话切换模型',
+      resume: '恢复一段已保存的会话',
+      approvals: '查看或设置命令审批模式 [manual|smart|off]',
+      agents: '查看当前活跃的桌面会话与运行中任务',
+      background: '在后台运行一条提示词任务',
+      compress: '压缩整理当前对话上下文',
+      debug: '生成一份调试诊断报告',
+      goal: '管理当前会话的长期目标',
+      personality: '为当前会话切换助手人格风格',
+      pet: '开关或领养桌面宠物（/pet、/pet list、/pet boba）',
+      hatch: '生成并孵化一只新宠物（打开宠物生成器）',
+      queue: '将一条提示词排入下一回合队列',
+      retry: '重试上一条用户消息',
+      rollback: '列出或恢复文件系统检查点',
+      save: '将当前对话记录导出为 JSON',
+      status: '显示当前会话状态',
+      steer: '在下一次工具调用后引导调整当前执行方向',
+      stop: '停止正在运行的后台进程',
+      tools: '列出或开关可供智能体使用的工具',
+      undo: '撤销上一组用户与助手对话',
+      usage: '显示当前会话的词元用量统计',
+      version: '显示 Hermes Agent 版本信息'
+    },
+    slashUnavailable: {
+      notInPalette: cmd => `${cmd} 未在桌面斜杠面板中提供，请改用对应的桌面界面控件或终端命令。`,
+      messagingOnly: cmd => `${cmd} 仅支持在消息平台中使用。`,
+      sidebarManaged: cmd => `${cmd} 请直接在桌面侧边栏中管理。`,
+      terminalOnly: cmd => `${cmd} 仅在终端界面中可用。`,
+      useModelPicker: cmd => `${cmd} 在桌面端请使用模型选择器而非斜杠命令。`,
+      useSessionPicker: cmd => `${cmd} 在桌面端请使用会话选择器而非斜杠命令。`
+    },
+    skinCompletions: {
+      showThemes: '显示可用的桌面主题',
+      cycleTheme: '切换到下一个桌面主题',
+      currentSuffix: '（当前）'
+    },
+    modelStatusLabels: {
+      fast: '快速',
+      thinking: '思考',
+      preview: '预览',
+      latest: '最新',
+      noModel: '未选模型'
+    },
+    reasoningEffortLabels: {
+      off: '关闭',
+      minimal: '极低',
+      low: '低',
+      medium: '中',
+      high: '高',
+      xhigh: '超高',
+      max: '最大',
+      ultra: '极致'
+    }
+  },
+
+  slashOutputs: {
+    systemDefault: '系统默认',
+    wakeTitle: '唤醒词状态',
+    wakeState: listening => `状态：${listening ? '监听中' : '已关闭'}`,
+    wakePhrase: phrase => `唤醒词：“${phrase}”`,
+    wakeProvider: provider => `引擎：${provider}`,
+    wakeSurface: surface => `生效端：${surface}`,
+    wakeInput: input => `输入设备：${input}`,
+    wakeAudioSilent: '音频：静音',
+    wakeInputError: err => `输入错误：${err}`,
+    wakeHint: hint => `提示：${hint}`,
+    unknownValue: '未知',
+    autoValue: '自动',
+    notAvailableDesktop: name => `/${name} 在桌面应用中不可用。`,
+    noOutputParen: '（无输出）',
+    skillMissingMessage: '技能载荷缺少消息内容',
+    emptyMessage: '空消息',
+    busyQueued: '会话正忙 — 消息已排队，将在当前回合完成后发送',
+    busyInterruptFirst: '会话正忙 — 请先运行 /interrupt 中断当前回合再发送此命令',
+    commandNoOutput: name => `/${name}：无输出`,
+    warningPrefix: (warning, body) => `警告：${warning}\n${body}`,
+    invalidDispatchResponse: '错误：command.dispatch 返回了无效响应',
+    commandFailed: (name, err) => `错误：/${name} 执行失败：${err}`,
+    errorPrefix: msg => `错误：${msg}`,
+    compressingFor: topic => `正在围绕“${topic}”压缩上下文…`,
+    compressingContext: '正在压缩上下文…',
+    compressedMessages: count => `已压缩 ${count} 条消息`,
+    nothingToCompress: '没有需要压缩的内容',
+    wakeUsage: '用法：/wake [on|off|status]',
+    wakeStartFailed: err => `启动唤醒词失败：${err}`,
+    sessionTitleSet: (title, queued) => `会话标题已设为：${title}${queued ? '（会话初始化中，已排队应用）' : ''}`,
+    sessionTitleCleared: '会话标题已清除。',
+    petScaleUsage: '用法：/pet scale <缩放比例>（例如 /pet scale 0.5）',
+    browserLocalOnly: '/browser 用于管理网关主机上的 Chromium 系浏览器 — 仅在连接本地网关时可用。',
+    browserUsage: '用法：/browser [connect|disconnect|status] [url] · 持久化请在 config.yaml 设置 browser.cdp_url',
+    browserChecking: url => `正在检测 ${url} 处的 Chromium 远程调试端口…`,
+    browserConnected: url => `浏览器已连接：${url}`,
+    browserUrlUnavailable: '（地址不可用）',
+    browserNotConnected: '浏览器未连接（可尝试 /browser connect <url> 或在 config.yaml 设置 browser.cdp_url）',
+    browserDisconnected: '浏览器已断开连接',
+    browserConnectedTitle: '已通过 CDP 连接到运行中的 Chromium 系浏览器',
+    browserEndpointLine: url => `调试端点：${url}`,
+    browserNextCallHint: '后续浏览器工具调用将使用此 CDP 端点',
+    noDesktopCommands: '当前没有可用的桌面命令。',
+    steeredQueued: text => `已插入引导 · “${text}” 已排入下一次工具调用`,
+    steeredNext: '已引导下一次工具调用',
+    steerRejected: '引导被拒绝 — 智能体未接受该输入',
+    stoppedProcesses: count => `已停止 ${count} 个后台进程。`,
+    noBackgroundProcesses: '没有正在运行的后台进程。',
+    savedTranscript: file => `对话记录已保存至 ${file}`,
+    usageSummary: (calls, input, output, total) =>
+      `用量：${calls} 次调用 · 输入 ${input} / 输出 ${output} · 合计 ${total}`,
+    noBackgroundTasks: '当前没有正在运行的后台任务。'
+  },
+
+  rightSidebarExtras: {
+    noBridge: '桌面桥接不可用',
+    loadingTree: '加载中…',
+    unableToRead: err => `无法读取（${err}）`,
+    readErrorFallback: '读取失败',
+    terminalSelection: (shellName, lines) => `${shellName}：${lines} 行`,
+    terminalDefaultTitle: '终端',
+    agentTerminalTitle: '智能体终端',
+    shellFallback: '终端',
+    selectionFallback: '选中内容',
+    terminalStartFailed: err => `终端启动失败：${err}\r\n`,
+    desktopFsBridgeUnavailable: 'Hermes 桌面版桥接不可用',
+    saveNotAvailable: '保存功能不可用',
+    renameNotAvailable: '重命名功能不可用',
+    deleteNotAvailable: '删除功能不可用',
+    localPreview: {
+      browserBridgeUnavailable: '桌面预览浏览器桥接不可用',
+      remoteHtmlLoadFailed: '无法加载远程 HTML 预览',
+      bufferBridgeUnavailable: '桌面预览缓冲区桥接不可用',
+      stageRemoteHtmlFailed: '无法暂存远程 HTML 预览'
+    }
+  },
+
+  shellExtras: {
+    cacheReadSuffix: formatted => `（命中缓存 ${formatted}）`,
+    cacheHitBadge: percent => `缓存 ${percent}%`,
+    titlebarAlignTips: {
+      left: '居左（点击轮换：居左 / 居中 / 居右）',
+      center: '居中（点击轮换：居左 / 居中 / 居右）',
+      right: '居右（点击轮换：居左 / 居中 / 居右）'
+    },
+    paletteToggleState: {
+      on: '开启',
+      off: '关闭'
+    },
+    cronJobFallback: '定时任务',
+    archiveSkill: {
+      title: name => `归档 ${name}？`,
+      description: '技能将被归档，可随时使用 `hermes curator restore` 恢复。',
+      confirm: '归档',
+      failed: '归档失败'
+    },
+    paneTitles: {
+      sessions: '会话列表',
+      terminal: '终端',
+      files: '文件',
+      review: '变更审查',
+      logs: '日志',
+      Artifacts: '产出物',
+      Browser: '浏览器',
+      Capabilities: '能力中心',
+      Messaging: '消息通道',
+      'New session': '新会话',
+      Preview: '预览'
+    },
+    logsPane: {
+      heading: '日志',
+      unavailable: err => `日志不可用：${err}`,
+      empty: '暂无日志',
+      noRecentLines: '最近没有网关日志记录',
+      blankLine: '（空日志行）'
+    },
+    chromeContributions: {
+      toggleLayoutEditMode: '切换布局编辑模式',
+      reloadDesktopPlugins: '重新加载桌面插件',
+      resetLayout: '重置布局',
+      toggleStatusBar: '显示 / 隐藏状态栏',
+      keyboardShortcuts: '键盘快捷键',
+      exportProfile: '导出配置档案…',
+      importProfile: '导入配置档案…',
+      toggleTerminal: '切换终端面板',
+      toggleLogs: '切换日志面板',
+      toggleYolo: '切换 YOLO 模式',
+      presets: {
+        default: '默认',
+        focus: '专注模式',
+        terminalDeck: '终端工作台',
+        quad: '四宫格'
+      }
+    },
+    resumeNoSessionId: '恢复会话未返回会话 ID',
+    sessionSources: {
+      desktop: '桌面端',
+      email: '邮件',
+      gateway: '网关',
+      kanban: '看板',
+      local: '本地',
+      webhook: 'Webhook',
+      weixin: '微信',
+      wechat: '微信',
+      cli: '命令行',
+      cron: '定时任务',
+      api_server: 'API 服务'
+    },
+    commitChangelog: {
+      whatsNew: '新增功能',
+      fixed: '问题修复',
+      faster: '性能优化',
+      improved: '体验改进',
+      otherImprovements: '其他改进',
+      fallbackItem: '若干体验优化与问题修复',
+      fallbackLabel: '本次更新内容'
+    },
+    loadout: {
+      truncated: '分享代码不完整',
+      defaultNoun: '代码',
+      doesNotLookLike: noun => `这看起来不是有效的${noun}。`,
+      tooShort: noun => `${noun}过短，无法解析。`,
+      versionMismatch: (noun, version, supported) => `该${noun}版本为 ${version}；当前应用支持版本 ${supported}。`,
+      corrupted: noun => `${noun}似乎已损坏（校验和不匹配）。`,
+      malformedWithDetail: (noun, detail) => `${noun}格式无效：${detail}`,
+      malformed: noun => `${noun}格式无效。`
+    },
+    gatewayPillStates: {
+      connected: '已连接',
+      connecting: '连接中',
+      disconnected: '已断开',
+      retrying: '重试中',
+      pending_restart: '等待重启',
+      startup_failed: '启动失败',
+      fatal: '错误',
+      stopped: '已停止',
+      unknown: '未知'
+    },
+    gatewayPillName: '网关状态胶囊',
+    examplePlugin: {
+      name: '示例插件',
+      statusTip: (gateway, events) => `示例插件 — 网关 ${gateway}，已监听 ${events} 个事件`,
+      clicksToast: count => `示例插件：已点击 ${count} 次`,
+      clickMe: '点我一下',
+      clickedCount: count => `已点击 ${count} 次`,
+      counterResetToast: '示例插件：计数已重置',
+      resetCommand: '示例：重置点击计数器'
+    }
+  },
+
+  onboardingExtras: {
+    localCustomEndpoint: '本地 / 自定义接口',
+    directApiAccess: name => `直连 ${name} 的 API 接口。`,
+    providerTitles: {
+      anthropic: 'Anthropic API 密钥',
+      'claude-code': 'Anthropic OAuth（使用订阅需额外额度）',
+      'openai-codex': 'OpenAI OAuth（ChatGPT）'
+    },
+    defaultReason: '尚未配置任何推理模型提供方。',
+    defaultManualReason: '添加或切换推理模型提供方。',
+    readyTitle: 'Hermes 已就绪',
+    readyMessage: provider => `已连接 ${provider}。`,
+    gatewayToolLabels: {
+      browser: '浏览器自动化',
+      image_gen: '图像生成',
+      tts: '文字转语音',
+      video_gen: '视频生成',
+      web: '网页搜索与抓取'
+    },
+    listAndJoiner: ' 和 ',
+    toolGatewayEnabledTitle: '工具网关已启用',
+    toolGatewayEnabledMessage: list => `${list} 现已通过你的 Nous 订阅统一运行 — 无需单独配置 API 密钥。`,
+    cannotResolveProviderWithDetail: detail => `已连接，但 Hermes 仍无法解析可用提供方。${detail}`,
+    cannotResolveProvider: '已连接，但 Hermes 仍无法解析可用提供方。',
+    runtimeNotReadyTitle: '运行环境尚未就绪',
+    runtimeNotReadyMessage: 'Hermes 桌面版启动时未能验证运行中的后端。在网关恢复连接前，部分功能可能不可用。',
+    startSignInFailed: err => `无法启动登录流程：${err}`,
+    signInStatus: status => `登录状态：${status}。`,
+    pollingFailed: err => `轮询登录状态失败：${err}`,
+    tokenExchangeFailed: '令牌交换失败。',
+    cannotReachCliProvider: (name, cmd) => `Hermes 仍无法访问 ${name}。请先在终端中运行 \`${cmd}\`。`,
+    enterValueFirst: '请先输入内容。',
+    saveFieldFailed: label => `无法保存 ${label}`,
+    enterEndpointUrlFirst: '请先输入端点 URL。',
+    couldNotReachEndpoint: '无法连接到该端点。',
+    couldNotReachUrl: url => `无法连接到 ${url}。`,
+    noModelsAdvertised: url => `已连接到 ${url}，但 /v1/models 未返回任何模型。请先在该端点启动模型后重试。`,
+    savedButUnreachable: url => `已保存，但 Hermes 仍无法连接到 ${url}。`,
+    saveLocalEndpointFailed: '无法保存本地端点',
+    changeModelFailed: '无法切换模型',
+    runtimeReadiness: {
+      addProviderFirst: '在发送第一条消息前，请先添加一个提供方凭据。',
+      credentialsStillFailed: reason => `${reason} setup.status 显示已配置凭据，但运行时解析依然失败。`
+    }
+  },
+
+  storeNotices: {
+    activity: {
+      sessionTask: '会话任务',
+      agentTaskRunning: '智能体任务运行中',
+      previewRestart: '重启预览服务',
+      running: '运行中',
+      completed: '已完成',
+      failed: code => `失败（${code}）`
+    },
+    composerStatus: {
+      backgroundProcess: '后台进程',
+      stopProcessFailed: '无法停止该进程'
+    },
+    maxAttachmentSaveFailed: '无法保存最大附件体积设置',
+    standingGoalFallback: '长期目标',
+    profileShareFilterName: 'Hermes 配置档案',
+    projects: {
+      gatewayNotConnected: 'Hermes 网关未连接',
+      profileChangedWhileConnecting: '连接期间当前 Hermes 配置档案发生了切换'
+    },
+    reactions: {
+      noActiveSession: '没有活动会话',
+      gatewayNotConnected: '网关未连接',
+      couldNotReact: '无法添加消息回应'
+    },
+    subagentFallback: '子智能体',
+    updates: {
+      bridgeUnavailable: '桌面桥接不可用。',
+      startingUpdate: '正在启动更新…',
+      backendApplied: '后端更新已应用。',
+      backendOffline: '后端未能重新上线。',
+      backendFailed: '后端更新失败。'
+    },
+    wakeWord: {
+      openMicFailed: '无法打开客户端麦克风以启用唤醒词',
+      gatewayUnavailable: 'Hermes 网关不可用',
+      clickToEnable: '点击启用',
+      scopedOtherSurface: '作用域限定在其他端（配置项 wake_word.surface）',
+      ownedByOtherSurface: '监听器当前由其他端占用',
+      unavailable: '不可用',
+      armingInstall: '正在准备引擎 — 首次使用可能需要约一分钟完成安装'
+    },
+    windows: {
+      unknownError: '未知错误',
+      openChatWindowFailed: '无法在新窗口中打开该对话',
+      openNewWindowFailed: '无法打开新窗口'
+    },
+    mcpOAuth: {
+      failedStart: '无法启动 OAuth 授权',
+      missingAuthUrl: 'OAuth 服务器未提供授权 URL',
+      failedAuth: 'OAuth 授权失败'
+    },
+    voicePlayback: {
+      stalled: '语音播放卡顿中断',
+      failed: '语音播放失败'
+    },
+    wakeCapture: {
+      audioContextUnavailable: '客户端唤醒词采集不可用（缺少 AudioContext）',
+      getUserMediaUnavailable: '客户端唤醒词采集不可用（缺少 getUserMedia）'
+    },
+    oneshotGatewayDisconnected: '网关未连接',
+    identityProviderFallback: '你的身份提供方'
   }
 }

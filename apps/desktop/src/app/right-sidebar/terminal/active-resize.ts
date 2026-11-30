@@ -24,10 +24,21 @@ export function observeActiveTerminalResize(
   let frame = 0
   let initialResizeDelivered = false
   let deferredDuringTransition = false
+  let pendingFit = fitOnActivate
   let stopped = false
 
   const scheduleFit = () => {
-    if (!activated || stopped || frame !== 0) {
+    if (stopped) {
+      return
+    }
+
+    if (!activated) {
+      pendingFit = true
+
+      return
+    }
+
+    if (frame !== 0) {
       return
     }
 
@@ -77,7 +88,9 @@ export function observeActiveTerminalResize(
 
     activated = true
 
-    if (fitOnActivate) {
+    if (pendingFit) {
+      pendingFit = false
+
       if (isLayoutTransitioning()) {
         deferredDuringTransition = true
       } else {

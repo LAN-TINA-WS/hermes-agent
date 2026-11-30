@@ -1,7 +1,9 @@
-import { type ToolTitleKey, translateNow } from '@/i18n'
+import { type ToolTitleKey, translateNow, TRANSLATIONS } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { normalizeExternalUrl } from '@/lib/external-link'
 import { summarizeShellCommand } from '@/lib/summarize-command'
 import { capitalize, normalize } from '@/lib/text'
+import { intlLocaleTag } from '@/lib/time'
 import { extractToolErrorMessage, formatToolResultSummary } from '@/lib/tool-result-summary'
 
 import {
@@ -224,7 +226,15 @@ const BACKTICK_NOISE_RE = /`{3,}/g
 export const selectMessageRunning = (state: MessageRunningStateSlice) =>
   state.thread.isRunning && state.message.status?.type === 'running'
 
+function toolExtras() {
+  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.tool
+}
+
 function titleForTool(name: string): string {
+  if (name === 'tool_call') {
+    return toolExtras().toolCall
+  }
+
   const normalized = name.replace(/^browser_/, '').replace(/^web_/, '')
 
   return normalized.split('_').filter(Boolean).map(capitalize).join(' ') || name
@@ -407,6 +417,20 @@ function pluralizeNoun(noun: string, count: number): string {
 }
 
 function formatCountLabel(metric: CountMetric): string {
+  if (metric.noun === 'stdout_byte' || metric.noun === 'stdout_bytes') {
+    if (metric.count >= 1024) {
+      return `${(metric.count / 1024).toFixed(1)} KB`
+    }
+
+    return `${metric.count} B`
+  }
+
+  const entry = toolExtras().countNouns[singularizeNoun(metric.noun)]
+
+  if (entry) {
+    return `${metric.count} ${metric.count === 1 ? entry.singular : entry.plural}`
+  }
+
   return `${metric.count} ${pluralizeNoun(metric.noun, metric.count)}`
 }
 
@@ -502,7 +526,7 @@ function toolResultCount(
   argsRecord: Record<string, unknown>,
   resultRecord: Record<string, unknown>
 ): CountMetric | null {
-  if (part.result === undefined) {
+  if (part.result === undefined || part.toolName === 'terminal' || part.toolName === 'execute_code') {
     return null
   }
 
@@ -580,11 +604,13 @@ export function cleanVisibleText(text: string): string {
 
 function summarizeBrowserSnapshot(snapshot: string): string {
   const count = (re: RegExp) => snapshot.match(re)?.length ?? 0
+  const copy = toolExtras()
+  const listSep = TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.runSummary.listSeparator
 
   const stats = [
-    `${count(/button\s+"[^"]+"/g)} buttons`,
-    `${count(/link\s+"[^"]+"/g)} links`,
-    `${count(/(?:textbox|combobox|searchbox)\s+"[^"]+"/g)} inputs`
+    copy.buttonsCount(count(/button\s+"[^"]+"/g)),
+    copy.linksCount(count(/link\s+"[^"]+"/g)),
+    copy.inputsCount(count(/(?:textbox|combobox|searchbox)\s+"[^"]+"/g))
   ].join(' · ')
 
   const labels = Array.from(snapshot.matchAll(/(?:button|link|combobox|textbox)\s+"([^"]+)"/g))
@@ -592,7 +618,11 @@ function summarizeBrowserSnapshot(snapshot: string): string {
     .filter(Boolean)
     .slice(0, 4)
 
-  return labels.length ? `${stats}\nTop controls: ${labels.join(', ')}` : stats
+  if (!labels.length) {
+    return stats
+  }
+
+  return copy.topControls(stats, labels.join(listSep))
 }
 
 export function firstStringField(record: Record<string, unknown>, keys: readonly string[]): string {
@@ -665,9 +695,10 @@ function extractSearchResults(result: unknown, limit = 6): SearchResultRow[] {
 
 function toolErrorText(part: ToolPart, result: Record<string, unknown>): string {
   const extractedError = extractToolErrorMessage(part.result)
+  const copy = toolExtras()
 
   if (part.isError) {
-    return extractedError || (typeof part.result === 'string' && part.result.trim()) || 'Tool returned an error.'
+    return extractedError || (typeof part.result === 'string' && part.result.trim()) || copy.returnedError
   }
 
   if (typeof result.error === 'string' && result.error.trim()) {
@@ -679,11 +710,11 @@ function toolErrorText(part: ToolPart, result: Record<string, unknown>): string 
   }
 
   if (result.success === false || result.ok === false) {
-    return firstStringField(result, ['message', 'reason', 'detail']) || 'Tool returned success=false.'
+    return firstStringField(result, ['message', 'reason', 'detail']) || copy.returnedSuccessFalse
   }
 
   if (typeof result.status === 'string' && /\b(error|failed|failure)\b/i.test(result.status)) {
-    return firstStringField(result, ['message', 'reason', 'detail']) || `Tool returned status "${result.status}".`
+    return firstStringField(result, ['message', 'reason', 'detail']) || copy.returnedStatus(result.status)
   }
 
   // A non-zero exit code alone is a weak failure signal: grep returns 1 on
@@ -698,7 +729,11 @@ function toolErrorText(part: ToolPart, result: Record<string, unknown>): string 
   if (exit !== null && exit !== 0) {
     const hasOutput = Boolean(firstStringField(result, ['output', 'stdout', 'stderr', 'output_preview'])?.trim())
 
-    return hasOutput ? '' : `Command failed with exit code ${exit}.`
+    if (hasOutput) {
+      return ''
+    }
+
+    return copy.commandFailedExit(exit)
   }
 
   return ''
@@ -882,7 +917,7 @@ function formatCronTime(iso: string): string {
     return iso
   }
 
-  return new Date(ts).toLocaleString(undefined, {
+  return new Date(ts).toLocaleString(intlLocaleTag(), {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -891,10 +926,15 @@ function formatCronTime(iso: string): string {
 }
 
 function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
+  const copy = toolExtras()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
-    return jobs.length ? `${jobs.length} cron job${jobs.length === 1 ? '' : 's'}` : 'No cron jobs'
+    if (!jobs.length) {
+      return copy.noCronJobs
+    }
+
+    return copy.cronJobCount(jobs.length)
   }
 
   const message = firstStringField(resultRecord, ['message'])
@@ -903,26 +943,27 @@ function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Reco
     return message
   }
 
-  const action = firstStringField(argsRecord, ['action']) || 'manage'
+  const action = firstStringField(argsRecord, ['action']) || copy.cronManageFallback
   const name = firstStringField(resultRecord, ['name']) || firstStringField(argsRecord, ['name', 'job_id'])
   const label = capitalize(action)
 
-  return name ? `${label} ${name}` : `Cron ${action}`
+  return name ? `${label} ${name}` : copy.cronAction(action)
 }
 
 function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
+  const copy = toolExtras()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
     if (!jobs.length) {
-      return 'No cron jobs scheduled'
+      return copy.noCronJobsScheduled
     }
 
     return jobs
       .slice(0, 20)
       .map(job => {
         const row = isRecord(job) ? job : {}
-        const name = firstStringField(row, ['name', 'id']) || 'job'
+        const name = firstStringField(row, ['name', 'id']) || copy.cronJobFallback
         const sched = firstStringField(row, ['schedule_display', 'schedule'])
 
         return sched ? `- ${name} · ${sched}` : `- ${name}`
@@ -933,10 +974,10 @@ function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record
   const nextRun = cronScalar(resultRecord.next_run_at)
 
   const rows: [string, string][] = [
-    ['Schedule', cronScalar(resultRecord.schedule)],
-    ['Repeat', cronScalar(resultRecord.repeat)],
-    ['Delivery', cronScalar(resultRecord.deliver)],
-    ['Next run', nextRun ? formatCronTime(nextRun) : '']
+    [copy.cronSchedule, cronScalar(resultRecord.schedule)],
+    [copy.cronRepeat, cronScalar(resultRecord.repeat)],
+    [copy.cronDelivery, cronScalar(resultRecord.deliver)],
+    [copy.cronNextRun, nextRun ? formatCronTime(nextRun) : '']
   ]
 
   const lines = rows.filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`)
@@ -950,6 +991,7 @@ function toolSubtitle(
   resultRecord: Record<string, unknown>
 ): string {
   const toolName = part.toolName
+  const copy = toolExtras()
 
   if (toolName === 'browser_navigate') {
     const url =
@@ -957,23 +999,27 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : 'Navigated in browser'
+    return url ? hostnameOf(url) : copy.navigatedInBrowser
   }
 
   if (toolName === 'browser_snapshot') {
     const snapshot = firstStringField(resultRecord, ['snapshot'])
 
-    return snapshot ? summarizeBrowserSnapshot(snapshot) : 'Captured a browser accessibility snapshot'
+    return snapshot ? summarizeBrowserSnapshot(snapshot) : copy.capturedSnapshot
   }
 
   if (toolName === 'browser_click') {
     const clicked = firstStringField(resultRecord, ['clicked']) || firstStringField(argsRecord, ['ref', 'target'])
 
     if (!clicked) {
-      return 'Clicked on page'
+      return copy.clickedOnPage
     }
 
-    return clicked.startsWith('@') ? `Clicked page element (internal ref ${clicked})` : `Clicked ${clicked}`
+    if (clicked.startsWith('@')) {
+      return copy.clickedInternalRef(clicked)
+    }
+
+    return copy.clickedTarget(clicked)
   }
 
   if (toolName === 'browser_fill' || toolName === 'browser_type') {
@@ -981,15 +1027,20 @@ function toolSubtitle(
     const value = firstStringField(argsRecord, ['value', 'text'])
 
     return (
-      [field && `Field: ${field}`, value && `Value: ${compactPreview(value, 42)}`].filter(Boolean).join(' · ') ||
-      'Filled page input'
+      [field && copy.fieldLabel(field), value && copy.valueLabel(compactPreview(value, 42))]
+        .filter(Boolean)
+        .join(' · ') || copy.filledPageInput
     )
   }
 
   if (toolName === 'web_search') {
     const query = firstStringField(argsRecord, ['search_term', 'query']) || contextValue(argsRecord)
 
-    return query ? `Query: ${query}` : 'Queried web sources'
+    if (query) {
+      return copy.queryLabel(query)
+    }
+
+    return copy.queriedWebSources
   }
 
   if (toolName === 'terminal' || toolName === 'execute_code') {
@@ -1014,7 +1065,7 @@ function toolSubtitle(
 
     const command = firstStringField(argsRecord, ['context', 'preview', 'command', 'code']) || contextValue(argsRecord)
 
-    return command ? '' : 'Executed command'
+    return command ? '' : copy.executedCommand
   }
 
   if (toolName === 'read_file' || isFileEditTool(toolName)) {
@@ -1032,7 +1083,7 @@ function toolSubtitle(
       return fallbackDetailText(argsRecord, resultRecord)
     }
 
-    return inlineDiffFromResult(resultRecord) ? 'Changed file' : ''
+    return inlineDiffFromResult(resultRecord) ? copy.changedFile : ''
   }
 
   if (toolName === 'web_extract') {
@@ -1041,7 +1092,7 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : 'Fetched webpage'
+    return url ? hostnameOf(url) : copy.fetchedWebpage
   }
 
   if (toolName === 'memory') {
@@ -1064,12 +1115,14 @@ function toolSubtitle(
 }
 
 function toolDetailLabel(toolName: string): string {
+  const copy = toolExtras()
+
   if (toolName === 'web_search') {
-    return 'Details'
+    return copy.details
   }
 
   if (toolName === 'browser_snapshot') {
-    return 'Snapshot summary'
+    return copy.snapshotSummary
   }
 
   return ''
@@ -1173,9 +1226,11 @@ function toolDetailText(
       return detail
     }
 
+    const copy = toolExtras()
+
     return detail
-      .replace(/^\s*-\s*Duration\s+S\s*:\s*[-+]?[\d.]+(?:e[-+]?\d+)?\s*$/gim, `- Duration: ${duration}`)
-      .replace(/\bDuration\s+S\s*:/gi, 'Duration:')
+      .replace(/^\s*-\s*Duration\s+S\s*:\s*[-+]?[\d.]+(?:e[-+]?\d+)?\s*$/gim, copy.durationLine(duration))
+      .replace(/\bDuration\s+S\s*:/gi, copy.durationPrefix)
   }
 
   if (part.toolName === 'cronjob') {
@@ -1477,7 +1532,7 @@ export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
   return {
     countLabel: resultCount ? formatCountLabel(resultCount) : undefined,
     detail,
-    detailLabel: error ? 'Error details' : toolDetailLabel(part.toolName),
+    detailLabel: error ? toolExtras().errorDetails : toolDetailLabel(part.toolName),
     durationLabel: durationLabel(resultRecord),
     icon: meta.icon,
     imageUrl: toolImageUrl(argsRecord, resultRecord),

@@ -9,7 +9,46 @@ import path from 'node:path'
 const fsp = fs.promises
 const DEFAULT_MAX_DEPTH = 3
 const MAX_CONCURRENCY = 32
-const JUNK_DIRS = new Set(['Applications', 'Library', 'node_modules', 'site-packages', 'vendor', 'venv'])
+
+const JUNK_DIRS = new Set([
+  '.cache',
+  '.cargo',
+  '.gradle',
+  '.m2',
+  '.npm',
+  '.rustup',
+  '.venv',
+  '__pycache__',
+  'AppData',
+  'Application Data',
+  'Applications',
+  'Contacts',
+  'Favorites',
+  'Library',
+  'Links',
+  'Local Settings',
+  'Music',
+  'OneDrive',
+  'PerfLogs',
+  'Pictures',
+  'Saved Games',
+  'Searches',
+  'Videos',
+  'build',
+  'dist',
+  'node_modules',
+  'site-packages',
+  'target',
+  'vendor',
+  'venv'
+])
+
+const JUNK_DIRS_LOWER = new Set([...JUNK_DIRS].map(name => name.toLowerCase()))
+const IS_WINDOWS = process.platform === 'win32'
+
+function isJunkDir(name: string): boolean {
+  return JUNK_DIRS.has(name) || (IS_WINDOWS && JUNK_DIRS_LOWER.has(name.toLowerCase()))
+}
 
 export interface RepoScanOptions {
   maxDepth?: number
@@ -156,7 +195,7 @@ export async function scanGitRepos(roots: string[], options: RepoScanOptions = {
     }
 
     const subdirs = entries
-      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !JUNK_DIRS.has(entry.name))
+      .filter(entry => entry.isDirectory() && !entry.name.startsWith('.') && !isJunkDir(entry.name))
       .map(entry => path.join(dir, entry.name))
 
     await mapLimit(subdirs, MAX_CONCURRENCY, subdir => walk(subdir, depth + 1))

@@ -1,8 +1,19 @@
 import assert from 'node:assert/strict'
 
-import { test } from 'vitest'
+import { test, vi } from 'vitest'
 
-import { parseDefaultDistro, resolvePickerDefaultPath, wslPosixToWindowsAccessible } from './wsl-path-bridge'
+const execFileSyncMock = vi.hoisted(() => vi.fn())
+
+vi.mock('node:child_process', () => ({
+  execFileSync: execFileSyncMock
+}))
+
+import {
+  parseDefaultDistro,
+  resolveLocalReadPath,
+  resolvePickerDefaultPath,
+  wslPosixToWindowsAccessible
+} from './wsl-path-bridge'
 
 test('parseDefaultDistro reads the first distro from clean utf-8 output', () => {
   assert.equal(parseDefaultDistro('Ubuntu\nDebian\n'), 'Ubuntu')
@@ -38,4 +49,35 @@ test('resolvePickerDefaultPath bridges a WSL cwd but passes Windows paths and em
   assert.equal(resolvePickerDefaultPath('/home/alex', 'Ubuntu'), '\\\\wsl.localhost\\Ubuntu\\home\\alex')
   assert.equal(resolvePickerDefaultPath('C:\\proj', 'Ubuntu'), 'C:\\proj')
   assert.equal(resolvePickerDefaultPath(undefined, 'Ubuntu'), undefined)
+})
+
+test('normal Windows paths never spawn wsl.exe eagerly', () => {
+  execFileSyncMock.mockClear()
+
+  assert.equal(resolveLocalReadPath('C:\\Users\\alex\\project'), 'C:\\Users\\alex\\project')
+  assert.equal(resolveLocalReadPath(''), '')
+  assert.equal(resolvePickerDefaultPath('C:\\Users\\alex\\project'), 'C:\\Users\\alex\\project')
+  assert.equal(resolvePickerDefaultPath(undefined), undefined)
+  assert.equal(wslPosixToWindowsAccessible('C:\\Users\\alex\\project'), 'C:\\Users\\alex\\project')
+  assert.equal(wslPosixToWindowsAccessible('/mnt/c/Users/alex'), 'C:\\Users\\alex')
+  assert.equal(execFileSyncMock.mock.calls.length, 0)
+})
+
+test('parseDefaultDistro strips UTF-8 BOM and replacement chars', () => {
+  assert.equal(parseDefaultDistro('\uFEFF* Ubuntu\uFFFD\r\nDebian\r\n'), 'Ubuntu')
+})
+
+test('wslPosixToWindowsAccessible preserves explicit WSL UNC paths without double-prefixing and does not normalize arbitrary SMB UNC', () => {
+  assert.equal(
+    wslPosixToWindowsAccessible('//wsl.localhost/Ubuntu/home/alex/proj', 'Ubuntu'),
+    '\\\\wsl.localhost\\Ubuntu\\home\\alex\\proj'
+  )
+  assert.equal(wslPosixToWindowsAccessible('//wsl$/Ubuntu/home/alex', 'Ubuntu'), '\\\\wsl$\\Ubuntu\\home\\alex')
+  assert.equal(
+    resolveLocalReadPath('//wsl.localhost/Ubuntu/home/alex/proj', 'Ubuntu'),
+    '\\\\wsl.localhost\\Ubuntu\\home\\alex\\proj'
+  )
+  assert.equal(wslPosixToWindowsAccessible('//attacker.evil/share/file.txt', 'Ubuntu'), '//attacker.evil/share/file.txt')
+  assert.equal(resolveLocalReadPath('//attacker.evil/share/file.txt', 'Ubuntu'), '//attacker.evil/share/file.txt')
+  assert.equal(wslPosixToWindowsAccessible('//?/C:/Windows/System32', 'Ubuntu'), '//?/C:/Windows/System32')
 })

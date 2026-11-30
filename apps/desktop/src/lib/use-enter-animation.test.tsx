@@ -64,19 +64,16 @@ describe('useEnterAnimation', () => {
   })
 
   /**
-   * The animation fills forwards, so any value in its last keyframe is held in
-   * the animation origin of the cascade for the life of the element — above
-   * the stylesheet. Naming an end opacity therefore doesn't just finish the
-   * fade, it permanently overrules whatever opacity CSS wants the element to
-   * rest at, and transcript scaffolding rests dimmed. Rows that animated in
-   * during the turn stayed bright while their rehydrated neighbours faded, and
-   * no hover could lift the bright ones because the sheet had lost the
-   * argument. Opacity has to be left to CSS at the end.
+   * The animation uses `fill: 'backwards'` (not `'both'`) and omits `opacity`
+   * from the final keyframe so that once the 180ms enter finishes, neither
+   * opacity nor transform stays pinned in the animation origin of the cascade.
+   * Resting opacity and hover states remain governed purely by the stylesheet,
+   * and no stale transform compositing layer is left behind on transcript rows.
    */
   it('leaves the resting opacity to the stylesheet', () => {
     const played = mountAnimated(true, 'resting-opacity')
 
-    expect(played?.options.fill).toBe('both')
+    expect(played?.options.fill).toBe('backwards')
     expect(played?.keyframes.at(-1)).not.toHaveProperty('opacity')
   })
 })

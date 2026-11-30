@@ -3251,6 +3251,10 @@ def _save_provider_models_cache(data: dict) -> None:
         pass
 
 
+_EMPTY_PROVIDER_MODELS_COOLDOWN: dict[tuple[str, str], float] = {}
+_EMPTY_PROVIDER_MODELS_TTL = 120.0
+
+
 def cached_provider_model_ids(
     provider: Optional[str],
     *,
@@ -3288,9 +3292,18 @@ def cached_provider_model_ids(
             _spawn_swr_refresh(normalized)
             return list(entry["models"])
 
+    # Short in-memory cooldown when a provider's live fetch recently failed or
+    # returned empty (prevents hammering unreachable/401 endpoints on every open).
+    cooldown_key = (normalized, fp)
+    if not force_refresh:
+        last_empty = _EMPTY_PROVIDER_MODELS_COOLDOWN.get(cooldown_key)
+        if last_empty is not None and (now - last_empty) < _EMPTY_PROVIDER_MODELS_TTL:
+            return []
+
     # Cache miss / stale / forced refresh — call the live path.
     live = provider_model_ids(normalized, force_refresh=force_refresh)
     if live:
+        _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(cooldown_key, None)
         cache[normalized] = {
             "fp": fp,
             "at": now,
@@ -3298,6 +3311,8 @@ def cached_provider_model_ids(
         }
         _save_provider_models_cache(cache)
         return list(live)
+
+    _EMPTY_PROVIDER_MODELS_COOLDOWN[cooldown_key] = now
 
     # Live fetch returned nothing. If we have a stale entry with the
     # SAME fingerprint, prefer it over an empty result — stale data
@@ -3321,12 +3336,15 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     """
     try:
         if provider is None:
+            _EMPTY_PROVIDER_MODELS_COOLDOWN.clear()
             path = _provider_models_cache_path()
             if path.exists():
                 path.unlink()
             return
-        cache = _load_provider_models_cache()
         normalized = normalize_provider(provider) or provider or ""
+        for key in [k for k in _EMPTY_PROVIDER_MODELS_COOLDOWN if k[0] == normalized]:
+            _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(key, None)
+        cache = _load_provider_models_cache()
         if normalized in cache:
             del cache[normalized]
             _save_provider_models_cache(cache)

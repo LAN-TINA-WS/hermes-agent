@@ -1,3 +1,4 @@
+import { translateNow } from '@/i18n/runtime'
 import type { CronJob } from '@/types/hermes'
 
 // Status-pip color per cron job state. Single source for the sidebar section and
@@ -7,7 +8,7 @@ export const STATE_DOT: Record<string, string> = {
   disabled: 'bg-(--ui-text-quaternary)',
   enabled: 'bg-primary',
   error: 'bg-destructive',
-  paused: 'bg-amber-500',
+  paused: 'bg-(--ui-yellow)',
   running: 'bg-primary',
   scheduled: 'bg-primary'
 }
@@ -24,6 +25,7 @@ export function jobState(job: CronJob): string {
 export function jobTitle(job: CronJob): string {
   const pick = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
   const clip = (v: string) => (v.length > 60 ? `${v.slice(0, 60)}…` : v)
+  const fallback = translateNow('shellExtras.cronJobFallback')
 
-  return pick(job.name) || clip(pick(job.prompt)) || clip(pick(job.script)) || job.id || 'Cron job'
+  return pick(job.name) || clip(pick(job.prompt)) || clip(pick(job.script)) || job.id || fallback
 }

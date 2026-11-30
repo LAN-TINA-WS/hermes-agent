@@ -1192,6 +1192,8 @@ class WeixinAdapter(BasePlatformAdapter):
         self._poll_session: Optional[aiohttp.ClientSession] = None
         self._send_session: Optional[aiohttp.ClientSession] = None
         self._poll_task: Optional[asyncio.Task] = None
+        self._bg_tasks: set[asyncio.Task] = set()
+        self._session_expired_degraded: bool = False
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
 
         self._account_id = str(extra.get("account_id") or _wx_secret("WEIXIN_ACCOUNT_ID", "")).strip()
@@ -1232,10 +1234,10 @@ class WeixinAdapter(BasePlatformAdapter):
         self._group_policy = str(extra.get("group_policy") or os.getenv("WEIXIN_GROUP_POLICY", "disabled")).strip().lower()
         allow_from = extra.get("allow_from")
         if allow_from is None:
-            allow_from = os.getenv("WEIXIN_ALLOWED_USERS", "")
+            allow_from = _wx_secret("WEIXIN_ALLOWED_USERS", "") or ""
         group_allow_from = extra.get("group_allow_from")
         if group_allow_from is None:
-            group_allow_from = os.getenv("WEIXIN_GROUP_ALLOWED_USERS", "")
+            group_allow_from = _wx_secret("WEIXIN_GROUP_ALLOWED_USERS", "") or ""
         self._allow_from = self._coerce_list(allow_from)
         self._group_allow_from = self._coerce_list(group_allow_from)
         self._split_multiline_messages = _coerce_bool(
@@ -1368,6 +1370,16 @@ class WeixinAdapter(BasePlatformAdapter):
             )
         return True
 
+    def _spawn_bg_task(self, coro) -> asyncio.Task:
+        """Spawn a tracked background task cancelled cleanly on disconnect()."""
+        tasks = getattr(self, "_bg_tasks", None)
+        if tasks is None:
+            tasks = self._bg_tasks = set()
+        task = asyncio.create_task(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+        return task
+
     async def disconnect(self) -> None:
         _LIVE_ADAPTERS.pop(self._token, None)
         self._running = False
@@ -1376,6 +1388,22 @@ class WeixinAdapter(BasePlatformAdapter):
                 task.cancel()
         self._pending_text_batches.clear()
         self._pending_text_batch_tasks.clear()
+        bg_tasks = list(getattr(self, "_bg_tasks", ()) or ())
+        if bg_tasks:
+            current = asyncio.current_task()
+            to_cancel = [t for t in bg_tasks if t is not current and not t.done()]
+            for task in to_cancel:
+                task.cancel()
+            if to_cancel:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(*to_cancel, return_exceptions=True),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    pass
+            if hasattr(self, "_bg_tasks"):
+                self._bg_tasks.clear()
         await self._close_sessions_and_poll_task()
         self._release_platform_lock()
         self._mark_disconnected()
@@ -1406,6 +1434,16 @@ class WeixinAdapter(BasePlatformAdapter):
                     if (ret == SESSION_EXPIRED_ERRCODE or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, response.get("errmsg"))):
                         logger.error("[%s] Session expired; pausing for 10 minutes", self.name)
+                        self._session_expired_degraded = True
+                        self._write_runtime_status_safe(
+                            "session_expired",
+                            platform_state="disconnected",
+                            error_code="weixin_session_expired",
+                            error_message=(
+                                "Weixin iLink session expired — re-scan QR via "
+                                "`hermes gateway setup` (retrying poll in 10 minutes)"
+                            ),
+                        )
                         await asyncio.sleep(600)
                         consecutive_failures = 0
                         continue
@@ -1424,6 +1462,10 @@ class WeixinAdapter(BasePlatformAdapter):
                         consecutive_failures = 0
                     continue
 
+                if getattr(self, "_session_expired_degraded", False):
+                    self._session_expired_degraded = False
+                    self._mark_connected()
+
                 consecutive_failures = 0
                 new_sync_buf = str(response.get("get_updates_buf") or "")
                 if new_sync_buf:
@@ -1431,7 +1473,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     _save_sync_buf(self._hermes_home, self._account_id, sync_buf)
 
                 for message in response.get("msgs") or []:
-                    asyncio.create_task(self._process_message_safe(message))
+                    self._spawn_bg_task(self._process_message_safe(message))
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -1482,7 +1524,7 @@ class WeixinAdapter(BasePlatformAdapter):
         context_token = str(message.get("context_token") or "").strip()
         if context_token:
             self._token_store.set(self._account_id, sender_id, context_token)
-        asyncio.create_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
+        self._spawn_bg_task(self._maybe_fetch_typing_ticket(sender_id, context_token or None))
 
         media_paths: List[str] = []
         media_types: List[str] = []
@@ -1520,11 +1562,20 @@ class WeixinAdapter(BasePlatformAdapter):
             await self.handle_message(event)
 
     def _open_dm_opted_in(self) -> bool:
-        if os.getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}:
+        if (_wx_secret("GATEWAY_ALLOW_ALL_USERS", "") or "").strip().lower() in {"true", "1", "yes"}:
             return True
-        return os.getenv("WEIXIN_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}
+        return (_wx_secret("WEIXIN_ALLOW_ALL_USERS", "") or "").strip().lower() in {"true", "1", "yes"}
+
+    def _sync_allowlist_from_disk(self) -> None:
+        try:
+            from gateway.pairing import sync_live_adapter_allowlist_from_disk
+
+            sync_live_adapter_allowlist_from_disk(self)
+        except Exception:
+            pass
 
     def _is_dm_allowed(self, sender_id: str) -> bool:
+        self._sync_allowlist_from_disk()
         if self._dm_policy == "disabled":
             return False
         if self._dm_policy == "allowlist":
@@ -1534,6 +1585,7 @@ class WeixinAdapter(BasePlatformAdapter):
         return False
 
     def _is_dm_intake_allowed(self, sender_id: str) -> bool:
+        self._sync_allowlist_from_disk()
         if self._dm_policy == "disabled":
             return False
         if self._dm_policy == "allowlist":

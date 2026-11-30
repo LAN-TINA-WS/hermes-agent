@@ -15,14 +15,29 @@ Run as a module to print edge-density stats against real data:
 
 from __future__ import annotations
 
+import copy
 import json
+import os
 import re
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
 from hermes_constants import get_hermes_home
+
+_EXCLUDED_WALK_DIRS = frozenset({".archive", ".hub", "node_modules", ".git"})
+_LEARNING_GRAPH_CACHE_TTL_SECONDS: float = 30.0
+_LEARNING_GRAPH_CACHE_LOCK = threading.Lock()
+_LEARNING_GRAPH_CACHE: dict[str, tuple[tuple, float, dict[str, Any]]] = {}
+
+
+def clear_learning_graph_cache() -> None:
+    """Clear the in-memory cache for :func:`build_learning_graph`."""
+    with _LEARNING_GRAPH_CACHE_LOCK:
+        _LEARNING_GRAPH_CACHE.clear()
 
 
 @dataclass
@@ -45,6 +60,17 @@ def _frontmatter(text: str) -> dict[str, Any]:
         fm, _ = parse_frontmatter(text)
         return fm or {}
     except Exception:
+        try:
+            import yaml
+
+            loader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+            if text.startswith("---"):
+                m = re.search(r"\n---\s*\n", text[3:])
+                if m:
+                    parsed = yaml.load(text[3 : m.start() + 3], Loader=loader)
+                    return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            pass
         return {}
 
 
@@ -76,9 +102,12 @@ def _category(fm: dict[str, Any], skill_md: Path) -> str:
 
 def _iter_skill_files(roots: list[tuple[str, Path]]):
     for source, root in roots:
-        if root.exists():
-            for path in root.rglob("SKILL.md"):
-                yield source, path
+        if not root.exists():
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = [d for d in dirnames if d not in _EXCLUDED_WALK_DIRS]
+            if "SKILL.md" in filenames:
+                yield source, Path(dirpath) / "SKILL.md"
 
 
 def _load_usage() -> dict[str, dict[str, Any]]:
@@ -251,6 +280,47 @@ def _skill_roots() -> list[tuple[str, Path]]:
     return [("base", repo / "skills"), ("profile", home_skills)]
 
 
+def _learning_graph_signature(home: Path, roots: list[tuple[str, Path]]) -> tuple:
+    """Cheap mtime signature over skill roots (1-level), usage, and memory files."""
+    dir_sigs: list[tuple[str, int, int]] = []
+    for _source, root in roots:
+        try:
+            max_m = root.stat().st_mtime_ns
+        except OSError:
+            dir_sigs.append((str(root), 0, 0))
+            continue
+        count = 0
+        try:
+            with os.scandir(root) as it:
+                for entry in it:
+                    if entry.name in _EXCLUDED_WALK_DIRS:
+                        continue
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            count += 1
+                            em = entry.stat(follow_symlinks=False).st_mtime_ns
+                            if em > max_m:
+                                max_m = em
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+        dir_sigs.append((str(root), max_m, count))
+
+    file_sigs: list[tuple[int, int]] = []
+    for fpath in (
+        home / "skills" / ".usage.json",
+        home / "memories" / "MEMORY.md",
+        home / "memories" / "USER.md",
+    ):
+        try:
+            st = fpath.stat()
+            file_sigs.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            file_sigs.append((0, 0))
+    return (tuple(dir_sigs), tuple(file_sigs))
+
+
 def build_learning_graph() -> dict[str, Any]:
     """Full payload for the desktop learning panel.
 
@@ -259,7 +329,22 @@ def build_learning_graph() -> dict[str, Any]:
       (agent-created or used),
     - memory chunks as first-class graph nodes connected to those learned skills.
     """
-    all_skills = build_skill_nodes(_skill_roots())
+    home = get_hermes_home()
+    roots = _skill_roots()
+    cache_key = str(home)
+    sig = _learning_graph_signature(home, roots)
+    now = time.monotonic()
+
+    with _LEARNING_GRAPH_CACHE_LOCK:
+        cached = _LEARNING_GRAPH_CACHE.get(cache_key)
+    if (
+        cached is not None
+        and cached[0] == sig
+        and (now - cached[1]) < _LEARNING_GRAPH_CACHE_TTL_SECONDS
+    ):
+        return copy.deepcopy(cached[2])
+
+    all_skills = build_skill_nodes(roots)
     learned_skills = {
         name: node
         for name, node in all_skills.items()
@@ -306,7 +391,7 @@ def build_learning_graph() -> dict[str, Any]:
             }
         )
 
-    return {
+    payload = {
         "nodes": graph_nodes,
         "edges": [{"source": a, "target": b} for a, b in edges],
         "clusters": [
@@ -321,6 +406,10 @@ def build_learning_graph() -> dict[str, Any]:
             "learned_skills": len(learned_skills),
         },
     }
+    post_sig = _learning_graph_signature(home, roots)
+    with _LEARNING_GRAPH_CACHE_LOCK:
+        _LEARNING_GRAPH_CACHE[cache_key] = (post_sig, time.monotonic(), payload)
+    return copy.deepcopy(payload)
 
 
 if __name__ == "__main__":

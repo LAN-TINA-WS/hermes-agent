@@ -209,6 +209,25 @@ _MAX_SSRF_CONNECT_IPS = 8
 # VPNs, and some cloud internal networks.
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 
+# 198.18.0.0/15 (RFC 2544 benchmarking range) is widely used by Clash / Mihomo /
+# Sing-box TUN-mode Fake-IP DNS resolvers for public domains when no HTTP_PROXY
+# env var is configured. We allow it ONLY when resolving a non-IP public domain
+# name, while still blocking literal 198.18.x.x URLs and internal hostnames.
+_TUN_FAKE_IP_NETWORK = ipaddress.ip_network("198.18.0.0/15")
+_LOCAL_OR_INTERNAL_SUFFIXES = (
+    ".local",
+    ".localhost",
+    ".internal",
+    ".lan",
+    ".home",
+    ".home.arpa",
+    ".corp",
+    ".localdomain",
+    ".intranet",
+    ".private",
+    ".arpa",
+)
+
 # ---------------------------------------------------------------------------
 # Global toggle: allow private/internal IP resolution
 # ---------------------------------------------------------------------------
@@ -412,6 +431,41 @@ def _allows_private_ip_resolution(hostname: str, scheme: str) -> bool:
     return scheme == "https" and hostname in _TRUSTED_PRIVATE_IP_HOSTS
 
 
+def _is_public_domain_name(hostname: str) -> bool:
+    """Return True when *hostname* is a non-IP, multi-label public domain name."""
+    if not hostname or "." not in hostname:
+        return False
+    if hostname in _BLOCKED_HOSTNAMES or hostname == "localhost":
+        return False
+    try:
+        ipaddress.ip_address(hostname)
+        return False
+    except ValueError:
+        pass
+    for suffix in _LOCAL_OR_INTERNAL_SUFFIXES:
+        if hostname.endswith(suffix):
+            return False
+    tld = hostname.rsplit(".", 1)[-1]
+    if len(tld) < 2 or not (tld.isalpha() or tld.startswith("xn--")):
+        return False
+    return True
+
+
+def _is_tun_fake_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True when *ip* is in the RFC 2544 benchmark / TUN Fake-IP pool."""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return ip.ipv4_mapped in _TUN_FAKE_IP_NETWORK
+    return ip in _TUN_FAKE_IP_NETWORK
+
+
+def _allows_tun_fake_ip(
+    hostname: str,
+    ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> bool:
+    """Allow RFC 2544 Fake-IPs (198.18.0.0/15) only when resolving a public domain."""
+    return _is_tun_fake_ip(ip) and _is_public_domain_name(hostname)
+
+
 def is_safe_url(url: str) -> bool:
     """Return True if the URL target is not a private/internal address.
 
@@ -492,7 +546,12 @@ def is_safe_url(url: str) -> bool:
                 )
                 return False
 
-            if not allow_all_private and not allow_private_ip and _is_blocked_ip(ip):
+            if (
+                not allow_all_private
+                and not allow_private_ip
+                and not _allows_tun_fake_ip(hostname, ip)
+                and _is_blocked_ip(ip)
+            ):
                 logger.warning(
                     "Blocked request to private/internal address: %s -> %s",
                     hostname, ip_str,
@@ -581,7 +640,12 @@ def _resolved_http_connect_ips(host: str, port: int, scheme: str) -> list[str]:
                 f"Blocked request to cloud metadata address during connect: {hostname} -> {ip_str}"
             )
 
-        if not allow_all_private and not allow_private_ip and _is_blocked_ip(ip):
+        if (
+            not allow_all_private
+            and not allow_private_ip
+            and not _allows_tun_fake_ip(hostname, ip)
+            and _is_blocked_ip(ip)
+        ):
             raise SSRFConnectionBlocked(
                 f"Blocked request to private/internal address during connect: {hostname} -> {ip_str}"
             )

@@ -795,9 +795,12 @@ class SessionSchemaMixin:
         # before the fix.  It was previously gated at ``current_version <
         # 12`` which never re-ran for already-v12+ databases.
         try:
-            cursor.execute(
-                "UPDATE messages SET active = 1 WHERE active IS NULL"
-            )
+            if cursor.execute(
+                "SELECT 1 FROM messages WHERE active IS NULL LIMIT 1"
+            ).fetchone() is not None:
+                cursor.execute(
+                    "UPDATE messages SET active = 1 WHERE active IS NULL"
+                )
         except sqlite3.OperationalError:
             pass
 
@@ -1053,6 +1056,63 @@ class SessionSchemaMixin:
                 # rows, but clear migrated rows so future writes do not keep
                 # one large prompt copy per session.
                 self._dedupe_legacy_system_prompts(cursor)
+
+            if current_version < 26:
+                # v26: per-day usage rollup table (session_daily_usage) and
+                # covering performance indexes for Insights / sidebar / preview
+                # queries. Also declared in SCHEMA_SQL / DEFERRED_INDEX_SQL for
+                # fresh DBs; repeated idempotently here as the explicit v25->v26
+                # migration step.
+                try:
+                    cursor.execute(
+                        """CREATE TABLE IF NOT EXISTS session_daily_usage (
+                               day TEXT NOT NULL,
+                               session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                               model TEXT NOT NULL,
+                               billing_provider TEXT NOT NULL DEFAULT '',
+                               billing_base_url TEXT NOT NULL DEFAULT '',
+                               billing_mode TEXT NOT NULL DEFAULT '',
+                               task TEXT NOT NULL DEFAULT '',
+                               api_call_count INTEGER NOT NULL DEFAULT 0,
+                               input_tokens INTEGER NOT NULL DEFAULT 0,
+                               output_tokens INTEGER NOT NULL DEFAULT 0,
+                               cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                               cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                               reasoning_tokens INTEGER NOT NULL DEFAULT 0,
+                               estimated_cost_usd REAL NOT NULL DEFAULT 0,
+                               actual_cost_usd REAL NOT NULL DEFAULT 0,
+                               PRIMARY KEY (day, session_id, model, billing_provider, billing_base_url, billing_mode, task)
+                           )"""
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_daily_usage_day "
+                        "ON session_daily_usage(day)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_session_daily_usage_session "
+                        "ON session_daily_usage(session_id)"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_messages_tool_name_by_session "
+                        "ON messages(session_id, tool_name) "
+                        "WHERE role = 'tool' AND tool_name IS NOT NULL"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_messages_session_user_ts "
+                        "ON messages(session_id, timestamp, id) "
+                        "WHERE role = 'user' AND content IS NOT NULL"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_sessions_pinned "
+                        "ON sessions(pinned, started_at DESC) WHERE pinned = 1"
+                    )
+                    cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_messages_timestamp_role "
+                        "ON messages(timestamp, role) "
+                        "WHERE role IN ('tool', 'assistant')"
+                    )
+                except sqlite3.OperationalError as exc:
+                    logger.debug("v26 daily usage / index migration skipped: %s", exc)
 
             # The FTS storage layout is versioned independently of the main
             # schema (see the v23 note above). Stamp the current layout so the

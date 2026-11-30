@@ -14,6 +14,15 @@ interface SessionPickerOverlayProps {
  */
 export function SessionPickerOverlay({ onResume }: SessionPickerOverlayProps) {
   const open = useStore($sessionPickerOpen)
+
+  if (!open) {
+    return null
+  }
+
+  return <SessionPickerOverlayInner onResume={onResume} />
+}
+
+function SessionPickerOverlayInner({ onResume }: SessionPickerOverlayProps) {
   const gatewayOpen = useStore($gatewayState) === 'open'
   const activeStoredSessionId = useStore($selectedStoredSessionId)
 
@@ -26,7 +35,7 @@ export function SessionPickerOverlay({ onResume }: SessionPickerOverlayProps) {
       activeStoredSessionId={activeStoredSessionId}
       onOpenChange={setSessionPickerOpen}
       onResume={onResume}
-      open={open}
+      open
     />
   )
 }

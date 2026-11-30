@@ -20,6 +20,7 @@ export interface PreviewWatcherRegistryDeps {
   statSync?: (targetPath: string) => { isDirectory: () => boolean }
   debounceMs?: number
   makeId?: () => string
+  platform?: NodeJS.Platform
   onError?: (error: unknown, watchPath: string) => void
 }
 
@@ -55,6 +56,7 @@ export function createPreviewWatcherRegistry(deps: PreviewWatcherRegistryDeps = 
   const statSync = deps.statSync ?? (targetPath => fs.statSync(targetPath))
   const debounceMs = deps.debounceMs ?? PREVIEW_WATCH_DEBOUNCE_MS
   const makeId = deps.makeId ?? (() => crypto.randomBytes(12).toString('base64url'))
+  const platform = deps.platform ?? process.platform
   const watchers = new Map<string, WatcherEntry>()
 
   const stop = (id: string): boolean => {
@@ -99,7 +101,15 @@ export function createPreviewWatcherRegistry(deps: PreviewWatcherRegistryDeps = 
     watchDirectory({ dirPath, sender, urlFromPath }): { id: string; path: string } {
       const watchDir = path.resolve(String(dirPath || ''))
 
-      if (!fileExists(watchDir) || !statSync(watchDir).isDirectory()) {
+      let isDir = false
+
+      try {
+        isDir = statSync(watchDir).isDirectory()
+      } catch {
+        isDir = false
+      }
+
+      if (!isDir) {
         throw new Error(`Not a directory: ${watchDir}`)
       }
 
@@ -194,8 +204,13 @@ export function createPreviewWatcherRegistry(deps: PreviewWatcherRegistryDeps = 
           }
 
           const changedName = filename ? path.basename(String(filename)) : ''
+          const nameMatches =
+            !changedName ||
+            (platform === 'win32'
+              ? changedName.toLowerCase() === targetName.toLowerCase()
+              : changedName === targetName)
 
-          if (changedName && changedName !== targetName) {
+          if (!nameMatches) {
             return
           }
 
@@ -206,12 +221,19 @@ export function createPreviewWatcherRegistry(deps: PreviewWatcherRegistryDeps = 
           timer = setTimeout(() => {
             timer = null
 
-            if (closed || sender.isDestroyed() || !fileExists(filePath)) {
+            if (closed || sender.isDestroyed()) {
               return
             }
 
+            const exists = fileExists(filePath)
+
             try {
-              sender.send('hermes:preview-file-changed', { id, path: filePath, url: urlFromPath(filePath) })
+              sender.send(
+                'hermes:preview-file-changed',
+                exists
+                  ? { id, path: filePath, url: urlFromPath(filePath) }
+                  : { deleted: true, id, path: filePath, url: urlFromPath(filePath) }
+              )
             } catch {
               stop(id)
             }

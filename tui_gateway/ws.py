@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import ipaddress
 import json
 import logging
 import socket
@@ -40,8 +41,12 @@ _log = logging.getLogger(__name__)
 # threads from a wedged socket.
 _WS_WRITE_TIMEOUT_S = 10.0
 # Per-frame socket write timeout inside _safe_send_many so a half-open / stalled
-# TCP peer cannot wedge _send_lock forever.
+# remote TCP peer cannot wedge _send_lock forever.
 _WS_SEND_TIMEOUT_S = 10.0
+# Loopback peers (local Desktop WebSocket on 127.0.0.1 / ::1 / localhost) use a
+# much wider per-frame send timeout so routine 10-60s Windows GIL stalls never
+# kill a healthy local connection mid-turn.
+_WS_LOOPBACK_SEND_TIMEOUT_S = 120.0
 # Max in-flight send tasks allowed to queue behind _send_lock before we drop and
 # close a severely backpressured connection instead of leaking unbounded tasks.
 _WS_MAX_PENDING_SEND_TASKS = 64
@@ -431,8 +436,16 @@ class WSTransport:
         await self._safe_send_many(batch)
         return not self._closed
 
+    def _effective_send_timeout(self) -> float:
+        return (
+            _WS_LOOPBACK_SEND_TIMEOUT_S
+            if _is_loopback_peer(self._peer)
+            else _WS_SEND_TIMEOUT_S
+        )
+
     async def _safe_send_many(self, lines: list[str]) -> None:
         """Send one indivisible batch of pre-serialized frames in wire order."""
+        send_timeout = self._effective_send_timeout()
         async with self._send_lock:
             if self._closed:
                 return
@@ -442,13 +455,13 @@ class WSTransport:
                         return
                     await asyncio.wait_for(
                         self._ws.send_text(line),
-                        timeout=_WS_SEND_TIMEOUT_S,
+                        timeout=send_timeout,
                     )
             except asyncio.TimeoutError:
                 self._closed = True
                 _log.warning(
                     "ws send timed out after %.1fs peer=%s — closing stalled transport",
-                    _WS_SEND_TIMEOUT_S,
+                    send_timeout,
                     self._peer,
                 )
                 await self._close_ws_best_effort()
@@ -473,6 +486,39 @@ class WSTransport:
         if handle is not None:
             handle.cancel()
             self._token_flush_handle = None
+
+
+def _is_loopback_peer(peer: str | None) -> bool:
+    """Return True when ``peer`` (``host:port`` or bare host) is a loopback address."""
+    raw = str(peer or "").strip().lower()
+    if not raw or raw == "unknown":
+        return False
+    host = raw
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end > 1:
+            host = raw[1:end]
+    elif raw.count(":") == 1:
+        host = raw.rsplit(":", 1)[0]
+    elif raw.count(":") > 1:
+        try:
+            ipaddress.ip_address(raw)
+            host = raw
+        except ValueError:
+            cand, _, port_part = raw.rpartition(":")
+            if port_part.isdigit():
+                host = cand
+    if "%" in host:
+        host = host.split("%", 1)[0]
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+        if getattr(addr, "ipv4_mapped", None) is not None:
+            addr = addr.ipv4_mapped
+        return bool(addr.is_loopback)
+    except ValueError:
+        return False
 
 
 def _ws_peer_label(ws: Any) -> str:

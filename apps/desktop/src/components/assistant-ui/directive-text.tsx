@@ -6,6 +6,7 @@ import type { FC } from 'react'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 
 import { ZoomableImage } from '@/components/chat/zoomable-image'
+import { Tip } from '@/components/ui/tooltip'
 import type { I18nContextValue } from '@/i18n'
 import { extractEmbeddedImages } from '@/lib/embedded-images'
 import { openExternalLink } from '@/lib/external-link'
@@ -393,10 +394,37 @@ export const DirectiveText: TextMessagePartComponent = ({ text }: TextMessagePar
 const DirectiveImage: FC<{ id: string; label: string }> = ({ id, label }) => {
   const isUrl = /^(?:https?|data):/i.test(id)
   const [src, setSrc] = useState<string | null>(isUrl ? id : null)
-  const [failed, setFailed] = useState(false)
+  const [failed, setFailed] = useState(!id)
 
   useEffect(() => {
-    if (isUrl || !id) {
+    if (!id) {
+      setSrc(null)
+      setFailed(true)
+
+      return
+    }
+
+    if (isUrl) {
+      setSrc(id)
+      setFailed(false)
+
+      return
+    }
+
+    setSrc(null)
+    setFailed(false)
+
+    if (!window.hermesDesktop) {
+      setFailed(true)
+
+      return
+    }
+
+    const remote = isRemoteGateway()
+
+    if (!remote && !window.hermesDesktop.readFileDataUrl) {
+      setFailed(true)
+
       return
     }
 
@@ -404,12 +432,25 @@ const DirectiveImage: FC<{ id: string; label: string }> = ({ id, label }) => {
 
     // Remote gateway: the image lives on the gateway's disk, not ours — fetch
     // it over the authenticated API. Local: read it straight off this disk.
-    const load =
-      window.hermesDesktop && isRemoteGateway() ? gatewayMediaDataUrl(id) : window.hermesDesktop?.readFileDataUrl(id)
+    const load = remote ? gatewayMediaDataUrl(id) : window.hermesDesktop.readFileDataUrl(id)
 
     void Promise.resolve(load)
-      .then(url => alive && url && setSrc(url))
-      .catch(() => alive && setFailed(true))
+      .then(url => {
+        if (!alive) {
+          return
+        }
+
+        if (url) {
+          setSrc(url)
+        } else {
+          setFailed(true)
+        }
+      })
+      .catch(() => {
+        if (alive) {
+          setFailed(true)
+        }
+      })
 
     return () => {
       alive = false
@@ -434,6 +475,8 @@ const DirectiveImage: FC<{ id: string; label: string }> = ({ id, label }) => {
       alt={label}
       className="max-h-48 max-w-full rounded-lg border border-(--ui-stroke-tertiary) object-contain"
       draggable={false}
+      filePath={!isUrl ? id : undefined}
+      onError={() => setFailed(true)}
       slot="aui_directive-image"
       src={src}
     />
@@ -505,29 +548,33 @@ export const SessionRefLink: FC<{
   const resolved = useSessionLinkTitle(value, label)
 
   return (
-    <a
-      {...refAttrs('session', 'wrap-anywhere')}
-      href="#"
-      onClick={event => {
-        event.preventDefault()
-        event.stopPropagation()
-        openSessionRef(value)
-      }}
-      title={value}
-    >
-      <DirectiveIcon type="session" />
-      {resolved}
-    </a>
+    <Tip label={value}>
+      <a
+        {...refAttrs('session', 'wrap-anywhere')}
+        data-directive-id={value}
+        href="#"
+        onClick={event => {
+          event.preventDefault()
+          event.stopPropagation()
+          openSessionRef(value)
+        }}
+      >
+        <DirectiveIcon type="session" />
+        {resolved}
+      </a>
+    </Tip>
   )
 }
 
 /** A skill referenced inside a sent message — the rendered twin of the
  *  composer's slash pill, so a picked skill stays a chip after send. */
 const SlashChip: FC<{ kind: SlashChipKind; label: string; value: string }> = ({ kind, label, value }) => (
-  <span {...refAttrs(kind)} data-slot="aui_slash-chip" title={value}>
-    <DirectiveIcon type={kind} />
-    {label}
-  </span>
+  <Tip label={value}>
+    <span {...refAttrs(kind)} data-directive-id={value} data-slot="aui_slash-chip">
+      <DirectiveIcon type={kind} />
+      {label}
+    </span>
+  </Tip>
 )
 
 /** A directive reference in a sent message. A kind with a `DIRECTIVE_ACTIONS`
@@ -552,15 +599,25 @@ const DirectiveChip: FC<{
   const props = {
     ...refAttrs(type, cn('wrap-anywhere', activate && 'cursor-pointer')),
     'data-directive-id': id,
-    'data-slot': 'aui_directive-chip',
-    title: id
+    'data-slot': 'aui_directive-chip'
   }
 
-  return activate ? (
-    <button {...props} onClick={activate} type="button">
-      {body}
-    </button>
-  ) : (
-    <span {...props}>{body}</span>
+  return (
+    <Tip label={id}>
+      {activate ? (
+        <button
+          {...props}
+          onClick={event => {
+            event.stopPropagation()
+            activate()
+          }}
+          type="button"
+        >
+          {body}
+        </button>
+      ) : (
+        <span {...props}>{body}</span>
+      )}
+    </Tip>
   )
 }

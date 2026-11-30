@@ -12,7 +12,7 @@ import { cn } from '@/lib/utils'
 //     (and stays visible when the row is open).
 //   - The hover background is a tight content-shaped pill — sized to the
 //     title text, NOT the full row — and reaches just past the chevron with
-//     `-mx-1.5 px-1.5` so it reads as a soft hit-target rather than a slab
+//     `-mx-1 px-1` so it reads as a soft hit-target rather than a slab
 //     stretching to the message edge.
 //   - `trailing` overlays the right edge (absolute) and must stay
 //     non-interactive (e.g. a duration timer) — an opacity-0-but-clickable
@@ -37,10 +37,12 @@ export function DisclosureRow({
       <button
         aria-expanded={onToggle ? open : undefined}
         className={cn(
-          // max-w-fit so the click target hugs the title text width — no
-          // background fill, just the cursor + the affordance caret.
-          'flex min-w-0 max-w-fit items-start gap-1.5 text-left transition-colors',
-          onToggle ? 'hover:text-foreground focus-visible:text-foreground focus-visible:outline-none' : 'cursor-default'
+          // Tight content-shaped pill hover target so thinking and tool rows
+          // feel tactile and discoverable without turning into heavy slabs.
+          '-mx-1 flex min-w-0 max-w-fit items-start gap-1.5 rounded-lg px-1 py-0.5 text-left transition-colors',
+          onToggle
+            ? 'hover:bg-(--chrome-action-hover)/75 hover:text-foreground focus-visible:text-foreground focus-visible:outline-none'
+            : 'cursor-default'
         )}
         disabled={!onToggle}
         onClick={onToggle}

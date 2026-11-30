@@ -145,3 +145,34 @@ test('adoptServedDashboardToken falls back to the spawn token when the fetch fai
   assert.equal(logs.length, 1)
   assert.match(logs[0], /could not read served dashboard token \(Hermes backend\): boom/)
 })
+
+test('adoptServedDashboardToken skips GET / when headless is true and stays silent on 404 headless error', async () => {
+  let fetched = 0
+  const logs: string[] = []
+
+  const headlessToken = await adoptServedDashboardToken('http://127.0.0.1:9120', 'spawn-token', {
+    childAlive: () => true,
+    fetchText: async () => {
+      fetched += 1
+
+      return ''
+    },
+    headless: true,
+    rememberLog: line => logs.push(line)
+  })
+
+  assert.equal(headlessToken, 'spawn-token')
+  assert.equal(fetched, 0)
+  assert.equal(logs.length, 0)
+
+  const silent404Token = await adoptServedDashboardToken('http://127.0.0.1:9120', 'spawn-token', {
+    childAlive: () => true,
+    fetchText: async () => {
+      throw new Error('HTTP 404: {"error":"Web UI disabled (headless mode)"}')
+    },
+    rememberLog: line => logs.push(line)
+  })
+
+  assert.equal(silent404Token, 'spawn-token')
+  assert.equal(logs.length, 0)
+})

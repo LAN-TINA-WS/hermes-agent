@@ -1,6 +1,7 @@
 import ignore from 'ignore'
 
 import type { HermesReadDirEntry, HermesReadDirResult } from '@/global'
+import { translateNow } from '@/i18n'
 import { desktopFsCacheKey, desktopGitRoot, readDesktopDir, readDesktopFileDataUrl } from '@/lib/desktop-fs'
 import { ALWAYS_EXCLUDED } from '@/lib/excluded-paths'
 
@@ -158,7 +159,7 @@ async function filterIgnored(entries: HermesReadDirEntry[], rootPath: string, di
 
 export async function readProjectDir(dirPath: string, rootPath = dirPath): Promise<HermesReadDirResult> {
   if (!window.hermesDesktop) {
-    return { entries: [], error: 'no-bridge' }
+    return { entries: [], error: translateNow('rightSidebarExtras.noBridge') }
   }
 
   const result = await readDesktopDir(dirPath)

@@ -1,6 +1,6 @@
 import type { useSensors } from '@dnd-kit/core'
 import type * as React from 'react'
-import { useCallback, useMemo } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { SidebarPanelLabel } from '@/app/shell/sidebar-label'
 import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
@@ -26,6 +26,7 @@ import {
 } from './projects'
 import { ReorderableList, useSortableBindings } from './reorderable-list'
 import { SidebarSessionSkeletons } from './section-states'
+import { RenameSessionDialogHost } from './session-actions-menu'
 import { SidebarSessionRow } from './session-row'
 import { VirtualSessionList } from './virtual-session-list'
 
@@ -56,7 +57,9 @@ function SidebarSectionHeader({
   const labelBody = (
     <>
       {icon}
-      <SidebarPanelLabel>{label}</SidebarPanelLabel>
+      <SidebarPanelLabel className={icon ? 'pl-0.5' : undefined} dotClassName={icon ? 'hidden' : undefined}>
+        {label}
+      </SidebarPanelLabel>
       {meta && <SidebarSectionMeta>{meta}</SidebarSectionMeta>}
     </>
   )
@@ -65,15 +68,19 @@ function SidebarSectionHeader({
     <div className="group/section flex shrink-0 items-center justify-between gap-1 pb-1 pt-1.5">
       {collapsible ? (
         <button
+          aria-expanded={open}
           // min-w-0 lets the label truncate at narrow sidebar widths instead of
           // pushing the header's trailing action icons out of view.
-          className="group/section-label flex w-fit min-w-0 items-center gap-1 bg-transparent text-left leading-none"
+          className="group/section-label flex min-w-0 flex-1 cursor-pointer items-center gap-1 bg-transparent text-left leading-none"
           onClick={onToggle}
           type="button"
         >
           {labelBody}
           <DisclosureCaret
-            className="text-(--ui-text-tertiary) opacity-0 transition group-hover/section-label:opacity-100"
+            className={cn(
+              'text-(--ui-text-tertiary) transition',
+              !open ? 'opacity-65 group-hover/section-label:opacity-100' : 'opacity-0 group-hover/section-label:opacity-100'
+            )}
             open={open}
           />
         </button>
@@ -99,12 +106,15 @@ interface SidebarSessionsSectionProps {
   onTogglePin: (sessionId: string) => void
   onNewSessionInWorkspace?: (path: null | string) => void
   pinned: boolean
+  isSessionPinned?: (session: SessionInfo) => boolean
   rootClassName?: string
   contentClassName?: string
   emptyState: React.ReactNode
   forceEmptyState?: boolean
   headerAction?: React.ReactNode
   footer?: React.ReactNode
+  /** Trailing sections that scroll INSIDE the sessions viewport (e.g. messaging channels). */
+  scrollFooter?: React.ReactNode
   groups?: SidebarSessionGroup[]
   tree?: SidebarWorkspaceTree[]
   // Project overview: when present, render a drill-in list of project rows
@@ -166,12 +176,14 @@ export function SidebarSessionsSection({
   onTogglePin,
   onNewSessionInWorkspace,
   pinned,
+  isSessionPinned,
   rootClassName,
   contentClassName,
   emptyState,
   forceEmptyState = false,
   headerAction,
   footer,
+  scrollFooter,
   groups,
   projectOverview,
   projectOverviewPreviews,
@@ -228,29 +240,49 @@ export function SidebarSessionsSection({
 
   const renderRow = useCallback(
     (session: SessionInfo, draggable: boolean, branchStem?: string) => {
-      const rowProps = {
-        branchStem,
-        isPinned: pinned,
-        isSelected: session.id === activeSessionId,
-        isWorking: workingSessionIdSet.has(session.id),
-        onArchive: () => onArchiveSession(session.id),
-        onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined,
-        onDelete: () => onDeleteSession(session.id),
-        onPin: () => onTogglePin(sessionPinId(session)),
-        onResume: () => onResumeSession(session.id),
-        reorderable: draggable && !branchStem,
-        session,
-        showProfile: showProfileTags
+      const isSelected = session.id === activeSessionId
+      const isWorking = workingSessionIdSet.has(session.id)
+      const rowPinned = isSessionPinned ? isSessionPinned(session) : pinned
+
+      if (draggable && !branchStem) {
+        return (
+          <SortableSidebarSessionRow
+            isPinned={rowPinned}
+            isSelected={isSelected}
+            isWorking={isWorking}
+            key={session.id}
+            onArchiveSession={onArchiveSession}
+            onBranchSession={onBranchSession}
+            onDeleteSession={onDeleteSession}
+            onResumeSession={onResumeSession}
+            onTogglePin={onTogglePin}
+            session={session}
+            showProfile={showProfileTags}
+          />
+        )
       }
 
-      return draggable && !branchStem ? (
-        <SortableSidebarSessionRow key={session.id} {...rowProps} />
-      ) : (
-        <SidebarSessionRow key={session.id} {...rowProps} />
+      return (
+        <SidebarSessionRow
+          branchStem={branchStem}
+          isPinned={rowPinned}
+          isSelected={isSelected}
+          isWorking={isWorking}
+          key={session.id}
+          onArchive={() => onArchiveSession(session.id)}
+          onBranch={onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined}
+          onDelete={() => onDeleteSession(session.id)}
+          onPin={() => onTogglePin(sessionPinId(session))}
+          onResume={() => onResumeSession(session.id)}
+          reorderable={false}
+          session={session}
+          showProfile={showProfileTags}
+        />
       )
     },
     [
       activeSessionId,
+      isSessionPinned,
       onArchiveSession,
       onBranchSession,
       onDeleteSession,
@@ -394,13 +426,14 @@ export function SidebarSessionsSection({
   } else if (flatVirtualized) {
     const virtualClassName = contentClassName
       ?.split(/\s+/)
-      .filter(token => token && !/^(?:compact:|overflow-)/.test(token))
+      .filter(token => token && !/^(?:compact:|overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
       .join(' ')
 
     const virtual = (
       <VirtualSessionList
         activeSessionId={activeSessionId}
         className={virtualClassName}
+        isSessionPinned={isSessionPinned}
         onArchiveSession={onArchiveSession}
         onBranchSession={onBranchSession}
         onDeleteSession={onDeleteSession}
@@ -408,6 +441,14 @@ export function SidebarSessionsSection({
         onTogglePin={onTogglePin}
         pinned={pinned}
         rows={flatRows}
+        scrollFooter={
+          footer || scrollFooter ? (
+            <>
+              {footer}
+              {scrollFooter}
+            </>
+          ) : undefined
+        }
         showProfileTags={showProfileTags}
         sortable={sessionsDraggable}
         workingSessionIdSet={workingSessionIdSet}
@@ -432,41 +473,88 @@ export function SidebarSessionsSection({
     inner = flatRows.map(row => renderListRow(row, false))
   }
 
-  // The virtualizer owns its own scroller, so suppress the wrapper's overflow
-  // to avoid a double scroll container.
-  const resolvedContentClassName = cn(contentClassName, flatVirtualized && 'overflow-y-visible')
+  // The virtualizer owns its own scroller, fade, and bottom padding. Strip
+  // overflow-x-hidden / overflow-y-auto / overscroll-contain / sidebar-scroll-fade
+  // / pb-* and replace with overflow-visible so the CSS Overflow spec doesn't
+  // coerce overflow-y: visible back to auto next to overflow-x: hidden.
+  const resolvedContentClassName = flatVirtualized
+    ? cn(
+        contentClassName
+          ?.split(/\s+/)
+          .filter(token => token && !/^(?:overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
+          .join(' '),
+        'overflow-visible'
+      )
+    : contentClassName
+
   const isFlexFill = Boolean(contentClassName?.includes('flex-1'))
   const disableHeightCollapse = flatVirtualized || sessions.length > 40
+  const scrollContentRef = useRef<HTMLDivElement | null>(null)
+
+  const hasScrollFade =
+    !flatVirtualized && Boolean(resolvedContentClassName?.split(/\s+/).includes('sidebar-scroll-fade'))
+
+  useEffect(() => {
+    const node = scrollContentRef.current
+
+    if (!node || !hasScrollFade) {
+      return
+    }
+
+    const syncScrollTop = () => {
+      const next = node.scrollTop > 2 ? 'true' : 'false'
+
+      if (node.dataset.scrolledTop !== next) {
+        node.dataset.scrolledTop = next
+      }
+    }
+
+    syncScrollTop()
+    node.addEventListener('scroll', syncScrollTop, { passive: true })
+
+    return () => node.removeEventListener('scroll', syncScrollTop)
+  }, [hasScrollFade, isFlexFill, sectionOpen])
 
   return (
-    <SidebarGroup className={rootClassName}>
-      <SidebarSectionHeader
-        action={headerAction}
-        collapsible={collapsible}
-        icon={labelIcon}
-        label={label}
-        meta={labelMeta}
-        onToggle={onToggle}
-        open={sectionOpen}
-      />
-      {isFlexFill ? (
-        sectionOpen && (
-          <SidebarGroupContent
-            className={cn(resolvedContentClassName, collapsible && 'animate-in fade-in-0 slide-in-from-top-1 duration-150')}
-          >
-            {inner}
-            {footer}
-          </SidebarGroupContent>
-        )
-      ) : (
-        <CollapsibleMotion disabled={disableHeightCollapse} open={sectionOpen}>
-          <SidebarGroupContent className={resolvedContentClassName}>
-            {inner}
-            {footer}
-          </SidebarGroupContent>
-        </CollapsibleMotion>
-      )}
-    </SidebarGroup>
+    <RenameSessionDialogHost>
+      <SidebarGroup className={rootClassName}>
+        <SidebarSectionHeader
+          action={headerAction}
+          collapsible={collapsible}
+          icon={labelIcon}
+          label={label}
+          meta={labelMeta}
+          onToggle={onToggle}
+          open={sectionOpen}
+        />
+        {isFlexFill ? (
+          sectionOpen && (
+            <SidebarGroupContent
+              className={cn(
+                resolvedContentClassName,
+                collapsible && 'animate-in fade-in-0 slide-in-from-top-1 duration-150'
+              )}
+              ref={hasScrollFade ? scrollContentRef : undefined}
+            >
+              {inner}
+              {!flatVirtualized && footer}
+              {!flatVirtualized && scrollFooter}
+            </SidebarGroupContent>
+          )
+        ) : (
+          <CollapsibleMotion disabled={disableHeightCollapse} open={sectionOpen}>
+            <SidebarGroupContent
+              className={resolvedContentClassName}
+              ref={hasScrollFade ? scrollContentRef : undefined}
+            >
+              {inner}
+              {!flatVirtualized && footer}
+              {!flatVirtualized && scrollFooter}
+            </SidebarGroupContent>
+          </CollapsibleMotion>
+        )}
+      </SidebarGroup>
+    </RenameSessionDialogHost>
   )
 }
 
@@ -475,15 +563,44 @@ interface SortableSessionRowProps {
   isPinned: boolean
   isSelected: boolean
   isWorking: boolean
-  onArchive: () => void
-  onDelete: () => void
-  onPin: () => void
-  onResume: () => void
+  onArchiveSession: (sessionId: string) => void
+  onBranchSession?: (sessionId: string, profile?: string) => void
+  onDeleteSession: (sessionId: string) => void
+  onResumeSession: (sessionId: string) => void
+  onTogglePin: (sessionId: string) => void
+  showProfile?: boolean
 }
 
-function SortableSidebarSessionRow(props: SortableSessionRowProps) {
-  return <SidebarSessionRow {...props} {...useSortableBindings(props.session.id)} />
-}
+const SortableSidebarSessionRow = memo(function SortableSidebarSessionRow({
+  isPinned,
+  isSelected,
+  isWorking,
+  onArchiveSession,
+  onBranchSession,
+  onDeleteSession,
+  onResumeSession,
+  onTogglePin,
+  session,
+  showProfile
+}: SortableSessionRowProps) {
+  const sortableBindings = useSortableBindings(session.id)
+
+  return (
+    <SidebarSessionRow
+      isPinned={isPinned}
+      isSelected={isSelected}
+      isWorking={isWorking}
+      onArchive={() => onArchiveSession(session.id)}
+      onBranch={onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined}
+      onDelete={() => onDeleteSession(session.id)}
+      onPin={() => onTogglePin(sessionPinId(session))}
+      onResume={() => onResumeSession(session.id)}
+      session={session}
+      showProfile={showProfile}
+      {...sortableBindings}
+    />
+  )
+})
 
 function SortableProjectOverviewRow(props: React.ComponentProps<typeof ProjectOverviewRow>) {
   return <ProjectOverviewRow {...props} {...useSortableBindings(props.project.id)} />

@@ -16,6 +16,7 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from hermes_cli.config import (
+    _CONFIG_LOCK,
     cfg_get,
     load_config,
     save_config,
@@ -98,22 +99,24 @@ def _save_mcp_server(name: str, server_config: dict) -> bool:
             _warning(issue)
         _warning(f"Server '{name}' was NOT saved due to suspicious configuration.")
         return False
-    config = load_config()
-    config.setdefault("mcp_servers", {})[name] = server_config
-    save_config(config)
+    with _CONFIG_LOCK:
+        config = load_config()
+        config.setdefault("mcp_servers", {})[name] = server_config
+        save_config(config)
     return True
 
 
 def _remove_mcp_server(name: str) -> bool:
     """Remove a server from config.yaml.  Returns True if it existed."""
-    config = load_config()
-    servers = config.get("mcp_servers", {})
-    if name not in servers:
-        return False
-    del servers[name]
-    if not servers:
-        config.pop("mcp_servers", None)
-    save_config(config)
+    with _CONFIG_LOCK:
+        config = load_config()
+        servers = config.get("mcp_servers", {})
+        if name not in servers:
+            return False
+        del servers[name]
+        if not servers:
+            config.pop("mcp_servers", None)
+        save_config(config)
     return True
 
 
@@ -141,12 +144,13 @@ def _replace_mcp_servers(servers: Dict[str, dict]) -> Tuple[bool, List[str]]:
     if issues:
         return False, issues
 
-    config = load_config()
-    if servers:
-        config["mcp_servers"] = dict(servers)
-    else:
-        config.pop("mcp_servers", None)
-    save_config(config)
+    with _CONFIG_LOCK:
+        config = load_config()
+        if servers:
+            config["mcp_servers"] = dict(servers)
+        else:
+            config.pop("mcp_servers", None)
+        save_config(config)
     return True, []
 
 
@@ -1048,20 +1052,21 @@ def cmd_mcp_configure(args):
         return
 
     # Update config
-    config = load_config()
-    server_entry = cfg_get(config, "mcp_servers", name, default={})
+    with _CONFIG_LOCK:
+        config = load_config()
+        server_entry = cfg_get(config, "mcp_servers", name, default={})
 
-    if len(chosen) == total:
-        # All selected → remove include/exclude (register all)
-        server_entry.pop("tools", None)
-    else:
-        chosen_names = [tool_names[i] for i in sorted(chosen)]
-        server_entry.setdefault("tools", {})
-        server_entry["tools"]["include"] = chosen_names
-        server_entry["tools"].pop("exclude", None)
+        if len(chosen) == total:
+            # All selected → remove include/exclude (register all)
+            server_entry.pop("tools", None)
+        else:
+            chosen_names = [tool_names[i] for i in sorted(chosen)]
+            server_entry.setdefault("tools", {})
+            server_entry["tools"]["include"] = chosen_names
+            server_entry["tools"].pop("exclude", None)
 
-    config.setdefault("mcp_servers", {})[name] = server_entry
-    save_config(config)
+        config.setdefault("mcp_servers", {})[name] = server_entry
+        save_config(config)
 
     new_count = len(chosen)
     _success(f"Updated config: {new_count}/{total} tools enabled")

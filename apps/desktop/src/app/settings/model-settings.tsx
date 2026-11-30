@@ -1,3 +1,4 @@
+import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
@@ -24,6 +25,7 @@ import type {
   StaleAuxAssignment
 } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { localizeCanonicalProvider } from '@/i18n/catalogs'
 import { AlertTriangle, Cpu, Loader2 } from '@/lib/icons'
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORT_VALUES } from '@/lib/reasoning-effort'
 import { cn } from '@/lib/utils'
@@ -155,6 +157,9 @@ interface StaleAuxWarningProps {
 // $0-balance provider after switching main away from it) and offers the
 // existing one-click reset rather than auto-clearing legitimate pins.
 function StaleAuxWarning({ applying, onReset, slots, taskLabel }: StaleAuxWarningProps) {
+  const { locale, t } = useI18n()
+  const m = t.settings.model
+
   if (!slots.length) {
     return null
   }
@@ -163,19 +168,42 @@ function StaleAuxWarning({ applying, onReset, slots, taskLabel }: StaleAuxWarnin
   const allSameProvider = slots.every(slot => slot.provider === provider)
   const names = slots.map(slot => taskLabel(slot.task)).join(', ')
 
+  const providerLabel = allSameProvider
+    ? localizeCanonicalProvider(provider, { label: provider }, locale).label
+    : m.otherProviders
+
+  const providerSentinel = '\u0000PROVIDER\u0000'
+  const warningParts = allSameProvider ? m.staleAuxWarning(slots.length, names, providerSentinel).split(providerSentinel) : null
+
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+    <div className="flex flex-wrap items-center gap-2 rounded-md border border-(--ui-yellow)/40 bg-(--ui-yellow)/12 px-3 py-2 text-xs text-[color-mix(in_srgb,var(--ui-yellow)_82%,var(--ui-base))] dark:text-(--ui-yellow)">
       <AlertTriangle className="size-3.5 shrink-0" />
       <span className="grow">
-        {slots.length} auxiliary task{slots.length === 1 ? '' : 's'} ({names}) still run on{' '}
-        <span className="font-mono">{allSameProvider ? provider : 'other providers'}</span>, not your main model.
+        {warningParts && warningParts.length === 2 ? (
+          <>
+            {warningParts[0]}
+            <span className="font-mono font-medium">{providerLabel}</span>
+            {warningParts[1]}
+          </>
+        ) : (
+          m.staleAuxWarning(slots.length, names, providerLabel)
+        )}
       </span>
       <Button disabled={applying} onClick={onReset} size="sm" variant="textStrong">
-        Reset all to main
+        {m.resetAllToMain}
       </Button>
     </div>
   )
 }
+
+interface ModelSettingsSnapshot {
+  auxiliary: AuxiliaryModelsResponse | null
+  mainModel: { model: string; provider: string }
+  moa: MoaConfigResponse | null
+  providers: ModelOptionProvider[]
+}
+
+const MODEL_SETTINGS_SNAPSHOT_KEY = ['hermes-model-settings-snapshot'] as const
 
 interface ModelSettingsProps {
   /** Notified after the main model is applied, so live UI stores can sync. */
@@ -183,17 +211,29 @@ interface ModelSettingsProps {
 }
 
 export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.model
-  const [loading, setLoading] = useState(true)
+  const queryClient = useQueryClient()
+  const initialSnapshot = queryClient.getQueryData<ModelSettingsSnapshot>(MODEL_SETTINGS_SNAPSHOT_KEY)
+  const [loading, setLoading] = useState(!initialSnapshot)
   const [error, setError] = useState('')
-  const [mainModel, setMainModel] = useState<{ model: string; provider: string } | null>(null)
-  const [providers, setProviders] = useState<ModelOptionProvider[]>([])
-  const [selectedProvider, setSelectedProvider] = useState('')
-  const [selectedModel, setSelectedModel] = useState('')
-  const [auxiliary, setAuxiliary] = useState<AuxiliaryModelsResponse | null>(null)
-  const [moa, setMoa] = useState<MoaConfigResponse | null>(null)
-  const [selectedMoaPreset, setSelectedMoaPreset] = useState('')
+
+  const [mainModel, setMainModel] = useState<{ model: string; provider: string } | null>(
+    () => initialSnapshot?.mainModel ?? null
+  )
+
+  const [providers, setProviders] = useState<ModelOptionProvider[]>(() => initialSnapshot?.providers ?? [])
+  const [selectedProvider, setSelectedProvider] = useState(() => initialSnapshot?.mainModel.provider ?? '')
+  const [selectedModel, setSelectedModel] = useState(() => initialSnapshot?.mainModel.model ?? '')
+  const [auxiliary, setAuxiliary] = useState<AuxiliaryModelsResponse | null>(() => initialSnapshot?.auxiliary ?? null)
+  const [moa, setMoa] = useState<MoaConfigResponse | null>(() => initialSnapshot?.moa ?? null)
+
+  const [selectedMoaPreset, setSelectedMoaPreset] = useState(() => {
+    const snapMoa = initialSnapshot?.moa
+
+    return snapMoa ? snapMoa.default_preset || Object.keys(snapMoa.presets)[0] || '' : ''
+  })
+
   const [newMoaPresetName, setNewMoaPresetName] = useState('')
   // agent.* defaults round-trip through the shared config cache (read → write
   // back the whole record), so a save here shows in the MCP/config surfaces.
@@ -223,70 +263,112 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
   // A's models/providers into profile B (or fire onMainModelChanged for A).
   const profileEpoch = useRef(0)
 
-  const refresh = useCallback(async ({ replaceSelection = false }: { replaceSelection?: boolean } = {}) => {
-    const epoch = profileEpoch.current
-    setLoading(true)
-    setError('')
+  const refresh = useCallback(
+    async ({
+      replaceSelection = false,
+      showSkeleton = false
+    }: { replaceSelection?: boolean; showSkeleton?: boolean } = {}) => {
+      const epoch = profileEpoch.current
+      const hasCached = Boolean(queryClient.getQueryData<ModelSettingsSnapshot>(MODEL_SETTINGS_SNAPSHOT_KEY))
 
-    try {
-      const [modelInfo, modelOptions, auxiliaryModels, moaModels] = await Promise.all([
-        getGlobalModelInfo(),
-        getGlobalModelOptions(),
-        getAuxiliaryModels(),
-        getMoaModels().catch(() => null)
-      ])
-
-      if (profileEpoch.current !== epoch) {
-        return
+      if (showSkeleton || !hasCached) {
+        setLoading(true)
       }
 
-      setMainModel({ model: modelInfo.model, provider: modelInfo.provider })
-      setProviders(modelOptions.providers || [])
+      setError('')
 
-      if (replaceSelection) {
-        setSelectedProvider(modelInfo.provider)
-        setSelectedModel(modelInfo.model)
-      } else {
-        setSelectedProvider(prev => prev || modelInfo.provider)
-        setSelectedModel(prev => prev || modelInfo.model)
-      }
+      try {
+        const [modelInfo, modelOptions, auxiliaryModels, moaModels] = await Promise.all([
+          getGlobalModelInfo(),
+          getGlobalModelOptions(),
+          getAuxiliaryModels(),
+          getMoaModels().catch(() => null)
+        ])
 
-      setAuxiliary(auxiliaryModels)
-      setMoa(moaModels)
+        if (profileEpoch.current !== epoch) {
+          return
+        }
 
-      if (moaModels) {
-        setSelectedMoaPreset(prev => (prev && moaModels.presets[prev] ? prev : moaModels.default_preset))
-      }
+        const nextSnapshot: ModelSettingsSnapshot = {
+          auxiliary: auxiliaryModels,
+          mainModel: { model: modelInfo.model, provider: modelInfo.provider },
+          moa: moaModels,
+          providers: modelOptions.providers || []
+        }
 
-      // The config record loads via its own shared query; a model switch can
-      // change it server-side (aux slots), so nudge that cache to refetch.
-      void invalidateHermesConfig()
-    } catch (err) {
-      if (profileEpoch.current === epoch) {
-        setError(err instanceof Error ? err.message : String(err))
+        queryClient.setQueryData(MODEL_SETTINGS_SNAPSHOT_KEY, nextSnapshot)
+        setMainModel(nextSnapshot.mainModel)
+        setProviders(nextSnapshot.providers)
+
+        if (replaceSelection) {
+          setSelectedProvider(modelInfo.provider)
+          setSelectedModel(modelInfo.model)
+        } else {
+          setSelectedProvider(prev => prev || modelInfo.provider)
+          setSelectedModel(prev => prev || modelInfo.model)
+        }
+
+        setAuxiliary(auxiliaryModels)
+        setMoa(moaModels)
+
+        if (moaModels) {
+          setSelectedMoaPreset(prev =>
+            prev && moaModels.presets[prev] ? prev : moaModels.default_preset || Object.keys(moaModels.presets)[0] || ''
+          )
+        }
+
+        // The config record loads via its own shared query; a model switch can
+        // change it server-side (aux slots), so nudge that cache to refetch.
+        void invalidateHermesConfig()
+      } catch (err) {
+        if (profileEpoch.current === epoch && !hasCached) {
+          setError(err instanceof Error ? err.message : String(err))
+        }
+      } finally {
+        if (profileEpoch.current === epoch) {
+          setLoading(false)
+        }
       }
-    } finally {
-      if (profileEpoch.current === epoch) {
-        setLoading(false)
-      }
-    }
-  }, [])
+    },
+    [queryClient]
+  )
 
   useEffect(() => {
     void refresh()
   }, [refresh])
 
-  // A profile switch swaps the backend under the mounted panel — reload for the
-  // new profile (bumping the epoch first so any in-flight A request is discarded).
+  const moaSaveTimer = useRef<number | null>(null)
+  const pendingMoaSaveRef = useRef<{ epoch: number; generation: number; next: MoaConfigResponse } | null>(null)
+
+  // Guard against stale save responses overwriting newer state.
+  const moaSaveGeneration = useRef(0)
+
+  // A profile switch swaps the backend under the mounted panel — cancel any
+  // pending Profile A MoA autosave without flushing, clear stale state, and
+  // reload for the new profile (bumping epoch & generation first).
   useOnProfileSwitch(() => {
+    if (moaSaveTimer.current) {
+      window.clearTimeout(moaSaveTimer.current)
+      moaSaveTimer.current = null
+    }
+
+    pendingMoaSaveRef.current = null
+    moaSaveGeneration.current += 1
     profileEpoch.current += 1
+    queryClient.removeQueries({ queryKey: MODEL_SETTINGS_SNAPSHOT_KEY })
     // The panel stays mounted across profile switches, so clear the previous
-    // profile's draft selection before loading the new profile's source of
-    // truth. Ordinary same-profile refreshes still preserve in-progress edits.
+    // profile's draft selection and sub-states before loading the new profile.
+    setMainModel(null)
+    setProviders([])
+    setAuxiliary(null)
+    setMoa(null)
+    setSelectedMoaPreset('')
+    setEditingAuxTask(null)
+    setSwitchStaleAux([])
     setSelectedProvider('')
     setSelectedModel('')
     setApiKeyDraft('')
-    void refresh({ replaceSelection: true })
+    void refresh({ replaceSelection: true, showSkeleton: true })
   })
 
   const providerOptions = providers.length ? providers : NO_PROVIDERS
@@ -352,19 +434,24 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
     moaRef.current = moa
   }, [moa])
 
-  const moaSaveTimer = useRef<number | null>(null)
-
+  // Flush any pending complete debounced MoA save on unmount so leaving Model
+  // Settings inside the 600ms debounce window never silently drops edits.
   useEffect(
     () => () => {
       if (moaSaveTimer.current) {
         window.clearTimeout(moaSaveTimer.current)
+        moaSaveTimer.current = null
+      }
+
+      const pending = pendingMoaSaveRef.current
+
+      if (pending && profileEpoch.current === pending.epoch) {
+        pendingMoaSaveRef.current = null
+        void saveMoaModels(pending.next).catch(() => undefined)
       }
     },
     []
   )
-
-  // Guard against stale save responses overwriting newer state.
-  const moaSaveGeneration = useRef(0)
 
   // Quiet debounced persist for inline MoA edits — mirrors the config page's
   // autosave so slot/aggregator tweaks save themselves, matching the
@@ -382,6 +469,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
       moaSaveTimer.current = null
     }
 
+    pendingMoaSaveRef.current = null
     const generation = moaSaveGeneration.current + 1
     moaSaveGeneration.current = generation
 
@@ -389,15 +477,24 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
       return
     }
 
+    const epoch = profileEpoch.current
+    pendingMoaSaveRef.current = { epoch, generation, next }
+
     moaSaveTimer.current = window.setTimeout(() => {
+      moaSaveTimer.current = null
+
+      if (pendingMoaSaveRef.current?.generation === generation) {
+        pendingMoaSaveRef.current = null
+      }
+
       void saveMoaModels(next)
         .then(saved => {
-          if (moaSaveGeneration.current === generation) {
+          if (profileEpoch.current === epoch && moaSaveGeneration.current === generation) {
             setMoa(saved)
           }
         })
         .catch(err => {
-          if (moaSaveGeneration.current === generation) {
+          if (profileEpoch.current === epoch && moaSaveGeneration.current === generation) {
             setError(err instanceof Error ? err.message : String(err))
           }
         })
@@ -451,6 +548,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
       moaSaveTimer.current = null
     }
 
+    pendingMoaSaveRef.current = null
     moaSaveGeneration.current += 1
     setApplying(true)
     setError('')
@@ -750,6 +848,31 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
     }
   }, [mainModel, refresh])
 
+  const handleMainProviderChange = useCallback(
+    (slug: string) => {
+      setSelectedProvider(slug)
+
+      if (slug === mainModel?.provider && mainModel.model) {
+        setSelectedModel(mainModel.model)
+
+        return
+      }
+
+      const nextRow = providers.find(provider => provider.slug === slug)
+      setSelectedModel(nextRow?.models?.[0] ?? '')
+    },
+    [mainModel, providers]
+  )
+
+  const localizeProviderLabel = useCallback(
+    (slug: string, name: string) => localizeCanonicalProvider(slug, { label: name }, locale).label,
+    [locale]
+  )
+
+  const selectedProviderDisplayName = selectedProviderRow
+    ? localizeProviderLabel(selectedProviderRow.slug, selectedProviderRow.name)
+    : m.fallbackProviderName
+
   if (loading && !mainModel) {
     return <ModelSettingsSkeleton />
   }
@@ -759,14 +882,14 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
       <section>
         <p className="mb-3 text-xs text-muted-foreground">{m.appliesDesc}</p>
         <div className="flex flex-wrap items-center gap-2">
-          <Select onValueChange={setSelectedProvider} value={selectedProvider}>
+          <Select onValueChange={handleMainProviderChange} value={selectedProvider}>
             <SelectTrigger className={cn('min-w-40', CONTROL_TEXT)}>
               <SelectValue placeholder={m.provider} />
             </SelectTrigger>
             <SelectContent>
               {mainProviderOptions.map(provider => (
                 <SelectItem key={provider.slug || 'none'} value={provider.slug || 'none'}>
-                  {provider.name}
+                  {provider.slug ? localizeProviderLabel(provider.slug, provider.name) : provider.name}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -783,7 +906,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                       void activateApiKeyProvider()
                     }
                   }}
-                  placeholder={`Paste ${selectedProviderRow?.key_env ?? 'API key'}`}
+                  placeholder={m.pasteKeyPlaceholder(selectedProviderRow?.key_env ?? 'API key')}
                   type="password"
                   value={apiKeyDraft}
                 />
@@ -793,12 +916,12 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                   size="sm"
                 >
                   {activating && <Loader2 className="size-3.5 animate-spin" />}
-                  {activating ? 'Activating...' : 'Activate'}
+                  {activating ? m.activating : m.activate}
                 </Button>
               </>
             ) : (
               <Button onClick={startProviderSetup} size="sm" variant="textStrong">
-                Set up {selectedProviderRow?.name ?? 'provider'}
+                {m.setUpProvider(selectedProviderDisplayName)}
               </Button>
             )
           ) : (
@@ -829,8 +952,8 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
         {needsSetup && !setupIsApiKey && selectedProviderRow && (
           <p className="mt-2 text-xs text-muted-foreground">
             {selectedProviderRow?.auth_type === 'api_key'
-              ? `${selectedProviderRow?.name} needs an API key — set it up to choose a model.`
-              : `${selectedProviderRow?.name} signs in through your browser — Hermes runs the flow for you.`}
+              ? m.needsApiKeyHint(selectedProviderDisplayName)
+              : m.browserSignInHint(selectedProviderDisplayName)}
           </p>
         )}
         {config && mainModel && (reasoningSupported || fastSupported) && (
@@ -949,7 +1072,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                           <SelectContent>
                             {providerOptions.map(provider => (
                               <SelectItem key={provider.slug || 'none'} value={provider.slug || 'none'}>
-                                {provider.name}
+                                {provider.slug ? localizeProviderLabel(provider.slug, provider.name) : provider.name}
                               </SelectItem>
                             ))}
                           </SelectContent>
@@ -1001,15 +1124,12 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
       </section>
       {moa && currentMoaPreset && (
         <section>
-          <SectionHeading icon={Cpu} title="Mixture of Agents" />
-          <p className="mb-2 text-xs text-muted-foreground">
-            Configure named presets that appear as models under the Mixture of Agents provider. The aggregator is the
-            acting model.
-          </p>
+          <SectionHeading icon={Cpu} title={m.moa.title} />
+          <p className="mb-2 text-xs text-muted-foreground">{m.moa.description}</p>
           <div className="mb-2 flex flex-wrap items-center gap-2">
             <Select onValueChange={setSelectedMoaPreset} value={selectedMoaPreset || moa.default_preset}>
               <SelectTrigger className={cn('min-w-40', CONTROL_TEXT)}>
-                <SelectValue placeholder="Preset" />
+                <SelectValue placeholder={m.moa.presetPlaceholder} />
               </SelectTrigger>
               <SelectContent>
                 {Object.keys(moa.presets).map(name => (
@@ -1020,7 +1140,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               </SelectContent>
             </Select>
             <label className="flex items-center gap-2 rounded-sm border border-border px-2 py-1 text-xs">
-              Enabled
+              {m.moa.enabled}
               <Switch
                 checked={currentMoaPreset.enabled !== false}
                 disabled={applying}
@@ -1041,7 +1161,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               size="sm"
               variant="text"
             >
-              Set default
+              {m.moa.setDefault}
             </Button>
             <Button
               disabled={Object.keys(moa.presets).length <= 1 || applying}
@@ -1067,12 +1187,12 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               size="sm"
               variant="ghost"
             >
-              Delete
+              {t.common.delete}
             </Button>
             <Input
               className={cn('w-40', CONTROL_TEXT)}
               onChange={event => setNewMoaPresetName(event.target.value)}
-              placeholder="new preset"
+              placeholder={m.moa.newPresetPlaceholder}
               value={newMoaPresetName}
             />
             <Button
@@ -1095,18 +1215,18 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               size="sm"
               variant="textStrong"
             >
-              Add preset
+              {m.moa.addPreset}
             </Button>
           </div>
           <div className="mb-2 text-xs text-muted-foreground">
-            Default: <span className="font-mono">{moa.default_preset}</span>
+            {m.moa.defaultLabel} <span className="font-mono">{moa.default_preset}</span>
           </div>
           <div className="grid gap-1">
             {currentMoaPreset.reference_models.map((slot, index) => (
               <ListRow
                 action={
                   <Switch
-                    aria-label={`${slot.enabled !== false ? 'Disable' : 'Enable'} reference ${index + 1}`}
+                    aria-label={m.moa.toggleReferenceAria(slot.enabled !== false, index + 1)}
                     checked={slot.enabled !== false}
                     disabled={applying}
                     onCheckedChange={checked =>
@@ -1144,7 +1264,9 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
                           return (
                             <SelectItem key={slug} value={slug}>
-                              {provider?.name || slug}
+                              {provider?.slug
+                                ? localizeProviderLabel(provider.slug, provider.name)
+                                : provider?.name || slug}
                             </SelectItem>
                           )
                         })}
@@ -1183,7 +1305,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                       size="sm"
                       variant="ghost"
                     >
-                      Remove
+                      {t.common.remove}
                     </Button>
                   </div>
                 }
@@ -1194,7 +1316,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                   </span>
                 }
                 key={`${selectedMoaPreset}-${index}`}
-                title={`Reference ${index + 1}`}
+                title={m.moa.referenceTitle(index + 1)}
               />
             ))}
             <Button
@@ -1208,7 +1330,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
               size="sm"
               variant="textStrong"
             >
-              Add reference model
+              {m.moa.addReferenceModel}
             </Button>
             <ListRow
               below={
@@ -1234,7 +1356,9 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
                         return (
                           <SelectItem key={slug} value={slug}>
-                            {provider?.name || slug}
+                            {provider?.slug
+                              ? localizeProviderLabel(provider.slug, provider.name)
+                              : provider?.name || slug}
                           </SelectItem>
                         )
                       })}
@@ -1270,7 +1394,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
                   {currentMoaPreset.aggregator.provider} · {currentMoaPreset.aggregator.model}
                 </span>
               }
-              title="Aggregator"
+              title={m.moa.aggregator}
             />
           </div>
         </section>

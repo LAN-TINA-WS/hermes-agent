@@ -13,6 +13,7 @@ import { useMessageStream } from './index'
 
 const SID = 'session-1'
 let appendAssistantDelta: ((sessionId: string, delta: string) => void) | null = null
+let discardQueuedDeltas: ((sessionId?: string) => void) | null = null
 let states: Map<string, ClientSessionState>
 type UpdateSessionState = (
   sessionId: string,
@@ -38,7 +39,8 @@ function Harness() {
 
   useEffect(() => {
     appendAssistantDelta = stream.appendAssistantDelta
-  }, [stream.appendAssistantDelta])
+    discardQueuedDeltas = stream.discardQueuedDeltas
+  }, [stream.appendAssistantDelta, stream.discardQueuedDeltas])
 
   return null
 }
@@ -256,6 +258,24 @@ describe('useMessageStream delta flush scheduling', () => {
     })
 
     expect(assistantText()).toBe('abc')
+  })
+
+  it('discardQueuedDeltas drops buffered tokens so cancelled Turn 1 text never leaks into Turn 2', async () => {
+    vi.mocked(performance.now).mockReturnValue(0)
+    mountStream()
+
+    act(() => appendAssistantDelta!(SID, 'stale turn-1 tokens'))
+    expect(assistantText()).toBe('')
+    expect(vi.getTimerCount()).toBe(1)
+
+    act(() => discardQueuedDeltas!(SID))
+    expect(vi.getTimerCount()).toBe(0)
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100)
+    })
+
+    expect(assistantText()).toBe('')
   })
 })
 

@@ -241,6 +241,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   // part-appends can't churn group identity (that would defeat the rows memo
   // below on every tick). Weights are folded in separately for the budget.
   const groups = useMemo(() => buildGroups(structuralSignature), [structuralSignature])
+
   const messageIdsByIndex = useMemo(
     () =>
       structuralSignature
@@ -252,6 +253,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
         : [],
     [structuralSignature]
   )
+
   const renderEmpty = groups.length === 0 && Boolean(emptyPlaceholder)
 
   // use-stick-to-bottom owns scrollTop (single writer): follow while locked,
@@ -391,11 +393,11 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
 
   const threadContentTopPad = secondaryWindow
     ? 'pt-[calc(var(--titlebar-height)+0.75rem)]'
-    : 'pt-[calc(var(--titlebar-height)-0.5rem)]'
+    : 'pt-[max(1.25rem,var(--titlebar-height))]'
 
   const { target: scrollScope } = useComposerScope()
 
-  useEffect(() => setThreadAtBottom(isAtBottom, scrollScope), [isAtBottom, scrollScope])
+  useEffect(() => setThreadAtBottom(renderEmpty || isAtBottom, scrollScope), [isAtBottom, renderEmpty, scrollScope])
   useEffect(() => () => resetThreadScroll(scrollScope), [scrollScope])
 
   // Floating jump button (outside this subtree) → return to the bottom.
@@ -442,6 +444,10 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
   // transcript that actually arrived; being a boolean, it cannot re-fire on a
   // streaming append.
   useLayoutEffect(() => {
+    if (renderEmpty) {
+      return
+    }
+
     const el = scrollRef.current
 
     if (!el) {
@@ -497,7 +503,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
     let rafId = requestAnimationFrame(settle)
 
     return () => cancelAnimationFrame(rafId)
-  }, [hasGroups, scrollRef, scrollToBottom, sessionKey, stopScroll])
+  }, [hasGroups, renderEmpty, scrollRef, scrollToBottom, sessionKey, stopScroll])
 
   // Prepend an older page while preserving the on-screen position. The user is
   // scrolled up (reading history) so the stick-to-bottom lock is escaped and
@@ -605,6 +611,7 @@ const ThreadMessageListViewport: FC<ThreadMessageListProps> = ({
       )}
       <div
         className="size-full overflow-x-hidden overflow-y-auto overscroll-contain"
+        data-clamp-fade={clampToComposer && !renderEmpty ? 'true' : undefined}
         data-following={isAtBottom ? 'true' : 'false'}
         data-slot="aui_thread-viewport"
         ref={scrollRef as React.RefCallback<HTMLDivElement>}
@@ -659,6 +666,7 @@ const ThreadMessageListInner: FC<ThreadMessageListProps> = props => {
   const committedSessionKey = useAuiState(
     s => (s.thread.extras as { sessionKey?: string | null } | undefined)?.sessionKey
   )
+
   const effectiveSessionKey = committedSessionKey !== undefined ? committedSessionKey : (props.sessionKey ?? null)
 
   return (

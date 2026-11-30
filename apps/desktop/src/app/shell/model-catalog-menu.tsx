@@ -76,7 +76,7 @@ export interface ModelMenuController {
   /** Edit ONE option on a row. `isActive` says whether it's the current model. */
   setOptions: (
     patch: { effort?: string; fast?: boolean },
-    row: { isActive: boolean; model: string; provider: string }
+    row: { isActive: boolean; model: string; provider: string; variantFast?: boolean }
   ) => void
 }
 
@@ -249,7 +249,11 @@ export function ModelCatalogMenu({
     ? kbRows.length > 0
       ? 0
       : -1
-    : kbRows.findIndex(row => row.key === currentKey || (row.kind === 'family' && row.family.fastId === current.model))
+    : kbRows.findIndex(
+        row =>
+          row.key === currentKey ||
+          (row.kind === 'family' && row.provider.slug === current.provider && row.family.fastId === current.model)
+      )
 
   const kbIndex = kbOverride !== null && kbOverride < kbRows.length ? kbOverride : autoIndex
   const kbActiveKey = kbIndex >= 0 ? kbRows[kbIndex].key : null
@@ -277,7 +281,7 @@ export function ModelCatalogMenu({
       return
     }
 
-    if (row.key !== currentKey && row.family.fastId !== current.model) {
+    if (row.key !== currentKey && !(row.provider.slug === current.provider && row.family.fastId === current.model)) {
       void selectFamily(row.family, row.provider)
     }
 
@@ -347,7 +351,7 @@ export function ModelCatalogMenu({
         <DropdownMenuItem className={dropdownMenuRow} disabled>
           {error}
         </DropdownMenuItem>
-      ) : groups.length === 0 && moaPresets.length === 0 ? (
+      ) : groups.length === 0 && shownMoaPresets.length === 0 ? (
         <DropdownMenuItem className={dropdownMenuRow} disabled>
           {copy.noModels}
         </DropdownMenuItem>
@@ -456,7 +460,8 @@ export function ModelCatalogMenu({
                             controller.setOptions(patch, {
                               isActive: isCurrent,
                               model: family.id,
-                              provider: group.provider.slug
+                              provider: group.provider.slug,
+                              variantFast: fastControl.kind === 'variant'
                             })
                           }
                           provider={group.provider.slug}

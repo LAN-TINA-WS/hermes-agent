@@ -6,6 +6,7 @@ import { CodeEditor } from '@/components/chat/code-editor'
 import { PageLoader } from '@/components/page-loader'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { Tip } from '@/components/ui/tooltip'
 import { getProfileSoul, type ProfileInfo, updateProfileSoul } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { displayPath } from '@/lib/display-path'
@@ -43,6 +44,7 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
   const { t } = useI18n()
   const p = t.profiles
   const [profiles, setProfiles] = useState<null | ProfileInfo[]>(null)
+  const [loadError, setLoadError] = useState<null | string>(null)
   const [selectedName, setSelectedName] = useState<null | string>(null)
   const [query, setQuery] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
@@ -50,6 +52,8 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
   const [pendingDelete, setPendingDelete] = useState<null | ProfileInfo>(null)
 
   const refresh = useCallback(async () => {
+    setLoadError(null)
+
     try {
       const list = await refreshProfiles()
       setProfiles(list)
@@ -61,6 +65,7 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
         return list.find(p => p.is_default)?.name ?? list[0]?.name ?? null
       })
     } catch (err) {
+      setLoadError(err instanceof Error ? err.message : String(err))
       notifyError(err, p.failedLoad)
     }
   }, [p])
@@ -105,7 +110,20 @@ export function ProfilesView({ onClose }: ProfilesViewProps) {
   return (
     <Panel closeLabel={p.close} onClose={onClose}>
       {!profiles ? (
-        <PageLoader label={p.loading} />
+        loadError ? (
+          <PanelEmpty
+            action={
+              <Button onClick={() => void refresh()} size="sm">
+                {p.refresh}
+              </Button>
+            }
+            description={loadError}
+            icon="error"
+            title={p.failedLoad}
+          />
+        ) : (
+          <PageLoader label={p.loading} />
+        )
       ) : profiles.length === 0 ? (
         <PanelEmpty
           action={
@@ -259,12 +277,11 @@ function ProfileDetail({ profile }: { profile: ProfileInfo }) {
             {profile.is_default && <PanelPill tone="good">{p.defaultBadge}</PanelPill>}
             {profile.has_env && <PanelPill tone="muted">.env</PanelPill>}
           </div>
-          <p
-            className="mt-1 truncate font-mono text-[0.66rem] text-muted-foreground/55"
-            title={displayPath(profile.path)}
-          >
-            {displayPath(profile.path)}
-          </p>
+          <Tip label={displayPath(profile.path)}>
+            <p className="mt-1 truncate font-mono text-[0.66rem] text-muted-foreground/55">
+              {displayPath(profile.path)}
+            </p>
+          </Tip>
         </div>
 
         <PanelMeta

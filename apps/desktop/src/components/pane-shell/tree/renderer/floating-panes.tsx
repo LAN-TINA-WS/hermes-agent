@@ -15,9 +15,11 @@ import { HUD_SURFACE } from '@/app/floating-hud'
 import { TITLEBAR_HEIGHT } from '@/app/shell/titlebar'
 import { Codicon } from '@/components/ui/codicon'
 import { CollapsibleMotion } from '@/components/ui/collapsible-motion'
+import { Tip } from '@/components/ui/tooltip'
 import { ContribBoundary } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { Contribution } from '@/contrib/types'
+import { useI18n } from '@/i18n'
 import { readJson, writeJson } from '@/lib/storage'
 import { cn } from '@/lib/utils'
 
@@ -53,8 +55,11 @@ const viewportNow = (): FloatingViewport => ({
 })
 
 function FloatingPane({ pane }: { pane: Contribution }) {
+  const { t } = useI18n()
   const chrome = paneChrome(pane)
   const anchor = chrome.anchor ?? 'top-right'
+  const rawTitle = pane.title ?? pane.id
+  const title = t.shellExtras.paneTitles[rawTitle] ?? rawTitle
 
   const size = {
     width: floatingPx(chrome.width, DEFAULT_SIZE.width),
@@ -69,6 +74,7 @@ function FloatingPane({ pane }: { pane: Contribution }) {
   })
 
   const [collapsed, setCollapsed] = useState(() => readStored()[pane.id]?.collapsed ?? false)
+  const collapseLabel = collapsed ? t.common.expand : t.common.collapse
 
   const drag = useRef<{ x: number; y: number } | null>(null)
   const viewport = useRef<FloatingViewport>(viewportNow())
@@ -162,20 +168,25 @@ function FloatingPane({ pane }: { pane: Contribution }) {
       {/* Header IS the drag handle — the floating equivalent of a tab strip. */}
       <header
         className="flex shrink-0 cursor-grab items-center justify-between gap-2 px-2.5 py-1.5 text-[0.6875rem] text-(--ui-text-secondary) select-none"
+        onLostPointerCapture={onPointerUp}
+        onPointerCancel={onPointerUp}
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
         style={{ touchAction: 'none' }}
       >
-        <span className="truncate font-medium">{pane.title ?? pane.id}</span>
-        <button
-          className="rounded p-0.5 text-(--ui-text-quaternary) transition-colors hover:text-(--ui-text-primary)"
-          data-floating-no-drag=""
-          onClick={toggleCollapsed}
-          type="button"
-        >
-          <Codicon name={collapsed ? 'chevron-down' : 'chevron-up'} size="0.75rem" />
-        </button>
+        <span className="truncate font-medium">{title}</span>
+        <Tip label={collapseLabel}>
+          <button
+            aria-label={collapseLabel}
+            className="rounded p-0.5 text-(--ui-text-quaternary) transition-colors hover:text-(--ui-text-primary)"
+            data-floating-no-drag=""
+            onClick={toggleCollapsed}
+            type="button"
+          >
+            <Codicon name={collapsed ? 'chevron-down' : 'chevron-up'} size="0.75rem" />
+          </button>
+        </Tip>
       </header>
 
       <CollapsibleMotion className="flex min-h-0 flex-1 flex-col" clipWhenOpen durationSec={0.18} open={!collapsed}>

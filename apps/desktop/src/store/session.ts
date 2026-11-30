@@ -663,9 +663,28 @@ export const setCurrentFastMode = (next: Updater<boolean>) => {
 
 export const setYoloActive = (next: Updater<boolean>) => updateAtom($yoloActive, next)
 
+let lastPersistedCwdKey = WORKSPACE_CWD_KEY
+let lastPersistedCwdValue: string | null = storedString(WORKSPACE_CWD_KEY)?.trim() || null
+
 export const setCurrentCwd = (next: Updater<string>) => {
-  updateAtom($currentCwd, next)
-  persistString(workspaceCwdKey(), $currentCwd.get().trim() || null)
+  const current = $currentCwd.get()
+  const value = resolveUpdater(current, next)
+  const storageKey = workspaceCwdKey()
+  const normalized = value.trim() || null
+
+  if (current === value && lastPersistedCwdKey === storageKey && lastPersistedCwdValue === normalized) {
+    return
+  }
+
+  if (current !== value) {
+    $currentCwd.set(value)
+  }
+
+  if (lastPersistedCwdKey !== storageKey || lastPersistedCwdValue !== normalized) {
+    lastPersistedCwdKey = storageKey
+    lastPersistedCwdValue = normalized
+    persistString(storageKey, normalized)
+  }
 }
 
 export const setCurrentCwdTransient = (next: Updater<string>) => updateAtom($currentCwd, next)
@@ -693,7 +712,25 @@ export const workspaceCwdForNewSession = (): string => {
 }
 
 export const setCurrentBranch = (next: Updater<string>) => updateAtom($currentBranch, next)
-export const setCurrentUsage = (next: Updater<UsageStats>) => updateAtom($currentUsage, next)
+
+export const setCurrentUsage = (next: Updater<UsageStats>) => {
+  const current = $currentUsage.get()
+  const value = resolveUpdater(current, next)
+
+  if (current === value) {
+    return
+  }
+
+  const currentKeys = Object.keys(current) as (keyof UsageStats)[]
+  const nextKeys = Object.keys(value) as (keyof UsageStats)[]
+
+  if (currentKeys.length === nextKeys.length && currentKeys.every(key => current[key] === value[key])) {
+    return
+  }
+
+  $currentUsage.set(value)
+}
+
 export const setSessionStartedAt = (next: Updater<number | null>) => updateAtom($sessionStartedAt, next)
 export const setTurnStartedAt = (next: Updater<number | null>) => updateAtom($turnStartedAt, next)
 export const setIntroPersonality = (next: Updater<string>) => updateAtom($introPersonality, next)

@@ -327,9 +327,12 @@ def _check_fn_cached(fn: Callable) -> bool:
             )
             return True
 
-        # No recent success (or grace expired) — honor the failure. Log it so
-        # silent tool loss in quiet mode (subagents) is diagnosable.
-        logger.warning(
+        # No recent success (or grace expired) — honor the failure.
+        # Exceptions are logged at WARNING; normal False returns (e.g.
+        # unconfigured optional tools like bfl, xai_video, kanban) are logged
+        # at DEBUG so per-turn checks do not flood errors.log.
+        log_fn = logger.warning if raised else logger.debug
+        log_fn(
             "check_fn %s %s; dependent tools will be unavailable this turn",
             getattr(fn, "__qualname__", fn),
             "raised" if raised else "returned False",

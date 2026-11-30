@@ -7,7 +7,7 @@ import {
   useMessageRuntime
 } from '@assistant-ui/react'
 import { useStore } from '@nanostores/react'
-import { type FC, useCallback, useMemo, useState } from 'react'
+import { type FC, memo, useCallback, useMemo, useState } from 'react'
 
 import { ChangedFilesCard } from '@/components/assistant-ui/thread/changed-files-card'
 import {
@@ -24,6 +24,7 @@ import { TooltipIconButton } from '@/components/assistant-ui/tooltip-icon-button
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
+import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { AudioLines, GitForkIcon, Loader2Icon, RefreshCwIcon, SmilePlusIcon, VolumeXIcon, XIcon } from '@/lib/icons'
@@ -38,6 +39,7 @@ import { $voicePlayback } from '@/store/voice-playback'
 // Stable empty identity for the settled-parts selector — a fresh [] per render
 // would re-derive the changed-files card on every message re-render.
 const EMPTY_PARTS: readonly unknown[] = []
+const EMPTY_PREVIEW_TARGETS: string[] = []
 
 interface MessageActionProps {
   messageId: string
@@ -52,7 +54,7 @@ interface MessageActionProps {
 export const AssistantMessage: FC<{
   onBranchInNewChat?: (messageId: string) => void
   onDismissError?: (messageId: string) => void
-}> = ({ onBranchInNewChat, onDismissError }) => {
+}> = memo(function AssistantMessage({ onBranchInNewChat, onDismissError }) {
   const messageId = useAuiState(s => s.message.id)
   const messageRuntime = useMessageRuntime()
   const { t } = useI18n()
@@ -88,7 +90,7 @@ export const AssistantMessage: FC<{
 
   const previewTargets = useMemo(() => {
     if (!completedText || !/(https?:\/\/|file:\/\/)/i.test(completedText)) {
-      return []
+      return EMPTY_PREVIEW_TARGETS
     }
 
     return pickPrimaryPreviewTarget(extractPreviewTargets(completedText))
@@ -167,7 +169,7 @@ export const AssistantMessage: FC<{
       <ChangedFilesCard parts={settledParts} />
     </MessagePrimitive.Root>
   )
-}
+})
 
 const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText, onBranchInNewChat }) => {
   const { t } = useI18n()
@@ -184,8 +186,46 @@ const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText,
     [react]
   )
 
+  const hasReactions = shownReactions.length > 0
+
+  // ONE slot, Slack-style: the picker trigger and the landed reaction are
+  // the same element. Empty → ☺, hidden until hover at the trailing end of the
+  // bar; Reacted → the emoji itself rendered before ActionBarPrimitive.Root so
+  // a landed reaction sits left-flush when unhovered and never rides the bar's
+  // hover opacity.
+  const reactionControl =
+    reactionsEnabled || hasReactions ? (
+      <ReactionPicker
+        onOpenChange={setPickerOpen}
+        onSelect={pickEmoji}
+        open={pickerOpen}
+        selected={shownReactions.find(reaction => reaction.author === 'user')?.emoji}
+      >
+        <TooltipIconButton
+          data-reacted={hasReactions || undefined}
+          data-slot="aui_msg-reactions"
+          data-state={pickerOpen ? 'open' : undefined}
+          onClick={reactionsEnabled ? () => setPickerOpen(open => !open) : undefined}
+          tooltip={copy.react}
+        >
+          {hasReactions ? (
+            <span className="flex items-center gap-0.5 text-[0.8125rem] leading-none">
+              {shownReactions.map(reaction => (
+                <span className="reaction-pop" key={`${reaction.author}-${reaction.emoji}`}>
+                  {reaction.emoji}
+                </span>
+              ))}
+            </span>
+          ) : (
+            <SmilePlusIcon className="size-3.5" />
+          )}
+        </TooltipIconButton>
+      </ReactionPicker>
+    ) : null
+
   return (
-    <div className="relative flex w-full shrink-0 items-center justify-end gap-1.5">
+    <div className="relative mt-1 flex w-full shrink-0 items-center justify-start gap-1">
+      {hasReactions && reactionControl}
       <ActionBarPrimitive.Root
         className={
           // NOTE: intentionally NOT `hideWhenRunning`. That prop unmounts the
@@ -195,7 +235,7 @@ const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText,
           // invisible by default (opacity-0 + pointer-events-none, reveals on
           // hover), so keeping it mounted reserves stable layout height with
           // no visual change during streaming.
-          'relative flex flex-row items-center justify-end gap-1.5 py-1.5 opacity-0 pointer-events-none group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
+          'relative flex flex-row items-center justify-start gap-1 py-1 opacity-0 pointer-events-none transition-opacity duration-150 group-hover:pointer-events-auto group-hover:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100'
         }
         data-slot="aui_msg-actions"
       >
@@ -219,42 +259,7 @@ const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText,
           </TooltipIconButton>
         </ActionBarPrimitive.Reload>
       </ActionBarPrimitive.Root>
-      {/* ONE slot, Slack-style: the picker trigger and the landed reaction are
-          the same element, so reacting never shifts layout. Empty → ☺, hidden
-          until hover like its action-bar neighbors (state lives in styles.css
-          — the aui_msg-reactions rules outweigh Tailwind utilities here).
-          Reacted → the emoji itself, always visible at full strength, and
-          clicking it reopens the picker to switch or retract. Outside
-          ActionBarPrimitive.Root so a landed reaction doesn't ride the bar's
-          hover opacity. */}
-      {(reactionsEnabled || shownReactions.length > 0) && (
-        <ReactionPicker
-          onOpenChange={setPickerOpen}
-          onSelect={pickEmoji}
-          open={pickerOpen}
-          selected={shownReactions.find(reaction => reaction.author === 'user')?.emoji}
-        >
-          <TooltipIconButton
-            data-reacted={shownReactions.length > 0 || undefined}
-            data-slot="aui_msg-reactions"
-            data-state={pickerOpen ? 'open' : undefined}
-            onClick={reactionsEnabled ? () => setPickerOpen(open => !open) : undefined}
-            tooltip={copy.react}
-          >
-            {shownReactions.length > 0 ? (
-              <span className="flex items-center gap-0.5 text-[0.8125rem] leading-none">
-                {shownReactions.map(reaction => (
-                  <span className="reaction-pop" key={`${reaction.author}-${reaction.emoji}`}>
-                    {reaction.emoji}
-                  </span>
-                ))}
-              </span>
-            ) : (
-              <SmilePlusIcon className="size-3.5" />
-            )}
-          </TooltipIconButton>
-        </ReactionPicker>
-      )}
+      {!hasReactions && reactionControl}
     </div>
   )
 }
@@ -312,12 +317,11 @@ const MessageAge: FC = () => {
 
   // Compact "2h ago" (shared util) with the absolute time on hover.
   return (
-    <span
-      className="px-0.5 text-[0.6875rem] tabular-nums text-muted-foreground"
-      title={formatMessageTimestamp(date, t.assistant.thread) || undefined}
-    >
-      {formatAgo(date.getTime(), t.agents)}
-    </span>
+    <Tip label={formatMessageTimestamp(date, t.assistant.thread) || undefined}>
+      <span className="px-0.5 text-[0.6875rem] tabular-nums text-muted-foreground">
+        {formatAgo(date.getTime(), t.agents)}
+      </span>
+    </Tip>
   )
 }
 

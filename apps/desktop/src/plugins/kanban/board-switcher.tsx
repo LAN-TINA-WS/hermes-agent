@@ -70,17 +70,42 @@ function ProjectPicker({ onChange, value }: { onChange: (id: string) => void; va
   )
 }
 
+// Deterministic ASCII slug for any board name: strips ASCII names cleanly,
+// and falls back to a stable short hash (`board-<hash>`) when the name is
+// purely non-ASCII (e.g. CJK) so Create is never permanently disabled.
+function boardSlugForName(rawName: string): string {
+  const trimmed = rawName.trim()
+
+  if (!trimmed) {
+    return ''
+  }
+
+  const ascii = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+
+  if (ascii) {
+    return ascii
+  }
+
+  let hash = 0x811c9dc5
+
+  for (let i = 0; i < trimmed.length; i += 1) {
+    hash ^= trimmed.charCodeAt(i)
+    hash = Math.imul(hash, 0x01000193)
+  }
+
+  return `board-${(hash >>> 0).toString(36)}`
+}
+
 function NewBoardDialog({ onClose, open }: { onClose: () => void; open: boolean }) {
   const k = useKanban()
   const qc = useQueryClient()
   const [name, setName] = useState('')
   const [project, setProject] = useState('')
 
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
+  const slug = boardSlugForName(name)
 
   useEffect(() => {
     if (open) {
@@ -111,7 +136,15 @@ function NewBoardDialog({ onClose, open }: { onClose: () => void; open: boolean 
             <Input
               autoFocus
               onChange={event => setName(event.target.value)}
-              onKeyDown={event => event.key === 'Enter' && slug && !project && create.mutate()}
+              onKeyDown={event => {
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  return
+                }
+
+                if (event.key === 'Enter' && slug && !project) {
+                  create.mutate()
+                }
+              }}
               placeholder={k.boardNamePlaceholder}
               value={name}
             />

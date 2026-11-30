@@ -105,10 +105,18 @@ export function isUncPath(filePath: string): boolean {
 }
 
 export function isExecutableFilePath(filePath: string): boolean {
-  // Strip Windows trailing dots/spaces that ShellExecuteW ignores when matching extensions.
-  const cleaned = String(filePath || '')
-    .trim()
-    .replace(/[. ]+$/, '')
+  // Strip Windows NTFS alternate data stream suffixes (`::$DATA`) and trailing
+  // dots/spaces that ShellExecuteW ignores when matching extensions.
+  const trimmed = String(filePath || '').trim()
+
+  if (!trimmed) {
+    return false
+  }
+
+  const normalized = trimmed.replace(/\\/g, '/')
+  const lastSlash = normalized.lastIndexOf('/')
+  const rawBase = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized.replace(/^[A-Za-z]:/, '')
+  const cleaned = rawBase.replace(/:.*$/, '').replace(/[. ]+$/, '')
 
   if (!cleaned) {
     return false

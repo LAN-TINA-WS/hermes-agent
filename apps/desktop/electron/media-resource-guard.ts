@@ -3,6 +3,8 @@ import http from 'node:http'
 import https from 'node:https'
 import path from 'node:path'
 
+import { validateLinkTitleUrl } from './ipc-security'
+
 export const DEFAULT_COMPOSER_IMAGE_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000
 export const DEFAULT_COMPOSER_IMAGE_MAX_BYTES = 50 * 1024 * 1024
 export const DEFAULT_COMPOSER_IMAGE_MAX_FILES = 100
@@ -118,8 +120,35 @@ export interface FetchHttpResourceOptions {
   timeoutMs?: number
   maxBytes?: number
   maxRedirects?: number
+  /**
+   * Optional allowlisted origins (e.g. the active local Hermes backend origin)
+   * permitted even when they resolve to loopback/private addresses.
+   */
+  allowedOrigins?: Iterable<string>
   httpImpl?: Pick<typeof http, 'get'>
   httpsImpl?: Pick<typeof https, 'get'>
+}
+
+function normalizeOriginSet(origins?: Iterable<string>): Set<string> {
+  const out = new Set<string>()
+
+  if (!origins) {
+    return out
+  }
+
+  for (const raw of origins) {
+    try {
+      const parsed = new URL(String(raw || '').trim())
+
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        out.add(parsed.origin)
+      }
+    } catch {
+      // Ignore invalid allowlist candidates.
+    }
+  }
+
+  return out
 }
 
 export async function fetchHttpResourceBuffer(
@@ -131,6 +160,7 @@ export async function fetchHttpResourceBuffer(
   const maxRedirects = options.maxRedirects ?? DEFAULT_RESOURCE_FETCH_MAX_REDIRECTS
   const httpImpl = options.httpImpl ?? http
   const httpsImpl = options.httpsImpl ?? https
+  const allowedOriginSet = normalizeOriginSet(options.allowedOrigins)
 
   let currentUrl = String(rawUrl || '').trim()
 
@@ -145,6 +175,12 @@ export async function fetchHttpResourceBuffer(
 
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       throw new Error(`Unsupported resource URL protocol: ${parsed.protocol}`)
+    }
+
+    const isAllowlistedOrigin = allowedOriginSet.has(parsed.origin) && !parsed.username && !parsed.password
+
+    if (!isAllowlistedOrigin && !validateLinkTitleUrl(currentUrl)) {
+      throw new Error(`Blocked resource URL (private, loopback, or unsafe host): ${parsed.hostname}`)
     }
 
     const client = parsed.protocol === 'https:' ? httpsImpl : httpImpl

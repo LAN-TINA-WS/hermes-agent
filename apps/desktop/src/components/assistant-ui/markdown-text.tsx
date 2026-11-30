@@ -8,13 +8,16 @@ import {
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
 import type { code as streamdownCode } from '@streamdown/code'
-import { type ComponentProps, createContext, memo, useContext, useEffect, useMemo, useState } from 'react'
+import { type ComponentProps, createContext, memo, type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
 
+import { SystemDividerPill } from '@/components/assistant-ui/thread/system-message'
 import { ExpandableBlock } from '@/components/chat/expandable-block'
 import { PreviewAttachment } from '@/components/chat/preview-attachment'
 import { chunkByLines, SyntaxHighlighter } from '@/components/chat/shiki-highlighter'
 import { ZoomableImage } from '@/components/chat/zoomable-image'
+import { useI18n } from '@/i18n'
 import { detectArtifact } from '@/lib/artifact-detect'
+import { parseSystemModelSwitch } from '@/lib/chat-messages'
 import { normalizeExternalUrl, openExternalLink, PrettyLink } from '@/lib/external-link'
 import { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { parseMarkdownIntoBlocksCached } from '@/lib/markdown-blocks'
@@ -103,10 +106,10 @@ const preprocessAppendCache: { processedPrefix: string; rawPrefix: string }[] = 
 const PREPROCESS_FENCE_LINE_RE = /^([ \t]*)(`{3,}|~{3,})([^\n]*)$/
 const PREPROCESS_LATEX_OPEN_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\\{1,2}\[[ \t]*\r?$/
 const PREPROCESS_LATEX_CLOSE_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\\{1,2}\][ \t]*\r?$/
-const PREPROCESS_CUSTOM_MATH_LINE_RE = /^([ \t]*(?:>[ \t]*)*(?:(?:[-+*]|\d+[.)])[ \t]+)?[ \t]*)\[\/math\][ \t]*\r?$/
 const PREPROCESS_REASONING_OPEN_RE = /<(think|thinking|reasoning|scratchpad|analysis)>/i
 const PREPROCESS_REASONING_BLOCK_RE = /<(think|thinking|reasoning|scratchpad|analysis)>[\s\S]*?<\/\1>\s*/gi
-const PREPROCESS_PREVIEW_HINT_RE = /\[Preview:|https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])/i
+const PREPROCESS_PREVIEW_OPEN_RE = /\[(?:Preview|预览|預覽|プレビュー|معاينة):/i
+const PREPROCESS_PREVIEW_MARKER_RE = /\[[^\]\n]+\]\(#preview[:/][^)]+\)/gi
 const PREPROCESS_TRAILING_DOUBLE_BACKTICK_RE = /(?<!`)``[ \t]*$/
 const PREPROCESS_TRAILING_BLANK_LINE_RE = /\r?\n[ \t]*\r?\n$/
 
@@ -116,6 +119,26 @@ function hasUnclosedReasoningTag(slice: string): boolean {
   }
 
   return PREPROCESS_REASONING_OPEN_RE.test(slice.replace(PREPROCESS_REASONING_BLOCK_RE, ''))
+}
+
+function hasUnclosedPreviewMarker(slice: string): boolean {
+  if (!PREPROCESS_PREVIEW_OPEN_RE.test(slice)) {
+    return false
+  }
+
+  return PREPROCESS_PREVIEW_OPEN_RE.test(slice.replace(PREPROCESS_PREVIEW_MARKER_RE, ''))
+}
+
+function countTokenOccurrences(line: string, token: string): number {
+  let count = 0
+  let pos = line.indexOf(token)
+
+  while (pos !== -1) {
+    count += 1
+    pos = line.indexOf(token, pos + token.length)
+  }
+
+  return count
 }
 
 function countUnescapedDoubleDollars(line: string): number {
@@ -145,7 +168,8 @@ function findSafePreprocessBoundary(text: string): number {
   let fenceLen = 0
   let inDollarMath = false
   let inLatexDisplayMath = false
-  let inCustomDisplayMath = false
+  let inCustomMathTag = false
+  let inCustomInlineMath = false
   let sawNonBlank = false
   let boundary = 0
   let pendingBoundary = -1
@@ -165,7 +189,8 @@ function findSafePreprocessBoundary(text: string): number {
         !inFence &&
         !inDollarMath &&
         !inLatexDisplayMath &&
-        !inCustomDisplayMath &&
+        !inCustomMathTag &&
+        !inCustomInlineMath &&
         !lastNonBlankEndedWithDoubleBacktick &&
         nl !== -1
       ) {
@@ -199,14 +224,16 @@ function findSafePreprocessBoundary(text: string): number {
           if (PREPROCESS_LATEX_CLOSE_RE.test(line)) {
             inLatexDisplayMath = false
           }
-        } else if (inCustomDisplayMath) {
-          if (PREPROCESS_CUSTOM_MATH_LINE_RE.test(line)) {
-            inCustomDisplayMath = false
-          }
         } else if (PREPROCESS_LATEX_OPEN_RE.test(line)) {
           inLatexDisplayMath = true
-        } else if (PREPROCESS_CUSTOM_MATH_LINE_RE.test(line)) {
-          inCustomDisplayMath = true
+        }
+
+        if (line.includes('[/math]') && countTokenOccurrences(line, '[/math]') % 2 === 1) {
+          inCustomMathTag = !inCustomMathTag
+        }
+
+        if (line.includes('[/inline]') && countTokenOccurrences(line, '[/inline]') % 2 === 1) {
+          inCustomInlineMath = !inCustomInlineMath
         }
 
         if (line.includes('$$') && countUnescapedDoubleDollars(line) % 2 === 1) {
@@ -226,12 +253,7 @@ function findSafePreprocessBoundary(text: string): number {
 
   const prefix = text.slice(0, boundary)
 
-  if (
-    hasUnclosedReasoningTag(prefix) ||
-    prefix.includes('[/math]') ||
-    prefix.includes('[/inline]') ||
-    PREPROCESS_PREVIEW_HINT_RE.test(prefix)
-  ) {
+  if (hasUnclosedReasoningTag(prefix) || hasUnclosedPreviewMarker(prefix)) {
     return 0
   }
 
@@ -284,9 +306,12 @@ function preprocessWithTailRepair(text: string): string {
         const settledDelta = delta.slice(0, tailBoundary)
         const processedDelta = preprocessMarkdown(settledDelta)
 
-        if (PREPROCESS_TRAILING_BLANK_LINE_RE.test(processedDelta)) {
+        if (PREPROCESS_TRAILING_BLANK_LINE_RE.test(processedDelta) || processedDelta.trim() === '') {
           const nextRawPrefix = appendEntry.rawPrefix + settledDelta
-          const nextProcessedPrefix = appendEntry.processedPrefix + processedDelta
+
+          const nextProcessedPrefix =
+            processedDelta.trim() === '' ? appendEntry.processedPrefix : appendEntry.processedPrefix + processedDelta
+
           const activeTail = delta.slice(tailBoundary)
 
           rememberPreprocessAppend(nextRawPrefix, nextProcessedPrefix)
@@ -340,14 +365,17 @@ function useOpenMediaFile(path: string) {
 }
 
 function OpenMediaFailedNote({ name }: { name: string }) {
+  const { t } = useI18n()
+
   return (
     <span className="mt-1 block text-xs text-muted-foreground">
-      Couldn&apos;t fetch {name} from the gateway (missing, unreadable, or too large).
+      {t.assistantExtras.markdown.fetchMediaFailed(name)}
     </span>
   )
 }
 
 function OpenMediaButton({ kind, path }: { kind: 'audio' | 'video'; path: string }) {
+  const { t } = useI18n()
   const { open, openFailed } = useOpenMediaFile(path)
 
   return (
@@ -357,7 +385,7 @@ function OpenMediaButton({ kind, path }: { kind: 'audio' | 'video'; path: string
         onClick={open}
         type="button"
       >
-        Open {kind} file
+        {t.assistantExtras.markdown.openMediaFile(t.assistantExtras.markdown.mediaKinds[kind])}
       </button>
       {openFailed && <OpenMediaFailedNote name={mediaName(path)} />}
     </span>
@@ -365,6 +393,7 @@ function OpenMediaButton({ kind, path }: { kind: 'audio' | 'video'; path: string
 }
 
 function MediaAttachment({ path }: { path: string }) {
+  const { t } = useI18n()
   const [src, setSrc] = useState('')
   const [failed, setFailed] = useState(false)
   const { open, openFailed } = useOpenMediaFile(path)
@@ -416,7 +445,7 @@ function MediaAttachment({ path }: { path: string }) {
   if (kind === 'image' && src) {
     return (
       <span className="block">
-        <MarkdownImage alt={name} src={src} />
+        <MarkdownImage alt={name} sourcePath={path} src={src} />
       </span>
     )
   }
@@ -439,6 +468,7 @@ function MediaAttachment({ path }: { path: string }) {
           className="block max-h-112 w-full rounded-lg bg-black"
           controls
           onError={() => setFailed(true)}
+          preload="metadata"
           src={src}
         />
         {failed && <OpenMediaButton kind="video" path={path} />}
@@ -456,7 +486,7 @@ function MediaAttachment({ path }: { path: string }) {
           open()
         }}
       >
-        {failed ? `Open ${name}` : `Loading ${name}...`}
+        {failed ? t.assistantExtras.markdown.openItem(name) : t.assistantExtras.markdown.loadingItem(name)}
       </a>
       {openFailed && <OpenMediaFailedNote name={name} />}
     </span>
@@ -492,6 +522,41 @@ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a
 
   if (sessionRef) {
     return <SessionRefLink value={sessionRef} />
+  }
+
+  if (href?.startsWith('#')) {
+    const { onClick, ...rest } = props
+
+    return (
+      <a
+        className={cn('ref wrap-anywhere', className)}
+        href={href}
+        onClick={event => {
+          onClick?.(event)
+          event.preventDefault()
+          const rawId = href.slice(1)
+
+          if (!rawId) {
+            return
+          }
+
+          let targetEl = document.getElementById(rawId)
+
+          if (!targetEl) {
+            try {
+              targetEl = document.getElementById(decodeURIComponent(rawId))
+            } catch {
+              targetEl = null
+            }
+          }
+
+          targetEl?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        }}
+        {...rest}
+      >
+        {children}
+      </a>
+    )
   }
 
   const target = href ? normalizeExternalUrl(href) : href
@@ -540,31 +605,42 @@ function MarkdownLink({ children, className, href, ...props }: ComponentProps<'a
 // This is split from the image path because that path is built on hooks: a
 // conditional return inside it would have to sit after every hook call, which
 // would still fire an image resolve for media we never render as an image.
-export function MarkdownImage(props: ComponentProps<'img'>) {
-  const rawSrc = typeof props.src === 'string' ? props.src : ''
-  const kind = rawSrc ? mediaKind(rawSrc) : 'file'
+export interface MarkdownImageProps extends ComponentProps<'img'> {
+  sourcePath?: string
+}
 
-  if (kind === 'video' || kind === 'audio') {
+export function MarkdownImage(props: MarkdownImageProps) {
+  const rawSrc = typeof props.src === 'string' ? props.src : ''
+  const pathForKind = props.sourcePath || rawSrc
+  const kind = pathForKind ? mediaKind(pathForKind) : 'file'
+
+  if (!props.sourcePath && (kind === 'video' || kind === 'audio')) {
     return <MediaAttachment path={rawSrc} />
   }
 
   return <MarkdownImageContent {...props} />
 }
 
-function MarkdownImageContent({ className, src, alt, ...props }: ComponentProps<'img'>) {
+function isResolvedMediaSrc(src: string): boolean {
+  return isInlineMediaSrc(src) || /^(?:blob|hermes-media):/i.test(src)
+}
+
+function MarkdownImageContent({ className, sourcePath, src, alt, ...props }: MarkdownImageProps) {
+  const { t } = useI18n()
   const rawSrc = typeof src === 'string' ? src : ''
-  const [resolvedSrc, setResolvedSrc] = useState(() => (rawSrc && isInlineMediaSrc(rawSrc) ? rawSrc : ''))
+  const originalPath = sourcePath || rawSrc
+  const [resolvedSrc, setResolvedSrc] = useState(() => (rawSrc && isResolvedMediaSrc(rawSrc) ? rawSrc : ''))
   const [failed, setFailed] = useState(false)
-  const { open, openFailed } = useOpenMediaFile(rawSrc)
-  const name = mediaName(rawSrc || String(alt || 'image'))
+  const { open, openFailed } = useOpenMediaFile(originalPath)
+  const name = mediaName(originalPath || String(alt || t.assistantExtras.markdown.imageFallback))
 
   useEffect(() => {
     let cancelled = false
 
     setFailed(false)
-    setResolvedSrc(rawSrc && isInlineMediaSrc(rawSrc) ? rawSrc : '')
+    setResolvedSrc(rawSrc && isResolvedMediaSrc(rawSrc) ? rawSrc : '')
 
-    if (!rawSrc || isInlineMediaSrc(rawSrc)) {
+    if (!rawSrc || isResolvedMediaSrc(rawSrc)) {
       return () => {
         cancelled = true
       }
@@ -594,9 +670,9 @@ function MarkdownImageContent({ className, src, alt, ...props }: ComponentProps<
   if (failed) {
     return (
       <span className="my-2 block text-sm text-muted-foreground">
-        Couldn&apos;t load {name}.{' '}
+        {t.assistantExtras.markdown.loadImageFailed(name)}{' '}
         <button className="ref font-medium text-foreground" onClick={open} type="button">
-          Open image
+          {t.assistantExtras.markdown.openImage}
         </button>
         {openFailed && <OpenMediaFailedNote name={name} />}
       </span>
@@ -604,7 +680,11 @@ function MarkdownImageContent({ className, src, alt, ...props }: ComponentProps<
   }
 
   if (!resolvedSrc) {
-    return <span className="my-2 block text-sm text-muted-foreground">Loading {name}...</span>
+    return (
+      <span className="my-2 block text-sm text-muted-foreground">
+        {t.assistantExtras.markdown.loadingItem(name)}
+      </span>
+    )
   }
 
   // The width cap belongs on the container, not the <img>: a percentage
@@ -619,6 +699,7 @@ function MarkdownImageContent({ className, src, alt, ...props }: ComponentProps<
         className
       )}
       containerClassName="my-2 block w-fit max-w-[min(100%,var(--image-preview-max-width))]"
+      filePath={originalPath && !isInlineMediaSrc(originalPath) ? originalPath : undefined}
       slot="aui_markdown-image"
       src={resolvedSrc}
       {...props}
@@ -642,10 +723,10 @@ interface MarkdownTextSurfaceProps {
 // Headings shrink to chat scale rather than the prose default (h1≈xl). Kept
 // table-driven so adding/tweaking levels is one row.
 const HEADING_SIZES: Record<'h1' | 'h2' | 'h3' | 'h4', string> = {
-  h1: 'text-[1rem] tracking-tight',
-  h2: 'text-[0.9375rem] tracking-tight',
-  h3: 'text-[0.875rem]',
-  h4: 'text-[0.8125rem]'
+  h1: 'text-[1.4em] tracking-tight',
+  h2: 'text-[1.22em] tracking-tight',
+  h3: 'text-[1.08em]',
+  h4: 'text-[1em]'
 }
 
 const MARKDOWN_CONTAINER_CLASS_NAME = cn(
@@ -710,6 +791,40 @@ function MarkdownSyntaxHighlighter(props: SyntaxHighlighterProps) {
   )
 }
 
+function extractPlainParagraphText(children: ReactNode): string | null {
+  if (typeof children === 'string') {
+    return children
+  }
+
+  if (Array.isArray(children) && children.every(child => typeof child === 'string')) {
+    return children.join('')
+  }
+
+  return null
+}
+
+function MarkdownParagraph({ children, className, ...props }: ComponentProps<'p'>) {
+  const { t } = useI18n()
+  const raw = extractPlainParagraphText(children)
+  const modelSwitch = raw?.trimStart().startsWith('[System:') ? parseSystemModelSwitch(raw) : null
+
+  if (modelSwitch) {
+    const cleanModel = modelSwitch.model.replace(/^[^/]+\//, '')
+    const detail = modelSwitch.provider ? `${modelSwitch.provider} · ${cleanModel}` : cleanModel
+
+    return <SystemDividerPill detail={detail} icon="arrow-swap" label={t.ui.systemMessage.modelChanged} />
+  }
+
+  return (
+    // Vertical rhythm is owned by styles.css (`--paragraph-gap`), which
+    // must out-specify Tailwind Typography's `prose` margins — so no
+    // `my-*` here on purpose.
+    <p className={cn('wrap-anywhere leading-(--dt-line-height)', className)} {...props}>
+      {children}
+    </p>
+  )
+}
+
 const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
   h1: ({ className, ...props }: ComponentProps<'h1'>) => (
     <h1 className={cn('my-1 font-semibold', HEADING_SIZES.h1, className)} {...props} />
@@ -723,12 +838,7 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
   h4: ({ className, ...props }: ComponentProps<'h4'>) => (
     <h4 className={cn('my-1 font-semibold', HEADING_SIZES.h4, className)} {...props} />
   ),
-  p: ({ className, ...props }: ComponentProps<'p'>) => (
-    // Vertical rhythm is owned by styles.css (`--paragraph-gap`), which
-    // must out-specify Tailwind Typography's `prose` margins — so no
-    // `my-*` here on purpose.
-    <p className={cn('wrap-anywhere leading-(--dt-line-height)', className)} {...props} />
-  ),
+  p: MarkdownParagraph,
   a: MarkdownLink,
   // Inline code must not vote when an ancestor resolves `dir="auto"`
   // (HTML's algorithm skips descendants that carry their own dir),
@@ -738,8 +848,7 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
   inlineCode: ({ className, ...props }: ComponentProps<'code'>) => (
     <code className={className} dir="ltr" {...props} />
   ),
-  // `---` as quiet spacing, not a heavy full-width rule.
-  hr: (_props: ComponentProps<'hr'>) => <div aria-hidden className="my-3" />,
+  hr: (_props: ComponentProps<'hr'>) => <hr className="my-5 border-0 border-t border-(--ui-stroke-tertiary)/75" />,
   // Lists and blockquotes have chrome that sits *beside* the text
   // (markers, the quote border), and that side is driven by the CSS
   // `direction` of the box, which `unicode-bidi: plaintext` never
@@ -778,10 +887,10 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
     <li className={cn('leading-(--dt-line-height)', className)} {...props} />
   ),
   table: ({ className, ...props }: ComponentProps<'table'>) => (
-    <div className="aui-md-table my-2 max-w-full overflow-x-auto rounded-[0.375rem] border border-(--ui-stroke-tertiary)">
+    <div className="aui-md-table my-2 max-w-full overflow-x-auto rounded-lg border border-(--ui-stroke-secondary)/80">
       <table
         className={cn(
-          'm-0 w-full min-w-[18rem] border-collapse text-[0.8125rem] [&_tr]:border-b [&_tr]:border-(--ui-stroke-tertiary) last:[&_tr]:border-0',
+          'm-0 w-full min-w-[18rem] border-collapse text-[0.92em] [&_tbody_tr]:border-b [&_tbody_tr]:border-(--ui-stroke-tertiary)/85 [&_tbody_tr:last-child]:border-b-0',
           className
         )}
         {...props}
@@ -789,19 +898,22 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
     </div>
   ),
   thead: ({ className, ...props }: ComponentProps<'thead'>) => (
-    <thead className={cn('m-0 bg-muted/35 text-muted-foreground', className)} {...props} />
+    <thead
+      className={cn('m-0 border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-secondary)/60 text-(--ui-text-secondary)', className)}
+      {...props}
+    />
   ),
   th: ({ className, ...props }: ComponentProps<'th'>) => (
     <th
       className={cn(
-        'whitespace-nowrap px-2.5 py-1.5 text-left align-middle text-[0.75rem] font-medium text-muted-foreground',
+        'whitespace-nowrap px-2.5 py-1.5 text-left align-middle text-[0.85em] font-medium text-(--ui-text-secondary)',
         className
       )}
       {...props}
     />
   ),
   td: ({ className, ...props }: ComponentProps<'td'>) => (
-    <td className={cn('px-2.5 py-1.5 align-top text-[0.8125rem] leading-snug', className)} {...props} />
+    <td className={cn('px-2.5 py-1.5 align-top text-[0.92em] leading-snug tabular-nums', className)} {...props} />
   ),
   img: MarkdownImage,
   // ```mermaid / ```svg fences route to their lazy renderers; substantial

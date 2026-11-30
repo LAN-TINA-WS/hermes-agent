@@ -21,14 +21,16 @@ function LaneLabel({ label, title }: { label: string; title?: string }) {
   const head = label.slice(0, label.length - tailLen)
   const tail = label.slice(label.length - tailLen)
 
-  return (
-    // overflow-hidden: the pinned tail is shrink-0, so at extreme narrow widths
-    // it must clip inside the label rather than push the trailing icons out.
-    <span className="flex min-w-0 overflow-hidden" title={title}>
+  // overflow-hidden: the pinned tail is shrink-0, so at extreme narrow widths
+  // it must clip inside the label rather than push the trailing icons out.
+  const content = (
+    <span className="flex min-w-0 overflow-hidden">
       <span className="truncate">{head}</span>
       <span className="shrink-0 whitespace-pre">{tail}</span>
     </span>
   )
+
+  return title ? <Tip label={title}>{content}</Tip> : content
 }
 
 // "+" affordance shared by repo and worktree headers — reveals on header hover.
@@ -37,7 +39,7 @@ export function WorkspaceAddButton({ label, onClick }: { label: string; onClick:
     <Tip label={label}>
       <button
         aria-label={label}
-        className="grid size-4 shrink-0 place-items-center rounded-sm bg-transparent text-(--ui-text-quaternary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground group-hover/workspace:opacity-100"
+        className="grid size-4 shrink-0 place-items-center rounded-sm bg-transparent text-(--ui-text-quaternary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground group-hover/workspace:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
         onClick={onClick}
         type="button"
       >
@@ -119,7 +121,7 @@ export function WorkspaceMenu({ path, onRemove }: { path: null | string; onRemov
     <ActionsMenu ariaLabel={p.menu} contentClassName="w-48" items={items}>
       <button
         aria-label={p.menu}
-        className="grid size-4 shrink-0 place-items-center rounded-sm bg-transparent text-(--ui-text-quaternary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground group-hover/workspace:opacity-100 data-[state=open]:opacity-100"
+        className="grid size-4 shrink-0 place-items-center rounded-sm bg-transparent text-(--ui-text-quaternary) opacity-0 transition-opacity hover:bg-(--ui-control-hover-background) hover:text-foreground group-hover/workspace:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring data-[state=open]:opacity-100"
         onClick={event => event.stopPropagation()}
         type="button"
       >

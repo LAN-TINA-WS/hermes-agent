@@ -205,4 +205,42 @@ describe('observeActiveTerminalResize', () => {
 
     dispose()
   })
+
+  it('retains a resize or transition-end that arrives before the activation frame when fitOnActivate is false', () => {
+    const raf = installRaf()
+    const resize = { current: null as ResizeObserverCallback | null }
+
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          resize.current = callback
+        }
+
+        disconnect = vi.fn()
+        observe = vi.fn()
+        unobserve = vi.fn()
+      } as unknown as typeof ResizeObserver
+    )
+
+    const onFit = vi.fn()
+    beginLayoutTransition()
+
+    const dispose = observeActiveTerminalResize(document.createElement('div'), {
+      fitOnActivate: false,
+      onActivate: vi.fn(),
+      onFit
+    })
+
+    // Initial delivery absorbed, second delivery deferred while transitioning.
+    resize.current?.([], {} as ResizeObserver)
+    resize.current?.([], {} as ResizeObserver)
+    // Transition finishes BEFORE the activation rAF runs.
+    endLayoutTransition()
+
+    raf.flush()
+    expect(onFit).toHaveBeenCalledTimes(1)
+
+    dispose()
+  })
 })

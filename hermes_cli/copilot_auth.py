@@ -23,6 +23,7 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -142,6 +143,17 @@ def _gh_cli_candidates() -> list[str]:
     return candidates
 
 
+_GH_CLI_TOKEN_CACHE_TTL_SECONDS: float = 60.0
+_gh_cli_token_cache_lock = threading.Lock()
+_gh_cli_token_cache: dict[tuple[str, tuple[str, ...]], tuple[float, Optional[str]]] = {}
+
+
+def clear_gh_cli_token_cache() -> None:
+    """Clear the in-process 60s TTL cache for :func:`_try_gh_cli_token`."""
+    with _gh_cli_token_cache_lock:
+        _gh_cli_token_cache.clear()
+
+
 def _try_gh_cli_token() -> Optional[str]:
     """Return a token from ``gh auth token`` when the GitHub CLI is available.
 
@@ -149,15 +161,28 @@ def _try_gh_cli_token() -> Optional[str]:
     correct host's token.  Also strips GITHUB_TOKEN / GH_TOKEN from the
     subprocess environment so ``gh`` reads from its own credential store
     (hosts.yml) instead of just echoing the env var back.
+
+    Results (both found tokens and ``None`` misses) are cached in memory for
+    60 seconds keyed by ``(hostname, candidates)`` to avoid spawning
+    ``gh auth token`` repeatedly on model picker / readiness checks.
     """
     hostname = os.getenv("COPILOT_GH_HOST", "").strip()
+    candidates = tuple(_gh_cli_candidates())
+    cache_key = (hostname, candidates)
+    now = time.monotonic()
+
+    with _gh_cli_token_cache_lock:
+        cached = _gh_cli_token_cache.get(cache_key)
+    if cached is not None and (now - cached[0]) < _GH_CLI_TOKEN_CACHE_TTL_SECONDS:
+        return cached[1]
 
     # Build a clean env so gh doesn't short-circuit on GITHUB_TOKEN / GH_TOKEN
     clean_env = {k: v for k, v in os.environ.items()
                  if k not in {"GITHUB_TOKEN", "GH_TOKEN"}}
 
     _popen_kwargs = {"creationflags": windows_hide_flags()} if IS_WINDOWS else {}
-    for gh_path in _gh_cli_candidates():
+    found_token: Optional[str] = None
+    for gh_path in candidates:
         cmd = [gh_path, "auth", "token"]
         if hostname:
             cmd += ["--hostname", hostname]
@@ -174,8 +199,12 @@ def _try_gh_cli_token() -> Optional[str]:
             logger.debug("gh CLI token lookup failed (%s): %s", gh_path, exc)
             continue
         if result.returncode == 0 and result.stdout.strip():
-            return result.stdout.strip()
-    return None
+            found_token = result.stdout.strip()
+            break
+
+    with _gh_cli_token_cache_lock:
+        _gh_cli_token_cache[cache_key] = (time.monotonic(), found_token)
+    return found_token
 
 
 # ─── OAuth Device Code Flow ────────────────────────────────────────────────

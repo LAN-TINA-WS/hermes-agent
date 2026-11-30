@@ -190,9 +190,9 @@ export function ProjectDialog() {
                     key={folder}
                   >
                     <Codicon className="shrink-0 text-(--ui-text-tertiary)" name="folder" size="0.75rem" />
-                    <span className="min-w-0 flex-1 truncate" title={folder}>
-                      {folder}
-                    </span>
+                    <Tip label={folder}>
+                      <span className="min-w-0 flex-1 truncate">{folder}</span>
+                    </Tip>
                     {index === 0 && (
                       <span className="shrink-0 text-[0.625rem] uppercase text-(--ui-text-quaternary)">
                         {p.primaryBadge}
@@ -249,18 +249,24 @@ export function ProjectDialog() {
               />
             </div>
             <div className="flex flex-wrap items-center gap-1">
-              {templates.map(template => (
-                <button
-                  className="flex items-center gap-1 rounded-full border border-(--ui-stroke-tertiary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-secondary) transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--ui-control-hover-background) hover:text-foreground disabled:opacity-50"
-                  disabled={submitting}
-                  key={template.label}
-                  onClick={() => setIdea(template.idea)}
-                  type="button"
-                >
-                  <span aria-hidden>{template.emoji}</span>
-                  {template.label}
-                </button>
-              ))}
+              {templates.map(template => {
+                const localized = t.chatExtras?.projectIdeaTemplates?.[template.label]
+                const templateLabel = localized?.label ?? template.label
+                const templateIdea = localized?.idea ?? template.idea
+
+                return (
+                  <button
+                    className="flex items-center gap-1 rounded-full border border-(--ui-stroke-tertiary) px-2 py-0.5 text-[0.6875rem] text-(--ui-text-secondary) transition-colors hover:border-(--ui-stroke-secondary) hover:bg-(--ui-control-hover-background) hover:text-foreground disabled:opacity-50"
+                    disabled={submitting}
+                    key={template.label}
+                    onClick={() => setIdea(templateIdea)}
+                    type="button"
+                  >
+                    <span aria-hidden>{template.emoji}</span>
+                    {templateLabel}
+                  </button>
+                )
+              })}
               <Tip label={p.ideaShuffle}>
                 <Button
                   aria-label={p.ideaShuffle}

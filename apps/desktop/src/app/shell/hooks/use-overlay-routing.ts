@@ -67,6 +67,15 @@ export function useOverlayRouting() {
   }, [closeOverlayToPreviousRoute, commandCenterOpen, navigate])
 
   const openAgents = useCallback(() => navigate(AGENTS_ROUTE), [navigate])
+
+  const toggleAgents = useCallback(() => {
+    if (agentsOpen) {
+      closeOverlayToPreviousRoute()
+    } else {
+      navigate(AGENTS_ROUTE)
+    }
+  }, [agentsOpen, closeOverlayToPreviousRoute, navigate])
+
   const openStarmap = useCallback(() => navigate(STARMAP_ROUTE), [navigate])
 
   return {
@@ -84,6 +93,7 @@ export function useOverlayRouting() {
     resetOverlayReturnRoute,
     settingsOpen,
     starmapOpen,
+    toggleAgents,
     toggleCommandCenter,
     webhooksOpen
   }

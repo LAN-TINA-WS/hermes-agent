@@ -86,6 +86,7 @@ export function useComposerSubmit({
       if (activeQueueSessionKeyRef.current === submittedScope) {
         loadIntoComposer(text, submittedAttachments)
       }
+
       // Use the scope captured at dispatch, not whatever session is focused
       // now — the gateway can reject well after the user has switched away,
       // and re-stashing into the currently-focused session would overwrite
@@ -221,11 +222,31 @@ export function useComposerSubmit({
     triggerHaptic('submit')
     clearDraft()
 
-    void Promise.resolve(onSteer(text)).then(accepted => {
-      if (!accepted && activeQueueSessionKey) {
+    const fallbackAfterRejection = () => {
+      if (activeQueueSessionKey) {
         enqueueQueuedPrompt(activeQueueSessionKey, { text, attachments: [] })
+
+        return
       }
-    })
+
+      // During new-session creation `activeQueueSessionKey` is still null so we
+      // have nowhere to queue a rejected steer. Put the text back into the
+      // composer (if the user hasn't started typing something else) instead of
+      // silently dropping it.
+      const editorText = editorRef.current ? composerPlainText(editorRef.current).trim() : ''
+
+      if (!editorText && !draftRef.current.trim()) {
+        loadIntoComposer(text, [])
+      }
+    }
+
+    void Promise.resolve(onSteer(text))
+      .then(accepted => {
+        if (!accepted) {
+          fallbackAfterRejection()
+        }
+      })
+      .catch(fallbackAfterRejection)
   }
 
   const queueDraft = () => {

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+
 import { test } from 'vitest'
 
 import {
@@ -37,6 +38,8 @@ test('classifyFileUrlOpen blocks UNC hosts and reveals executable files instead 
   })
 
   assert.equal(isExecutableFilePath('C:\\tmp\\evil.ps1.'), true)
+  assert.equal(isExecutableFilePath('C:\\tmp\\evil.exe::$DATA'), true)
+  assert.equal(isExecutableFilePath('C:\\tmp\\evil.ps1.:$DATA'), true)
   assert.equal(isExecutableFilePath('C:\\tmp\\report.pdf'), false)
 
   const pdf = classifyFileUrlOpen('file:///C:/Users/me/report.pdf', () => 'C:\\Users\\me\\report.pdf')

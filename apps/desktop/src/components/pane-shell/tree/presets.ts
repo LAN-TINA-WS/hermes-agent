@@ -68,12 +68,19 @@ export function saveLayoutPresetTree(name: string, tree: LayoutNode): string | n
     return null
   }
 
-  const id = `user-${
+  const slug =
     trimmed
       .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/[^\p{L}\p{N}]+/gu, '-')
       .replace(/^-+|-+$/g, '') || Date.now().toString(36)
-  }`
+
+  let id = `user-${slug}`
+  let suffix = 2
+
+  while (id in userPresets && userPresets[id].name !== trimmed) {
+    id = `user-${slug}-${suffix}`
+    suffix += 1
+  }
 
   userPresets[id] = { name: trimmed, tree }
   persistUserPresets(userPresets)

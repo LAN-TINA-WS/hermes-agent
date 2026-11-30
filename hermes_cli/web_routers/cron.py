@@ -27,6 +27,10 @@ _log = logging.getLogger("hermes_cli.web_server")
 
 router = APIRouter()
 
+# Strong-reference set for fire-and-forget background cron tasks so Python's
+# garbage collector cannot collect an in-flight task before it finishes.
+_BACKGROUND_FIRE_TASKS: set[asyncio.Task] = set()
+
 # Late-bound web_server helpers (resolved at call time; cycle-safe,
 # monkeypatch-transparent — includes config readers so existing
 # ``monkeypatch.setattr(web_server, "load_config", ...)`` idioms behave
@@ -172,11 +176,14 @@ async def cron_fire_webhook(request: Request):
         # does not retry a fire that is intentionally absent.
         return JSONResponse({"status": "gone", "job_id": job_id}, status_code=200)
 
-    # Run in the background; the store CAS claim inside fire_due de-dupes a
+    # Run in the background; keep a strong reference so GC cannot collect the
+    # task mid-flight. The store CAS claim inside fire_due de-dupes a
     # NAS/scheduler retry that arrives while this is in flight.
-    asyncio.create_task(
+    task = asyncio.create_task(
         asyncio.to_thread(_fire_cron_job_for_profile, profile, job_id)
     )
+    _BACKGROUND_FIRE_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_FIRE_TASKS.discard)
     return JSONResponse({"status": "accepted", "job_id": job_id}, status_code=202)
 
 

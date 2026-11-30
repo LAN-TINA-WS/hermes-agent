@@ -62,10 +62,10 @@ export interface WiringActions extends SidebarActions, ChatActions {
   /** The live gateway instance (held in a controller ref). Surfaces recapture
    *  it by subscribing to `$gatewayState`, so no gateway prop needs threading. */
   getGateway: () => ComponentProps<typeof ChatView>['gateway']
-  openAgents: () => void
   openCommandCenterSection: (section: CommandCenterSection) => void
   requestGateway: GatewayRequester
   selectModel: ComponentProps<typeof ModelMenuPanel>['onSelectModel']
+  toggleAgents: () => void
   toggleCommandCenter: () => void
 }
 

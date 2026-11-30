@@ -128,6 +128,43 @@ describe('useComposerQueue park integration', () => {
     expect(onSubmit.mock.calls[0]?.[0]).toBe('send me now')
   })
 
+  it('sendQueuedNow waits for async onCancel to settle before draining Turn 2', async () => {
+    const entry = enqueueQueuedPrompt(SESSION_KEY, { attachments: [], text: 'turn 2 prompt' })!
+    let resolveCancel!: () => void
+
+    const onCancel = vi.fn(
+      () =>
+        new Promise<void>(resolve => {
+          resolveCancel = resolve
+        })
+    )
+
+    const { hook, onSubmit } = renderQueueHook({ busy: true, onCancel })
+
+    act(() => {
+      hook.result.current.sendQueuedNow(entry.id)
+    })
+
+    expect(onCancel).toHaveBeenCalledTimes(1)
+
+    // Optimistic busy→false flips BEFORE session.interrupt RPC resolves.
+    hook.rerender({ busy: false })
+    await act(async () => {
+      await Promise.resolve()
+    })
+
+    // Auto-drain must hold until onCancel() settles so Turn 2 doesn't race Turn 1's interrupt.
+    expect(onSubmit).not.toHaveBeenCalled()
+
+    await act(async () => {
+      resolveCancel()
+      await Promise.resolve()
+    })
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1))
+    expect(onSubmit.mock.calls[0]?.[0]).toBe('turn 2 prompt')
+  })
+
   it('T5-P1-1: retries failed foreground drain with bounded backoff timer up to MAX_AUTO_DRAIN_ATTEMPTS', async () => {
     vi.useFakeTimers()
 

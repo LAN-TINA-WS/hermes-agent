@@ -1,5 +1,6 @@
+import { translateNow } from '@/i18n'
 import type { ChatMessage } from '@/lib/chat-messages'
-import { activeGateway } from '@/store/gateway'
+import { activeGateway, getGatewayForProfile } from '@/store/gateway'
 import { notifyError } from '@/store/notifications'
 import { $activeSessionId, $messages, setMessages } from '@/store/session'
 import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
@@ -80,16 +81,25 @@ export async function toggleMessageReaction(
   // this role — which is exactly the message being reacted to.
   const rowId = message.rowId
   const sessionId = targetSessionId ?? $activeSessionId.get()
-  const gateway = activeGateway()
+  const sessionProfile = sessionId ? $sessionStates.get()[sessionId]?.profile : undefined
+  const gateway = (sessionProfile ? getGatewayForProfile(sessionProfile) : null) ?? activeGateway()
 
   if (!sessionId || !gateway) {
-    notifyError(new Error(!sessionId ? 'No active session' : 'Gateway not connected'), 'Could not react')
+    notifyError(
+      new Error(
+        !sessionId
+          ? translateNow('storeNotices.reactions.noActiveSession')
+          : translateNow('storeNotices.reactions.gatewayNotConnected')
+      ),
+      translateNow('storeNotices.reactions.couldNotReact')
+    )
 
     return
   }
 
   const currentMessages =
     $sessionStates.get()[sessionId]?.messages ?? (sessionId === $activeSessionId.get() ? $messages.get() : [])
+
   const snapshot = currentMessages.find(m => m.id === message.id)?.reactions ?? message.reactions
 
   writeReactions(sessionId, message.id, applyReaction(snapshot, emoji, author))
@@ -108,6 +118,6 @@ export async function toggleMessageReaction(
     // Be optimistic, THEN honest: a rejected write rolls back visibly and says
     // why, instead of the reaction quietly vanishing (desktop AGENTS.md).
     writeReactions(sessionId, message.id, snapshot ?? [])
-    notifyError(err, 'Could not react')
+    notifyError(err, translateNow('storeNotices.reactions.couldNotReact'))
   }
 }

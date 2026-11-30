@@ -247,3 +247,72 @@ test('before-quit while async SSH teardown is in flight prevents quit without st
   assert.equal(controller.getState().sshQuitTeardownInFlight, false)
   assert.equal(controller.getState().sshQuitTeardownDone, true)
 })
+
+test('quitPromptFor localizes copy into Chinese when locale is zh', () => {
+  const prompt = quitPromptFor({ count: 2, titles: ['修复登录', '发布文档'] }, false, 'zh')
+
+  assert.ok(prompt)
+  assert.match(prompt.message, /2 个对话/)
+  assert.ok(prompt.detail.includes('修复登录'))
+  assert.ok(prompt.detail.includes('发布文档'))
+})
+
+test('before-quit falls back to parentless prompt when parent window is hidden or absent', async () => {
+  const seenParents: Array<unknown> = []
+  let retriggered = 0
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 1, titles: ['Running Task'] }),
+    getParentWindow: () => ({ isDestroyed: () => false, isVisible: () => false }),
+    hasPendingSsh: () => false,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {
+      retriggered += 1
+    },
+    runSshTeardown: async () => {},
+    runSyncTeardown: () => {},
+    showPrompt: async parent => {
+      seenParents.push(parent)
+
+      return { response: 1 }
+    }
+  })
+
+  let prevented = false
+
+  controller.handleBeforeQuit({ preventDefault: () => (prevented = true) })
+  await Promise.resolve()
+
+  assert.equal(prevented, true)
+  assert.deepEqual(seenParents, [null])
+  assert.equal(retriggered, 1)
+})
+
+test('heldQuitForActiveWork uses visible preferredParent on Windows close interception', async () => {
+  const visibleWin = { id: 'main', isDestroyed: () => false, isVisible: () => true }
+  const seenParents: Array<unknown> = []
+
+  const controller = createBeforeQuitController({
+    getActiveWork: () => ({ count: 1, titles: ['Active chat'] }),
+    getParentWindow: () => null,
+    hasPendingSsh: () => false,
+    isQuittingForHandoff: () => false,
+    retriggerQuit: () => {},
+    runSshTeardown: async () => {},
+    runSyncTeardown: () => {},
+    showPrompt: async parent => {
+      seenParents.push(parent)
+
+      return { response: 0 }
+    }
+  })
+
+  let prevented = false
+  const held = controller.heldQuitForActiveWork({ preventDefault: () => (prevented = true) }, visibleWin)
+
+  await Promise.resolve()
+
+  assert.equal(held, true)
+  assert.equal(prevented, true)
+  assert.deepEqual(seenParents, [visibleWin])
+})

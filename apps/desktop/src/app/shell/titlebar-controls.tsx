@@ -13,6 +13,7 @@ import { cn } from '@/lib/utils'
 import { $hapticsMuted, toggleHapticsMuted } from '@/store/haptics'
 import {
   $fileBrowserOpen,
+  $panesFlipped,
   $sidebarOpen,
   toggleFileBrowserOpen,
   togglePanesFlipped,
@@ -101,6 +102,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
   const modHeld = useModifierHeld()
   const hapticsMuted = useStore($hapticsMuted)
   const fileBrowserOpen = useStore($fileBrowserOpen)
+  const panesFlipped = useStore($panesFlipped)
   const sidebarOpen = useStore($sidebarOpen)
 
   const toggleHaptics = () => {
@@ -117,15 +119,20 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
 
   // POSITIONAL toggles: each button shows/hides everything on its physical
   // side of the main zone (the layout tree collapses the whole side), so they
-  // stay correct through flips and rearranges. $sidebarOpen ≙ left side,
-  // $fileBrowserOpen ≙ right side. Never an active highlight — plain
-  // show/hide affordances.
-  const leftEdge = { open: sidebarOpen, toggle: toggleSidebarOpen }
-  const rightEdge = { open: fileBrowserOpen, toggle: toggleFileBrowserOpen }
+  // stay correct through flips and rearranges. When `$panesFlipped` is true,
+  // the sessions column sits on the physical right and the files/review column
+  // sits on the physical left, so the two edge buttons swap targets accordingly.
+  const leftEdge = panesFlipped
+    ? { actionId: 'view.toggleRightSidebar', open: fileBrowserOpen, toggle: toggleFileBrowserOpen }
+    : { actionId: 'view.toggleSidebar', open: sidebarOpen, toggle: toggleSidebarOpen }
+
+  const rightEdge = panesFlipped
+    ? { actionId: 'view.toggleSidebar', open: sidebarOpen, toggle: toggleSidebarOpen }
+    : { actionId: 'view.toggleRightSidebar', open: fileBrowserOpen, toggle: toggleFileBrowserOpen }
 
   const leftToolbarTools: TitlebarTool[] = [
     {
-      actionId: 'view.toggleSidebar',
+      actionId: leftEdge.actionId,
       icon: <Codicon name="layout-sidebar-left" />,
       id: 'sidebar',
       label: leftEdge.open ? t.titlebar.hideSidebar : t.titlebar.showSidebar,
@@ -148,7 +155,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
   ]
 
   const rightSidebarTool: TitlebarTool = {
-    actionId: 'view.toggleRightSidebar',
+    actionId: rightEdge.actionId,
     icon: <Codicon name="layout-sidebar-right" />,
     id: 'right-sidebar',
     label: rightEdge.open ? t.titlebar.hideRightSidebar : t.titlebar.showRightSidebar,
@@ -224,7 +231,7 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
     <>
       <div
         aria-label={t.shell.windowControls}
-        className="fixed left-(--titlebar-controls-left) top-(--titlebar-controls-top) z-70 flex translate-y-0.5 flex-row items-center gap-x-1 pointer-events-auto select-none [-webkit-app-region:no-drag]"
+        className="fixed left-(--titlebar-controls-left) top-[4px] z-70 flex flex-row items-center gap-x-0.5 rounded-lg border border-(--ui-stroke-tertiary)/55 bg-(--ui-bg-tertiary)/40 px-1 py-0.5 pointer-events-auto select-none [-webkit-app-region:no-drag]"
       >
         {leftToolbarTools
           .filter(tool => !tool.hidden)
@@ -254,11 +261,12 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
 
       <div
         aria-label={t.shell.appControls}
-        className="fixed right-(--titlebar-tools-right) top-(--titlebar-controls-top) z-70 flex flex-row items-center justify-end gap-x-1 pointer-events-auto select-none [-webkit-app-region:no-drag]"
+        className="fixed right-(--titlebar-tools-right) top-[4px] z-70 flex flex-row items-center justify-end gap-x-0.5 rounded-lg border border-(--ui-stroke-tertiary)/55 bg-(--ui-bg-tertiary)/40 px-1 py-0.5 pointer-events-auto select-none [-webkit-app-region:no-drag]"
       >
         {visibleSystemTools.map(tool => (
           <TitlebarToolButton key={tool.id} navigate={navigate} tool={tool} />
         ))}
+        <span aria-hidden="true" className="mx-0.5 h-3.5 w-px bg-(--ui-stroke-tertiary)/80" />
         <TitlebarToolButton navigate={navigate} tool={rightSidebarTool} />
       </div>
     </>

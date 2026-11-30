@@ -18,6 +18,7 @@ import zlib from 'node:zlib'
 const GALLERY_QUERY_URL = 'https://marketplace.visualstudio.com/_apis/public/gallery/extensionquery'
 const VSIX_ASSET_TYPE = 'Microsoft.VisualStudio.Services.VSIXPackage'
 const MAX_VSIX_BYTES = 40 * 1024 * 1024 // 40 MB — themes are tiny; this is paranoia.
+const MAX_ENTRY_UNCOMPRESSED_BYTES = 10 * 1024 * 1024 // 10 MB zip-bomb cap per inflated JSON entry.
 const MAX_REDIRECTS = 5
 const REQUEST_TIMEOUT_MS = 20_000
 
@@ -261,7 +262,15 @@ function extractEntry(buf, record) {
   const data = buf.subarray(dataStart, dataStart + record.compressedSize)
 
   // 0 = stored, 8 = deflate. Theme files are one or the other.
-  return record.method === 0 ? data.toString('utf8') : zlib.inflateRawSync(data).toString('utf8')
+  if (record.method === 0) {
+    if (data.length > MAX_ENTRY_UNCOMPRESSED_BYTES) {
+      throw new Error('Zip entry exceeds maximum allowed uncompressed size.')
+    }
+
+    return data.toString('utf8')
+  }
+
+  return zlib.inflateRawSync(data, { maxOutputLength: MAX_ENTRY_UNCOMPRESSED_BYTES }).toString('utf8')
 }
 
 /** Normalize a package.json theme path to its zip entry name. */

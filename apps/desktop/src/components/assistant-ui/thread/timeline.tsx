@@ -25,7 +25,7 @@ const ROW_CLASS =
 // `[data-slot='thread-timeline-popover']` rule in styles.css, so it's 1:1 with
 // the dropdown/select/dialog menus. We only own layout + the border/radius here.
 const POPOVER_SHELL =
-  'absolute right-full top-1/2 z-50 max-h-[min(22rem,calc(100vh-8rem))] w-80 max-w-[min(20rem,calc(100vw-2rem))] -translate-y-1/2 overflow-x-hidden overflow-y-auto overscroll-contain rounded-lg border p-1 text-popover-foreground transition-[opacity,transform] duration-100 ease-out group-hover/timeline:transition-none'
+  'absolute right-full top-1/2 z-50 max-h-[min(22rem,calc(100vh-8rem))] w-80 max-w-[min(20rem,calc(100vw-2rem))] -translate-y-1/2 overflow-x-hidden overflow-y-auto overscroll-contain rounded-lg border p-1 text-[length:var(--conversation-tool-font-size)] text-popover-foreground transition-[opacity,transform] duration-100 ease-out group-hover/timeline:transition-none'
 
 function userPromptText(content: unknown): string {
   if (typeof content === 'string') {
@@ -297,10 +297,19 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
   // both without a re-render (and without coupling them through a parent atom).
   const tickRefs = useRef<(HTMLSpanElement | null)[]>([])
   const rowRefs = useRef<(HTMLButtonElement | null)[]>([])
+  const hoveredIndexRef = useRef<number | null>(null)
+  const activeIndexRef = useRef(activeIndex)
+  activeIndexRef.current = activeIndex
 
   // Hover sync: light the tick + its popover row, and scroll that row into view
   // when the list overflows so the hovered prompt is always visible.
   const paint = useCallback((index: number, on: boolean) => {
+    if (on) {
+      hoveredIndexRef.current = index
+    } else if (hoveredIndexRef.current === index) {
+      hoveredIndexRef.current = null
+    }
+
     const tick = tickRefs.current[index]
 
     if (tick) {
@@ -311,9 +320,31 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
     row?.classList.toggle('bg-(--ui-row-hover-background)', on)
 
     if (on) {
-      row?.scrollIntoView({ block: 'nearest' })
+      row?.scrollIntoView?.({ block: 'nearest' })
     }
   }, [])
+
+  useEffect(() => {
+    if (!open) {
+      return
+    }
+
+    const hovered = hoveredIndexRef.current
+    const targetIndex = hovered ?? activeIndexRef.current
+    const row = rowRefs.current[targetIndex]
+
+    if (hovered !== null) {
+      const tick = tickRefs.current[hovered]
+
+      if (tick) {
+        tick.style.opacity = '1'
+      }
+
+      row?.classList.toggle('bg-(--ui-row-hover-background)', true)
+    }
+
+    row?.scrollIntoView?.({ block: 'center' })
+  }, [open])
 
   const keepOpen = useCallback(() => {
     window.clearTimeout(closeTimerRef.current)
@@ -429,7 +460,7 @@ const ActiveThreadTimeline: FC<{ sessionKey: string | null }> = ({ sessionKey })
   return (
     <div
       aria-label={t.ui.timeline.label}
-      className="group/timeline pointer-events-auto absolute right-0 top-1/2 z-40 flex -translate-y-1/2 flex-col items-end"
+      className="group/timeline pointer-events-auto absolute right-1.5 top-[calc(50%-var(--composer-measured-height,5.5rem)/2)] z-40 flex -translate-y-1/2 flex-col items-end"
       data-slot="thread-timeline"
       data-suppress-pane-reveal=""
       onMouseEnter={keepOpen}
@@ -502,25 +533,35 @@ const TimelineTicks: FC<{
   onHover: (index: number, on: boolean) => void
   onJump: (id: string) => void
   tickRefs: React.RefObject<(HTMLSpanElement | null)[]>
-}> = ({ activeIndex, entries, onHover, onJump, tickRefs }) => (
-  <div className="flex flex-col items-end py-1" data-slot="thread-timeline-ticks">
-    {entries.map((entry, index) => (
-      <button
-        aria-label={entry.preview}
-        className="flex h-2 w-7 cursor-pointer items-center justify-end pr-1"
-        key={entry.id}
-        onClick={() => onJump(entry.id)}
-        type="button"
-        {...hoverProps(index, onHover)}
-      >
-        <span
+}> = ({ activeIndex, entries, onHover, onJump, tickRefs }) => {
+  const compact = entries.length > 48
+
+  return (
+    <div
+      className="scrollbar-overlay flex max-h-[calc(100vh-14rem)] flex-col items-end overflow-y-auto py-1"
+      data-slot="thread-timeline-ticks"
+    >
+      {entries.map((entry, index) => (
+        <button
+          aria-label={entry.preview}
           className={cn(
-            'block h-px w-3 transition-opacity duration-100 ease-out',
-            index === activeIndex ? 'bg-(--theme-primary)' : 'dither text-(--ui-text-quaternary) opacity-70'
+            'flex w-7 shrink-0 cursor-pointer items-center justify-end pr-1',
+            compact ? 'h-1.5' : 'h-2'
           )}
-          ref={listRef(tickRefs, index)}
-        />
-      </button>
-    ))}
-  </div>
-)
+          key={entry.id}
+          onClick={() => onJump(entry.id)}
+          type="button"
+          {...hoverProps(index, onHover)}
+        >
+          <span
+            className={cn(
+              'block h-px w-3 transition-opacity duration-100 ease-out',
+              index === activeIndex ? 'bg-(--theme-primary)' : 'dither text-(--ui-text-quaternary) opacity-70'
+            )}
+            ref={listRef(tickRefs, index)}
+          />
+        </button>
+      ))}
+    </div>
+  )
+}

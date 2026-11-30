@@ -125,7 +125,7 @@ export function ProjectOverviewRow({
           {!project.isNoProject && <ProjectMenu anchorRef={rowRef} isActive={isActive} project={project} />}
         </>
       }
-      className={cn('group/workspace', dragging && 'cursor-grabbing bg-(--ui-sidebar-surface-background)')}
+      className={cn('group/workspace', dragging && 'cursor-grabbing bg-(--dt-popover)')}
       ref={rowRef}
     >
       <SidebarRowCluster className="min-w-0 flex-1">

@@ -2,6 +2,7 @@ import { atom } from 'nanostores'
 
 import { translateNow } from '@/i18n'
 import { copyTextToClipboard, renameDesktopPath, revealDesktopPath, trashDesktopPath } from '@/lib/desktop-fs'
+import { normalizePathKey } from '@/lib/path-url'
 import { notify, notifyError } from '@/store/notifications'
 import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
@@ -67,13 +68,23 @@ export async function copyFilePath(path: string): Promise<void> {
 
 /** Strip a `relativeTo` prefix to produce a repo/cwd-relative path. */
 export function toRelativePath(path: string, relativeTo: string): string {
-  const base = relativeTo.replace(/[\\/]+$/, '')
+  const baseKey = normalizePathKey(relativeTo)
+  const pathKey = normalizePathKey(path)
 
-  if (path === base) {
+  if (!baseKey || pathKey === baseKey) {
     return path
   }
 
-  return path.startsWith(`${base}/`) || path.startsWith(`${base}\\`) ? path.slice(base.length + 1) : path
+  const prefix = baseKey.endsWith('/') ? baseKey : `${baseKey}/`
+
+  if (!pathKey.startsWith(prefix)) {
+    return path
+  }
+
+  const normalizedPath = path.replace(/\\/g, '/')
+  const normalizedBase = relativeTo.replace(/\\/g, '/').replace(/\/+$/, '')
+
+  return normalizedPath.slice(normalizedBase.length + 1)
 }
 
 // ── Dialog-confirmed mutations (called by FileActionDialogs) ──────────────────

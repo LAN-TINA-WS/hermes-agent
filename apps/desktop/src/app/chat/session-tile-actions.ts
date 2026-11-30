@@ -28,7 +28,7 @@ import { clearAllPrompts } from '@/store/prompts'
 import { $activeSessionId, $connection, $messages, $sessions, sessionMatchesStoredId, setMessages } from '@/store/session'
 import { $sessionStates, patchSessionTile, sessionTileDelegate } from '@/store/session-states'
 import { broadcastSessionsChanged } from '@/store/session-sync'
-import { clearSessionSubagents } from '@/store/subagents'
+import { pruneDelegateFallbackSubagents, pruneFinishedSessionSubagents } from '@/store/subagents'
 import { clearSessionTodos } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
 import { setSessionWaitStatus } from '@/store/wait-status'
@@ -46,9 +46,11 @@ import {
   planRestore,
   runRewindSubmit,
   truncateSubmitParams,
+  type TruncateTargetOptions,
   withInterruptedNoticeIfTrailingUser
 } from '../session/hooks/use-prompt-actions/rewind'
 import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
+import { _submitInFlight } from '../session/hooks/use-prompt-actions/utils'
 import { type SubmitTextOptions } from '../session/hooks/use-prompt-actions/utils'
 import { upsertOptimisticSession } from '../session/hooks/use-session-actions/utils'
 
@@ -204,6 +206,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
     busyRef,
     copy,
     createBackendSessionForSend: async () => runtimeIdRef.current,
+    discardQueuedDeltas: sid => sessionTileDelegate()?.discardQueuedDeltas?.(sid),
     evictSessionRuntime: runtimeId => sessionTileDelegate()?.evictRuntime?.(runtimeId),
     getRoutedStoredSessionId: () => storedIdRef.current,
     getRuntimeIdForStoredSession: storedId => (storedId === storedIdRef.current ? runtimeIdRef.current : null),
@@ -255,6 +258,8 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
   const cancelRun = useCallback(async () => {
     const sessionId = runtimeIdRef.current
 
+    sessionTileDelegate()?.discardQueuedDeltas?.(sessionId)
+
     update(state => ({
       ...state,
       messages: withInterruptedNoticeIfTrailingUser(finalizeInterruptedMessages(state.messages, state.streamId)),
@@ -263,12 +268,17 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
       streamId: null,
       pendingBranchGroup: null,
       needsInput: false,
-      interrupted: true
+      interrupted: true,
+      turnConfirmedByServer: false,
+      turnStartedAt: null
     }))
 
+    // Match the primary composer + backend `session.interrupt` contract:
+    // stopping a turn or sending a queued follow-up must NOT kill detached
+    // background processes or hide still-running background subagents.
     clearSessionTodos(sessionId)
-    clearSessionSubagents(sessionId)
-    resetSessionBackground(sessionId)
+    pruneFinishedSessionSubagents(sessionId)
+    pruneDelegateFallbackSubagents(sessionId)
     setSessionDraftingTool(sessionId, '')
     setSessionWaitStatus(sessionId, null)
     clearAllPrompts(sessionId)
@@ -364,8 +374,12 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
   // Rewind primitive (interrupt-first for live turns, busy-retry) — shared with
   // the primary chat so the two can't diverge.
   const submitRewind = useCallback(
-    (text: string, truncateOrdinal: number | undefined, interruptFirst: boolean) =>
-      runRewindSubmit(requestGateway, runtimeIdRef.current, text, truncateOrdinal, interruptFirst),
+    (
+      text: string,
+      truncateOrdinal: number | undefined,
+      interruptFirst: boolean,
+      truncateOptions?: TruncateTargetOptions
+    ) => runRewindSubmit(requestGateway, runtimeIdRef.current, text, truncateOrdinal, interruptFirst, truncateOptions),
     [requestGateway]
   )
 
@@ -383,6 +397,7 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
         return
       }
 
+      sessionTileDelegate()?.discardQueuedDeltas?.(runtimeIdRef.current)
       update(current => applyReloadOptimistic(current, plan))
 
       try {
@@ -391,7 +406,10 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
           {
             session_id: runtimeIdRef.current,
             text: plan.text,
-            ...truncateSubmitParams(plan.truncateOrdinal)
+            ...truncateSubmitParams(plan.truncateOrdinal, {
+              expectedText: plan.expectedText,
+              rowId: plan.rowId
+            })
           },
           PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
         )
@@ -414,22 +432,44 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
   const restoreToMessage = useCallback(
     async (messageId: string, target?: { text?: string; userOrdinal?: number | null }) => {
       const sessionId = runtimeIdRef.current
+
+      if (_submitInFlight.has(sessionId)) {
+        return
+      }
+
       const messages = readMessages()
       const plan = planRestore(messages, messageId, target)
+
+      _submitInFlight.add(sessionId)
 
       clearSessionTodos(sessionId)
       resetSessionBackground(sessionId)
       clearPreviewArtifacts(sessionId)
+      setSessionDraftingTool(sessionId, '')
+      setSessionWaitStatus(sessionId, null)
+      clearAllPrompts(sessionId)
+      clearClarifyRequest(undefined, sessionId)
+      clearInFlightTurnJournal(storedIdRef.current)
+      sessionTileDelegate()?.discardQueuedDeltas?.(sessionId)
 
       const wasBusy = readState()?.busy ?? false
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, undefined, wasBusy))
 
       try {
-        await submitRewind(plan.text, plan.truncateOrdinal, wasBusy)
+        await submitRewind(plan.text, plan.truncateOrdinal, wasBusy, {
+          expectedText: plan.expectedText,
+          rowId: plan.rowId
+        })
+
+        if (wasBusy) {
+          update(state => (state.interrupted ? { ...state, interrupted: false } : state))
+        }
       } catch (err) {
-        update(state => ({ ...state, busy: false, awaitingResponse: false, messages }))
+        update(state => ({ ...state, busy: false, awaitingResponse: false, interrupted: false, messages }))
         throw err
+      } finally {
+        _submitInFlight.delete(sessionId)
       }
     },
     [readMessages, readState, submitRewind, update]
@@ -437,6 +477,12 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
 
   const editMessage = useCallback(
     async (edited: AppendMessage) => {
+      const sessionId = runtimeIdRef.current
+
+      if (_submitInFlight.has(sessionId)) {
+        return
+      }
+
       const messages = readMessages()
       const plan = planEdit(messages, edited)
 
@@ -444,21 +490,36 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
         return
       }
 
-      const sessionId = runtimeIdRef.current
+      _submitInFlight.add(sessionId)
 
       clearSessionTodos(sessionId)
       resetSessionBackground(sessionId)
       clearPreviewArtifacts(sessionId)
+      setSessionDraftingTool(sessionId, '')
+      setSessionWaitStatus(sessionId, null)
+      clearAllPrompts(sessionId)
+      clearClarifyRequest(undefined, sessionId)
+      clearInFlightTurnJournal(storedIdRef.current)
+      sessionTileDelegate()?.discardQueuedDeltas?.(sessionId)
 
       const wasBusy = readState()?.busy ?? false
 
-      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage))
+      update(state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage, wasBusy))
 
       try {
-        await submitRewind(plan.text, plan.truncateOrdinal, wasBusy)
+        await submitRewind(plan.text, plan.truncateOrdinal, wasBusy, {
+          expectedText: plan.expectedText,
+          rowId: plan.rowId
+        })
+
+        if (wasBusy) {
+          update(state => (state.interrupted ? { ...state, interrupted: false } : state))
+        }
       } catch (err) {
-        update(state => ({ ...state, busy: false, awaitingResponse: false, messages }))
+        update(state => ({ ...state, busy: false, awaitingResponse: false, interrupted: false, messages }))
         notifyError(err, copy.editFailed)
+      } finally {
+        _submitInFlight.delete(sessionId)
       }
     },
     [copy.editFailed, readMessages, readState, submitRewind, update]

@@ -1,4 +1,5 @@
 import type { DesktopAuthProvider } from '@/global'
+import { translateNow } from '@/i18n/runtime'
 
 export interface RemoteAuthProviderShape {
   isPassword: boolean
@@ -11,7 +12,7 @@ function providerDisplayName(provider: DesktopAuthProvider): string {
 
 export function deriveRemoteAuthProviderShape(
   providers: DesktopAuthProvider[] | null | undefined,
-  fallback = 'your identity provider'
+  fallback = translateNow('storeNotices.identityProviderFallback')
 ): RemoteAuthProviderShape {
   const list = providers ?? []
 

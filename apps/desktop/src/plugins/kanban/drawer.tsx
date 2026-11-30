@@ -43,7 +43,8 @@ import {
   reassignTask,
   reclaimTask,
   taskKey,
-  uploadAttachment
+  uploadAttachment,
+  writeClipboard
 } from './api'
 import { ModelOverrideField, overridePatch } from './model-override'
 import {
@@ -65,12 +66,14 @@ import {
   isLockedTarget,
   type KanbanText,
   lockedReason,
+  runOutcomeLabel,
   ScrollFade,
   Section,
   shortId,
   StatusMenu,
   useDefaultAssignee,
-  useKanban
+  useKanban,
+  workspaceKindLabel
 } from './ui'
 
 /**
@@ -130,7 +133,7 @@ function eventText(event: KanbanEvent, k: KanbanText): { detail?: string; label:
       return { label: str('source_status') === 'review' ? k.evtClaimedReview : k.evtClaimedWorker }
 
     case 'spawned':
-      return { label: k.evtWorkerStarted, detail: p.pid != null ? `pid ${p.pid}` : undefined }
+      return { label: k.evtWorkerStarted, detail: p.pid != null ? k.pidLabel(String(p.pid)) : undefined }
 
     case 'completed':
       return { label: k.evtCompleted }
@@ -188,8 +191,11 @@ function Diagnostics({ items, onReclaim }: { items: Diagnostic[]; onReclaim: () 
     if (action.kind === 'reclaim') {
       onReclaim()
     } else if (action.kind === 'cli_hint') {
-      void navigator.clipboard.writeText(String(action.payload?.command ?? action.label))
-      host.notify({ kind: 'info', message: k.commandCopied })
+      void writeClipboard(String(action.payload?.command ?? action.label)).then(ok => {
+        if (ok) {
+          host.notify({ kind: 'info', message: k.commandCopied })
+        }
+      })
     }
   }
 
@@ -322,6 +328,10 @@ function CommentComposer({
           className={cn('field-sizing-content max-h-40 min-h-0 resize-none', running ? 'pr-[3.5rem]' : 'pr-[5rem]')}
           onChange={event => setBody(event.target.value)}
           onKeyDown={event => {
+            if (event.nativeEvent.isComposing || event.keyCode === 229) {
+              return
+            }
+
             if (event.key === 'Enter' && !event.shiftKey) {
               event.preventDefault()
               submit()
@@ -572,12 +582,29 @@ export function TaskDrawer({
   })
 
   // Esc closes the drawer even though it isn't modal (no backdrop to click off).
+  // Respect IME composition and let nested menus/dialogs/selects claim Escape first.
   useEffect(() => {
     if (!id) {
       return
     }
 
-    const onKey = (event: KeyboardEvent) => event.key === 'Escape' && onClose()
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
+        return
+      }
+
+      if (
+        document.querySelector(
+          '[role="dialog"][data-state="open"], [data-radix-popper-content-wrapper], [role="menu"][data-state="open"], [role="listbox"][data-state="open"]'
+        )
+      ) {
+        return
+      }
+
+      event.preventDefault()
+      onClose()
+    }
+
     window.addEventListener('keydown', onKey)
 
     return () => window.removeEventListener('keydown', onKey)
@@ -702,8 +729,11 @@ export function TaskDrawer({
                 <DropdownMenuContent align="end">
                   <DropdownMenuItem
                     onSelect={() => {
-                      void navigator.clipboard.writeText(task.id)
-                      host.notify({ kind: 'info', message: k.copiedId(task.id) })
+                      void writeClipboard(task.id).then(ok => {
+                        if (ok) {
+                          host.notify({ kind: 'info', message: k.copiedId(task.id) })
+                        }
+                      })
                     }}
                   >
                     <Codicon name="copy" size="0.85rem" />
@@ -711,8 +741,11 @@ export function TaskDrawer({
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onSelect={() => {
-                      void navigator.clipboard.writeText(task.title || task.id)
-                      host.notify({ kind: 'info', message: k.copiedTitle })
+                      void writeClipboard(task.title || task.id).then(ok => {
+                        if (ok) {
+                          host.notify({ kind: 'info', message: k.copiedTitle })
+                        }
+                      })
                     }}
                   >
                     <Codicon name="copy" size="0.85rem" />
@@ -767,7 +800,7 @@ export function TaskDrawer({
               {task.tenant && <MetaRow label={k.metaTenant}>{task.tenant}</MetaRow>}
               {task.workspace_path && (
                 <MetaRow label={k.workspace}>
-                  {task.workspace_kind ? `${task.workspace_kind}: ` : ''}
+                  {task.workspace_kind ? `${workspaceKindLabel(k, task.workspace_kind)}: ` : ''}
                   {task.workspace_path}
                 </MetaRow>
               )}
@@ -880,12 +913,11 @@ export function TaskDrawer({
                         <li className="flex items-baseline gap-2 text-[0.6875rem]" key={event.id}>
                           <span className="shrink-0 text-(--ui-text-secondary)">{label}</span>
                           {extra && (
-                            <span
-                              className="min-w-0 truncate text-[0.625rem] text-(--ui-text-quaternary)"
-                              title={extra}
-                            >
-                              {extra}
-                            </span>
+                            <Tip label={extra}>
+                              <span className="min-w-0 truncate text-[0.625rem] text-(--ui-text-quaternary)">
+                                {extra}
+                              </span>
+                            </Tip>
                           )}
                           <span className="ml-auto shrink-0 text-(--ui-text-quaternary)">{ago(event.created_at)}</span>
                         </li>
@@ -902,19 +934,16 @@ export function TaskDrawer({
                   <ul className="flex flex-col gap-1.5">
                     {detail.runs.map(run => {
                       const failed = ['crashed', 'failed', 'timed_out', 'gave_up'].includes(run.outcome ?? run.status)
+                      const runDuration = duration(run.started_at, run.ended_at, k.elapsedSuffix)
 
                       return (
                         <li className="flex flex-col gap-0.5 text-[0.71rem]" key={run.id}>
                           <div className="flex items-center gap-2">
                             <Badge size="xs" variant={failed ? 'destructive' : 'muted'}>
-                              {run.outcome ?? run.status}
+                              {runOutcomeLabel(k, run.outcome ?? run.status)}
                             </Badge>
                             {run.profile && <span className="text-(--ui-text-tertiary)">{run.profile}</span>}
-                            {duration(run.started_at, run.ended_at) && (
-                              <span className="text-(--ui-text-quaternary)">
-                                {duration(run.started_at, run.ended_at)}
-                              </span>
-                            )}
+                            {runDuration && <span className="text-(--ui-text-quaternary)">{runDuration}</span>}
                             <span className="ml-auto shrink-0 text-(--ui-text-quaternary)">
                               {ago(run.ended_at ?? run.started_at)}
                             </span>

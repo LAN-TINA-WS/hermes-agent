@@ -1,15 +1,9 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Tip } from '@/components/ui/tooltip'
-import {
-  deleteSession,
-  getHermesConfigRecord,
-  listAllProfileSessions,
-  saveHermesConfig,
-  setSessionArchived
-} from '@/hermes'
+import { deleteSession, listAllProfileSessions, saveHermesConfig, setSessionArchived } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { pathLeaf } from '@/lib/display-path'
@@ -19,6 +13,9 @@ import { notify, notifyError } from '@/store/notifications'
 import { untombstoneSessions } from '@/store/projects'
 import { applyConfiguredDefaultProjectDir, ensureDefaultWorkspaceCwd, setSessions } from '@/store/session'
 import type { HermesConfigRecord, SessionInfo } from '@/types/hermes'
+
+import { setHermesConfigCache, useHermesConfigRecord } from '../hooks/use-config-record'
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 
 import { EmptyState, ListRow, SectionHeading, SettingsContent, SettingsSkeleton, ToggleRow } from './primitives'
 import { useDeepLinkHighlight } from './use-deep-link-highlight'
@@ -176,47 +173,104 @@ export function SessionsSettings() {
 // just toggles the config keys, so CLI / gateway / Desktop all honour one
 // setting. Pins are exempt on the backend, so pinned chats survive regardless.
 function AutoArchiveSetting() {
+  // Config REST is only reachable through the Electron bridge; skip in
+  // non-Electron contexts (tests/storybook) rather than throwing.
+  if (typeof window === 'undefined' || !window.hermesDesktop) {
+    return null
+  }
+
+  return <AutoArchiveSettingInner />
+}
+
+function AutoArchiveSettingInner() {
   const { t } = useI18n()
   const s = t.settings.sessions
-  const [config, setConfig] = useState<HermesConfigRecord | null>(null)
-  const [enabled, setEnabled] = useState(false)
-  const [days, setDays] = useState(DEFAULT_AUTO_ARCHIVE_DAYS)
 
+  const {
+    data: loadedConfig,
+    dataUpdatedAt: configUpdatedAt,
+    errorUpdatedAt: configErroredAt
+  } = useHermesConfigRecord()
+
+  const [config, setConfig] = useState<HermesConfigRecord | null>(() => loadedConfig ?? null)
+
+  const [enabled, setEnabled] = useState(() => {
+    const sessions = (loadedConfig?.sessions ?? {}) as Record<string, unknown>
+
+    return Boolean(sessions.auto_archive)
+  })
+
+  const [days, setDays] = useState(() => {
+    const sessions = (loadedConfig?.sessions ?? {}) as Record<string, unknown>
+    const parsedDays = Number(sessions.auto_archive_days)
+
+    return Number.isFinite(parsedDays) && parsedDays > 0 ? Math.round(parsedDays) : DEFAULT_AUTO_ARCHIVE_DAYS
+  })
+
+  const [daysDraft, setDaysDraft] = useState(() => String(days))
+  const [daysFocused, setDaysFocused] = useState(false)
+
+  const [profilePending, setProfilePending] = useState(false)
+  const staleConfigStamp = useRef<null | number>(null)
+  const staleErrorStamp = useRef<null | number>(null)
+  const profileEpochRef = useRef(0)
+  const lastSyncedUpdatedAtRef = useRef(loadedConfig ? configUpdatedAt : 0)
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    // Config REST is only reachable through the Electron bridge; skip in
-    // non-Electron contexts (tests/storybook) rather than throwing.
-    if (!window.hermesDesktop) {
+    if (
+      profilePending &&
+      staleConfigStamp.current !== null &&
+      (configUpdatedAt !== staleConfigStamp.current || configErroredAt !== staleErrorStamp.current)
+    ) {
+      setProfilePending(false)
+      staleConfigStamp.current = null
+      staleErrorStamp.current = null
+    }
+  }, [profilePending, configUpdatedAt, configErroredAt])
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    if (profilePending || !loadedConfig) {
       return
     }
 
-    let alive = true
-
-    void getHermesConfigRecord()
-      .then(record => {
-        if (!alive) {
-          return
-        }
-
-        const sessions = (record.sessions ?? {}) as Record<string, unknown>
-        const parsedDays = Number(sessions.auto_archive_days)
-        setConfig(record)
-        setEnabled(Boolean(sessions.auto_archive))
-        setDays(Number.isFinite(parsedDays) && parsedDays > 0 ? Math.round(parsedDays) : DEFAULT_AUTO_ARCHIVE_DAYS)
-      })
-      .catch(() => {
-        // Leave the control unmounted if config can't be read.
-      })
-
-    return () => {
-      alive = false
+    if (config !== null && configUpdatedAt <= lastSyncedUpdatedAtRef.current) {
+      return
     }
-  }, [])
+
+    lastSyncedUpdatedAtRef.current = configUpdatedAt
+    const sessions = (loadedConfig.sessions ?? {}) as Record<string, unknown>
+    const parsedDays = Number(sessions.auto_archive_days)
+    const nextDays = Number.isFinite(parsedDays) && parsedDays > 0 ? Math.round(parsedDays) : DEFAULT_AUTO_ARCHIVE_DAYS
+    setConfig(loadedConfig)
+    setEnabled(Boolean(sessions.auto_archive))
+    setDays(nextDays)
+
+    if (!daysFocused) {
+      setDaysDraft(String(nextDays))
+    }
+  }, [config, configUpdatedAt, daysFocused, loadedConfig, profilePending])
+
+  useOnProfileSwitch(() => {
+    profileEpochRef.current += 1
+    lastSyncedUpdatedAtRef.current = 0
+    setConfig(null)
+    staleConfigStamp.current = configUpdatedAt
+    staleErrorStamp.current = configErroredAt
+    setProfilePending(true)
+  })
 
   const persist = useCallback(
     async (autoArchive: boolean, archiveDays: number) => {
-      if (!config) {
+      if (!config || profilePending) {
         return
       }
+
+      const epoch = profileEpochRef.current
+      const prevConfig = config
+      const prevEnabled = enabled
+      const prevDays = days
 
       const sessions = {
         ...((config.sessions ?? {}) as Record<string, unknown>),
@@ -226,15 +280,59 @@ function AutoArchiveSetting() {
 
       const updated = { ...config, sessions }
       setConfig(updated)
+      setEnabled(autoArchive)
+      setDays(archiveDays)
+      setDaysDraft(String(archiveDays))
 
       try {
-        await saveHermesConfig(updated)
+        const result = await saveHermesConfig(updated)
+
+        if (!result.ok) {
+          throw new Error(s.autoArchiveFailed)
+        }
+
+        if (profileEpochRef.current === epoch) {
+          setHermesConfigCache(updated)
+        }
       } catch (err) {
-        notifyError(err, s.autoArchiveFailed)
+        if (profileEpochRef.current === epoch) {
+          setConfig(prevConfig)
+          setEnabled(prevEnabled)
+          setDays(prevDays)
+          setDaysDraft(String(prevDays))
+          setHermesConfigCache(prevConfig)
+          notifyError(err, s.autoArchiveFailed)
+        }
       }
     },
-    [config, s.autoArchiveFailed]
+    [config, days, enabled, profilePending, s.autoArchiveFailed]
   )
+
+  const commitDays = useCallback(() => {
+    setDaysFocused(false)
+    const trimmed = daysDraft.trim()
+
+    if (!trimmed) {
+      setDaysDraft(String(days))
+
+      return
+    }
+
+    const parsed = Math.round(Number(trimmed))
+
+    if (!Number.isFinite(parsed)) {
+      setDaysDraft(String(days))
+
+      return
+    }
+
+    const clamped = Math.max(1, parsed)
+    setDaysDraft(String(clamped))
+
+    if (clamped !== days) {
+      void persist(true, clamped)
+    }
+  }, [days, daysDraft, persist])
 
   if (!config) {
     return null
@@ -247,7 +345,6 @@ function AutoArchiveSetting() {
         description={s.autoArchiveDesc}
         label={s.autoArchiveTitle}
         onChange={on => {
-          setEnabled(on)
           void persist(on, days)
         }}
       />
@@ -259,10 +356,17 @@ function AutoArchiveSetting() {
                 aria-label={s.autoArchiveDaysLabel}
                 className="w-20"
                 min={1}
-                onBlur={() => void persist(true, days)}
-                onChange={e => setDays(Math.max(1, Math.round(Number(e.target.value) || 1)))}
+                onBlur={commitDays}
+                onChange={e => setDaysDraft(e.target.value)}
+                onFocus={() => setDaysFocused(true)}
+                onKeyDown={e => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault()
+                    e.currentTarget.blur()
+                  }
+                }}
                 type="number"
-                value={days}
+                value={daysDraft}
               />
               <span className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
                 {s.autoArchiveDaysUnit}

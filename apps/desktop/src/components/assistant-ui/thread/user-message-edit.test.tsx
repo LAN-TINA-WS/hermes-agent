@@ -67,11 +67,11 @@ async function moveFocusOutside(editor: HTMLElement) {
   outside.remove()
 }
 
-function userMessage(): ThreadMessage {
+function userMessage(text = 'edit me please'): ThreadMessage {
   return {
     id: 'user-1',
     role: 'user',
-    content: [{ type: 'text', text: 'edit me please' }],
+    content: [{ type: 'text', text }],
     attachments: [],
     createdAt,
     metadata: { custom: {} }
@@ -96,8 +96,8 @@ function assistantMessage(): ThreadMessage {
 }
 
 // Mirrors chat/index.tsx: incremental runtime + messageRepository + onEdit.
-function IncrementalHarness({ onEdit }: { onEdit: () => Promise<void> }) {
-  const repository = ExportedMessageRepository.fromArray([userMessage(), assistantMessage()])
+function IncrementalHarness({ onEdit, text }: { onEdit: () => Promise<void>; text?: string }) {
+  const repository = ExportedMessageRepository.fromArray([userMessage(text), assistantMessage()])
 
   const runtime = useIncrementalExternalStoreRuntime<ThreadMessage>({
     messageRepository: repository,
@@ -182,5 +182,45 @@ describe('click-to-edit user message', () => {
     await waitFor(() => {
       expect(container.querySelector('[data-slot="aui_edit-composer-root"]')).toBeTruthy()
     })
+  })
+
+  it('avoids nested <button> with clickable directive chips and keeps chip clicks from opening edit', async () => {
+    const openExternal = vi.fn(async () => true)
+    const previousDesktop = window.hermesDesktop
+
+    Object.defineProperty(window, 'hermesDesktop', {
+      configurable: true,
+      value: { openExternal }
+    })
+
+    try {
+      const { container } = render(
+        <IncrementalHarness
+          onEdit={async () => {}}
+          text="check @url:`https://example.com/docs` please"
+        />
+      )
+
+      const bubble = await screen.findByRole('button', { name: 'Edit message' })
+      const chip = container.querySelector('[data-directive-id="https://example.com/docs"]')
+
+      expect(chip?.tagName).toBe('BUTTON')
+      expect(container.querySelector('button button')).toBeNull()
+
+      fireEvent.click(chip!)
+      expect(openExternal).toHaveBeenCalledWith('https://example.com/docs')
+      expect(container.querySelector('[data-slot="aui_edit-composer-root"]')).toBeFalsy()
+
+      fireEvent.click(bubble)
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-slot="aui_edit-composer-root"]')).toBeTruthy()
+      })
+    } finally {
+      Object.defineProperty(window, 'hermesDesktop', {
+        configurable: true,
+        value: previousDesktop
+      })
+    }
   })
 })

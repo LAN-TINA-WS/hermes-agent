@@ -1,25 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
+import { useCallback, useContext, useEffect, useRef, useState } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { getActionStatus, getComputerUseStatus, grantComputerUsePermissions } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { AlertTriangle, Check, ExternalLink, Loader2, RefreshCw, X } from '@/lib/icons'
-import { upsertDesktopActionTask } from '@/store/activity'
 import { notify, notifyError } from '@/store/notifications'
-import type { ComputerUseStatus } from '@/types/hermes'
 
 import { Pill } from './primitives'
+
+const COMPUTER_USE_QUERY_KEY = ['computer-use-status'] as const
+const COMPUTER_USE_STALE_TIME_MS = 60_000
 
 interface ComputerUsePanelProps {
   /** Re-read the parent toolset list after a permission/install change so the
    *  "Configured / Needs keys" pill stays in sync. */
   onConfiguredChange?: () => void
-}
-
-// Per-OS one-liner shown when there's no TCC grant flow (Windows/Linux). macOS
-// drives the permission rows instead, so it has no entry here.
-const PLATFORM_NOTE: Record<string, string> = {
-  linux: 'Drives your desktop via the X11/XWayland accessibility stack — no permission prompt.',
-  win32: 'First run may trigger a Windows SmartScreen prompt for the cua-driver UIAccess worker — allow it.'
 }
 
 function tone(granted: boolean | null) {
@@ -32,7 +28,21 @@ function GrantIcon({ granted }: { granted: boolean | null }) {
   return <Icon className="size-3" />
 }
 
-function PermissionRow({ granted, label, hint }: { granted: boolean | null; label: string; hint: string }) {
+function PermissionRow({
+  granted,
+  grantedLabel,
+  hint,
+  label,
+  notGrantedLabel,
+  unknownLabel
+}: {
+  granted: boolean | null
+  grantedLabel: string
+  hint: string
+  label: string
+  notGrantedLabel: string
+  unknownLabel: string
+}) {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background/55 p-2.5">
       <div className="min-w-0">
@@ -41,7 +51,7 @@ function PermissionRow({ granted, label, hint }: { granted: boolean | null; labe
       </div>
       <Pill tone={tone(granted)}>
         <GrantIcon granted={granted} />
-        {granted === true ? 'Granted' : granted === false ? 'Not granted' : 'Unknown'}
+        {granted === true ? grantedLabel : granted === false ? notGrantedLabel : unknownLabel}
       </Pill>
     </div>
   )
@@ -61,28 +71,52 @@ function PermissionRow({ granted, label, hint }: { granted: boolean | null; labe
  * below this card (the generic ToolsetConfigPanel).
  */
 export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) {
-  const [status, setStatus] = useState<ComputerUseStatus | null>(null)
-  const [loading, setLoading] = useState(true)
+  const { t } = useI18n()
+  const cu = t.settings.computerUse
+  const contextClient = useContext(QueryClientContext)
+
+  const [fallbackClient] = useState<QueryClient | null>(() =>
+    contextClient ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  )
+
+  const activeQueryClient =
+    contextClient ?? fallbackClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } })
+
   const [granting, setGranting] = useState(false)
   const activeRef = useRef(false)
 
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await getComputerUseStatus())
-    } catch (err) {
-      notifyError(err, 'Could not read Computer Use status')
-    } finally {
-      setLoading(false)
-    }
-  }, [])
+  const {
+    data: status = null,
+    isError,
+    isLoading: loading,
+    refetch
+  } = useQuery(
+    {
+      queryFn: async () => {
+        try {
+          return await getComputerUseStatus()
+        } catch (err) {
+          notifyError(err, cu.readStatusFailed)
+          throw err
+        }
+      },
+      queryKey: COMPUTER_USE_QUERY_KEY,
+      retry: false,
+      staleTime: COMPUTER_USE_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  const refresh = useCallback(async () => {
+    await refetch()
+  }, [refetch])
+
+  // eslint-disable-next-line no-restricted-syntax -- mount flag guarding an async poll loop, not an atom mirror
   useEffect(() => {
     activeRef.current = true
-    void refresh()
 
     return () => void (activeRef.current = false)
-  }, [refresh])
+  }, [])
 
   const grant = useCallback(async () => {
     setGranting(true)
@@ -91,15 +125,15 @@ export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) 
       const started = await grantComputerUsePermissions()
 
       if (!started.ok) {
-        notifyError(new Error('spawn failed'), 'Could not request permissions')
+        notifyError(new Error(cu.spawnFailed), cu.requestPermissionsFailed)
 
         return
       }
 
       notify({
         kind: 'info',
-        title: 'Approve in System Settings',
-        message: 'macOS will show a permission dialog attributed to CuaDriver. Approve it, then return here.'
+        title: cu.approveTitle,
+        message: cu.approveMessage
       })
 
       // The driver waits for the user to flip the switch — poll until it exits.
@@ -111,6 +145,7 @@ export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) 
         }
 
         const polled = await getActionStatus(started.name, 200)
+        const { upsertDesktopActionTask } = await import('@/store/activity')
         upsertDesktopActionTask(polled)
 
         if (!polled.running) {
@@ -124,64 +159,72 @@ export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) 
       }
     } catch (err) {
       if (activeRef.current) {
-        notifyError(err, 'Could not request permissions')
+        notifyError(err, cu.requestPermissionsFailed)
       }
     } finally {
       if (activeRef.current) {
         setGranting(false)
       }
     }
-  }, [onConfiguredChange, refresh])
+  }, [cu, onConfiguredChange, refresh])
 
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
-        Checking Computer Use status…
+        {cu.checkingStatus}
       </div>
     )
   }
 
   if (!status) {
-    return null
+    if (!isError) {
+      return null
+    }
+
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg bg-background/55 px-2.5 py-2 text-xs text-muted-foreground">
+        <span className="flex items-center gap-1.5">
+          <AlertTriangle className="size-3.5 shrink-0 text-(--ui-yellow)" />
+          {cu.readStatusFailed}
+        </span>
+        <Button onClick={() => void refresh()} size="sm" variant="text">
+          {t.common.retry}
+        </Button>
+      </div>
+    )
   }
 
   if (!status.platform_supported) {
-    return (
-      <p className="px-1 text-xs text-muted-foreground">
-        Computer Use isn&apos;t supported on this platform ({status.platform}).
-      </p>
-    )
+    return <p className="px-1 text-xs text-muted-foreground">{cu.platformUnsupported(status.platform)}</p>
   }
 
   if (!status.installed) {
     return (
       <p className="px-1 text-xs text-muted-foreground">
-        Install the cua-driver backend below to drive this machine.
-        {status.can_grant && ' Then grant Accessibility and Screen Recording here.'}
+        {cu.installDriverHint}
+        {status.can_grant ? cu.grantPermissionsHint : null}
       </p>
     )
   }
 
   const failingChecks = status.checks.filter(c => c.status !== 'ok')
+  const platformNote = cu.platformNotes[status.platform] ?? ''
 
   return (
     <div className="grid gap-2">
       <div className="flex flex-wrap items-center justify-between gap-2 px-1">
         <div className="min-w-0">
           {status.can_grant ? (
-            <p className="text-[0.72rem] text-muted-foreground">
-              Grants attach to CuaDriver&apos;s own identity (com.trycua.driver), not Hermes — so the dialog is
-              attributed to the process that drives your Mac.
-            </p>
+            <p className="text-[0.72rem] text-muted-foreground">{cu.macIdentityNote}</p>
           ) : (
-            <p className="text-[0.72rem] text-muted-foreground">{PLATFORM_NOTE[status.platform] ?? ''}</p>
+            <p className="text-[0.72rem] text-muted-foreground">{platformNote}</p>
           )}
           {status.version && <p className="text-[0.68rem] text-muted-foreground/80">{status.version}</p>}
         </div>
         <Button onClick={() => void refresh()} size="sm" variant="text">
           <RefreshCw className="size-3.5" />
-          Recheck
+          {cu.recheck}
         </Button>
       </div>
 
@@ -189,21 +232,27 @@ export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) 
         <>
           <PermissionRow
             granted={status.accessibility}
-            hint="Lets cua-driver post clicks, keystrokes, and read the accessibility tree."
-            label="Accessibility"
+            grantedLabel={cu.granted}
+            hint={cu.accessibilityHint}
+            label={cu.accessibilityLabel}
+            notGrantedLabel={cu.notGranted}
+            unknownLabel={cu.unknown}
           />
           <PermissionRow
             granted={status.screen_recording}
-            hint="Lets cua-driver capture screenshots of app windows."
-            label="Screen Recording"
+            grantedLabel={cu.granted}
+            hint={cu.screenRecordingHint}
+            label={cu.screenRecordingLabel}
+            notGrantedLabel={cu.notGranted}
+            unknownLabel={cu.unknown}
           />
         </>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background/55 p-2.5">
-          <span className="text-sm font-medium">Driver health</span>
+          <span className="text-sm font-medium">{cu.driverHealth}</span>
           <Pill tone={tone(status.ready)}>
             <GrantIcon granted={status.ready} />
-            {status.ready === true ? 'Ready' : status.ready === false ? 'Not ready' : 'Unknown'}
+            {status.ready === true ? cu.ready : status.ready === false ? cu.notReady : cu.unknown}
           </Pill>
         </div>
       )}
@@ -225,13 +274,13 @@ export function ComputerUsePanel({ onConfiguredChange }: ComputerUsePanelProps) 
       {status.ready ? (
         <div className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
           <Check className="size-3.5" />
-          Computer Use is ready. Ask the agent to capture an app and click around.
+          {cu.readyHint}
         </div>
       ) : (
         status.can_grant && (
           <Button disabled={granting} onClick={() => void grant()} size="sm">
             {granting ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}
-            {granting ? 'Waiting for approval…' : 'Grant permissions'}
+            {granting ? cu.waitingApproval : cu.grantPermissions}
           </Button>
         )
       )}

@@ -4,6 +4,8 @@
 // that go. The decision + copy live here (pure, testable) so main.ts only owns
 // the IPC and the dialog call.
 
+import { type ElectronLocale, tElectron } from './i18n'
+
 const MAX_LISTED = 4
 
 export interface ActiveWork {
@@ -65,7 +67,11 @@ export interface QuitPrompt {
  * are the app replacing itself, not the user walking away, and a modal there
  * would strand the detached script waiting on a PID that never exits.
  */
-export function quitPromptFor(work: ActiveWork, quittingForHandoff: boolean): null | QuitPrompt {
+export function quitPromptFor(
+  work: ActiveWork,
+  quittingForHandoff: boolean,
+  locale?: ElectronLocale
+): null | QuitPrompt {
   if (quittingForHandoff || work.count < 1) {
     return null
   }
@@ -75,19 +81,22 @@ export function quitPromptFor(work: ActiveWork, quittingForHandoff: boolean): nu
   const lines = listed.map(title => `• ${title}`)
 
   if (remaining > 0) {
-    lines.push(remaining === 1 ? '• 1 more' : `• ${remaining} more`)
+    lines.push(
+      remaining === 1
+        ? tElectron('quitGuard.moreOne', undefined, locale)
+        : tElectron('quitGuard.moreMany', { count: remaining }, locale)
+    )
   }
 
   return {
-    detail: [
-      lines.join('\n'),
-      lines.length > 0 ? '' : null,
-      'Quitting stops the agent mid-turn. Any work it has not finished writing is lost.'
-    ]
+    detail: [lines.join('\n'), lines.length > 0 ? '' : null, tElectron('quitGuard.detail', undefined, locale)]
       .filter(line => line !== null)
       .join('\n')
       .trim(),
-    message: work.count === 1 ? 'Hermes is still working on 1 chat.' : `Hermes is still working on ${work.count} chats.`
+    message:
+      work.count === 1
+        ? tElectron('quitGuard.workingOne', undefined, locale)
+        : tElectron('quitGuard.workingMany', { count: work.count }, locale)
   }
 }
 
@@ -97,6 +106,7 @@ export interface QuitEventLike {
 
 export interface QuitParentWindowLike {
   isDestroyed: () => boolean
+  isVisible?: () => boolean
 }
 
 export interface BeforeQuitControllerDeps<TParent extends QuitParentWindowLike = QuitParentWindowLike> {
@@ -104,15 +114,15 @@ export interface BeforeQuitControllerDeps<TParent extends QuitParentWindowLike =
   getActiveWork: () => ActiveWork
   isQuittingForHandoff: () => boolean
   getParentWindow: () => TParent | null | undefined
-  showPrompt: (parent: TParent, prompt: QuitPrompt) => Promise<{ response: number }>
+  showPrompt: (parent: TParent | null, prompt: QuitPrompt) => Promise<{ response: number }>
   hasPendingSsh: () => boolean
   runSshTeardown: () => Promise<void>
   runSyncTeardown: () => void
   retriggerQuit: () => void
 }
 
-export interface BeforeQuitController {
-  heldQuitForActiveWork: (event: QuitEventLike) => boolean
+export interface BeforeQuitController<TParent extends QuitParentWindowLike = QuitParentWindowLike> {
+  heldQuitForActiveWork: (event: QuitEventLike, preferredParent?: TParent | null) => boolean
   handleBeforeQuit: (event: QuitEventLike) => void
   getState: () => {
     quitPromptOpen: boolean
@@ -122,15 +132,29 @@ export interface BeforeQuitController {
   }
 }
 
+function usableParentWindow<TParent extends QuitParentWindowLike>(
+  candidate: TParent | null | undefined
+): TParent | null {
+  if (!candidate || candidate.isDestroyed()) {
+    return null
+  }
+
+  if (typeof candidate.isVisible === 'function' && !candidate.isVisible()) {
+    return null
+  }
+
+  return candidate
+}
+
 export function createBeforeQuitController<TParent extends QuitParentWindowLike = QuitParentWindowLike>(
   deps: BeforeQuitControllerDeps<TParent>
-): BeforeQuitController {
+): BeforeQuitController<TParent> {
   let quitPromptOpen = false
   let quitConfirmedWithActiveWork = false
   let sshQuitTeardownDone = false
   let sshQuitTeardownInFlight = false
 
-  const heldQuitForActiveWork = (event: QuitEventLike): boolean => {
+  const heldQuitForActiveWork = (event: QuitEventLike, preferredParent?: TParent | null): boolean => {
     if (deps.skipQuitConfirm || quitConfirmedWithActiveWork) {
       return false
     }
@@ -142,11 +166,15 @@ export function createBeforeQuitController<TParent extends QuitParentWindowLike 
     }
 
     const prompt = quitPromptFor(deps.getActiveWork(), deps.isQuittingForHandoff())
-    const parent = deps.getParentWindow()
 
-    if (!prompt || !parent || parent.isDestroyed()) {
+    if (!prompt) {
       return false
     }
+
+    // Prefer a visible non-destroyed chat window, falling back to a parentless
+    // dialog (null) rather than binding to a hidden auxiliary window (modal deadlock)
+    // or silently bypassing confirmation on Windows close-button exit.
+    const parent = usableParentWindow(preferredParent) ?? usableParentWindow(deps.getParentWindow())
 
     event.preventDefault()
     quitPromptOpen = true

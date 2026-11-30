@@ -349,3 +349,50 @@ test('disposeBySshScope and disposeAll clean up matching/all sessions', async ()
   assert.equal(manager.size(), 0)
   assert.equal(sender.listenerCount('destroyed'), 0)
 })
+
+test('killProcessTree runs before pty.kill with async mode on single dispose and sync mode on disposeAll', async () => {
+  const sender = new FakeSender(6)
+  const order: Array<string> = []
+
+  const manager = createTerminalSessionManager({
+    killProcessTree: (pid, opts) => {
+      order.push(`tree:${pid}:${opts?.sync ? 'sync' : 'async'}`)
+    }
+  })
+
+  const makeTrackedPty = (pid: number) => {
+    const pty = new FakePty()
+
+    pty.pid = pid
+    const origKill = pty.kill.bind(pty)
+
+    pty.kill = () => {
+      order.push(`pty:${pid}`)
+      origKill()
+    }
+
+    return pty
+  }
+
+  const pty1 = makeTrackedPty(1001)
+  const pty2 = makeTrackedPty(1002)
+
+  await manager.start({
+    id: 'tab-1',
+    resolveTarget: async () => null,
+    sender,
+    spawnPty: () => ({ pty: pty1, result: { id: 'tab-1' } })
+  })
+
+  await manager.start({
+    id: 'tab-2',
+    resolveTarget: async () => null,
+    sender,
+    spawnPty: () => ({ pty: pty2, result: { id: 'tab-2' } })
+  })
+
+  manager.dispose('tab-1')
+  manager.disposeAll()
+
+  assert.deepEqual(order, ['tree:1001:async', 'pty:1001', 'tree:1002:sync', 'pty:1002'])
+})

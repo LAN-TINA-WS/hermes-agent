@@ -139,7 +139,8 @@ export function useMessageStream({
               messages: nextMessages,
               streamId,
               sawAssistantPayload: true,
-              awaitingResponse: false
+              awaitingResponse: false,
+              turnConfirmedByServer: true
             }
           },
           undefined,
@@ -208,6 +209,19 @@ export function useMessageStream({
   // relocating the SAME session (follow it) from a session switch (don't yank).
   const lastCwdInfoSessionRef = useRef<null | string>(null)
 
+  const discardQueuedDeltas = useCallback((sessionId?: string) => {
+    if (sessionId) {
+      queuedDeltasRef.current.delete(sessionId)
+    } else {
+      queuedDeltasRef.current.clear()
+    }
+
+    if (queuedDeltasRef.current.size === 0 && flushHandleRef.current !== null && typeof window !== 'undefined') {
+      window.clearTimeout(flushHandleRef.current)
+      flushHandleRef.current = null
+    }
+  }, [])
+
   const flushQueuedDeltas = useCallback(
     (sessionId?: string) => {
       const queue = queuedDeltasRef.current
@@ -222,16 +236,24 @@ export function useMessageStream({
 
         queue.delete(id)
 
-        if (queued.reasoning) {
+        if (queued.reasoning && queued.assistant) {
+          mutateStream(
+            id,
+            parts =>
+              dedupeGeneratedImageEchoesInParts(
+                appendAssistantTextPart(appendReasoningPart(parts, queued.reasoning), queued.assistant)
+              ),
+            () => [reasoningPart(queued.reasoning), assistantTextPart(queued.assistant)],
+            { profile: queued.profile }
+          )
+        } else if (queued.reasoning) {
           mutateStream(
             id,
             parts => appendReasoningPart(parts, queued.reasoning),
             () => [reasoningPart(queued.reasoning)],
             { profile: queued.profile }
           )
-        }
-
-        if (queued.assistant) {
+        } else if (queued.assistant) {
           mutateStream(
             id,
             parts => dedupeGeneratedImageEchoesInParts(appendAssistantTextPart(parts, queued.assistant)),
@@ -582,9 +604,11 @@ export function useMessageStream({
             ...state,
             awaitingResponse: false,
             busy: false,
+            interrupted: false,
             needsInput: false,
             pendingBranchGroup: null,
             streamId: null,
+            turnConfirmedByServer: false,
             turnStartedAt: null
           }
         }
@@ -670,6 +694,7 @@ export function useMessageStream({
           nextMessages = prev.map(m => (m.id === streamId ? completeMessage(m) : m))
         } else {
           const lastVisibleUserIdx = prev.findLastIndex(message => message.role === 'user' && !message.hidden)
+
           const currentTurnFallbackIdx = (() => {
             for (let i = prev.length - 1; i > lastVisibleUserIdx; i -= 1) {
               if (prev[i].role === 'assistant' && !prev[i].hidden) {
@@ -727,9 +752,11 @@ export function useMessageStream({
         }
 
         const lastUserIdxAfter = nextMessages.findLastIndex(m => m.role === 'user' && !m.hidden)
+
         const hasInlineError = nextMessages
           .slice(lastUserIdxAfter + 1)
           .some(m => m.role === 'assistant' && m.error && !m.hidden)
+
         const lastVisible = [...nextMessages].reverse().find(m => !m.hidden)
         const unresolvedUserTail = lastVisible?.role === 'user'
         shouldHydrate =
@@ -745,8 +772,10 @@ export function useMessageStream({
           pendingBranchGroup: null,
           awaitingResponse: false,
           busy: false,
+          interrupted: false,
           needsInput: false,
           interimBoundaryPending: false,
+          turnConfirmedByServer: false,
           turnStartedAt: null
         }
       },
@@ -791,13 +820,23 @@ export function useMessageStream({
         sessionId,
         state => {
           if (state.interrupted) {
-            return state
+            return {
+              ...state,
+              awaitingResponse: false,
+              busy: false,
+              interrupted: false,
+              needsInput: false,
+              pendingBranchGroup: null,
+              streamId: null,
+              turnConfirmedByServer: false,
+              turnStartedAt: null
+            }
           }
 
           const streamId = state.streamId ?? nextStreamMessageId('assistant-error')
           const groupId = state.pendingBranchGroup ?? undefined
           const prev = state.messages
-          const error = errorMessage.trim() || 'Hermes reported an error'
+          const error = errorMessage.trim() || translateNow('chatExtras.hermesReportedError')
 
           const nextMessages = prev.some(m => m.id === streamId)
             ? prev.map(message =>
@@ -829,8 +868,10 @@ export function useMessageStream({
             sawAssistantPayload: true,
             awaitingResponse: false,
             busy: false,
+            interrupted: false,
             needsInput: false,
             interimBoundaryPending: false,
+            turnConfirmedByServer: false,
             turnStartedAt: null
           }
         },
@@ -866,6 +907,7 @@ export function useMessageStream({
     appendAssistantDelta,
     appendReasoningDelta,
     completeAssistantMessage,
+    discardQueuedDeltas,
     flushQueuedDeltas,
     handleGatewayEvent,
     finalizeInterimAssistantMessage,

@@ -61,7 +61,7 @@ import {
   subtreeGone,
   type TrackContext
 } from './track-model'
-import { TreeNode } from './tree-node'
+import { TreeNode, useTreeEntering, useTreeLeaving } from './tree-node'
 
 /** The single group id a subtree resolves to, or null when it holds several
  *  zones — the sash can only collapse a boundary that IS exactly one zone. */
@@ -119,16 +119,16 @@ function estimateTrackEnterPx(
   horizontal: boolean,
   rememberedPx?: number
 ): number {
-  if (rememberedPx && rememberedPx > 32) {
-    return rememberedPx
-  }
-
   if (container && track) {
     const resolved = resolveCssPx(container, track, horizontal)
 
     if (resolved && resolved > 32) {
       return Math.round(resolved)
     }
+  }
+
+  if (rememberedPx && rememberedPx > 32) {
+    return rememberedPx
   }
 
   if (container) {
@@ -145,6 +145,11 @@ function estimateTrackEnterPx(
 
 export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boolean; rootRow?: boolean }) {
   const containerRef = useRef<HTMLDivElement>(null)
+  const lastSizePxRef = useRef<Map<string, number>>(new Map())
+  const lockedIdsRef = useRef<Set<string>>(new Set())
+  const activeSashCleanupRef = useRef<(() => void) | null>(null)
+  const parentLeaving = useTreeLeaving()
+  const parentEntering = useTreeEntering()
   const panes = useContributions('panes')
   const hiddenPanes = useStore($hiddenTreePanes)
   const narrow = useStore($narrowViewport)
@@ -243,6 +248,10 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         return
       }
 
+      // Release any previous in-flight sash drag before starting a new one so
+      // `sashDragDepth` can never accumulate across interrupted gestures.
+      activeSashCleanupRef.current?.()
+
       e.preventDefault()
 
       const handle = e.currentTarget
@@ -315,6 +324,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         // Synthetic events.
       }
 
+      handle.dataset.sashActive = ''
       document.body.style.cursor = horizontal ? 'col-resize' : 'row-resize'
       document.body.style.userSelect = 'none'
       // Suppress :root geometry-var writes for the gesture (see geometry.ts —
@@ -382,13 +392,28 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
 
       const resize = rafCoalesce(previewShift)
       let lastShift: null | number = null
+      let cleaned = false
 
       const onMove = (ev: PointerEvent) => {
+        if (cleaned) {
+          return
+        }
+
         lastShift = Math.max(lo, Math.min(hi, (horizontal ? ev.clientX : ev.clientY) - start))
         resize.push(lastShift)
       }
 
       const cleanup = () => {
+        if (cleaned) {
+          return
+        }
+
+        cleaned = true
+
+        if (activeSashCleanupRef.current === cleanup) {
+          activeSashCleanupRef.current = null
+        }
+
         resize.finish()
 
         if (lastShift !== null) {
@@ -403,6 +428,19 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
           if (collapsedSide) {
             setTreeGroupMinimized(collapsedSide, true)
           } else {
+            // Update remembered sizes synchronously on release so an immediate
+            // collapse toggle right after dragging never reads a stale width.
+            const nextA = Math.round(a0px + lastShift)
+            const nextB = Math.round(b0px - lastShift)
+
+            if (nextA > 32) {
+              lastSizePxRef.current.set(node.children[aIndex].id, nextA)
+            }
+
+            if (nextB > 32) {
+              lastSizePxRef.current.set(node.children[bIndex].id, nextB)
+            }
+
             // One store commit; the re-render rewrites `flex` and clears the
             // preview overrides.
             applyShift(lastShift)
@@ -426,6 +464,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         // Geometry vars re-enable AFTER the final store commit above, so the
         // release publishes exactly one fresh measurement.
         endSashDrag()
+        delete handle.dataset.sashActive
         document.body.style.cursor = restoreCursor
         document.body.style.userSelect = restoreSelect
 
@@ -438,12 +477,17 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         window.removeEventListener('pointermove', onMove, true)
         window.removeEventListener('pointerup', cleanup, true)
         window.removeEventListener('pointercancel', cleanup, true)
+        window.removeEventListener('blur', cleanup)
+        handle.removeEventListener('lostpointercapture', cleanup)
         persistTree()
       }
 
+      activeSashCleanupRef.current = cleanup
       window.addEventListener('pointermove', onMove, true)
       window.addEventListener('pointerup', cleanup, true)
       window.addEventListener('pointercancel', cleanup, true)
+      window.addEventListener('blur', cleanup)
+      handle.addEventListener('lostpointercapture', cleanup)
     },
     // trackCtx is derived state rebuilt per render; the drag captures it once.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -573,10 +617,8 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
   // `fit()` wait for settle instead of thrashing every frame.
   const [animMap, setAnimMap] = useState<Record<string, TrackAnimState>>({})
   const prevCollapsedRef = useRef<Map<string, boolean>>(new Map())
-  const lastSizePxRef = useRef<Map<string, number>>(new Map())
   const timersRef = useRef<Map<string, number>>(new Map())
   const rafsRef = useRef<Map<string, number>>(new Map())
-  const lockedIdsRef = useRef<Set<string>>(new Set())
 
   const clearAnimHandles = useCallback((id: string) => {
     const t = timersRef.current.get(id)
@@ -607,13 +649,14 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     }
   }, [])
 
-  // Release any outstanding transition locks & timers if this split unmounts mid-flight.
+  // Release any outstanding transition locks, active sash drags, & timers if this split unmounts mid-flight.
   useEffect(() => {
     const timers = timersRef.current
     const rafs = rafsRef.current
     const locks = lockedIdsRef.current
 
     return () => {
+      activeSashCleanupRef.current?.()
       timers.forEach(t => window.clearTimeout(t))
       timers.clear()
       rafs.forEach(r => window.cancelAnimationFrame(r))
@@ -623,19 +666,72 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     }
   }, [])
 
+  // Continuously track each direct child's live axis size whenever it is not
+  // animating, so collapsing after a sash drag or window resize starts from
+  // the exact current pixel size rather than a stale remembered measurement.
+  const childIdsSig = node.children.map(c => c.id).join('|')
+
+  useEffect(() => {
+    const container = containerRef.current
+
+    if (!container || typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    const record = (el: HTMLElement) => {
+      const id = el.dataset.splitChildId
+
+      if (!id || lockedIdsRef.current.has(id)) {
+        return
+      }
+
+      const rect = el.getBoundingClientRect()
+      const px = Math.round(horizontal ? rect.width : rect.height)
+
+      if (px > 32) {
+        lastSizePxRef.current.set(id, px)
+      }
+    }
+
+    const ro = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target instanceof HTMLElement) {
+          record(entry.target)
+        }
+      }
+    })
+
+    for (const child of Array.from(container.children)) {
+      if (child instanceof HTMLElement && child.dataset.splitChildId) {
+        ro.observe(child)
+        record(child)
+      }
+    }
+
+    return () => ro.disconnect()
+  }, [childIdsSig, horizontal])
+
   const collapseSig = tracks
     .map(t => `${t.child.id}:${t.collapsed ? 1 : 0}:${t.narrowCollapsed ? 1 : 0}:${t.minimized ? 1 : 0}`)
     .join('|')
 
   useLayoutEffect(() => {
+    // While an ancestor split is pulling this entire subtree out, freeze inner
+    // state and skip redundant nested exit animations / opacity stacking.
+    if (parentLeaving) {
+      return
+    }
+
     const container = containerRef.current
+    const containerRect = container?.getBoundingClientRect()
+    const containerHidden = !containerRect || (containerRect.width === 0 && containerRect.height === 0)
     const prevMap = prevCollapsedRef.current
     const enterMs = motionMs(210)
     const exitMs = motionMs(155)
-    const canAnimate = enterMs > 0 && exitMs > 0 && !editMode
+    const canAnimate = enterMs > 0 && exitMs > 0 && !editMode && !parentEntering && !containerHidden
 
     // Capture live pixel sizes of currently visible non-animating children before any state flip.
-    if (container) {
+    if (container && !containerHidden) {
       tracks.forEach((t, idx) => {
         if (!t.collapsed && !t.minimized && !lockedIdsRef.current.has(t.child.id)) {
           const el = container.children[idx] as HTMLElement | undefined
@@ -658,6 +754,20 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     tracks.forEach((t, idx) => {
       const id = t.child.id
       const wasCollapsed = prevMap.get(id)
+
+      // While an ancestor split is sliding out, keep previously visible inner
+      // children frozen until the outer exit completes so panes never blank out
+      // on frame 1 or trigger redundant inner collapse animations.
+      if (parentLeaving) {
+        if (wasCollapsed === false && t.collapsed) {
+          return
+        }
+
+        prevMap.set(id, t.collapsed)
+
+        return
+      }
+
       prevMap.set(id, t.collapsed)
 
       // Never animate initial mount, edit mode, minimized rails, or narrow-overlay swaps.
@@ -678,7 +788,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
       if (wasCollapsed && !t.collapsed) {
         // Hidden -> Visible: smooth push-expand from 0px (or interrupted mid-leave px) to targetPx.
         const targetPx = estimateTrackEnterPx(container, t.track, horizontal, lastSizePxRef.current.get(id))
-        const fromPx = livePx > 2 && livePx < targetPx ? livePx : 0
+        const fromPx = lockedIdsRef.current.has(id) && livePx > 2 && livePx < targetPx ? livePx : 0
         updates.push({
           id,
           state: { durationMs: enterMs, fromPx, phase: 'entering', sizePx: targetPx }
@@ -761,6 +871,26 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         timersRef.current.delete(id)
         clearAnimHandles(id)
         releaseLock(id)
+
+        if (state.phase === 'entering') {
+          const containerEl = containerRef.current
+
+          if (containerEl) {
+            for (const childEl of Array.from(containerEl.children)) {
+              if (childEl instanceof HTMLElement && childEl.dataset.splitChildId === id) {
+                const rect = childEl.getBoundingClientRect()
+                const px = Math.round(horizontal ? rect.width : rect.height)
+
+                if (px > 32) {
+                  lastSizePxRef.current.set(id, px)
+                }
+
+                break
+              }
+            }
+          }
+        }
+
         setAnimMap(prev => {
           if (!(id in prev)) {
             return prev
@@ -776,18 +906,41 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
       timersRef.current.set(id, timer)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [collapseSig, editMode, horizontal])
+  }, [collapseSig, editMode, horizontal, parentEntering, parentLeaving])
 
-  const isEffectiveCollapsed = (index: number) => {
+  const canAnimateNow = motionMs(210) > 0 && motionMs(155) > 0 && !editMode
+
+  const childMotionState = (index: number) => {
     const t = tracks[index]
-    const anim = animMap[t.child.id]
+    const id = t.child.id
+    const anim = animMap[id]
+    const wasCollapsed = prevCollapsedRef.current.get(id)
+    const knownPx = lastSizePxRef.current.get(id) ?? 0
+    const frozenByParent = Boolean(parentLeaving && t.collapsed && wasCollapsed === false)
 
-    if (anim && (anim.phase === 'leaving' || anim.phase === 'leaving-active')) {
-      return false
-    }
+    const pendingLeaving = Boolean(
+      !parentLeaving && !anim && canAnimateNow && !t.narrowCollapsed && !t.minimized && wasCollapsed === false && t.collapsed && knownPx > 24
+    )
 
-    return t.collapsed
+    const pendingEntering = Boolean(
+      !parentLeaving &&
+        !parentEntering &&
+        !anim &&
+        canAnimateNow &&
+        !t.narrowCollapsed &&
+        !t.minimized &&
+        wasCollapsed === true &&
+        !t.collapsed
+    )
+
+    const leaving = Boolean(anim && (anim.phase === 'leaving' || anim.phase === 'leaving-active')) || pendingLeaving
+    const entering = Boolean(anim && (anim.phase === 'entering' || anim.phase === 'entering-active')) || pendingEntering
+    const effectivelyCollapsed = t.collapsed && !leaving && !frozenByParent
+
+    return { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingLeaving }
   }
+
+  const isEffectiveCollapsed = (index: number) => childMotionState(index).effectivelyCollapsed
 
   const growable = tracks.map((_, i) => i).filter(i => !isEffectiveCollapsed(i) && !tracks[i].minimized)
   const allFixed = growable.length > 0 && growable.every(i => tracks[i].track !== null)
@@ -839,11 +992,10 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
       data-tree-split={node.id}
       ref={containerRef}
     >
-      {tracks.map(({ child, collapsed, minimized, narrowCollapsed, sizing, track }, i) => {
-        const anim = animMap[child.id]
-        const leaving = Boolean(anim && (anim.phase === 'leaving' || anim.phase === 'leaving-active'))
-        const entering = Boolean(anim && (anim.phase === 'entering' || anim.phase === 'entering-active'))
-        const effectivelyCollapsed = collapsed && !leaving
+      {tracks.map(({ child, minimized, narrowCollapsed, sizing, track }, i) => {
+        const { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingLeaving } =
+          childMotionState(i)
+
         const partner = effectivelyCollapsed ? -1 : seamPartner(i)
         const absorbs = i === absorberIndex
 
@@ -879,6 +1031,23 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
               ? `flex-basis ${anim.durationMs}ms ${ease}, opacity ${opacityMs}ms ${entering ? 'ease-out' : 'ease-in'}`
               : 'none'
           } as CSSProperties
+        } else if (pendingLeaving) {
+          wrapperStyle = {
+            '--pane-anim-size': `${knownPx}px`,
+            flex: `0 0 ${knownPx}px`,
+            minHeight: 0,
+            minWidth: 0,
+            overflow: 'hidden',
+            pointerEvents: 'none'
+          } as CSSProperties
+        } else if (frozenByParent) {
+          wrapperStyle = {
+            flex: knownPx > 24 ? `0 0 ${knownPx}px` : '1 1 0px',
+            minHeight: 0,
+            minWidth: 0,
+            overflow: 'hidden',
+            pointerEvents: 'none'
+          }
         } else if (minimized) {
           wrapperStyle = { flex: '0 0 auto' }
         } else {
@@ -904,7 +1073,8 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
         return (
           <div
             className="relative flex min-h-0 min-w-0"
-            data-pane-anim={anim ? (horizontal ? 'row' : 'column') : undefined}
+            data-pane-anim={anim || pendingLeaving ? (horizontal ? 'row' : 'column') : undefined}
+            data-split-child-id={child.id}
             key={child.id}
             style={wrapperStyle}
           >
@@ -918,6 +1088,8 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
             )}
             {!narrowCollapsed && (
               <TreeNode
+                entering={entering}
+                leaving={leaving}
                 node={child}
                 parentAxis={axis}
                 railSide={horizontal ? railSideFor(i) : undefined}
@@ -953,20 +1125,19 @@ function Sash({
       onPointerDown={disabled ? undefined : onPointerDown}
       role="separator"
     >
-      {/* Persistent hairline: same token as PaneShell's divider sash
-          (--ui-stroke-secondary) so every seam — vertical or horizontal —
-          reads identically. Sits at 0.1 so seams recede into the surface,
-          and comes up to full on hover alongside the thicker grab band. */}
+      {/* Persistent hairline: uses --ui-stroke-tertiary at 0.65 so split
+          seams remain cleanly legible at rest and rise to full opacity on
+          hover or while actively dragging. */}
       <span
         className={cn(
-          'absolute bg-(--ui-stroke-secondary) opacity-10 transition-opacity duration-100 group-hover:opacity-100',
+          'absolute bg-(--ui-stroke-tertiary) opacity-65 transition-opacity duration-100 group-hover:opacity-100 group-data-[sash-active]:opacity-100',
           horizontal ? 'inset-y-0 left-1/2 w-px -translate-x-1/2' : 'inset-x-0 top-1/2 h-px -translate-y-1/2'
         )}
       />
       {!disabled && (
         <span
           className={cn(
-            'absolute bg-(--ui-sash-hover-border) opacity-0 transition-opacity duration-100 group-hover:opacity-100',
+            'absolute bg-(--ui-sash-hover-border) opacity-0 transition-opacity duration-100 group-hover:opacity-100 group-data-[sash-active]:opacity-100',
             horizontal
               ? 'inset-y-0 left-1/2 w-(--vscode-sash-hover-size,0.25rem) -translate-x-1/2'
               : 'inset-x-0 top-1/2 h-(--vscode-sash-hover-size,0.25rem) -translate-y-1/2'

@@ -9,7 +9,14 @@
  * desktop's selection never flips the server-wide current-board pointer.
  */
 
-import { atom, type PluginRestOptions, type PluginStorage, queryClient } from '@hermes/plugin-sdk'
+import {
+  atom,
+  type PluginOs,
+  type PluginRestOptions,
+  type PluginStorage,
+  type PluginTranslate,
+  queryClient
+} from '@hermes/plugin-sdk'
 
 import type {
   BoardMeta,
@@ -28,6 +35,8 @@ type Rest = <T>(path: string, opts?: PluginRestOptions) => Promise<T>
 type Socket = (path: string, onMessage: (data: unknown) => void) => () => void
 
 let rest: null | Rest = null
+let pluginOs: null | PluginOs = null
+let translateKanban: null | PluginTranslate = null
 
 /** Selected board slug ('' = the server's current board). Persisted. */
 export const $boardSlug = atom<string>('')
@@ -79,8 +88,16 @@ interface Persisted<T> {
  *  runs on unload/disable — so nothing (store sync, socket) survives a toggle
  *  or duplicates on re-enable. The events socket is pinned to a board at
  *  handshake, so a board switch closes + reopens it. */
-export function bindApi(r: Rest, storage: PluginStorage, socket: Socket): () => void {
+export function bindApi(
+  r: Rest,
+  storage: PluginStorage,
+  socket: Socket,
+  os?: PluginOs,
+  t?: PluginTranslate
+): () => void {
   rest = r
+  pluginOs = os ?? null
+  translateKanban = t ?? null
   const unsubs: Array<() => void> = []
 
   // Hydrate an atom from storage and keep storage in sync with it.
@@ -108,11 +125,34 @@ export function bindApi(r: Rest, storage: PluginStorage, socket: Socket): () => 
     unsubs.forEach(unsub => unsub())
     close?.()
     rest = null
+    pluginOs = null
+    translateKanban = null
   }
 }
 
+/** Safe clipboard write through the plugin OS door, falling back to the
+ *  browser clipboard API without ever emitting an unhandled rejection. */
+export async function writeClipboard(text: string): Promise<boolean> {
+  if (pluginOs) {
+    const ok = await pluginOs.writeClipboard(text).catch(() => false)
+
+    if (ok) {
+      return true
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    return navigator.clipboard
+      .writeText(text)
+      .then(() => true)
+      .catch(() => false)
+  }
+
+  return false
+}
+
 function call<T>(path: string, opts?: PluginRestOptions): Promise<T> {
-  return rest ? rest<T>(path, opts) : Promise.reject(new Error('kanban api not ready'))
+  return rest ? rest<T>(path, opts) : Promise.reject(new Error(translateKanban?.('apiNotReady') ?? 'Kanban API is not ready'))
 }
 
 /** Append the selected board (and other params) to a path. */

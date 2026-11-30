@@ -1,13 +1,13 @@
 import { act, cleanup, renderHook, waitFor } from '@testing-library/react'
+import { atom } from 'nanostores'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { $clarifyRequests } from '@/store/clarify'
-import { createComposerAttachmentScope, type ComposerAttachment } from '@/store/composer'
+import { type ComposerAttachment, createComposerAttachmentScope } from '@/store/composer'
 import { $gateway } from '@/store/gateway'
-import { atom } from 'nanostores'
 
 import { requestComposerSubmit } from '../focus'
-import { ComposerScopeProvider, type ComposerScope } from '../scope'
+import { type ComposerScope, ComposerScopeProvider } from '../scope'
 
 import { useComposerSubmit } from './use-composer-submit'
 
@@ -390,5 +390,108 @@ describe('useComposerSubmit Track 5 regressions (P0-1, P0-2)', () => {
 
     expect(loadIntoComposer).not.toHaveBeenCalled()
     expect(stashAt).toHaveBeenCalledWith('session-A', expect.stringMatching(/^hello from A/), [])
+  })
+
+  it('steerDraft restores text into the composer when rejected during new-session creation (no queue key)', async () => {
+    const loadIntoComposer = vi.fn()
+    const draftRef = { current: 'follow-up before session exists' }
+    const editor = document.createElement('div')
+    editor.dataset.slot = 'composer-rich-input'
+    editor.textContent = 'follow-up before session exists'
+
+    const hook = renderHook(() =>
+      useComposerSubmit({
+        activeQueueSessionKey: null,
+        activeQueueSessionKeyRef: { current: null },
+        attachments: [],
+        busy: true,
+        compacting: false,
+        clearDraft: () => {
+          draftRef.current = ''
+          editor.textContent = ''
+        },
+        disabled: false,
+        draftRef,
+        drainNextQueued: vi.fn(async () => false),
+        editorRef: { current: editor },
+        exitQueuedEdit: vi.fn(() => false),
+        focusInput: vi.fn(),
+        inputDisabled: false,
+        loadIntoComposer,
+        onCancel: vi.fn(),
+        onSteer: vi.fn(async () => false),
+        onSubmit: vi.fn(async () => true),
+        queueCurrentDraft: vi.fn(() => false),
+        queueEdit: null,
+        queuedPrompts: [],
+        sessionId: null,
+        setComposerText: vi.fn(),
+        stashAt: vi.fn()
+      })
+    )
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    await waitFor(() => expect(loadIntoComposer).toHaveBeenCalledWith('follow-up before session exists', []))
+  })
+
+  it('steerDraft does not overwrite text the user typed while a rejected steer was in flight', async () => {
+    let resolveSteer!: (accepted: boolean) => void
+    const loadIntoComposer = vi.fn()
+    const draftRef = { current: 'first steer' }
+    const editor = document.createElement('div')
+    editor.dataset.slot = 'composer-rich-input'
+    editor.textContent = 'first steer'
+
+    const hook = renderHook(() =>
+      useComposerSubmit({
+        activeQueueSessionKey: null,
+        activeQueueSessionKeyRef: { current: null },
+        attachments: [],
+        busy: true,
+        compacting: false,
+        clearDraft: () => {
+          draftRef.current = ''
+          editor.textContent = ''
+        },
+        disabled: false,
+        draftRef,
+        drainNextQueued: vi.fn(async () => false),
+        editorRef: { current: editor },
+        exitQueuedEdit: vi.fn(() => false),
+        focusInput: vi.fn(),
+        inputDisabled: false,
+        loadIntoComposer,
+        onCancel: vi.fn(),
+        onSteer: () =>
+          new Promise<boolean>(resolve => {
+            resolveSteer = resolve
+          }),
+        onSubmit: vi.fn(async () => true),
+        queueCurrentDraft: vi.fn(() => false),
+        queueEdit: null,
+        queuedPrompts: [],
+        sessionId: null,
+        setComposerText: vi.fn(),
+        stashAt: vi.fn()
+      })
+    )
+
+    act(() => {
+      hook.result.current.submitDraft()
+    })
+
+    // User begins typing new text before the rejected steer resolves.
+    draftRef.current = 'typing something else'
+    editor.textContent = 'typing something else'
+
+    await act(async () => {
+      resolveSteer(false)
+      await Promise.resolve()
+    })
+
+    expect(loadIntoComposer).not.toHaveBeenCalled()
   })
 })

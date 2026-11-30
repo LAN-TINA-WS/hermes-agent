@@ -1502,12 +1502,14 @@ def stop_playback() -> None:
             logger.info("Audio playback interrupted")
         except Exception:
             pass
-    # Also stop sounddevice playback if active
-    try:
-        sd, _ = _import_audio()
-        sd.stop()
-    except Exception:
-        pass
+    # Also stop sounddevice playback if active (skip on platforms where
+    # sounddevice output is disallowed, e.g. macOS TCC guard).
+    if _sounddevice_output_allowed():
+        try:
+            sd, _ = _import_audio()
+            sd.stop()
+        except Exception:
+            pass
 
 
 def _is_wsl() -> bool:
@@ -1577,6 +1579,17 @@ def _play_audio_file_impl(file_path: str) -> bool:
     if not os.path.isfile(file_path):
         logger.warning("Audio file not found: %s", file_path)
         return False
+
+    # Terminate any prior system-player subprocess before starting new audio.
+    with _playback_lock:
+        _prior_proc = _active_playback
+        if _prior_proc is not None:
+            _active_playback = None
+    if _prior_proc is not None and _prior_proc.poll() is None:
+        try:
+            _prior_proc.terminate()
+        except Exception:
+            pass
 
     # Skip sounddevice for output where it is not allowed (macOS): PortAudio/
     # CoreAudio init triggers a kTCCServiceMediaLibrary permission prompt even
@@ -1685,6 +1698,54 @@ def _play_audio_file_impl(file_path: str) -> bool:
                 pass  # WSL path resolution failed; fall through to ffplay/aplay
 
     players.append(["ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet", file_path])
+    if system == "Windows":
+        ps_exe = shutil.which("powershell.exe") or shutil.which("pwsh")
+        if ps_exe:
+            abs_path = os.path.abspath(file_path)
+            safe_path = abs_path.replace("'", "''")
+            if abs_path.lower().endswith(".wav"):
+                players.append([
+                    ps_exe,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    f"(New-Object System.Media.SoundPlayer '{safe_path}').PlaySync()",
+                ])
+            else:
+                ffmpeg_exe = shutil.which("ffmpeg")
+                if ffmpeg_exe:
+                    safe_ffmpeg = ffmpeg_exe.replace("'", "''")
+                    _win_ps_script = (
+                        "$wav = Join-Path ([System.IO.Path]::GetTempPath()) "
+                        "('hermes-tts-' + [guid]::NewGuid().ToString('N') + '.wav'); "
+                        "try { "
+                        f"& '{safe_ffmpeg}' -y -loglevel error -i '{safe_path}' -f wav $wav; "
+                        "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; "
+                        "(New-Object System.Media.SoundPlayer $wav).PlaySync() "
+                        "} finally { "
+                        "if (Test-Path $wav) { Remove-Item -Force -ErrorAction SilentlyContinue $wav } "
+                        "}"
+                    )
+                    players.append([ps_exe, "-NoProfile", "-NonInteractive", "-Command", _win_ps_script])
+                else:
+                    _win_mp_script = (
+                        "Add-Type -AssemblyName PresentationCore; "
+                        "$player = New-Object System.Windows.Media.MediaPlayer; "
+                        "$failed = $false; "
+                        "$ended = $false; "
+                        "Register-ObjectEvent -InputObject $player -EventName MediaFailed -Action { $script:failed = $true } | Out-Null; "
+                        "Register-ObjectEvent -InputObject $player -EventName MediaEnded -Action { $script:ended = $true } | Out-Null; "
+                        f"$player.Open([Uri]::new('{safe_path}')); "
+                        "$player.Play(); "
+                        "$deadline = [DateTime]::UtcNow.AddSeconds(300); "
+                        "while (-not $ended -and -not $failed -and [DateTime]::UtcNow -lt $deadline) { "
+                        "Start-Sleep -Milliseconds 50; "
+                        "if ($player.NaturalDuration.HasTimeSpan -and $player.Position -ge $player.NaturalDuration.TimeSpan) { break } "
+                        "}; "
+                        "$player.Close(); "
+                        "if ($failed) { exit 1 }"
+                    )
+                    players.append([ps_exe, "-NoProfile", "-NonInteractive", "-Command", _win_mp_script])
     if system == "Linux":
         players.append(["aplay", "-q", file_path])
 
@@ -1692,6 +1753,7 @@ def _play_audio_file_impl(file_path: str) -> bool:
         exe = shutil.which(cmd[0])
         if exe:
             try:
+                stop_playback()
                 # Sibling of TTS/STT credential scrub (#70342 / #56332): system
                 # audio players must not inherit gateway tokens / API keys.
                 from tools.environments.local import hermes_subprocess_env

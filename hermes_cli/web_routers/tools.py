@@ -219,7 +219,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                 # per-provider readiness computation below reuses it instead of
                 # re-probing per row.
                 features = get_nous_subscription_features(config, force_fresh=True)
-                for prov in _visible_providers(cat, config, force_fresh=True):
+                for prov in _visible_providers(cat, config, features=features):
                     env_vars = [
                         {
                             "key": e["key"],
@@ -234,7 +234,7 @@ async def get_toolset_config(name: str, profile: Optional[str] = None):
                     # uses (``_is_provider_active``) so the GUI highlights the provider
                     # actually written to config (e.g. web.backend), not just the first
                     # keyless one in the list.
-                    is_active = _is_provider_active(prov, config, force_fresh=True)
+                    is_active = _is_provider_active(prov, config, features=features)
                     if is_active and active_provider is None:
                         active_provider = prov["name"]
                     row = {
@@ -469,14 +469,26 @@ async def select_toolset_provider(
 
         with _config_profile_scope(body.profile or profile):
             config = load_config()
+            cat = TOOL_CATEGORIES.get(name)
+            features = (
+                get_nous_subscription_features(config, force_fresh=True)
+                if cat
+                else None
+            )
+            visible_providers = (
+                _visible_providers(cat, config, features=features)
+                if cat
+                else []
+            )
             if body.capability is not None:
                 # Per-capability path: resolve the picker row to its backend key
                 # and write web.<capability>_backend. Does NOT touch web.backend,
                 # so the other capability keeps resolving through the shared
                 # fallback chain.
-                cat = TOOL_CATEGORIES.get(name)
-                providers = _visible_providers(cat, config, force_fresh=True) if cat else []
-                prov = next((p for p in providers if p.get("name") == body.provider), None)
+                prov = next(
+                    (p for p in visible_providers if p.get("name") == body.provider),
+                    None,
+                )
                 if prov is None:
                     raise HTTPException(
                         status_code=400,
@@ -510,20 +522,14 @@ async def select_toolset_provider(
 
             # Entitlement check for managed Nous rows — mirrors the gate the CLI
             # applies via ensure_nous_portal_access at selection time.
-            cat = TOOL_CATEGORIES.get(name)
-            row = None
-            if cat:
-                row = next(
-                    (
-                        p
-                        for p in _visible_providers(cat, config, force_fresh=True)
-                        if p.get("name") == body.provider
-                    ),
-                    None,
-                )
+            row = next(
+                (p for p in visible_providers if p.get("name") == body.provider),
+                None,
+            )
             managed_feature = (row or {}).get("managed_nous_feature")
             if managed_feature:
-                features = get_nous_subscription_features(config, force_fresh=True)
+                if features is None:
+                    features = get_nous_subscription_features(config, force_fresh=True)
                 acct = features.account_info
                 category = MANAGED_FEATURE_COVERAGE_CATEGORY.get(managed_feature)
                 entitled = bool(
@@ -751,6 +757,12 @@ async def grant_computer_use_permissions(profile: Optional[str] = None):
             status_code=400,
             detail="Computer Use permission grants are a macOS concept.",
         )
+    try:
+        from tools.computer_use.permissions import invalidate_computer_use_status_cache
+
+        invalidate_computer_use_status_cache()
+    except Exception:
+        pass
     try:
         proc = _spawn_hermes_action(
             _profile_cli_args(profile)

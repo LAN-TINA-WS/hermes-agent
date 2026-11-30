@@ -1027,7 +1027,7 @@ def _consume_codex_event_stream(
     first_delta_fired = False
     active_message_phase: str | None = None
     commentary_text_deltas: List[str] = []
-    terminal_status: str = "completed"
+    terminal_status: str | None = None
     terminal_usage: Any = None
     terminal_response_id: str = None
     terminal_incomplete_details: Any = None
@@ -1167,7 +1167,7 @@ def _consume_codex_event_stream(
                 rstatus = getattr(resp_obj, "status", None)
                 if rstatus is None and isinstance(resp_obj, dict):
                     rstatus = resp_obj.get("status")
-                if isinstance(rstatus, str):
+                if isinstance(rstatus, str) and rstatus:
                     terminal_status = rstatus
                 if event_type == "response.incomplete":
                     terminal_incomplete_details = getattr(resp_obj, "incomplete_details", None)
@@ -1219,7 +1219,7 @@ def _consume_codex_event_stream(
         output=output,
         output_text=assembled_text,
         usage=terminal_usage,
-        status=terminal_status,
+        status=terminal_status or "completed",
         id=terminal_response_id,
         model=model,
         incomplete_details=terminal_incomplete_details,
@@ -1246,16 +1246,6 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
 
-    def _on_text_delta(text: str) -> None:
-        agent._codex_streamed_text_parts.append(text)
-        agent._fire_stream_delta(text)
-
-    def _on_reasoning_delta(text: str) -> None:
-        agent._fire_reasoning_delta(text)
-
-    def _on_commentary_message(text: str) -> None:
-        agent._fire_streamed_codex_commentary(text)
-
     def _on_event(event: Any) -> None:
         # TTFB watchdog and activity touch — runs once per SSE event.
         agent._codex_stream_last_event_ts = time.time()
@@ -1264,6 +1254,31 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
     for attempt in range(max_stream_retries + 1):
         if agent._interrupt_requested:
             raise InterruptedError("Agent interrupted before Codex stream retry")
+
+        agent._codex_streamed_text_parts = []
+        emitted_any_delta = False
+
+        def _on_text_delta(text: str) -> None:
+            nonlocal emitted_any_delta
+            emitted_any_delta = True
+            agent._codex_streamed_text_parts.append(text)
+            agent._fire_stream_delta(text)
+
+        def _on_reasoning_delta(text: str) -> None:
+            nonlocal emitted_any_delta
+            emitted_any_delta = True
+            agent._fire_reasoning_delta(text)
+
+        def _on_commentary_message(text: str) -> None:
+            nonlocal emitted_any_delta
+            emitted_any_delta = True
+            agent._fire_streamed_codex_commentary(text)
+
+        def _on_first_delta() -> None:
+            nonlocal emitted_any_delta
+            emitted_any_delta = True
+            if on_first_delta is not None:
+                on_first_delta()
 
         intercepted_events = []
         writer_token = {"value": None}
@@ -1361,12 +1376,12 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                         )
                         else None
                     ),
-                    on_first_delta=on_first_delta,
+                    on_first_delta=_on_first_delta if on_first_delta is not None else None,
                     on_event=_on_event,
                     interrupt_check=_interrupt_or_superseded,
                 )
             except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
-                if attempt < max_stream_retries:
+                if attempt < max_stream_retries and not emitted_any_delta:
                     logger.debug(
                         "Codex Responses stream transport failed mid-iteration "
                         "(attempt %s/%s); retrying. %s error=%s",

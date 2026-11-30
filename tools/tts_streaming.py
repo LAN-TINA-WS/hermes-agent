@@ -81,8 +81,8 @@ def take_speech_interrupted() -> bool:
     at, _interrupted_at = _interrupted_at, None
     return at is not None and time.monotonic() - at < _INTERRUPT_TTL_S
 
-# Sentence boundary: after .!? followed by whitespace, or a blank line.
-SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|(?:\n\n)")
+# Sentence boundary: after ASCII .!? followed by whitespace, CJK 。！？, or a blank line.
+SENTENCE_BOUNDARY_RE = re.compile(r"(?<=[.!?])(?:\s|\n)|(?<=[。！？])(?![。！？])|(?:\n\n)")
 _THINK_BLOCK_RE = re.compile(r"<think[\s>].*?</think>", flags=re.DOTALL)
 
 
@@ -244,11 +244,14 @@ class ElevenLabsStreamer(StreamingTTSProvider):
             "streaming_model_id",
             self.section.get("model_id", DEFAULT_ELEVENLABS_STREAMING_MODEL_ID),
         )
-        yield from client.text_to_speech.convert(
-            text=text,
-            voice_id=voice_id,
-            model_id=model_id,
-            output_format="pcm_24000",
+        yield from _capped(
+            client.text_to_speech.convert(
+                text=text,
+                voice_id=voice_id,
+                model_id=model_id,
+                output_format="pcm_24000",
+            ),
+            "ElevenLabs streaming TTS",
         )
 
 
@@ -269,21 +272,45 @@ class OpenAIStreamer(StreamingTTSProvider):
 
     @staticmethod
     def available() -> bool:
-        return bool(_openai_config_api_key() or resolve_openai_audio_api_key())
+        if _openai_config_api_key() or resolve_openai_audio_api_key():
+            return True
+        try:
+            from tools.managed_tool_gateway import resolve_managed_tool_gateway
+
+            return bool(resolve_managed_tool_gateway("openai-audio"))
+        except Exception:
+            return False
 
     def stream(self, text: str) -> Iterator[bytes]:
+        from urllib.parse import urljoin
         from openai import OpenAI
 
-        client = OpenAI(
-            api_key=(self.section.get("api_key") or resolve_openai_audio_api_key()),
-            base_url=(
-                self.section.get("base_url")
-                or get_env_value("OPENAI_BASE_URL")
-                or None
-            ),
+        api_key = self.section.get("api_key") or resolve_openai_audio_api_key()
+        base_url = (
+            self.section.get("base_url")
+            or get_env_value("OPENAI_BASE_URL")
+            or None
         )
+        use_managed = False
+        try:
+            from tools.tool_backend_helpers import prefers_gateway
+
+            if prefers_gateway("tts") or not api_key:
+                from tools.managed_tool_gateway import resolve_managed_tool_gateway
+
+                managed_gateway = resolve_managed_tool_gateway("openai-audio")
+                if managed_gateway is not None:
+                    api_key = managed_gateway.nous_user_token
+                    base_url = urljoin(f"{managed_gateway.gateway_origin.rstrip('/')}/", "v1")
+                    use_managed = True
+        except Exception:
+            pass
+
+        client = OpenAI(api_key=api_key, base_url=base_url)
         model = self.section.get("model", "gpt-4o-mini-tts")
         voice = self.section.get("voice", "alloy")
+        if use_managed and model == "gpt-4o-mini-tts":
+            model = "tts-1"
         with client.audio.speech.with_streaming_response.create(
             model=model,
             voice=voice,
@@ -454,9 +481,22 @@ class XAIStreamer(StreamingTTSProvider):
             self.section.get("streaming_url") or "wss://api.x.ai/v1/tts"
         ).strip()
 
-        async with websockets.connect(
-            ws_url, extra_headers={"Authorization": f"Bearer {api_key}"}
-        ) as ws:
+        import inspect
+
+        headers = {"Authorization": f"Bearer {api_key}"}
+        connect_kwargs: Dict[str, object] = {}
+        try:
+            params = inspect.signature(websockets.connect).parameters
+            if "additional_headers" in params:
+                connect_kwargs["additional_headers"] = headers
+            elif "extra_headers" in params:
+                connect_kwargs["extra_headers"] = headers
+            else:
+                connect_kwargs["additional_headers"] = headers
+        except (ValueError, TypeError):
+            connect_kwargs["additional_headers"] = headers
+
+        async with websockets.connect(ws_url, **connect_kwargs) as ws:
             await ws.send(_json.dumps({
                 "text": text,
                 "voice_id": voice,
@@ -478,11 +518,11 @@ class XAIStreamer(StreamingTTSProvider):
                     if etype == "done":
                         return
                     if etype == "error":
-                        logger.warning("xAI WS error envelope: %s",
-                                       envelope.get("error") or envelope.get("message") or envelope)
-                        return
+                        err_detail = envelope.get("error") or envelope.get("message") or envelope
+                        logger.warning("xAI WS error envelope: %s", err_detail)
+                        raise RuntimeError(f"xAI WS error: {err_detail}")
             except Exception as exc:
-                if exc.__class__.__name__ == "ConnectionClosed":
+                if exc.__class__.__name__ in {"ConnectionClosed", "ConnectionClosedOK"}:
                     return
                 logger.warning("xAI WS receive failed: %s", exc)
-                return
+                raise

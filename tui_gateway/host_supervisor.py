@@ -164,10 +164,19 @@ def _windows_pid_command(pid: int) -> str:
     """Best-effort command line of ``pid`` on Windows ("" when unknown)."""
     try:
         import psutil  # type: ignore
+    except ImportError:
+        psutil = None  # type: ignore[assignment]
 
-        return " ".join(psutil.Process(int(pid)).cmdline())
-    except Exception:
-        pass
+    if psutil is not None:
+        try:
+            return " ".join(psutil.Process(int(pid)).cmdline())
+        except (psutil.AccessDenied, psutil.NoSuchProcess, psutil.ZombieProcess):
+            # AccessDenied (privileged/other-user PID reuse) or NoSuchProcess
+            # (already exited): return "" immediately instead of spawning an
+            # 8-second PowerShell Get-CimInstance subprocess.
+            return ""
+        except Exception:
+            pass
     try:
         return subprocess.check_output(
             [

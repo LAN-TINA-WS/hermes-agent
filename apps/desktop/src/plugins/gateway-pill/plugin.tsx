@@ -58,7 +58,8 @@ const PLATFORM_TONE: Record<string, StatusTone> = {
   fatal: 'bad'
 }
 
-const prettyState = (state: string) => state.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase())
+const prettyState = (state: string, labels: Record<string, string>) =>
+  labels[state] ?? state.replace(/_/g, ' ').replace(/^./, c => c.toUpperCase())
 
 const SYSTEM_PANEL_ROUTE = '/command-center?section=system'
 
@@ -130,7 +131,11 @@ function PillIcon() {
     <span
       className={cn(
         'inline-flex',
-        ready ? 'text-(--ui-text-tertiary)' : open || connecting ? 'text-amber-500' : 'text-red-400'
+        ready
+          ? 'text-(--ui-text-tertiary)'
+          : open || connecting
+            ? 'text-amber-700 dark:text-amber-400'
+            : 'text-red-600 dark:text-red-400'
       )}
     >
       {ready ? <icons.Activity className="size-3" /> : <icons.AlertCircle className="size-3" />}
@@ -236,7 +241,9 @@ function GatewayMenuPanel({ onClose }: { onClose: () => void }) {
     ? copy.connected
     : gatewayConnecting
       ? copy.connecting
-      : prettyState(gateway || copy.offline)
+      : gateway
+        ? prettyState(gateway, t.shellExtras.gatewayPillStates)
+        : copy.offline
 
   const inferenceLabel = gatewayOpen
     ? readiness?.ready
@@ -330,10 +337,10 @@ function GatewayMenuPanel({ onClose }: { onClose: () => void }) {
           <ul className="mt-1.5 space-y-1">
             {platforms.map(([name, platform]) => (
               <li className="flex items-center justify-between gap-2 text-xs" key={name}>
-                <span className="truncate capitalize">{name}</span>
+                <span className="truncate capitalize">{t.messaging.platformNames[name] ?? name}</span>
                 <span className="flex items-center gap-1.5 text-[0.66rem] text-muted-foreground">
                   <StatusDot tone={PLATFORM_TONE[platform.state] || 'muted'} />
-                  {prettyState(platform.state)}
+                  {prettyState(platform.state, t.shellExtras.gatewayPillStates)}
                 </span>
               </li>
             ))}

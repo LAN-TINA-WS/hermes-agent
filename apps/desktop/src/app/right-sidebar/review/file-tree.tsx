@@ -18,6 +18,7 @@ import { useI18n } from '@/i18n'
 import { isDesktopFsRemoteMode } from '@/lib/desktop-fs'
 import { displayPath } from '@/lib/display-path'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+import { getMotionScale } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import { $renamingPath, copyFilePath, revealFile, toRelativePath } from '@/store/file-actions'
 import { $sidebarWorkspaceNodeOpen, revealFileInTree, toggleWorkspaceNodeCollapsed } from '@/store/layout'
@@ -50,8 +51,8 @@ const STATUS_GLYPH: Record<string, { icon: string; tone: string }> = {
   A: { icon: 'diff-added', tone: 'text-(--ui-green)' },
   C: { icon: 'diff-added', tone: 'text-(--ui-green)' },
   D: { icon: 'diff-removed', tone: 'text-(--ui-red)' },
-  M: { icon: 'diff-modified', tone: 'text-amber-500/85' },
-  R: { icon: 'diff-renamed', tone: 'text-sky-500/85' },
+  M: { icon: 'diff-modified', tone: 'text-(--ui-yellow)' },
+  R: { icon: 'diff-renamed', tone: 'text-(--ui-blue)' },
   U: { icon: 'warning', tone: 'text-(--ui-red)' },
   '?': { icon: 'diff-added', tone: 'text-muted-foreground/60' }
 }
@@ -123,9 +124,15 @@ export function ReviewFileTree() {
     }
   }, [open, loading])
 
+  const motionEnabled = !heavy && getMotionScale() > 0
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1 py-1" data-suppress-pane-reveal-side="">
-      <ReviewNodeList animate={animate && !heavy} depth={0} motion={!heavy} nodes={tree} />
+    <div
+      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-1 py-1"
+      data-suppress-pane-reveal-side=""
+      role="tree"
+    >
+      <ReviewNodeList animate={animate && motionEnabled} depth={0} motion={motionEnabled} nodes={tree} />
     </div>
   )
 }
@@ -208,18 +215,37 @@ function ReviewDirRow({
   return (
     <>
       <div
-        className="group/review-row row-hover flex h-6 select-none items-center gap-1.5 rounded-md pr-1.5 text-xs text-(--ui-text-secondary) hover:text-foreground"
+        aria-expanded={open}
+        className="group/review-row row-hover flex h-6 select-none items-center gap-1.5 rounded-md pr-1.5 text-xs text-(--ui-text-secondary) hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         onClick={toggle}
+        onKeyDown={event => {
+          if (event.nativeEvent.isComposing || event.keyCode === 229) {
+            return
+          }
+
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            toggle()
+          } else if (event.key === 'ArrowRight' && !open) {
+            event.preventDefault()
+            toggle()
+          } else if (event.key === 'ArrowLeft' && open) {
+            event.preventDefault()
+            toggle()
+          }
+        }}
+        role="treeitem"
         style={rowStyle(depth)}
+        tabIndex={0}
       >
         <Codicon
           className="shrink-0 text-(--ui-text-tertiary)"
           name={open ? 'folder-opened' : 'folder'}
           size="0.8rem"
         />
-        <span className="min-w-0 flex-1 truncate" title={node.name}>
-          {node.name}
-        </span>
+        <Tip label={node.name}>
+          <span className="min-w-0 flex-1 truncate">{node.name}</span>
+        </Tip>
         {!open && <DiffCount added={node.added} className="text-[0.64rem] leading-4" removed={node.removed} />}
       </div>
       {open && node.children && (
@@ -309,7 +335,7 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
       <div
         aria-selected={selected}
         className={cn(
-          'group/review-row row-hover flex h-6 select-none items-center gap-1.5 rounded-md pr-1.5 text-xs text-(--ui-text-secondary) hover:text-foreground',
+          'group/review-row row-hover flex h-6 select-none items-center gap-1.5 rounded-md pr-1.5 text-xs text-(--ui-text-secondary) hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring',
           selected && 'bg-(--ui-row-active-background) text-foreground'
         )}
         draggable
@@ -323,31 +349,44 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
           )
           event.dataTransfer.setData('text/plain', dragPath)
         }}
+        onKeyDown={event => {
+          if (event.target !== event.currentTarget || event.nativeEvent.isComposing || event.keyCode === 229) {
+            return
+          }
+
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault()
+            void selectReviewFile(file)
+          }
+        }}
+        role="treeitem"
         style={rowStyle(depth)}
-        title={displayPath(dragPath)}
+        tabIndex={0}
       >
         <Codicon className={cn('shrink-0', glyph.tone)} name={glyph.icon} size="0.8rem" />
         {/* Dir collapses first (huge shrink); the name only ellipsizes once the
             dir is gone — either way neither runs into the diff count. */}
-        <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-          <span className="min-w-0 shrink truncate" title={node.name}>
-            {node.name}
+        <Tip label={displayPath(dragPath)}>
+          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+            <span className="min-w-0 shrink truncate">{node.name}</span>
+            {node.dir && (
+              <span className="min-w-0 shrink-[9999] truncate text-[0.68rem] text-(--ui-text-tertiary)">
+                {node.dir}
+              </span>
+            )}
           </span>
-          {node.dir && (
-            <span className="min-w-0 shrink-[9999] truncate text-[0.68rem] text-(--ui-text-tertiary)" title={node.dir}>
-              {node.dir}
-            </span>
-          )}
-        </span>
+        </Tip>
 
-        <span className="hidden shrink-0 items-center gap-0.5 group-hover/review-row:flex">
+        <span className="hidden shrink-0 items-center gap-0.5 group-hover/review-row:flex group-focus-within/review-row:flex">
           <Tip label={file.staged ? c.unstage : c.stage}>
             <Button
               aria-label={file.staged ? c.unstage : c.stage}
               className="size-4 rounded text-muted-foreground/70 hover:text-foreground"
               onClick={event => {
                 event.stopPropagation()
-                void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path))
+                void (file.staged ? unstageReviewFile(file.path) : stageReviewFile(file.path)).catch(err =>
+                  notifyError(err, file.staged ? c.unstage : c.stage)
+                )
               }}
               size="icon-xs"
               variant="ghost"
@@ -373,11 +412,13 @@ function ReviewFileRow({ node, depth }: { node: ReviewTreeNode; depth: number })
 
         <DiffCount
           added={node.added}
-          className="text-[0.64rem] leading-4 group-hover/review-row:hidden"
+          className="text-[0.64rem] leading-4 group-hover/review-row:hidden group-focus-within/review-row:hidden"
           removed={node.removed}
         />
         {file.staged && (
-          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-(--ui-green)/70" title={c.staged} />
+          <Tip label={c.staged}>
+            <span aria-label={c.staged} className="size-1.5 shrink-0 rounded-full bg-(--ui-green)/70" />
+          </Tip>
         )}
       </div>
     </ReviewFileContextMenu>

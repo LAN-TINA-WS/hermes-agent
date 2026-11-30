@@ -253,7 +253,7 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str] | None:
 # Valid delivery platforms — used to validate user-supplied platform names
 # in cron delivery targets, preventing env var enumeration via crafted names.
 _KNOWN_DELIVERY_PLATFORMS = frozenset({
-    "telegram", "discord", "slack", "whatsapp", "signal",
+    "telegram", "discord", "slack", "whatsapp", "whatsapp_cloud", "signal",
     "matrix", "mattermost", "homeassistant", "dingtalk", "feishu",
     "wecom", "wecom_callback", "weixin", "sms", "email", "webhook", "bluebubbles",
     "qqbot", "yuanbao",
@@ -278,6 +278,7 @@ _HOME_TARGET_ENV_VARS = {
     "qqbot": "QQBOT_HOME_CHANNEL",
     "whatsapp": "WHATSAPP_HOME_CHANNEL",
     "whatsapp_cloud": "WHATSAPP_CLOUD_HOME_CHANNEL",
+    "yuanbao": "YUANBAO_HOME_CHANNEL",
 }
 
 # Legacy env var names kept for back-compat.  Each entry is the current
@@ -370,6 +371,30 @@ def get_running_job_ids() -> "frozenset[str]":
     """
     with _running_lock:
         return frozenset(_running_job_ids)
+
+
+def try_claim_running_job(job_id: str) -> bool:
+    """Atomically register ``job_id`` as executing in this process.
+
+    Shared across ``tick()``, external ``CronScheduler.fire_due()``, and manual
+    ``cronjob(action="run")`` so concurrent paths cannot double-fire the same
+    job and gateway shutdown drain observes every active cron execution.
+    """
+    if not job_id:
+        return False
+    with _running_lock:
+        if job_id in _running_job_ids:
+            return False
+        _running_job_ids.add(job_id)
+        return True
+
+
+def release_running_job(job_id: str) -> None:
+    """Unregister ``job_id`` from the in-process executing set."""
+    if not job_id:
+        return
+    with _running_lock:
+        _running_job_ids.discard(job_id)
 
 
 def mark_running_jobs_interrupted(reason: str) -> list:
@@ -1096,16 +1121,62 @@ def _resolve_home_env_var(platform_name: str) -> str:
     return _plugin_cron_env_var(name)
 
 
+def _cron_scoped_env(name: str, default: str = "") -> str:
+    """Read an env var honoring the active profile secret scope under multiplex."""
+    if not name:
+        return default
+    try:
+        from agent.secret_scope import (
+            UnscopedSecretError,
+            current_secret_scope,
+            get_secret,
+            is_multiplex_active,
+        )
+
+        scope = current_secret_scope()
+        if scope is not None:
+            val = scope.get(name)
+            if val is not None:
+                return str(val).strip()
+            if is_multiplex_active():
+                return default
+        else:
+            try:
+                val = get_secret(name)
+                if val is not None:
+                    return str(val).strip()
+            except UnscopedSecretError:
+                pass
+    except Exception:
+        pass
+    return (os.getenv(name, default) or default).strip()
+
+
+def _get_gateway_home_channel(platform_name: str):
+    """Best-effort lookup of ``platforms.<name>.home_channel`` from config.yaml."""
+    try:
+        from gateway.config import Platform, load_gateway_config
+
+        plat = Platform(platform_name.lower())
+        return load_gateway_config().get_home_channel(plat)
+    except Exception:
+        return None
+
+
 def _get_home_target_chat_id(platform_name: str) -> str:
     """Return the configured home target chat/room ID for a delivery platform."""
     env_var = _resolve_home_env_var(platform_name)
-    if not env_var:
-        return ""
-    value = os.getenv(env_var, "")
+    value = ""
+    if env_var:
+        value = _cron_scoped_env(env_var, "")
+        if not value:
+            legacy = _LEGACY_HOME_TARGET_ENV_VARS.get(env_var)
+            if legacy:
+                value = _cron_scoped_env(legacy, "")
     if not value:
-        legacy = _LEGACY_HOME_TARGET_ENV_VARS.get(env_var)
-        if legacy:
-            value = os.getenv(legacy, "")
+        home = _get_gateway_home_channel(platform_name)
+        if home is not None and getattr(home, "chat_id", None):
+            value = str(home.chat_id).strip()
     return value
 
 
@@ -1121,17 +1192,21 @@ def _get_home_target_thread_id(platform_name: str) -> Optional[str]:
     without changing the lobby invariant.
     """
     env_var = _resolve_home_env_var(platform_name)
-    if not env_var:
-        return None
     if platform_name.lower() == "telegram":
-        cron_thread = os.getenv("TELEGRAM_CRON_THREAD_ID", "").strip()
+        cron_thread = _cron_scoped_env("TELEGRAM_CRON_THREAD_ID", "")
         if cron_thread:
             return cron_thread
-    value = os.getenv(f"{env_var}_THREAD_ID", "").strip()
+    value = ""
+    if env_var:
+        value = _cron_scoped_env(f"{env_var}_THREAD_ID", "")
+        if not value:
+            legacy = _LEGACY_HOME_TARGET_ENV_VARS.get(env_var)
+            if legacy:
+                value = _cron_scoped_env(f"{legacy}_THREAD_ID", "")
     if not value:
-        legacy = _LEGACY_HOME_TARGET_ENV_VARS.get(env_var)
-        if legacy:
-            value = os.getenv(f"{legacy}_THREAD_ID", "").strip()
+        home = _get_gateway_home_channel(platform_name)
+        if home is not None and getattr(home, "thread_id", None):
+            value = str(home.thread_id).strip()
     return value or None
 
 
@@ -1520,6 +1595,28 @@ def _is_channel_dm_topic(
     return is_channel
 
 
+def _is_rate_limit_cooldown_error(err: Any) -> bool:
+    """Return True when a live-adapter delivery failure is due to rate-limit cooldown.
+
+    When the live adapter hits an upstream rate limit / active cooldown (e.g.
+    Weixin iLink ``sendmessage rate limited; cooldown active for 30.0s``),
+    falling back immediately to a standalone send 0.8s later against the same
+    account will also fail and hammer the rate-limited API.
+    """
+    text = str(err or "").lower()
+    if not text:
+        return False
+    return (
+        "cooldown active" in text
+        or "rate limited" in text
+        or "rate-limited" in text
+        or "rate_limit" in text
+        or "too many requests" in text
+        or "http 429" in text
+        or "status 429" in text
+    )
+
+
 def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Optional[str]:
     """
     Deliver job output to the configured target(s) (origin chat, specific platform, etc.).
@@ -1792,6 +1889,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 thread_id = new_thread_id
                 opened_thread_id = new_thread_id
 
+        skip_standalone_fallback = False
         if live_adapter_ready:
             # Telegram topic routing (#22773, regression fixed #52060): a
             # ``telegram:<positive_chat_id>:<numeric_thread_id>`` cron target is
@@ -1971,7 +2069,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                     f"live adapter send to {platform_name}:{chat_id} "
                                     f"returned unconfirmed result ({shape}, error={err})"
                                 )
-                                if transport is not None and transport.is_relay:
+                                if _is_rate_limit_cooldown_error(err):
+                                    skip_standalone_fallback = True
+                                    logger.warning(
+                                        "Job '%s': %s (rate-limit cooldown active — skipping immediate standalone retry)",
+                                        job["id"], msg,
+                                    )
+                                elif transport is not None and transport.is_relay:
                                     logger.warning("Job '%s': %s", job["id"], msg)
                                 else:
                                     logger.warning(
@@ -1979,7 +2083,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                         job["id"], msg,
                                     )
                                 target_errors.append(msg)
-                                adapter_ok = False  # fall through to standalone path
+                                adapter_ok = False  # fall through unless skipped above
                             elif (
                                 send_raw_response
                                 and thread_id
@@ -2061,7 +2165,13 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                 err_msg = f"live adapter delivery to {platform_name}:{chat_id} failed: {e}"
                 if not any(err_msg in err for err in target_errors):
                     target_errors.append(err_msg)
-                if transport is not None and transport.is_relay:
+                if _is_rate_limit_cooldown_error(e):
+                    skip_standalone_fallback = True
+                    logger.warning(
+                        "Job '%s': %s (rate-limit cooldown active — skipping immediate standalone retry)",
+                        job["id"], err_msg,
+                    )
+                elif transport is not None and transport.is_relay:
                     logger.warning("Job '%s': %s", job["id"], err_msg)
                 else:
                     logger.warning(
@@ -2070,6 +2180,9 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                     )
 
         if not delivered:
+            if skip_standalone_fallback:
+                delivery_errors.extend(target_errors)
+                continue
             if transport is not None and transport.is_relay:
                 # Relay owns the logical destination and its connector owns the
                 # platform credential. A native retry could duplicate delivery
@@ -3223,8 +3336,20 @@ def run_job(
             load_hermes_dotenv,
             reset_secret_source_cache,
         )
-        reset_secret_source_cache()
-        load_hermes_dotenv(hermes_home=_get_hermes_home())
+        # Never mutate process-global os.environ when a profile secret scope is
+        # already active (e.g. multiplex cron worker threads). The active scope
+        # built by run_one_job() already loaded this profile's .env + external
+        # secrets in isolation without cross-profile bleed.
+        _has_secret_scope = False
+        try:
+            from agent.secret_scope import current_secret_scope
+
+            _has_secret_scope = current_secret_scope() is not None
+        except Exception:
+            _has_secret_scope = False
+        if not _has_secret_scope:
+            reset_secret_source_cache()
+            load_hermes_dotenv(hermes_home=_get_hermes_home())
 
         delivery_target = _resolve_delivery_target(job)
         if delivery_target:
@@ -4020,42 +4145,26 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             reset_secret_scope,
             set_secret_scope,
         )
+        try:
+            from hermes_cli.env_loader import reset_secret_source_cache
+
+            reset_secret_source_cache()
+        except Exception:
+            pass
 
         _scope_token = set_secret_scope(
             build_profile_secret_scope(_get_hermes_home())
         )
-        # Defer the cron agent's async-resource teardown until AFTER delivery.
-        # run_job normally closes the agent (and reaps stale async clients) in
-        # its finally block; doing that before _deliver_result runs means the
-        # live send races a torn-down async client (#58720). Passing a holder
-        # list makes run_job hand the agent back instead, and we tear it down
-        # below once delivery is done. Defense-in-depth alongside the
-        # interpreter-shutdown guard in _deliver_result.
+        # Keep _scope_token active across BOTH run_job() AND _deliver_result()
+        # so multiplexed secondary-profile deliveries resolve their own profile
+        # tokens and home channels rather than leaking default-profile env vars.
         _deferred_agents: list = []
+        delivery_error = None
         try:
             success, output, final_response, error = run_job(
                 job, defer_agent_teardown=_deferred_agents
             )
-        except BaseException:
-            # run_job's finally still hands back the agent when it raises; tear
-            # it down here so a failed run never leaks its async resources
-            # (#10200), then re-raise into the outer handler. BaseException
-            # (not just Exception) so a KeyboardInterrupt/SystemExit mid-run
-            # still triggers teardown before propagating.
-            for _deferred_agent in _deferred_agents:
-                _teardown_cron_agent(_deferred_agent, job["id"])
-            raise
-        finally:
-            reset_secret_scope(_scope_token)
 
-        # Everything from here through delivery runs with the agent still live
-        # (deferred teardown). Wrap it ALL in a try/finally so that if any step
-        # between run_job returning and delivery — save_job_output, the [SILENT]
-        # / empty-response computation, or _deliver_result itself — raises, the
-        # deferred agent is still torn down. Otherwise the outer `except` would
-        # swallow the error and leak the agent's subprocesses/clients (#10200).
-        delivery_error = None
-        try:
             output_file = save_job_output(job["id"], output)
             if verbose:
                 logger.info("Output saved to: %s", output_file)
@@ -4105,10 +4214,11 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                     logger.error("Delivery failed for job %s: %s", job["id"], de)
         finally:
             # Tear down the deferred agent(s) now that save + delivery have run
-            # (or raised). Must happen on every path so cron agents never leak
-            # their subprocesses/clients (#10200).
+            # (or raised), then restore the secret scope. Must happen on every
+            # path so cron agents never leak subprocesses/clients (#10200).
             for _deferred_agent in _deferred_agents:
                 _teardown_cron_agent(_deferred_agent, job["id"])
+            reset_secret_scope(_scope_token)
 
         # Treat empty final_response as a soft failure so last_status
         # is not "ok" — the agent ran but produced nothing useful.
@@ -4225,13 +4335,16 @@ def tick(
     lock_dir, lock_file = _get_lock_paths()
     lock_dir.mkdir(parents=True, exist_ok=True)
 
-    # Cross-platform file locking: fcntl on Unix, msvcrt on Windows
+    # Cross-platform file locking: fcntl on Unix, msvcrt on Windows.
+    # Open in "a+" mode (never "w") so contention never truncates the active
+    # lock holder's lock file on Windows.
     lock_fd = None
     try:
-        lock_fd = open(lock_file, "w", encoding="utf-8")
+        lock_fd = open(lock_file, "a+", encoding="utf-8")
         if fcntl:
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         elif msvcrt:
+            lock_fd.seek(0)
             msvcrt.locking(lock_fd.fileno(), msvcrt.LK_NBLCK, 1)
     except (OSError, IOError):
         logger.debug("Tick skipped — another instance holds the lock")

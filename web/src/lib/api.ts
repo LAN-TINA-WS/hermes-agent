@@ -366,7 +366,7 @@ export const api = {
       // /auth/logout returns 302 → /login. Follow that with a full-page
       // navigation rather than letting fetch() opaquely consume the
       // redirect — the SPA needs to leave the protected area.
-      window.location.assign("/login");
+      window.location.assign(`${BASE}/login`);
       return r;
     }),
   getSessions: (
@@ -2140,13 +2140,16 @@ export interface ModelsAnalyticsModelEntry {
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens: number;
+  cache_write_tokens?: number;
+  prompt_tokens?: number;
+  total_tokens?: number;
   reasoning_tokens: number;
   estimated_cost: number;
   actual_cost: number;
   sessions: number;
   api_calls: number;
   tool_calls: number;
-  last_used_at: number;
+  last_used_at: number | null;
   avg_tokens_per_session: number;
   capabilities: {
     supports_tools?: boolean;
@@ -2165,6 +2168,9 @@ export interface ModelsAnalyticsResponse {
     total_input: number;
     total_output: number;
     total_cache_read: number;
+    total_cache_write?: number;
+    total_prompt?: number;
+    total_tokens?: number;
     total_reasoning: number;
     total_estimated_cost: number;
     total_actual_cost: number;

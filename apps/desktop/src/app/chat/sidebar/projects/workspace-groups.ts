@@ -1,5 +1,6 @@
 import type { HermesGitWorktree } from '@/global'
 import type { ProjectInfo, SessionInfo } from '@/hermes'
+import { translateNow } from '@/i18n'
 import { normalize } from '@/lib/text'
 
 // Session grouping is now computed authoritatively on the backend
@@ -471,7 +472,14 @@ function liveLaneForRepo(repoRoot: string, session: SessionInfo): null | Sidebar
     const [worktreeRoot, worktreesDir, slug] = [wt[0], wt[1], wt[2]]
 
     return /^t_[0-9a-f]+$/.test(slug)
-      ? { id: `${repoRoot}::kanban`, isKanban: true, isMain: false, label: 'kanban', path: worktreesDir, sessions: [] }
+      ? {
+          id: `${repoRoot}::kanban`,
+          isKanban: true,
+          isMain: false,
+          label: translateNow('chatExtras.kanbanGroup'),
+          path: worktreesDir,
+          sessions: []
+        }
       : { id: worktreeRoot, isMain: false, label: slug, path: worktreeRoot, sessions: [] }
   }
 

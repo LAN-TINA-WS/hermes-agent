@@ -1,5 +1,6 @@
 import DOMPurify from 'dompurify'
 
+import { translateNow } from '@/i18n/runtime'
 import { isDesktopFsRemoteMode, readDesktopFileDataUrl, readDesktopFileText } from '@/lib/desktop-fs'
 import { fileUrlToPath, isAbsoluteFilePath, pathToFileUrl } from '@/lib/path-url'
 import type { PreviewTarget } from '@/store/preview'
@@ -136,14 +137,14 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
   const bridge = window.hermesDesktop
 
   if (!bridge?.openPreviewInBrowser) {
-    throw new Error('Desktop preview browser bridge is unavailable')
+    throw new Error(translateNow('rightSidebarExtras.localPreview.browserBridgeUnavailable'))
   }
 
   const dataUrl = target.dataUrl && validatedRemoteHtmlDataUrl(target.dataUrl)
 
   if (!dataUrl) {
     if (target.transient) {
-      throw new Error('Remote HTML preview could not be loaded')
+      throw new Error(translateNow('rightSidebarExtras.localPreview.remoteHtmlLoadFailed'))
     }
 
     await bridge.openPreviewInBrowser(target.url)
@@ -152,7 +153,7 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
   }
 
   if (!bridge.saveImageBuffer) {
-    throw new Error('Desktop preview buffer bridge is unavailable')
+    throw new Error(translateNow('rightSidebarExtras.localPreview.bufferBridgeUnavailable'))
   }
 
   const decoded = atob(dataUrl.slice(dataUrl.indexOf(',') + 1))
@@ -160,7 +161,7 @@ export async function openPreviewTargetInBrowser(target: PreviewTarget): Promise
   const filePath = await bridge.saveImageBuffer(bytes, '.html')
 
   if (!filePath) {
-    throw new Error('Could not stage remote HTML preview')
+    throw new Error(translateNow('rightSidebarExtras.localPreview.stageRemoteHtmlFailed'))
   }
 
   await bridge.openPreviewInBrowser(pathToFileUrl(filePath))

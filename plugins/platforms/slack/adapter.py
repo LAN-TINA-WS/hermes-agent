@@ -5520,7 +5520,7 @@ class SlackAdapter(BasePlatformAdapter):
         # or file downloads.  The final gateway runner auth check happens
         # after MessageEvent construction, so adapter-side media fetches need
         # the same auth chain up front.
-        _runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        _runner = self._resolve_gateway_runner()
         _auth_fn = getattr(_runner, "_is_user_authorized", None)
         if user_id and callable(_auth_fn):
             _source = self.build_source(
@@ -5529,8 +5529,36 @@ class SlackAdapter(BasePlatformAdapter):
                 chat_type="dm" if is_dm else "group",
                 user_id=user_id,
                 user_name="",
+                scope_id=team_id or None,
             )
             if not _auth_fn(_source):
+                if is_one_to_one_dm and self._should_pass_unauthorized_dm_for_pairing(_source):
+                    # Mirror TelegramAdapter: skip thread/user/media API fetches
+                    # for unauthorized senders, but forward a bare DM event so
+                    # GatewayRunner._handle_message can run the pairing handshake.
+                    dm_thread_ts = event.get("thread_ts") or assistant_meta.get("thread_ts")
+                    if not dm_thread_ts and self._dm_top_level_threads_as_sessions():
+                        dm_thread_ts = ts
+                    _pair_source = self.build_source(
+                        chat_id=channel_id,
+                        chat_name="",
+                        chat_type="dm",
+                        user_id=user_id,
+                        user_name="",
+                        thread_id=dm_thread_ts,
+                        scope_id=team_id or None,
+                        message_id=ts,
+                    )
+                    _pair_event = MessageEvent(
+                        text=original_text or "",
+                        message_type=MessageType.TEXT,
+                        source=_pair_source,
+                        raw_message=event,
+                        message_id=ts,
+                        reply_to_message_id=dm_thread_ts if dm_thread_ts and dm_thread_ts != ts else None,
+                    )
+                    await self.handle_message(_pair_event)
+                    return
                 logger.warning(
                     "[Slack] Early reject of unauthorized user %s in channel %s",
                     user_id,
@@ -6637,6 +6665,37 @@ class SlackAdapter(BasePlatformAdapter):
             logger.error("[Slack] send_clarify failed: %s", e, exc_info=True)
             return SendResult(success=False, error=str(e))
 
+    def _should_pass_unauthorized_dm_for_pairing(self, source) -> bool:
+        """Return True when an unauthorized 1:1 Slack DM should reach gateway pairing.
+
+        Mirrors ``TelegramAdapter._should_pass_unauthorized_dm_for_pairing`` so
+        Slack DMs with ``unauthorized_dm_behavior == "pair"`` (the default when
+        no allowlist is configured, or an explicit platform override) are not
+        dropped by the early-reject prefilter before pairing code issuance.
+        """
+        if getattr(source, "chat_type", None) != "dm":
+            return False
+        runner = self._resolve_gateway_runner()
+        behavior_fn = getattr(runner, "_get_unauthorized_dm_behavior", None)
+        if callable(behavior_fn):
+            try:
+                return (
+                    behavior_fn(
+                        Platform.SLACK,
+                        profile=getattr(source, "profile", None)
+                        or getattr(self, "_profile_name", None),
+                    )
+                    == "pair"
+                )
+            except Exception:
+                logger.debug(
+                    "[Slack] Failed to resolve unauthorized DM behavior; "
+                    "falling back to adapter-local override",
+                    exc_info=True,
+                )
+        extra = getattr(getattr(self, "config", None), "extra", None) or {}
+        return str(extra.get("unauthorized_dm_behavior", "")).strip().lower() == "pair"
+
     def _is_interactive_user_authorized(
         self,
         user_id: str,
@@ -6650,7 +6709,7 @@ class SlackAdapter(BasePlatformAdapter):
         if not normalized_user_id:
             return False
 
-        runner = getattr(getattr(self, "_message_handler", None), "__self__", None)
+        runner = self._resolve_gateway_runner()
         auth_fn = getattr(runner, "_is_user_authorized", None)
         if callable(auth_fn):
             try:
@@ -6663,6 +6722,7 @@ class SlackAdapter(BasePlatformAdapter):
                     user_id=normalized_user_id,
                     user_name=str(user_name).strip() if user_name else None,
                     scope_id=str(team_id) if team_id else None,
+                    profile=getattr(self, "_profile_name", None),
                 )
                 return bool(auth_fn(source))
             except Exception:
@@ -6672,20 +6732,43 @@ class SlackAdapter(BasePlatformAdapter):
                     exc_info=True,
                 )
 
-        if os.getenv("SLACK_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}:
-            return True
+        # If a runner authorization callback was registered (e.g. multiplex),
+        # prefer it before falling back to env-only checks.
+        auth_cb_res = self._is_sender_authorized(
+            normalized_user_id,
+            chat_type="dm" if str(channel_id or "").startswith("D") else "group",
+            chat_id=str(channel_id or normalized_user_id),
+        )
+        if auth_cb_res is not None:
+            return bool(auth_cb_res)
 
         def _env(name: str) -> str:
             # Multiplex: profile .env is in secret_scope, not process environ.
+            # When a scope is active, missing keys return "" rather than
+            # leaking the default profile's process-global os.environ.
             try:
-                from agent.secret_scope import get_secret
+                from agent.secret_scope import (
+                    UnscopedSecretError,
+                    current_secret_scope,
+                    get_secret,
+                )
 
-                val = get_secret(name)
-                if val is not None and str(val).strip():
-                    return str(val).strip()
+                scope = current_secret_scope()
+                if scope is not None:
+                    val = scope.get(name)
+                    return str(val).strip() if val is not None else ""
+                try:
+                    val = get_secret(name)
+                    if val is not None and str(val).strip():
+                        return str(val).strip()
+                except UnscopedSecretError:
+                    pass
             except Exception:
                 pass
             return (os.getenv(name) or "").strip()
+
+        if _env("SLACK_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}:
+            return True
 
         allowed_ids = set()
         platform_allowlist = _env("SLACK_ALLOWED_USERS")
@@ -6698,8 +6781,6 @@ class SlackAdapter(BasePlatformAdapter):
         if allowed_ids:
             return "*" in allowed_ids or normalized_user_id in allowed_ids
 
-        if _env("SLACK_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}:
-            return True
         return _env("GATEWAY_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}
 
     async def _handle_slash_confirm_action(self, ack, body, action) -> None:

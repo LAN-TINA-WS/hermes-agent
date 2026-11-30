@@ -31,6 +31,7 @@ import time
 import weakref
 from collections import deque
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from agent.memory_manager import sanitize_context
@@ -782,6 +783,24 @@ def _enforce_macos_synchronous_full(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _apply_wal_synchronous_mode(conn: sqlite3.Connection) -> None:
+    """Apply platform-appropriate WAL synchronous durability mode.
+
+    On macOS, enforce ``PRAGMA synchronous=FULL`` to prevent btree corruption
+    across shutdown checkpoint races (see :func:`_enforce_macos_synchronous_full`).
+    On non-macOS WAL connections (Windows/Linux), explicitly set
+    ``PRAGMA synchronous=NORMAL`` so WAL commits avoid full NTFS/ext4
+    per-commit sync barriers while preserving crash-safe WAL durability.
+    """
+    if sys.platform == "darwin":
+        _enforce_macos_synchronous_full(conn)
+        return
+    try:
+        conn.execute("PRAGMA synchronous=NORMAL")
+    except sqlite3.OperationalError:
+        pass
+
+
 def is_sqlite_wal_reset_vulnerable(
     version_info: Optional[tuple] = None,
 ) -> bool:
@@ -925,7 +944,7 @@ def apply_wal_with_fallback(
         current_mode = conn.execute("PRAGMA journal_mode").fetchone()
         if current_mode and current_mode[0] == "wal":
             _apply_macos_checkpoint_barrier(conn)
-            _enforce_macos_synchronous_full(conn)
+            _apply_wal_synchronous_mode(conn)
             return "wal"
     except sqlite3.OperationalError:
         pass
@@ -955,7 +974,7 @@ def apply_wal_with_fallback(
         mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
         if mode == "wal":
             _apply_macos_checkpoint_barrier(conn)
-            _enforce_macos_synchronous_full(conn)
+            _apply_wal_synchronous_mode(conn)
             return "wal"
         # Silent refusal (macOS NFS / SMB / AgentFS overlay): WAL was not
         # honored, but nothing raised.
@@ -1003,7 +1022,7 @@ def apply_wal_with_fallback(
                 )
                 if mode == "wal":
                     _apply_macos_checkpoint_barrier(conn)
-                    _enforce_macos_synchronous_full(conn)
+                    _apply_wal_synchronous_mode(conn)
                     return "wal"
                 break
         # Don't downgrade if another process already set WAL on disk.
@@ -1043,7 +1062,7 @@ def _apply_delete_for_wal_reset_bug(
         # still hold this WAL DB open — same safety rule as the NFS path.
         _log_wal_reset_bug_once(db_label, kept_wal=True)
         _apply_macos_checkpoint_barrier(conn)
-        _enforce_macos_synchronous_full(conn)
+        _apply_wal_synchronous_mode(conn)
         return "wal"
 
     actual = ""
@@ -1155,39 +1174,50 @@ def _log_wal_fallback_once(db_label: str, exc: Exception) -> None:
 # ---------------------------------------------------------------------------
 # Config-driven database pragmas
 # ---------------------------------------------------------------------------
+_DEFAULT_DATABASE_PRAGMAS: Dict[str, int] = {
+    "cache_size": -65536,     # 64 MB page cache
+    "mmap_size": 268435456,   # 256 MB memory-mapped I/O
+    "temp_store": 2,          # MEMORY
+}
+
+
 def apply_database_pragmas(
     conn: sqlite3.Connection,
     *,
     db_label: str = "state.db",
 ) -> None:
-    """Apply optional performance and WAL-sizing PRAGMAs from ``config.yaml``.
+    """Apply performance and WAL-sizing PRAGMAs with config.yaml overrides.
 
     Reads the ``database:`` section and applies configurable PRAGMAs when set
-    to integer values.  The journal mode itself is NOT handled here —
-    ``database.journal_mode`` is owned by :func:`resolve_journal_mode` inside
-    :func:`apply_wal_with_fallback`, which layers the operator setting under
-    all the safety guards (never live-downgrading an on-disk WAL DB,
-    filesystem fallback, WAL-reset-bug gating).
+    to integer values. When unset in config, sensible performance defaults are
+    applied (``cache_size=-65536``, ``mmap_size=268435456``, ``temp_store=2``).
+    The journal mode itself is NOT handled here — ``database.journal_mode`` is
+    owned by :func:`resolve_journal_mode` inside :func:`apply_wal_with_fallback`,
+    which layers the operator setting under all the safety guards (never
+    live-downgrading an on-disk WAL DB, filesystem fallback, WAL-reset-bug gating).
 
     Supported keys under ``database:`` in config.yaml:
 
     * ``cache_size`` — negative value = KiB, positive = pages
-      (e.g. ``-262144`` = 256 MB page cache)
-    * ``mmap_size`` — max bytes for memory-mapped I/O (0 = disabled)
-    * ``temp_store`` — 0=DEFAULT(file), 1=FILE, 2=MEMORY, 3=ALWAYS
+      (default ``-65536`` = 64 MB; e.g. ``-262144`` = 256 MB page cache)
+    * ``mmap_size`` — max bytes for memory-mapped I/O (default ``268435456`` = 256 MB; 0 = disabled)
+    * ``temp_store`` — 0=DEFAULT(file), 1=FILE, 2=MEMORY (default), 3=ALWAYS
     * ``wal_autocheckpoint`` — WAL auto-checkpoint threshold in pages
     * ``journal_size_limit`` — max journal/WAL size in bytes
 
     Best-effort: config load or pragma failures are ignored so DB init
     never breaks on a malformed ``database:`` section.
     """
+    cfg = None
+    cfg_get = None
     try:
         # Local import avoids a circular import with hermes_cli.config.
-        from hermes_cli.config import cfg_get, load_config_readonly
+        from hermes_cli.config import cfg_get as _cfg_get, load_config_readonly
 
         cfg = load_config_readonly()
+        cfg_get = _cfg_get
     except Exception:
-        return
+        cfg = None
 
     # Performance PRAGMAs (applied to ALL connection types: writer, read_only,
     # and WAL per-thread readers).
@@ -1198,19 +1228,26 @@ def apply_database_pragmas(
         "wal_autocheckpoint",
         "journal_size_limit",
     ):
-        raw_value = cfg_get(cfg, "database", pragma_name, default=None)
+        raw_value = (
+            cfg_get(cfg, "database", pragma_name, default=None)
+            if cfg_get is not None
+            else None
+        )
         if raw_value is None:
-            continue
-        try:
-            value = int(str(raw_value).strip())
-        except (TypeError, ValueError):
-            logger.warning(
-                "%s: ignoring non-integer database.%s=%r",
-                db_label,
-                pragma_name,
-                raw_value,
-            )
-            continue
+            value = _DEFAULT_DATABASE_PRAGMAS.get(pragma_name)
+            if value is None:
+                continue
+        else:
+            try:
+                value = int(str(raw_value).strip())
+            except (TypeError, ValueError):
+                logger.warning(
+                    "%s: ignoring non-integer database.%s=%r",
+                    db_label,
+                    pragma_name,
+                    raw_value,
+                )
+                continue
         try:
             conn.execute(f"PRAGMA {pragma_name}={value}")
         except sqlite3.OperationalError:
@@ -2233,14 +2270,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # One-shot guard for the usermerge-floor config write on the
         # incremental FTS merge cadence (see _merge_fts_incrementally).
         self._fts_usermerge_floor_applied = False
-        self._fts_enabled = False
-        self._trigram_available = False
+        self._fts_probe_pending = False
+        self._fts_enabled_val: Optional[bool] = False
+        self._trigram_available_val: Optional[bool] = False
         # CJK-bigram index (cjk_unicode61 loadable tokenizer). _fts_cjk_loaded:
         # extension present on the writer connection; _fts_cjk_available: the
         # messages_fts_cjk table is queryable AND not marked stale. Set during
-        # _init_schema / _probe_fts_cjk.
+        # _init_schema / lazy read-only probe.
         self._fts_cjk_loaded = False
-        self._fts_cjk_available = False
+        self._fts_cjk_available_val: Optional[bool] = False
         self._fts_unavailable_warned = False
         self._conn = None
         # Async token accounting (see queue_token_counts). The condition
@@ -2285,18 +2323,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # that follows would then repair WITHOUT its forensic backup.
                 try:
                     apply_database_pragmas(self._conn, db_label="state.db")
-                    cursor = self._conn.cursor()
-                    self._fts_enabled = (
-                        self._fts_table_probe(cursor, "messages_fts") is True
-                    )
-                    if self._fts_enabled:
-                        self._trigram_available = (
-                            self._fts_table_probe(
-                                cursor,
-                                "messages_fts_trigram",
-                            )
-                            is True
-                        )
+                    # Parse sqlite_master cheaply without touching virtual
+                    # tables so a malformed schema still fails fast and closes
+                    # the tracked connection, while avoiding 2-3 FTS virtual-
+                    # table probes on every read-only open. FTS capability
+                    # flags are lazily probed on first search/attribute access.
+                    self._conn.execute("SELECT 1 FROM sqlite_master LIMIT 0")
+                    self._fts_enabled_val = None
+                    self._trigram_available_val = None
+                    self._fts_cjk_available_val = None
+                    self._fts_probe_pending = True
                 except BaseException:
                     conn, self._conn = self._conn, None
                     try:
@@ -2365,6 +2401,18 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._fts_cjk_loaded = load_fts5_cjk_extension(self._conn)
                 self._init_schema()
+                # Collect bounded planner stats once if sqlite_stat1 is absent
+                # so the optimizer has index cardinality metadata on existing DBs.
+                try:
+                    has_stat1 = self._conn.execute(
+                        "SELECT 1 FROM sqlite_master "
+                        "WHERE type='table' AND name='sqlite_stat1'"
+                    ).fetchone()
+                    if has_stat1 is None:
+                        self._conn.execute("PRAGMA analysis_limit=1000")
+                        self._conn.execute("PRAGMA optimize")
+                except sqlite3.Error as exc:
+                    logger.debug("Initial PRAGMA optimize skipped: %s", exc)
 
             def _connect_and_init_with_lock_patience():
                 # Lock contention during open: _init_schema's DDL/reconcile
@@ -2463,6 +2511,95 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if isinstance(exc, Exception):
                 _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
+
+    # ── Lazy FTS capability probing (read-only connections) ──
+
+    def _ensure_fts_probed(self) -> None:
+        """Lazily probe FTS5 / trigram / CJK availability on read-only opens."""
+        if not self._fts_probe_pending:
+            return
+        with self._lock:
+            if not self._fts_probe_pending:
+                return
+            self._fts_probe_pending = False
+            if self._conn is None:
+                if self._fts_enabled_val is None:
+                    self._fts_enabled_val = False
+                if self._trigram_available_val is None:
+                    self._trigram_available_val = False
+                if self._fts_cjk_available_val is None:
+                    self._fts_cjk_available_val = False
+                return
+            cursor = self._conn.cursor()
+            fts_ok = (
+                self._fts_enabled_val
+                if self._fts_enabled_val is not None
+                else (self._fts_table_probe(cursor, "messages_fts") is True)
+            )
+            self._fts_enabled_val = bool(fts_ok)
+            if fts_ok:
+                if self._trigram_available_val is None:
+                    self._trigram_available_val = (
+                        self._fts_table_probe(cursor, "messages_fts_trigram") is True
+                    )
+                if self._fts_cjk_available_val is None:
+                    cjk_ok = False
+                    if self._fts_cjk_loaded or load_fts5_cjk_extension(self._conn):
+                        self._fts_cjk_loaded = True
+                        try:
+                            stale = cursor.execute(
+                                "SELECT 1 FROM state_meta WHERE key = ?",
+                                (FTS_CJK_STALE_KEY,),
+                            ).fetchone()
+                            backfill = cursor.execute(
+                                "SELECT 1 FROM state_meta "
+                                "WHERE key = 'fts_cjk_rebuild_high_water' LIMIT 1"
+                            ).fetchone()
+                            if not stale and not backfill:
+                                cjk_ok = (
+                                    self._fts_table_probe(
+                                        cursor, "messages_fts_cjk"
+                                    )
+                                    is True
+                                )
+                        except sqlite3.OperationalError:
+                            cjk_ok = False
+                    self._fts_cjk_available_val = cjk_ok
+            else:
+                if self._trigram_available_val is None:
+                    self._trigram_available_val = False
+                if self._fts_cjk_available_val is None:
+                    self._fts_cjk_available_val = False
+
+    @property
+    def _fts_enabled(self) -> bool:
+        if self._fts_enabled_val is None:
+            self._ensure_fts_probed()
+        return bool(self._fts_enabled_val)
+
+    @_fts_enabled.setter
+    def _fts_enabled(self, value: bool) -> None:
+        self._fts_enabled_val = bool(value)
+
+    @property
+    def _trigram_available(self) -> bool:
+        if self._trigram_available_val is None:
+            self._ensure_fts_probed()
+        return bool(self._trigram_available_val)
+
+    @_trigram_available.setter
+    def _trigram_available(self, value: bool) -> None:
+        self._trigram_available_val = bool(value)
+
+    @property
+    def _fts_cjk_available(self) -> bool:
+        if self._fts_cjk_available_val is None:
+            self._ensure_fts_probed()
+        return bool(self._fts_cjk_available_val)
+
+    @_fts_cjk_available.setter
+    def _fts_cjk_available(self, value: bool) -> None:
+        self._fts_cjk_available_val = bool(value)
 
     # ── Read-path split ──
 
@@ -3485,8 +3622,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     def load_gateway_routing_entries(self, *, scope: str = "") -> Dict[str, str]:
         """Load routing entries for *scope* as {session_key: entry_json}."""
-        with self._lock:
-            rows = self._conn.execute(
+        with self._read_ctx() as conn:
+            rows = conn.execute(
                 "SELECT session_key, entry_json FROM gateway_routing WHERE scope = ?",
                 (scope,),
             ).fetchall()
@@ -3544,8 +3681,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if active_only:
             query += " AND ended_at IS NULL"
         query += " ORDER BY last_active DESC"
-        with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+        with self._read_ctx() as conn:
+            rows = conn.execute(query, params).fetchall()
         return [self._session_row_dict(r) for r in rows]
 
     def find_session_by_origin(
@@ -3578,8 +3715,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             query += " AND COALESCE(thread_id, '') = ?"
             params.append(str(thread_id))
         query += " ORDER BY started_at DESC"
-        with self._lock:
-            rows = [dict(r) for r in self._conn.execute(query, params).fetchall()]
+        with self._read_ctx() as conn:
+            rows = [dict(r) for r in conn.execute(query, params).fetchall()]
         if not rows:
             return None
         if user_id:
@@ -3621,8 +3758,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         if not session_key:
             return None
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 """
                 SELECT s.*,
                        COALESCE(sp.prompt, s.system_prompt)
@@ -3648,7 +3785,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # tuple so we never cross chats/threads/users.
             if chat_id is None or chat_type is None:
                 return None
-            row = self._conn.execute(
+            row = conn.execute(
                 """
                 SELECT s.*,
                        COALESCE(sp.prompt, s.system_prompt)
@@ -3684,8 +3821,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         if not parent_session_id:
             return None
-        with self._lock:
-            parent = self._conn.execute(
+        with self._read_ctx() as conn:
+            parent = conn.execute(
                 "SELECT ended_at, end_reason FROM sessions WHERE id = ?",
                 (parent_session_id,),
             ).fetchone()
@@ -3695,7 +3832,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 or parent["end_reason"] != "compression"
             ):
                 return None
-            rows = self._conn.execute(
+            rows = conn.execute(
                 """
                 SELECT s.*,
                        COALESCE(sp.prompt, s.system_prompt)
@@ -3995,8 +4132,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not session_id:
             return None
         now = time.time()
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT compression_failure_cooldown_until, compression_failure_error "
                 "FROM sessions WHERE id = ?",
                 (session_id,),
@@ -4037,8 +4174,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         if not session_id:
             return {"session_exists": False, "cooldown_until": None, "error": None}
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT compression_failure_cooldown_until, compression_failure_error "
                 "FROM sessions WHERE id = ?",
                 (session_id,),
@@ -4134,8 +4271,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """Return the persisted deterministic-fallback streak."""
         if not session_id:
             return 0
-        with self._lock:
-            conn = self._conn
+        with self._read_ctx() as conn:
             if conn is None:
                 return 0
             row = conn.execute(
@@ -4179,8 +4315,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         """
         if not session_id:
             return 0
-        with self._lock:
-            conn = self._conn
+        with self._read_ctx() as conn:
             if conn is None:
                 return 0
             row = conn.execute(
@@ -5241,12 +5376,59 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if active_seq is not None and self._is_token_delta_purged(session_id, active_seq):
                 return
             row = conn.execute(
-                "SELECT model, billing_provider, api_call_count FROM sessions WHERE id = ?",
+                "SELECT model, billing_provider, api_call_count, "
+                "estimated_cost_usd, actual_cost_usd, cost_status "
+                "FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
             existing_model = row["model"] if row is not None else None
             existing_provider = row["billing_provider"] if row is not None else None
             existing_api_calls = int((row["api_call_count"] if row is not None else 0) or 0)
+
+            effective_cost_status = cost_status
+            if not absolute and row is not None:
+                existing_est = float(row["estimated_cost_usd"] or 0.0)
+                existing_actual = row["actual_cost_usd"]
+                existing_status = row["cost_status"]
+                prior_has_non_actual = (
+                    existing_status == "mixed"
+                    or (
+                        existing_actual is None
+                        and (
+                            existing_est > 0
+                            or existing_status in ("estimated", "included", "unknown")
+                            or (existing_api_calls > 0 and existing_status != "actual")
+                        )
+                    )
+                )
+                prior_has_actual = (
+                    existing_actual is not None
+                    or existing_status in ("actual", "mixed")
+                )
+                incoming_is_actual = actual_cost_usd is not None or cost_status == "actual"
+                incoming_is_non_actual = (
+                    actual_cost_usd is None
+                    and (
+                        (estimated_cost_usd is not None and estimated_cost_usd > 0)
+                        or (cost_status is not None and cost_status != "actual")
+                        or (
+                            cost_status is None
+                            and bool(
+                                input_tokens
+                                or output_tokens
+                                or cache_read_tokens
+                                or cache_write_tokens
+                                or api_call_count
+                            )
+                        )
+                    )
+                )
+                if existing_status == "mixed":
+                    effective_cost_status = "mixed"
+                elif prior_has_non_actual and incoming_is_actual:
+                    effective_cost_status = "mixed"
+                elif prior_has_actual and incoming_is_non_actual:
+                    effective_cost_status = "mixed"
 
             # Session creation records the requested primary route before any API
             # call. If it fails and fallback succeeds, the first accounted usage
@@ -5267,7 +5449,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                        WHERE id = ?""",
                     (model, billing_provider, billing_base_url, billing_mode, session_id),
                 )
-            conn.execute(sql, params)
+            effective_params = (
+                params[:8] + (effective_cost_status,) + params[9:]
+            )
+            conn.execute(sql, effective_params)
             if record_model_usage:
                 self._record_model_usage(
                     conn,
@@ -5366,7 +5551,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
                    estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd,
                    actual_cost_usd = actual_cost_usd + excluded.actual_cost_usd,
-                   cost_status = COALESCE(excluded.cost_status, cost_status),
+                   cost_status = CASE
+                       WHEN cost_status = 'mixed' THEN 'mixed'
+                       WHEN cost_status IS NOT NULL
+                            AND excluded.cost_status IS NOT NULL
+                            AND cost_status != excluded.cost_status
+                            AND (cost_status = 'actual' OR excluded.cost_status = 'actual')
+                       THEN 'mixed'
+                       ELSE COALESCE(excluded.cost_status, cost_status)
+                   END,
                    cost_source = COALESCE(excluded.cost_source, cost_source),
                    last_seen = excluded.last_seen""",
             (
@@ -5390,6 +5583,66 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 now,
             ),
         )
+        day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+        d_api_calls = int(api_call_count or 0)
+        d_input = int(input_tokens or 0)
+        d_output = int(output_tokens or 0)
+        d_cache_read = int(cache_read_tokens or 0)
+        d_cache_write = int(cache_write_tokens or 0)
+        d_reasoning = int(reasoning_tokens or 0)
+        d_est_cost = float(estimated_cost_usd or 0.0)
+        d_act_cost = float(actual_cost_usd or 0.0)
+        try:
+            conn.execute(
+                """INSERT INTO session_daily_usage (
+                       day, session_id, model, billing_provider, billing_base_url,
+                       billing_mode, task, api_call_count, input_tokens, output_tokens,
+                       cache_read_tokens, cache_write_tokens, reasoning_tokens,
+                       estimated_cost_usd, actual_cost_usd
+                   ) VALUES (
+                       ?, ?, ?, ?, ?, ?, ?,
+                       MAX(0, ?), MAX(0, ?), MAX(0, ?), MAX(0, ?),
+                       MAX(0, ?), MAX(0, ?), MAX(0.0, ?), MAX(0.0, ?)
+                   )
+                   ON CONFLICT(day, session_id, model, billing_provider, billing_base_url, billing_mode, task)
+                   DO UPDATE SET
+                       api_call_count = MAX(0, api_call_count + ?),
+                       input_tokens = MAX(0, input_tokens + ?),
+                       output_tokens = MAX(0, output_tokens + ?),
+                       cache_read_tokens = MAX(0, cache_read_tokens + ?),
+                       cache_write_tokens = MAX(0, cache_write_tokens + ?),
+                       reasoning_tokens = MAX(0, reasoning_tokens + ?),
+                       estimated_cost_usd = MAX(0.0, estimated_cost_usd + ?),
+                       actual_cost_usd = MAX(0.0, actual_cost_usd + ?)""",
+                (
+                    day,
+                    session_id,
+                    eff_model,
+                    eff_provider,
+                    eff_base_url,
+                    eff_billing_mode,
+                    task or "",
+                    d_api_calls,
+                    d_input,
+                    d_output,
+                    d_cache_read,
+                    d_cache_write,
+                    d_reasoning,
+                    d_est_cost,
+                    d_act_cost,
+                    d_api_calls,
+                    d_input,
+                    d_output,
+                    d_cache_read,
+                    d_cache_write,
+                    d_reasoning,
+                    d_est_cost,
+                    d_act_cost,
+                ),
+            )
+        except sqlite3.OperationalError as exc:
+            if "no such table" not in str(exc).lower():
+                raise
 
     def ensure_session(
         self,
@@ -5564,8 +5817,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             return exact["id"]
 
         escaped = _escape_like(session_id_or_prefix)
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 "SELECT id FROM sessions WHERE id LIKE ? ESCAPE '\\' ORDER BY started_at DESC LIMIT 2",
                 (f"{escaped}%",),
             )
@@ -5742,8 +5995,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     def get_session_title(self, session_id: str) -> Optional[str]:
         """Get the title for a session, or None."""
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 "SELECT title FROM sessions WHERE id = ?", (session_id,)
             )
             row = cursor.fetchone()
@@ -6002,8 +6255,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # Find all existing numbered variants
         # Escape SQL LIKE wildcards (%, _) in the base to prevent false matches
         escaped = _escape_like(base)
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 "SELECT title FROM sessions WHERE title = ? OR title LIKE ? ESCAPE '\\'",
                 (base, f"{escaped} #%"),
             )
@@ -6046,9 +6299,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         seen = {current} if current else set()
         # Bound the walk defensively — compression chains this deep are
         # pathological and shouldn't happen in practice. 100 = plenty.
-        for _ in range(100):
-            with self._lock:
-                cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            for _ in range(100):
+                cursor = conn.execute(
                     f"""
                     SELECT child.id
                     FROM sessions parent
@@ -6072,13 +6325,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     (current,),
                 )
                 row = cursor.fetchone()
-            if row is None:
-                return current
-            child_id = row["id"]
-            if not child_id or child_id in seen:
-                return current
-            seen.add(child_id)
-            current = child_id
+                if row is None:
+                    return current
+                child_id = row["id"]
+                if not child_id or child_id in seen:
+                    return current
+                seen.add(child_id)
+                current = child_id
         return current
 
     # Columns excluded from compact_rows projections: only the payload-heavy
@@ -6316,6 +6569,17 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                         MAX({_sql_session_last_active_by_id("cur_id")}) AS effective_last_active
                     FROM chain
                     GROUP BY root_id
+                ),
+                top_page AS (
+                    SELECT
+                        s.id AS _page_id,
+                        s.started_at AS _page_started_at,
+                        COALESCE(cm.effective_last_active, s.started_at) AS _effective_last_active
+                    FROM sessions s
+                    LEFT JOIN chain_max cm ON cm.root_id = s.id
+                    {outer_where}
+                    ORDER BY _effective_last_active DESC, s.started_at DESC, s.id DESC
+                    LIMIT ? OFFSET ?
                 )
                 SELECT {_sel}{prompt_select},
                     COALESCE(
@@ -6326,20 +6590,25 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                         ''
                     ) AS _preview_raw,
                     {_sql_session_last_active("s")} AS last_active,
-                    COALESCE(cm.effective_last_active, s.started_at) AS _effective_last_active
-                FROM sessions s
-                LEFT JOIN chain_max cm ON cm.root_id = s.id
+                    tp._effective_last_active AS _effective_last_active
+                FROM top_page tp
+                JOIN sessions s ON s.id = tp._page_id
                 {prompt_join}
-                {outer_where}
-                ORDER BY _effective_last_active DESC, s.started_at DESC, s.id DESC
-                LIMIT ? OFFSET ?
+                ORDER BY tp._effective_last_active DESC, tp._page_started_at DESC, tp._page_id DESC
             """
-            # WHERE params apply twice (CTE seed + outer select); the id filter
-            # only applies to the outer select.
+            # WHERE params apply twice (CTE seed + top_page); the id filter
+            # only applies to top_page.
             params = params + params + id_params + [limit, offset]
         else:
             _sel = self._compact_session_cols() if compact_rows else "s.*"
             query = f"""
+                WITH top_page AS (
+                    SELECT s.id AS _page_id, s.started_at AS _page_started_at, s.rowid AS _page_rowid
+                    FROM sessions s
+                    {where_sql}
+                    ORDER BY s.started_at DESC, s.rowid DESC
+                    LIMIT ? OFFSET ?
+                )
                 SELECT {_sel}{prompt_select},
                     COALESCE(
                         (SELECT {_PREVIEW_RAW_SELECT}
@@ -6349,11 +6618,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                         ''
                     ) AS _preview_raw,
                     {_sql_session_last_active("s")} AS last_active
-                FROM sessions s
+                FROM top_page tp
+                JOIN sessions s ON s.id = tp._page_id
                 {prompt_join}
-                {where_sql}
-                ORDER BY s.started_at DESC
-                LIMIT ? OFFSET ?
+                ORDER BY tp._page_started_at DESC, tp._page_rowid DESC
             """
             params.extend([limit, offset])
         with self._read_ctx() as conn:
@@ -6449,6 +6717,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     "id", "ended_at", "end_reason", "message_count",
                     "tool_call_count", "title", "last_active", "preview",
                     "model", "system_prompt", "cwd", "git_branch", "git_repo_root",
+                    "input_tokens", "output_tokens", "cache_read_tokens",
+                    "cache_write_tokens", "reasoning_tokens", "api_call_count",
                 ):
                     if key in tip_row:
                         merged[key] = tip_row[key]
@@ -6890,6 +7160,40 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         return bool(self._execute_write(_do))
 
+    def update_tool_message_content(
+        self,
+        session_id: str,
+        tool_call_id: str,
+        content: Any,
+    ) -> bool:
+        """Update the persisted content of the latest matching tool result row.
+
+        Called best-effort when post-flush mutations (``enforce_turn_budget``
+        truncation or ``/steer`` injection) rewrite an already-persisted
+        ``role='tool'`` message's content in memory.
+        """
+        if not session_id or not tool_call_id:
+            return False
+        encoded = self._encode_content(content)
+        if isinstance(encoded, str):
+            encoded = _scrub_surrogates(encoded)
+
+        def _do(conn):
+            row = conn.execute(
+                "SELECT id FROM messages WHERE session_id = ? AND role = 'tool' "
+                "AND tool_call_id = ? AND active = 1 ORDER BY id DESC LIMIT 1",
+                (session_id, tool_call_id),
+            ).fetchone()
+            if row is None:
+                return False
+            conn.execute(
+                "UPDATE messages SET content = ? WHERE id = ?",
+                (encoded, row[0]),
+            )
+            return True
+
+        return bool(self._execute_write(_do))
+
     def dismiss_turn_error(
         self,
         session_id: str,
@@ -7024,8 +7328,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not session_id or message_row_id is None:
             return []
 
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT display_metadata FROM messages WHERE id = ? AND session_id = ?",
                 (message_row_id, session_id),
             ).fetchone()
@@ -7122,8 +7426,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             "AND content IS NOT NULL AND TRIM(content) != '' " if require_text else ""
         )
 
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT id FROM messages WHERE session_id = ? AND role = ? "
                 f"AND active = 1 {text_filter}ORDER BY id DESC LIMIT 1 OFFSET ?",
                 (session_id, role, int(offset)),
@@ -7149,8 +7453,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if not session_id:
             return None
 
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT role FROM messages WHERE id = ? AND session_id = ? AND active = 1",
                 (int(row_id), session_id),
             ).fetchone()
@@ -7274,6 +7578,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         messages: List[Dict[str, Any]],
         active_only: bool = False,
         compression_lock_holder: Optional[str] = None,
+        row_ids_out: Optional[List[int]] = None,
     ) -> None:
         """Atomically replace the stored messages for a session.
 
@@ -7311,7 +7616,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 (session_id,),
             )
             total_messages, total_tool_calls = self._insert_message_rows(
-                conn, session_id, messages
+                conn, session_id, messages, row_ids_out=row_ids_out
             )
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
@@ -7327,8 +7632,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         whether a full-history :meth:`replace_messages` would destroy durable
         compaction-archived turns. Cheap existence probe — does not load rows.
         """
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 "SELECT 1 FROM messages WHERE session_id = ? AND active = 0 LIMIT 1",
                 (session_id,),
             )
@@ -7704,7 +8009,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         if tip and tip != session_id:
             session_id = tip
 
-        with self._lock:
+        with self._read_ctx() as conn:
             current = session_id
             seen = {current}
             best = None  # tracks the last (deepest) node with messages
@@ -7712,7 +8017,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             for _ in range(32):
                 # Check if the current node has messages.
                 try:
-                    row = self._conn.execute(
+                    row = conn.execute(
                         "SELECT 1 FROM messages WHERE session_id = ? LIMIT 1",
                         (current,),
                     ).fetchone()
@@ -7728,7 +8033,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # the resume target to an unrelated session (e.g. a subagent
                 # run). This mirrors the child-exclusion in ``get_compression_tip``.
                 try:
-                    child_row = self._conn.execute(
+                    child_row = conn.execute(
                         "SELECT id FROM sessions "
                         "WHERE parent_session_id = ? "
                         "  AND json_extract(COALESCE(model_config, '{}'), '$._branched_from') IS NULL "
@@ -8332,8 +8637,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             params.extend(ws_params)
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
         params.extend([limit, offset])
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 f"{select_with_last_active}"
                 f"{where_sql} "
                 "ORDER BY last_active DESC, s.started_at DESC, s.id DESC LIMIT ? OFFSET ?",
@@ -8402,8 +8707,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        with self._lock:
-            cursor = self._conn.execute(f"SELECT COUNT(*) FROM sessions s{where_sql}", params)
+        with self._read_ctx() as conn:
+            cursor = conn.execute(f"SELECT COUNT(*) FROM sessions s{where_sql}", params)
             return cursor.fetchone()[0]
 
     def session_count_ge(self, n: int = 1) -> bool:
@@ -8417,8 +8722,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         Use this instead of ``session_count() >= n`` when the exact count
         is irrelevant.
         """
-        with self._lock:
-            cursor = self._conn.execute("SELECT 1 FROM sessions LIMIT ?", (n,))
+        with self._read_ctx() as conn:
+            cursor = conn.execute("SELECT 1 FROM sessions LIMIT ?", (n,))
             rows = cursor.fetchall()
         return len(rows) >= n
 
@@ -8455,10 +8760,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
         where_sql = f" WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
 
-        with self._lock:
-            if self._conn is None:
+        with self._read_ctx() as conn:
+            if conn is None:
                 raise RuntimeError("SessionDB connection is closed")
-            rows = self._conn.execute(
+            rows = conn.execute(
                 "SELECT COALESCE(NULLIF(s.source, ''), 'cli') AS source, COUNT(*) AS count "
                 f"FROM sessions s{where_sql} "
                 "GROUP BY COALESCE(NULLIF(s.source, ''), 'cli') "
@@ -8469,13 +8774,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     def message_count(self, session_id: str = None) -> int:
         """Count messages, optionally for a specific session."""
-        with self._lock:
+        with self._read_ctx() as conn:
             if session_id:
-                cursor = self._conn.execute(
+                cursor = conn.execute(
                     "SELECT COUNT(*) FROM messages WHERE session_id = ?", (session_id,)
                 )
             else:
-                cursor = self._conn.execute("SELECT COUNT(*) FROM messages")
+                cursor = conn.execute("SELECT COUNT(*) FROM messages")
             return cursor.fetchone()[0]
 
     def has_platform_message_id(
@@ -8488,8 +8793,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         to skip re-persisting a user message that was already saved on a
         prior retry of the same inbound platform message.
         """
-        with self._lock:
-            cursor = self._conn.execute(
+        with self._read_ctx() as conn:
+            cursor = conn.execute(
                 "SELECT 1 FROM messages "
                 "WHERE session_id = ? AND platform_message_id = ? LIMIT 1",
                 (session_id, platform_message_id),
@@ -8541,8 +8846,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         seen = {root["id"]}
         current = root
         while current.get("end_reason") == "compression":
-            with self._lock:
-                rows = self._conn.execute(
+            with self._read_ctx() as conn:
+                rows = conn.execute(
                     """
                     SELECT * FROM sessions
                     WHERE parent_session_id = ?
@@ -8614,13 +8919,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         included because deletion preserves them by orphaning their parent
         reference.
         """
-        with self._lock:
-            exists = self._conn.execute(
+        with self._read_ctx() as conn:
+            exists = conn.execute(
                 "SELECT 1 FROM sessions WHERE id = ? LIMIT 1", (session_id,)
             ).fetchone()
             if not exists:
                 return []
-            delegate_ids = _collect_delegate_child_ids(self._conn, [session_id])
+            delegate_ids = _collect_delegate_child_ids(conn, [session_id])
         return [session_id, *sorted(delegate_ids)]
 
     def delete_session(
@@ -9049,15 +9354,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "(COALESCE(s.input_tokens, 0) + COALESCE(s.output_tokens, 0)) <= ?"
             )
             params.append(max_tokens)
+        effective_cost_sql = """(
+            CASE
+                WHEN s.cost_status = 'mixed' THEN
+                    COALESCE(
+                        (SELECT SUM(
+                            CASE
+                                WHEN u.cost_status = 'actual' THEN u.actual_cost_usd
+                                WHEN u.cost_status = 'mixed' THEN MAX(COALESCE(u.estimated_cost_usd, 0), COALESCE(u.actual_cost_usd, 0))
+                                ELSE COALESCE(u.estimated_cost_usd, 0)
+                            END
+                        ) FROM session_model_usage u WHERE u.session_id = s.id AND u.task = ''),
+                        MAX(COALESCE(s.actual_cost_usd, 0), COALESCE(s.estimated_cost_usd, 0))
+                    )
+                ELSE COALESCE(s.actual_cost_usd, s.estimated_cost_usd, 0)
+            END
+        )"""
         if min_cost is not None:
-            clauses.append(
-                "COALESCE(s.actual_cost_usd, s.estimated_cost_usd, 0) >= ?"
-            )
+            clauses.append(f"{effective_cost_sql} >= ?")
             params.append(min_cost)
         if max_cost is not None:
-            clauses.append(
-                "COALESCE(s.actual_cost_usd, s.estimated_cost_usd, 0) <= ?"
-            )
+            clauses.append(f"{effective_cost_sql} <= ?")
             params.append(max_cost)
         if min_tool_calls is not None:
             clauses.append("COALESCE(s.tool_call_count, 0) >= ?")
@@ -9447,14 +9764,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     def get_meta(self, key: str) -> Optional[str]:
         """Read a value from the state_meta key/value store."""
-        # Kept on self._lock (not _read_ctx) because callers like
-        # fts_rebuild_step read progress before entering a write
-        # transaction, and the read-only WAL connection sees only
-        # committed data — a pending write transaction's uncommitted
-        # meta writes would be invisible.  This is a cheap point lookup,
-        # not the convoy bottleneck the read-path split targets.
-        with self._lock:
-            row = self._conn.execute(
+        with self._read_ctx() as conn:
+            row = conn.execute(
                 "SELECT value FROM state_meta WHERE key = ?", (key,)
             ).fetchone()
         if row is None:
@@ -9736,9 +10047,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
 
     def is_telegram_topic_mode_enabled(self, *, chat_id: str, user_id: str) -> bool:
         """Return whether Telegram DM topic mode is enabled for this chat/user."""
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT enabled FROM telegram_dm_topic_mode
                     WHERE chat_id = ? AND user_id = ?
@@ -9759,9 +10070,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         thread_id: str,
     ) -> Optional[Dict[str, Any]]:
         """Return the session binding for a Telegram DM topic, if present."""
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT * FROM telegram_dm_topic_bindings
                     WHERE chat_id = ? AND thread_id = ?
@@ -9782,9 +10093,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         Read-only; returns [] if the bindings table doesn't exist yet
         (does not trigger the topic-mode migration).
         """
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     "SELECT * FROM telegram_dm_topic_bindings "
                     "WHERE chat_id = ? ORDER BY updated_at DESC",
                     (str(chat_id),),
@@ -9804,9 +10115,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         efficient reverse lookup. Returns None when the session has no binding or
         the table does not exist yet.
         """
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT * FROM telegram_dm_topic_bindings
                     WHERE session_id = ?
@@ -9966,9 +10277,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         ``/topic`` in this profile), the session is by definition unbound
         and we return False.
         """
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                row = self._conn.execute(
+                row = conn.execute(
                     """
                     SELECT 1 FROM telegram_dm_topic_bindings
                     WHERE session_id = ?
@@ -9994,9 +10305,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         just returns this user's Telegram sessions — there can't be any
         bindings yet.
         """
-        with self._lock:
+        with self._read_ctx() as conn:
             try:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""
                     SELECT s.*,
                         COALESCE(sp.prompt, s.system_prompt)
@@ -10026,7 +10337,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             except sqlite3.OperationalError:
                 # telegram_dm_topic_bindings doesn't exist yet — no bindings
                 # means every telegram session for this user is "unlinked".
-                rows = self._conn.execute(
+                rows = conn.execute(
                     f"""
                     SELECT s.*,
                         COALESCE(sp.prompt, s.system_prompt)

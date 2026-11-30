@@ -1,6 +1,7 @@
 import { motion, useSpring, useTransform } from 'motion/react'
 import { useEffect } from 'react'
 
+import { getMotionScale } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 // Snappy spring — fast transitions per the design.
@@ -16,10 +17,22 @@ function AnimatedInt({ value }: { value: number }) {
   const text = useTransform(spring, latest => Math.round(latest).toString())
 
   useEffect(() => {
-    spring.set(value)
+    if (getMotionScale() > 0) {
+      spring.set(value)
+    } else {
+      spring.jump(value)
+    }
   }, [value, spring])
 
   return <motion.span>{text}</motion.span>
+}
+
+function DiffNumber({ value }: { value: number }) {
+  if (getMotionScale() <= 0) {
+    return <span>{Math.round(value)}</span>
+  }
+
+  return <AnimatedInt value={value} />
 }
 
 interface DiffCountProps {
@@ -39,12 +52,12 @@ export function DiffCount({ added, removed, className }: DiffCountProps) {
     <span className={cn('flex shrink-0 items-center gap-1 tabular-nums', className)}>
       {added > 0 && (
         <span className="text-(--ui-green)">
-          +<AnimatedInt value={added} />
+          +<DiffNumber value={added} />
         </span>
       )}
       {removed > 0 && (
         <span className="text-(--ui-red)">
-          −<AnimatedInt value={removed} />
+          −<DiffNumber value={removed} />
         </span>
       )}
     </span>

@@ -32,7 +32,13 @@ from typing import Any, Optional, Union
 from agent.account_usage import fetch_account_usage, render_account_usage_lines
 from agent.i18n import t
 from agent.turn_context import extract_api_content_sidecar
-from gateway.config import HomeChannel, Platform, PlatformConfig, persist_home_channel
+from gateway.config import (
+    HomeChannel,
+    Platform,
+    PlatformConfig,
+    invalidate_gateway_config_cache,
+    persist_home_channel,
+)
 from gateway.platforms.base import EphemeralReply, MessageEvent, MessageType
 from gateway.session import (
     AsyncSessionStore,
@@ -2005,6 +2011,7 @@ class GatewaySlashCommandsMixin:
                                     clear_model_endpoint_credentials(_persist_model_cfg, clear_base_url=True)
                                 from hermes_cli.config import save_config
                                 save_config(_persist_cfg)
+                                invalidate_gateway_config_cache()
                             except Exception as e:
                                 logger.warning("Failed to persist model switch: %s", e)
 
@@ -2330,6 +2337,7 @@ class GatewaySlashCommandsMixin:
                         clear_model_endpoint_credentials(model_cfg, clear_base_url=True)
                     from hermes_cli.config import save_config
                     save_config(cfg)
+                    invalidate_gateway_config_cache()
                 except Exception as e:
                     logger.warning("Failed to persist model switch: %s", e)
 
@@ -2470,10 +2478,14 @@ class GatewaySlashCommandsMixin:
             return f"❌ Could not load config: {exc}"
         cfg = load_config()
 
+        def _save_and_invalidate(updated_cfg):
+            save_config(updated_cfg)
+            invalidate_gateway_config_cache()
+
         result = crs.apply(
             cfg,
             new_value,
-            persist_callback=(save_config if new_value is not None else None),
+            persist_callback=(_save_and_invalidate if new_value is not None else None),
         )
 
         # On a real change, evict the cached agent so the new runtime takes
@@ -2898,6 +2910,7 @@ class GatewaySlashCommandsMixin:
             from hermes_cli.config import save_env_value
             save_env_value(env_key, str(chat_id))
             save_env_value(thread_env_key, str(thread_id or ""))
+            invalidate_gateway_config_cache()
         except Exception as e:
             logger.warning("Home config saved but legacy env persistence failed: %s", e)
 

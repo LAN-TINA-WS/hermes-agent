@@ -1,10 +1,12 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 
 import { deleteEnvVar, getEnvVars, revealEnvVar, setEnvVar } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type IconComponent } from '@/lib/icons'
 import { notify, notifyError } from '@/store/notifications'
 import type { EnvVarInfo } from '@/types/hermes'
+
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 
 import { asText, includesQuery, redactedValue, withoutKey } from './helpers'
 import { Pill } from './primitives'
@@ -49,6 +51,8 @@ export function useEnvCredentials(): UseEnvCredentials {
   const [edits, setEdits] = useState<Record<string, string>>({})
   const [revealed, setRevealed] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState<string | null>(null)
+  const profileEpochRef = useRef(0)
+  const [reloadTick, setReloadTick] = useState(0)
 
   // Best-effort cleanup of a retired localStorage flag (global "Show
   // advanced" toggle) — everything in these views is configuration-level.
@@ -60,24 +64,36 @@ export function useEnvCredentials(): UseEnvCredentials {
     }
   }, [])
 
+  useOnProfileSwitch(() => {
+    profileEpochRef.current += 1
+    setVars(null)
+    setEdits({})
+    setRevealed({})
+    setSaving(null)
+    setReloadTick(tick => tick + 1)
+  })
+
   useEffect(() => {
     let cancelled = false
+    const epoch = profileEpochRef.current
 
     void (async () => {
       try {
         const next = await getEnvVars()
 
-        if (!cancelled) {
+        if (!cancelled && profileEpochRef.current === epoch) {
           setVars(next)
         }
       } catch (err) {
-        notifyError(err, t.settings.keys.failedLoad)
+        if (!cancelled && profileEpochRef.current === epoch) {
+          notifyError(err, t.settings.keys.failedLoad)
+        }
       }
     })()
 
     return () => void (cancelled = true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- load once on mount; copy is stable
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- load on mount and profile switch; copy is stable
+  }, [reloadTick])
 
   function patchVar(key: string, patch: Partial<Pick<EnvVarInfo, 'is_set' | 'redacted_value'>>) {
     setVars(c => (c ? { ...c, [key]: { ...c[key], ...patch } } : c))
@@ -95,17 +111,27 @@ export function useEnvCredentials(): UseEnvCredentials {
       return
     }
 
+    const epoch = profileEpochRef.current
     setSaving(key)
 
     try {
       await setEnvVar(key, value)
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       patchVar(key, { is_set: true, redacted_value: redactedValue(value) })
       clearLocalState(key)
       notify({ kind: 'success', title: toolsets.savedTitle, message: toolsets.savedMessage(key) })
     } catch (err) {
-      notifyError(err, toolsets.failedSave(key))
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, toolsets.failedSave(key))
+      }
     } finally {
-      setSaving(null)
+      if (profileEpochRef.current === epoch) {
+        setSaving(null)
+      }
     }
   }
 
@@ -119,21 +145,31 @@ export function useEnvCredentials(): UseEnvCredentials {
       return { message: credentials.enterValueFirst, ok: false }
     }
 
+    const epoch = profileEpochRef.current
     setSaving(key)
 
     try {
       await setEnvVar(key, trimmed)
+
+      if (profileEpochRef.current !== epoch) {
+        return { ok: false }
+      }
+
       patchVar(key, { is_set: true, redacted_value: redactedValue(trimmed) })
       clearLocalState(key)
       notify({ kind: 'success', message: toolsets.savedMessage(key), title: toolsets.savedTitle })
 
       return { ok: true }
     } catch (err) {
-      notifyError(err, toolsets.failedSave(key))
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, toolsets.failedSave(key))
+      }
 
       return { message: err instanceof Error ? err.message : credentials.couldNotSave, ok: false }
     } finally {
-      setSaving(null)
+      if (profileEpochRef.current === epoch) {
+        setSaving(null)
+      }
     }
   }
 
@@ -142,17 +178,27 @@ export function useEnvCredentials(): UseEnvCredentials {
       return
     }
 
+    const epoch = profileEpochRef.current
     setSaving(key)
 
     try {
       await deleteEnvVar(key)
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       patchVar(key, { is_set: false, redacted_value: null })
       clearLocalState(key)
       notify({ kind: 'success', title: toolsets.removedTitle, message: toolsets.removedMessage(key) })
     } catch (err) {
-      notifyError(err, toolsets.failedRemove(key))
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, toolsets.failedRemove(key))
+      }
     } finally {
-      setSaving(null)
+      if (profileEpochRef.current === epoch) {
+        setSaving(null)
+      }
     }
   }
 
@@ -163,11 +209,18 @@ export function useEnvCredentials(): UseEnvCredentials {
       return
     }
 
+    const epoch = profileEpochRef.current
+
     try {
       const result = await revealEnvVar(key)
-      setRevealed(c => ({ ...c, [key]: result.value }))
+
+      if (profileEpochRef.current === epoch) {
+        setRevealed(c => ({ ...c, [key]: result.value }))
+      }
     } catch (err) {
-      notifyError(err, toolsets.failedReveal(key))
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, toolsets.failedReveal(key))
+      }
     }
   }
 

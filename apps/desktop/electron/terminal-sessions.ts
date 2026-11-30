@@ -68,6 +68,13 @@ export interface TerminalSessionManagerDeps {
   highWaterChars?: number
   lowWaterChars?: number
   maxFlushChars?: number
+  /**
+   * Optional OS process-tree terminator invoked BEFORE `pty.kill()`.
+   * On Windows ConPTY, `node-pty`'s `kill()` enumerates console children
+   * asynchronously and can miss grandchildren on tab close or `before-quit`.
+   * `sync: true` is passed from `disposeAll()` during app shutdown.
+   */
+  killProcessTree?: (pid: number, options?: { sync?: boolean }) => void
 }
 
 export interface StartTerminalOptions<TTarget, TResult> {
@@ -296,7 +303,23 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
   const makeId = deps.makeId ?? (() => crypto.randomUUID())
   const sessions = new Map<string, InternalSession>()
 
-  const dispose = (id: string): boolean => {
+  const killPtyWithTree = (pty: PtyLike, sync: boolean): void => {
+    if (deps.killProcessTree && Number.isInteger(pty.pid) && pty.pid > 0) {
+      try {
+        deps.killProcessTree(pty.pid, { sync })
+      } catch {
+        // Best-effort tree cleanup; fall through to pty.kill().
+      }
+    }
+
+    try {
+      pty.kill()
+    } catch {
+      // Process may already be gone.
+    }
+  }
+
+  const disposeSession = (id: string, sync = false): boolean => {
     const session = sessions.get(id)
 
     if (!session || session.disposed) {
@@ -320,17 +343,15 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
       // Ignore disposal errors on exited PTYs.
     }
 
-    try {
-      session.pty.kill()
-    } catch {
-      // Process may already be gone.
-    }
+    killPtyWithTree(session.pty, sync)
 
     return true
   }
 
+  const dispose = (id: string): boolean => disposeSession(id, false)
+
   const senderLifecycle = createSenderLifecycleRegistry(id => {
-    dispose(id)
+    disposeSession(id, false)
   })
 
   return {
@@ -342,14 +363,14 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
 
     disposeAll(): void {
       for (const id of [...sessions.keys()]) {
-        dispose(id)
+        disposeSession(id, true)
       }
     },
 
     disposeBySshScope(scope: string): void {
       for (const [id, session] of [...sessions.entries()]) {
         if (session.sshScope === scope) {
-          dispose(id)
+          disposeSession(id, false)
         }
       }
     },
@@ -403,11 +424,7 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
         const { meta, pty, result } = spawnPty(target)
 
         if (guard.isStale()) {
-          try {
-            pty.kill()
-          } catch {
-            // Process may already be gone.
-          }
+          killPtyWithTree(pty, false)
 
           throw new Error('Terminal start cancelled: sender closed or navigated')
         }

@@ -37,6 +37,7 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
   const { t } = useI18n()
   const s = t.sidebar
   const isProfileGroup = group.mode === 'profile'
+  const displayLabel = group.isKanban ? (t.chatExtras?.kanbanGroup ?? group.label) : group.label
   // Empty worktree/branch lanes start collapsed — they only show a "No sessions
   // yet" placeholder, so defaulting them open just adds noise. Profile lanes and
   // lanes that already hold sessions default open.
@@ -119,7 +120,7 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
               <div className="flex items-center">
                 {(onNewSession || isProfileGroup) && (
                   <WorkspaceAddButton
-                    label={s.newSessionIn(group.label)}
+                    label={s.newSessionIn(displayLabel)}
                     // Profile groups start a fresh session in that profile but keep
                     // the all-profiles browse view; workspace groups seed the new
                     // session's cwd. Main checkout lanes are branch-targeted.
@@ -131,7 +132,7 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
             )
           }
           icon={leadingIcon}
-          label={group.label}
+          label={displayLabel}
           onToggle={toggleOpen}
           open={open}
           title={group.path ? displayPath(group.path) : undefined}
@@ -154,7 +155,7 @@ export function SidebarWorkspaceGroup({ group, renderRows, onNewSession, onRemov
             ) : (
               <WorkspaceShowMoreButton
                 count={nextCount}
-                label={group.label}
+                label={displayLabel}
                 onClick={() => setVisibleCount(count => count + SIDEBAR_GROUP_PAGE)}
               />
             ))}

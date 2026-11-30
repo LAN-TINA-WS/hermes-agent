@@ -16,8 +16,21 @@ export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'medium'
 
 /** Compact labels for chrome where space is tight (pill, picker rows). Menus
  *  and settings use the translated `shell.modelOptions` strings instead. */
-const SHORT_LABELS: Record<string, string> = {
-  none: 'Off',
+export type ReasoningEffortLabelKey = 'high' | 'low' | 'max' | 'medium' | 'minimal' | 'off' | 'ultra' | 'xhigh'
+
+const EFFORT_LABEL_KEYS: Record<string, ReasoningEffortLabelKey> = {
+  none: 'off',
+  minimal: 'minimal',
+  low: 'low',
+  medium: 'medium',
+  high: 'high',
+  xhigh: 'xhigh',
+  max: 'max',
+  ultra: 'ultra'
+}
+
+const DEFAULT_EFFORT_LABELS: Record<ReasoningEffortLabelKey, string> = {
+  off: 'Off',
   minimal: 'Min',
   low: 'Low',
   medium: 'Med',
@@ -27,10 +40,31 @@ const SHORT_LABELS: Record<string, string> = {
   ultra: 'Ultra'
 }
 
+type EffortLabelLookup = (key: ReasoningEffortLabelKey) => string
+
+let effortLabelLookup: EffortLabelLookup | null = null
+
+// Registered by `model-status-label.ts` so this leaf module never imports
+// `@/i18n/catalog` statically (which pulls in `settings/constants.ts` and
+// spreads `REASONING_EFFORTS` during module evaluation).
+export function registerReasoningEffortLabelLookup(lookup: EffortLabelLookup | null) {
+  effortLabelLookup = lookup
+}
+
 export function reasoningEffortLabel(effort: string): string {
   const key = normalize(effort)
 
-  return key ? (SHORT_LABELS[key] ?? effort) : ''
+  if (!key) {
+    return ''
+  }
+
+  const labelKey = EFFORT_LABEL_KEYS[key]
+
+  if (!labelKey) {
+    return effort
+  }
+
+  return effortLabelLookup ? effortLabelLookup(labelKey) : DEFAULT_EFFORT_LABELS[labelKey]
 }
 
 export const isReasoningEffort = (value: string): value is ReasoningEffort =>

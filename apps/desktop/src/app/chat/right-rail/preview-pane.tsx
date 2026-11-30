@@ -98,9 +98,15 @@ function PreviewLoadError({
             className="pointer-events-auto block font-mono text-muted-foreground/90 underline decoration-current/20 underline-offset-4 transition-colors hover:text-foreground"
             href={error.url}
             onClick={event => {
+              if (!window.hermesDesktop?.openExternal) {
+                return
+              }
+
               event.preventDefault()
-              void window.hermesDesktop?.openExternal(error.url)
+              void window.hermesDesktop.openExternal(error.url)
             }}
+            rel="noreferrer"
+            target="_blank"
           >
             {compactUrl(error.url)}
             {error.code ? ` (${error.code})` : ''}
@@ -508,6 +514,10 @@ export function PreviewPane({ embedded = false, onRestartServer, reloadRequest =
         watchId = watch.id
       })
       .catch(error => {
+        if (!active) {
+          return
+        }
+
         appendConsoleEntry({
           level: 2,
           message: copy.watchFailed(error instanceof Error ? error.message : String(error))

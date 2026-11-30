@@ -1,6 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { $backgroundStatusBySession, dismissBackgroundProcess, reconcileBackgroundProcesses } from './composer-status'
+import {
+  $backgroundStatusBySession,
+  clearSessionBackground,
+  dismissBackgroundProcess,
+  reconcileBackgroundProcesses,
+  resetSessionBackground
+} from './composer-status'
+import { $gateway } from './gateway'
 
 const SID = 'sess-1'
 
@@ -149,5 +156,49 @@ describe('reconcileBackgroundProcesses', () => {
     vi.advanceTimersByTime(5_000)
 
     expect(itemsOf('sess-arm')).toEqual([])
+  })
+
+  it('clearSessionBackground is non-destructive (clears UI state/timers/dismissals without process.kill)', () => {
+    const gatewayRequest = vi.fn(async () => ({}))
+    const prevGateway = $gateway.get()
+    $gateway.set({ request: gatewayRequest } as never)
+
+    try {
+      reconcileBackgroundProcesses('sess-clear-bg', [running('live-1'), exited('done-1', 0)])
+      dismissBackgroundProcess('sess-clear-bg', 'done-1')
+      expect(itemsOf('sess-clear-bg').map(i => i.id)).toEqual(['live-1'])
+
+      clearSessionBackground('sess-clear-bg')
+
+      expect($backgroundStatusBySession.get()['sess-clear-bg']).toBeUndefined()
+      expect(gatewayRequest).not.toHaveBeenCalledWith('process.kill', expect.anything())
+
+      // Dismissed set was cleared too, so re-reconciling after reconnect shows the process again.
+      reconcileBackgroundProcesses('sess-clear-bg', [running('live-1'), exited('done-1', 0)])
+      expect(itemsOf('sess-clear-bg').map(i => i.id)).toEqual(['live-1', 'done-1'])
+    } finally {
+      $gateway.set(prevGateway)
+    }
+  })
+
+  it('resetSessionBackground stays destructive for explicit timeline rewinds (sends process.kill)', () => {
+    const gatewayRequest = vi.fn(async () => ({}))
+    const prevGateway = $gateway.get()
+    $gateway.set({ request: gatewayRequest } as never)
+
+    try {
+      reconcileBackgroundProcesses('sess-rewind-bg', [running('live-2'), exited('done-2', 0)])
+
+      resetSessionBackground('sess-rewind-bg')
+
+      expect($backgroundStatusBySession.get()['sess-rewind-bg']).toBeUndefined()
+      expect(gatewayRequest).toHaveBeenCalledTimes(1)
+      expect(gatewayRequest).toHaveBeenCalledWith('process.kill', {
+        process_id: 'live-2',
+        session_id: 'sess-rewind-bg'
+      })
+    } finally {
+      $gateway.set(prevGateway)
+    }
   })
 })

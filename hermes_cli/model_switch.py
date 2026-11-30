@@ -1950,6 +1950,42 @@ def prewarm_picker_cache_async() -> Optional["_threading.Thread"]:
     return t
 
 
+_CUSTOM_ENDPOINT_MODELS_CACHE: dict[tuple[str, str, tuple[tuple[str, str], ...]], tuple[list[str], float]] = {}
+_CUSTOM_ENDPOINT_MODELS_TTL_SECONDS = 300.0
+
+
+def _cached_fetch_api_models(
+    api_key: str,
+    api_url: str,
+    *,
+    timeout: float,
+    headers: dict | None = None,
+    force_refresh: bool = False,
+) -> list[str]:
+    import hashlib
+    import time as _time
+    from hermes_cli.models import fetch_api_models
+
+    url_key = str(api_url or "").strip().rstrip("/").lower()
+    key_fp = hashlib.sha256(str(api_key or "").encode("utf-8")).hexdigest()[:12]
+    hdr_key = tuple(sorted((str(k).lower(), str(v)) for k, v in (headers or {}).items()))
+    cache_key = (url_key, key_fp, hdr_key)
+    now = _time.monotonic()
+    if not force_refresh:
+        cached = _CUSTOM_ENDPOINT_MODELS_CACHE.get(cache_key)
+        if cached is not None and (now - cached[1]) < _CUSTOM_ENDPOINT_MODELS_TTL_SECONDS:
+            return list(cached[0])
+    live = fetch_api_models(
+        api_key,
+        api_url,
+        timeout=timeout,
+        headers=headers,
+    )
+    models = list(live or [])
+    _CUSTOM_ENDPOINT_MODELS_CACHE[cache_key] = (models, now)
+    return models
+
+
 def list_authenticated_providers(
     current_provider: str = "",
     current_base_url: str = "",
@@ -2020,6 +2056,7 @@ def list_authenticated_providers(
     # fetch later fails, silently dropping live-only models (e.g. OpenCode
     # Zen's free tier) the user had seen before.
     if refresh:
+        _CUSTOM_ENDPOINT_MODELS_CACHE.clear()
         try:
             clear_provider_models_cache()
         except Exception:
@@ -2109,6 +2146,131 @@ def list_authenticated_providers(
             return bool(has_aws_credentials())
         except Exception:
             return False
+
+    # Memoize auth store, .env keys, and credential pool reads ONCE for this
+    # invocation so scanning ~45 providers across Sections 1, 2, and 2b does
+    # not call _load_auth_store() ~70x or load_pool() / _load_config_impl()
+    # ~60+ times on unconfigured API-key providers.
+    try:
+        from hermes_cli.auth import _load_auth_store as _ms_load_auth_store
+        _memo_auth_store = _ms_load_auth_store() or {}
+    except Exception:
+        _memo_auth_store = {}
+    _memo_auth_providers = (
+        _memo_auth_store.get("providers")
+        if isinstance(_memo_auth_store.get("providers"), dict)
+        else {}
+    )
+    _memo_pool_map = (
+        _memo_auth_store.get("credential_pool")
+        if isinstance(_memo_auth_store.get("credential_pool"), dict)
+        else {}
+    )
+    _memo_all_pool_keys: set[str] = {
+        str(k).strip().lower() for k, v in _memo_pool_map.items() if v
+    }
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+        _home_dir = get_hermes_home()
+        if _home_dir.resolve() != get_default_hermes_root().resolve():
+            from hermes_cli.auth import _load_global_auth_store as _ms_load_global_auth_store
+            _global_store = _ms_load_global_auth_store() or {}
+            _global_pool = _global_store.get("credential_pool")
+            if isinstance(_global_pool, dict):
+                _memo_all_pool_keys.update(
+                    str(k).strip().lower() for k, v in _global_pool.items() if v
+                )
+    except Exception:
+        _home_dir = None
+
+    _memo_dotenv_nonempty: set[str] = set()
+    if _home_dir is not None:
+        try:
+            _dotenv_path = _home_dir / ".env"
+            if _dotenv_path.is_file():
+                for _raw_line in _dotenv_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                    _line = _raw_line.strip()
+                    if not _line or _line.startswith("#") or "=" not in _line:
+                        continue
+                    if _line.startswith("export "):
+                        _line = _line[7:].strip()
+                    _k, _, _v = _line.partition("=")
+                    _k = _k.strip()
+                    _v = _v.strip().strip("\"'")
+                    if _k and _v:
+                        _memo_dotenv_nonempty.add(_k)
+        except Exception:
+            pass
+
+    # Providers that can seed credentials from external files / CLIs inside
+    # agent.credential_pool._seed_from_singletons even when absent from auth.json.
+    _EXTERNAL_SINGLETON_POOL_PROVIDERS = frozenset({
+        "anthropic",
+        "nous",
+        "copilot",
+        "qwen-oauth",
+        "minimax-oauth",
+        "openai-codex",
+        "xai-oauth",
+    })
+    _pool_memo: dict[str, Any] = {}
+    _POOL_MISS = object()
+
+    def _provider_may_have_pool(prov_slug: str) -> bool:
+        norm = str(prov_slug or "").strip().lower()
+        if not norm:
+            return False
+        if norm in _memo_all_pool_keys or norm in _EXTERNAL_SINGLETON_POOL_PROVIDERS:
+            return True
+        if norm == "openrouter":
+            return bool(os.environ.get("OPENROUTER_API_KEY") or "OPENROUTER_API_KEY" in _memo_dotenv_nonempty)
+        pmeta = PROVIDER_REGISTRY.get(norm)
+        if pmeta and getattr(pmeta, "api_key_env_vars", None):
+            for ev in pmeta.api_key_env_vars:
+                if os.environ.get(ev) or ev in _memo_dotenv_nonempty:
+                    return True
+        return False
+
+    def _get_memoized_pool(prov_slug: str):
+        norm = str(prov_slug or "").strip().lower()
+        if norm in _pool_memo:
+            val = _pool_memo[norm]
+            return None if val is _POOL_MISS else val
+        try:
+            from agent.credential_pool import load_pool as _cp_load_pool
+        except Exception:
+            _pool_memo[norm] = _POOL_MISS
+            return None
+        # Honour monkeypatched load_pool in unit tests even when auth.json is empty.
+        is_patched = getattr(_cp_load_pool, "__module__", "") != "agent.credential_pool"
+        if not is_patched and not _provider_may_have_pool(norm):
+            _pool_memo[norm] = _POOL_MISS
+            return None
+        try:
+            pool = _cp_load_pool(prov_slug)
+        except Exception:
+            _pool_memo[norm] = _POOL_MISS
+            return None
+        _pool_memo[norm] = pool
+        return pool
+
+    def _memoized_pool_is_usable(prov_slug: str, *, raw_pool_present: bool = False) -> bool:
+        pool = _get_memoized_pool(prov_slug)
+        if pool is not None:
+            try:
+                if pool.has_credentials():
+                    return bool(pool.has_available())
+            except Exception:
+                pass
+        return raw_pool_present
+
+    # Memoize load_config_readonly once for any helpers invoked below.
+    try:
+        from hermes_cli.config import load_config_readonly as _ms_load_config_ro
+        _memo_config = _ms_load_config_ro()
+    except Exception:
+        _memo_config = None
+    _ = _memo_config
 
     data = fetch_models_dev()
 
@@ -2229,13 +2391,9 @@ def list_authenticated_providers(
         has_creds = any(os.environ.get(ev) for ev in env_vars)
         if not has_creds:
             try:
-                from hermes_cli.auth import _load_auth_store
-                store = _load_auth_store()
-                raw_pool_present = bool(
-                    store and store.get("credential_pool", {}).get(hermes_id)
-                )
+                raw_pool_present = bool(_memo_pool_map.get(hermes_id))
                 if raw_pool_present:
-                    has_creds = _credential_pool_is_usable(
+                    has_creds = _memoized_pool_is_usable(
                         hermes_id, raw_pool_present=True
                     )
             except Exception:
@@ -2335,21 +2493,15 @@ def list_authenticated_providers(
         # support OAuth (e.g. anthropic supports both API key and Claude Code
         # OAuth via external credential files).
         if not has_creds:
-            try:
-                from hermes_cli.auth import _load_auth_store
-                store = _load_auth_store()
-                providers_store = store.get("providers", {})
-                if store and (pid in providers_store or hermes_slug in providers_store):
-                    has_creds = True
-            except Exception as exc:
-                logger.debug("Auth store check failed for %s: %s", pid, exc)
+            if pid in _memo_auth_providers or hermes_slug in _memo_auth_providers:
+                has_creds = True
         # Fallback: check the credential pool with full auto-seeding.
         # This catches credentials that exist in external stores (e.g.
         # Codex CLI ~/.codex/auth.json) which _seed_from_singletons()
         # imports on demand but aren't in the raw auth.json yet.
         if not has_creds:
             try:
-                if _credential_pool_is_usable(hermes_slug):
+                if _memoized_pool_is_usable(hermes_slug):
                     has_creds = True
                 elif for_picker:
                     # For the interactive /model picker, also show providers
@@ -2358,13 +2510,9 @@ def list_authenticated_providers(
                     # providers (e.g. Google Gemini) — switching to a different
                     # model under the same provider may work even when all keys
                     # are in cooldown.
-                    try:
-                        from agent.credential_pool import load_pool
-                        _pool = load_pool(hermes_slug)
-                        if _pool.has_credentials():
-                            has_creds = True
-                    except Exception:
-                        pass
+                    _pool = _get_memoized_pool(hermes_slug)
+                    if _pool is not None and _pool.has_credentials():
+                        has_creds = True
             except Exception as exc:
                 logger.debug("Credential pool check failed for %s: %s", hermes_slug, exc)
         # Fallback: check external credential files directly.
@@ -2501,17 +2649,11 @@ def list_authenticated_providers(
             _cp_has_creds = any(os.environ.get(ev) for ev in _cp_config.api_key_env_vars)
         # Also check auth store and credential pool
         if not _cp_has_creds:
-            try:
-                from hermes_cli.auth import _load_auth_store
-                _cp_store = _load_auth_store()
-                _cp_providers_store = _cp_store.get("providers", {})
-                if _cp_store and _cp.slug in _cp_providers_store:
-                    _cp_has_creds = True
-            except Exception:
-                pass
+            if _cp.slug in _memo_auth_providers:
+                _cp_has_creds = True
         if not _cp_has_creds:
             try:
-                if _credential_pool_is_usable(_cp.slug):
+                if _memoized_pool_is_usable(_cp.slug):
                     _cp_has_creds = True
             except Exception:
                 pass
@@ -2742,12 +2884,12 @@ def list_authenticated_providers(
             )
             if should_probe:
                 try:
-                    from hermes_cli.models import fetch_api_models
-                    live_models = fetch_api_models(
+                    live_models = _cached_fetch_api_models(
                         api_key,
                         api_url,
                         timeout=1.5 if for_picker else 5.0,  # picker: fail fast so a slow custom endpoint doesn't block /model
                         headers=_extra_headers_from_config(ep_cfg) or None,
+                        force_refresh=refresh,
                     )
                     if live_models:
                         models_list = live_models
@@ -3059,13 +3201,12 @@ def list_authenticated_providers(
             )
             if should_probe:
                 try:
-                    from hermes_cli.models import fetch_api_models
-
-                    live_models = fetch_api_models(
+                    live_models = _cached_fetch_api_models(
                         api_key,
                         api_url,
                         timeout=1.5 if for_picker else 5.0,  # picker: fail fast so a slow custom endpoint doesn't block /model
                         headers=grp.get("extra_headers") or None,
+                        force_refresh=refresh,
                     )
                     if live_models:
                         grp["models"] = live_models

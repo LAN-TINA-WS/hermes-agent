@@ -384,6 +384,7 @@ def _(rid, params: dict) -> dict:
         profile_resume_cwd = str(found.get("cwd") or "").strip() or _profile_configured_cwd(
             profile_home
         )
+        persisted_usage = _persisted_usage_from_session_row(found)
 
         def _reuse_live_payload(sid: str, session: dict) -> dict:
             payload = _live_session_payload(
@@ -407,6 +408,7 @@ def _(rid, params: dict) -> dict:
         with _session_resume_lock:
             live = _find_live_session_by_key(target)
             if live is not None:
+                _replay_parked_notifications(target)
                 return _ok(rid, _reuse_live_payload(*live))
 
         # Lazy/watch resume: register the live session WITHOUT building an agent.
@@ -444,6 +446,7 @@ def _(rid, params: dict) -> dict:
                 close_on_disconnect=is_truthy_value(params.get("close_on_disconnect", False)),
                 profile_home=profile_home,
                 lazy=True,
+                persisted_usage_baseline=persisted_usage,
             )
             if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
                 return _ok(rid, _reuse_live_payload(*live))
@@ -472,7 +475,11 @@ def _(rid, params: dict) -> dict:
                     "message_count": len(display_history) if omit_messages else len(messages),
                     "messages": messages,
                     "messages_omitted": omit_messages,
-                    "info": _lazy_resume_info(cwd, profile=profile),
+                    "info": _lazy_resume_info(
+                        cwd,
+                        profile=profile,
+                        usage=_session_usage_snapshot(record),
+                    ),
                     "inflight": None,
                     "running": child_running,
                     "session_key": target,
@@ -542,6 +549,7 @@ def _(rid, params: dict) -> dict:
                 profile_home=profile_home,
                 model_override=overrides.get("model_override"),
                 resume_runtime_overrides=overrides or None,
+                persisted_usage_baseline=persisted_usage,
             )
             if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
                 return _ok(rid, _reuse_live_payload(*live))
@@ -562,6 +570,7 @@ def _(rid, params: dict) -> dict:
                     model=model_override.get("model") or "",
                     provider=overrides.get("provider_override") or "",
                     profile=profile,
+                    usage=_session_usage_snapshot(record),
                 ),
                 "inflight": None,
                 "running": False,
@@ -698,6 +707,7 @@ def _(rid, params: dict) -> dict:
                             "model_override"
                         ]
                     _sessions[sid]["display_history_prefix"] = display_history_prefix
+                    _sessions[sid]["persisted_usage_baseline"] = persisted_usage
                     # Remember the profile home so each turn re-binds HERMES_HOME (the
                     # agent persists to its own db, but mid-turn home reads — memory,
                     # skills — must resolve to the resumed profile too).
@@ -2415,33 +2425,31 @@ def _(rid, params: dict) -> dict:
         )
     removed = 0
     persisted_snapshot = None
+    target_row_id = None
     with session["history_lock"]:
         _clear_inflight_turn(session)
         history = session.get("history", [])
-        # Truncate from the last *real* user turn (no display_kind). Popping
-        # only trailing assistant/tool then one user left timeline markers
-        # (async_delegation_complete, model_switch, …) as the undo target —
-        # so session.undo removed bookkeeping instead of the last exchange.
-        # Match list_recent_user_messages / CLI turn counting.
+        # Truncate from the last *real* user turn (canonical predicate).
         last_user_idx = None
         for i in range(len(history) - 1, -1, -1):
-            msg = history[i]
-            if msg.get("role") == "user" and not msg.get("display_kind"):
+            if _is_countable_user_turn(history[i]):
                 last_user_idx = i
                 break
         if last_user_idx is not None:
+            if isinstance(history[last_user_idx], dict) and history[last_user_idx].get("_row_id") is not None:
+                target_row_id = int(history[last_user_idx]["_row_id"])
             removed = len(history) - last_user_idx
             del history[last_user_idx:]
             session["history_version"] = int(session.get("history_version", 0)) + 1
             persisted_snapshot = list(history)
+            _reset_agent_state_after_rewind(session, persisted_snapshot)
     if removed > 0 and persisted_snapshot is not None:
-        db = _get_db()
-        key = session.get("session_key")
-        if db is not None and key:
-            try:
-                db.replace_messages(key, persisted_snapshot, active_only=True)
-            except Exception:
-                logger.debug("session.undo DB sync failed", exc_info=True)
+        try:
+            _persist_history_truncation(
+                session, persisted_snapshot, target_row_id=target_row_id
+            )
+        except Exception:
+            logger.debug("session.undo DB sync failed", exc_info=True)
     return _ok(rid, {"removed": removed})
 
 

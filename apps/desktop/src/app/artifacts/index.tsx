@@ -1,5 +1,6 @@
+import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
 import type * as React from 'react'
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 
 import { ZoomableImage } from '@/components/chat/zoomable-image'
@@ -17,7 +18,7 @@ import {
 } from '@/components/ui/pagination'
 import { RowButton } from '@/components/ui/row-button'
 import { Tip } from '@/components/ui/tooltip'
-import { getSessionMessages, listAllProfileSessions } from '@/hermes'
+import { getArtifacts, getSessionMessages, isEndpointMissingError, listAllProfileSessions } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
 import { resolveBrandIcon } from '@/lib/brand-icon'
 import {
@@ -29,15 +30,17 @@ import {
   useLinkTitle
 } from '@/lib/external-link'
 import { FileImage, FileText, FolderOpen, Link2, Loader2, RefreshCw } from '@/lib/icons'
-import { downloadGatewayMediaFile, isRemoteGateway } from '@/lib/media'
+import { downloadGatewayMediaFile, isRemoteGateway, mediaStreamUrl } from '@/lib/media'
 import { normalize } from '@/lib/text'
 import { fmtDayTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { notifyError } from '@/store/notifications'
 
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
 import { useRouteEnumParam } from '../hooks/use-route-enum-param'
 import { openSession } from '../open-session'
+import { PanelEmpty } from '../overlays/panel'
 import { PageSearchShell } from '../page-search-shell'
 import type { SetStatusbarItemGroup } from '../shell/statusbar-controls'
 
@@ -45,9 +48,56 @@ import {
   ARTIFACT_FILTERS,
   type ArtifactFilter,
   artifactImageSrc,
+  artifactImageSrcSync,
   type ArtifactRecord,
-  collectArtifactsForSession
+  collectArtifactsForSession,
+  normalizeApiArtifact
 } from './artifact-utils'
+
+const ARTIFACTS_QUERY_KEY = ['artifacts-list'] as const
+const ARTIFACTS_STALE_TIME_MS = 60_000
+
+async function fetchArtifactsList(): Promise<ArtifactRecord[]> {
+  try {
+    const response = await getArtifacts({ limit: 30 })
+    const rawItems = response.artifacts ?? response.items ?? []
+    const seen = new Set<string>()
+    const records: ArtifactRecord[] = []
+
+    for (const item of rawItems) {
+      const normalized = normalizeApiArtifact(item)
+
+      if (!normalized || seen.has(normalized.id)) {
+        continue
+      }
+
+      seen.add(normalized.id)
+      records.push(normalized)
+    }
+
+    return records.sort((left, right) => right.timestamp - left.timestamp)
+  } catch (err) {
+    if (!isEndpointMissingError(err)) {
+      throw err
+    }
+
+    // Graceful fallback for older backends that do not expose GET /api/artifacts.
+    const sessions = (await listAllProfileSessions(30, 1)).sessions
+    const results = await Promise.allSettled(sessions.map(session => getSessionMessages(session.id, session.profile)))
+    const nextArtifacts: ArtifactRecord[] = []
+
+    results.forEach((result, index) => {
+      if (result.status !== 'fulfilled') {
+        return
+      }
+
+      const session = sessions[index]
+      nextArtifacts.push(...collectArtifactsForSession(session, result.value.messages))
+    })
+
+    return nextArtifacts.sort((left, right) => right.timestamp - left.timestamp)
+  }
+}
 
 function formatArtifactTime(timestamp: number): string {
   return fmtDayTime.format(new Date(timestamp))
@@ -114,48 +164,61 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   const { t } = useI18n()
   const a = t.artifacts
   const navigate = useNavigate()
-  const [artifacts, setArtifacts] = useState<ArtifactRecord[] | null>(null)
+  const contextClient = useContext(QueryClientContext)
+
+  const [fallbackClient] = useState<QueryClient | null>(() =>
+    contextClient ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  )
+
+  const activeQueryClient = useMemo(
+    () => contextClient ?? fallbackClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+    [contextClient, fallbackClient]
+  )
+
   const [query, setQuery] = useState('')
-
   const [kindFilter, setKindFilter] = useRouteEnumParam('tab', ARTIFACT_FILTERS, 'all')
-
   const [failedImageIds, setFailedImageIds] = useState<Set<string>>(() => new Set())
   const [imagePage, setImagePage] = useState(1)
   const [filePage, setFilePage] = useState(1)
 
-  const [refreshing, setRefreshing] = useState(false)
+  const artifactsQuery = useQuery(
+    {
+      queryFn: fetchArtifactsList,
+      queryKey: ARTIFACTS_QUERY_KEY,
+      retry: false,
+      staleTime: ARTIFACTS_STALE_TIME_MS
+    },
+    activeQueryClient
+  )
+
+  const artifacts = artifactsQuery.data ?? null
+  const refreshing = artifactsQuery.isFetching
+
+  const loadError = artifactsQuery.error
+    ? artifactsQuery.error instanceof Error
+      ? artifactsQuery.error.message
+      : a.failedLoad
+    : null
 
   const refreshArtifacts = useCallback(async () => {
-    setRefreshing(true)
+    setFailedImageIds(new Set())
 
     try {
-      const sessions = (await listAllProfileSessions(30, 1)).sessions
-      const results = await Promise.allSettled(sessions.map(session => getSessionMessages(session.id, session.profile)))
-      const nextArtifacts: ArtifactRecord[] = []
-
-      results.forEach((result, index) => {
-        if (result.status !== 'fulfilled') {
-          return
-        }
-
-        const session = sessions[index]
-        nextArtifacts.push(...collectArtifactsForSession(session, result.value.messages))
+      await activeQueryClient.fetchQuery({
+        queryFn: fetchArtifactsList,
+        queryKey: ARTIFACTS_QUERY_KEY,
+        staleTime: 0
       })
-
-      setArtifacts(nextArtifacts.sort((left, right) => right.timestamp - left.timestamp))
     } catch (err) {
       notifyError(err, a.failedLoad)
-      setArtifacts([])
-    } finally {
-      setRefreshing(false)
     }
-  }, [a])
+  }, [a.failedLoad, activeQueryClient])
 
   useRefreshHotkey(refreshArtifacts)
 
-  useEffect(() => {
-    void refreshArtifacts()
-  }, [refreshArtifacts])
+  useOnProfileSwitch(() => {
+    setFailedImageIds(new Set())
+  })
 
   useEffect(() => {
     setImagePage(1)
@@ -212,7 +275,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   )
 
   // Rotating placeholder nudges from real data — search matches file paths and
-  // session titles, not just labels; show it.
+  // Short extension hints only (avoid long session titles clipping mid-quote).
   const searchHints = useMemo(() => {
     if (!artifacts?.length) {
       return undefined
@@ -222,12 +285,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       ...new Set(artifacts.map(artifact => /\.(\w{2,4})$/.exec(artifact.value)?.[1]?.toLowerCase()).filter(Boolean))
     ].slice(0, 3) as string[]
 
-    const titles = [...new Set(artifacts.map(artifact => artifact.sessionTitle).filter(Boolean))].slice(0, 2)
-
-    const hints = [
-      ...extensions.map(ext => t.common.tryHint(`.${ext}`)),
-      ...titles.map(title => t.common.tryHint(title))
-    ]
+    const hints = extensions.map(ext => t.common.tryHint(`.${ext}`))
 
     return hints.length > 0 ? hints : undefined
   }, [artifacts, t])
@@ -291,22 +349,24 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       activeTab={kindFilter}
       onSearchChange={setQuery}
       onTabChange={id => setKindFilter(id as typeof kindFilter)}
-      searchHidden={counts.all === 0}
+      searchHidden={artifacts !== null && counts.all === 0}
       searchHints={searchHints}
       searchPlaceholder={a.search}
       searchTrailingAction={
-        <Tip label={refreshing ? a.refreshing : a.refresh}>
-          <Button
-            aria-label={refreshing ? a.refreshing : a.refresh}
-            className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
-            disabled={refreshing}
-            onClick={() => void refreshArtifacts()}
-            size="icon-titlebar"
-            variant="ghost"
-          >
-            {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
-          </Button>
-        </Tip>
+        artifacts ? (
+          <Tip label={refreshing ? a.refreshing : a.refresh}>
+            <Button
+              aria-label={refreshing ? a.refreshing : a.refresh}
+              className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+              disabled={refreshing}
+              onClick={() => void refreshArtifacts()}
+              size="icon-titlebar"
+              variant="ghost"
+            >
+              {refreshing ? <Loader2 className="animate-spin" /> : <RefreshCw />}
+            </Button>
+          </Tip>
+        ) : undefined
       }
       searchValue={query}
       tabs={[
@@ -316,13 +376,28 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
         { id: 'link', label: a.tabLinks, meta: artifacts ? counts.link : null }
       ]}
     >
-      {!artifacts ? (
+      {loadError && !artifacts ? (
+        <div className="flex h-full min-h-0 flex-1">
+          <PanelEmpty
+            action={
+              <Button onClick={() => void refreshArtifacts()} size="sm">
+                {a.refresh}
+              </Button>
+            }
+            description={loadError !== a.failedLoad ? loadError : undefined}
+            icon="error"
+            title={a.failedLoad}
+          />
+        </div>
+      ) : !artifacts ? (
         <PageLoader label={a.indexing} />
       ) : visibleArtifacts.length === 0 ? (
         <div className="grid h-full place-items-center px-6 text-center">
           <div>
             <div className="text-sm font-medium">{a.noArtifactsTitle}</div>
-            <div className="mt-1 text-xs text-muted-foreground">{a.noArtifactsDesc}</div>
+            <div className="mt-1 text-xs text-muted-foreground">
+              {query.trim() ? t.skills.emptyNothingMatches(query.trim()) : a.noArtifactsDesc}
+            </div>
           </div>
         </div>
       ) : (
@@ -330,7 +405,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
           <div className="flex flex-col gap-3 px-3 pb-2">
             {visibleImageArtifacts.length > 0 && (
               <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
+                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-(--ui-chat-surface-background)/90 px-3 backdrop-blur-sm">
                   <ArtifactsPagination
                     className="ml-auto justify-end px-0"
                     itemLabel={a.itemsImage}
@@ -340,7 +415,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
                     total={visibleImageArtifacts.length}
                   />
                 </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] items-start gap-2 pt-1.5">
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(13.25rem,1fr))] items-start gap-3 pt-2">
                   {pagedImageArtifacts.map(artifact => (
                     <ArtifactImageCard
                       artifact={artifact}
@@ -356,7 +431,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
 
             {visibleFileArtifacts.length > 0 && (
               <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
+                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-(--ui-chat-surface-background)/90 px-3 backdrop-blur-sm">
                   <ArtifactsPagination
                     className="ml-auto justify-end px-0"
                     itemLabel={itemsLabel(kindFilter, a)}
@@ -366,7 +441,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
                     total={visibleFileArtifacts.length}
                   />
                 </div>
-                <div className="overflow-x-auto rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
+                <div className="overflow-x-auto rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-secondary)/35">
                   <ArtifactTable artifacts={pagedFileArtifacts} ctx={cellCtx} filter={kindFilter} />
                 </div>
               </section>
@@ -442,16 +517,32 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
   const { t } = useI18n()
   const a = t.artifacts
   const kindLabel = artifact.kind === 'image' ? a.kindImage : artifact.kind === 'file' ? a.kindFile : a.kindLink
-  const [src, setSrc] = useState('')
+
+  const isLocalStreamable =
+    typeof window !== 'undefined' &&
+    Boolean(window.hermesDesktop) &&
+    !isRemoteGateway() &&
+    !/^(?:https?:|data:|\/\/)/i.test(artifact.value)
+
+  const syncSrc = useMemo(() => artifactImageSrcSync(artifact.value, artifact.href), [artifact.href, artifact.value])
+  const [asyncSrc, setAsyncSrc] = useState('')
+  const [fellBackToFullStream, setFellBackToFullStream] = useState(false)
 
   useEffect(() => {
-    let active = true
+    setFellBackToFullStream(false)
 
-    setSrc('')
+    if (syncSrc !== null) {
+      setAsyncSrc('')
+
+      return
+    }
+
+    let active = true
+    setAsyncSrc('')
     void artifactImageSrc(artifact.value, artifact.href)
       .then(nextSrc => {
         if (active) {
-          setSrc(nextSrc)
+          setAsyncSrc(nextSrc)
         }
       })
       .catch(() => {
@@ -463,27 +554,49 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
     return () => {
       active = false
     }
-  }, [artifact.href, artifact.id, artifact.value, onImageError])
+  }, [artifact.href, artifact.id, artifact.value, onImageError, syncSrc])
+
+  const src = fellBackToFullStream && isLocalStreamable ? mediaStreamUrl(artifact.value) : (syncSrc ?? asyncSrc)
+
+  const handleImageError = () => {
+    if (isLocalStreamable && !fellBackToFullStream) {
+      setFellBackToFullStream(true)
+
+      return
+    }
+
+    onImageError(artifact.id)
+  }
 
   return (
-    <article className="group/artifact overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
+    <article className="group/artifact overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-secondary)/35">
       <div
         className={cn(
           'relative flex h-40 w-full items-center justify-center overflow-hidden border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) p-1.5',
           failedImage && 'cursor-default'
         )}
       >
-        {!failedImage && src && (
+        {!failedImage && src ? (
           <ZoomableImage
             alt={artifact.label}
             className="max-h-40 max-w-full cursor-zoom-in rounded-md object-contain"
             containerClassName="max-h-full"
             decoding="async"
+            filePath={!/^(?:https?:|data:|\/\/)/i.test(artifact.value) ? artifact.value : undefined}
             loading="lazy"
-            onError={() => onImageError(artifact.id)}
+            onError={handleImageError}
             slot="artifact-media"
             src={src}
           />
+        ) : (
+          <div className="flex flex-col items-center justify-center gap-1.5 px-3 text-center text-(--ui-text-tertiary) select-none">
+            <div className="grid size-10 place-items-center rounded-xl border border-(--ui-stroke-tertiary)/70 bg-(--ui-bg-secondary)/55">
+              <FileImage className="size-5 opacity-70" />
+            </div>
+            <span className="max-w-full truncate font-mono text-[0.65rem] opacity-75">
+              {artifact.label.includes('.') ? artifact.label.split('.').pop()?.toUpperCase() : kindLabel}
+            </span>
+          </div>
         )}
       </div>
 
@@ -541,7 +654,7 @@ function ArtifactCellAction({
     )
   }
 
-  return (
+  const button = (
     <RowButton
       className="flex h-full w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) font-normal text-(--ui-text-secondary) no-underline underline-offset-4 decoration-current/20 transition-colors hover:text-foreground hover:underline"
       onClick={onClick}
@@ -549,29 +662,64 @@ function ArtifactCellAction({
       {children}
     </RowButton>
   )
+
+  return title ? <Tip label={title}>{button}</Tip> : button
 }
 
 const PrimaryCell = memo(function PrimaryCell({ artifact, ctx }: { artifact: ArtifactRecord; ctx: CellCtx }) {
   const isLink = artifact.kind === 'link'
   const brand = isLink ? resolveBrandIcon(shortHostLabel(artifact.href)) : null
   const Icon = brand ?? (isLink ? Link2 : FileText)
-  const fetchedTitle = useLinkTitle(isLink ? artifact.href : null)
+  const cellRef = useRef<HTMLDivElement | null>(null)
+  const [inView, setInView] = useState(() => !isLink || typeof IntersectionObserver === 'undefined')
+
+  useEffect(() => {
+    if (!isLink || inView) {
+      return
+    }
+
+    const node = cellRef.current
+
+    if (!node || typeof IntersectionObserver === 'undefined') {
+      setInView(true)
+
+      return
+    }
+
+    const observer = new IntersectionObserver(
+      entries => {
+        if (entries.some(entry => entry.isIntersecting)) {
+          setInView(true)
+          observer.disconnect()
+        }
+      },
+      { rootMargin: '200px' }
+    )
+
+    observer.observe(node)
+
+    return () => observer.disconnect()
+  }, [inView, isLink])
+
+  const fetchedTitle = useLinkTitle(isLink && inView ? artifact.href : null)
   const label = isLink ? fetchedTitle || urlSlugTitleLabel(artifact.href) : artifact.label
 
   return (
-    <ArtifactCellAction
-      href={isLink ? artifact.href : undefined}
-      onClick={isLink ? undefined : () => void ctx.onOpen(artifact.href)}
-      title={label}
-    >
-      <span className="mt-0.5 grid size-6 shrink-0 place-items-center self-start rounded-md bg-(--ui-bg-tertiary) text-(--ui-text-tertiary)">
-        <Icon className="size-3.5" />
-      </span>
-      <span className={cn('min-w-0 flex-1', isLink ? 'wrap-anywhere' : 'truncate')}>
-        {label}
-        {isLink && <ExternalLinkIcon />}
-      </span>
-    </ArtifactCellAction>
+    <div className="h-full w-full" ref={cellRef}>
+      <ArtifactCellAction
+        href={isLink ? artifact.href : undefined}
+        onClick={isLink ? undefined : () => void ctx.onOpen(artifact.href)}
+        title={label}
+      >
+        <span className="mt-0.5 grid size-6 shrink-0 place-items-center self-start rounded-md bg-(--ui-bg-tertiary) text-(--ui-text-tertiary)">
+          <Icon className="size-3.5" />
+        </span>
+        <span className={cn('min-w-0 flex-1', isLink ? 'wrap-anywhere' : 'truncate')}>
+          {label}
+          {isLink && <ExternalLinkIcon />}
+        </span>
+      </ArtifactCellAction>
+    </div>
   )
 })
 
@@ -669,7 +817,10 @@ function ArtifactTable({
       </thead>
       <tbody>
         {artifacts.map(artifact => (
-          <tr className="group/artifact" key={artifact.id}>
+          <tr
+            className="group/artifact row-hover border-b border-(--ui-stroke-tertiary)/60 last:border-b-0"
+            key={artifact.id}
+          >
             {ARTIFACT_COLUMNS.map(col => {
               const Cell = col.Cell
 

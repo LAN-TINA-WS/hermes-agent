@@ -1333,6 +1333,16 @@ _GEMINI_ABNORMAL_TOOL_FINISH_REASONS = frozenset({
     "MISSING_THOUGHT_SIGNATURE",
 })
 
+_GEMINI_ABNORMAL_ABORT_FINISH_REASONS = frozenset({
+    "MALFORMED_RESPONSE",
+    "OTHER",
+    "UNEXPECTED_ERROR",
+})
+
+_GEMINI_PASSTHROUGH_FINISH_REASONS = (
+    _GEMINI_ABNORMAL_TOOL_FINISH_REASONS | _GEMINI_ABNORMAL_ABORT_FINISH_REASONS
+)
+
 
 def _map_gemini_finish_reason(reason: str) -> str:
     normalized = str(reason or "").strip().upper()
@@ -1340,6 +1350,8 @@ def _map_gemini_finish_reason(reason: str) -> str:
         return "content_filter"
     if normalized in {"MAX_TOKENS", "CONTINUATION"}:
         return "length"
+    if normalized in {"MALFORMED_RESPONSE", "UNEXPECTED_ERROR"}:
+        return "error"
     if normalized in {"", "STOP", "OTHER"}:
         return "stop"
     return "stop"
@@ -1483,7 +1495,7 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
             finish_msg,
         )
         logger.warning("Gemini response blocked on %s (%s): %s", model, raw_finish_reason, refusal)
-    elif raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+    elif raw_finish_upper in _GEMINI_PASSTHROUGH_FINISH_REASONS:
         logger.warning(
             "Gemini response abnormal finish on %s (%s): %s",
             model,
@@ -1514,7 +1526,7 @@ def translate_gemini_response(resp: Dict[str, Any], model: str) -> SimpleNamespa
         refusal=refusal,
     )
     choice = SimpleNamespace(index=0, message=message, finish_reason=finish_reason)
-    if raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+    if raw_finish_upper in _GEMINI_PASSTHROUGH_FINISH_REASONS:
         message.provider_finish_reason = raw_finish_upper
         choice.provider_finish_reason = raw_finish_upper
         if finish_msg:
@@ -1740,20 +1752,49 @@ def translate_stream_event(
                 slot = {
                     "index": len(tool_call_indices),
                     "id": fc_id or f"call_{uuid.uuid4().hex[:12]}",
+                    "name": name,
                     "last_arguments": "",
+                    "pending_arguments": "",
+                    "extra_content": None,
                     "base_key": base_key,
                     "seq": seq,
                 }
                 tool_call_indices[call_key] = slot
 
-            emitted_arguments = args_str
+            extra_content = _tool_call_extra_from_part(part)
+            if extra_content is not None:
+                slot["extra_content"] = extra_content
+            slot["name"] = name
+
+            will_continue = bool(fc.get("willContinue"))
             last_arguments = str(slot.get("last_arguments") or "")
-            if last_arguments:
+            if will_continue and not last_arguments:
+                # Gemini partial function-call streaming: hold cumulative JSON
+                # until the final chunk so we don't emit premature JSON onto
+                # downstream `+=` accumulators.
+                slot["pending_arguments"] = args_str
+                emitted_arguments = ""
+            elif last_arguments:
                 if args_str == last_arguments:
                     emitted_arguments = ""
                 elif args_str.startswith(last_arguments):
                     emitted_arguments = args_str[len(last_arguments):]
-            slot["last_arguments"] = args_str
+                    slot["last_arguments"] = args_str
+                else:
+                    # Complete JSON was already emitted for this fc_id on an
+                    # append-only `+=` stream; re-emitting full JSON would glue
+                    # `{...}{...}` into invalid JSON.
+                    logger.debug(
+                        "Ignoring non-additive functionCall args update for already-emitted id=%s name=%s",
+                        slot["id"],
+                        name,
+                    )
+                    emitted_arguments = ""
+            else:
+                emitted_arguments = args_str
+                slot["last_arguments"] = args_str
+                slot["pending_arguments"] = ""
+
             chunks.append(
                 _make_stream_chunk(
                     model=model,
@@ -1762,13 +1803,31 @@ def translate_stream_event(
                         "id": slot["id"],
                         "name": name,
                         "arguments": emitted_arguments,
-                        "extra_content": _tool_call_extra_from_part(part),
+                        "extra_content": extra_content,
                     },
                 )
             )
 
     finish_reason_raw = str(cand.get("finishReason") or "")
     if finish_reason_raw:
+        # Flush any buffered willContinue tool-call arguments before finish.
+        for slot in tool_call_indices.values():
+            pending_args = str(slot.get("pending_arguments") or "")
+            if pending_args and not slot.get("last_arguments"):
+                slot["last_arguments"] = pending_args
+                slot["pending_arguments"] = ""
+                chunks.append(
+                    _make_stream_chunk(
+                        model=model,
+                        tool_call_delta={
+                            "index": slot["index"],
+                            "id": slot["id"],
+                            "name": slot.get("name", ""),
+                            "arguments": pending_args,
+                            "extra_content": slot.get("extra_content"),
+                        },
+                    )
+                )
         if leak_filter is not None and not leak_filter.finalized:
             _append_leak_finalize_chunks(
                 chunks, leak_filter, model=model, has_tool_calls=bool(tool_call_indices)
@@ -1793,7 +1852,7 @@ def translate_stream_event(
                 finish_reason_raw,
                 refusal_text,
             )
-        elif raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+        elif raw_finish_upper in _GEMINI_PASSTHROUGH_FINISH_REASONS:
             logger.warning(
                 "Gemini streaming abnormal finish on %s (%s): %s",
                 model,
@@ -1805,7 +1864,7 @@ def translate_stream_event(
             finish_reason=mapped,
             refusal=refusal_text,
         )
-        if raw_finish_upper in _GEMINI_ABNORMAL_TOOL_FINISH_REASONS:
+        if raw_finish_upper in _GEMINI_PASSTHROUGH_FINISH_REASONS:
             finish_chunk.choices[0].provider_finish_reason = raw_finish_upper
             if finish_msg:
                 finish_chunk.choices[0].provider_finish_message = finish_msg
@@ -2002,18 +2061,26 @@ def _record_vertex_region_failure(
     model: str,
     *,
     status_code: Optional[int] = None,
-    allow_failover: Optional[bool] = None,
+    allow_failover: Optional[Any] = None,
+    retry_attempt: int = 0,
 ) -> None:
     """Record a transient/regional failure so subsequent turns prefer healthy regions."""
     if region is None:
         return
     try:
         from agent.vertex_adapter import (
-            is_vertex_region_failover_enabled,
+            get_vertex_region_failover_mode,
             mark_vertex_region_throttled,
         )
 
-        if not is_vertex_region_failover_enabled(allow_failover):
+        mode = get_vertex_region_failover_mode(allow_failover)
+        if mode == "off":
+            return
+        # In 'staged' mode, do not cool down the preferred region on its very
+        # first 429 — let outer retry #1 try the preferred region once more to
+        # preserve implicit prompt cache. Mark it throttled once attempt >= 1
+        # fails so attempt >= 2 jumps straight to healthy fallback regions.
+        if mode == "staged" and status_code == 429 and retry_attempt < 1:
             return
         mark_vertex_region_throttled(
             region, model, cooldown_sec=_vertex_failover_cooldown(status_code)
@@ -2040,7 +2107,8 @@ def _vertex_candidate_targets(
     bare_model: str,
     suffix: str,
     *,
-    allow_failover: Optional[bool] = None,
+    allow_failover: Optional[Any] = None,
+    retry_attempt: int = 0,
 ) -> list[tuple[Optional[str], str]]:
     """Return ordered ``[(region_or_none, endpoint_url), ...]`` targets for Gemini requests."""
     from urllib.parse import urlsplit
@@ -2049,7 +2117,10 @@ def _vertex_candidate_targets(
         from agent.vertex_adapter import ordered_vertex_base_urls_for_model
 
         ordered = ordered_vertex_base_urls_for_model(
-            base_url, bare_model, allow_failover=allow_failover
+            base_url,
+            bare_model,
+            allow_failover=allow_failover,
+            retry_attempt=retry_attempt,
         )
         if ordered:
             return [(reg, f"{b}/models/{bare_model}{suffix}") for reg, b in ordered]
@@ -2092,11 +2163,13 @@ class GeminiNativeClient:
         self._rejected_thought_sigs: Set[str] = set()
         self._disable_gzip: bool = False
         self._hermes_session_id: str = str(extra_kwargs.get("session_id") or "")
-        self._auto_region_failover: Optional[bool] = (
-            extra_kwargs.get("auto_region_failover")
-            if isinstance(extra_kwargs.get("auto_region_failover"), bool)
+        _raw_failover = extra_kwargs.get("auto_region_failover")
+        self._auto_region_failover: Optional[Any] = (
+            _raw_failover
+            if isinstance(_raw_failover, (bool, str))
             else None
         )
+        self._vertex_retry_attempt: int = 0
         self._status_callback: Optional[Callable[[str], None]] = None
         self._http = http_client or httpx.Client(
             timeout=timeout or httpx.Timeout(connect=15.0, read=600.0, write=180.0, pool=30.0)
@@ -2303,6 +2376,7 @@ class GeminiNativeClient:
             model,
             ":generateContent",
             allow_failover=self._auto_region_failover,
+            retry_attempt=int(getattr(self, "_vertex_retry_attempt", 0) or 0),
         )
         tried_regions: List[str] = []
         response = None
@@ -2408,6 +2482,7 @@ class GeminiNativeClient:
                         model,
                         status_code=response.status_code,
                         allow_failover=self._auto_region_failover,
+                        retry_attempt=int(getattr(self, "_vertex_retry_attempt", 0) or 0),
                     )
                 if (
                     cand_region is not None
@@ -2423,7 +2498,7 @@ class GeminiNativeClient:
                         next_region,
                     )
                     self._emit_status(
-                        f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，秒切 {next_region}..."
+                        f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，自动切至 {next_region}..."
                     )
                     move_to_next_region = True
                     break
@@ -2444,11 +2519,13 @@ class GeminiNativeClient:
         return translate_gemini_response(payload, model=model)
 
     def _stream_completion(self, *, model: str, request: Dict[str, Any], timeout: Any = None) -> Iterator[_GeminiStreamChunk]:
+        _attempt = int(getattr(self, "_vertex_retry_attempt", 0) or 0)
         candidates = _vertex_candidate_targets(
             self.base_url,
             model,
             ":streamGenerateContent?alt=sse",
             allow_failover=self._auto_region_failover,
+            retry_attempt=_attempt,
         )
 
         def _generator() -> Iterator[_GeminiStreamChunk]:
@@ -2516,6 +2593,7 @@ class GeminiNativeClient:
                                             model,
                                             status_code=response.status_code,
                                             allow_failover=self._auto_region_failover,
+                                            retry_attempt=_attempt,
                                         )
                                     if (
                                         cand_region is not None
@@ -2531,7 +2609,7 @@ class GeminiNativeClient:
                                             next_region,
                                         )
                                         self._emit_status(
-                                            f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，秒切 {next_region}..."
+                                            f"↻ Vertex 节点 {cand_region} 返回 {response.status_code}，自动切至 {next_region}..."
                                         )
                                         break
                                     raise _attach_tried_regions(
@@ -2630,11 +2708,22 @@ class AsyncGeminiNativeClient:
             return result
 
         async def _async_stream() -> Any:
-            while True:
-                done, chunk = await asyncio.to_thread(self._sync._advance_stream_iterator, result)
-                if done:
-                    break
-                yield chunk
+            try:
+                while True:
+                    done, chunk = await asyncio.to_thread(self._sync._advance_stream_iterator, result)
+                    if done:
+                        break
+                    yield chunk
+            finally:
+                close_fn = getattr(result, "close", None)
+                if callable(close_fn):
+                    try:
+                        await asyncio.shield(asyncio.to_thread(close_fn))
+                    except BaseException:
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
 
         return _async_stream()
 

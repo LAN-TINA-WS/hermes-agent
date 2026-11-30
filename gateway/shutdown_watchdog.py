@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from gateway.restart import GATEWAY_SERVICE_RESTART_EXIT_CODE
-from hermes_constants import get_hermes_home
+from hermes_constants import _get_platform_default_hermes_home
 from utils import atomic_json_write
 
 logger = logging.getLogger(__name__)
@@ -185,6 +185,33 @@ def start_loop_liveness_watchdog(
                 logger.debug("Loop liveness faulthandler dump failed", exc_info=True)
             if stop_event.is_set():
                 return
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except Exception:
+                    pass
+            # Mirror arm_shutdown_watchdog: release PID file + runtime/scoped
+            # locks BEFORE the log drain (locks must never be stranded), then
+            # drain the async log queue so the logger.critical above reaches
+            # disk before os._exit bypasses atexit.
+            try:
+                from gateway.status import (
+                    release_all_scoped_locks,
+                    release_gateway_runtime_lock,
+                    remove_pid_file,
+                )
+
+                remove_pid_file()
+                release_gateway_runtime_lock()
+                release_all_scoped_locks(owner_pid=os.getpid())
+            except Exception:
+                pass
+            try:
+                from hermes_logging import drain_log_queue
+
+                drain_log_queue(timeout=1.0)
+            except Exception:
+                pass
             # Record the watchdog exit in the lifecycle sentinel so the next
             # boot reports "watchdog hard-exit" instead of misclassifying
             # this as an unclean SIGKILL/OOM death (NS-608).
@@ -214,7 +241,7 @@ def _process_hermes_home() -> Path:
     val = os.environ.get("HERMES_HOME", "").strip()
     if val:
         return Path(val)
-    return get_hermes_home()
+    return _get_platform_default_hermes_home()
 
 
 def get_loop_heartbeat_path(home: Optional[Path] = None) -> Path:

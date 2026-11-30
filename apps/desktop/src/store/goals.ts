@@ -1,5 +1,7 @@
 import { atom } from 'nanostores'
 
+import { translateNow } from '@/i18n'
+
 import { $gateway } from './gateway'
 
 export type GoalStatus = 'active' | 'done' | 'paused' | 'waiting'
@@ -112,7 +114,7 @@ function nextGoalFromText(text: string, previous?: SessionGoal): SessionGoal | n
     return {
       detail: line.replace(/^↻\s*/, ''),
       status: 'active',
-      title: previous?.title || 'Standing goal',
+      title: previous?.title || translateNow('storeNotices.standingGoalFallback'),
       updatedAt: now
     }
   }
@@ -121,7 +123,7 @@ function nextGoalFromText(text: string, previous?: SessionGoal): SessionGoal | n
     return {
       detail: line.replace(/^⏳\s*/, ''),
       status: 'waiting',
-      title: previous?.title || 'Standing goal',
+      title: previous?.title || translateNow('storeNotices.standingGoalFallback'),
       updatedAt: now
     }
   }
@@ -130,7 +132,7 @@ function nextGoalFromText(text: string, previous?: SessionGoal): SessionGoal | n
     return {
       detail: line.replace(/^⏸\s*/, ''),
       status: 'paused',
-      title: previous?.title || 'Standing goal',
+      title: previous?.title || translateNow('storeNotices.standingGoalFallback'),
       updatedAt: now
     }
   }
@@ -139,7 +141,7 @@ function nextGoalFromText(text: string, previous?: SessionGoal): SessionGoal | n
     return {
       detail: line.replace(/^✓\s*/, ''),
       status: 'done',
-      title: previous?.title || 'Standing goal',
+      title: previous?.title || translateNow('storeNotices.standingGoalFallback'),
       updatedAt: now
     }
   }

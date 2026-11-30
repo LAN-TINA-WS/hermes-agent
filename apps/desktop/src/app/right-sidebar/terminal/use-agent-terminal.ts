@@ -41,6 +41,13 @@ export function useAgentTerminal({ active, id, procId }: { active: boolean; id: 
     return { ...base, background: surface, cursorAccent: surface }
   }
 
+  const surfaceThemeRef = useRef(surfaceTheme)
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    surfaceThemeRef.current = surfaceTheme
+  })
+
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const host = hostRef.current
@@ -70,8 +77,12 @@ export function useAgentTerminal({ active, id, procId }: { active: boolean; id: 
       linkHandler: terminalLinkHandler,
       minimumContrastRatio: 4.5,
       scrollback: 1000,
-      theme: surfaceTheme()
+      theme: surfaceThemeRef.current()
     })
+
+    // Expose the terminal before async font loading finishes so theme updates
+    // triggered during startup aren't dropped.
+    termRef.current = term
 
     const fit = new FitAddon()
     term.loadAddon(fit)
@@ -119,8 +130,8 @@ export function useAgentTerminal({ active, id, procId }: { active: boolean; id: 
         return
       }
 
+      term.options.theme = surfaceThemeRef.current()
       term.open(host)
-      termRef.current = term
       mountedRef.current = true
 
       try {

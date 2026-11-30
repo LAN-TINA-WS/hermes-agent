@@ -7,6 +7,8 @@ import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { getGlobalModelOptions } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { localizeCanonicalProvider } from '@/i18n/catalogs'
+import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { Check, ChevronDown, ChevronLeft, KeyRound, Loader2 } from '@/lib/icons'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { cn } from '@/lib/utils'
@@ -114,6 +116,7 @@ const API_KEY_OPTIONS: ApiKeyOption[] = [
 // OAuth / external providers are intentionally excluded here — they go through
 // the OAuth picker / sign-in flow, not a pasted key.
 function useApiKeyCatalog(): ApiKeyOption[] {
+  const { locale, t } = useI18n()
   const [rows, setRows] = useState<ModelOptionProvider[]>([])
 
   useEffect(() => {
@@ -139,9 +142,13 @@ function useApiKeyCatalog(): ApiKeyOption[] {
   }, [])
 
   return useMemo(() => {
-    const curatedByEnv = new Map(API_KEY_OPTIONS.map(o => [o.envKey, o]))
+    const localizedCurated = API_KEY_OPTIONS.map(o =>
+      o.id === 'local' ? { ...o, name: t.onboardingExtras.localCustomEndpoint } : o
+    )
+
+    const curatedByEnv = new Map(localizedCurated.map(o => [o.envKey, o]))
     const derived: ApiKeyOption[] = []
-    const seenEnv = new Set<string>(API_KEY_OPTIONS.map(o => o.envKey))
+    const seenEnv = new Set<string>(localizedCurated.map(o => o.envKey))
 
     for (const row of rows) {
       // Only api_key providers can be activated with a pasted key. Skip OAuth /
@@ -157,11 +164,12 @@ function useApiKeyCatalog(): ApiKeyOption[] {
       }
 
       seenEnv.add(envKey)
+      const localizedName = localizeCanonicalProvider(row.slug, { label: row.name }, locale).label
       derived.push({
         id: row.slug,
-        name: row.name,
+        name: localizedName,
         envKey,
-        description: `Direct API access to ${row.name}.`,
+        description: t.onboardingExtras.directApiAccess(localizedName),
         docsUrl: ''
       })
     }
@@ -170,14 +178,18 @@ function useApiKeyCatalog(): ApiKeyOption[] {
     // long tail is scannable.
     derived.sort((a, b) => a.name.localeCompare(b.name))
 
-    return [...API_KEY_OPTIONS.filter(o => curatedByEnv.has(o.envKey)), ...derived]
-  }, [rows])
+    return [...localizedCurated.filter(o => curatedByEnv.has(o.envKey)), ...derived]
+  }, [locale, rows, t.onboardingExtras])
 }
 
 // Exit choreography, mirroring the gateway "connecting" overlay's timing:
 // text-out (360ms: CONNECTED fades down, rest scrambles+fades) → hold (300ms)
 // → surface-out (520ms, held back by [transition-delay:660ms]). Finalize after.
 const ONBOARDING_EXIT_MS = 1180
+const ONBOARDING_ESCAPE_PRIORITY = ESCAPE_PRIORITY.overlay + 10
+
+const ONBOARDING_FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 export function DesktopOnboardingOverlay({
   enabled,
@@ -265,14 +277,107 @@ export function DesktopOnboardingOverlay({
   // do we know whether to dismiss (true) or surface the picker (false).
   // EXCEPTION: manual mode (user opened the selector from a working app to
   // add/switch a provider) shows the overlay regardless of configured state.
-  if (onboarding.configured === true && !onboarding.manual) {
-    return null
-  }
-
   // The user chose "I'll choose a provider later" on first run. Stay out of the
   // way on every subsequent launch — they re-enter via Settings → Providers
   // (manual mode), which sets manual=true and bypasses this gate.
-  if (onboarding.firstRunSkipped && !onboarding.manual) {
+  const overlayVisible =
+    !(onboarding.configured === true && !onboarding.manual) && !(onboarding.firstRunSkipped && !onboarding.manual)
+
+  const dialogRef = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (!overlayVisible) {
+      return undefined
+    }
+
+    const dialog = dialogRef.current
+    const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+
+    if (dialog && (!document.activeElement || !dialog.contains(document.activeElement))) {
+      dialog.focus({ preventScroll: true })
+    }
+
+    const releaseLayer = pushEscapeLayer(ONBOARDING_ESCAPE_PRIORITY)
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.keyCode === 229) {
+        return
+      }
+
+      if (event.key === 'Tab' && isTopEscapeLayer(ONBOARDING_ESCAPE_PRIORITY)) {
+        const container = dialogRef.current
+
+        if (!container) {
+          return
+        }
+
+        const active = document.activeElement
+
+        if (
+          active &&
+          active !== document.body &&
+          !container.contains(active) &&
+          active.closest('[role="dialog"], [role="menu"], [role="listbox"], [data-radix-popper-content-wrapper]')
+        ) {
+          return
+        }
+
+        const focusables = Array.from(container.querySelectorAll<HTMLElement>(ONBOARDING_FOCUSABLE_SELECTOR)).filter(
+          el => el.getAttribute('aria-hidden') !== 'true' && !el.closest('[inert],[aria-hidden="true"],.hidden')
+        )
+
+        if (focusables.length === 0) {
+          event.preventDefault()
+          container.focus({ preventScroll: true })
+
+          return
+        }
+
+        const first = focusables[0]!
+        const last = focusables[focusables.length - 1]!
+
+        if (event.shiftKey) {
+          if (!active || !container.contains(active) || active === container || active === first) {
+            event.preventDefault()
+            last.focus({ preventScroll: true })
+          }
+        } else if (!active || !container.contains(active) || active === last) {
+          event.preventDefault()
+          first.focus({ preventScroll: true })
+        }
+
+        return
+      }
+
+      if (event.key !== 'Escape' || event.defaultPrevented || !isTopEscapeLayer(ONBOARDING_ESCAPE_PRIORITY)) {
+        return
+      }
+
+      event.preventDefault()
+      event.stopPropagation()
+
+      if (onboarding.manual) {
+        closeManualOnboarding()
+      }
+    }
+
+    window.addEventListener('keydown', onKeyDown)
+
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      releaseLayer()
+
+      if (
+        previousFocus &&
+        previousFocus.isConnected &&
+        (!document.activeElement || document.activeElement === document.body || dialog?.contains(document.activeElement))
+      ) {
+        previousFocus.focus({ preventScroll: true })
+      }
+    }
+  }, [onboarding.manual, overlayVisible])
+
+  if (!overlayVisible) {
     return null
   }
 
@@ -302,25 +407,31 @@ export function DesktopOnboardingOverlay({
   return (
     <div
       className={cn(
-        'fixed inset-0 z-(--z-onboarding) flex items-center justify-center bg-(--ui-chat-surface-background) p-6 transition-opacity duration-[520ms] ease-out',
+        'fixed inset-0 z-(--z-onboarding) flex items-center justify-center overflow-y-auto bg-(--ui-chat-surface-background) p-6 transition-opacity duration-[520ms] ease-out',
         // On the bare confirm screen, hold the surface (text-out + hold) so the
         // per-element exit plays before it dissolves.
         bare && leaving ? '[transition-delay:660ms]' : '',
         leaving ? 'pointer-events-none opacity-0' : 'opacity-100'
       )}
+      data-overlay-surface=""
     >
       <div
+        aria-label={t.onboarding.headerTitle}
+        aria-modal="true"
         className={cn(
-          'relative w-full max-w-[45rem] transition-all duration-500 ease-out',
+          'relative my-auto w-full max-w-[45rem] outline-none transition-all duration-500 ease-out',
           bare
             ? ''
-            : 'overflow-hidden rounded-xl border border-(--stroke-nous) bg-(--ui-chat-bubble-background) shadow-nous',
+            : 'flex max-h-full flex-col overflow-hidden rounded-xl border border-(--stroke-nous) bg-(--ui-chat-bubble-background) shadow-nous',
           // Bare confirm screen orchestrates its own per-element exit; the
           // carded states use the simple lift/blur dissolve.
           leaving && !bare
             ? '-translate-y-1 scale-[0.985] opacity-0 blur-[2px]'
             : 'translate-y-0 scale-100 opacity-100 blur-0'
         )}
+        ref={dialogRef}
+        role="dialog"
+        tabIndex={-1}
       >
         {showPicker || !ready ? <Header /> : null}
         {onboarding.manual ? (
@@ -334,7 +445,7 @@ export function DesktopOnboardingOverlay({
             <Codicon name="close" size="1rem" />
           </Button>
         ) : null}
-        <div className="grid gap-3 p-5">
+        <div className="grid min-h-0 flex-1 gap-3 overflow-y-auto p-5">
           {reason ? <ReasonNotice reason={reason} /> : null}
           {ready ? (
             showPicker ? (
@@ -639,7 +750,9 @@ export function ApiKeyForm({
             type="button"
           >
             <div className="flex items-center justify-between gap-2">
-              <span className="text-sm font-medium">{o.name}</span>
+              <span className="text-sm font-medium">
+                {o.id === 'local' ? t.onboardingExtras.localCustomEndpoint : o.name}
+              </span>
               {isSet?.(o.envKey) ? <Check className="size-3.5 text-muted-foreground" /> : null}
             </div>
             {(t.onboarding.apiKeyOptions[o.id]?.short ?? o.short) ? (

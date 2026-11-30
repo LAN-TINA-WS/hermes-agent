@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
+import { useI18n } from '@/i18n'
 import { $gateway } from '@/store/gateway'
 
 import { useBillingApi } from './api'
@@ -26,6 +27,8 @@ interface StepUpVerificationPayload {
 }
 
 export function useStepUpFlow() {
+  const { t } = useI18n()
+  const billingCopy = t.settings.billing
   const api = useBillingApi()
   const gateway = useStore($gateway)
   const queryClient = useQueryClient()
@@ -107,7 +110,7 @@ export function useStepUpFlow() {
     unsubscribe()
 
     if (!result.ok) {
-      const resolved = resolveRefusal(result.refusal)
+      const resolved = resolveRefusal(result.refusal, billingCopy.errors)
 
       setMessage({
         kind: 'error',
@@ -121,8 +124,8 @@ export function useStepUpFlow() {
     if (!result.data.granted) {
       setMessage({
         kind: 'error',
-        text: 'Verification finished without allowing Remote Spending for this terminal.',
-        title: 'Verification was not approved'
+        text: billingCopy.stepUp.notApprovedBody,
+        title: billingCopy.stepUp.notApprovedTitle
       })
 
       return
@@ -134,10 +137,10 @@ export function useStepUpFlow() {
     ])
     setMessage({
       kind: 'success',
-      text: 'Remote Spending is allowed for this terminal.',
-      title: 'Verification complete'
+      text: billingCopy.stepUp.completeBody,
+      title: billingCopy.stepUp.completeTitle
     })
-  }, [api, gateway, queryClient, unsubscribe])
+  }, [api, billingCopy, gateway, queryClient, unsubscribe])
 
   return { dismiss, message, openVerification, phase, start, verification }
 }

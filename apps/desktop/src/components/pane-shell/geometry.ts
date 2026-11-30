@@ -13,7 +13,9 @@
 
 import { type RefObject, useLayoutEffect, useState, useSyncExternalStore } from 'react'
 
+import { findGroupOfPane } from '@/components/pane-shell/tree/model'
 import { $layoutTree } from '@/components/pane-shell/tree/store'
+import { $registryVersion } from '@/contrib/registry'
 import { $connection } from '@/store/session'
 
 // ---------------------------------------------------------------------------
@@ -171,26 +173,35 @@ let onSashDragEnd: null | (() => void) = null
 let layoutTransitionDepth = 0
 const layoutTransitionEndListeners = new Set<() => void>()
 
+function flushLayoutTransitionEnd() {
+  if (sashDragDepth > 0 || layoutTransitionDepth > 0) {
+    return
+  }
+
+  onSashDragEnd?.()
+  layoutTransitionEndListeners.forEach(cb => cb())
+}
+
 export function beginSashDrag() {
   sashDragDepth += 1
 }
 
 export function endSashDrag() {
-  sashDragDepth = Math.max(0, sashDragDepth - 1)
-
-  if (sashDragDepth === 0) {
-    onSashDragEnd?.()
+  if (sashDragDepth <= 0) {
+    return
   }
+
+  sashDragDepth -= 1
+  flushLayoutTransitionEnd()
 }
 
 /**
  * Defer global `:root` geometry var writes and xterm `fit()` bursts while a
  * docked pane split is smoothly expanding or collapsing, then flush exactly
- * once when every in-flight pane animation settles.
+ * once when every in-flight pane animation or sash drag settles.
  */
 export function beginLayoutTransition() {
   layoutTransitionDepth += 1
-  beginSashDrag()
 }
 
 export function endLayoutTransition() {
@@ -199,15 +210,11 @@ export function endLayoutTransition() {
   }
 
   layoutTransitionDepth -= 1
-  endSashDrag()
-
-  if (layoutTransitionDepth === 0) {
-    layoutTransitionEndListeners.forEach(cb => cb())
-  }
+  flushLayoutTransitionEnd()
 }
 
 export function isLayoutTransitioning(): boolean {
-  return layoutTransitionDepth > 0
+  return layoutTransitionDepth > 0 || sashDragDepth > 0
 }
 
 export function subscribeLayoutTransitionEnd(cb: () => void): () => void {
@@ -218,7 +225,7 @@ export function subscribeLayoutTransitionEnd(cb: () => void): () => void {
   }
 }
 
-const sashDragging = () => sashDragDepth > 0
+const sashDragging = () => sashDragDepth > 0 || layoutTransitionDepth > 0
 
 /**
  * Publish the workspace zone's viewport edges as root CSS vars:
@@ -233,29 +240,64 @@ const sashDragging = () => sashDragDepth > 0
 export function publishWorkspaceGeometry(): () => void {
   const root = document.documentElement
   let el: HTMLElement | null = null
+  let groupEl: HTMLElement | null = null
   let lastLeft = NaN
   let lastRight = NaN
+  let disposed = false
+  let rafId: number | null = null
+
+  const resolveWorkspaceElement = (): HTMLElement | null => {
+    const anchor = document.querySelector<HTMLElement>('[data-session-anchor="workspace"]')
+
+    if (anchor) {
+      return anchor
+    }
+
+    const pane = document.querySelector<HTMLElement>('[data-pane-id="workspace"]')
+
+    if (pane) {
+      return pane
+    }
+
+    const tree = $layoutTree.get()
+    const group = tree ? findGroupOfPane(tree, 'workspace') : null
+
+    return group ? document.querySelector<HTMLElement>(`[data-tree-group="${group.id}"]`) : null
+  }
 
   const ro = new ResizeObserver(() => measure())
 
   const measure = () => {
     // DEFER during a sash drag (see beginSashDrag above) — republished once on
     // release via the onSashDragEnd hook registered below.
-    if (sashDragging()) {
+    if (disposed || sashDragging()) {
       return
     }
 
-    const next = document.querySelector<HTMLElement>('[data-session-anchor="workspace"]')
+    const next = resolveWorkspaceElement()
+    const nextGroup = next?.closest<HTMLElement>('[data-tree-group]') ?? null
 
-    if (next !== el) {
+    if (next !== el || nextGroup !== groupEl) {
       if (el) {
         ro.unobserve(el)
       }
 
+      if (groupEl && groupEl !== el) {
+        ro.unobserve(groupEl)
+      }
+
       el = next
+      groupEl = nextGroup
 
       if (el) {
         ro.observe(el)
+      }
+
+      // Also observe the enclosing tree-group so if the inner chat anchor
+      // detaches on a full-page route (/skills, /messaging, /artifacts),
+      // sidebar resizes still re-trigger measure() and fall back cleanly.
+      if (groupEl && groupEl !== el) {
+        ro.observe(groupEl)
       }
     }
 
@@ -280,17 +322,40 @@ export function publishWorkspaceGeometry(): () => void {
     }
   }
 
+  const scheduleMeasure = () => {
+    if (disposed || rafId !== null) {
+      return
+    }
+
+    rafId = requestAnimationFrame(() => {
+      rafId = null
+
+      if (!disposed) {
+        measure()
+      }
+    })
+  }
+
   // Tree mutations move zones without resizing them (⌘\ flip) — re-measure a
-  // frame later, after the DOM committed. RO covers width changes (sash drags,
-  // side collapses); window resize covers the rest.
-  const unsubTree = $layoutTree.listen(() => requestAnimationFrame(measure))
+  // frame later, after the DOM committed. Registry updates (e.g. route switch
+  // toggling workspace headerVeto) re-bind `el` if the chat anchor unmounted.
+  const unsubTree = $layoutTree.listen(scheduleMeasure)
+  const unsubRegistry = $registryVersion.listen(scheduleMeasure)
   // Drag released → publish the final geometry the deferral above skipped.
-  onSashDragEnd = () => requestAnimationFrame(measure)
+  onSashDragEnd = scheduleMeasure
   window.addEventListener('resize', measure)
   measure()
 
   return () => {
+    disposed = true
+
+    if (rafId !== null) {
+      cancelAnimationFrame(rafId)
+      rafId = null
+    }
+
     unsubTree()
+    unsubRegistry()
     onSashDragEnd = null
     window.removeEventListener('resize', measure)
     ro.disconnect()

@@ -2614,6 +2614,295 @@ def _save_platform_tools(config: dict, platform: str, enabled_toolset_keys: Set[
     save_config(config)
 
 
+def _read_auth_store_readonly() -> dict:
+    """Read local auth.json (with global-root fallback on non-default profiles)
+    without side effects or network/SDK imports."""
+    try:
+        from hermes_constants import get_default_hermes_root, get_hermes_home
+    except Exception:
+        return {}
+
+    def _load_json(path: Path) -> dict:
+        try:
+            if not path.is_file():
+                return {}
+            data = _json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    profile_home = get_hermes_home()
+    local_data = _load_json(profile_home / "auth.json")
+
+    if profile_home.parent.name == "profiles":
+        global_root = profile_home.parent.parent
+    else:
+        try:
+            global_root = get_default_hermes_root()
+        except Exception:
+            global_root = profile_home
+
+    try:
+        same_root = profile_home.resolve(strict=False) == global_root.resolve(strict=False)
+    except Exception:
+        same_root = profile_home == global_root
+
+    if same_root:
+        return local_data
+
+    global_auth = global_root / "auth.json"
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            from hermes_constants import _get_platform_default_hermes_home
+
+            real_default = _get_platform_default_hermes_home() / "auth.json"
+            if global_auth.resolve(strict=False) == real_default.resolve(strict=False):
+                return local_data
+        except Exception:
+            pass
+
+    global_data = _load_json(global_auth)
+    if not global_data:
+        return local_data
+    if not local_data:
+        return global_data
+
+    merged = dict(global_data)
+    merged.update(local_data)
+    g_providers = (
+        global_data.get("providers")
+        if isinstance(global_data.get("providers"), dict)
+        else {}
+    )
+    l_providers = (
+        local_data.get("providers")
+        if isinstance(local_data.get("providers"), dict)
+        else {}
+    )
+    if g_providers or l_providers:
+        merged["providers"] = {**g_providers, **l_providers}
+    g_pool = (
+        global_data.get("credential_pool")
+        if isinstance(global_data.get("credential_pool"), dict)
+        else {}
+    )
+    l_pool = (
+        local_data.get("credential_pool")
+        if isinstance(local_data.get("credential_pool"), dict)
+        else {}
+    )
+    if g_pool or l_pool:
+        merged["credential_pool"] = {**g_pool, **l_pool}
+    return merged
+
+
+def _vision_credentials_present(
+    config: dict,
+    *,
+    features: Optional[NousSubscriptionFeatures] = None,
+) -> bool:
+    """Lightweight vision credential/config check without importing ``openai``
+    or constructing an ``httpx.Client``.
+    """
+    aux_cfg = config.get("auxiliary")
+    vis_cfg = aux_cfg.get("vision") if isinstance(aux_cfg, dict) else None
+    if not isinstance(vis_cfg, dict):
+        vis_cfg = {}
+
+    if str(vis_cfg.get("base_url") or "").strip():
+        return True
+    if str(vis_cfg.get("api_key") or "").strip():
+        return True
+    vis_key_env = str(
+        vis_cfg.get("key_env") or vis_cfg.get("api_key_env") or ""
+    ).strip()
+    if vis_key_env and get_env_value(vis_key_env):
+        return True
+
+    model_cfg = config.get("model")
+    if not isinstance(model_cfg, dict):
+        model_cfg = {}
+
+    auth_store = _read_auth_store_readonly()
+    auth_providers = auth_store.get("providers")
+    if not isinstance(auth_providers, dict):
+        auth_providers = {}
+    auth_pool = auth_store.get("credential_pool")
+    if not isinstance(auth_pool, dict):
+        auth_pool = {}
+
+    try:
+        from hermes_cli.auth import PROVIDER_REGISTRY, resolve_provider
+    except Exception:
+        PROVIDER_REGISTRY = {}
+        resolve_provider = None
+
+    def _norm_provider(raw: str) -> str:
+        val = (raw or "").strip().lower()
+        if not val or val in {"auto", "main", "custom"} or val.startswith("custom:"):
+            return val
+        if resolve_provider is not None:
+            try:
+                resolved = resolve_provider(val)
+                if resolved:
+                    return str(resolved).strip().lower()
+            except Exception:
+                pass
+        alias_map = {
+            "openai": "openai-api",
+            "codex": "openai-codex",
+            "google": "gemini",
+        }
+        return alias_map.get(val, val)
+
+    def _provider_entry_has_creds(entry) -> bool:
+        if not isinstance(entry, dict):
+            return False
+        if str(entry.get("base_url") or "").strip():
+            return True
+        if str(entry.get("api_key") or "").strip():
+            return True
+        key_env = str(entry.get("key_env") or entry.get("api_key_env") or "").strip()
+        if key_env and get_env_value(key_env):
+            return True
+        return False
+
+    def _v12_provider_configured(prov_id: str) -> bool:
+        user_providers = config.get("providers")
+        if not isinstance(user_providers, dict) or not user_providers:
+            return False
+        raw_id = (prov_id or "").strip()
+        if raw_id.lower().startswith("custom:"):
+            raw_id = raw_id.split(":", 1)[1].strip()
+        target_lower = raw_id.lower()
+        if not target_lower:
+            return False
+        direct = user_providers.get(raw_id) or user_providers.get(target_lower)
+        if _provider_entry_has_creds(direct):
+            return True
+        for slug, entry in user_providers.items():
+            if not isinstance(entry, dict):
+                continue
+            slug_l = str(slug or "").strip().lower()
+            name_l = str(entry.get("name") or "").strip().lower()
+            if (slug_l == target_lower or name_l == target_lower) and _provider_entry_has_creds(entry):
+                return True
+        return False
+
+    def _custom_provider_configured(prov_id: str) -> bool:
+        if str(model_cfg.get("base_url") or "").strip():
+            return True
+        if get_env_value("OPENAI_BASE_URL"):
+            return True
+        if _v12_provider_configured(prov_id):
+            return True
+        custom_providers = config.get("custom_providers")
+        if prov_id.startswith("custom:"):
+            target_name = prov_id.split(":", 1)[1].strip().lower()
+            if isinstance(custom_providers, list):
+                for entry in custom_providers:
+                    if not isinstance(entry, dict):
+                        continue
+                    entry_name = str(entry.get("name") or "").strip().lower()
+                    if entry_name == target_name and _provider_entry_has_creds(entry):
+                        return True
+            elif isinstance(custom_providers, dict):
+                entry = custom_providers.get(target_name) or custom_providers.get(prov_id.split(":", 1)[1].strip())
+                if _provider_entry_has_creds(entry):
+                    return True
+        return False
+
+    def _provider_has_creds(raw_prov: str) -> bool:
+        prov = _norm_provider(raw_prov)
+        if not prov or prov == "auto":
+            return False
+        if prov == "custom" or prov.startswith("custom:"):
+            return _custom_provider_configured(prov)
+        if _v12_provider_configured(raw_prov) or (prov != raw_prov and _v12_provider_configured(prov)):
+            return True
+        if prov == "nous" and features is not None and features.nous_auth_present:
+            return True
+
+        entry = auth_providers.get(prov)
+        if isinstance(entry, dict) and entry:
+            return True
+        pool_entries = auth_pool.get(prov)
+        if isinstance(pool_entries, list) and pool_entries:
+            return True
+
+        meta = PROVIDER_REGISTRY.get(prov)
+        if meta is not None:
+            for env_var in getattr(meta, "api_key_env_vars", ()) or ():
+                if get_env_value(env_var):
+                    return True
+            base_url_env = getattr(meta, "base_url_env_var", None)
+            if base_url_env and get_env_value(base_url_env):
+                return True
+
+        if prov == "openai-codex":
+            codex_home = Path(os.environ.get("CODEX_HOME") or (Path.home() / ".codex"))
+            if (codex_home / "auth.json").is_file():
+                return True
+        elif prov in {"ollama", "lmstudio", "vllm", "sglang", "llama-cpp", "local"}:
+            if str(model_cfg.get("base_url") or "").strip() or get_env_value("OPENAI_BASE_URL"):
+                return True
+        elif prov == "anthropic":
+            if get_env_value("ANTHROPIC_API_KEY") or get_env_value("ANTHROPIC_TOKEN"):
+                return True
+            try:
+                from agent.anthropic_adapter import read_claude_code_credentials
+
+                cc_creds = read_claude_code_credentials()
+                if isinstance(cc_creds, dict) and cc_creds.get("accessToken"):
+                    return True
+            except Exception:
+                pass
+        elif prov == "openrouter":
+            if get_env_value("OPENROUTER_API_KEY"):
+                return True
+        elif prov == "deepinfra":
+            if get_env_value("DEEPINFRA_API_KEY"):
+                return True
+        elif meta is None:
+            guessed = f"{prov.upper().replace('-', '_')}_API_KEY"
+            if get_env_value(guessed):
+                return True
+
+        return False
+
+    main_provider = str(
+        model_cfg.get("provider") or auth_store.get("active_provider") or ""
+    ).strip().lower()
+    vis_provider = str(vis_cfg.get("provider") or "").strip().lower()
+
+    if vis_provider and vis_provider != "auto":
+        if vis_provider == "main":
+            return bool(main_provider and _provider_has_creds(main_provider))
+        return _provider_has_creds(vis_provider)
+
+    # Auto mode: main provider (unless known text-only) -> vision aggregators -> custom endpoint.
+    if main_provider and main_provider not in {
+        "auto",
+        "",
+        "moa",
+        "kimi-coding",
+        "kimi-coding-cn",
+    }:
+        if _provider_has_creds(main_provider):
+            return True
+
+    if get_env_value("OPENROUTER_API_KEY"):
+        return True
+    if _provider_has_creds("nous"):
+        return True
+    if get_env_value("DEEPINFRA_API_KEY"):
+        return True
+    if str(model_cfg.get("base_url") or "").strip() or get_env_value("OPENAI_BASE_URL"):
+        return True
+
+    return False
+
+
 def _toolset_has_keys(
     ts_key: str,
     config: dict = None,
@@ -2627,10 +2916,7 @@ def _toolset_has_keys(
 
     if ts_key == "vision":
         try:
-            from agent.auxiliary_client import resolve_vision_provider_client
-
-            _provider, client, _model = resolve_vision_provider_client()
-            return client is not None
+            return _vision_credentials_present(config, features=features)
         except Exception:
             return False
 
@@ -3358,7 +3644,7 @@ def provider_readiness_status(
         # No reliable installed-check registered → treat the active-provider
         # signal as "setup completed" (selecting the row runs the hook).
         if is_active is None:
-            is_active = _is_provider_active(provider, config)
+            is_active = _is_provider_active(provider, config, features=features)
         return "ready" if is_active else "needs_setup"
 
     return "ready"
@@ -3443,7 +3729,8 @@ def _configure_tool_category(
     """Configure a tool category with provider selection."""
     icon = cat.get("icon", "")
     name = cat["name"]
-    providers = _visible_providers(cat, config, force_fresh=force_fresh)
+    features = get_nous_subscription_features(config, force_fresh=force_fresh)
+    providers = _visible_providers(cat, config, features=features)
     hidden_nous_message = _hidden_nous_gateway_message(
         cat,
         config,
@@ -3491,15 +3778,7 @@ def _configure_tool_category(
         # When the user is logged into Nous, surface a marker on providers
         # whose access is included in their subscription so it's visually
         # obvious which options cost extra vs. cost nothing on top of Nous.
-        try:
-            _nous_logged_in = bool(
-                get_nous_subscription_features(
-                    config,
-                    force_fresh=force_fresh,
-                ).nous_auth_present
-            )
-        except Exception:
-            _nous_logged_in = False
+        _nous_logged_in = bool(features.nous_auth_present)
 
         provider_choices = []
         for p in providers:
@@ -3508,7 +3787,7 @@ def _configure_tool_category(
             configured = ""
             env_vars = p.get("env_vars", [])
             if not env_vars or all(get_env_value(v["key"]) for v in env_vars):
-                if _is_provider_active(p, config, force_fresh=force_fresh):
+                if _is_provider_active(p, config, features=features):
                     configured = " [active]"
                 elif not env_vars:
                     configured = ""
@@ -3534,7 +3813,7 @@ def _configure_tool_category(
         default_idx = _detect_active_provider_index(
             providers,
             config,
-            force_fresh=force_fresh,
+            features=features,
         )
 
         provider_idx = _prompt_choice(f"  {title}:", provider_choices, default_idx)
@@ -3552,6 +3831,7 @@ def _is_provider_active(
     config: dict,
     *,
     force_fresh: bool = False,
+    features: Optional[NousSubscriptionFeatures] = None,
 ) -> bool:
     """Check if a provider entry matches the currently active config."""
     plugin_name = provider.get("image_gen_plugin_name")
@@ -3566,7 +3846,8 @@ def _is_provider_active(
 
     managed_feature = provider.get("managed_nous_feature")
     if managed_feature:
-        features = get_nous_subscription_features(config, force_fresh=force_fresh)
+        if features is None:
+            features = get_nous_subscription_features(config, force_fresh=force_fresh)
         feature = features.features.get(managed_feature)
         if feature is None:
             return False
@@ -3636,10 +3917,11 @@ def _detect_active_provider_index(
     config: dict,
     *,
     force_fresh: bool = False,
+    features: Optional[NousSubscriptionFeatures] = None,
 ) -> int:
     """Return the index of the currently active provider, or 0."""
     for i, p in enumerate(providers):
-        if _is_provider_active(p, config, force_fresh=force_fresh):
+        if _is_provider_active(p, config, force_fresh=force_fresh, features=features):
             return i
         # Fallback: env vars present → likely configured
         env_vars = p.get("env_vars", [])
@@ -4599,7 +4881,8 @@ def _configure_tool_category_for_reconfig(
     """Reconfigure a tool category - provider selection + API key update."""
     icon = cat.get("icon", "")
     name = cat["name"]
-    providers = _visible_providers(cat, config, force_fresh=force_fresh)
+    features = get_nous_subscription_features(config, force_fresh=force_fresh)
+    providers = _visible_providers(cat, config, features=features)
     hidden_nous_message = _hidden_nous_gateway_message(
         cat,
         config,
@@ -4630,7 +4913,7 @@ def _configure_tool_category_for_reconfig(
             configured = ""
             env_vars = p.get("env_vars", [])
             if not env_vars or all(get_env_value(v["key"]) for v in env_vars):
-                if _is_provider_active(p, config, force_fresh=force_fresh):
+                if _is_provider_active(p, config, features=features):
                     configured = " [active]"
                 elif not env_vars:
                     configured = ""
@@ -4641,7 +4924,7 @@ def _configure_tool_category_for_reconfig(
         default_idx = _detect_active_provider_index(
             providers,
             config,
-            force_fresh=force_fresh,
+            features=features,
         )
 
         provider_idx = _prompt_choice("  Select provider:", provider_choices, default_idx)

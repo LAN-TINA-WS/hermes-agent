@@ -76,8 +76,10 @@ export function TreeEditBar() {
 
   return (
     <div
+      aria-label={t.zones.editTitle}
       className="absolute z-50 flex w-[26rem] max-w-[calc(100%-2rem)] flex-col rounded-xl border border-(--ui-stroke-secondary) bg-popover text-popover-foreground shadow-2xl [-webkit-app-region:no-drag]"
       ref={cardRef}
+      role="dialog"
       style={pos ? { left: pos.x, top: pos.y } : { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }}
     >
       {/* Header doubles as the drag handle (Panel-style title + actions). */}

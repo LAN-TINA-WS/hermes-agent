@@ -180,6 +180,11 @@ LAZY_DEPS: dict[str, tuple[str, ...]] = {
         "sounddevice==0.5.5",
         "numpy==2.4.3",
     ),
+    # Chinese keyword spotting (WenetSpeech ppinyin) uses pypinyin inside
+    # sherpa_onnx.text2token(tokens_type="ppinyin").
+    "wake.sherpa.zh": (
+        "pypinyin==0.55.0",
+    ),
     "wake.porcupine": (
         "pvporcupine==4.0.3",
         "sounddevice==0.5.5",

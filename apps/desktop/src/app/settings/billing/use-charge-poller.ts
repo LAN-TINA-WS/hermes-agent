@@ -7,6 +7,9 @@ import {
 import { useQueryClient } from '@tanstack/react-query'
 import { useCallback, useRef, useState } from 'react'
 
+import { TRANSLATIONS, type Translations, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import type { BillingApi, BillingRefusal } from './api'
 import { useBillingApi } from './api'
 import { resolveRefusal } from './errors'
@@ -14,6 +17,10 @@ import type { BillingChargeStatusResponse } from './types'
 
 export const CHARGE_POLL_INTERVAL_MS = SETTLEMENT_POLL_INTERVAL_MS
 export const CHARGE_POLL_CAP_MS = SETTLEMENT_POLL_CAP_MS
+
+type BillingCopy = Translations['settings']['billing']
+
+const defaultBillingCopy = (): BillingCopy => TRANSLATIONS[getRuntimeI18nLocale()].settings.billing
 
 export type ChargeFlowPhase = 'charging' | 'done' | 'idle' | 'polling'
 
@@ -43,6 +50,7 @@ export interface ChargePollClock {
 }
 
 export interface ChargePollOptions extends ChargePollClock {
+  copy?: BillingCopy
   portalUrl?: null | string
 }
 
@@ -68,6 +76,8 @@ export async function pollChargeSettlement(
 ): Promise<ChargeFlowOutcome> {
   const sleep = opts.sleep ?? defaultSleep
   const now = opts.now ?? Date.now
+  const copy = opts.copy ?? defaultBillingCopy()
+  const p = copy.poller
   const observed: { refusal?: BillingRefusal; status?: BillingChargeStatusResponse } = {}
 
   const settlement = await driveChargeSettlement({
@@ -96,51 +106,51 @@ export async function pollChargeSettlement(
       return {
         amountUsd: settlement.status.amount_usd,
         kind: 'success',
-        message: settlement.status.amount_usd ? `$${settlement.status.amount_usd} added.` : 'Credits added.'
+        message: settlement.status.amount_usd ? p.amountAdded(settlement.status.amount_usd) : p.creditsAdded
       }
 
     case 'failed':
       return {
         action: { type: 'retry' },
         kind: 'failure',
-        message: renderChargeFailed(settlement.status.reason),
+        message: renderChargeFailed(settlement.status.reason, p),
         retryFreshKey: true,
-        title: 'Charge failed'
+        title: p.chargeFailed
       }
     case 'ambiguous': {
       if (settlement.status && refusalPolicy(settlement.error).ambiguousMidPoll) {
         const refusal = observed.refusal ?? refusalFromStatus(settlement.error, settlement.status)
-        const resolved = resolveRefusal(refusal)
+        const resolved = resolveRefusal(refusal, copy.errors)
         const portalUrl = resolved.action.type === 'portal' ? resolved.action.url : refusal.portalUrl
 
         return {
           kind: 'ambiguous',
-          message: `${resolved.message} Your last charge's outcome is unconfirmed - check your balance/history before retrying.`,
+          message: p.outcomeUnconfirmedBody(resolved.message),
           portalUrl: portalUrl ?? opts.portalUrl ?? undefined,
-          title: 'Charge outcome unconfirmed'
+          title: p.outcomeUnconfirmedTitle
         }
       }
 
       return {
         kind: 'failure',
-        message: observed.refusal?.message || 'Could not check the charge.',
+        message: observed.refusal?.message || p.couldNotCheckBody,
         retryFreshKey: true,
-        title: 'Could not check charge'
+        title: p.couldNotCheckTitle
       }
     }
 
     case 'refused':
       return {
         kind: 'failure',
-        message: observed.refusal?.message || settlement.status.message || 'Could not check the charge.',
+        message: observed.refusal?.message || settlement.status.message || p.couldNotCheckBody,
         retryFreshKey: true,
-        title: 'Could not check charge'
+        title: p.couldNotCheckTitle
       }
 
     case 'cancelled':
 
     case 'timed_out':
-      return timeoutOutcome(observed.status?.ok ? (observed.status.portal_url ?? opts.portalUrl) : opts.portalUrl)
+      return timeoutOutcome(observed.status?.ok ? (observed.status.portal_url ?? opts.portalUrl) : opts.portalUrl, p)
   }
 }
 
@@ -173,6 +183,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export function useChargeFlow() {
+  const { t } = useI18n()
+  const billingCopy = t.settings.billing
   const api = useBillingApi()
   const queryClient = useQueryClient()
   const [phase, setPhase] = useState<ChargeFlowPhase>('idle')
@@ -206,7 +218,7 @@ export function useChargeFlow() {
       const chargeResult = await api.charge(amountUsd, idempotencyKey)
 
       if (!chargeResult.ok) {
-        const resolved = resolveRefusal(chargeResult.refusal)
+        const resolved = resolveRefusal(chargeResult.refusal, billingCopy.errors)
 
         const action =
           resolved.action.type === 'portal'
@@ -239,9 +251,9 @@ export function useChargeFlow() {
       if (!chargeId) {
         setOutcome({
           kind: 'failure',
-          message: 'The billing service accepted the request but did not return a charge id.',
+          message: billingCopy.poller.untrackedBody,
           retryFreshKey: true,
-          title: 'Charge could not be tracked'
+          title: billingCopy.poller.untrackedTitle
         })
         setPhaseState('done')
 
@@ -251,6 +263,7 @@ export function useChargeFlow() {
       setPhaseState('polling')
 
       const pollOutcome = await pollChargeSettlement(api, chargeId, {
+        copy: billingCopy,
         portalUrl: chargeResult.data.portal_url
       })
 
@@ -261,7 +274,7 @@ export function useChargeFlow() {
         void queryClient.invalidateQueries({ queryKey: ['billing', 'state'] })
       }
     },
-    [api, queryClient, setPhaseState]
+    [api, billingCopy, queryClient, setPhaseState]
   )
 
   return { outcome, phase, reset, start }
@@ -271,27 +284,27 @@ function shouldReuseIdempotencyKey(refusal: BillingRefusal): boolean {
   return retryableSendKinds.has(refusal.kind)
 }
 
-function timeoutOutcome(portalUrl?: null | string): ChargeFlowOutcome {
+function timeoutOutcome(portalUrl: null | string | undefined, copy: BillingCopy['poller']): ChargeFlowOutcome {
   return {
     kind: 'ambiguous',
-    message: 'Charge may still settle. Check the portal before retrying.',
+    message: copy.stillProcessingBody,
     portalUrl: portalUrl ?? undefined,
-    title: 'Still processing after 5 minutes'
+    title: copy.stillProcessingTitle
   }
 }
 
-function renderChargeFailed(reason?: null | string): string {
+function renderChargeFailed(reason: null | string | undefined, copy: BillingCopy['poller']): string {
   switch ((reason || '').trim()) {
     case 'authentication_required':
-      return 'Your bank requires verification (3DS). Complete it on the portal to finish this purchase.'
+      return copy.bankVerificationRequired
 
     case 'payment_method_expired':
-      return 'Your card has expired. Update it on the portal.'
+      return copy.cardExpired
 
     case 'card_declined':
-      return 'Your card was declined. Try another card on the portal.'
+      return copy.cardDeclined
 
     default:
-      return `The charge didn't go through (${reason || 'processing_error'}).`
+      return copy.didNotGoThrough(reason || 'processing_error')
   }
 }

@@ -13,11 +13,11 @@ source: https://github.com/CyberSamuraiX/hermes-n8n-mcp
 # existing `_save_mcp_server()` helper in hermes_cli/mcp_config.py.
 transport:
   type: stdio
-  # For git-installed servers, ${INSTALL_DIR} is substituted at install time
-  # with the path the catalog cloned the repo into. The catalog never
-  # auto-updates: the user re-runs `hermes mcp install official/n8n` to
-  # refresh.
-  command: "${INSTALL_DIR}/.venv/bin/python"
+  # For git-installed servers, ${INSTALL_DIR} and ${VENV_PYTHON} are substituted
+  # at install time with cross-platform paths (e.g. .venv/Scripts/python.exe on
+  # Windows, .venv/bin/python on POSIX). The catalog never auto-updates: the
+  # user re-runs `hermes mcp install official/n8n` to refresh.
+  command: "${VENV_PYTHON}"
   args:
     - "${INSTALL_DIR}/server.py"
 
@@ -35,8 +35,8 @@ install:
   ref: 7a9ae00795593aa1fdb4e61ecd640e8bfd0c3841
   # Bootstrap commands run inside the cloned directory after clone.
   bootstrap:
-    - "python3 -m venv .venv"
-    - ".venv/bin/pip install -r requirements.txt"
+    - '"${PYTHON}" -m venv .venv'
+    - '"${VENV_PIP}" install -r requirements.txt'
 
 # Authentication. Three shapes:
 #   type: api_key  — prompt for env vars, write to ~/.hermes/.env

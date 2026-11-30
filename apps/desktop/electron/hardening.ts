@@ -84,12 +84,25 @@ function encryptDesktopSecret(value, safeStorageApi) {
   }
 }
 
-function sensitiveFileBlockReason(filePath) {
-  const normalized = String(filePath || '')
+function sanitizeFinalSegmentForCheck(rawPath: string): { normalized: string; basename: string } {
+  const replaced = String(rawPath || '')
     .replace(/\\/g, '/')
     .toLowerCase()
+  const lastSlash = replaced.lastIndexOf('/')
+  const dirPart = lastSlash >= 0 ? replaced.slice(0, lastSlash + 1) : ''
+  const rawSegment = lastSlash >= 0 ? replaced.slice(lastSlash + 1) : replaced
+  // Strip Windows NTFS ADS suffix (`::$DATA`) and trailing dots/spaces on final segment.
+  const segmentWithoutDrive = lastSlash < 0 ? rawSegment.replace(/^[a-z]:/, '') : rawSegment
+  const cleanBase = segmentWithoutDrive.replace(/:.*$/, '').replace(/[. ]+$/, '')
 
-  const basename = path.basename(normalized)
+  return {
+    normalized: `${dirPart}${cleanBase}`,
+    basename: cleanBase
+  }
+}
+
+function sensitiveFileBlockReason(filePath) {
+  const { normalized, basename } = sanitizeFinalSegmentForCheck(filePath)
   const ext = path.extname(basename)
 
   if (!basename) {
@@ -143,7 +156,15 @@ function ipcPathError(code: any, message: string): Error & { code: any } {
   return error
 }
 
-function rejectUnsafePathSyntax(filePath, purpose = 'File read') {
+function isWslUncNormalized(normalized: string): boolean {
+  return normalized.startsWith('//wsl.localhost/') || normalized.startsWith('//wsl$/')
+}
+
+function rejectUnsafePathSyntax(
+  filePath,
+  purpose = 'File read',
+  options: { allowWslUnc?: boolean } = {}
+) {
   if (typeof filePath !== 'string') {
     throw ipcPathError('invalid-path', `${purpose} failed: file path is required.`)
   }
@@ -169,12 +190,36 @@ function rejectUnsafePathSyntax(filePath, purpose = 'File read') {
     throw ipcPathError('device-path', `${purpose} blocked: Windows device paths are not allowed.`)
   }
 
+  // Block Windows SMB/UNC paths (`\\host\share` / `//host/share`) to prevent
+  // NTLMv2 credential leaks, allowing explicit `\\wsl.localhost\` / `\\wsl$\`
+  // only when the caller opted into the WSL-bridged read path.
+  if (normalized.startsWith('//')) {
+    if (!(options.allowWslUnc && isWslUncNormalized(normalized))) {
+      throw ipcPathError('unc-path', `${purpose} blocked: UNC paths are not allowed.`)
+    }
+  }
+
+  // Block Windows NTFS Alternate Data Streams (`file.txt::$DATA`, `.env::$DATA`).
+  // Skip `file:` URLs here because `resolveRequestedPathForIpc` decodes them
+  // via `fileURLToPath` and immediately re-validates the resolved path.
+  if (!/^file:/i.test(raw)) {
+    const withoutDrive = raw.replace(/^[A-Za-z]:/, '')
+
+    if (withoutDrive.includes(':')) {
+      throw ipcPathError('invalid-path', `${purpose} blocked: NTFS alternate data streams are not allowed.`)
+    }
+  }
+
   return raw
 }
 
-function resolveRequestedPathForIpc(filePath, options: { purpose?: string; baseDir?: fs.PathOrFileDescriptor } = {}) {
+function resolveRequestedPathForIpc(
+  filePath,
+  options: { purpose?: string; baseDir?: fs.PathOrFileDescriptor; allowWslUnc?: boolean } = {}
+) {
   const purpose = String(options.purpose || 'File read')
-  let raw = rejectUnsafePathSyntax(filePath, purpose)
+  const syntaxOpts = { allowWslUnc: Boolean(options.allowWslUnc) }
+  let raw = rejectUnsafePathSyntax(filePath, purpose, syntaxOpts)
 
   // Gateway-reported cwds (config `terminal.cwd`, remote sessions) routinely
   // arrive as `~/...`. Node's fs has no shell — without expansion the path
@@ -184,31 +229,48 @@ function resolveRequestedPathForIpc(filePath, options: { purpose?: string; baseD
   }
 
   if (/^file:/i.test(raw)) {
-    let resolvedPath
+    let parsed: URL
+    let resolvedPath: string
 
     try {
-      const parsed = new URL(raw)
+      parsed = new URL(raw)
 
       if (parsed.protocol !== 'file:') {
         throw new Error('not a file URL')
       }
 
+      const host = String(parsed.hostname || '')
+        .trim()
+        .toLowerCase()
+
+      if (host && host !== 'localhost') {
+        const isWslHost = host === 'wsl.localhost' || host === 'wsl$'
+
+        if (!(syntaxOpts.allowWslUnc && isWslHost)) {
+          throw ipcPathError('unc-path', `${purpose} blocked: UNC file URLs are not allowed.`)
+        }
+      }
+
       resolvedPath = fileURLToPath(parsed)
-    } catch {
+    } catch (error: any) {
+      if (error && error.code === 'unc-path') {
+        throw error
+      }
+
       throw ipcPathError('invalid-path', `${purpose} failed: file URL is invalid.`)
     }
 
-    rejectUnsafePathSyntax(resolvedPath, purpose)
+    rejectUnsafePathSyntax(resolvedPath, purpose, syntaxOpts)
 
     return path.resolve(resolvedPath)
   }
 
   const baseInput = typeof options.baseDir === 'string' && options.baseDir.trim() ? options.baseDir : process.cwd()
-  const safeBaseInput = rejectUnsafePathSyntax(baseInput, purpose)
+  const safeBaseInput = rejectUnsafePathSyntax(baseInput, purpose, syntaxOpts)
   const resolvedBase = path.resolve(safeBaseInput)
-  rejectUnsafePathSyntax(resolvedBase, purpose)
+  rejectUnsafePathSyntax(resolvedBase, purpose, syntaxOpts)
   const resolvedPath = path.resolve(resolvedBase, raw)
-  rejectUnsafePathSyntax(resolvedPath, purpose)
+  rejectUnsafePathSyntax(resolvedPath, purpose, syntaxOpts)
 
   return resolvedPath
 }
@@ -230,14 +292,14 @@ async function statForIpc(fsImpl: { promises: { stat: typeof fs.promises.stat } 
   }
 }
 
-async function realpathForIpc(fsImpl, resolvedPath, purpose) {
+async function realpathForIpc(fsImpl, resolvedPath, purpose, options: { allowWslUnc?: boolean } = {}) {
   if (typeof fsImpl.promises.realpath !== 'function') {
     return resolvedPath
   }
 
   try {
     const realPath = await fsImpl.promises.realpath(resolvedPath)
-    rejectUnsafePathSyntax(realPath, purpose)
+    rejectUnsafePathSyntax(realPath, purpose, options)
 
     return realPath
   } catch (error) {
@@ -262,19 +324,21 @@ async function resolveDirectoryForIpc(
   options: {
     purpose?: string
     baseDir?: fs.PathOrFileDescriptor
+    allowWslUnc?: boolean
     fs?: { promises: { stat: typeof fs.promises.stat } }
   } = {}
 ) {
   const purpose = String(options.purpose || 'Directory read')
   const fsImpl = options.fs || fs
-  const resolvedPath = resolveRequestedPathForIpc(dirPath, { baseDir: options.baseDir, purpose })
+  const syntaxOpts = { allowWslUnc: Boolean(options.allowWslUnc) }
+  const resolvedPath = resolveRequestedPathForIpc(dirPath, { baseDir: options.baseDir, purpose, ...syntaxOpts })
   const stat = await statForIpc(fsImpl, resolvedPath, purpose, 'directory')
 
   if (!stat.isDirectory()) {
     throw ipcPathError('ENOTDIR', `${purpose} failed: path is not a directory.`)
   }
 
-  const realPath = await realpathForIpc(fsImpl, resolvedPath, purpose)
+  const realPath = await realpathForIpc(fsImpl, resolvedPath, purpose, syntaxOpts)
 
   return { realPath, resolvedPath, stat }
 }
@@ -284,6 +348,7 @@ async function resolveReadableFileForIpc(
   options: {
     purpose?: string
     baseDir?: fs.PathOrFileDescriptor
+    allowWslUnc?: boolean
     fs?: typeof fs
     blockSensitive?: boolean
     maxBytes?: number
@@ -291,7 +356,8 @@ async function resolveReadableFileForIpc(
 ) {
   const purpose = String(options.purpose || 'File read')
   const fsImpl = options.fs || fs
-  const resolvedPath = resolveRequestedPathForIpc(filePath, { baseDir: options.baseDir, purpose })
+  const syntaxOpts = { allowWslUnc: Boolean(options.allowWslUnc) }
+  const resolvedPath = resolveRequestedPathForIpc(filePath, { baseDir: options.baseDir, purpose, ...syntaxOpts })
 
   if (options.blockSensitive !== false) {
     rejectSensitiveFilePath(resolvedPath, purpose)
@@ -307,7 +373,7 @@ async function resolveReadableFileForIpc(
     throw ipcPathError('EINVAL', `${purpose} failed: only regular files can be read.`)
   }
 
-  const realPath = await realpathForIpc(fsImpl, resolvedPath, purpose)
+  const realPath = await realpathForIpc(fsImpl, resolvedPath, purpose, syntaxOpts)
 
   if (options.blockSensitive !== false) {
     rejectSensitiveFilePath(realPath, purpose)
@@ -320,7 +386,7 @@ async function resolveReadableFileForIpc(
   }
 
   try {
-    await fsImpl.promises.access(resolvedPath, fs.constants.R_OK)
+    await fsImpl.promises.access(realPath, fs.constants.R_OK)
   } catch {
     throw ipcPathError('EACCES', `${purpose} failed: file is not readable.`)
   }
@@ -333,6 +399,7 @@ async function readFileDataUrlForIpc(
   options: {
     purpose?: string
     baseDir?: fs.PathOrFileDescriptor
+    allowWslUnc?: boolean
     fs?: typeof fs
     blockSensitive?: boolean
     maxBytes?: number
@@ -340,8 +407,8 @@ async function readFileDataUrlForIpc(
   }
 ): Promise<string> {
   const fsImpl = options.fs || fs
-  const { resolvedPath } = await resolveReadableFileForIpc(filePath, options)
-  const data = await fsImpl.promises.readFile(resolvedPath)
+  const { realPath } = await resolveReadableFileForIpc(filePath, options)
+  const data = await fsImpl.promises.readFile(realPath)
 
   return `data:${options.mimeType};base64,${data.toString('base64')}`
 }

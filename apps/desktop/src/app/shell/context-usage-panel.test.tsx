@@ -150,4 +150,43 @@ describe('ContextUsagePanel', () => {
     expect(telemetry?.textContent).not.toContain('Vertex region')
     expect(telemetry?.textContent).not.toContain('us (pinned)')
   })
+
+  it('renders persisted cumulative session cache hit and token breakdown across restarts', async () => {
+    const requestGateway = vi.fn().mockResolvedValue(breakdown)
+
+    const { container } = render(
+      <ContextUsagePanel
+        currentUsage={{
+          cache_hit_percent: 94,
+          cache_read: 58_600_000,
+          calls: 120,
+          context_max: 1_048_576,
+          context_percent: 41,
+          context_used: 428_400,
+          input: 1_470_000,
+          last_cache_read: 410_000,
+          last_latency_s: 12.5,
+          last_output_tokens: 900,
+          last_prompt_tokens: 436_000,
+          last_tps: 72,
+          output: 167_000,
+          prompt: 60_070_000,
+          session_cache_hit_percent: 98,
+          total: 60_237_000
+        }}
+        requestGateway={requestGateway}
+        sessionId="runtime-resumed"
+      />
+    )
+
+    await waitFor(() => expect(requestGateway).toHaveBeenCalledTimes(1))
+
+    const telemetry = container.querySelector('[data-slot="context-usage-telemetry"]')
+    expect(telemetry?.textContent).toContain('94% (410k / 436k)')
+    expect(telemetry?.textContent).toContain('Session cache')
+    expect(telemetry?.textContent).toContain('98% (58.6M / 60.1M)')
+    expect(telemetry?.textContent).toContain('Session tokens')
+    expect(telemetry?.textContent).toContain('uncached 1.5M · out 167k')
+    expect(telemetry?.textContent).toContain('72.0 tok/s (900 / 12.5s)')
+  })
 })

@@ -66,11 +66,47 @@ export function LiveDuration({ since }: { since: number | null | undefined }) {
       return
     }
 
-    const tick = () => setNow(Date.now())
-    tick()
-    const timer = window.setInterval(tick, 1000)
+    let timer: number | null = null
 
-    return () => window.clearInterval(timer)
+    const tick = () => setNow(Date.now())
+
+    const stop = () => {
+      if (timer !== null) {
+        window.clearInterval(timer)
+        timer = null
+      }
+    }
+
+    const start = () => {
+      if (timer !== null) {
+        return
+      }
+
+      tick()
+      timer = window.setInterval(tick, 1000)
+    }
+
+    const syncVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+        stop()
+      } else {
+        start()
+      }
+    }
+
+    syncVisibility()
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncVisibility)
+    }
+
+    return () => {
+      stop()
+
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncVisibility)
+      }
+    }
   }, [since])
 
   if (!since) {

@@ -27,19 +27,35 @@ See references/mcp-catalog.md (this repo's skill) for the manifest schema.
 
 from __future__ import annotations
 
+import copy
+import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
+
+_YAML_LOADER = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
+_MANIFEST_CACHE_LOCK = threading.Lock()
+_MANIFEST_CACHE: Dict[Tuple[str, int], CatalogEntry] = {}
+
+
+def clear_manifest_cache() -> None:
+    """Clear the in-memory parsed manifest cache."""
+    with _MANIFEST_CACHE_LOCK:
+        _MANIFEST_CACHE.clear()
 
 from hermes_constants import get_hermes_home, get_optional_mcps_dir
 from hermes_cli._subprocess_compat import noninteractive_git_env
 from hermes_cli.colors import Colors, color
 from hermes_cli.config import (
+    _CONFIG_LOCK,
     load_config,
     save_config,
     get_env_value,
@@ -49,8 +65,44 @@ from hermes_cli.cli_output import prompt as _prompt_input
 
 _MANIFEST_VERSION = 1
 
-# Substituted at install time inside `transport.command` / `transport.args`.
+# Substituted at install time inside `transport.command` / `transport.args`
+# and `install.bootstrap` commands.
 _INSTALL_DIR_VAR = "${INSTALL_DIR}"
+_PYTHON_VAR = "${PYTHON}"
+_VENV_PYTHON_VAR = "${VENV_PYTHON}"
+_VENV_PIP_VAR = "${VENV_PIP}"
+
+
+def _is_noninteractive_env() -> bool:
+    return os.environ.get("HERMES_NONINTERACTIVE", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove *path* recursively, clearing read-only bits on Windows (e.g. .git/objects/pack/*)."""
+
+    def _on_error(func, target_path, _exc_info):
+        try:
+            os.chmod(target_path, stat.S_IRWXU)
+        except OSError:
+            pass
+        func(target_path)
+
+    try:
+        shutil.rmtree(path, onexc=_on_error)
+    except TypeError:
+        # Python < 3.12 fallback
+        shutil.rmtree(path, onerror=_on_error)
+
+
+def _venv_executable(install_dir: Path, name: str) -> str:
+    """Return the cross-platform path to a binary inside ``<install_dir>/.venv``."""
+    if sys.platform == "win32":
+        return str(install_dir / ".venv" / "Scripts" / f"{name}.exe")
+    return str(install_dir / ".venv" / "bin" / name)
 
 
 # ─── Data classes ────────────────────────────────────────────────────────────
@@ -157,10 +209,25 @@ def _parse_env_spec(raw: Any) -> EnvVarSpec:
 
 
 def _parse_manifest(path: Path) -> CatalogEntry:
-    """Read and validate a manifest.yaml. Raise CatalogError on any problem."""
+    """Read and validate a manifest.yaml. Raise CatalogError on any problem.
+
+    Parsed entries are cached in memory keyed by ``(str(path), st_mtime_ns)``
+    using ``yaml.CSafeLoader`` (with ``SafeLoader`` fallback).
+    """
+    cache_key: Optional[Tuple[str, int]] = None
+    try:
+        st = path.stat()
+        cache_key = (str(path), st.st_mtime_ns)
+        with _MANIFEST_CACHE_LOCK:
+            cached = _MANIFEST_CACHE.get(cache_key)
+        if cached is not None:
+            return copy.deepcopy(cached)
+    except OSError:
+        pass
+
     try:
         with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
+            data = yaml.load(f, Loader=_YAML_LOADER) or {}
     except Exception as exc:
         raise CatalogError(f"failed to read {path}: {exc}") from exc
 
@@ -281,7 +348,7 @@ def _parse_manifest(path: Path) -> CatalogEntry:
             bootstrap=[str(c) for c in bootstrap],
         )
 
-    return CatalogEntry(
+    entry = CatalogEntry(
         name=name,
         description=description,
         source=source,
@@ -292,6 +359,14 @@ def _parse_manifest(path: Path) -> CatalogEntry:
         post_install=str(data.get("post_install") or ""),
         manifest_path=path,
     )
+    if cache_key is not None:
+        path_str = cache_key[0]
+        with _MANIFEST_CACHE_LOCK:
+            stale = [k for k in _MANIFEST_CACHE if k[0] == path_str and k != cache_key]
+            for k in stale:
+                _MANIFEST_CACHE.pop(k, None)
+            _MANIFEST_CACHE[cache_key] = copy.deepcopy(entry)
+    return entry
 
 
 def list_catalog() -> List[CatalogEntry]:
@@ -394,7 +469,8 @@ def _run_bootstrap(cwd: Path, commands: List[str]) -> None:
     Each command runs through the shell (so `&&` etc. work). The output is
     streamed to the user's terminal for visibility.
     """
-    for cmd in commands:
+    for raw_cmd in commands:
+        cmd = _expand_install_dir(raw_cmd, cwd)
         print(color(f"  $ {cmd}", Colors.DIM))
         proc = subprocess.run(cmd, cwd=str(cwd), shell=True)
         if proc.returncode != 0:
@@ -418,7 +494,7 @@ def _do_git_install(entry: CatalogEntry) -> Path:
         # Fresh checkout each install — manifest version is the source of truth,
         # so wipe + re-clone for determinism.
         print(color(f"  Removing existing install at {dest}", Colors.DIM))
-        shutil.rmtree(dest)
+        _rmtree_force(dest)
 
     print(color(f"  Cloning {install.url} ({install.ref}) → {dest}", Colors.CYAN))
 
@@ -445,7 +521,7 @@ def _do_git_install(entry: CatalogEntry) -> Path:
             # Branch/tag form failed (unlikely for valid manifests; possible if
             # the ref was deleted upstream). Fall through to the full-clone path.
             if dest.exists():
-                shutil.rmtree(dest)
+                _rmtree_force(dest)
             is_sha_ref = True  # treat the same as a SHA ref from here
 
     if is_sha_ref:
@@ -471,30 +547,75 @@ def _do_git_install(entry: CatalogEntry) -> Path:
 
 
 def _expand_install_dir(value: str, install_dir: Optional[Path]) -> str:
-    if _INSTALL_DIR_VAR not in value:
-        return value
-    if install_dir is None:
-        raise CatalogError(
-            f"manifest references {_INSTALL_DIR_VAR} but no install block exists"
-        )
-    return value.replace(_INSTALL_DIR_VAR, str(install_dir))
+    expanded = value
+    if _PYTHON_VAR in expanded:
+        expanded = expanded.replace(_PYTHON_VAR, sys.executable)
+    for var in (_INSTALL_DIR_VAR, _VENV_PYTHON_VAR, _VENV_PIP_VAR):
+        if var in expanded and install_dir is None:
+            raise CatalogError(
+                f"manifest references {var} but no install block exists"
+            )
+    if install_dir is not None:
+        if _INSTALL_DIR_VAR in expanded:
+            expanded = expanded.replace(_INSTALL_DIR_VAR, str(install_dir))
+        if _VENV_PYTHON_VAR in expanded:
+            expanded = expanded.replace(
+                _VENV_PYTHON_VAR, _venv_executable(install_dir, "python")
+            )
+        if _VENV_PIP_VAR in expanded:
+            expanded = expanded.replace(
+                _VENV_PIP_VAR, _venv_executable(install_dir, "pip")
+            )
+    return expanded
 
 
-def _prompt_env_vars(specs: List[EnvVarSpec]) -> Dict[str, str]:
+def _prompt_env_vars(
+    specs: List[EnvVarSpec],
+    *,
+    non_interactive: bool = False,
+    strip_bearer_keys: Optional[set] = None,
+) -> Dict[str, str]:
     """Walk the env spec list, prompting the user for each. Writes secrets and
     non-secrets alike to ~/.hermes/.env via save_env_value()."""
+    from hermes_cli.mcp_config import _strip_bearer_prefix
+
     collected: Dict[str, str] = {}
+    effective_noninteractive = bool(non_interactive or _is_noninteractive_env())
+    bearer_keys = strip_bearer_keys or set()
+
     for spec in specs:
         existing = get_env_value(spec.name)
         if existing:
+            if spec.name in bearer_keys:
+                normalized = _strip_bearer_prefix(existing)
+                if normalized and normalized != existing:
+                    save_env_value(spec.name, normalized)
+                    existing = normalized
             print(color(f"  ✓ {spec.name} already set in .env", Colors.GREEN))
             collected[spec.name] = existing
+            continue
+        if effective_noninteractive:
+            if spec.default:
+                value = (
+                    _strip_bearer_prefix(spec.default)
+                    if spec.name in bearer_keys
+                    else spec.default
+                )
+                save_env_value(spec.name, value)
+                collected[spec.name] = value
+                continue
+            if spec.required:
+                raise CatalogError(
+                    f"{spec.name} is required but not configured (non-interactive mode)"
+                )
             continue
         value = _prompt_input(
             spec.prompt,
             default=spec.default or None,
             password=spec.secret,
         )
+        if value and spec.name in bearer_keys:
+            value = _strip_bearer_prefix(value)
         if not value:
             if spec.required:
                 raise CatalogError(f"{spec.name} is required but no value was provided")
@@ -572,26 +693,30 @@ def _probe_tools(name: str) -> Optional[List[tuple]]:
 
 def _write_tools_include(name: str, include: Optional[List[str]]) -> None:
     """Persist or clear ``mcp_servers.<name>.tools.include``."""
-    cfg = load_config()
-    servers = cfg.setdefault("mcp_servers", {})
-    server_entry = servers.get(name) or {}
-    if include is None:
-        # No filter — drop any existing tools block.
-        server_entry.pop("tools", None)
-    else:
-        tools_block = server_entry.get("tools") or {}
-        if not isinstance(tools_block, dict):
-            tools_block = {}
-        tools_block["include"] = list(include)
-        tools_block.pop("exclude", None)
-        server_entry["tools"] = tools_block
-    servers[name] = server_entry
-    cfg["mcp_servers"] = servers
-    save_config(cfg)
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        servers = cfg.setdefault("mcp_servers", {})
+        server_entry = servers.get(name) or {}
+        if include is None:
+            # No filter — drop any existing tools block.
+            server_entry.pop("tools", None)
+        else:
+            tools_block = server_entry.get("tools") or {}
+            if not isinstance(tools_block, dict):
+                tools_block = {}
+            tools_block["include"] = list(include)
+            tools_block.pop("exclude", None)
+            server_entry["tools"] = tools_block
+        servers[name] = server_entry
+        cfg["mcp_servers"] = servers
+        save_config(cfg)
 
 
 def _apply_tool_selection(
-    entry: CatalogEntry, *, prior_selection: Optional[List[str]]
+    entry: CatalogEntry,
+    *,
+    prior_selection: Optional[List[str]],
+    non_interactive: bool = False,
 ) -> None:
     """Probe the server and let the user pick which tools to enable.
 
@@ -604,11 +729,21 @@ def _apply_tool_selection(
       - All-on selection clears any filter (no ``tools.include`` written).
       - Sub-selection writes ``tools.include``.
 
-    Probe-fail path:
-      - If manifest declares ``tools.default_enabled`` → apply directly.
+    Probe-fail / non-interactive path:
+      - If *prior_selection* is present (reinstall) → preserve it.
+      - Else if manifest declares ``tools.default_enabled`` → apply directly.
       - Otherwise → leave config with no filter (all on when reachable).
       - Either way, point the user at ``hermes mcp configure <name>``.
     """
+    if non_interactive or _is_noninteractive_env():
+        if prior_selection is not None:
+            _write_tools_include(entry.name, list(prior_selection))
+        elif entry.tools.default_enabled:
+            _write_tools_include(entry.name, list(entry.tools.default_enabled))
+        else:
+            _write_tools_include(entry.name, None)
+        return
+
     print()
     print(color(f"  Probing '{entry.name}' for available tools...", Colors.CYAN))
     probed = _probe_tools(entry.name)
@@ -719,12 +854,18 @@ def _apply_tool_selection(
     ))
 
 
-def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
+def install_entry(
+    entry: CatalogEntry,
+    *,
+    enable: bool = True,
+    non_interactive: bool = False,
+) -> None:
     """Install a catalog entry end-to-end.
 
     Steps:
         1. If ``install.type == git``, clone + run bootstrap commands.
-        2. If ``auth.type == api_key``, prompt for env vars, save to .env.
+        2. If ``auth.type == api_key``, prompt for env vars, save to .env
+           (or validate presence in ``non_interactive`` mode).
         3. If ``auth.type == oauth`` (remote MCP / case 1), write the
            ``auth: oauth`` marker (MCP client handles browser on first connect
            in the non-pre-authenticated case).
@@ -732,10 +873,15 @@ def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
            save into config.yaml.
         5. Probe the server, present a curses checklist for tool selection,
            write ``tools.include`` (or no filter, depending on choice).
-           If probe fails, fall back to the manifest's
-           ``tools.default_enabled`` or all-on.
+           If probe fails or ``non_interactive=True``, fall back to the
+           manifest's ``tools.default_enabled`` or all-on.
         6. Print post_install notes.
     """
+    effective_noninteractive = bool(non_interactive or _is_noninteractive_env())
+    env_enable = os.environ.get("HERMES_MCP_INSTALL_ENABLE")
+    if env_enable is not None and env_enable.strip().lower() in {"0", "false", "no"}:
+        enable = False
+
     print()
     print(color(f"  Installing MCP '{entry.name}'", Colors.CYAN + Colors.BOLD))
     if entry.description:
@@ -752,7 +898,16 @@ def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
     if entry.auth.type == "api_key":
         print()
         print(color("  Configure credentials:", Colors.CYAN))
-        _prompt_env_vars(entry.auth.env)
+        strip_bearer_keys: Optional[set] = None
+        if entry.transport.type == "http":
+            from hermes_cli.mcp_config import _env_key_for_server
+
+            strip_bearer_keys = {_env_key_for_server(entry.name)}
+        _prompt_env_vars(
+            entry.auth.env,
+            non_interactive=effective_noninteractive,
+            strip_bearer_keys=strip_bearer_keys,
+        )
     elif entry.auth.type == "oauth":
         if entry.auth.provider:
             # Case 2: provider-mediated (Google, GitHub, etc.). We rely on
@@ -791,7 +946,11 @@ def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
         )
 
     # ── Probe + tool selection ──────────────────────────────────────────
-    _apply_tool_selection(entry, prior_selection=prior_selection)
+    _apply_tool_selection(
+        entry,
+        prior_selection=prior_selection,
+        non_interactive=effective_noninteractive,
+    )
 
     print()
     print(color(
@@ -810,22 +969,23 @@ def install_entry(entry: CatalogEntry, *, enable: bool = True) -> None:
 def uninstall_entry(name: str, *, purge_install_dir: bool = True) -> bool:
     """Remove a catalog-installed MCP from config and (optionally) wipe its
     clone directory. Returns True if anything was removed."""
-    cfg = load_config()
-    servers = cfg.get("mcp_servers") or {}
     removed = False
-    if name in servers:
-        del servers[name]
-        if not servers:
-            cfg.pop("mcp_servers", None)
-        else:
-            cfg["mcp_servers"] = servers
-        save_config(cfg)
-        removed = True
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        servers = cfg.get("mcp_servers") or {}
+        if name in servers:
+            del servers[name]
+            if not servers:
+                cfg.pop("mcp_servers", None)
+            else:
+                cfg["mcp_servers"] = servers
+            save_config(cfg)
+            removed = True
 
     if purge_install_dir:
         clone = _install_root() / name
         if clone.exists():
-            shutil.rmtree(clone)
+            _rmtree_force(clone)
             removed = True
 
     return removed

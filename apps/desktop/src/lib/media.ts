@@ -1,6 +1,6 @@
+import { translateNow } from '@/i18n/runtime'
 import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
 import { fileUrlToPath, hasUrlScheme, pathToFileUrl } from '@/lib/path-url'
-import { capitalize } from '@/lib/text'
 import { $connection } from '@/store/session'
 
 export type MediaKind = 'audio' | 'image' | 'video' | 'file'
@@ -31,10 +31,50 @@ const MEDIA_BY_EXT: Record<string, MediaInfo> = {
   webp: { kind: 'image', mime: 'image/webp' }
 }
 
+const STREAMABLE_RASTER_IMAGE_EXTS = new Set(['bmp', 'gif', 'jpeg', 'jpg', 'png', 'webp'])
+const THUMB_MIN_WIDTH = 64
+const THUMB_MAX_WIDTH = 1200
+
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function mediaExt(path: string): string | undefined {
+  let target = path
+
+  if (hasUrlScheme(path)) {
+    try {
+      const parsed = new URL(path)
+      target = safeDecodeUriComponent(parsed.pathname)
+    } catch {
+      target = path.split(/[?#]/, 1)[0] ?? path
+    }
+  }
+
+  const base = target.split(/[\\/]/).filter(Boolean).pop() ?? ''
+  const dot = base.lastIndexOf('.')
+
+  if (dot <= 0 || dot === base.length - 1) {
+    return undefined
+  }
+
+  return base.slice(dot + 1).toLowerCase()
+}
+
 function mediaInfo(path: string): MediaInfo | undefined {
-  const ext = path.split(/[?#]/, 1)[0]?.split('.').pop()?.toLowerCase()
+  const ext = mediaExt(path)
 
   return ext ? MEDIA_BY_EXT[ext] : undefined
+}
+
+function isStreamableRasterImage(path: string): boolean {
+  const ext = mediaExt(path)
+
+  return Boolean(ext && STREAMABLE_RASTER_IMAGE_EXTS.has(ext))
 }
 
 export function mediaKind(path: string): MediaKind {
@@ -53,8 +93,9 @@ export function mediaName(path: string): string {
   if (hasUrlScheme(path)) {
     try {
       const url = new URL(path)
+      const decodedPathname = safeDecodeUriComponent(url.pathname)
 
-      return url.pathname.split('/').filter(Boolean).pop() || path
+      return decodedPathname.split(/[\\/]/).filter(Boolean).pop() || path
     } catch {
       // Fall through to path segment split.
     }
@@ -71,7 +112,31 @@ export function isInlineMediaSrc(path: string): boolean {
   return /^(?:https?|data):/i.test(path)
 }
 
+const WSL_UNC_PREFIX_RE = /^(?:\/\/|\\\\)(?:wsl\.localhost|wsl\$)(?:[\\/]|$)/i
+
+function isNonWslUncPath(path: string): boolean {
+  if (/^(?:\/\/|\\\\)/.test(path)) {
+    return !WSL_UNC_PREFIX_RE.test(path)
+  }
+
+  if (/^file:\/\//i.test(path)) {
+    try {
+      const host = new URL(path).hostname.toLowerCase()
+
+      return Boolean(host && host !== 'localhost' && host !== 'wsl.localhost' && host !== 'wsl$')
+    } catch {
+      return false
+    }
+  }
+
+  return false
+}
+
 function isFileMediaPath(path: string): boolean {
+  if (isNonWslUncPath(path)) {
+    return false
+  }
+
   return /^(?:file:|\/|~\/|[a-z]:[\\/]|\\\\)/i.test(path)
 }
 
@@ -80,11 +145,15 @@ export async function resolveMediaDisplaySrc(path: string): Promise<string> {
     return path
   }
 
-  if (window.hermesDesktop && isRemoteGateway()) {
+  if (typeof window !== 'undefined' && window.hermesDesktop && isRemoteGateway()) {
     return gatewayMediaDataUrl(path)
   }
 
-  if (!window.hermesDesktop?.readFileDataUrl) {
+  if (typeof window !== 'undefined' && window.hermesDesktop && isStreamableRasterImage(path)) {
+    return mediaStreamUrl(path)
+  }
+
+  if (typeof window === 'undefined' || !window.hermesDesktop?.readFileDataUrl) {
     return mediaExternalUrl(path)
   }
 
@@ -129,10 +198,30 @@ export function mediaExternalUrl(path: string): string {
 }
 
 // Custom Electron scheme (registered in electron/main.ts) that streams a local
-// file with Range support. Used for audio/video so playback bypasses the data
-// URL size cap and supports seeking. `path` may be a plain path or `file://…`.
+// file with Range support (and ETag/Cache-Control for raster images). Used for
+// audio/video and local raster images to bypass Base64 IPC overhead.
 export function mediaStreamUrl(path: string): string {
   return `hermes-media://stream/${encodeURIComponent(filePathFromMediaPath(path))}`
+}
+
+// Thumbnail URL over the local Electron `hermes-media://` protocol for raster
+// images. Returns null when the path is not a local desktop raster image.
+export function mediaThumbUrl(path: string, width = 480): string | null {
+  if (
+    !path ||
+    isInlineMediaSrc(path) ||
+    !isFileMediaPath(path) ||
+    typeof window === 'undefined' ||
+    !window.hermesDesktop ||
+    isRemoteGateway() ||
+    !isStreamableRasterImage(path)
+  ) {
+    return null
+  }
+
+  const normalizedWidth = Math.min(THUMB_MAX_WIDTH, Math.max(THUMB_MIN_WIDTH, Math.round(Number.isFinite(width) ? width : 480)))
+
+  return `${mediaStreamUrl(path)}?thumb=${normalizedWidth}`
 }
 
 export function mediaPathFromMarkdownHref(href?: string): string | null {
@@ -172,7 +261,7 @@ export async function downloadGatewayMediaFile(path: string): Promise<void> {
   const dataUrl = await readDesktopFileDataUrl(filePathFromMediaPath(path))
 
   if (!dataUrl) {
-    throw new Error('Gateway returned no file data')
+    throw new Error(translateNow('chatExtras.gatewayNoFileData'))
   }
 
   const response = await fetch(dataUrl)
@@ -191,5 +280,5 @@ export function mediaDisplayLabel(path: string): string {
   const escaped = mediaName(path).replace(/[[\]\\]/g, '\\$&')
   const kind = mediaKind(path)
 
-  return `${capitalize(kind)}: ${escaped}`
+  return `${translateNow(`chatExtras.mediaPrefixes.${kind}`)}: ${escaped}`
 }

@@ -55,9 +55,9 @@ const PLATFORM_ICONS: Record<string, PlatformIconSpec> = {
   telegram: { Icon: SiTelegram, color: '#26A5E4', kind: 'brand' },
   discord: { Icon: SiDiscord, color: '#5865F2', kind: 'brand' },
   // Slack removed from Simple Icons by Salesforce request — letter monogram.
-  slack: { color: '#4A154B', kind: 'brand', monogram: 'S' },
+  slack: { color: '#C06AC3', kind: 'brand', monogram: 'S' },
   mattermost: { Icon: SiMattermost, color: '#0058CC', kind: 'brand' },
-  matrix: { Icon: SiMatrix, color: '#000000', kind: 'brand' },
+  matrix: { Icon: SiMatrix, color: 'var(--dt-foreground)', kind: 'brand' },
   signal: { Icon: SiSignal, color: '#3A76F0', kind: 'brand' },
   whatsapp: { Icon: SiWhatsapp, color: '#25D366', kind: 'brand' },
   bluebubbles: { Icon: SiApple, color: '#0BD318', kind: 'brand' },
@@ -75,6 +75,8 @@ const PLATFORM_ICONS: Record<string, PlatformIconSpec> = {
 interface PlatformAvatarProps extends Omit<ComponentPropsWithoutRef<'span'>, 'children'> {
   platformId: string
   platformName: string
+  /** `'brand'` paints native brand colors; `'theme'` harmonizes with `--theme-primary` (used in sidebar chrome). */
+  tone?: 'brand' | 'theme'
 }
 
 // forwardRef + spreading ...rest is required so a wrapping <Tip> (Radix
@@ -84,7 +86,7 @@ interface PlatformAvatarProps extends Omit<ComponentPropsWithoutRef<'span'>, 'ch
 // silently — the tooltip renders but never opens (#67500).
 export const PlatformAvatar = memo(
   forwardRef<HTMLSpanElement, PlatformAvatarProps>(function PlatformAvatar(
-    { className, platformId, platformName, style, ...rest },
+    { className, platformId, platformName, style, tone = 'brand', ...rest },
     ref
   ) {
     const spec = PLATFORM_ICONS[platformId]
@@ -98,9 +100,17 @@ export const PlatformAvatar = memo(
       return (
         <span
           aria-hidden="true"
-          className={cn(baseClass, 'bg-(--ui-bg-tertiary) text-(--ui-text-tertiary)')}
+          className={cn(baseClass, tone === 'theme' ? undefined : 'bg-(--ui-bg-tertiary) text-(--ui-text-tertiary)')}
           ref={ref}
-          style={style}
+          style={
+            tone === 'theme'
+              ? {
+                  backgroundColor: 'color-mix(in srgb, var(--theme-primary) 14%, transparent)',
+                  color: 'var(--ui-accent-ink)',
+                  ...style
+                }
+              : style
+          }
           {...rest}
         >
           {platformName.charAt(0).toUpperCase()}
@@ -109,6 +119,8 @@ export const PlatformAvatar = memo(
     }
 
     const { Icon, color } = spec
+    const bgTintColor = tone === 'theme' ? 'var(--theme-primary)' : color
+    const glyphColor = tone === 'theme' ? 'var(--ui-accent-ink)' : color
 
     return (
       <span
@@ -116,10 +128,10 @@ export const PlatformAvatar = memo(
         className={baseClass}
         ref={ref}
         style={{
-          // 16% tint of the brand color so the glyph reads against any surface
-          // without the avatar dominating the row.
-          backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)`,
-          color,
+          // 14–16% tint so the glyph reads cleanly against any surface without
+          // dominating the row.
+          backgroundColor: `color-mix(in srgb, ${bgTintColor} ${tone === 'theme' ? '14%' : '16%'}, transparent)`,
+          color: glyphColor,
           ...style
         }}
         {...rest}

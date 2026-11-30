@@ -646,6 +646,7 @@ class TestScopedLockTakeover:
         target_home = tmp_path / "target"
         replacer_home.mkdir()
         monkeypatch.setenv("HERMES_HOME", str(replacer_home))
+        monkeypatch.setattr(status, "_IS_WINDOWS", False)
         record = self._owner_record(target_home)
 
         alive = iter([True, True, False])
@@ -676,6 +677,55 @@ class TestScopedLockTakeover:
         assert calls == [(4242, False)]
         assert not (target_home / ".gateway-takeover.json").exists()
         assert not (replacer_home / ".gateway-takeover.json").exists()
+
+    def test_verified_distinct_home_handoff_windows_waits_gracefully_before_force(
+        self, tmp_path, monkeypatch
+    ):
+        replacer_home = tmp_path / "replacer"
+        target_home = tmp_path / "target"
+        replacer_home.mkdir()
+        monkeypatch.setenv("HERMES_HOME", str(replacer_home))
+        monkeypatch.setattr(status, "_IS_WINDOWS", True)
+        monkeypatch.setattr(status.time, "sleep", lambda _s: None)
+        record = self._owner_record(target_home)
+
+        # Target drains gracefully on Windows after observing .gateway-takeover.json:
+        # no terminate_pid(force=False) (Win32 TerminateProcess) is sent.
+        alive = iter([True, True, False])
+        monkeypatch.setattr(status, "_pid_exists", lambda _pid: next(alive))
+        monkeypatch.setattr(status, "_get_process_start_time", lambda _pid: 123)
+        monkeypatch.setattr(
+            status,
+            "_read_process_cmdline",
+            lambda _pid: "python -m hermes_cli.main gateway run",
+        )
+        monkeypatch.setattr(status, "_snapshot_gateway_children", lambda _pid: [])
+        calls = []
+        monkeypatch.setattr(
+            status, "terminate_pid", lambda pid, *, force=False: calls.append((pid, force))
+        )
+
+        owner_pid = status.take_over_scoped_lock_holder(
+            record, graceful_attempts=1
+        )
+
+        assert owner_pid == 4242
+        assert calls == []
+        assert not (target_home / ".gateway-takeover.json").exists()
+        assert not (replacer_home / ".gateway-takeover.json").exists()
+
+        # If target stays alive past graceful wait on Windows, escalate directly to force=True.
+        alive_force = iter([True, True, True, True, False])
+        monkeypatch.setattr(status, "_pid_exists", lambda _pid: next(alive_force))
+        calls.clear()
+
+        owner_pid = status.take_over_scoped_lock_holder(
+            record, graceful_attempts=1, force_attempts=1
+        )
+
+        assert owner_pid == 4242
+        assert calls == [(4242, True)]
+        assert not (target_home / ".gateway-takeover.json").exists()
 
     def test_handoff_rejects_uncorroborated_target_home(self, tmp_path, monkeypatch):
         target_home = tmp_path / "target"

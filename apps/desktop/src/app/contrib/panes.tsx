@@ -2,7 +2,7 @@
  * Real-data panes + composable bar items for the contrib root:
  *
  *  - `PreviewRailPane` — the REAL ChatPreviewRail; files-pane clicks feed it.
- *  - `FilesPane` — real file browser; activating a file opens it in preview.
+ *  - `FilesPane` — real file browser; activating a file/folder inserts an inline ref into the active composer.
  *  - Core statusbar items with LIVE store-backed labels, registered as DATA
  *    contributions (`area: 'statusBar.left' / 'statusBar.right'`, payload =
  *    StatusbarItem) — plugins add theirs through the identical call.
@@ -12,6 +12,8 @@ import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 import { atom } from 'nanostores'
 
+import { requestComposerFocus, requestComposerInsertRefs } from '@/app/chat/composer/focus'
+import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
 import { RightSidebarPane } from '@/app/right-sidebar'
 import { ReviewPane } from '@/app/right-sidebar/review'
 import type { GroupSetter } from '@/app/shell/group-setter'
@@ -22,9 +24,8 @@ import { ContribBoundary } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
 import { getLogs } from '@/hermes'
-import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
-import { openPreview } from '@/store/preview'
 import { $currentCwd } from '@/store/session'
 
 // ---------------------------------------------------------------------------
@@ -34,6 +35,9 @@ import { $currentCwd } from '@/store/session'
 // ---------------------------------------------------------------------------
 
 export function LogsPane() {
+  const { t } = useI18n()
+  const copy = t.shellExtras.logsPane
+
   const { data, error } = useQuery({
     queryKey: ['contrib-logs-tail'],
     queryFn: () => getLogs({ lines: 300 }),
@@ -41,21 +45,30 @@ export function LogsPane() {
   })
 
   if (error) {
-    return <div className="p-3 text-xs text-(--ui-text-quaternary)">log unavailable: {String(error)}</div>
+    return <div className="p-3 text-xs text-(--ui-red)">{copy.unavailable(String(error))}</div>
   }
 
   if (!data) {
     return (
       <div className="grid h-full place-items-center">
-        <DecodeText className="text-(--ui-text-quaternary)" cursor prefix={1} text="LOGS" />
+        <DecodeText className="text-(--ui-text-quaternary)" cursor prefix={1} text={copy.heading} />
       </div>
+    )
+  }
+
+  if (data.lines.length === 0) {
+    return (
+      <div className="grid h-full place-items-center p-3 text-xs text-(--ui-text-quaternary)">{copy.empty}</div>
     )
   }
 
   // No chrome of its own — the zone header (when the user summons it) is the
   // pane's only label. Just the tail.
   return (
-    <pre className="h-full min-h-0 overflow-auto whitespace-pre-wrap break-words p-2.5 font-mono text-[0.66rem] leading-relaxed text-(--ui-text-secondary)">
+    <pre
+      className="h-full min-h-0 overflow-auto whitespace-pre-wrap break-words p-2.5 font-mono text-[0.66rem] leading-relaxed text-(--ui-text-secondary)"
+      data-selectable-text="true"
+    >
       {data.lines.join('\n')}
     </pre>
   )
@@ -69,15 +82,16 @@ export function LogsPane() {
  *  Atom-bridged: this module can't import contrib-wiring (it imports us). */
 export const $restartPreviewServer = atom<((url: string, context?: string) => Promise<string>) | null>(null)
 
-/** Open a file from the tree in the real preview pipeline. */
-function previewFile(path: string) {
-  void normalizeOrLocalPreviewTarget(path, $currentCwd.get() || undefined)
-    .then(target => {
-      if (target) {
-        openPreview(target, 'file-browser')
-      }
-    })
-    .catch(() => undefined)
+/** Insert an `@file:` / `@folder:` inline ref from the file tree into the active composer. */
+function attachPathToComposer(path: string, isDirectory: boolean) {
+  const ref = droppedFileInlineRef({ isDirectory, path }, $currentCwd.get())
+
+  if (!ref) {
+    return
+  }
+
+  requestComposerInsertRefs([ref], { target: 'active' })
+  requestComposerFocus('active')
 }
 
 // Layout fit for wrapped asides. Edge chrome (borders/shadows) is neutralized
@@ -88,7 +102,10 @@ const ZONE_CONTENT = 'h-full [&>aside]:h-full [&>aside]:w-full [&>aside]:pt-0'
 export function FilesPane() {
   return (
     <div className={ZONE_CONTENT}>
-      <RightSidebarPane onActivateFile={previewFile} onActivateFolder={previewFile} />
+      <RightSidebarPane
+        onActivateFile={path => attachPathToComposer(path, false)}
+        onActivateFolder={path => attachPathToComposer(path, true)}
+      />
     </div>
   )
 }

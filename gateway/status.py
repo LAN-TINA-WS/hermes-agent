@@ -768,16 +768,20 @@ def _pid_exists(pid: int) -> bool:
         # with exit 1 — a silent crash loop under systemd ``Restart=always``,
         # which respawns the gateway before reaping the previous process
         # (issue #42126). Report zombies as dead so the takeover proceeds.
-        # Best-effort: any failure to read status (partial/stub psutil,
-        # access denied, transient race) falls through to the authoritative
-        # ``pid_exists()`` below rather than raising.
-        try:
-            if psutil.Process(int(pid)).status() == psutil.STATUS_ZOMBIE:
+        #
+        # On Windows (os.name == "nt") there is no POSIX zombie process state,
+        # and ``psutil.Process(pid).status()`` triggers a 9-78ms OS process
+        # table enumeration solely to check ``STATUS_ZOMBIE``; skip it and use
+        # ``psutil.pid_exists()`` (~0.01ms) directly (preserving stub/fake
+        # psutil modules in unit tests that lack ``__file__``).
+        if os.name != "nt" or getattr(psutil, "__file__", None) is None:
+            try:
+                if psutil.Process(int(pid)).status() == psutil.STATUS_ZOMBIE:
+                    return False
+            except getattr(psutil, "NoSuchProcess", ()):
                 return False
-        except getattr(psutil, "NoSuchProcess", ()):
-            return False
-        except Exception:
-            pass
+            except Exception:
+                pass
         return bool(psutil.pid_exists(int(pid)))
 
     except ImportError:
@@ -1675,10 +1679,15 @@ def _consume_pid_marker_for_self(
     else:
         matches = True
 
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    # Only unlink when the marker belongs to us, represents a recycled PID
+    # (same PID, mismatched start_time), or targets a dead process. Never
+    # delete a live foreign process's marker during stop/--replace races.
+    should_unlink = matches or target_pid == our_pid or not _pid_exists(target_pid)
+    if should_unlink:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     return matches
 
@@ -1752,6 +1761,61 @@ def clear_takeover_marker(target_home: Optional[Path] = None) -> None:
         _get_takeover_marker_path(target_home).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def takeover_marker_targets_self() -> bool:
+    """Return True only when a live takeover marker names the current process.
+
+    Non-destructive probe mirroring :func:`planned_stop_marker_targets_self`
+    for ``.gateway-takeover.json`` so the gateway's marker-watcher thread can
+    drive a graceful ``runner.stop()`` on Windows ``--replace`` takeovers
+    (where ``SIGTERM`` would otherwise hard-kill via ``TerminateProcess``).
+    """
+    path = _get_takeover_marker_path()
+    record = _read_json_file(path)
+    if not record:
+        return False
+
+    try:
+        target_pid = int(record["target_pid"])
+        target_start_time = record.get("target_start_time")
+        written_at = record.get("written_at") or ""
+    except (KeyError, TypeError, ValueError):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    if _marker_is_stale(written_at, _TAKEOVER_MARKER_TTL_S):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False
+
+    our_home = _get_process_hermes_home()
+    if "target_hermes_home" in record:
+        target_home = record.get("target_hermes_home")
+        if not isinstance(target_home, str) or not _same_hermes_home(
+            target_home, our_home
+        ):
+            return False
+    else:
+        replacer_home = record.get("replacer_hermes_home")
+        if replacer_home is not None and not _same_hermes_home(
+            replacer_home, our_home
+        ):
+            return False
+
+    our_pid = os.getpid()
+    if target_pid != our_pid:
+        return False
+
+    our_start_time = _get_process_start_time(our_pid)
+    if target_start_time is not None and our_start_time is not None:
+        return target_start_time == our_start_time
+    return True
 
 
 def _validated_scoped_lock_gateway_owner(
@@ -1851,17 +1915,14 @@ def _wait_for_scoped_lock_owner_exit(
 
 
 def _snapshot_gateway_children(pid: int) -> list:
-    """Best-effort snapshot of ``pid``'s live descendants (POSIX only).
+    """Best-effort snapshot of ``pid``'s live descendants.
 
     Must be taken while the old gateway is still alive: once the parent
-    exits, its children are reparented (to init or a subreaper) and can no
-    longer be discovered by a parent walk.  Returns ``[]`` on Windows —
-    ``terminate_pid(force=True)`` there already tree-kills via
-    ``taskkill /T`` — and on any error (missing psutil, process already
-    gone, access denied).  Never raises.
+    exits, its children are reparented (or orphaned on Windows if the parent
+    exited gracefully or via non-tree termination) and can no longer be
+    discovered by a parent walk. Returns ``[]`` on any error (missing psutil,
+    process already gone, access denied). Never raises.
     """
-    if _IS_WINDOWS:
-        return []
     try:
         import psutil  # type: ignore
 
@@ -1874,37 +1935,44 @@ def _snapshot_gateway_children(pid: int) -> list:
 
 
 def reap_gateway_children(children: list, *, parent_pid: int, timeout: float = 5.0) -> int:
-    """Best-effort reap of a dead gateway's orphaned descendants (POSIX).
+    """Best-effort reap of a dead gateway's orphaned descendants.
 
-    Mirrors the Windows ``taskkill /T`` tree-kill for the POSIX ``--replace``
-    paths: adapter subprocesses that survive their parent keep holding scoped
-    token locks and block the replacement gateway.  Call only AFTER the main
-    gateway PID is confirmed dead, with a ``children`` snapshot taken via
-    :func:`_snapshot_gateway_children` while it was still alive.
+    Covers both POSIX ``--replace`` paths and Windows graceful-exit / fallback
+    paths where adapter subprocesses (WhatsApp Node bridge, MCP stdio servers,
+    browsers) might outlive the parent gateway and keep holding scoped locks.
+    Call only AFTER the main gateway PID is confirmed dead, with a ``children``
+    snapshot taken via :func:`_snapshot_gateway_children` while it was still alive.
 
     Safety properties:
     - ``psutil.Process.is_running()`` is identity-aware (PID + create time),
       so a recycled child PID is never signalled.
-    - A child whose current ppid still equals ``parent_pid`` is skipped: that
-      means the parent is in fact alive (caller raced or was mocked) and the
-      child is not an orphan.
-    - SIGTERM first, bounded wait, SIGKILL only for survivors.
+    - A child whose current ppid still equals ``parent_pid`` is skipped when
+      the parent is still alive (caller raced or was mocked).
+    - ``terminate()`` first, bounded wait, ``kill()`` only for survivors.
     - Never raises; returns the number of children signalled.
     """
-    if _IS_WINDOWS or not children:
+    if not children:
         return 0
     reaped = 0
     try:
         import psutil  # type: ignore
 
+        parent_alive = _pid_exists(parent_pid)
         live = []
         for child in children:
             try:
                 if not child.is_running():
                     continue
-                if child.status() == psutil.STATUS_ZOMBIE:
-                    continue
-                if child.ppid() == parent_pid:
+                try:
+                    if child.status() == psutil.STATUS_ZOMBIE:
+                        continue
+                except Exception:
+                    pass
+                # On Windows, orphaned children keep the dead parent's PID in
+                # ppid() (there is no init reparenting). Skip only when the
+                # parent is NOT actually dead (or on POSIX when ppid still
+                # points at parent_pid).
+                if (not _IS_WINDOWS or parent_alive) and child.ppid() == parent_pid:
                     # Parent still alive — this is not an orphan; leave it.
                     logger.debug(
                         "Skipping child PID %d of old gateway %d: parent "
@@ -2016,13 +2084,19 @@ def _terminate_scoped_lock_owner_once(
         if state != "same":
             return None
 
-        try:
-            terminate_pid(owner_pid, force=False)
-        except ProcessLookupError:
-            return owner_pid
-        except (PermissionError, OSError):
-            return None
+        if not _IS_WINDOWS:
+            try:
+                terminate_pid(owner_pid, force=False)
+            except ProcessLookupError:
+                return owner_pid
+            except (PermissionError, OSError):
+                return None
 
+        # On Windows, os.kill(..., SIGTERM) maps directly to Win32
+        # TerminateProcess (instant hard kill, zero drain, orphaned children).
+        # The takeover marker written above notifies the target gateway's
+        # planned-stop/takeover watcher to drain gracefully; wait for that
+        # graceful exit before escalating to taskkill /T /F.
         exited, safe_to_force = _wait_for_scoped_lock_owner_exit(
             owner_pid,
             owner_start_time,

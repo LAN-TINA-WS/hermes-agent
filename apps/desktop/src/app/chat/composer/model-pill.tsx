@@ -19,8 +19,8 @@ import { useComposerScope } from './scope'
 import type { ChatBarState } from './types'
 
 const PILL = cn(
-  'h-(--composer-control-size) max-w-40 shrink-0 gap-1 rounded-md px-2 text-xs font-normal',
-  'text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground'
+  'h-(--composer-control-size) min-w-0 max-w-[min(100%,22rem)] gap-1.5 rounded-lg bg-(--ui-bg-tertiary)/55 px-2.5 text-xs font-medium',
+  'text-(--ui-text-secondary) hover:bg-(--chrome-action-hover) hover:text-foreground'
 )
 
 /**
@@ -164,7 +164,7 @@ export function ModelPill({
           </Button>
         </DropdownMenuTrigger>
       </Tip>
-      <DropdownMenuContent align="end" className="w-64 p-0" side="top" sideOffset={8}>
+      <DropdownMenuContent align={compact ? 'end' : 'start'} className="w-64 p-0" side="top" sideOffset={8}>
         <ModelMenuCloseContext.Provider value={() => setMenuOpen(false)}>
           {model.modelMenuContent}
         </ModelMenuCloseContext.Provider>

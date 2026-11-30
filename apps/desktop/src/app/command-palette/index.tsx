@@ -68,6 +68,7 @@ import {
 } from '@/store/command-palette'
 import { $bindings, bindingsFor } from '@/store/keybinds'
 import { $dismissedAutoProjectIds, filterVisibleProjects } from '@/store/layout'
+import { notifyError } from '@/store/notifications'
 import { openPetGenerate } from '@/store/pet-generate'
 import { $projectTree, goToProject, openFolderAsProject, requestStartWorkSession } from '@/store/projects'
 import { $activeSessionId, $connection, $currentUsage, setCurrentUsage } from '@/store/session'
@@ -591,6 +592,8 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
 
   const selectVertexRegion = useCallback(
     (nextRegion: string) => {
+      const prevRegion = vertexInfo.region
+      const prevUsageRegion = $currentUsage.get().vertex_region
       setVertexInfo(prev => ({ ...prev, region: nextRegion }))
       setCurrentUsage(current => ({ ...current, vertex_region: nextRegion }))
 
@@ -616,13 +619,19 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
             ...(typeof result.failover === 'boolean' ? { vertex_region_failover: result.failover } : {})
           }))
         })
-        .catch(() => {})
+        .catch(err => {
+          setVertexInfo(prev => ({ ...prev, region: prevRegion }))
+          setCurrentUsage(current => ({ ...current, vertex_region: prevUsageRegion }))
+          notifyError(err, t.shell.modelOptions.updateFailed)
+        })
     },
-    [activeSessionId, requestGateway]
+    [activeSessionId, requestGateway, t.shell.modelOptions.updateFailed, vertexInfo.region]
   )
 
   const toggleVertexFailover = useCallback(() => {
-    const nextFailover = !vertexInfo.failover
+    const prevFailover = vertexInfo.failover
+    const prevUsageFailover = $currentUsage.get().vertex_region_failover
+    const nextFailover = !prevFailover
     setVertexInfo(prev => ({ ...prev, failover: nextFailover }))
     setCurrentUsage(current => ({ ...current, vertex_region_failover: nextFailover }))
 
@@ -636,8 +645,12 @@ function CommandPaletteBody({ onExited }: { onExited: () => void }) {
         setVertexInfo(prev => ({ ...prev, failover: applied }))
         setCurrentUsage(current => ({ ...current, vertex_region_failover: applied }))
       })
-      .catch(() => {})
-  }, [activeSessionId, requestGateway, vertexInfo.failover])
+      .catch(err => {
+        setVertexInfo(prev => ({ ...prev, failover: prevFailover }))
+        setCurrentUsage(current => ({ ...current, vertex_region_failover: prevUsageFailover }))
+        notifyError(err, t.shell.modelOptions.updateFailed)
+      })
+  }, [activeSessionId, requestGateway, t.shell.modelOptions.updateFailed, vertexInfo.failover])
 
   const vertexDetail = useMemo(() => {
     if (!vertexInfo.region) {

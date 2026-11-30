@@ -77,8 +77,42 @@ import { UrlDialog } from './url-dialog'
 import { chipTypedUrlOnSpace, linkifyUrls } from './url-refs'
 import { VoiceActivity, VoicePlaybackActivity } from './voice-activity'
 
+function hasNonCollapsedEditorSelection(editor: HTMLElement): boolean {
+  const selection = window.getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+
+  return Boolean(range && !range.collapsed && editor.contains(range.commonAncestorContainer))
+}
+
+function hasChipImmediatelyBeforeCaret(editor: HTMLElement): boolean {
+  const selection = window.getSelection()
+  const range = selection?.rangeCount ? selection.getRangeAt(0) : null
+
+  if (!range?.collapsed || !editor.contains(range.commonAncestorContainer)) {
+    return false
+  }
+
+  const { startContainer, startOffset } = range
+  let node: ChildNode | null = null
+
+  if (startContainer === editor) {
+    node = startOffset > 0 ? (editor.childNodes[startOffset - 1] ?? null) : null
+  } else if (startContainer.nodeType === Node.TEXT_NODE && startOffset === 0) {
+    node = startContainer.previousSibling
+  } else {
+    return false
+  }
+
+  while (node?.nodeType === Node.TEXT_NODE && (node.textContent ?? '').length === 0) {
+    node = node.previousSibling
+  }
+
+  return Boolean(node?.nodeType === Node.ELEMENT_NODE && (node as HTMLElement).dataset.refText)
+}
+
 export function ChatBar({
   busy,
+  centered = false,
   cwd,
   disabled,
   focusKey,
@@ -532,11 +566,14 @@ export function ChatBar({
     // Plain Backspace right after a directive chip: remove the chip + its
     // auto-inserted trailing space as one unit, so deleting a directive never
     // leaves an orphaned space. (Modified backspaces stay native.)
+    // Guard with an O(1) DOM check BEFORE `withUndoPoint(...)`: taking an undo
+    // snapshot runs `Range.cloneContents()` + full DOM walks on every keypress.
     if (
       event.key === 'Backspace' &&
       !event.metaKey &&
       !event.ctrlKey &&
       !event.altKey &&
+      hasChipImmediatelyBeforeCaret(event.currentTarget) &&
       withUndoPoint(() => deleteChipBeforeCaret(event.currentTarget))
     ) {
       event.preventDefault()
@@ -546,9 +583,11 @@ export function ChatBar({
     }
 
     // Non-collapsed Backspace/Delete: native selection-delete is ~O(n²) on large
-    // drafts (Ctrl+A → Delete froze ~1.3s). Collapsed carets fall through.
+    // drafts (Ctrl+A → Delete froze ~1.3s). Collapsed carets fall through without
+    // paying for an undo snapshot.
     if (
       (event.key === 'Backspace' || event.key === 'Delete') &&
+      hasNonCollapsedEditorSelection(event.currentTarget) &&
       withUndoPoint(() => deleteSelectionInEditor(event.currentTarget))
     ) {
       event.preventDefault()
@@ -953,9 +992,8 @@ export function ChatBar({
         autoCapitalize="off"
         autoCorrect="off"
         className={cn(
-          'min-h-[1.625rem] min-h-(--composer-input-min-height) max-h-(--composer-input-max-height) cursor-text overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent pb-1 pr-1 pt-1 leading-normal text-foreground outline-none disabled:cursor-not-allowed',
+          'min-h-(--composer-input-min-height) max-h-(--composer-input-max-height) cursor-text overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] bg-transparent pb-1 pr-1 pt-1 leading-normal text-foreground outline-none disabled:cursor-not-allowed',
           '**:data-ref-text:cursor-default',
-          stacked && 'pl-3',
           stacked ? 'w-full' : 'min-w-(--composer-input-inline-min-width) flex-1'
         )}
         contentEditable={!inputDisabled}
@@ -1066,6 +1104,7 @@ export function ChatBar({
           data-popped-out={poppedOut ? '' : undefined}
           data-slot="composer-dock"
           data-thread-scrolled-up={scrolledUp ? '' : undefined}
+          data-welcome-centered={centered && !poppedOut ? '' : undefined}
           // Measured for the thread's bottom clearance: the dock is the box
           // that contains the strips, the status stack, AND the composer, so
           // one measurement covers everything the thread must clear.
@@ -1211,10 +1250,7 @@ export function ChatBar({
                 />
                 <div
                   className={cn(
-                    'relative z-1 flex min-h-0 w-full flex-col gap-(--composer-row-gap) overflow-hidden rounded-[inherit] px-(--composer-surface-pad-x) py-(--composer-surface-pad-y) transition-opacity duration-200 ease-out',
-                    scrolledUp
-                      ? 'opacity-30 group-hover/composer:opacity-100 group-focus-within/composer-surface:opacity-100'
-                      : 'opacity-100'
+                    'relative z-1 flex min-h-0 w-full flex-col gap-(--composer-row-gap) overflow-hidden rounded-[inherit] px-(--composer-surface-pad-x) py-(--composer-surface-pad-y) transition-opacity duration-200 ease-out opacity-100'
                   )}
                   data-slot="composer-fade"
                 >
@@ -1252,17 +1288,19 @@ export function ChatBar({
                   <div
                     className={cn(
                       'grid w-full',
-                      stacked
-                        ? 'grid-cols-[auto_1fr] gap-(--composer-row-gap) [grid-template-areas:"input_input"_"menu_controls"]'
+                      !poppedOut || stacked
+                        ? 'grid-cols-[auto_1fr] items-center gap-x-2 gap-y-(--composer-row-gap) [grid-template-areas:"input_input"_"menu_controls"]'
                         : 'grid-cols-[auto_1fr_auto] items-center gap-(--composer-control-gap) [grid-template-areas:"menu_input_controls"]'
                     )}
                   >
-                    <div className="flex translate-y-[3px] items-start gap-(--composer-control-gap) self-start [grid-area:menu]">
+                    <div className="flex items-center gap-(--composer-control-gap) [grid-area:menu]">
                       {contextMenu}
                       <ContribSlot area={COMPOSER_AREAS.leading} />
                     </div>
-                    <div className="min-w-0 [grid-area:input]">{input}</div>
-                    <div className="flex items-center justify-end gap-(--composer-control-gap) [grid-area:controls]">
+                    <div className={cn('min-w-0 [grid-area:input]', (!poppedOut || stacked) && 'px-0.5 pt-0.5')}>
+                      {input}
+                    </div>
+                    <div className="flex min-w-0 items-center justify-end gap-(--composer-control-gap) [grid-area:controls]">
                       <ContribSlot area={COMPOSER_AREAS.actions} />
                       {controls}
                     </div>

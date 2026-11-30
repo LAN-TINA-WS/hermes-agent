@@ -97,7 +97,8 @@ import {
   shortId,
   useDefaultAssignee,
   useKanban,
-  useOrchestration
+  useOrchestration,
+  workspaceKindLabel
 } from './ui'
 
 // ── optimistic board edits (reconciled by the follow-up refresh) ─────────────
@@ -196,12 +197,12 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
       )}
       {arc === 'stale' && (
         <Tip label={k.arcStale}>
-          <span className="shrink-0 cursor-help font-medium text-amber-500">{k.noHeartbeat}</span>
+          <span className="shrink-0 cursor-help font-medium text-amber-700 dark:text-amber-400">{k.noHeartbeat}</span>
         </Tip>
       )}
       {unassignedReady && !fallback && (
         <Tip label={k.wontRunTip}>
-          <span className="inline-flex shrink-0 cursor-help items-center gap-1 text-amber-500">
+          <span className="inline-flex shrink-0 cursor-help items-center gap-1 text-amber-700 dark:text-amber-400">
             <Codicon name="debug-disconnect" size="0.7rem" />
             {k.wontRun}
           </span>
@@ -209,7 +210,7 @@ function CardFooter({ arc, task }: { arc: ArcState | null; task: KanbanTask }) {
       )}
       <div className="ml-auto flex min-w-0 shrink items-center gap-2">
         {typeof task.priority === 'number' && task.priority > 0 && (
-          <span className="inline-flex items-center gap-0.5 text-amber-500">
+          <span className="inline-flex items-center gap-0.5 text-amber-700 dark:text-amber-400">
             <Codicon name="arrow-up" size="0.7rem" />
             {task.priority}
           </span>
@@ -382,7 +383,13 @@ function Column({
   }, [byProfile, column])
 
   const dragHandlers = {
-    onDragLeave: () => setOver(false),
+    onDragLeave: (event: ReactDragEvent<HTMLElement>) => {
+      if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
+        return
+      }
+
+      setOver(false)
+    },
     onDragOver: (event: ReactDragEvent<HTMLElement>) => {
       // Locked lanes don't preventDefault → the OS shows the no-drop cursor
       // and the drop event never fires. The lane is honest about itself.
@@ -466,7 +473,7 @@ function Column({
               <div className="flex flex-col gap-2" key={assignee}>
                 <div className="flex items-center gap-1.5 px-1 pt-1 text-[0.625rem] text-(--ui-text-quaternary)">
                   {assignee !== UNASSIGNED_LANE && <Avatar name={assignee} size="0.875rem" />}
-                  {assignee}
+                  {assignee === UNASSIGNED_LANE ? k.unassignedLane : assignee}
                   <span className="tabular-nums">{tasks.length}</span>
                 </div>
                 {tasks.map(task => (
@@ -548,7 +555,9 @@ function NewTaskDialog({
   // Title-only creates must RUN: "auto" resolves to the orchestration default
   // (ultimately the active profile), applied at create time. Never silently
   // unassigned — parking a card is the explicit choice, not the default.
-  const resolvedDefault = useOrchestration()?.resolved_default_assignee || 'default'
+  const resolvedDefaultProfile = useOrchestration()?.resolved_default_assignee?.trim() || ''
+  const resolvedDefault = resolvedDefaultProfile || 'default'
+  const resolvedDefaultLabel = resolvedDefaultProfile || k.defaultAssigneeFallback
 
   // Board-level workspace default: a task inherits the current board's
   // configured project dir (scratch when unset, worktree in a git repo, else
@@ -576,6 +585,9 @@ function NewTaskDialog({
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<null | string>(null)
   const [estimate, setEstimate] = useState<null | TaskEstimate>(null)
+  // Remember a newly-created task id if the follow-up status move fails so
+  // clicking Create again finishes moving it instead of inserting a duplicate.
+  const createdTaskIdRef = useRef<null | string>(null)
 
   // Rough effort estimate from the typed title/body (before the task exists),
   // via the auto-routed auxiliary model. Makes a model call — explicit action.
@@ -594,6 +606,7 @@ function NewTaskDialog({
   // Reset per open — the dialog is externally controlled (open = target set),
   // so onOpenChange(true) never fires; key the reset off `target` (and the
   // resolved board default, which may arrive after the first open).
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (target) {
       setTitle('')
@@ -609,6 +622,7 @@ function NewTaskDialog({
       setError(null)
       setBusy(false)
       setEstimate(null)
+      createdTaskIdRef.current = null
     }
   }, [target, boardDefaultKind])
 
@@ -622,31 +636,48 @@ function NewTaskDialog({
     setBusy(true)
     setError(null)
 
+    let created = Boolean(createdTaskIdRef.current)
+
     try {
-      const skillList = skills
-        .split(',')
-        .map(s => s.trim())
-        .filter(Boolean)
+      let taskId = createdTaskIdRef.current
+      let taskStatus: string | undefined
+      let warning: string | undefined
 
-      // create() derives status (triage flag → 'triage', else 'ready'); move to
-      // the requested column when they differ, so a per-column add lands right.
-      const { task, warning } = await createTask({
-        assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
-        body: bodyText.trim() || undefined,
-        goal_mode: goalMode,
-        parents: parent ? [parent] : undefined,
-        priority: Number(priority) || 0,
-        skills: skillList.length ? skillList : undefined,
-        title: trimmed,
-        triage: isTriage,
-        workspace_kind: workspaceKind,
-        ...overrideCreateFields(modelOverride),
-        // Empty → backend inherits the board's default project dir.
-        workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
-      })
+      if (!taskId) {
+        const skillList = skills
+          .split(',')
+          .map(s => s.trim())
+          .filter(Boolean)
 
-      if (task && task.status !== target) {
-        await patchTask(task.id, { status: target })
+        // create() derives status (triage flag → 'triage', else 'ready'); move to
+        // the requested column when they differ, so a per-column add lands right.
+        const result = await createTask({
+          assignee: assignee === PARKED ? undefined : assignee || resolvedDefault,
+          body: bodyText.trim() || undefined,
+          goal_mode: goalMode,
+          parents: parent ? [parent] : undefined,
+          priority: Number(priority) || 0,
+          skills: skillList.length ? skillList : undefined,
+          title: trimmed,
+          triage: isTriage,
+          workspace_kind: workspaceKind,
+          ...overrideCreateFields(modelOverride),
+          // Empty → backend inherits the board's default project dir.
+          workspace_path: workspaceKind !== 'scratch' && workspacePath.trim() ? workspacePath.trim() : undefined
+        })
+
+        warning = result.warning
+
+        if (result.task) {
+          taskId = result.task.id
+          taskStatus = result.task.status
+          createdTaskIdRef.current = taskId
+          created = true
+        }
+      }
+
+      if (taskId && taskStatus !== target) {
+        await patchTask(taskId, { status: target })
       }
 
       // Dispatcher-presence warning ("this ready task will sit idle") — not an
@@ -655,9 +686,14 @@ function NewTaskDialog({
         host.notify({ kind: 'warning', message: warning })
       }
 
+      createdTaskIdRef.current = null
       await qc.invalidateQueries({ queryKey: ['kanban', 'board'] })
       onClose()
     } catch (err) {
+      if (created) {
+        void qc.invalidateQueries({ queryKey: ['kanban', 'board'] })
+      }
+
       setError(errText(err))
       setBusy(false)
     }
@@ -682,6 +718,10 @@ function NewTaskDialog({
             autoFocus
             onChange={event => setTitle(event.target.value)}
             onKeyDown={event => {
+              if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                return
+              }
+
               if (event.key === 'Enter') {
                 event.preventDefault()
                 void submit()
@@ -709,7 +749,7 @@ function NewTaskDialog({
                 <SelectContent>
                   {WORKSPACE_KINDS.map(kind => (
                     <SelectItem key={kind} value={kind}>
-                      {kind}
+                      {workspaceKindLabel(k, kind)}
                       {kind === boardDefaultKind ? k.boardDefaultSuffix : ''}
                     </SelectItem>
                   ))}
@@ -737,7 +777,7 @@ function NewTaskDialog({
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={NO_PARENT}>{k.defaultOption(resolvedDefault)}</SelectItem>
+                <SelectItem value={NO_PARENT}>{k.defaultOption(resolvedDefaultLabel)}</SelectItem>
                 {(roster?.profiles ?? [])
                   .filter(profile => profile.name !== resolvedDefault)
                   .map(profile => (
@@ -861,7 +901,7 @@ function Intro() {
   )
 }
 
-const UNASSIGNED_LANE = 'unassigned'
+const UNASSIGNED_LANE = '__unassigned__'
 
 // ── filter kebab ─────────────────────────────────────────────────────────────
 
@@ -1149,7 +1189,7 @@ export function KanbanBoardPage() {
     }
 
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
+      if (event.key === 'Escape' && !event.defaultPrevented && !event.isComposing && event.keyCode !== 229) {
         setSelected(new Set())
       }
     }

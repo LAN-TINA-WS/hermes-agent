@@ -70,6 +70,8 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 120_000
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000
 
 export class JsonRpcGatewayClient {
+  private activeConnectAbort: ((error: Error) => void) | null = null
+  private activeConnectPromise: Promise<void> | null = null
   private nextId = 0
   private pending = new Map<GatewayRequestId, PendingCall>()
   private socket: WebSocketLike | null = null
@@ -122,7 +124,17 @@ export class JsonRpcGatewayClient {
       throw invalidUrl()
     }
 
-    if (this.socket?.readyState === WebSocket.OPEN || this.state === 'connecting') {
+    if (this.socket?.readyState === WebSocket.OPEN) {
+      if (this.state !== 'open') {
+        this.setState('open')
+      }
+
+      return
+    }
+
+    if (this.state === 'connecting' && this.activeConnectPromise) {
+      await this.activeConnectPromise
+
       return
     }
 
@@ -148,26 +160,59 @@ export class JsonRpcGatewayClient {
         return
       }
 
+      const abortConnect = this.activeConnectAbort
       this.socket = null
       this.setState('closed')
       this.rejectAllPending(new Error(this.options.closedErrorMessage))
+      abortConnect?.(new Error(this.options.closedErrorMessage))
     })
 
-    await new Promise<void>((resolve, reject) => {
+    let abortConnect: ((error: Error) => void) | null = null
+
+    const connectPromise = new Promise<void>((resolve, reject) => {
       let settled = false
       let timer: ReturnType<typeof setTimeout> | undefined
 
       const cleanup = () => {
         if (timer !== undefined) {
           clearTimeout(timer)
+          timer = undefined
         }
 
         socket.removeEventListener('open', onOpen)
         socket.removeEventListener('error', onError)
+
+        if (this.activeConnectAbort === abort) {
+          this.activeConnectAbort = null
+        }
+
+        if (this.activeConnectPromise === connectPromise) {
+          this.activeConnectPromise = null
+        }
       }
 
+      const abort = (error: Error) => {
+        if (settled) {
+          return
+        }
+
+        settled = true
+        cleanup()
+        reject(error)
+      }
+
+      abortConnect = abort
+
       const onOpen = () => {
-        if (settled || this.socket !== socket) {
+        if (settled) {
+          return
+        }
+
+        if (this.socket !== socket) {
+          settled = true
+          cleanup()
+          reject(new Error(this.options.closedErrorMessage))
+
           return
         }
 
@@ -178,16 +223,26 @@ export class JsonRpcGatewayClient {
       }
 
       const onError = () => {
-        if (settled || this.socket !== socket) {
+        if (settled) {
+          return
+        }
+
+        if (this.socket !== socket) {
+          settled = true
+          cleanup()
+          reject(new Error(this.options.connectErrorMessage))
+
           return
         }
 
         settled = true
         cleanup()
+        this.socket = null
         this.setState('error')
         reject(new Error(this.options.connectErrorMessage))
       }
 
+      this.activeConnectAbort = abort
       socket.addEventListener('open', onOpen, { once: true })
       socket.addEventListener('error', onError, { once: true })
 
@@ -202,6 +257,8 @@ export class JsonRpcGatewayClient {
 
           // Drop the half-open socket so the next connect() starts clean
           // instead of short-circuiting on a zombie 'connecting' state.
+          // Only mark the client 'error' when this socket is still active — a
+          // superseded connect attempt's timer must never wedge a healthy socket.
           if (this.socket === socket) {
             try {
               socket.close()
@@ -210,28 +267,36 @@ export class JsonRpcGatewayClient {
             }
 
             this.socket = null
+            this.setState('error')
           }
 
-          this.setState('error')
           reject(new Error(this.options.connectErrorMessage))
         }, this.options.connectTimeoutMs)
       }
     })
+
+    if (this.activeConnectAbort === abortConnect) {
+      this.activeConnectPromise = connectPromise
+    }
+
+    await connectPromise
   }
 
   close(): void {
+    const abortConnect = this.activeConnectAbort
     const socket = this.socket
 
-    if (!socket) {
+    if (!socket && !abortConnect) {
       return
     }
 
     try {
-      socket.close()
+      socket?.close()
     } finally {
       this.socket = null
       this.setState('closed')
       this.rejectAllPending(new Error(this.options.closedErrorMessage))
+      abortConnect?.(new Error(this.options.closedErrorMessage))
     }
   }
 

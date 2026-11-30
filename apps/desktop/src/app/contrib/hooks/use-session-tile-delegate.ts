@@ -7,7 +7,11 @@ import { publishSessionState, setSessionTileDelegate } from '@/store/session-sta
 import type { SessionResumeResponse } from '@/types/hermes'
 
 import type { usePromptActions } from '../../session/hooks/use-prompt-actions'
-import { appendLiveSessionProjection, resolveSessionProfile } from '../../session/hooks/use-session-actions/utils'
+import {
+  appendLiveSessionProjection,
+  applyRuntimeInfo,
+  resolveSessionProfile
+} from '../../session/hooks/use-session-actions/utils'
 import type { useSessionStateCache } from '../../session/hooks/use-session-state-cache'
 import type { GatewayRequester } from '../types'
 
@@ -16,6 +20,7 @@ type SessionStateCache = ReturnType<typeof useSessionStateCache>
 interface SessionTileDelegateParams {
   archiveSession: (storedSessionId: string) => Promise<unknown>
   branchStoredSession: (storedSessionId: string) => Promise<unknown>
+  discardQueuedDeltas?: (runtimeId: string) => void
   evictSessionRuntime?: SessionStateCache['evictSessionRuntime']
   executeSlashCommand: ReturnType<typeof usePromptActions>['executeSlashCommand']
   removeSession: (storedSessionId: string) => Promise<unknown>
@@ -35,6 +40,7 @@ interface SessionTileDelegateParams {
 export function useSessionTileDelegate({
   archiveSession,
   branchStoredSession,
+  discardQueuedDeltas,
   evictSessionRuntime,
   executeSlashCommand,
   removeSession,
@@ -53,6 +59,9 @@ export function useSessionTileDelegate({
       },
       deleteSession: async storedSessionId => {
         await removeSession(storedSessionId)
+      },
+      discardQueuedDeltas: runtimeId => {
+        discardQueuedDeltas?.(runtimeId)
       },
       evictRuntime: runtimeId => {
         evictSessionRuntime?.(runtimeId)
@@ -116,16 +125,22 @@ export function useSessionTileDelegate({
         }
 
         const hydratedBase = toChatMessages(effectiveMessages)
+
         const hydratedMessages =
           resumed?.inflight || resumed?.queued ? appendLiveSessionProjection(hydratedBase, resumed) : hydratedBase
+
+        const runtimeInfo = applyRuntimeInfo(resumed?.info, { foreground: false })
+        const tileRunning = Boolean(resumed?.running ?? resumed?.info?.running)
 
         updateSessionState(
           runtimeId,
           state => ({
             ...state,
-            busy: Boolean(resumed?.running ?? resumed?.info?.running),
+            ...(runtimeInfo ?? {}),
+            busy: tileRunning,
             messages: state.messages.length > 0 ? state.messages : hydratedMessages,
-            profile: resolvedProfile
+            profile: resolvedProfile,
+            turnConfirmedByServer: tileRunning
           }),
           resumed?.session_key || resumed?.resumed || storedSessionId,
           resolvedProfile
@@ -141,6 +156,7 @@ export function useSessionTileDelegate({
   }, [
     archiveSession,
     branchStoredSession,
+    discardQueuedDeltas,
     evictSessionRuntime,
     executeSlashCommand,
     removeSession,

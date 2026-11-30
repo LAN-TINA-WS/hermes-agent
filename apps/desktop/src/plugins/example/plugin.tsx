@@ -30,19 +30,38 @@ import {
   type PaletteContribution,
   STATUSBAR_AREAS,
   Tip,
+  useI18n,
   useValue
 } from '@hermes/plugin-sdk'
 
 const $clicks = atom(0)
 const $events = atom(0)
 
+const EXAMPLE_LOCALES = {
+  en: {
+    counterResetToast: 'Example plugin: counter reset',
+    resetCommand: 'Example: Reset click counter'
+  },
+  zh: {
+    counterResetToast: '示例插件：计数已重置',
+    resetCommand: '示例：重置点击计数器'
+  },
+  'zh-hant': {
+    counterResetToast: '範例插件：計數已重設',
+    resetCommand: '範例：重設點擊計數器'
+  }
+}
+
 function ClickCounter() {
+  const { t } = useI18n()
+  const copy = t.shellExtras.examplePlugin
   const count = useValue($clicks)
   const events = useValue($events)
   const gateway = useValue(host.state.gateway)
+  const gatewayLabel = t.shellExtras.gatewayPillStates[gateway] ?? gateway
 
   return (
-    <Tip label={`Example plugin — gateway ${gateway}, ${events} events heard`}>
+    <Tip label={copy.statusTip(gatewayLabel, events)}>
       <button
         className={cn(
           'inline-flex h-full items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums transition-colors',
@@ -57,13 +76,13 @@ function ClickCounter() {
           $clicks.set(next)
 
           if (next % 10 === 0) {
-            host.notify({ kind: 'success', message: `Example plugin: ${next} clicks!` })
+            host.notify({ kind: 'success', message: copy.clicksToast(next) })
           }
         }}
         type="button"
       >
         <span aria-hidden>◉</span>
-        <span>{count === 0 ? 'click me' : `clicked ${count}×`}</span>
+        <span>{count === 0 ? copy.clickMe : copy.clickedCount(count)}</span>
       </button>
     </Tip>
   )
@@ -74,16 +93,18 @@ const plugin: HermesPlugin = {
   name: 'Example Plugin',
   defaultEnabled: false,
   register(ctx) {
+    ctx.i18n.register(EXAMPLE_LOCALES)
+
     // Persisted count: hydrate once, write through on every change.
     $clicks.set(ctx.storage.get('clicks', 0))
-    $clicks.listen(clicks => ctx.storage.set('clicks', clicks))
+    ctx.onDispose($clicks.listen(clicks => ctx.storage.set('clicks', clicks)))
 
     // Hear the live gateway stream (deltas, lifecycle, tools — everything).
-    host.onEvent('*', () => $events.set($events.get() + 1))
+    ctx.onDispose(host.onEvent('*', () => $events.set($events.get() + 1)))
 
     const reset = () => {
       $clicks.set(0)
-      host.notify({ kind: 'info', message: 'Example plugin: counter reset' })
+      host.notify({ kind: 'info', message: ctx.i18n.t('counterResetToast') })
     }
 
     // Provenance (source: 'plugin:example') and the namespaced registry ids
@@ -103,7 +124,7 @@ const plugin: HermesPlugin = {
         data: {
           id: 'example.reset',
           action: 'example.reset',
-          label: 'Example: Reset click counter',
+          label: ctx.i18n.t('resetCommand'),
           keywords: ['example', 'plugin', 'counter'],
           run: reset
         } satisfies PaletteContribution
@@ -113,7 +134,7 @@ const plugin: HermesPlugin = {
         area: KEYBINDS_AREA,
         data: {
           id: 'example.reset',
-          label: 'Example: Reset click counter',
+          label: ctx.i18n.t('resetCommand'),
           defaults: [],
           run: reset
         } satisfies KeybindContribution

@@ -102,6 +102,11 @@ def _(rid, params: dict) -> dict:
             logger.info("prompt.submit: typed stop phrase — voice chat ended")
             return _ok(rid, {"voice_stopped": True})
     truncate_user_ordinal = params.get("truncate_before_user_ordinal")
+    truncate_row_id_raw = params.get("truncate_before_row_id")
+    truncate_expected_text = params.get("truncate_expected_text")
+    is_truncating = (
+        truncate_user_ordinal is not None or truncate_row_id_raw is not None
+    )
     if params.get("interrupted"):
         # Client-side barge-in (desktop VAD / typing over playback) — latch it
         # so this turn's model message carries the interruption note.
@@ -113,7 +118,7 @@ def _(rid, params: dict) -> dict:
         return err
     if (limit_message := _ensure_active_session_slot(sid, session)) is not None:
         return _err(rid, 4090, limit_message)
-    if truncate_user_ordinal is not None and isinstance(text, str):
+    if is_truncating and isinstance(text, str):
         # A rewind/regenerate replays a turn from what the transcript shows. A
         # skill turn shows its invocation, so re-expand it here — otherwise
         # re-running `/work fix it` sends the agent nine literal characters
@@ -132,6 +137,16 @@ def _(rid, params: dict) -> dict:
         busy_transport = None
         with session["history_lock"]:
             if session.get("running"):
+                if is_truncating:
+                    # Rewind/edit/regenerate MUST be idle-gated: routing into
+                    # _handle_busy_submit drops truncation params and redirects
+                    # or queues the replayed prompt at the end of the un-truncated
+                    # history. Return 4009 so the client waits for interrupt unwind.
+                    return _err(
+                        rid,
+                        4009,
+                        "session busy — active turn still unwinding before rewind",
+                    )
                 # Don't reject a mid-turn prompt — queue it (and, by default,
                 # interrupt the live turn) so it runs as the next turn. The
                 # provider interrupt itself must happen after this lock is
@@ -157,30 +172,131 @@ def _(rid, params: dict) -> dict:
         # the upgrade resumes the child's transcript as a normal conversation.
         if session.get("lazy") and _child_run_active(str(session.get("session_key") or "")):
             return _err(rid, 4009, "subagent still running — wait for it to finish")
-        if truncate_user_ordinal is not None:
-            try:
-                ordinal = int(truncate_user_ordinal)
-            except (TypeError, ValueError):
-                return _err(rid, 4004, "truncate_before_user_ordinal must be an integer")
+        if is_truncating:
+            ordinal: int | None = None
+            if truncate_user_ordinal is not None:
+                try:
+                    ordinal = int(truncate_user_ordinal)
+                except (TypeError, ValueError):
+                    return _err(rid, 4004, "truncate_before_user_ordinal must be an integer")
+            truncate_row_id: int | None = None
+            if truncate_row_id_raw is not None:
+                try:
+                    truncate_row_id = int(truncate_row_id_raw)
+                except (TypeError, ValueError):
+                    return _err(rid, 4004, "truncate_before_row_id must be an integer")
             history = session.get("history", [])
-            user_indices = [
-                i for i, m in enumerate(history)
-                if m.get("role") == "user" and not m.get("display_kind")
-            ]
-            # Reject out-of-range ordinals on BOTH ends. A negative value would
-            # otherwise sail past the upper-bound check and hit Python's negative
-            # indexing below (user_indices[-1] -> the LAST user turn), silently
-            # truncating history to everything before it and persisting that loss
-            # via replace_messages — an unrecoverable overwrite of the session DB.
-            if ordinal < 0 or ordinal >= len(user_indices):
-                return _err(rid, 4018, "target user message is no longer in session history")
-            truncated = history[: user_indices[ordinal]]
+            session_key = str(session.get("session_key") or "")
+            cut_idx: int | None = None
+            resolved_row_id: int | None = None
+
+            # 1) Prefer durable SQLite row_id anchoring over positional ordinal.
+            if truncate_row_id is not None:
+                for idx, msg in enumerate(history):
+                    if isinstance(msg, dict) and msg.get("_row_id") == truncate_row_id:
+                        if msg.get("role") != "user":
+                            return _err(
+                                rid,
+                                4018,
+                                "target message is not a user turn in session history",
+                            )
+                        cut_idx = idx
+                        resolved_row_id = truncate_row_id
+                        break
+                if cut_idx is None:
+                    # Check whether this row_id exists in SQLite as compacted/
+                    # archived or belongs to an ancestor session: fail closed
+                    # rather than slicing an unrelated turn in the compacted tip.
+                    archived_or_foreign = False
+                    try:
+                        with _session_db(session) as probe_db:
+                            if probe_db is not None and hasattr(probe_db, "_read_ctx"):
+                                with probe_db._read_ctx() as conn:
+                                    row = conn.execute(
+                                        "SELECT session_id, active, compacted "
+                                        "FROM messages WHERE id = ?",
+                                        (truncate_row_id,),
+                                    ).fetchone()
+                                if row is not None and (
+                                    row["session_id"] != session_key
+                                    or not row["active"]
+                                    or row["compacted"]
+                                ):
+                                    archived_or_foreign = True
+                    except Exception:
+                        logger.debug("row_id archive probe failed", exc_info=True)
+                    if archived_or_foreign:
+                        return _err(
+                            rid,
+                            4018,
+                            "target user message was already compacted or archived and cannot be rewound",
+                        )
+                    if any(
+                        isinstance(m, dict) and m.get("_row_id") is not None
+                        for m in history
+                    ):
+                        return _err(
+                            rid,
+                            4018,
+                            "target user message is no longer in session history",
+                        )
+
+            # 2) Resolve via canonical countable user turns + expected-text guard.
+            if cut_idx is None:
+                if ordinal is None or ordinal < 0:
+                    return _err(rid, 4018, "target user message is no longer in session history")
+                user_indices = [
+                    i for i, m in enumerate(history)
+                    if _is_countable_user_turn(m)
+                ]
+                candidate_idx = (
+                    user_indices[ordinal] if ordinal < len(user_indices) else None
+                )
+                expected_str = (
+                    truncate_expected_text.strip()
+                    if isinstance(truncate_expected_text, str)
+                    else ""
+                )
+                if expected_str:
+                    if candidate_idx is not None and _message_matches_expected_rewind_text(
+                        history[candidate_idx], expected_str
+                    ):
+                        cut_idx = candidate_idx
+                    else:
+                        text_matches = [
+                            i
+                            for i in user_indices
+                            if _message_matches_expected_rewind_text(
+                                history[i], expected_str
+                            )
+                        ]
+                        if len(text_matches) == 1:
+                            cut_idx = text_matches[0]
+                        else:
+                            return _err(
+                                rid,
+                                4018,
+                                "target user message is no longer in session history",
+                            )
+                else:
+                    if candidate_idx is None:
+                        return _err(
+                            rid, 4018, "target user message is no longer in session history"
+                        )
+                    cut_idx = candidate_idx
+                if (
+                    resolved_row_id is None
+                    and isinstance(history[cut_idx], dict)
+                    and history[cut_idx].get("_row_id") is not None
+                ):
+                    resolved_row_id = int(history[cut_idx]["_row_id"])
+
+            truncated = history[:cut_idx]
             # Stale clients can attach truncate_before_user_ordinal=0 to an
-            # ordinary submit. That resolves to history[:0] == [] and
-            # replace_messages() DELETEs every durable row — silent total
-            # transcript loss. Refuse the empty-truncation edge unless the
-            # client explicitly opts in (legitimate restore/regenerate of the
-            # first user turn).
+            # ordinary submit. That resolves to history[:0] == [] and would
+            # clear every durable row — silent total transcript loss. Refuse
+            # the empty-truncation edge unless the client explicitly opts in
+            # (legitimate restore/regenerate of the first user turn).
             if (
                 not truncated
                 and history
@@ -188,10 +304,11 @@ def _(rid, params: dict) -> dict:
             ):
                 logger.warning(
                     "prompt.submit: REFUSED empty truncation of session %s "
-                    "(%d messages would be wiped; ordinal=%d).",
+                    "(%d messages would be wiped; ordinal=%s, row_id=%s).",
                     sid,
                     len(history),
                     ordinal,
+                    resolved_row_id,
                 )
                 return _err(
                     rid,
@@ -204,47 +321,48 @@ def _(rid, params: dict) -> dict:
             log_fn = logger.warning if not truncated else logger.info
             log_fn(
                 "prompt.submit: truncating session %s history %d -> %d messages "
-                "(ordinal=%d)",
+                "(ordinal=%s, row_id=%s)",
                 sid,
                 len(history),
                 len(truncated),
                 ordinal,
+                resolved_row_id,
             )
             # Write-before-memory (mirrors gateway hygiene / manual /compress):
-            # persist the truncated transcript first. If replace_messages fails
-            # after we already rewrote session["history"], the turn still runs
-            # against the short list while state.db keeps the old tail. The
-            # agent flush is append-only for history-dict identities, so the
-            # new exchange is appended on top of the "undone" turns — durable
-            # zombie history on resume, and the edit/regenerate never sticks.
-            # Fail closed: refuse the turn and leave memory/DB unchanged.
-            if (db := _get_db()) is not None:
-                try:
-                    db.replace_messages(session["session_key"], truncated)
-                except Exception as exc:
-                    logger.error(
-                        "prompt.submit: replace_messages failed for session %s "
-                        "(ordinal=%d); refusing turn so memory and DB stay "
-                        "aligned: %s",
-                        sid,
-                        ordinal,
-                        exc,
-                        exc_info=True,
-                    )
-                    return _err(
-                        rid,
-                        5008,
-                        f"failed to persist history truncation: {exc}",
-                    )
+            # persist the truncated transcript first into the owning profile's
+            # state.db so memory and DB stay aligned; fail closed on DB error.
+            try:
+                _persist_history_truncation(
+                    session, truncated, target_row_id=resolved_row_id
+                )
+            except Exception as exc:
+                logger.error(
+                    "prompt.submit: persist history truncation failed for session %s "
+                    "(ordinal=%s, row_id=%s); refusing turn so memory and DB stay "
+                    "aligned: %s",
+                    sid,
+                    ordinal,
+                    resolved_row_id,
+                    exc,
+                    exc_info=True,
+                )
+                return _err(
+                    rid,
+                    5008,
+                    f"failed to persist history truncation: {exc}",
+                )
             session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
+            _reset_agent_state_after_rewind(session, truncated)
         session["running"] = True
         session["_turn_cancel_requested"] = False
         session["last_active"] = time.time()
         _start_inflight_turn(session, text)
 
     if turn_isolation:
-        isolated_response = _submit_prompt_to_compute_host(rid, sid, session, text)
+        isolated_response = _submit_prompt_to_compute_host(
+            rid, sid, session, text, history_reset=is_truncating
+        )
         if not isolated_response.get("error"):
             return isolated_response
         logger.warning(

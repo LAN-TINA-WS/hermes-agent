@@ -1372,6 +1372,9 @@ class ContextCompressor(ContextEngine):
         self._micro_compact_passes = 0
         self._micro_compact_tokens_saved_total = 0
         self._micro_compact_turns_since_pass = 0
+        self._flush_scan_cursor_invalidated = False
+        self._last_summary_auth_failure = False
+        self._last_summary_network_failure = False
 
     def _begin_compression_telemetry(
         self,
@@ -1634,6 +1637,16 @@ class ContextCompressor(ContextEngine):
         self._active_compression_telemetry = None
         self._compression_telemetry_seed = None
         self._proactive_prune_rearm_tokens = 0
+        self._micro_compact_cursor = 0
+        self._micro_compact_rolling_summary = ""
+        self._micro_compact_consecutive_failures = 0
+        self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_passes = 0
+        self._micro_compact_tokens_saved_total = 0
+        self._micro_compact_turns_since_pass = 0
+        self._flush_scan_cursor_invalidated = False
+        self._last_summary_auth_failure = False
+        self._last_summary_network_failure = False
 
     def bind_session_state(self, session_db: Any = None, session_id: str = "") -> None:
         """Bind the current session row so durable cooldowns can round-trip."""
@@ -1648,6 +1661,16 @@ class ContextCompressor(ContextEngine):
         self._prellm_skip_count = 0
         self._anti_thrash_recovery_deadline = 0.0
         self._proactive_prune_rearm_tokens = 0
+        self._micro_compact_cursor = 0
+        self._micro_compact_rolling_summary = ""
+        self._micro_compact_consecutive_failures = 0
+        self._micro_compact_last_failure_cursor = -1
+        self._micro_compact_passes = 0
+        self._micro_compact_tokens_saved_total = 0
+        self._micro_compact_turns_since_pass = 0
+        self._flush_scan_cursor_invalidated = False
+        self._last_summary_auth_failure = False
+        self._last_summary_network_failure = False
         self.get_active_compression_failure_cooldown()
         self._load_fallback_compression_streak()
         self._load_ineffective_compression_count()
@@ -2969,7 +2992,9 @@ class ContextCompressor(ContextEngine):
                             modified = True
                 new_tcs.append(tc)
             if modified:
-                result[idx] = {**msg, "tool_calls": new_tcs}
+                updated_msg = {**msg, "tool_calls": new_tcs}
+                updated_msg.pop("anthropic_content_blocks", None)
+                result[idx] = updated_msg
             return modified
 
         # Pass 2: Replace old tool results with informative summaries
@@ -3952,8 +3977,13 @@ This compaction should PRIORITISE preserving all information related to the focu
             # token bloat across compactions. Mirrors title_generator.py.
             from agent.agent_runtime_helpers import strip_think_blocks
             stripped = strip_think_blocks(None, content).strip()
-            if stripped:
-                content = stripped
+            if not stripped:
+                raise RuntimeError(
+                    "Context compression LLM returned thinking-only content "
+                    f"(provider={self.provider or 'auto'} "
+                    f"model={self.summary_model or self.model})"
+                )
+            content = stripped
             # Redact the summary output as well — the summarizer LLM may
             # ignore prompt instructions and echo back secrets verbatim.
             summary = _redact_compaction_text(content.strip())
@@ -4218,7 +4248,18 @@ This compaction should PRIORITISE preserving all information related to the focu
         if _MERGED_SUMMARY_DELIMITER in text:
             after = text.split(_MERGED_SUMMARY_DELIMITER, 1)[1].lstrip()
             return "merged" if cls._starts_with_summary_prefix(after) else None
-        return "standalone" if cls._starts_with_summary_prefix(text) else None
+        if cls._starts_with_summary_prefix(text):
+            if _SUMMARY_END_MARKER in text:
+                trailing = text.split(_SUMMARY_END_MARKER, 1)[1].strip()
+                if trailing:
+                    return "merged"
+            if isinstance(content, list) and any(
+                isinstance(part, dict) and part.get("type") != "text"
+                for part in content
+            ):
+                return "merged"
+            return "standalone"
+        return None
 
     @classmethod
     def _is_context_summary_content(cls, content: Any) -> bool:
@@ -5306,7 +5347,7 @@ This compaction should PRIORITISE preserving all information related to the focu
                     messages[last_summary_idx].get("content")
                 )
                 if recovered:
-                    self._micro_compact_rolling_summary = recovered
+                    self._micro_compact_rolling_summary = _redact_compaction_text(recovered)
                     # Rehydration is containment proof: this marker's text now
                     # lives inside the rolling summary, so it becomes
                     # supersede/defrag-eligible. This also covers a BATCH
@@ -5314,6 +5355,7 @@ This compaction should PRIORITISE preserving all information related to the focu
                     # compaction reset — safe precisely because we just
                     # absorbed its content. Markers whose content we did NOT
                     # absorb never get the key and are never dropped.
+                    messages[last_summary_idx][COMPRESSED_SUMMARY_METADATA_KEY] = True
                     messages[last_summary_idx][MICRO_COMPACT_MARKER_KEY] = True
                     logger.info(
                         "Micro-compaction: recovered rolling summary from "
@@ -5516,7 +5558,10 @@ This compaction should PRIORITISE preserving all information related to the focu
 
         from agent.agent_runtime_helpers import strip_think_blocks
         stripped = strip_think_blocks(None, content).strip()
-        return stripped if stripped else None
+        if not stripped:
+            return None
+        redacted = _redact_compaction_text(stripped).strip()
+        return redacted if redacted else None
 
     def _needs_defrag(self) -> bool:
         """Return True when the rolling summary is large enough to defrag."""
@@ -5979,10 +6024,11 @@ This compaction should PRIORITISE preserving all information related to the focu
     @staticmethod
     def _render_micro_marker_content(summary_text: str) -> str:
         """Assemble the marker content wrapper around *summary_text*."""
+        safe_text = _redact_compaction_text(summary_text.strip())
         return (
             f"{SUMMARY_PREFIX}\n\n"
             f"{HISTORICAL_TASK_HEADING}\n"
-            f"{summary_text.strip()}"
+            f"{safe_text}"
             f"\n\n{_SUMMARY_END_MARKER}"
         )
 

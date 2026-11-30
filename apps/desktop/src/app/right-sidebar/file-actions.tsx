@@ -187,6 +187,10 @@ export function InlineRenameInput({ className, name, path }: InlineRenameInputPr
       onKeyDown={event => {
         event.stopPropagation()
 
+        if (event.nativeEvent.isComposing || event.keyCode === 229) {
+          return
+        }
+
         if (event.key === 'Enter') {
           event.preventDefault()
           void finish(true)

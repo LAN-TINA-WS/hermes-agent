@@ -23,7 +23,7 @@ import os
 import re
 import threading
 import time
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 from agent.secret_scope import get_secret as _get_secret, is_multiplex_active
 
@@ -423,15 +423,37 @@ def clear_vertex_region_throttles() -> None:
         _region_429_until.clear()
 
 
-def is_vertex_region_failover_enabled(explicit: Optional[bool] = None) -> bool:
-    """Return whether Vertex may cross-failover across regions (e.g. eu -> us -> global)."""
-    if explicit is not None:
-        return bool(explicit)
-    env_val = (_get_secret("VERTEX_AUTO_REGION_FAILOVER") or "").strip().lower()
-    if env_val in {"0", "false", "no", "off"}:
-        return False
-    if env_val in {"1", "true", "yes", "on"}:
-        return True
+def get_vertex_region_failover_mode(explicit: Optional[Any] = None) -> str:
+    """Return normalized Vertex cross-region failover mode: 'off', 'staged', or 'immediate'.
+
+    - ``'off'``: strictly pinned to the single preferred region (never switches).
+    - ``'staged'``: cache-preserving sticky failover — keeps retries 1-2 on the
+      preferred region (unless already cooling down from a recent sustained 429)
+      so transient DSQ blips preserve 95%-97% implicit prompt cache, then unlocks
+      cross-region failover to healthy regions on attempt 3+.
+    - ``'immediate'``: switches to the next healthy region immediately on the first
+      429/5xx response.
+    """
+    def _parse_mode(val: Any) -> Optional[str]:
+        if isinstance(val, bool):
+            return "immediate" if val else "off"
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in {"0", "false", "no", "off"}:
+                return "off"
+            if norm in {"staged", "sticky", "cache_first", "cache-first"}:
+                return "staged"
+            if norm in {"1", "true", "yes", "on", "immediate"}:
+                return "immediate"
+        return None
+
+    parsed = _parse_mode(explicit)
+    if parsed is not None:
+        return parsed
+
+    env_mode = _parse_mode(_get_secret("VERTEX_AUTO_REGION_FAILOVER") or "")
+    if env_mode is not None:
+        return env_mode
 
     cfg: dict = {}
     try:
@@ -445,21 +467,21 @@ def is_vertex_region_failover_enabled(explicit: Optional[bool] = None) -> bool:
 
     v_cfg = cfg.get("vertex")
     raw = v_cfg.get("auto_region_failover") if isinstance(v_cfg, dict) else None
-    if isinstance(raw, bool):
-        return raw
-    if isinstance(raw, str):
-        norm = raw.strip().lower()
-        if norm in {"0", "false", "no", "off"}:
-            return False
-        if norm in {"1", "true", "yes", "on"}:
-            return True
+    cfg_mode = _parse_mode(raw)
+    if cfg_mode is not None:
+        return cfg_mode
 
     try:
         from hermes_cli.fallback_config import is_auto_model_fallback_enabled
 
-        return bool(is_auto_model_fallback_enabled(cfg))
+        return "immediate" if is_auto_model_fallback_enabled(cfg) else "off"
     except Exception:
-        return True
+        return "immediate"
+
+
+def is_vertex_region_failover_enabled(explicit: Optional[Any] = None) -> bool:
+    """Return whether Vertex may cross-failover across regions (e.g. eu -> us -> global)."""
+    return get_vertex_region_failover_mode(explicit) != "off"
 
 
 def ordered_vertex_base_urls_for_model(
@@ -467,9 +489,20 @@ def ordered_vertex_base_urls_for_model(
     model: Optional[str],
     *,
     respect_throttles: bool = True,
-    allow_failover: Optional[bool] = None,
+    allow_failover: Optional[Any] = None,
+    retry_attempt: int = 0,
 ) -> list[tuple[str, str]]:
-    """Return ordered ``[(region, base_url), ...]`` candidates for *model*."""
+    """Return ordered ``[(region, base_url), ...]`` candidates for *model*.
+
+    When failover is enabled and ``respect_throttles`` is True:
+      - In ``'staged'`` mode, attempts 0 and 1 stay pinned to the preferred region
+        while it is not in cooldown (preserving implicit prompt cache across brief
+        DSQ hiccups), unlocking healthy fallback regions on attempt >= 2 (or while
+        the preferred region is actively cooling down from a sustained 429).
+      - Regions currently in 429 cooldown are skipped whenever healthy regions
+        remain; if every region is in cooldown, only the single earliest-expiring
+        region is returned (preventing 3x-5x retry amplification storms).
+    """
     from urllib.parse import urlsplit
     from agent.gemini_native_adapter import _is_vertex_host, bare_gemini_model_id
 
@@ -484,26 +517,43 @@ def ordered_vertex_base_urls_for_model(
     regions = resolve_vertex_regions_for_model(model, preferred_region=cur_region)
     if not regions:
         return []
-    if not is_vertex_region_failover_enabled(allow_failover):
+
+    mode = get_vertex_region_failover_mode(allow_failover)
+    if mode == "off":
         pinned = regions[0]
         return [(pinned, build_vertex_base_url(project_id, pinned))]
+
     if not respect_throttles:
         return [(reg, build_vertex_base_url(project_id, reg)) for reg in regions]
+
     bare = bare_gemini_model_id(model or "").lower()
     now = time.time()
-    healthy: list[str] = []
-    throttled: list[tuple[float, int, str]] = []
     with _region_lock:
         throttle_snapshot = dict(_region_429_until)
+
+    pinned = regions[0]
+    pinned_throttled = throttle_snapshot.get((pinned, bare), 0.0) > now
+    if mode == "staged" and retry_attempt < 2 and not pinned_throttled:
+        return [(pinned, build_vertex_base_url(project_id, pinned))]
+
+    healthy: list[str] = []
+    throttled: list[tuple[float, int, str]] = []
     for orig_idx, reg in enumerate(regions):
         until = throttle_snapshot.get((reg, bare), 0.0)
         if until > now:
             throttled.append((until, orig_idx, reg))
         else:
             healthy.append(reg)
-    # When every region is cooling down, retry whichever cooled down earliest
-    # instead of repeatedly hammering the original order.
+
     throttled.sort(key=lambda item: (item[0], item[1]))
+    if retry_attempt >= 1:
+        # On outer retries, skip regions already known to be in cooldown when
+        # healthy alternatives remain; if every region is cooling down, probe
+        # only the single earliest-expiring region to prevent 3x-5x storms.
+        if healthy:
+            return [(reg, build_vertex_base_url(project_id, reg)) for reg in healthy]
+        earliest_reg = throttled[0][2]
+        return [(earliest_reg, build_vertex_base_url(project_id, earliest_reg))]
     return [(reg, build_vertex_base_url(project_id, reg)) for reg in (healthy + [r for _, _, r in throttled])]
 
 

@@ -1,4 +1,5 @@
 const EMPTY_ATTACHMENT_REFS: string[] = []
+const messageContentTextCache = new WeakMap<object, string>()
 
 export function partText(part: unknown): string {
   if (typeof part === 'string') {
@@ -19,7 +20,20 @@ export function messageContentText(content: unknown): string {
     return content.trim()
   }
 
-  return Array.isArray(content) ? content.map(partText).join('').trim() : ''
+  if (!Array.isArray(content)) {
+    return ''
+  }
+
+  const cached = messageContentTextCache.get(content)
+
+  if (cached !== undefined) {
+    return cached
+  }
+
+  const text = content.map(partText).join('').trim()
+  messageContentTextCache.set(content, text)
+
+  return text
 }
 
 // Cheap streaming-stable "does this message have visible text" check: returns
@@ -33,6 +47,12 @@ export function contentHasVisibleText(content: unknown): boolean {
 
   if (!Array.isArray(content)) {
     return false
+  }
+
+  const cached = messageContentTextCache.get(content)
+
+  if (cached !== undefined) {
+    return cached.length > 0
   }
 
   for (const part of content) {

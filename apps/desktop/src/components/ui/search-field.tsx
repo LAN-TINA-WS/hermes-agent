@@ -57,27 +57,32 @@ export function SearchField({
   return (
     <div
       className={cn(
-        // min-w-0 is load-bearing: without it the content-sized input sets the
-        // container's flex min-width and the field bulldozes its siblings
-        // instead of shrinking to fit its context.
-        'inline-flex min-w-0 max-w-full items-center gap-1.5 border-b border-transparent px-0.5 transition-[color,border-color,opacity]',
-        // Recede until the user reaches for it.
-        !value && 'opacity-30 focus-within:opacity-100',
+        // Crisp, always-legible pill search surface (no invisible opacity-30 fade).
+        'flex w-full min-w-0 max-w-full items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary)/70 bg-(--ui-bg-tertiary)/45 px-2.5 transition-[color,border-color,background-color] hover:border-(--ui-stroke-secondary)/80 focus-within:border-primary/45 focus-within:bg-(--ui-bg-secondary)/70',
         containerClassName
       )}
     >
-      <Search className="pointer-events-none size-3.5 shrink-0 text-muted-foreground/70" />
+      <Search className="pointer-events-none size-3.5 shrink-0 text-(--ui-text-tertiary)" />
       <input
         aria-label={ariaLabel ?? placeholder}
         className={cn(
-          // `field-sizing: content` grows the input to fit the placeholder/typed
-          // text; min-w-0 lets it shrink back below content size when the
-          // context is narrower — long queries scroll inside the field.
-          // text-xs matches the form controls (Input/Select via controlVariants).
-          'h-7 min-w-0 max-w-full bg-transparent text-xs text-foreground [field-sizing:content] placeholder:text-muted-foreground focus:outline-none',
+          'h-7 w-full min-w-0 flex-1 bg-transparent text-xs text-foreground placeholder:text-(--ui-text-tertiary) focus:outline-none',
           inputClassName
         )}
         onChange={event => onChange(event.target.value)}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || event.nativeEvent.isComposing) {
+            return
+          }
+
+          if (value) {
+            event.preventDefault()
+            event.stopPropagation()
+            clear()
+          } else {
+            event.currentTarget.blur()
+          }
+        }}
         placeholder={effectivePlaceholder}
         ref={inputRef}
         type="text"

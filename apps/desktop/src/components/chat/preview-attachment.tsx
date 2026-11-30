@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { useEffect, useRef, useState } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
+import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { MonitorPlay } from '@/lib/icons'
 import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
@@ -72,7 +73,7 @@ export function PreviewAttachment({ source = 'manual', target }: { source?: Prev
       }
 
       if (!preview) {
-        throw new Error(`Could not open preview target: ${requestTarget}`)
+        throw new Error(t.chatExtras.previewErrors.openTargetFailed(requestTarget))
       }
 
       openPreview(preview, source)
@@ -99,9 +100,9 @@ export function PreviewAttachment({ source = 'manual', target }: { source?: Prev
       <span className="grid size-6 shrink-0 place-items-center rounded-md bg-muted/55 text-muted-foreground/85">
         <MonitorPlay className="size-3.5" />
       </span>
-      <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90" title={target}>
-        {name}
-      </span>
+      <Tip label={target}>
+        <span className="min-w-0 flex-1 truncate text-[0.78rem] font-medium text-foreground/90">{name}</span>
+      </Tip>
       <button
         className="shrink-0 rounded-md border border-(--ui-stroke-tertiary) bg-background/40 px-2 py-1 text-[0.7rem] font-medium text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground disabled:opacity-50"
         disabled={opening}

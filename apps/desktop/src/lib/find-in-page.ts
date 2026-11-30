@@ -45,6 +45,8 @@ export interface FindBarKeyEvent {
   metaKey?: boolean
   ctrlKey?: boolean
   altKey?: boolean
+  isComposing?: boolean
+  keyCode?: number
 }
 
 /**
@@ -63,7 +65,7 @@ export interface FindBarKeyEvent {
  * whatever else may want them instead of being silently swallowed.
  */
 export function findBarKeyAction(event: FindBarKeyEvent, options: { inInput?: boolean } = {}): FindBarKeyAction {
-  if (event.altKey) {
+  if (event.isComposing || event.keyCode === 229 || event.altKey) {
     return null
   }
 

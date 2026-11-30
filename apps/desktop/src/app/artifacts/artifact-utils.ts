@@ -1,6 +1,6 @@
-import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
-import { filePathFromMediaPath, isRemoteGateway, mediaExternalUrl } from '@/lib/media'
-import type { SessionInfo, SessionMessage } from '@/types/hermes'
+import { translateNow } from '@/i18n/runtime'
+import { isRemoteGateway, mediaExternalUrl, mediaStreamUrl, resolveMediaDisplaySrc } from '@/lib/media'
+import type { ArtifactApiItem, SessionInfo, SessionMessage } from '@/types/hermes'
 
 export type ArtifactKind = 'image' | 'file' | 'link'
 export type ArtifactFilter = 'all' | ArtifactKind
@@ -19,18 +19,61 @@ export interface ArtifactRecord {
 
 const MARKDOWN_IMAGE_RE = /!\[([^\]]*)\]\(([^)\s]+)\)/g
 const MARKDOWN_LINK_RE = /\[([^\]]+)\]\(([^)\s]+)\)/g
-const URL_RE = /https?:\/\/[^\s<>"')]+/g
-const PATH_RE = /(^|[\s("'`])((?:\/|~\/|\.\.?\/)[^\s"'`<>]+(?:\.[a-z0-9]{1,8})?)/gi
+const URL_RE = /https?:\/\/[^\s<>"')\]}\\]+/g
+const WIN_PATH_RE = /^[A-Za-z]:[\\/]|^\\\\/
+const PATH_RE = /(^|[\s("'`])((?:\/|~\/|\.\.?\/|[A-Za-z]:[\\/]|\\\\)(?:[^\s"'`<>\]}\\]|\\(?![\\"']))+(?:\.[a-z0-9]{1,8})?)/gi
 const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp)(?:\?.*)?$/i
 const FILE_EXT_RE = /\.(?:png|jpe?g|gif|webp|svg|bmp|pdf|txt|json|md|csv|zip|tar|gz|mp3|wav|mp4|mov)(?:\?.*)?$/i
 const KEY_HINT_RE = /(path|file|url|image|artifact|output|download|result|target)/i
 
-function artifactSessionTitle(session: SessionInfo): string {
-  return session.title?.trim() || session.preview?.trim() || 'Untitled session'
+function fallbackSessionTitle(): string {
+  return translateNow('chatExtras.untitledSession')
 }
 
-function normalizeValue(value: string): string {
-  return value.trim().replace(/[),.;]+$/, '')
+function artifactSessionTitle(session: SessionInfo): string {
+  return session.title?.trim() || session.preview?.trim() || fallbackSessionTitle()
+}
+
+function normalizeValue(raw: string): string {
+  let value = raw.trim()
+
+  if (!value) {
+    return ''
+  }
+
+  if (/^https?:\/\//i.test(value)) {
+    // Strip JSON-escaped sequences (`\"`, `\n`, `\t`, `\\`) that can follow
+    // an inline URL embedded inside non-JSON string dumps.
+    const slashIdx = value.indexOf('\\')
+
+    if (slashIdx > 0) {
+      value = value.slice(0, slashIdx)
+    }
+
+    return value.replace(/[),.;\]}]+$/, '')
+  }
+
+  if (WIN_PATH_RE.test(value)) {
+    const escapedQuoteIdx = value.search(/\\["']/)
+
+    if (escapedQuoteIdx > 0) {
+      value = value.slice(0, escapedQuoteIdx)
+    }
+
+    const isUnc = value.startsWith('\\\\')
+    const collapsed = isUnc ? `\\\\${value.slice(2).replace(/\\\\+/g, '\\')}` : value.replace(/\\\\+/g, '\\')
+
+    return collapsed.replace(/[),.;\]}]+$/, '').replace(/\\+$/, '')
+  }
+
+  // POSIX / relative / file:// paths: stop before JSON escapes (`\"`, `\n`, `\t`, `\\`).
+  const jsonEscapeIdx = value.search(/\\(?:["'nrt\\]|$)/)
+
+  if (jsonEscapeIdx > 0) {
+    value = value.slice(0, jsonEscapeIdx)
+  }
+
+  return value.replace(/[),.;\]}\\]+$/, '')
 }
 
 function parseMaybeJson(value: string): unknown {
@@ -54,7 +97,8 @@ function looksLikePathOrUrl(value: string): boolean {
     value.startsWith('/') ||
     value.startsWith('./') ||
     value.startsWith('../') ||
-    value.startsWith('~/')
+    value.startsWith('~/') ||
+    WIN_PATH_RE.test(value)
   )
 }
 
@@ -67,7 +111,7 @@ function looksLikeArtifact(value: string): boolean {
     return true
   }
 
-  return value.startsWith('/') && value.includes('.')
+  return (value.startsWith('/') || WIN_PATH_RE.test(value)) && value.includes('.')
 }
 
 function artifactKind(value: string): ArtifactKind {
@@ -75,12 +119,17 @@ function artifactKind(value: string): ArtifactKind {
     return 'image'
   }
 
+  if (value.startsWith('//')) {
+    return 'link'
+  }
+
   if (
     value.startsWith('/') ||
     value.startsWith('./') ||
     value.startsWith('../') ||
     value.startsWith('~/') ||
-    value.startsWith('file://')
+    value.startsWith('file://') ||
+    WIN_PATH_RE.test(value)
   ) {
     return 'file'
   }
@@ -89,40 +138,97 @@ function artifactKind(value: string): ArtifactKind {
 }
 
 function artifactHref(value: string): string {
+  if (value.startsWith('//')) {
+    return `https:${value}`
+  }
+
   if (value.startsWith('http://') || value.startsWith('https://') || value.startsWith('data:')) {
     return value
   }
 
-  if (value.startsWith('file://') || value.startsWith('/')) {
+  if (value.startsWith('file://') || value.startsWith('/') || WIN_PATH_RE.test(value)) {
     return mediaExternalUrl(value)
   }
 
   return value
 }
 
-export async function artifactImageSrc(value: string, href = artifactHref(value)): Promise<string> {
-  if (/^(?:https?|data):/i.test(value)) {
+export function artifactThumbnailUrl(value: string, thumbWidth = 480): string {
+  const url = new URL(mediaStreamUrl(value))
+  url.searchParams.set('thumb', String(thumbWidth))
+
+  return url.toString()
+}
+
+export function artifactImageSrcSync(value: string, href = artifactHref(value)): null | string {
+  if (/^(?:https?:|data:|\/\/)/i.test(value)) {
     return href
   }
 
-  if (typeof window !== 'undefined' && window.hermesDesktop && isRemoteGateway()) {
-    return readDesktopFileDataUrl(filePathFromMediaPath(value))
+  if (typeof window !== 'undefined' && window.hermesDesktop) {
+    if (isRemoteGateway()) {
+      return null
+    }
+
+    return artifactThumbnailUrl(value, 480)
   }
 
   return href
 }
 
-function artifactLabel(value: string): string {
-  try {
-    const url = new URL(value)
-    const item = url.pathname.split('/').filter(Boolean).pop()
+export async function artifactImageSrc(value: string, href = artifactHref(value)): Promise<string> {
+  const syncSrc = artifactImageSrcSync(value, href)
 
-    return item || value
-  } catch {
-    const parts = value.split(/[\\/]/).filter(Boolean)
-
-    return parts.pop() || value
+  if (syncSrc !== null) {
+    return syncSrc
   }
+
+  if (typeof window !== 'undefined' && window.hermesDesktop) {
+    return resolveMediaDisplaySrc(value)
+  }
+
+  return href
+}
+
+export function normalizeApiArtifact(item: ArtifactApiItem): ArtifactRecord | null {
+  const value = normalizeValue(item.value || '')
+
+  if (!value) {
+    return null
+  }
+
+  const sessionId = item.session_id || item.sessionId || ''
+  const sessionTitle = item.session_title?.trim() || item.sessionTitle?.trim() || fallbackSessionTitle()
+  const rawTimestamp = typeof item.timestamp === 'number' && Number.isFinite(item.timestamp) ? item.timestamp : Date.now()
+  const timestamp = rawTimestamp > 0 && rawTimestamp < 1_000_000_000_000 ? rawTimestamp * 1000 : rawTimestamp
+
+  return {
+    href: item.href || artifactHref(value),
+    id: item.id || `${sessionId}:${value}`,
+    kind: item.kind || artifactKind(value),
+    label: item.label?.trim() || artifactLabel(value),
+    sessionId,
+    sessionTitle,
+    timestamp,
+    value
+  }
+}
+
+function artifactLabel(value: string): string {
+  if (!WIN_PATH_RE.test(value)) {
+    try {
+      const url = new URL(value)
+      const item = url.pathname.split('/').filter(Boolean).pop()
+
+      return item || value
+    } catch {
+      // Fall through to path segment split.
+    }
+  }
+
+  const parts = value.split(/[\\/]/).filter(Boolean)
+
+  return parts.pop() || value
 }
 
 function messageText(message: SessionMessage): string {
@@ -201,8 +307,12 @@ function collectArtifactsFromText(text: string, pushValue: (value: string) => vo
 
 function collectArtifactsFromMessage(message: SessionMessage, pushValue: (value: string) => void): void {
   const text = messageText(message)
+  const parsed = parseMaybeJson(text)
 
-  if (text) {
+  // When a message body is valid JSON (tool results), inspect decoded JSON
+  // string leaves instead of running regexes over raw JSON-escaped text so
+  // `\"`, `\n`, `\t`, and `\\` never leak into extracted URLs or file paths.
+  if (parsed === null && text) {
     collectArtifactsFromText(text, pushValue)
   }
 
@@ -226,8 +336,6 @@ function collectArtifactsFromMessage(message: SessionMessage, pushValue: (value:
     }
   }
 
-  const parsed = parseMaybeJson(text)
-
   if (parsed !== null) {
     collectStringValues(parsed, 'tool_result', (value, keyPath) => {
       const normalized = normalizeValue(value)
@@ -238,6 +346,8 @@ function collectArtifactsFromMessage(message: SessionMessage, pushValue: (value:
 
       if ((KEY_HINT_RE.test(keyPath) || looksLikePathOrUrl(normalized)) && looksLikeArtifact(normalized)) {
         pushValue(normalized)
+      } else {
+        collectArtifactsFromText(value, pushValue)
       }
     })
   }

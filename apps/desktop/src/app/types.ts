@@ -201,6 +201,11 @@ export interface ClientSessionState {
    *  focused, and switching sessions doesn't zero a still-running turn's clock.
    *  The global $turnStartedAt mirrors whichever session is currently viewed. */
   turnStartedAt: number | null
+  /** True once the gateway has confirmed the active turn started (`message.start`
+   *  or `session.info { running: true }`). Distinguishes a pre-submit stale
+   *  `session.info { running: false }` heartbeat from an authoritative idle
+   *  settle after the server actually started the turn. */
+  turnConfirmedByServer?: boolean
   /** Cumulative token usage, updated per completed turn. Per-session twin of
    *  the primary-only $currentUsage — the statusbar reads it for a focused
    *  tile's context count. Null until the first turn reports. */

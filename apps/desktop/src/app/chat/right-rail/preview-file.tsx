@@ -42,6 +42,8 @@ import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
 const SHIKI_THEME = { dark: 'github-dark-default', light: 'github-light-default' } as const
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024
+const MARKDOWN_RENDER_MAX_BYTES = 150 * 1024
+const OWN_SAVE_WATCH_SUPPRESS_MS = 600
 const SOURCE_CHUNK_LINES = 200
 const SOURCE_LINE_PX = 20
 const SOURCE_OVERSCAN_LINES = 400
@@ -219,7 +221,7 @@ function dataUrlToBlob(dataUrl: string) {
   const comma = dataUrl.indexOf(',')
 
   if (comma < 0 || !dataUrl.startsWith('data:')) {
-    throw new Error('Invalid PDF data URL')
+    throw new Error(translateNow('chatExtras.previewErrors.invalidPdfUrl'))
   }
 
   const metadata = dataUrl
@@ -230,7 +232,7 @@ function dataUrlToBlob(dataUrl: string) {
   const payload = dataUrl.slice(comma + 1)
 
   if (metadata[0] !== 'application/pdf' || !metadata.slice(1).includes('base64')) {
-    throw new Error('Invalid PDF data URL type')
+    throw new Error(translateNow('chatExtras.previewErrors.invalidPdfType'))
   }
 
   let binary: string
@@ -238,11 +240,11 @@ function dataUrlToBlob(dataUrl: string) {
   try {
     binary = atob(decodeURIComponent(payload))
   } catch {
-    throw new Error('Invalid PDF data URL payload')
+    throw new Error(translateNow('chatExtras.previewErrors.invalidPdfPayload'))
   }
 
   if (!binary.startsWith('%PDF-')) {
-    throw new Error('Invalid PDF file header')
+    throw new Error(translateNow('chatExtras.previewErrors.invalidPdfHeader'))
   }
 
   const bytes = new Uint8Array(binary.length)
@@ -571,7 +573,7 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
                 const line = chunk.start + offset + 1
                 const selected = inSelection(line)
 
-                return (
+                const cell = (
                   <div
                     className={cn(
                       'h-5 w-9 pr-2 leading-5 tabular-nums transition-colors',
@@ -584,10 +586,17 @@ export function SourceView({ filePath, language, text }: { filePath?: string; la
                     key={line}
                     onClick={event => handleLineClick(event, line)}
                     onDragStart={event => handleDragStart(event, line)}
-                    title={filePath ? t.preview.sourceLineTitle : undefined}
                   >
                     {line}
                   </div>
+                )
+
+                return filePath ? (
+                  <Tip key={line} label={t.preview.sourceLineTitle}>
+                    {cell}
+                  </Tip>
+                ) : (
+                  cell
                 )
               })}
             </div>
@@ -648,12 +657,27 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
   const savingRef = useRef(saving)
   savingRef.current = saving
   const prevReloadKeyRef = useRef(reloadKey)
+  const reloadKeyRef = useRef(reloadKey)
+  reloadKeyRef.current = reloadKey
+  const mountedRef = useRef(true)
+  const lastOwnSaveRef = useRef<{ at: number; path: string; text: string } | null>(null)
   const connection = useStore($connection)
   const fsCacheKey = desktopFsCacheKey(connection)
   const filePath = filePathForTarget(target)
+  const filePathRef = useRef(filePath)
+  filePathRef.current = filePath
   const forcePreview = forcedFilePath === filePath
   const isImage = target.previewKind === 'image'
   const isPdf = target.previewKind === 'pdf'
+
+  // eslint-disable-next-line no-restricted-syntax -- lifecycle mounted flag, not an atom mirror
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Reset edit & preview-override state only when the viewed file changes, so a
   // background file-watcher reloadKey bump never discards unsaved CodeEditor edits.
@@ -668,19 +692,52 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
     setConflict(false)
     draftRef.current = ''
     baselineRef.current = ''
-    prevReloadKeyRef.current = reloadKey
+    prevReloadKeyRef.current = reloadKeyRef.current
   }, [filePath])
 
   // If the file watcher reloads the preview while the user has unsaved edits,
   // keep the editor open and surface the disk-conflict banner instead of wiping.
+  // Suppress delayed watcher events from our own recent save unless disk text
+  // genuinely differs from the current baseline.
+  // eslint-disable-next-line no-restricted-syntax -- tracks previous reloadKey prop across renders
   useEffect(() => {
     const prev = prevReloadKeyRef.current
     prevReloadKeyRef.current = reloadKey
 
-    if (reloadKey !== prev && editingRef.current && dirtyRef.current && !savingRef.current) {
-      setConflict(true)
+    if (reloadKey === prev || !editingRef.current || !dirtyRef.current || savingRef.current) {
+      return
     }
-  }, [reloadKey])
+
+    const ownSave = lastOwnSaveRef.current
+
+    if (ownSave !== null && ownSave.path === filePath && Date.now() - ownSave.at < OWN_SAVE_WATCH_SUPPRESS_MS) {
+      let active = true
+
+      void readTextPreview(filePath)
+        .then(current => {
+          if (
+            active &&
+            mountedRef.current &&
+            editingRef.current &&
+            dirtyRef.current &&
+            filePathRef.current === filePath &&
+            !current.binary &&
+            (current.text ?? '') !== baselineRef.current
+          ) {
+            setConflict(true)
+          }
+        })
+        .catch(() => undefined)
+
+      return () => {
+        active = false
+      }
+    }
+
+    setConflict(true)
+
+    return undefined
+  }, [filePath, reloadKey])
 
   // HTML files are rendered as source code, not in a webview - so they take
   // the same path as plain text files. `previewKind === 'binary'` arrives
@@ -688,8 +745,32 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
   const isText = target.previewKind === 'text' || target.previewKind === 'binary' || target.previewKind === 'html'
 
   const blockedByTarget = !isImage && !isPdf && !forcePreview && (target.binary || target.large)
+  const prevLoadTriggerRef = useRef({ blockedByTarget, filePath, forcePreview, fsCacheKey, reloadKey, selfReload })
 
+  // eslint-disable-next-line no-restricted-syntax -- tracks previous load trigger snapshot across renders
   useEffect(() => {
+    const prevTrigger = prevLoadTriggerRef.current
+    prevLoadTriggerRef.current = { blockedByTarget, filePath, forcePreview, fsCacheKey, reloadKey, selfReload }
+
+    const onlyReloadKeyChanged =
+      prevTrigger.filePath === filePath &&
+      prevTrigger.selfReload === selfReload &&
+      prevTrigger.forcePreview === forcePreview &&
+      prevTrigger.blockedByTarget === blockedByTarget &&
+      prevTrigger.fsCacheKey === fsCacheKey &&
+      prevTrigger.reloadKey !== reloadKey
+
+    const ownSave = lastOwnSaveRef.current
+
+    if (
+      onlyReloadKeyChanged &&
+      ownSave !== null &&
+      ownSave.path === filePath &&
+      Date.now() - ownSave.at < OWN_SAVE_WATCH_SUPPRESS_MS
+    ) {
+      return
+    }
+
     let active = true
 
     async function load() {
@@ -790,7 +871,7 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
     // Chromium's PDF viewer is blank for large data: URLs in an iframe. Use a
     // blob URL instead, and revoke it when the target or loaded bytes change.
     if (typeof URL.createObjectURL !== 'function') {
-      setPdfError('PDF preview requires object URL support')
+      setPdfError(translateNow('chatExtras.previewErrors.pdfRequiresObjectUrl'))
 
       return
     }
@@ -899,6 +980,11 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
       return
     }
 
+    const targetPath = filePath
+    const draftSnapshot = draftRef.current
+    const baselineSnapshot = baselineRef.current
+    const isCurrentFile = () => mountedRef.current && filePathRef.current === targetPath
+
     setSaving(true)
     setSaveError(null)
 
@@ -909,30 +995,49 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
       // choice. `force` is the user picking "overwrite" from that banner.
       if (!force) {
         try {
-          const current = await readTextPreview(filePath)
+          const current = await readTextPreview(targetPath)
 
-          if (!current.binary && (current.text ?? '') !== baselineRef.current) {
+          if (!isCurrentFile()) {
+            return
+          }
+
+          if (!current.binary && (current.text ?? '') !== baselineSnapshot) {
             setConflict(true)
             setSaving(false)
 
             return
           }
         } catch {
+          if (!isCurrentFile()) {
+            return
+          }
+
           // Couldn't re-read for the check — fall through and attempt the write.
         }
       }
 
-      await writeDesktopFileText(filePath, draftRef.current)
-      baselineRef.current = draftRef.current
+      lastOwnSaveRef.current = { at: Date.now(), path: targetPath, text: draftSnapshot }
+      await writeDesktopFileText(targetPath, draftSnapshot)
+      lastOwnSaveRef.current = { at: Date.now(), path: targetPath, text: draftSnapshot }
+      notifyWorkspaceChanged()
+
+      if (!isCurrentFile()) {
+        return
+      }
+
+      baselineRef.current = draftSnapshot
       setDirty(false)
       setConflict(false)
       setEditing(false)
-      notifyWorkspaceChanged()
       setSelfReload(n => n + 1)
     } catch (error) {
-      setSaveError(error instanceof Error ? error.message : String(error))
+      if (isCurrentFile()) {
+        setSaveError(error instanceof Error ? error.message : String(error))
+      }
     } finally {
-      setSaving(false)
+      if (isCurrentFile()) {
+        setSaving(false)
+      }
     }
   }
 
@@ -1053,6 +1158,10 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
 
   if (isText && state.text !== undefined) {
     const isMarkdown = (state.language || target.language) === 'markdown'
+
+    const isLargeMarkdown =
+      isMarkdown && (state.byteSize ?? target.byteSize ?? state.text.length) > MARKDOWN_RENDER_MAX_BYTES
+
     const hasDiff = Boolean(state.diff && state.diff.trim())
     // Order the toggle reads left→right; default lands on the most useful view.
     const modes: PreviewViewMode[] = []
@@ -1067,7 +1176,7 @@ export function LocalFilePreview({ reloadKey, target }: { reloadKey: number; tar
       modes.push('diff')
     }
 
-    const autoMode: PreviewViewMode = hasDiff ? 'diff' : isMarkdown ? 'rendered' : 'source'
+    const autoMode: PreviewViewMode = hasDiff ? 'diff' : isMarkdown && !isLargeMarkdown ? 'rendered' : 'source'
     const mode = userMode && modes.includes(userMode) ? userMode : autoMode
 
     return (

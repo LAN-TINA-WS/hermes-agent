@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import type { ReactNode } from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { runInTerminal } from '@/app/right-sidebar/store'
 import {
@@ -15,14 +15,18 @@ import {
 import { Button } from '@/components/ui/button'
 import { RowButton } from '@/components/ui/row-button'
 import { SearchField } from '@/components/ui/search-field'
+import { Tip } from '@/components/ui/tooltip'
 import { disconnectOAuthProvider, listOAuthProviders } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { type Locale, useI18n } from '@/i18n'
+import { localizeCanonicalProvider, localizeOAuthProvider } from '@/i18n/catalogs'
 import { Check, ChevronDown, ChevronRight, KeyRound, Loader2, Terminal, Trash2 } from '@/lib/icons'
 import { normalize } from '@/lib/text'
 import { cn } from '@/lib/utils'
 import { notify, notifyError } from '@/store/notifications'
 import { $desktopOnboarding, startManualLocalEndpoint, startManualProviderOAuth } from '@/store/onboarding'
 import type { EnvVarInfo, OAuthProvider } from '@/types/hermes'
+
+import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
 
 import { isKeyVar, ProviderKeyRows } from './credential-key-ui'
 import { CustomEndpointsSettings } from './custom-endpoints-settings'
@@ -61,7 +65,12 @@ export type ProviderView = (typeof PROVIDER_VIEWS)[number]
 //   2. Desktop prefix match (`providerGroup`) — legacy fallback for provider
 //      env vars that predate the backend tagging.
 // Only entries that resolve to neither (the "Other" bucket) are skipped.
-function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGroup[] {
+function buildProviderKeyGroups(
+  vars: Record<string, EnvVarInfo>,
+  providerDescriptions: Record<string, string>,
+  providerGroupNames: Record<string, string>,
+  locale: Locale
+): ProviderKeyGroup[] {
   const buckets = new Map<string, [string, EnvVarInfo][]>()
 
   for (const [key, info] of Object.entries(vars)) {
@@ -82,7 +91,7 @@ function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGr
 
   const groups: ProviderKeyGroup[] = []
 
-  for (const [name, entries] of buckets) {
+  for (const [rawName, entries] of buckets) {
     const primary = entries.find(([k, i]) => !i.advanced && isKeyVar(k, i)) ?? entries.find(([k, i]) => isKeyVar(k, i))
 
     if (!primary) {
@@ -92,7 +101,16 @@ function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGr
     // Presentation overlay (priority, blurb, docs) is keyed by the prefix-based
     // group name; when the backend introduced this provider it may have no
     // overlay entry, so fall back to the backend/env metadata for display.
-    const meta = providerMeta(name)
+    const meta = providerMeta(rawName)
+    const slug = primary[1].provider?.trim() ?? ''
+    const fallbackDesc = meta?.description ?? primary[1].description
+
+    const canonical = slug
+      ? localizeCanonicalProvider(slug, { label: rawName, description: fallbackDesc }, locale)
+      : null
+
+    const displayName = (meta?.prefix && providerGroupNames[meta.prefix]) || canonical?.label || rawName
+    const description = (meta?.prefix && providerDescriptions[meta.prefix]) || canonical?.description || fallbackDesc
 
     groups.push({
       // Advanced = the provider's non-key knobs (base URL, region, deployment).
@@ -102,12 +120,13 @@ function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGr
       advanced: entries
         .filter(([k, i]) => k !== primary[0] && (!isKeyVar(k, i) || i.is_set))
         .sort(([a], [b]) => a.localeCompare(b)),
-      description: meta?.description ?? primary[1].description,
+      description,
       docsUrl: meta?.docsUrl ?? primary[1].url ?? undefined,
       hasAnySet: entries.some(([, i]) => i.is_set),
-      name,
+      id: rawName,
+      name: displayName,
       primary,
-      priority: providerPriority(name)
+      priority: providerPriority(rawName)
     })
   }
 
@@ -230,9 +249,16 @@ function ConnectedProviderRow({
   onTerminalDisconnect: (provider: OAuthProvider) => void
   provider: OAuthProvider
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.settings.providers
-  const title = providerTitle(provider)
+
+  const localized = localizeOAuthProvider(
+    provider.id,
+    { name: providerTitle(provider), disconnectHint: provider.disconnect_hint ?? undefined },
+    locale
+  )
+
+  const title = localized.name
   const Trail = provider.flow === 'external' ? Terminal : ChevronRight
   // Hermes can clear this provider's creds via the API.
   const canDisconnect = provider.disconnectable ?? provider.flow !== 'external'
@@ -262,29 +288,31 @@ function ConnectedProviderRow({
       <div className="flex items-center gap-1 pr-2">
         <Trail className="size-4 text-muted-foreground transition group-hover:text-foreground" />
         {canDisconnect && (
-          <Button
-            aria-label={`${t.common.remove} ${title}`}
-            disabled={disconnecting}
-            onClick={() => onDisconnect(provider)}
-            size="icon-xs"
-            title={`${t.common.remove} ${title}`}
-            type="button"
-            variant="ghost"
-          >
-            {disconnecting ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
-          </Button>
+          <Tip label={`${t.common.remove} ${title}`}>
+            <Button
+              aria-label={`${t.common.remove} ${title}`}
+              disabled={disconnecting}
+              onClick={() => onDisconnect(provider)}
+              size="icon-xs"
+              type="button"
+              variant="ghost"
+            >
+              {disconnecting ? <Loader2 className="size-3 animate-spin" /> : <Trash2 className="size-3" />}
+            </Button>
+          </Tip>
         )}
         {terminalDisconnect && (
-          <Button
-            aria-label={`${copy.disconnect} ${title}`}
-            onClick={() => onTerminalDisconnect(provider)}
-            size="icon-xs"
-            title={copy.disconnectInTerminal}
-            type="button"
-            variant="ghost"
-          >
-            <Trash2 className="size-3" />
-          </Button>
+          <Tip label={copy.disconnectInTerminal}>
+            <Button
+              aria-label={`${copy.disconnect} ${title}`}
+              onClick={() => onTerminalDisconnect(provider)}
+              size="icon-xs"
+              type="button"
+              variant="ghost"
+            >
+              <Trash2 className="size-3" />
+            </Button>
+          </Tip>
         )}
       </div>
     </div>
@@ -338,26 +366,41 @@ export function ProvidersSettings({
   onViewChange,
   view
 }: ProvidersSettingsProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const { rowProps, vars } = useEnvCredentials()
   const [oauthProviders, setOauthProviders] = useState<OAuthProvider[]>([])
   const [openProvider, setOpenProvider] = useState<null | string>(null)
   const [disconnecting, setDisconnecting] = useState<null | string>(null)
   // Free-text filter for the API-keys view (provider name / env-var key / desc).
   const [keyQuery, setKeyQuery] = useState('')
+  const profileEpochRef = useRef(0)
+  const [profileTick, setProfileTick] = useState(0)
   // The onboarding overlay owns the OAuth flow. Watch its `manual` flag so we
   // re-read connection state when the user finishes (or dismisses) a sign-in
   // they launched from this page — otherwise the cards keep their stale status.
   const onboardingActive = useStore($desktopOnboarding).manual
 
+  useOnProfileSwitch(() => {
+    profileEpochRef.current += 1
+    setOauthProviders([])
+    setOpenProvider(null)
+    setDisconnecting(null)
+    setProfileTick(tick => tick + 1)
+  })
+
   const refreshOAuthProviders = useCallback(async () => {
+    const epoch = profileEpochRef.current
     // OAuth providers are best-effort — a failure here just hides the panel.
     const { providers } = await listOAuthProviders()
-    setOauthProviders(providers)
+
+    if (profileEpochRef.current === epoch) {
+      setOauthProviders(providers)
+    }
   }, [])
 
   useEffect(() => {
     let cancelled = false
+    const epoch = profileEpochRef.current
 
     void (async () => {
       if (onboardingActive) {
@@ -367,7 +410,7 @@ export function ProvidersSettings({
       try {
         const { providers } = await listOAuthProviders()
 
-        if (!cancelled) {
+        if (!cancelled && profileEpochRef.current === epoch) {
           setOauthProviders(providers)
         }
       } catch {
@@ -376,7 +419,7 @@ export function ProvidersSettings({
     })()
 
     return () => void (cancelled = true)
-  }, [onboardingActive])
+  }, [onboardingActive, profileTick])
 
   // External (CLI-managed) providers can't be cleared via the API by design —
   // Hermes never deletes creds another tool owns behind a silent API call.
@@ -389,7 +432,7 @@ export function ProvidersSettings({
       return
     }
 
-    const name = providerTitle(provider)
+    const name = localizeOAuthProvider(provider.id, { name: providerTitle(provider) }, locale).name
 
     if (!window.confirm(t.settings.providers.removeTerminalConfirm(name, command))) {
       return
@@ -406,16 +449,22 @@ export function ProvidersSettings({
   }
 
   async function handleDisconnect(provider: OAuthProvider) {
-    const name = providerTitle(provider)
+    const name = localizeOAuthProvider(provider.id, { name: providerTitle(provider) }, locale).name
 
     if (!window.confirm(t.settings.providers.removeConfirm(name))) {
       return
     }
 
+    const epoch = profileEpochRef.current
     setDisconnecting(provider.id)
 
     try {
       await disconnectOAuthProvider(provider.id)
+
+      if (profileEpochRef.current !== epoch) {
+        return
+      }
+
       notify({
         durationMs: 3_000,
         kind: 'success',
@@ -424,9 +473,13 @@ export function ProvidersSettings({
       })
       await refreshOAuthProviders().catch(() => undefined)
     } catch (err) {
-      notifyError(err, t.settings.providers.failedRemove(name))
+      if (profileEpochRef.current === epoch) {
+        notifyError(err, t.settings.providers.failedRemove(name))
+      }
     } finally {
-      setDisconnecting(null)
+      if (profileEpochRef.current === epoch) {
+        setDisconnecting(null)
+      }
     }
   }
 
@@ -439,14 +492,25 @@ export function ProvidersSettings({
   // providers there's nothing for the "Accounts" view to show, so fall to keys.
   const showApiKeys = view === 'keys' || (!hasOauth && view !== 'custom-endpoints')
 
-  const keyGroups = buildProviderKeyGroups(vars)
+  const keyGroups = buildProviderKeyGroups(
+    vars,
+    t.settings.providerDescriptions,
+    t.settings.providerGroupNames,
+    locale
+  )
 
   if (showApiKeys) {
     const q = normalize(keyQuery)
 
     const visibleGroups = q
       ? keyGroups.filter(group => {
-          const haystack = [group.name, group.description ?? '', group.primary[0], ...group.advanced.map(([k]) => k)]
+          const haystack = [
+            group.id,
+            group.name,
+            group.description ?? '',
+            group.primary[0],
+            ...group.advanced.map(([k]) => k)
+          ]
 
           return haystack.some(s => s.toLowerCase().includes(q))
         })
@@ -468,11 +532,11 @@ export function ProvidersSettings({
               <div className="grid gap-2">
                 {visibleGroups.map(group => (
                   <ProviderKeyRows
-                    expanded={openProvider === group.name}
+                    expanded={openProvider === group.id}
                     group={group}
-                    key={group.name}
-                    onExpand={() => setOpenProvider(group.name)}
-                    onToggle={() => setOpenProvider(prev => (prev === group.name ? null : group.name))}
+                    key={group.id}
+                    onExpand={() => setOpenProvider(group.id)}
+                    onToggle={() => setOpenProvider(prev => (prev === group.id ? null : group.id))}
                     rowProps={rowProps}
                   />
                 ))}
@@ -512,6 +576,7 @@ interface ProviderKeyGroup {
   description?: string
   docsUrl?: string
   hasAnySet: boolean
+  id: string
   name: string
   primary: [string, EnvVarInfo]
   priority: number

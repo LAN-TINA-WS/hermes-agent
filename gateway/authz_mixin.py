@@ -29,15 +29,34 @@ from gateway.whatsapp_identity import (
 
 
 def _auth_env(name: str, default: str = "") -> str:
-    """Read allowlist/auth env; prefer profile secret_scope under multiplex."""
+    """Read allowlist/auth env with strict per-profile secret_scope isolation.
+
+    When a profile secret scope is installed, that scope is authoritative — a
+    key absent from the scope returns ``default`` instead of falling through to
+    process-global ``os.environ`` (preventing default-profile allowlists or
+    allow-all flags from leaking into secondary profiles under multiplexing).
+    """
     if not name:
         return default
     try:
-        from agent.secret_scope import get_secret
+        from agent.secret_scope import (
+            UnscopedSecretError,
+            current_secret_scope,
+            get_secret,
+        )
 
-        val = get_secret(name)
-        if val is not None and str(val).strip():
+        scope = current_secret_scope()
+        if scope is not None:
+            val = scope.get(name)
+            if val is None:
+                return default
             return str(val).strip()
+        try:
+            val = get_secret(name)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        except UnscopedSecretError:
+            pass
     except Exception:
         pass
     return (os.getenv(name) or default).strip()
@@ -394,6 +413,41 @@ class GatewayAuthorizationMixin:
         4. Global allow-all (GATEWAY_ALLOW_ALL_USERS=true)
         5. Default: deny
         """
+        # Under multiplex, adapter-side auth checks (e.g. Telegram inline
+        # buttons, Slack DM prefilter/interactive actions) may invoke
+        # ``_is_user_authorized`` directly without having entered the profile's
+        # runtime scope. Ensure the right profile's secret scope is installed
+        # before reading any allowlist env vars.
+        try:
+            from agent.secret_scope import current_secret_scope
+
+            if current_secret_scope() is None and (
+                getattr(source, "profile", None)
+                or getattr(getattr(self, "config", None), "multiplex_profiles", False)
+            ):
+                from pathlib import Path
+                from gateway.run import _profile_runtime_scope
+                from hermes_constants import get_hermes_home
+
+                profile_name = getattr(source, "profile", None)
+                profile_home = None
+                if profile_name:
+                    try:
+                        from hermes_cli.profiles import get_profile_dir
+
+                        profile_home = get_profile_dir(profile_name)
+                    except Exception:
+                        profile_home = None
+                elif getattr(getattr(self, "config", None), "multiplex_profiles", False):
+                    profile_home = Path(get_hermes_home())
+                if profile_home is not None:
+                    with _profile_runtime_scope(profile_home):
+                        return self._is_user_authorized_impl(source)
+        except Exception:
+            pass
+        return self._is_user_authorized_impl(source)
+
+    def _is_user_authorized_impl(self, source: SessionSource) -> bool:
         from gateway.run import logger
         # Home Assistant events are system-generated (state changes), not
         # user-initiated messages.  The HASS_TOKEN already authenticates the
@@ -404,6 +458,15 @@ class GatewayAuthorizationMixin:
             return True
 
         adapter_profile = self._adapter_profile_for_source(source)
+
+        # Pick up cross-process pairing revocations / .env allowlist edits
+        # (e.g. `hermes pairing revoke` or Dashboard revoke) without restart.
+        try:
+            from gateway.pairing import sync_allowlist_env_from_disk
+
+            sync_allowlist_env_from_disk(profile=adapter_profile, runner=self)
+        except Exception:
+            pass
 
         # Relay (and any adapter whose authorization is enforced by a trusted
         # authenticated upstream): the Team Gateway connector authenticates this
@@ -606,87 +669,74 @@ class GatewayAuthorizationMixin:
             group_chat_allowlist = _auth_env(platform_group_chat_env_map.get(source.platform, ""))
         global_allowlist = _auth_env("GATEWAY_ALLOWED_USERS")
 
-        if not platform_allowlist and not group_user_allowlist and not group_chat_allowlist and not global_allowlist:
-            # No env allowlist configured. Adapters that own their own
-            # config-driven access policy (dm_policy / group_policy /
-            # allow_from / group_allow_from) gate access at intake, so for those
-            # platforms we can honor the adapter's decision instead of the
-            # env-only default-deny below -- but ONLY when that decision was an
-            # actual allowlist restriction.
-            #
-            # The adapters default dm_policy / group_policy to "open", which
-            # forwards EVERY sender. Reading "reached the gateway" as
-            # authorization in that case would admit the whole external network
-            # with no operator-configured allowlist -- the fail-open SECURITY.md
-            # §2.6 forbids ("an allowlist is required for every enabled
-            # network-exposed adapter ... code paths that fail open when no
-            # allowlist is configured are code bugs"). "disabled" never
-            # forwards, and "pairing" forwards unpaired DMs only so the gateway
-            # can run its pairing handshake (the pairing-store check above
-            # already denied this sender). So trust the adapter only when its
-            # effective policy for THIS chat type is "allowlist"; for "open" /
-            # "pairing" / anything else, fall through to default-deny, where
-            # GATEWAY_ALLOW_ALL_USERS, the per-platform {PLATFORM}_ALLOW_ALL_USERS
-            # flag (checked above), and the pairing flow remain the explicit
-            # opt-ins to broader access. (#34515 follow-up: trusting "open" was a
-            # fail-open.)
-            if self._adapter_enforces_own_access_policy(
-                source.platform,
-                profile=adapter_profile,
-            ):
-                if source.chat_type in {"group", "forum", "channel"}:
-                    effective_policy = self._adapter_group_policy(
-                        source.platform,
-                        profile=adapter_profile,
-                    )
-                    if self._adapter_group_has_sender_allowlist(
-                        source.platform,
-                        source.chat_id,
-                        profile=adapter_profile,
-                    ):
-                        return True
-                else:
-                    effective_policy = self._adapter_dm_policy(
-                        source.platform,
-                        profile=adapter_profile,
-                    )
-                if effective_policy == "allowlist":
-                    # Trust allowlist intake only when the live adapter still
-                    # allowlists this sender. Pairing revoke can clear
-                    # WHATSAPP_ALLOWED_USERS while a construction-time
-                    # ``_allow_from`` snapshot would otherwise keep authorizing
-                    # until restart; re-check when the adapter exposes a DM
-                    # allowlist helper. Adapters without that helper keep the
-                    # historical "reached the gateway under allowlist policy"
-                    # rubber-stamp (#34515).
-                    if source.chat_type not in {"group", "forum", "channel"}:
-                        adapter = self._authorization_adapter(
-                            source.platform,
-                            profile=adapter_profile,
-                        )
-                        dm_check = (
-                            getattr(adapter, "_is_dm_allowed", None)
-                            if adapter is not None
-                            else None
-                        )
-                        if callable(dm_check):
-                            return bool(dm_check(user_id))
+        # Adapter config-driven access policies (enforces_own_access_policy and
+        # config.extra.allow_from / group_allow_from) participate in the
+        # authorization union even when GATEWAY_ALLOWED_USERS or group env
+        # allowlists are also configured.
+        if self._adapter_enforces_own_access_policy(
+            source.platform,
+            profile=adapter_profile,
+        ):
+            if source.chat_type in {"group", "forum", "channel"}:
+                effective_policy = self._adapter_group_policy(
+                    source.platform,
+                    profile=adapter_profile,
+                )
+                if self._adapter_group_has_sender_allowlist(
+                    source.platform,
+                    source.chat_id,
+                    profile=adapter_profile,
+                ):
                     return True
-            # Some adapters (e.g. Telegram) gate access via config.extra.allow_from /
-            # group_allow_from at intake but do not override enforces_own_access_policy.
-            # Check their allowlist here so config.yaml-configured allow_from works
-            # without requiring a separate {PLATFORM}_ALLOWED_USERS env var.
-            adapter = self._adapter_for_source(source)
-            if adapter is not None:
-                extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
-                if source.chat_type in {"group", "forum", "channel"}:
-                    adapter_allow = extra.get("group_allow_from")
-                else:
-                    adapter_allow = extra.get("allow_from")
-                if adapter_allow:
-                    allowed = _coerce_allow_set(adapter_allow)
-                    if user_id in allowed or "*" in allowed:
+            else:
+                effective_policy = self._adapter_dm_policy(
+                    source.platform,
+                    profile=adapter_profile,
+                )
+            if effective_policy == "allowlist":
+                # Trust allowlist intake only when the live adapter still
+                # allowlists this sender. Pairing revoke can clear
+                # WHATSAPP_ALLOWED_USERS while a construction-time
+                # ``_allow_from`` snapshot would otherwise keep authorizing
+                # until restart; re-check when the adapter exposes a DM
+                # allowlist helper. Adapters without that helper keep the
+                # historical "reached the gateway under allowlist policy"
+                # trust when no platform env allowlist contradicts it (#34515).
+                if source.chat_type not in {"group", "forum", "channel"}:
+                    adapter = self._authorization_adapter(
+                        source.platform,
+                        profile=adapter_profile,
+                    )
+                    dm_check = (
+                        getattr(adapter, "_is_dm_allowed", None)
+                        if adapter is not None
+                        else None
+                    )
+                    if callable(dm_check):
+                        if bool(dm_check(user_id)):
+                            return True
+                    elif not platform_allowlist:
                         return True
+                elif not platform_allowlist:
+                    return True
+
+        # Some adapters (e.g. Telegram) gate access via config.extra.allow_from /
+        # group_allow_from at intake but do not override enforces_own_access_policy.
+        # Check their allowlist as part of the union so config.yaml-configured
+        # allow_from works even when GATEWAY_ALLOWED_USERS or group allowlists are set.
+        adapter = self._adapter_for_source(source)
+        if adapter is not None:
+            extra = getattr(getattr(adapter, "config", None), "extra", None) or {}
+            if source.chat_type in {"group", "forum", "channel"}:
+                adapter_allow = extra.get("group_allow_from")
+            else:
+                adapter_allow = extra.get("allow_from")
+            if adapter_allow:
+                allowed = _coerce_allow_set(adapter_allow)
+                if user_id in allowed or "*" in allowed:
+                    return True
+
+        if not platform_allowlist and not group_user_allowlist and not group_chat_allowlist and not global_allowlist:
             # No allowlists configured -- check global allow-all flag
             return _auth_env("GATEWAY_ALLOW_ALL_USERS").lower() in {"true", "1", "yes"}
 

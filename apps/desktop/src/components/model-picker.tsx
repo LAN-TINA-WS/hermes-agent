@@ -2,6 +2,7 @@ import { useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 
 import { useI18n } from '@/i18n'
+import { localizeCanonicalProvider } from '@/i18n/catalogs'
 import { modelOptionsQueryKey, requestModelOptions } from '@/lib/model-options'
 import { modelSearchText } from '@/lib/model-search-text'
 import { currentPickerSelection } from '@/lib/model-status-label'
@@ -18,6 +19,7 @@ import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, Command
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from './ui/dialog'
 import { HighlightMatches } from './ui/highlight-matches'
 import { Skeleton } from './ui/skeleton'
+import { Tip } from './ui/tooltip'
 
 interface ModelPickerDialogProps {
   open: boolean
@@ -152,7 +154,7 @@ function ModelResults({
   onSelectModel: (provider: ModelOptionProvider, model: string) => void
   search: string
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.modelPicker
 
   if (loading) {
@@ -175,11 +177,20 @@ function ModelResults({
 
   const q = normalize(search)
 
-  const matches = (provider: ModelOptionProvider, model: string) =>
-    !q ||
-    modelSearchText(model).toLowerCase().includes(q) ||
-    provider.name.toLowerCase().includes(q) ||
-    provider.slug.toLowerCase().includes(q)
+  const matches = (provider: ModelOptionProvider, model: string) => {
+    if (!q) {
+      return true
+    }
+
+    const localizedProviderName = localizeCanonicalProvider(provider.slug, { label: provider.name }, locale).label
+
+    return (
+      modelSearchText(model).toLowerCase().includes(q) ||
+      provider.name.toLowerCase().includes(q) ||
+      localizedProviderName.toLowerCase().includes(q) ||
+      provider.slug.toLowerCase().includes(q)
+    )
+  }
 
   // Only configured providers (those with curated models) are selectable
   // here. Switching to a NOT-yet-configured provider goes through the
@@ -266,7 +277,7 @@ function ModelPrice({ price, isCurrent }: { price?: ModelPricing; isCurrent: boo
       <span
         className={cn(
           'shrink-0 rounded-sm px-1 py-0.5 text-[0.62rem] font-semibold uppercase tracking-wide',
-          isCurrent ? 'bg-primary-foreground/20' : 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+          isCurrent ? 'bg-primary-foreground/20' : 'bg-(--ui-green)/15 text-(--ui-green)'
         )}
       >
         {copy.free}
@@ -277,37 +288,38 @@ function ModelPrice({ price, isCurrent }: { price?: ModelPricing; isCurrent: boo
   const onSale = typeof price.discount_percent === 'number' && Boolean(price.was_input || price.was_output)
 
   return (
-    <span
-      className={cn(
-        'shrink-0 inline-flex items-center gap-1.5 text-[0.66rem] tabular-nums',
-        isCurrent ? 'text-primary-foreground/80' : 'text-muted-foreground'
-      )}
-      title={copy.priceTitle}
-    >
-      {onSale ? (
-        <span
-          className={cn(
-            'rounded-sm px-1 py-0.5 text-[0.62rem] font-semibold',
-            isCurrent ? 'bg-primary-foreground/20' : 'bg-amber-500/15 text-amber-700 dark:text-amber-400'
-          )}
-        >
-          -{price.discount_percent}%
+    <Tip label={copy.priceTitle}>
+      <span
+        className={cn(
+          'shrink-0 inline-flex items-center gap-1.5 text-[0.66rem] tabular-nums',
+          isCurrent ? 'text-primary-foreground/80' : 'text-muted-foreground'
+        )}
+      >
+        {onSale ? (
+          <span
+            className={cn(
+              'rounded-sm px-1 py-0.5 text-[0.62rem] font-semibold',
+              isCurrent ? 'bg-primary-foreground/20' : 'bg-(--ui-yellow)/15 text-(--ui-yellow)'
+            )}
+          >
+            -{price.discount_percent}%
+          </span>
+        ) : null}
+        <span>
+          {price.input || '?'} / {price.output || '?'}
         </span>
-      ) : null}
-      <span>
-        {price.input || '?'} / {price.output || '?'}
+        {onSale ? (
+          <span
+            className={cn(
+              'line-through decoration-from-font opacity-70',
+              isCurrent ? 'text-primary-foreground/60' : 'text-muted-foreground/80'
+            )}
+          >
+            {copy.wasPrice} {price.was_input || '?'} / {price.was_output || '?'}
+          </span>
+        ) : null}
       </span>
-      {onSale ? (
-        <span
-          className={cn(
-            'line-through decoration-from-font opacity-70',
-            isCurrent ? 'text-primary-foreground/60' : 'text-muted-foreground/80'
-          )}
-        >
-          {copy.wasPrice} {price.was_input || '?'} / {price.was_output || '?'}
-        </span>
-      ) : null}
-    </span>
+    </Tip>
   )
 }
 
@@ -324,13 +336,13 @@ function LoadingResults() {
 }
 
 function ProviderHeading({ provider }: { provider: ModelOptionProvider }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.modelPicker
 
   // free_tier is only set for Nous. true → "Free tier", false → "Pro".
   const tierBadge =
     provider.free_tier === true ? (
-      <span className="rounded-sm bg-emerald-500/15 px-1 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wide text-emerald-600 dark:text-emerald-400">
+      <span className="rounded-sm bg-(--ui-green)/15 px-1 py-0.5 text-[0.6rem] font-semibold uppercase tracking-wide text-(--ui-green)">
         {copy.freeTier}
       </span>
     ) : provider.free_tier === false ? (
@@ -339,9 +351,11 @@ function ProviderHeading({ provider }: { provider: ModelOptionProvider }) {
       </span>
     ) : null
 
+  const displayName = localizeCanonicalProvider(provider.slug, { label: provider.name }, locale).label
+
   return (
     <span className="flex min-w-0 items-center gap-2">
-      <span className="truncate">{provider.name}</span>
+      <span className="truncate">{displayName}</span>
       <span className="font-mono text-xs font-normal normal-case tracking-normal text-muted-foreground">
         {provider.slug} · {provider.total_models ?? provider.models?.length ?? 0}
       </span>

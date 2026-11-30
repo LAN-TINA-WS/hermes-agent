@@ -20,7 +20,7 @@ import json
 import sqlite3
 import time
 from collections import Counter, defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from agent.usage_pricing import (
@@ -99,31 +99,6 @@ class InsightsEngine:
         """
         self.db = db
         self._conn = db._conn
-        # INDEXED BY is a hard dependency (SQLite errors on a missing index).
-        # A read-only open of a state.db written by an older version skips
-        # schema init and lacks the partial index — probe once and fall back
-        # to the unpinned variants (identical rows, optimizer-chosen plan).
-        try:
-            self._has_assistant_calls_index = bool(
-                self._conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
-                    (self._MESSAGES_ASSISTANT_CALLS_INDEX,),
-                ).fetchone()
-            )
-        except sqlite3.Error:
-            self._has_assistant_calls_index = False
-        if not self._has_assistant_calls_index:
-            _strip = f" INDEXED BY {self._MESSAGES_ASSISTANT_CALLS_INDEX}"
-            # Loop over every pinned statement so adding a new one can't
-            # forget its strip line (which would be a hard `no such index`
-            # crash on read-only DBs — the exact bug this fallback prevents).
-            for _attr in (
-                "_GET_TOOL_CALLS_WITH_SOURCE",
-                "_GET_TOOL_CALLS_ALL",
-                "_GET_SKILL_CALLS_WITH_SOURCE",
-                "_GET_SKILL_CALLS_ALL",
-            ):
-                setattr(self, _attr, getattr(self, _attr).replace(_strip, ""))
 
     def generate(self, days: int = 30, source: str = None) -> Dict[str, Any]:
         """
@@ -147,9 +122,6 @@ class InsightsEngine:
 
         # Gather raw data
         sessions = self._get_sessions(cutoff, source)
-        tool_usage = self._get_tool_usage(cutoff, source)
-        skill_usage = self._get_skill_usage(cutoff, source)
-        message_stats = self._get_message_stats(cutoff, source)
 
         if not sessions:
             return {
@@ -172,6 +144,9 @@ class InsightsEngine:
                 "activity": {},
                 "top_sessions": [],
             }
+
+        tool_usage, skill_usage = self._get_tool_and_skill_usage(cutoff, source)
+        message_stats = self._get_message_stats(cutoff, source)
 
         # Compute insights
         models = self._compute_model_breakdown(sessions, cutoff, source)
@@ -196,16 +171,24 @@ class InsightsEngine:
             "top_sessions": top_sessions,
         }
 
+    @staticmethod
+    def _window_cutoff(days: int) -> float:
+        """Align the N-day analytics window to local midnight ``start_day``."""
+        safe_days = max(1, int(days))
+        start_dt = (datetime.now() - timedelta(days=safe_days - 1)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        return start_dt.timestamp()
+
     def get_usage_breakdown(self, days: int = 30, source: str = None) -> Dict[str, Any]:
         """Return the analytics-usage payload without running a full generate().
 
-        Uses the instr()-prefiltered _get_skill_usage query so only messages
-        that reference skill_view or skill_manage are loaded from SQLite, while
-        still preserving the per-tool breakdown used by the dashboard route.
+        Scans active assistant tool_calls in a single pass to extract both
+        per-tool and per-skill (skill_view / skill_manage) usage within the
+        local-day window aligned with ``/api/analytics/usage``.
         """
-        cutoff = time.time() - (days * 86400)
-        tool_usage = self._get_tool_usage(cutoff, source)
-        skill_usage = self._get_skill_usage(cutoff, source)
+        cutoff = self._window_cutoff(days)
+        tool_usage, skill_usage = self._get_tool_and_skill_usage(cutoff, source)
         return {
             "tools": self._compute_tool_breakdown(tool_usage),
             "skills": self._compute_skill_breakdown(skill_usage),
@@ -235,48 +218,45 @@ class InsightsEngine:
         " ORDER BY started_at DESC"
     )
 
-    # Assistant ``tool_calls`` scan for tool/skill usage.  ``INDEXED BY`` pins
-    # the partial index ``idx_messages_assistant_calls_by_session`` so the plan
-    # is deterministic on a freshly initialized state.db (before ANALYZE has
-    # run) for BOTH the unfiltered and source-filtered branches — without the
-    # hint the optimizer falls back to ``idx_messages_session_active`` for the
-    # source-filtered probe and scans each session's non-tool-call rows.
-    #
-    # The pin is a HARD dependency: SQLite raises ``no such index`` when the
-    # named index is absent. That happens in practice — the web dashboard's
-    # usage analytics open the DB ``read_only=True`` (skipping
-    # ``_init_schema``), so a state.db created by an older writer has no
-    # partial index yet. ``__init__`` probes for the index once and falls
-    # back to the unpinned (still-correct, just optimizer-chosen) variants.
-    _MESSAGES_ASSISTANT_CALLS_INDEX = "idx_messages_assistant_calls_by_session"
+    # Message-window queries filter on m.timestamp >= ? so long-running sessions
+    # active inside the window are included AND SQLite can range-scan
+    # idx_messages_timestamp_role (partial index WHERE role IN ('tool', 'assistant')).
+    # Repeating ``m.role IN ('tool', 'assistant')`` verbatim satisfies SQLite's
+    # partial-index matcher without forcing a brittle INDEXED BY hint.
     _GET_TOOL_CALLS_WITH_SOURCE = (
-        "SELECT m.tool_calls"
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
+        "SELECT m.tool_calls, m.timestamp"
+        " FROM messages m"
         " JOIN sessions s ON s.id = m.session_id"
-        " WHERE s.started_at >= ? AND s.source = ?"
+        " WHERE m.timestamp >= ? AND s.source = ?"
+        " AND m.active = 1"
+        " AND m.role IN ('tool', 'assistant')"
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
     )
     _GET_TOOL_CALLS_ALL = (
-        "SELECT m.tool_calls"
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
-        " JOIN sessions s ON s.id = m.session_id"
-        " WHERE s.started_at >= ?"
+        "SELECT m.tool_calls, m.timestamp"
+        " FROM messages m"
+        " WHERE m.timestamp >= ?"
+        " AND m.active = 1"
+        " AND m.role IN ('tool', 'assistant')"
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
     )
     _GET_SKILL_CALLS_WITH_SOURCE = (
         "SELECT m.tool_calls, m.timestamp"
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
+        " FROM messages m"
         " JOIN sessions s ON s.id = m.session_id"
-        " WHERE s.started_at >= ? AND s.source = ?"
+        " WHERE m.timestamp >= ? AND s.source = ?"
+        " AND m.active = 1"
+        " AND m.role IN ('tool', 'assistant')"
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
         " AND (instr(m.tool_calls, 'skill_view') > 0"
         " OR instr(m.tool_calls, 'skill_manage') > 0)"
     )
     _GET_SKILL_CALLS_ALL = (
         "SELECT m.tool_calls, m.timestamp"
-        f" FROM messages m INDEXED BY {_MESSAGES_ASSISTANT_CALLS_INDEX}"
-        " JOIN sessions s ON s.id = m.session_id"
-        " WHERE s.started_at >= ?"
+        " FROM messages m"
+        " WHERE m.timestamp >= ?"
+        " AND m.active = 1"
+        " AND m.role IN ('tool', 'assistant')"
         " AND m.role = 'assistant' AND m.tool_calls IS NOT NULL"
         " AND (instr(m.tool_calls, 'skill_view') > 0"
         " OR instr(m.tool_calls, 'skill_manage') > 0)"
@@ -290,23 +270,57 @@ class InsightsEngine:
             cursor = self._conn.execute(self._GET_SESSIONS_ALL, (cutoff,))
         return [dict(row) for row in cursor.fetchall()]
 
-    def _get_tool_usage(self, cutoff: float, source: str = None) -> List[Dict]:
-        """Get tool call counts from messages.
+    @staticmethod
+    def _record_skill_call(
+        skill_counts: Dict[str, Dict[str, Any]],
+        tool_name: str,
+        func: Dict[str, Any],
+        timestamp: Any,
+    ) -> None:
+        """Update per-skill counters for a single skill_view / skill_manage call."""
+        args = func.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except (json.JSONDecodeError, TypeError):
+                return
+        if not isinstance(args, dict):
+            return
 
-        Uses two sources:
-        1. tool_name column on 'tool' role messages (set by gateway)
-        2. tool_calls JSON on 'assistant' role messages (covers CLI where
-           tool_name is not populated on tool responses)
-        """
-        tool_counts = Counter()
+        skill_name = args.get("name")
+        if not isinstance(skill_name, str) or not skill_name.strip():
+            return
 
-        # Source 1: explicit tool_name on tool response messages
+        entry = skill_counts.setdefault(
+            skill_name,
+            {
+                "skill": skill_name,
+                "view_count": 0,
+                "manage_count": 0,
+                "last_used_at": None,
+            },
+        )
+        if tool_name == "skill_view":
+            entry["view_count"] += 1
+        else:
+            entry["manage_count"] += 1
+
+        if timestamp is not None and (
+            entry["last_used_at"] is None or timestamp > entry["last_used_at"]
+        ):
+            entry["last_used_at"] = timestamp
+
+    def _query_tool_name_counts(self, cutoff: float, source: str = None) -> Counter:
+        """Source 1: explicit tool_name counts on role='tool' messages."""
+        tool_counts: Counter = Counter()
         if source:
             cursor = self._conn.execute(
                 """SELECT m.tool_name, COUNT(*) as count
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
-                   WHERE s.started_at >= ? AND s.source = ?
+                   WHERE m.timestamp >= ? AND s.source = ?
+                     AND m.active = 1
+                     AND m.role IN ('tool', 'assistant')
                      AND m.role = 'tool' AND m.tool_name IS NOT NULL
                    GROUP BY m.tool_name
                    ORDER BY count DESC""",
@@ -316,8 +330,9 @@ class InsightsEngine:
             cursor = self._conn.execute(
                 """SELECT m.tool_name, COUNT(*) as count
                    FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
-                   WHERE s.started_at >= ?
+                   WHERE m.timestamp >= ?
+                     AND m.active = 1
+                     AND m.role IN ('tool', 'assistant')
                      AND m.role = 'tool' AND m.tool_name IS NOT NULL
                    GROUP BY m.tool_name
                    ORDER BY count DESC""",
@@ -325,6 +340,82 @@ class InsightsEngine:
             )
         for row in cursor.fetchall():
             tool_counts[row["tool_name"]] += row["count"]
+        return tool_counts
+
+    @staticmethod
+    def _merge_tool_counts(
+        tool_counts: Counter, tool_calls_counts: Counter
+    ) -> List[Dict]:
+        """Merge tool_name and assistant tool_calls counts without double-counting."""
+        if not tool_counts and tool_calls_counts:
+            merged = tool_calls_counts
+        elif tool_counts and tool_calls_counts:
+            all_tools = set(tool_counts) | set(tool_calls_counts)
+            merged = Counter()
+            for tool in all_tools:
+                merged[tool] = max(
+                    tool_counts.get(tool, 0), tool_calls_counts.get(tool, 0)
+                )
+        else:
+            merged = tool_counts
+        return [
+            {"tool_name": name, "count": count}
+            for name, count in merged.most_common()
+        ]
+
+    def _get_tool_and_skill_usage(
+        self, cutoff: float, source: str = None
+    ) -> tuple[List[Dict], List[Dict]]:
+        """Extract both tool usage and skill usage in a single assistant scan."""
+        tool_counts = self._query_tool_name_counts(cutoff, source)
+
+        if source:
+            cursor2 = self._conn.execute(
+                self._GET_TOOL_CALLS_WITH_SOURCE, (cutoff, source)
+            )
+        else:
+            cursor2 = self._conn.execute(self._GET_TOOL_CALLS_ALL, (cutoff,))
+
+        tool_calls_counts: Counter = Counter()
+        skill_counts: Dict[str, Dict[str, Any]] = {}
+        for row in cursor2.fetchall():
+            try:
+                calls = row["tool_calls"]
+                if isinstance(calls, str):
+                    calls = json.loads(calls)
+                if not isinstance(calls, list):
+                    continue
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                continue
+
+            timestamp = row["timestamp"]
+            for call in calls:
+                if not isinstance(call, dict):
+                    continue
+                func = call.get("function", {})
+                if not isinstance(func, dict):
+                    continue
+                name = func.get("name")
+                if not name:
+                    continue
+                tool_calls_counts[name] += 1
+                if name in {"skill_view", "skill_manage"}:
+                    self._record_skill_call(skill_counts, name, func, timestamp)
+
+        return (
+            self._merge_tool_counts(tool_counts, tool_calls_counts),
+            list(skill_counts.values()),
+        )
+
+    def _get_tool_usage(self, cutoff: float, source: str = None) -> List[Dict]:
+        """Get tool call counts from messages.
+
+        Uses two sources:
+        1. tool_name column on 'tool' role messages (set by gateway)
+        2. tool_calls JSON on 'assistant' role messages (covers CLI where
+           tool_name is not populated on tool responses)
+        """
+        tool_counts = self._query_tool_name_counts(cutoff, source)
 
         # Source 2: extract from tool_calls JSON on assistant messages
         # (covers CLI sessions where tool_name is NULL on tool responses)
@@ -335,7 +426,7 @@ class InsightsEngine:
         else:
             cursor2 = self._conn.execute(self._GET_TOOL_CALLS_ALL, (cutoff,))
 
-        tool_calls_counts = Counter()
+        tool_calls_counts: Counter = Counter()
         for row in cursor2.fetchall():
             try:
                 calls = row["tool_calls"]
@@ -350,25 +441,7 @@ class InsightsEngine:
             except (json.JSONDecodeError, TypeError, AttributeError):
                 continue
 
-        # Merge: prefer tool_name source, supplement with tool_calls source
-        # for tools not already counted
-        if not tool_counts and tool_calls_counts:
-            # No tool_name data at all — use tool_calls exclusively
-            tool_counts = tool_calls_counts
-        elif tool_counts and tool_calls_counts:
-            # Both sources have data — use whichever has the higher count per tool
-            # (they may overlap, so take the max to avoid double-counting)
-            all_tools = set(tool_counts) | set(tool_calls_counts)
-            merged = Counter()
-            for tool in all_tools:
-                merged[tool] = max(tool_counts.get(tool, 0), tool_calls_counts.get(tool, 0))
-            tool_counts = merged
-
-        # Convert to the expected format
-        return [
-            {"tool_name": name, "count": count}
-            for name, count in tool_counts.most_common()
-        ]
+        return self._merge_tool_counts(tool_counts, tool_calls_counts)
 
     def _get_skill_usage(self, cutoff: float, source: str = None) -> List[Dict]:
         """Extract per-skill usage from assistant tool calls."""
@@ -396,41 +469,12 @@ class InsightsEngine:
                 if not isinstance(call, dict):
                     continue
                 func = call.get("function", {})
+                if not isinstance(func, dict):
+                    continue
                 tool_name = func.get("name")
                 if tool_name not in {"skill_view", "skill_manage"}:
                     continue
-
-                args = func.get("arguments")
-                if isinstance(args, str):
-                    try:
-                        args = json.loads(args)
-                    except (json.JSONDecodeError, TypeError):
-                        continue
-                if not isinstance(args, dict):
-                    continue
-
-                skill_name = args.get("name")
-                if not isinstance(skill_name, str) or not skill_name.strip():
-                    continue
-
-                entry = skill_counts.setdefault(
-                    skill_name,
-                    {
-                        "skill": skill_name,
-                        "view_count": 0,
-                        "manage_count": 0,
-                        "last_used_at": None,
-                    },
-                )
-                if tool_name == "skill_view":
-                    entry["view_count"] += 1
-                else:
-                    entry["manage_count"] += 1
-
-                if timestamp is not None and (
-                    entry["last_used_at"] is None or timestamp > entry["last_used_at"]
-                ):
-                    entry["last_used_at"] = timestamp
+                self._record_skill_call(skill_counts, tool_name, func, timestamp)
 
         return list(skill_counts.values())
 
@@ -445,7 +489,8 @@ class InsightsEngine:
                      SUM(CASE WHEN m.role = 'tool' THEN 1 ELSE 0 END) as tool_messages
                    FROM messages m
                    JOIN sessions s ON s.id = m.session_id
-                   WHERE s.started_at >= ? AND s.source = ?""",
+                   WHERE m.timestamp >= ? AND s.source = ?
+                     AND m.active = 1""",
                 (cutoff, source),
             )
         else:
@@ -456,8 +501,8 @@ class InsightsEngine:
                      SUM(CASE WHEN m.role = 'assistant' THEN 1 ELSE 0 END) as assistant_messages,
                      SUM(CASE WHEN m.role = 'tool' THEN 1 ELSE 0 END) as tool_messages
                    FROM messages m
-                   JOIN sessions s ON s.id = m.session_id
-                   WHERE s.started_at >= ?""",
+                   WHERE m.timestamp >= ?
+                     AND m.active = 1""",
                 (cutoff,),
             )
         row = cursor.fetchone()
@@ -925,12 +970,17 @@ class InsightsEngine:
                 "date": datetime.fromtimestamp(most_msgs["started_at"]).strftime("%b %d") if most_msgs.get("started_at") else "?",
             })
 
-        # Most tokens
-        most_tokens = max(
-            sessions,
-            key=lambda s: (s.get("input_tokens") or 0) + (s.get("output_tokens") or 0),
-        )
-        token_total = (most_tokens.get("input_tokens") or 0) + (most_tokens.get("output_tokens") or 0)
+        # Most tokens (include cache read/write tokens for consistency with overview)
+        def _session_total_tokens(s: Dict) -> int:
+            return (
+                (s.get("input_tokens") or 0)
+                + (s.get("output_tokens") or 0)
+                + (s.get("cache_read_tokens") or 0)
+                + (s.get("cache_write_tokens") or 0)
+            )
+
+        most_tokens = max(sessions, key=_session_total_tokens)
+        token_total = _session_total_tokens(most_tokens)
         if token_total > 0:
             top.append({
                 "label": "Most tokens",

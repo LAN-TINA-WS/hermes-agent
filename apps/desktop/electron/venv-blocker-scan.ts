@@ -12,6 +12,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
 
+import { tElectron } from './i18n'
+
 const execFileAsync = promisify(execFile)
 
 // ---------------------------------------------------------------------------
@@ -176,27 +178,19 @@ export function resolveVenvPython(updateRoot: string): string | null {
  * Does NOT recommend --force-venv.
  */
 export function formatBlockerMessage(result: VenvBlockerScanResult): string {
-  const lines = [
-    'Update aborted: another Hermes process is using this installation.',
-    '',
-    'These processes must be stopped before updating:',
-    ''
-  ]
+  const lines = [tElectron('update.blockerHeader'), '', tElectron('update.blockerPrompt'), '']
 
   for (const proc of result.processes.slice(0, 10)) {
     lines.push(`  PID ${proc.pid}  ${proc.name}  ${proc.cmdline}`)
   }
 
   if (result.processes.length > 10) {
-    lines.push(`  ... and ${result.processes.length - 10} more`)
+    lines.push(tElectron('update.blockerMore', { count: result.processes.length - 10 }))
   }
 
   lines.push('')
-  lines.push(
-    'Close the terminal, app, or service owning that process.  If it is a ' +
-      'remote backend, stopping it will disconnect remote clients.'
-  )
-  lines.push('Then retry the update.')
+  lines.push(tElectron('update.blockerHint'))
+  lines.push(tElectron('update.blockerRetry'))
 
   return lines.join('\n')
 }
@@ -205,10 +199,5 @@ export function formatBlockerMessage(result: VenvBlockerScanResult): string {
  * Build a probe-failure error message.
  */
 export function formatProbeFailedMessage(): string {
-  return (
-    'Update aborted: Desktop could not verify the Hermes installation is free.\n' +
-    '\n' +
-    'Close other Hermes windows and terminals, then retry.  If the problem\n' +
-    'persists, run `hermes update` in a terminal for detailed diagnostics.'
-  )
+  return tElectron('update.probeFailed')
 }

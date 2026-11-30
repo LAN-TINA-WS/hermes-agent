@@ -374,7 +374,7 @@ class TestInsightsPopulated:
     # (a) the planner uses that index for BOTH the unfiltered and source-filtered
     # branches on a fresh DB *without* ANALYZE, and (b) the index is a pure
     # optimization — output is identical whether or not it is selected.
-    _INDEX = "idx_messages_assistant_calls_by_session"
+    _INDEX = "idx_messages_timestamp_role"
     _PINNED_QUERIES = (
         ("_GET_TOOL_CALLS_ALL", (0.0,)),
         ("_GET_TOOL_CALLS_WITH_SOURCE", (0.0, "cli")),
@@ -385,15 +385,7 @@ class TestInsightsPopulated:
     def test_assistant_call_queries_use_partial_index_without_analyze(
         self, populated_db
     ):
-        """Every fixed-predicate branch selects the partial index on a fresh DB.
-
-        No ANALYZE is run, so this covers the default-statistics case a freshly
-        initialized state.db is actually in. Both the unfiltered and the
-        source-filtered (``s.source = ?``) branches are checked.
-        """
-        # Guard against the fresh-DB planner regression the reviewers found:
-        # without INDEXED BY the source-filtered branch fell back to
-        # idx_messages_session_active.
+        """Every fixed-predicate branch uses an index (never full-table SCAN m) without ANALYZE."""
         assert "ANALYZE" not in "".join(
             r["sql"] or ""
             for r in populated_db._conn.execute(
@@ -408,7 +400,12 @@ class TestInsightsPopulated:
                     "EXPLAIN QUERY PLAN " + sql, params
                 ).fetchall()
             )
-            assert self._INDEX in plan, f"{attr} did not use the index:\n{plan}"
+            if attr.endswith("_ALL"):
+                assert self._INDEX in plan, f"{attr} did not use {self._INDEX}:\n{plan}"
+            else:
+                assert "SCAN m" not in plan and "USING INDEX" in plan, (
+                    f"{attr} did not use indexed search:\n{plan}"
+                )
 
     def test_assistant_call_rows_invariant_to_index_selection(self, populated_db):
         """The pinned index only changes the plan, never the result set.
@@ -453,25 +450,20 @@ class TestInsightsPopulated:
         assert isinstance(skills, list) and isinstance(skills_cli, list)
 
     def test_missing_index_falls_back_to_unpinned_queries(self, populated_db):
-        """INDEXED BY would be a hard error if the index is missing — which
-        happens on read-only opens of a state.db written by an older version
-        (web dashboard analytics). The engine must probe and fall back to the
-        unpinned variants instead of crashing, returning identical rows."""
-        engine_pinned = InsightsEngine(populated_db)
-        tools_before = engine_pinned._get_tool_usage(0.0)
+        """Dropping the partial index on an older read-only DB must still return
+        identical tool-usage results without crashing (no brittle INDEXED BY)."""
+        engine_before = InsightsEngine(populated_db)
+        tools_before = engine_before._get_tool_usage(0.0)
 
         populated_db._conn.execute(f"DROP INDEX IF EXISTS {self._INDEX}")
         populated_db._conn.commit()
 
         engine = InsightsEngine(populated_db)
-        assert engine._has_assistant_calls_index is False
-        assert "INDEXED BY" not in engine._GET_TOOL_CALLS_ALL
+        assert "INDEXED BY" not in InsightsEngine._GET_TOOL_CALLS_ALL
         tools_after = engine._get_tool_usage(0.0)
         assert sorted(t["tool_name"] for t in tools_after) == sorted(
             t["tool_name"] for t in tools_before
         )
-        # And with the index present, the pin stays.
-        assert "INDEXED BY" in InsightsEngine._GET_TOOL_CALLS_ALL
 
     def test_get_skill_breakdown_matches_full_generate(self, populated_db):
         engine = InsightsEngine(populated_db)

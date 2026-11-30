@@ -1560,14 +1560,24 @@ class _CodexCompletionsAdapter:
 
             resp_usage = getattr(final, "usage", None)
             if resp_usage:
-                usage = SimpleNamespace(
-                    prompt_tokens=getattr(resp_usage, "input_tokens", 0)
-                        or (resp_usage.get("input_tokens", 0) if isinstance(resp_usage, dict) else 0),
-                    completion_tokens=getattr(resp_usage, "output_tokens", 0)
-                        or (resp_usage.get("output_tokens", 0) if isinstance(resp_usage, dict) else 0),
-                    total_tokens=getattr(resp_usage, "total_tokens", 0)
-                        or (resp_usage.get("total_tokens", 0) if isinstance(resp_usage, dict) else 0),
-                )
+                def _uget(obj, key, default=None):
+                    val = obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+                    return default if val is None else val
+
+                input_details = _uget(resp_usage, "input_tokens_details")
+                output_details = _uget(resp_usage, "output_tokens_details")
+                usage_fields = {
+                    "prompt_tokens": _uget(resp_usage, "input_tokens", 0) or 0,
+                    "completion_tokens": _uget(resp_usage, "output_tokens", 0) or 0,
+                    "total_tokens": _uget(resp_usage, "total_tokens", 0) or 0,
+                }
+                if input_details is not None:
+                    usage_fields["input_tokens_details"] = input_details
+                    usage_fields["prompt_tokens_details"] = input_details
+                if output_details is not None:
+                    usage_fields["output_tokens_details"] = output_details
+                    usage_fields["completion_tokens_details"] = output_details
+                usage = SimpleNamespace(**usage_fields)
         except Exception as exc:
             if timed_out.is_set():
                 raise TimeoutError(_timeout_message()) from exc
@@ -1808,14 +1818,28 @@ class _AnthropicCompletionsAdapter:
 
         usage = None
         if hasattr(response, "usage") and response.usage:
-            prompt_tokens = getattr(response.usage, "input_tokens", 0) or 0
+            raw_input_tokens = getattr(response.usage, "input_tokens", 0) or 0
+            cache_read_tokens = getattr(response.usage, "cache_read_input_tokens", 0) or 0
+            cache_write_tokens = getattr(response.usage, "cache_creation_input_tokens", 0) or 0
+            prompt_tokens = raw_input_tokens + cache_read_tokens + cache_write_tokens
             completion_tokens = getattr(response.usage, "output_tokens", 0) or 0
-            total_tokens = getattr(response.usage, "total_tokens", 0) or (prompt_tokens + completion_tokens)
-            usage = SimpleNamespace(
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
+            total_tokens = (
+                getattr(response.usage, "total_tokens", 0)
+                or (prompt_tokens + completion_tokens)
             )
+            usage_fields = {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+                "cache_read_input_tokens": cache_read_tokens,
+                "cache_creation_input_tokens": cache_write_tokens,
+            }
+            if cache_read_tokens or cache_write_tokens:
+                usage_fields["prompt_tokens_details"] = SimpleNamespace(
+                    cached_tokens=cache_read_tokens,
+                    cache_creation_tokens=cache_write_tokens,
+                )
+            usage = SimpleNamespace(**usage_fields)
 
         choice = SimpleNamespace(
             index=0,
@@ -2076,6 +2100,7 @@ def _maybe_wrap_anthropic(
         "(model=%s, base_url=%s, api_mode=%s)",
         model, base_url[:60] if base_url else "", api_mode or "auto-detected",
     )
+    _close_cached_client(client_obj)
     return AnthropicAuxiliaryClient(
         real_client, model, api_key, base_url, is_oauth=False,
     )
@@ -2950,7 +2975,16 @@ def _relay_sync_completion(
     api_mode: str | None = None,
     create: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Any:
-    callback = create or (lambda request: client.chat.completions.create(**request))
+    if create is not None:
+        callback = create
+    else:
+        _client_base = str(getattr(client, "base_url", "") or "")
+        if _provider_requires_stream(provider or "", _client_base):
+            callback = lambda request: _create_with_progress(
+                client, request, None, force_stream=True,
+            )
+        else:
+            callback = lambda request: client.chat.completions.create(**request)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     # Protected compression calls isolate only the provider callback and stream
     # aggregation.  The owning thread remains free to unwind its lease/DB
@@ -2978,7 +3012,21 @@ async def _relay_async_completion(
     api_mode: str | None = None,
     create: Callable[[dict[str, Any]], Any] | None = None,
 ) -> Any:
-    callback = create or (lambda request: client.chat.completions.create(**request))
+    if create is not None:
+        callback = create
+    else:
+        _client_base = str(getattr(client, "base_url", "") or "")
+        if _provider_requires_stream(provider or "", _client_base) and not isinstance(
+            client,
+            (
+                AsyncCodexAuxiliaryClient,
+                AsyncAnthropicAuxiliaryClient,
+                AsyncBedrockAuxiliaryClient,
+            ),
+        ):
+            callback = lambda request: _acreate_with_stream(client, request, None)
+        else:
+            callback = lambda request: client.chat.completions.create(**request)
     route = _relay_auxiliary_metadata(provider=provider, api_mode=api_mode)
     if route is None:
         return await callback(kwargs)
@@ -4407,6 +4455,7 @@ def _recover_provider_pool(provider: str, exc: Exception, *, failed_api_key: str
         refreshed = pool.try_refresh_current()
         if refreshed is not None:
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         next_entry = pool.mark_exhausted_and_rotate(
             status_code=status_code if status_code is not None else 401,
@@ -4415,6 +4464,7 @@ def _recover_provider_pool(provider: str, exc: Exception, *, failed_api_key: str
         )
         if next_entry is not None:
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         return False
 
@@ -4427,8 +4477,18 @@ def _recover_provider_pool(provider: str, exc: Exception, *, failed_api_key: str
         )
         if next_entry is not None:
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
     return False
+
+
+def _strip_runtime_api_key(main_runtime: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """Return a copy of *main_runtime* without its pinned ``api_key`` so retries pick rotated/refreshed credentials."""
+    if not isinstance(main_runtime, dict):
+        return main_runtime
+    cleaned = dict(main_runtime)
+    cleaned.pop("api_key", None)
+    return cleaned
 
 
 def _retry_same_provider_sync(
@@ -4449,6 +4509,7 @@ def _retry_same_provider_sync(
     effective_extra_body: dict,
     reasoning_config: Optional[dict],
     extra_headers: Optional[Dict[str, str]] = None,
+    out_api_key: Optional[List[str]] = None,
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -4457,6 +4518,7 @@ def _retry_same_provider_sync(
             base_url=resolved_base_url,
             api_key=resolved_api_key,
             async_mode=False,
+            main_runtime=main_runtime,
         )
     else:
         retry_client, retry_model = _get_cached_client(
@@ -4466,11 +4528,14 @@ def _retry_same_provider_sync(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            task=task,
         )
     if retry_client is None:
         raise RuntimeError(
             f"Auxiliary {task or 'call'}: provider {resolved_provider} could not be rebuilt after recovery"
         )
+    if out_api_key is not None:
+        out_api_key.append(str(getattr(retry_client, "api_key", "") or ""))
 
     retry_base = str(getattr(retry_client, "base_url", "") or "")
     retry_kwargs = _build_call_kwargs(
@@ -4523,6 +4588,7 @@ async def _retry_same_provider_async(
     reasoning_config: Optional[dict],
     extra_headers: Optional[Dict[str, str]] = None,
     main_runtime: Optional[Dict[str, Any]] = None,
+    out_api_key: Optional[List[str]] = None,
 ) -> Any:
     if task == "vision":
         _, retry_client, retry_model = resolve_vision_provider_client(
@@ -4542,11 +4608,14 @@ async def _retry_same_provider_async(
             api_key=resolved_api_key,
             api_mode=resolved_api_mode,
             main_runtime=main_runtime,
+            task=task,
         )
     if retry_client is None:
         raise RuntimeError(
             f"Auxiliary {task or 'call'}: provider {resolved_provider} could not be rebuilt after recovery"
         )
+    if out_api_key is not None:
+        out_api_key.append(str(getattr(retry_client, "api_key", "") or ""))
 
     retry_base = str(getattr(retry_client, "base_url", "") or "")
     retry_kwargs = _build_call_kwargs(
@@ -4580,9 +4649,10 @@ async def _retry_same_provider_async(
     )
 
 
-def _refresh_provider_credentials(provider: str) -> bool:
+def _refresh_provider_credentials(provider: str, *, previous_token: str = "") -> bool:
     """Refresh short-lived credentials for OAuth-backed auxiliary providers."""
     normalized = _normalize_aux_provider(provider)
+    prev = str(previous_token or "").strip()
     try:
         if normalized == "copilot":
             from hermes_cli.copilot_auth import (
@@ -4598,14 +4668,17 @@ def _refresh_provider_credentials(provider: str) -> bool:
             _jwt_cache.pop(_token_fingerprint(raw_token), None)
             exchange_copilot_token(raw_token)
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         if normalized == "openai-codex":
             from hermes_cli.auth import resolve_codex_runtime_credentials
 
             creds = resolve_codex_runtime_credentials(force_refresh=True)
-            if not str(creds.get("api_key", "") or "").strip():
+            new_key = str(creds.get("api_key", "") or "").strip()
+            if not new_key or (prev and new_key == prev):
                 return False
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         if normalized == "nous":
             from hermes_cli.auth import resolve_nous_runtime_credentials
@@ -4614,20 +4687,34 @@ def _refresh_provider_credentials(provider: str) -> bool:
                 timeout_seconds=env_float("HERMES_NOUS_TIMEOUT_SECONDS", 15),
                 force_refresh=True,
             )
-            if not str(creds.get("api_key", "") or "").strip():
+            new_key = str(creds.get("api_key", "") or "").strip()
+            if not new_key or (prev and new_key == prev):
                 return False
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         if normalized == "anthropic":
             from agent.anthropic_adapter import read_claude_code_credentials, _refresh_oauth_token, resolve_anthropic_token
 
             creds = read_claude_code_credentials()
-            token = _refresh_oauth_token(creds) if isinstance(creds, dict) and creds.get("refreshToken") else None
-            if not str(token or "").strip():
-                token = resolve_anthropic_token()
-            if not str(token or "").strip():
+            prior_access = str(creds.get("accessToken") or "").strip() if isinstance(creds, dict) else ""
+            refreshed_token = (
+                _refresh_oauth_token(creds)
+                if isinstance(creds, dict) and creds.get("refreshToken")
+                else None
+            )
+            token = str(refreshed_token or "").strip()
+            if not token:
+                token = str(resolve_anthropic_token() or "").strip()
+                # If OAuth refresh did not produce a new token and fallback
+                # merely returned the same cached/previous token, report False
+                # so the caller can fall through to pool rotation or fallbacks.
+                if not token or (prev and token == prev) or (prior_access and token == prior_access):
+                    return False
+            elif prev and token == prev:
                 return False
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         if normalized == "xai-oauth":
             # Preference: pool-level refresh (uses refresh_token from pool entry),
@@ -4637,15 +4724,19 @@ def _refresh_provider_credentials(provider: str) -> bool:
                 # Ensure a current entry is selected before trying to refresh.
                 pool.select()
                 refreshed = pool.try_refresh_current()
-                if refreshed is not None and str(getattr(refreshed, "runtime_api_key", "") or "").strip():
+                refreshed_key = str(getattr(refreshed, "runtime_api_key", "") or "").strip() if refreshed is not None else ""
+                if refreshed_key and (not prev or refreshed_key != prev):
                     _evict_cached_clients(normalized)
+                    _evict_cached_clients("auto")
                     return True
             from hermes_cli.auth import resolve_xai_oauth_runtime_credentials
 
             creds = resolve_xai_oauth_runtime_credentials(force_refresh=True)
-            if not str(creds.get("api_key", "") or "").strip():
+            new_key = str(creds.get("api_key", "") or "").strip()
+            if not new_key or (prev and new_key == prev):
                 return False
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
         if normalized == "vertex":
             # Mirrors run_agent.py's _try_refresh_vertex_client_credentials
@@ -5391,6 +5482,7 @@ def _try_configured_fallback_chain(
                         "Auxiliary %s: skipping %s (%s context=%d < min=%d), continuing chain",
                         task, label, resolved_model, fb_ctx, min_ctx,
                     )
+                    _close_cached_client(fb_client)
                     tried.append(f"{label} (context too small: {fb_ctx}<{min_ctx})")
                     continue
             logger.info(
@@ -5533,6 +5625,7 @@ def _try_main_fallback_chain(
                         "Auxiliary %s: skipping %s (context=%d < min=%d), continuing chain",
                         task or "call", label, fb_ctx, min_ctx,
                     )
+                    _close_cached_client(fb_client)
                     tried.append(f"{label} (context too small: {fb_ctx}<{min_ctx})")
                     continue
             logger.info(
@@ -5796,6 +5889,9 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
         "api_key": sync_client.api_key,
         "base_url": str(sync_client.base_url),
     }
+    _sync_default_query = getattr(sync_client, "default_query", None)
+    if isinstance(_sync_default_query, dict) and _sync_default_query:
+        async_kwargs["default_query"] = dict(_sync_default_query)
     sync_base_url = str(sync_client.base_url)
     if base_url_host_matches(sync_base_url, "openrouter.ai"):
         async_kwargs["default_headers"] = build_or_headers()
@@ -5844,6 +5940,7 @@ def _to_async_client(sync_client, model: str, is_vision: bool = False):
     async_kwargs.setdefault("max_retries", 0)
     async_client = AsyncOpenAI(**async_kwargs)
     _propagate_client_provider_metadata(sync_client, async_client)
+    _close_cached_client(sync_client)
     return async_client, model
 
 
@@ -6681,8 +6778,7 @@ def resolve_provider_client(
             if is_native_gemini_base_url(base_url, provider=provider):
                 client = GeminiNativeClient(api_key=token, base_url=base_url)
             else:
-                from openai import OpenAI
-                client = OpenAI(api_key=token, base_url=base_url)
+                client = _create_openai_client(api_key=token, base_url=base_url)
         except Exception as exc:
             logger.warning("resolve_provider_client: cannot create Vertex "
                            "client: %s", exc)
@@ -6893,7 +6989,11 @@ def _resolve_strict_vision_backend(
 
 
 def _strict_vision_backend_available(provider: str) -> bool:
-    return _resolve_strict_vision_backend(provider)[0] is not None
+    client, _ = _resolve_strict_vision_backend(provider)
+    if client is None:
+        return False
+    _close_cached_client(client)
+    return True
 
 
 def get_available_vision_backends() -> List[str]:
@@ -6913,6 +7013,7 @@ def get_available_vision_backends() -> List[str]:
         else:
             client, _ = resolve_provider_client(main_provider, _read_main_model())
             if client is not None:
+                _close_cached_client(client)
                 available.append(main_provider)
     # 2. OpenRouter, 3. Nous — skip if already covered by main provider.
     for p in _VISION_AUTO_PROVIDER_ORDER:
@@ -7144,7 +7245,7 @@ def resolve_vision_provider_client(
                 is_vision=True,
             )
             if client is not None:
-                return _finalize(requested, client, final_model)
+                return requested, client, final_model
         # Fallback: try without explicit base_url (old behavior)
         client, final_model = _get_cached_client(requested, resolved_model, async_mode,
                                                  api_mode=resolved_api_mode,
@@ -7310,6 +7411,7 @@ def _refresh_nous_auxiliary_client(
     api_mode: Optional[str] = None,
     main_runtime: Optional[Dict[str, Any]] = None,
     is_vision: bool = False,
+    task: Optional[str] = None,
 ) -> Tuple[Optional[Any], Optional[str]]:
     """Refresh Nous runtime creds, rebuild the client, and replace the cache entry."""
     runtime = _resolve_nous_runtime_api(force_refresh=True)
@@ -7317,8 +7419,18 @@ def _refresh_nous_auxiliary_client(
         return None, model
 
     fresh_key, fresh_base_url = runtime
-    sync_client = _create_openai_client(api_key=fresh_key, base_url=fresh_base_url)
     final_model = model
+    sync_client = _create_openai_client(api_key=fresh_key, base_url=fresh_base_url)
+    portal_mode = api_mode
+    if final_model:
+        try:
+            from hermes_cli.providers import nous_api_mode
+            portal_mode = nous_api_mode(final_model) or portal_mode
+        except Exception:
+            pass
+    sync_client = _maybe_wrap_anthropic(
+        sync_client, final_model or "", fresh_key, fresh_base_url, portal_mode,
+    )
 
     current_loop = None
     if async_mode:
@@ -7339,6 +7451,7 @@ def _refresh_nous_auxiliary_client(
         api_mode=api_mode,
         main_runtime=main_runtime,
         is_vision=is_vision,
+        task=task,
         model=final_model,
     )
     _store_cached_client(cache_key, client, final_model, bound_loop=current_loop)
@@ -7409,6 +7522,28 @@ def _close_cached_client(client: Any) -> None:
             close_fn()
     except Exception:
         pass
+
+
+async def _aclose_auxiliary_client(client: Any) -> None:
+    """Best-effort async close for throwaway fallback clients."""
+    if client is None:
+        return
+    try:
+        aclose_fn = getattr(client, "aclose", None)
+        if callable(aclose_fn):
+            res = aclose_fn()
+            if inspect.isawaitable(res):
+                await res
+            return
+        close_fn = getattr(client, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if inspect.isawaitable(res):
+                await res
+            return
+    except Exception:
+        pass
+    _close_cached_client(client)
 
 
 def shutdown_cached_clients() -> None:
@@ -9386,6 +9521,7 @@ def _call_llm_impl(
                 api_mode=resolved_api_mode,
                 main_runtime=main_runtime,
                 is_vision=(task == "vision"),
+                task=task,
             )
             if refreshed_client is not None:
                 logger.info(
@@ -9422,27 +9558,39 @@ def _call_llm_impl(
                 api_mode=resolved_api_mode,
                 main_runtime=main_runtime,
                 is_vision=(task == "vision"),
+                task=task,
             )
             if refreshed_client is not None:
                 logger.info("Auxiliary %s: refreshed Nous runtime credentials after 401, retrying",
                             task or "call")
                 if refreshed_model and refreshed_model != kwargs.get("model"):
                     kwargs["model"] = refreshed_model
-                return _validate_llm_response(
-                    _relay_sync_completion(
-                        refreshed_client,
-                        kwargs,
-                        provider=resolved_provider,
-                        api_mode=resolved_api_mode,
-                    ), task)
+                try:
+                    return _validate_llm_response(
+                        _relay_sync_completion(
+                            refreshed_client,
+                            kwargs,
+                            provider=resolved_provider,
+                            api_mode=resolved_api_mode,
+                        ), task)
+                except Exception as retry_err:
+                    if not (
+                        _is_auth_error(retry_err)
+                        or _is_payment_error(retry_err)
+                        or _is_connection_error(retry_err)
+                        or _is_rate_limit_error(retry_err)
+                    ):
+                        raise
+                    first_err = retry_err
 
         # ── Auth refresh retry ───────────────────────────────────────
+        _client_api_key = str(getattr(client, "api_key", "") or "")
         auth_refresh_provider = _auth_refresh_provider_for_route(
             resolved_provider, _base_info)
         if (_is_auth_error(first_err)
                 and auth_refresh_provider not in {"auto", "", None}
                 and not client_is_nous):
-            if _refresh_provider_credentials(auth_refresh_provider):
+            if _refresh_provider_credentials(auth_refresh_provider, previous_token=_client_api_key):
                 if auth_refresh_provider != _normalize_aux_provider(resolved_provider):
                     # The stale client is cached under the route label
                     # (e.g. "auto"), not the concrete backend we refreshed.
@@ -9451,32 +9599,37 @@ def _call_llm_impl(
                     "Auxiliary %s: refreshed %s credentials after auth error, retrying",
                     task or "call", auth_refresh_provider,
                 )
-                return _retry_same_provider_sync(
-                    task=task,
-                    resolved_provider=auth_refresh_provider,
-                    resolved_model=resolved_model or final_model,
-                    resolved_base_url=resolved_base_url,
-                    resolved_api_key=resolved_api_key,
-                    resolved_api_mode=resolved_api_mode,
-                    main_runtime=main_runtime,
-                    final_model=final_model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    tools=tools,
-                    effective_timeout=effective_timeout,
-                    effective_extra_body=effective_extra_body,
-                    reasoning_config=reasoning_config,
-                    extra_headers=extra_headers,
-                )
+                try:
+                    return _retry_same_provider_sync(
+                        task=task,
+                        resolved_provider=auth_refresh_provider,
+                        resolved_model=resolved_model or final_model,
+                        resolved_base_url=resolved_base_url,
+                        resolved_api_key=None,
+                        resolved_api_mode=resolved_api_mode,
+                        main_runtime=_strip_runtime_api_key(main_runtime),
+                        final_model=final_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        tools=tools,
+                        effective_timeout=effective_timeout,
+                        effective_extra_body=effective_extra_body,
+                        reasoning_config=reasoning_config,
+                        extra_headers=extra_headers,
+                    )
+                except Exception as retry_err:
+                    if not (
+                        _is_auth_error(retry_err)
+                        or _is_payment_error(retry_err)
+                        or _is_connection_error(retry_err)
+                        or _is_rate_limit_error(retry_err)
+                    ):
+                        raise
+                    first_err = retry_err
 
         # ── Same-provider credential-pool recovery ─────────────────────
         pool_provider = _recoverable_pool_provider(resolved_provider, client, main_runtime=main_runtime)
-        # Capture the exact API key used so mark_exhausted_and_rotate can find
-        # the correct pool entry even when another process rotated the pool
-        # between this call and recovery (which leaves current()=None and makes
-        # _select_unlocked() return the NEXT key by mistake).
-        _client_api_key = str(getattr(client, "api_key", "") or "")
         if pool_provider and (_is_auth_error(first_err) or _is_payment_error(first_err) or _is_rate_limit_error(first_err)):
             recovery_err = first_err
             # Skip the extra retry for clear payment/quota errors — the endpoint
@@ -9499,15 +9652,16 @@ def _call_llm_impl(
                     "Auxiliary %s: recovered %s via credential-pool rotation after %s",
                     task or "call", pool_provider, type(recovery_err).__name__,
                 )
+                _rotated_key_box: List[str] = []
                 try:
                     return _retry_same_provider_sync(
                         task=task,
                         resolved_provider=resolved_provider,
                         resolved_model=resolved_model,
                         resolved_base_url=resolved_base_url,
-                        resolved_api_key=resolved_api_key,
+                        resolved_api_key=None,
                         resolved_api_mode=resolved_api_mode,
-                        main_runtime=main_runtime,
+                        main_runtime=_strip_runtime_api_key(main_runtime),
                         final_model=final_model,
                         messages=messages,
                         temperature=temperature,
@@ -9517,6 +9671,7 @@ def _call_llm_impl(
                         effective_extra_body=effective_extra_body,
                         reasoning_config=reasoning_config,
                         extra_headers=extra_headers,
+                        out_api_key=_rotated_key_box,
                     )
                 except Exception as retry2_err:
                     # The rotated key also hit a quota/auth wall.  Mark it
@@ -9526,7 +9681,11 @@ def _call_llm_impl(
                     # alternative providers can still serve the request.
                     if (_is_payment_error(retry2_err) or _is_auth_error(retry2_err)
                             or _is_rate_limit_error(retry2_err)):
-                        _recover_provider_pool(pool_provider, retry2_err)
+                        _failed_rotated_key = _rotated_key_box[0] if _rotated_key_box else ""
+                        if _failed_rotated_key and _failed_rotated_key != _client_api_key:
+                            _recover_provider_pool(pool_provider, retry2_err, failed_api_key=_failed_rotated_key)
+                        elif not _failed_rotated_key:
+                            _recover_provider_pool(pool_provider, retry2_err)
                         first_err = retry2_err
                     else:
                         raise
@@ -9661,13 +9820,16 @@ def _call_llm_impl(
                         failed_model=_chain_failed_model)
 
             if fb_client is not None:
-                fb_resp = _call_fallback_candidate_sync(
-                    fb_client, fb_model, fb_label,
-                    task=task, messages=messages,
-                    temperature=temperature, max_tokens=max_tokens,
-                    tools=tools, effective_timeout=effective_timeout,
-                    effective_extra_body=effective_extra_body,
-                    reasoning_config=reasoning_config)
+                try:
+                    fb_resp = _call_fallback_candidate_sync(
+                        fb_client, fb_model, fb_label,
+                        task=task, messages=messages,
+                        temperature=temperature, max_tokens=max_tokens,
+                        tools=tools, effective_timeout=effective_timeout,
+                        effective_extra_body=effective_extra_body,
+                        reasoning_config=reasoning_config)
+                finally:
+                    _close_cached_client(fb_client)
                 if fb_resp is not None:
                     return fb_resp
                 if _allow_auto_aux_fallback:
@@ -9677,13 +9839,16 @@ def _call_llm_impl(
                     fb_client, fb_model, fb_label = _try_payment_fallback(
                         resolved_provider, task, reason="stale fallback credential")
                     if fb_client is not None:
-                        fb_resp = _call_fallback_candidate_sync(
-                            fb_client, fb_model, fb_label,
-                            task=task, messages=messages,
-                            temperature=temperature, max_tokens=max_tokens,
-                            tools=tools, effective_timeout=effective_timeout,
-                            effective_extra_body=effective_extra_body,
-                            reasoning_config=reasoning_config)
+                        try:
+                            fb_resp = _call_fallback_candidate_sync(
+                                fb_client, fb_model, fb_label,
+                                task=task, messages=messages,
+                                temperature=temperature, max_tokens=max_tokens,
+                                tools=tools, effective_timeout=effective_timeout,
+                                effective_extra_body=effective_extra_body,
+                                reasoning_config=reasoning_config)
+                        finally:
+                            _close_cached_client(fb_client)
                         if fb_resp is not None:
                             return fb_resp
             # All fallback layers exhausted — emit a single user-visible
@@ -10086,7 +10251,9 @@ async def _async_call_llm_impl(
                 base_url=resolved_base_url,
                 api_key=resolved_api_key,
                 api_mode=resolved_api_mode,
+                main_runtime=main_runtime,
                 is_vision=(task == "vision"),
+                task=task,
             )
             if refreshed_client is not None:
                 logger.info(
@@ -10121,28 +10288,41 @@ async def _async_call_llm_impl(
                 base_url=resolved_base_url,
                 api_key=resolved_api_key,
                 api_mode=resolved_api_mode,
+                main_runtime=main_runtime,
                 is_vision=(task == "vision"),
+                task=task,
             )
             if refreshed_client is not None:
                 logger.info("Auxiliary %s (async): refreshed Nous runtime credentials after 401, retrying",
                             task or "call")
                 if refreshed_model and refreshed_model != kwargs.get("model"):
                     kwargs["model"] = refreshed_model
-                return _validate_llm_response(
-                    await _relay_async_completion(
-                        refreshed_client,
-                        kwargs,
-                        provider=resolved_provider,
-                        api_mode=resolved_api_mode,
-                    ), task)
+                try:
+                    return _validate_llm_response(
+                        await _relay_async_completion(
+                            refreshed_client,
+                            kwargs,
+                            provider=resolved_provider,
+                            api_mode=resolved_api_mode,
+                        ), task)
+                except Exception as retry_err:
+                    if not (
+                        _is_auth_error(retry_err)
+                        or _is_payment_error(retry_err)
+                        or _is_connection_error(retry_err)
+                        or _is_rate_limit_error(retry_err)
+                    ):
+                        raise
+                    first_err = retry_err
 
         # ── Auth refresh retry (mirrors sync call_llm) ───────────────
+        _client_api_key = str(getattr(client, "api_key", "") or "")
         auth_refresh_provider = _auth_refresh_provider_for_route(
             resolved_provider, _client_base)
         if (_is_auth_error(first_err)
                 and auth_refresh_provider not in {"auto", "", None}
                 and not client_is_nous):
-            if _refresh_provider_credentials(auth_refresh_provider):
+            if _refresh_provider_credentials(auth_refresh_provider, previous_token=_client_api_key):
                 if auth_refresh_provider != _normalize_aux_provider(resolved_provider):
                     # The stale client is cached under the route label
                     # (e.g. "auto"), not the concrete backend we refreshed.
@@ -10151,27 +10331,36 @@ async def _async_call_llm_impl(
                     "Auxiliary %s (async): refreshed %s credentials after auth error, retrying",
                     task or "call", auth_refresh_provider,
                 )
-                return await _retry_same_provider_async(
-                    task=task,
-                    resolved_provider=auth_refresh_provider,
-                    resolved_model=resolved_model or final_model,
-                    resolved_base_url=resolved_base_url,
-                    resolved_api_key=resolved_api_key,
-                    resolved_api_mode=resolved_api_mode,
-                    final_model=final_model,
-                    messages=messages,
-                    temperature=temperature,
-                    max_tokens=max_tokens,
-                    tools=tools,
-                    effective_timeout=effective_timeout,
-                    effective_extra_body=effective_extra_body,
-                    reasoning_config=reasoning_config,
-                    main_runtime=main_runtime,
-                )
+                try:
+                    return await _retry_same_provider_async(
+                        task=task,
+                        resolved_provider=auth_refresh_provider,
+                        resolved_model=resolved_model or final_model,
+                        resolved_base_url=resolved_base_url,
+                        resolved_api_key=None,
+                        resolved_api_mode=resolved_api_mode,
+                        final_model=final_model,
+                        messages=messages,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        tools=tools,
+                        effective_timeout=effective_timeout,
+                        effective_extra_body=effective_extra_body,
+                        reasoning_config=reasoning_config,
+                        main_runtime=_strip_runtime_api_key(main_runtime),
+                    )
+                except Exception as retry_err:
+                    if not (
+                        _is_auth_error(retry_err)
+                        or _is_payment_error(retry_err)
+                        or _is_connection_error(retry_err)
+                        or _is_rate_limit_error(retry_err)
+                    ):
+                        raise
+                    first_err = retry_err
 
         # ── Same-provider credential-pool recovery (mirrors sync) ─────
         pool_provider = _recoverable_pool_provider(resolved_provider, client, main_runtime=main_runtime)
-        _client_api_key = str(getattr(client, "api_key", "") or "")
         if pool_provider and (_is_auth_error(first_err) or _is_payment_error(first_err) or _is_rate_limit_error(first_err)):
             recovery_err = first_err
             # Skip the extra retry for clear payment/quota errors — the endpoint
@@ -10194,13 +10383,14 @@ async def _async_call_llm_impl(
                     "Auxiliary %s (async): recovered %s via credential-pool rotation after %s",
                     task or "call", pool_provider, type(recovery_err).__name__,
                 )
+                _rotated_key_box: List[str] = []
                 try:
                     return await _retry_same_provider_async(
                         task=task,
                         resolved_provider=resolved_provider,
                         resolved_model=resolved_model,
                         resolved_base_url=resolved_base_url,
-                        resolved_api_key=resolved_api_key,
+                        resolved_api_key=None,
                         resolved_api_mode=resolved_api_mode,
                         final_model=final_model,
                         messages=messages,
@@ -10210,11 +10400,17 @@ async def _async_call_llm_impl(
                         effective_timeout=effective_timeout,
                         effective_extra_body=effective_extra_body,
                         reasoning_config=reasoning_config,
+                        main_runtime=_strip_runtime_api_key(main_runtime),
+                        out_api_key=_rotated_key_box,
                     )
                 except Exception as retry2_err:
                     if (_is_payment_error(retry2_err) or _is_auth_error(retry2_err)
                             or _is_rate_limit_error(retry2_err)):
-                        _recover_provider_pool(pool_provider, retry2_err)
+                        _failed_rotated_key = _rotated_key_box[0] if _rotated_key_box else ""
+                        if _failed_rotated_key and _failed_rotated_key != _client_api_key:
+                            _recover_provider_pool(pool_provider, retry2_err, failed_api_key=_failed_rotated_key)
+                        elif not _failed_rotated_key:
+                            _recover_provider_pool(pool_provider, retry2_err)
                         first_err = retry2_err
                     else:
                         raise
@@ -10253,7 +10449,7 @@ async def _async_call_llm_impl(
             elif _is_payment_error(first_err):
                 reason = "payment error"
                 _mark_provider_unhealthy(
-                    _recoverable_pool_provider(resolved_provider, client) or resolved_provider
+                    _recoverable_pool_provider(resolved_provider, client, main_runtime=main_runtime) or resolved_provider
                 )
             elif _is_rate_limit_error(first_err):
                 reason = "rate limit"
@@ -10321,13 +10517,16 @@ async def _async_call_llm_impl(
                 async_fb, async_fb_model = _to_async_client(
                     fb_client, fb_model or "", is_vision=(task == "vision")
                 )
-                fb_resp = await _call_fallback_candidate_async(
-                    async_fb, async_fb_model or fb_model, fb_label,
-                    task=task, messages=messages,
-                    temperature=temperature, max_tokens=max_tokens,
-                    tools=tools, effective_timeout=effective_timeout,
-                    effective_extra_body=effective_extra_body,
-                    reasoning_config=reasoning_config)
+                try:
+                    fb_resp = await _call_fallback_candidate_async(
+                        async_fb, async_fb_model or fb_model, fb_label,
+                        task=task, messages=messages,
+                        temperature=temperature, max_tokens=max_tokens,
+                        tools=tools, effective_timeout=effective_timeout,
+                        effective_extra_body=effective_extra_body,
+                        reasoning_config=reasoning_config)
+                finally:
+                    await _aclose_auxiliary_client(async_fb)
                 if fb_resp is not None:
                     return fb_resp
                 if _allow_auto_aux_fallback:
@@ -10339,13 +10538,16 @@ async def _async_call_llm_impl(
                         async_fb, async_fb_model = _to_async_client(
                             fb_client, fb_model or "", is_vision=(task == "vision")
                         )
-                        fb_resp = await _call_fallback_candidate_async(
-                            async_fb, async_fb_model or fb_model, fb_label,
-                            task=task, messages=messages,
-                            temperature=temperature, max_tokens=max_tokens,
-                            tools=tools, effective_timeout=effective_timeout,
-                            effective_extra_body=effective_extra_body,
-                            reasoning_config=reasoning_config)
+                        try:
+                            fb_resp = await _call_fallback_candidate_async(
+                                async_fb, async_fb_model or fb_model, fb_label,
+                                task=task, messages=messages,
+                                temperature=temperature, max_tokens=max_tokens,
+                                tools=tools, effective_timeout=effective_timeout,
+                                effective_extra_body=effective_extra_body,
+                                reasoning_config=reasoning_config)
+                        finally:
+                            await _aclose_auxiliary_client(async_fb)
                         if fb_resp is not None:
                             return fb_resp
             # All fallback layers exhausted — warn before re-raising. (#26882)

@@ -115,11 +115,7 @@ export function GatewayMenuPanel({
   const gatewayConnecting = gatewayState === 'connecting'
   const inferenceReady = gatewayOpen && inferenceStatus?.ready === true
 
-  const connectionLabel = gatewayOpen
-    ? copy.connected
-    : gatewayConnecting
-      ? copy.connecting
-      : prettyState(gatewayState || copy.offline)
+  const connectionLabel = gatewayOpen ? copy.connected : gatewayConnecting ? copy.connecting : copy.offline
 
   const inferenceLabel = gatewayOpen
     ? inferenceStatus?.ready
@@ -217,7 +213,7 @@ export function GatewayMenuPanel({
                 <span className="truncate capitalize">{name}</span>
                 <span className="flex items-center gap-1.5 text-[0.66rem] text-muted-foreground">
                   <StatusDot tone={PLATFORM_TONE[platform.state] || 'muted'} />
-                  {prettyState(platform.state)}
+                  {t.messaging.states[platform.state] ?? prettyState(platform.state)}
                 </span>
               </li>
             ))}

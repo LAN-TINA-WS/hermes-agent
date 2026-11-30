@@ -64,13 +64,19 @@ function resolveUnpackedRelease(execPath, updateRoot, platform) {
     return null
   }
 
-  const releaseDir = path.join(updateRoot, 'apps', 'desktop', 'release')
-  const unpacked = path.join(releaseDir, unpackedDirName(platform))
-  const normalizedExec = path.resolve(String(execPath))
+  const p = platform === 'win32' ? path.win32 : path
+  const releaseDir = p.join(updateRoot, 'apps', 'desktop', 'release')
+  const unpacked = p.join(releaseDir, unpackedDirName(platform))
+  const normalizedUnpacked = p.resolve(unpacked)
+  const normalizedExec = p.resolve(String(execPath))
   // execPath must be the unpacked dir itself or a descendant of it.
-  const withSep = unpacked.endsWith(path.sep) ? unpacked : unpacked + path.sep
+  // Normalize drive-letter and filename casing on Windows so `c:\...` matches `C:\...`.
+  const cmp = (value: string) => (platform === 'win32' ? value.toLowerCase() : value)
+  const cmpUnpacked = cmp(normalizedUnpacked)
+  const cmpExec = cmp(normalizedExec)
+  const withSep = cmpUnpacked.endsWith(p.sep) ? cmpUnpacked : cmpUnpacked + p.sep
 
-  if (normalizedExec === unpacked || normalizedExec.startsWith(withSep)) {
+  if (cmpExec === cmpUnpacked || cmpExec.startsWith(withSep)) {
     return unpacked
   }
 

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { type ReactNode, useEffect, useState } from 'react'
 
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -15,6 +15,212 @@ import { FallbackModelsField } from './fallback-models-field'
 import { fieldCopyForSchemaKey } from './field-copy'
 import { ListRow } from './primitives'
 import { SearchableSelect } from './searchable-select'
+
+const SIMPLE_ENUM_WORD_RE = /^[a-z]+(?:_[a-z]+)*$/
+
+function formatSelectOptionLabel(
+  option: string,
+  optionLabels: Record<string, string> | undefined,
+  localizedOptionLabels: Record<string, string> | undefined
+): string {
+  const custom = optionLabels?.[option]
+
+  if (custom) {
+    return custom
+  }
+
+  const localized = localizedOptionLabels?.[option]
+
+  if (localized) {
+    return localized
+  }
+
+  // Only humanize plain lowercase snake_case enum tokens; keep technical model
+  // IDs, voice IDs, and acronyms (e.g. gpt-4o-mini-tts, whisper-1, scribe_v2,
+  // en-US-AriaNeural) verbatim instead of mangling them through prettyName().
+  return SIMPLE_ENUM_WORD_RE.test(option) ? prettyName(option) : option
+}
+
+function NumberConfigControl({
+  value,
+  placeholder,
+  onChange
+}: {
+  value: unknown
+  placeholder: string
+  onChange: (value: number) => void
+}) {
+  const external = value === undefined || value === null ? '' : String(value)
+  const [draft, setDraft] = useState(external)
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(external)
+    }
+  }, [external, focused])
+
+  return (
+    <Input
+      className={CONTROL_TEXT}
+      onBlur={() => {
+        setFocused(false)
+        const trimmed = draft.trim()
+
+        if (trimmed === '') {
+          onChange(0)
+          setDraft('0')
+
+          return
+        }
+
+        const parsed = Number(trimmed)
+
+        if (!Number.isNaN(parsed)) {
+          onChange(parsed)
+          setDraft(String(parsed))
+        } else {
+          setDraft(external)
+        }
+      }}
+      onChange={e => {
+        const raw = e.target.value
+        setDraft(raw)
+
+        if (raw.trim() === '') {
+          return
+        }
+
+        const n = Number(raw)
+
+        if (!Number.isNaN(n)) {
+          onChange(n)
+        }
+      }}
+      onFocus={() => setFocused(true)}
+      onKeyDown={e => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur()
+        }
+      }}
+      placeholder={placeholder}
+      type="number"
+      value={draft}
+    />
+  )
+}
+
+function ListConfigControl({
+  value,
+  placeholder,
+  onChange
+}: {
+  value: unknown
+  placeholder: string
+  onChange: (value: string[]) => void
+}) {
+  const external = Array.isArray(value) ? value.join(', ') : String(value ?? '')
+  const [draft, setDraft] = useState(external)
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(external)
+    }
+  }, [external, focused])
+
+  const parseItems = (raw: string) =>
+    raw
+      .split(',')
+      .map(s => s.trim())
+      .filter(Boolean)
+
+  return (
+    <Input
+      className={CONTROL_TEXT}
+      onBlur={() => {
+        setFocused(false)
+        const items = parseItems(draft)
+        setDraft(items.join(', '))
+        onChange(items)
+      }}
+      onChange={e => {
+        const raw = e.target.value
+        setDraft(raw)
+        onChange(parseItems(raw))
+      }}
+      onFocus={() => setFocused(true)}
+      placeholder={placeholder}
+      value={draft}
+    />
+  )
+}
+
+function JsonObjectConfigControl({
+  value,
+  placeholder,
+  invalidJsonMessage,
+  onChange
+}: {
+  value: unknown
+  placeholder: string
+  invalidJsonMessage: string
+  onChange: (value: unknown) => void
+}) {
+  const external = JSON.stringify(value, null, 2)
+  const [draft, setDraft] = useState(external)
+  const [focused, setFocused] = useState(false)
+  const [parseError, setParseError] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!focused) {
+      setDraft(external)
+      setParseError(null)
+    }
+  }, [external, focused])
+
+  return (
+    <div className="grid gap-1">
+      <Textarea
+        aria-invalid={Boolean(parseError)}
+        className={cn(
+          'min-h-28 resize-y bg-background font-mono',
+          parseError && 'border-destructive focus-visible:ring-destructive',
+          CONTROL_TEXT
+        )}
+        onBlur={() => {
+          setFocused(false)
+
+          try {
+            const parsed: unknown = JSON.parse(draft)
+            setParseError(null)
+            setDraft(JSON.stringify(parsed, null, 2))
+            onChange(parsed)
+          } catch {
+            setParseError(invalidJsonMessage)
+          }
+        }}
+        onChange={e => {
+          const raw = e.target.value
+          setDraft(raw)
+
+          try {
+            const parsed: unknown = JSON.parse(raw)
+            setParseError(null)
+            onChange(parsed)
+          } catch {
+            setParseError(invalidJsonMessage)
+          }
+        }}
+        onFocus={() => setFocused(true)}
+        placeholder={placeholder}
+        spellCheck={false}
+        value={draft}
+      />
+      {parseError ? <p className="text-[11px] text-destructive">{parseError}</p> : null}
+    </div>
+  )
+}
 
 /**
  * One generic config row: label + description resolved from the i18n field
@@ -49,20 +255,24 @@ export function ConfigField({
     fieldCopyForSchemaKey(FIELD_LABELS, schemaKey) ??
     prettyName(schemaKey.split('.').pop() ?? schemaKey)
 
-  const normalize = (v: string) => v.toLowerCase().replace(/[^a-z0-9]+/g, '')
+  const normalize = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
 
-  const rawDescription = (
-    fieldCopyForSchemaKey(t.settings.fieldDescriptions, schemaKey) ??
+  const explicitDescription = fieldCopyForSchemaKey(t.settings.fieldDescriptions, schemaKey)?.trim()
+
+  const fallbackDescription = (
     fieldCopyForSchemaKey(FIELD_DESCRIPTIONS, schemaKey) ??
     schema.description ??
     ''
   ).trim()
 
-  const normalizedDesc = normalize(rawDescription)
+  const normalizedFallback = normalize(fallbackDescription)
 
-  const description =
-    rawDescription && normalizedDesc !== normalize(label) && normalizedDesc !== normalize(schemaKey)
-      ? rawDescription
+  const description = explicitDescription
+    ? explicitDescription
+    : fallbackDescription &&
+        normalizedFallback !== normalize(label) &&
+        normalizedFallback !== normalize(schemaKey)
+      ? fallbackDescription
       : undefined
 
   const descriptionNode: ReactNode = descriptionExtra ? (
@@ -94,6 +304,7 @@ export function ConfigField({
   }
 
   const selectOptions = enumOptions ?? (schema.type === 'select' ? (schema.options ?? []).map(String) : undefined)
+  const localizedOptionLabels = t.settings.fieldOptionLabels[schemaKey]
 
   // Large closed-world lists (e.g. ~590 IANA timezones) get a searchable
   // Popover + cmdk combobox instead of a closed Select dropdown.  The schema
@@ -122,7 +333,7 @@ export function ConfigField({
       <ComboboxInput
         className={CONTROL_TEXT}
         onChange={onChange}
-        optionLabels={optionLabels}
+        optionLabels={optionLabels ?? localizedOptionLabels}
         options={selectOptions.filter(o => o !== '')}
         placeholder={c.notSet}
         value={String(value ?? '')}
@@ -143,7 +354,7 @@ export function ConfigField({
           {selectOptions.map(option => (
             <SelectItem key={option || EMPTY_SELECT_VALUE} value={option || EMPTY_SELECT_VALUE}>
               {option
-                ? (optionLabels?.[option] ?? prettyName(option))
+                ? formatSelectOptionLabel(option, optionLabels, localizedOptionLabels)
                 : schemaKey === 'display.personality'
                   ? c.none
                   : schemaKey === 'memory.provider'
@@ -157,56 +368,21 @@ export function ConfigField({
   }
 
   if (schema.type === 'number') {
-    return row(
-      <Input
-        className={CONTROL_TEXT}
-        onChange={e => {
-          const raw = e.target.value
-          const n = raw === '' ? 0 : Number(raw)
-
-          if (!Number.isNaN(n)) {
-            onChange(n)
-          }
-        }}
-        placeholder={c.notSet}
-        type="number"
-        value={value === undefined || value === null ? '' : String(value)}
-      />
-    )
+    return row(<NumberConfigControl key={schemaKey} onChange={onChange} placeholder={c.notSet} value={value} />)
   }
 
   if (schema.type === 'list') {
-    return row(
-      <Input
-        className={CONTROL_TEXT}
-        onChange={e =>
-          onChange(
-            e.target.value
-              .split(',')
-              .map(s => s.trim())
-              .filter(Boolean)
-          )
-        }
-        placeholder={c.commaSeparated}
-        value={Array.isArray(value) ? value.join(', ') : String(value ?? '')}
-      />
-    )
+    return row(<ListConfigControl key={schemaKey} onChange={onChange} placeholder={c.commaSeparated} value={value} />)
   }
 
   if (typeof value === 'object' && value !== null) {
     return row(
-      <Textarea
-        className={cn('min-h-28 resize-y bg-background font-mono', CONTROL_TEXT)}
-        onChange={e => {
-          try {
-            onChange(JSON.parse(e.target.value))
-          } catch {
-            /* keep last valid */
-          }
-        }}
+      <JsonObjectConfigControl
+        invalidJsonMessage={c.invalidJson}
+        key={schemaKey}
+        onChange={onChange}
         placeholder={c.notSet}
-        spellCheck={false}
-        value={JSON.stringify(value, null, 2)}
+        value={value}
       />,
       true
     )

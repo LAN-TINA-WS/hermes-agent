@@ -31,6 +31,7 @@ import json
 import logging
 import os
 import re
+import time
 import traceback
 import uuid
 from datetime import datetime, timezone
@@ -234,7 +235,7 @@ class DingTalkAdapter(BasePlatformAdapter):
         super().__init__(config, Platform.DINGTALK)
 
         extra = config.extra or {}
-        self._client_id: str = extra.get("client_id") or os.getenv(
+        self._client_id: str = extra.get("client_id") or _get_scoped_secret(
             "DINGTALK_CLIENT_ID", ""
         )
         self._client_secret: str = extra.get("client_secret") or _get_scoped_secret(
@@ -354,6 +355,7 @@ class DingTalkAdapter(BasePlatformAdapter):
         """Run the async stream client with auto-reconnection."""
         backoff_idx = 0
         while self._running:
+            attempt_started = time.monotonic()
             try:
                 logger.debug("[%s] Starting stream client...", self.name)
                 await self._stream_client.start()
@@ -366,6 +368,9 @@ class DingTalkAdapter(BasePlatformAdapter):
 
             if not self._running:
                 return
+
+            if time.monotonic() - attempt_started >= 60.0:
+                backoff_idx = 0
 
             delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
             logger.info("[%s] Reconnecting in %ds...", self.name, delay)
@@ -389,10 +394,14 @@ class DingTalkAdapter(BasePlatformAdapter):
 
         if self._stream_task:
             # Try graceful close first if SDK supports it. The SDK's close()
-            # is sync and may block on network I/O, so offload to a thread.
+            # is sync and may block on network I/O, so offload to a thread with
+            # a bounded timeout so shutdown cannot hang indefinitely.
             if hasattr(self._stream_client, "close"):
                 try:
-                    await asyncio.to_thread(self._stream_client.close)
+                    await asyncio.wait_for(
+                        asyncio.to_thread(self._stream_client.close),
+                        timeout=5.0,
+                    )
                 except Exception:
                     pass
 
@@ -504,7 +513,7 @@ class DingTalkAdapter(BasePlatformAdapter):
         """
         raw = self.config.extra.get("allowed_users") if self.config.extra else None
         if raw is None:
-            raw = os.getenv("DINGTALK_ALLOWED_USERS", "")
+            raw = _get_scoped_secret("DINGTALK_ALLOWED_USERS", "") or ""
         if isinstance(raw, list):
             items = [str(part).strip() for part in raw if str(part).strip()]
         else:
@@ -512,6 +521,12 @@ class DingTalkAdapter(BasePlatformAdapter):
         return {item.lower() for item in items}
 
     def _is_user_allowed(self, sender_id: str, sender_staff_id: str) -> bool:
+        try:
+            from gateway.pairing import sync_live_adapter_allowlist_from_disk
+
+            sync_live_adapter_allowlist_from_disk(self)
+        except Exception:
+            pass
         if not self._allowed_users or "*" in self._allowed_users:
             return True
         candidates = {(sender_id or "").lower(), (sender_staff_id or "").lower()}

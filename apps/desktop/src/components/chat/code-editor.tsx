@@ -5,6 +5,7 @@ import { Compartment, EditorState } from '@codemirror/state'
 import { Decoration, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view'
 import { type RefObject, useEffect, useRef } from 'react'
 
+import { translateNow } from '@/i18n/runtime'
 import { tryFormatJson } from '@/lib/json-format'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
@@ -294,7 +295,7 @@ export function CodeEditor({
           const view = viewRef.current
 
           if (!view || !formatJsonRef.current) {
-            return { ok: false, error: 'JSON formatting is not enabled for this editor' }
+            return { ok: false, error: translateNow('chatExtras.previewErrors.jsonFormattingDisabled') }
           }
 
           return applyFormatJson(view)

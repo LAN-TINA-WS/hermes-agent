@@ -216,7 +216,11 @@ def _input_device(cfg: Dict[str, Any]) -> int | str | None:
     if isinstance(raw, int):
         return raw
     value = str(raw).strip()
-    return value or None
+    if not value:
+        return None
+    if value.isdigit():
+        return int(value)
+    return value
 
 
 def _sensitivity(cfg: Dict[str, Any]) -> float:
@@ -438,6 +442,107 @@ def _device_label(details: Dict[str, Any]) -> str:
     return f"{label} ({hostapi})" if hostapi else label
 
 
+_HOSTAPI_RANK = {
+    "windows wasapi": 0,
+    "core audio": 0,
+    "alsa": 0,
+    "pulseaudio": 1,
+    "pipewire": 1,
+    "mme": 2,
+    "windows directsound": 3,
+    "windows wdm-ks": 4,
+}
+
+
+def list_input_devices() -> list[Dict[str, Any]]:
+    """Enumerate usable PortAudio input devices with unambiguous selectors.
+
+    Sorted so the highest-quality host APIs (WASAPI on Windows, Core Audio on
+    macOS) appear first, and raw WDM-KS kernel-streaming paths containing
+    newlines / ``@System32`` driver strings are filtered out unless nothing
+    cleaner exists.
+    """
+    try:
+        sd, _ = _import_audio()
+        raw_devices = sd.query_devices()
+        hostapis = sd.query_hostapis()
+    except Exception:
+        return []
+
+    default_in = None
+    try:
+        d = sd.default.device
+        default_in = d[0] if isinstance(d, (list, tuple)) else d
+    except Exception:
+        default_in = None
+
+    # Count bare-name collisions so selectors include ", <hostapi>" whenever
+    # needed to avoid PortAudio's "Multiple input devices found" error.
+    name_counts: Dict[str, int] = {}
+    candidates: list[Dict[str, Any]] = []
+    for idx, info in enumerate(raw_devices):
+        if not isinstance(info, dict):
+            continue
+        channels = int(info.get("max_input_channels") or 0)
+        if channels <= 0:
+            continue
+        raw_name = str(info.get("name") or "")
+        # Skip broken / raw Windows kernel-streaming device paths with embedded
+        # newlines or driver resource strings (`@System32\drivers\...`).
+        if "\n" in raw_name or "\r" in raw_name or "@System32\\" in raw_name:
+            continue
+        name = raw_name.strip()
+        if not name:
+            continue
+        ha_idx = info.get("hostapi")
+        hostapi_name = ""
+        if isinstance(ha_idx, int) and 0 <= ha_idx < len(hostapis):
+            ha = hostapis[ha_idx]
+            if isinstance(ha, dict) and ha.get("name"):
+                hostapi_name = str(ha["name"]).strip()
+        # Count every PortAudio input device BEFORE skipping WDM-KS so
+        # sounddevice's substring matching never collides with hidden WDM-KS
+        # entries sharing the same device name.
+        name_counts[name] = name_counts.get(name, 0) + 1
+        # Hide WDM-KS noise on Windows (redundant with WASAPI/MME and flaky to open).
+        if hostapi_name.lower() == "windows wdm-ks":
+            continue
+        candidates.append(
+            {
+                "index": idx,
+                "name": name,
+                "hostapi": hostapi_name,
+                "channels": channels,
+                "default_samplerate": int(round(float(info.get("default_samplerate") or 0))),
+                "is_default": idx == default_in,
+            }
+        )
+
+    items: list[Dict[str, Any]] = []
+    seen_selectors: set[str] = set()
+    for item in candidates:
+        name = item["name"]
+        hostapi = item["hostapi"]
+        selector = f"{name}, {hostapi}" if hostapi and name_counts.get(name, 0) > 1 else name
+        if selector in seen_selectors:
+            selector = str(item["index"])
+        seen_selectors.add(selector)
+        item["selector"] = selector
+        item["recommended_16k"] = item["default_samplerate"] == SAMPLE_RATE
+        items.append(item)
+
+    items.sort(
+        key=lambda d: (
+            _HOSTAPI_RANK.get(d["hostapi"].lower(), 9),
+            0 if d["recommended_16k"] else 1,
+            0 if d["is_default"] else 1,
+            d["name"].lower(),
+            d["index"],
+        )
+    )
+    return items
+
+
 def silent_audio_hint(details: Dict[str, Any]) -> str:
     """Platform-specific remediation for an armed stream delivering silence."""
     if sys.platform == "darwin":
@@ -584,15 +689,35 @@ class _OpenWakeWordEngine(_Engine):
         self.reset()
 
 
-# sherpa-onnx open-vocabulary KWS model: a small streaming zipformer
-# transducer. English (GigaSpeech); one-time download, cached under
-# HERMES_HOME. Keywords are typed phrases tokenized at RUNTIME — no
-# training step, unlike openWakeWord/Porcupine custom models.
+# sherpa-onnx open-vocabulary KWS models: small streaming zipformer
+# transducers. English (GigaSpeech, BPE) and Chinese (WenetSpeech, ppinyin);
+# one-time download, cached under HERMES_HOME. Keywords are typed phrases
+# tokenized at RUNTIME — no training step, unlike openWakeWord/Porcupine.
 _SHERPA_KWS_MODEL_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
     "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
 )
 _SHERPA_KWS_MODEL_DIR = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+
+_SHERPA_KWS_ZH_MODEL_URL = (
+    "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/"
+    "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01.tar.bz2"
+)
+_SHERPA_KWS_ZH_MODEL_DIR = "sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01"
+
+
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
+def _resolve_sherpa_language(cfg: Dict[str, Any], phrases: list[str]) -> str:
+    sub = cfg.get("sherpa") if isinstance(cfg.get("sherpa"), dict) else {}
+    lang = str(sub.get("language") or "auto").strip().lower()
+    if lang in ("zh", "zh-cn", "zh-tw", "chinese", "cn"):
+        return "zh"
+    if lang in ("en", "en-us", "english"):
+        return "en"
+    return "zh" if any(_contains_cjk(p) for p in phrases) else "en"
 
 
 def _sherpa_model_root() -> Path:
@@ -601,33 +726,107 @@ def _sherpa_model_root() -> Path:
     return get_hermes_home() / "cache" / "wakewords"
 
 
-def _ensure_sherpa_model(root: Optional[Path] = None) -> Path:
-    """Download + unpack the sherpa KWS model once; return its directory."""
+_SHERPA_MODEL_DOWNLOAD_TIMEOUT_S = 60.0
+_SHERPA_MODEL_COMPLETE_SENTINEL = ".complete"
+
+
+def _sherpa_model_is_complete(target: Path) -> bool:
+    """Return True when *target* has either a completion sentinel or all required KWS files."""
+    if not target.is_dir():
+        return False
+    if (target / _SHERPA_MODEL_COMPLETE_SENTINEL).exists() and (target / "tokens.txt").exists():
+        return True
+    return (
+        (target / "tokens.txt").exists()
+        and any(target.glob("encoder-*.onnx"))
+        and any(target.glob("decoder-*.onnx"))
+        and any(target.glob("joiner-*.onnx"))
+    )
+
+
+def _ensure_sherpa_model(root: Optional[Path] = None, *, language: str = "en") -> Path:
+    """Download + atomically unpack the sherpa KWS model once; return its directory."""
     root = root or _sherpa_model_root()
-    target = root / _SHERPA_KWS_MODEL_DIR
-    if (target / "tokens.txt").exists():
+    is_zh = language == "zh"
+    model_dir_name = _SHERPA_KWS_ZH_MODEL_DIR if is_zh else _SHERPA_KWS_MODEL_DIR
+    model_url = _SHERPA_KWS_ZH_MODEL_URL if is_zh else _SHERPA_KWS_MODEL_URL
+    target = root / model_dir_name
+    if _sherpa_model_is_complete(target):
         return target
+    import shutil
     import tarfile
+    import tempfile
     import urllib.request
 
     root.mkdir(parents=True, exist_ok=True)
-    archive = root / f"{_SHERPA_KWS_MODEL_DIR}.tar.bz2"
-    logger.info("wake word: downloading sherpa KWS model (one-time, ~13 MB)")
-    urllib.request.urlretrieve(_SHERPA_KWS_MODEL_URL, archive)  # noqa: S310
-    with tarfile.open(archive, "r:bz2") as tf:
-        tf.extractall(root, filter="data")
-    archive.unlink(missing_ok=True)
-    if not (target / "tokens.txt").exists():
+    logger.info(
+        "wake word: downloading sherpa %s KWS model (one-time, ~13 MB)",
+        "Chinese WenetSpeech" if is_zh else "English GigaSpeech",
+    )
+    archive_tmp: Optional[Path] = None
+    unpack_tmp_dir: Optional[Path] = None
+    try:
+        fd, archive_name = tempfile.mkstemp(
+            dir=str(root), prefix=f".{model_dir_name}.", suffix=".tar.bz2.tmp"
+        )
+        os.close(fd)
+        archive_tmp = Path(archive_name)
+        req = urllib.request.Request(model_url, headers={"User-Agent": "hermes-agent/wake-word"})
+        with urllib.request.urlopen(req, timeout=_SHERPA_MODEL_DOWNLOAD_TIMEOUT_S) as resp:  # noqa: S310
+            with open(archive_tmp, "wb") as out_fh:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+
+        unpack_tmp_dir = Path(
+            tempfile.mkdtemp(dir=str(root), prefix=f".{model_dir_name}.unpack.")
+        )
+        with tarfile.open(archive_tmp, "r:bz2") as tf:
+            tf.extractall(unpack_tmp_dir, filter="data")
+
+        extracted_target = unpack_tmp_dir / model_dir_name
+        if not extracted_target.is_dir():
+            extracted_target = unpack_tmp_dir
+        if not _sherpa_model_is_complete(extracted_target):
+            raise RuntimeError(f"sherpa KWS model unpack incomplete: {extracted_target}")
+
+        (extracted_target / _SHERPA_MODEL_COMPLETE_SENTINEL).write_text("ok\n", encoding="utf-8")
+
+        if target.exists():
+            shutil.rmtree(target, ignore_errors=True)
+        os.replace(str(extracted_target), str(target))
+        if extracted_target == unpack_tmp_dir:
+            unpack_tmp_dir = None
+    finally:
+        if archive_tmp is not None:
+            archive_tmp.unlink(missing_ok=True)
+        if unpack_tmp_dir is not None and unpack_tmp_dir.exists():
+            shutil.rmtree(unpack_tmp_dir, ignore_errors=True)
+
+    if not _sherpa_model_is_complete(target):
         raise RuntimeError(f"sherpa KWS model unpack failed: {target}")
     return target
+
+
+def _sanitize_sherpa_display(phrase: str) -> str:
+    """Format a wake phrase into a safe sherpa ``@display`` token (no whitespace or ``@``)."""
+    import re
+
+    base = phrase if _contains_cjk(phrase) else phrase.upper()
+    cleaned = re.sub(r"[\s\u3000@]+", "_", base.strip()).strip("_")
+    return cleaned or "WAKE"
 
 
 class _SherpaKwsEngine(_Engine):
     """sherpa-onnx open-vocabulary keyword spotting — any typed phrase, zero training.
 
-    The configured ``wake_word.phrase`` is BPE-tokenized at runtime against the
-    model's vocabulary, so "hey hermes", "hey coder", or any other phrase works
-    immediately. Here ``phrase`` is DETECTION config, not a cosmetic label.
+    Supports both English (GigaSpeech BPE) and Chinese (WenetSpeech ppinyin)
+    phrases automatically based on ``wake_word.sherpa.language`` (``auto`` |
+    ``en`` | ``zh``). When ``language: auto`` and profile routing combines EN
+    and ZH wake phrases across profiles, parallel EN and ZH spotters run side
+    by side so neither language is silently dropped.
     """
 
     # sherpa's streaming zipformer consumes arbitrary chunk sizes; 1280
@@ -641,48 +840,26 @@ class _SherpaKwsEngine(_Engine):
 
         import sherpa_onnx
         from sherpa_onnx import text2token
+        import tempfile
 
         sub = cfg.get("sherpa") if isinstance(cfg.get("sherpa"), dict) else {}
-        model_dir = str(sub.get("model_dir") or "").strip()
-        d = Path(model_dir) if model_dir else _ensure_sherpa_model()
-        if not (d / "tokens.txt").exists():
-            raise RuntimeError(f"sherpa KWS model not found at {d}")
 
         # Phrase set: this profile's own phrase, plus — when profile routing is
         # on — every other wake-enabled profile's phrase, so ONE listener can
-        # wake any profile ("hey hermes" / "hey coder" / ...). display-name →
-        # profile is kept for routing the match back.
+        # wake any profile ("hey hermes" / "hey coder" / "你好星猫" / ...).
         phrase = str(_get(cfg, "phrase") or "hey hermes").strip()
         own_profile = _active_profile_name()
         phrase_map: Dict[str, str] = {phrase: own_profile}
         if bool(cfg.get("profile_routing", True)):
             for prof, p in enrolled_profile_phrases().items():
-                phrase_map.setdefault(p.strip(), prof)
+                cleaned_p = str(p or "").strip()
+                if cleaned_p:
+                    phrase_map.setdefault(cleaned_p, prof)
 
         phrases = list(phrase_map)
-        # Runtime tokenization of the arbitrary phrases — the open-vocab core.
-        tokens = text2token(
-            [p.upper() for p in phrases],
-            tokens=str(d / "tokens.txt"),
-            tokens_type="bpe",
-            bpe_model=str(d / "bpe.model"),
-        )
-        import tempfile
-
-        # sherpa keyword entries reject spaces in the @display-name; underscore
-        # them and map display → profile for match routing.
-        self._display_to_profile: Dict[str, str] = {}
-        kw = tempfile.NamedTemporaryFile(
-            mode="w", suffix=".txt", prefix="hermes-kws-", delete=False, encoding="utf-8"
-        )
-        for p, toks in zip(phrases, tokens):
-            display = p.upper().replace(" ", "_")
-            self._display_to_profile[display] = phrase_map[p]
-            kw.write(" ".join(toks) + f" @{display}\n")
-        kw.close()
-        self._keywords_file = kw.name
-        #: (phrase display name, profile) of the most recent fire, for routing.
-        self.last_match: Optional[tuple[str, str]] = None
+        explicit_lang = str(sub.get("language") or "auto").strip().lower()
+        model_dir = str(sub.get("model_dir") or "").strip()
+        explicit_tokens_type = str(sub.get("tokens_type") or "").strip().lower()
 
         # Map the shared 0..1 sensitivity onto sherpa's keywords_threshold.
         # 0.5 lands exactly on sherpa's recommended default (0.25); live TTS
@@ -690,56 +867,191 @@ class _SherpaKwsEngine(_Engine):
         # ~12% of true positives while 0.25 held zero false fires.
         threshold = 0.05 + 0.4 * _sensitivity(cfg)
 
-        def _model_file(pattern: str) -> str:
-            hits = sorted(d.glob(pattern))
-            if not hits:
-                raise RuntimeError(f"sherpa KWS model file missing: {d}/{pattern}")
-            return str(hits[0])
+        self._display_to_profile: Dict[str, str] = {}
+        self._display_to_phrase: Dict[str, str] = {}
+        self._spotters: list[tuple[Any, Any, str]] = []
+        #: (phrase display name, profile) of the most recent fire, for routing.
+        self.last_match: Optional[tuple[str, str]] = None
 
-        self._spotter = sherpa_onnx.KeywordSpotter(
-            tokens=str(d / "tokens.txt"),
-            encoder=_model_file("encoder-*[!8].onnx"),
-            decoder=_model_file("decoder-*[!8].onnx"),
-            joiner=_model_file("joiner-*[!8].onnx"),
-            keywords_file=self._keywords_file,
-            keywords_threshold=threshold,
-            num_threads=1,
-        )
-        self._stream = self._spotter.create_stream()
+        def _build_spotter(
+            target_phrases: list[str],
+            language: str,
+            override_dir: str,
+            override_tokens_type: str,
+        ) -> tuple[Any, Any, str]:
+            d = Path(override_dir) if override_dir else _ensure_sherpa_model(language=language)
+            if not (d / "tokens.txt").exists():
+                raise RuntimeError(f"sherpa KWS model not found at {d}")
+
+            if override_tokens_type:
+                tokens_type = override_tokens_type
+            elif language == "zh" or not (d / "bpe.model").exists():
+                tokens_type = "ppinyin"
+            else:
+                tokens_type = "bpe"
+
+            active_phrases = list(target_phrases)
+            if tokens_type == "ppinyin":
+                lazy_deps.ensure("wake.sherpa.zh", prompt=False)
+                compat = [p for p in active_phrases if _contains_cjk(p)]
+                dropped = [p for p in active_phrases if not _contains_cjk(p)]
+                if dropped:
+                    logger.warning(
+                        "wake word: skipping non-CJK phrase(s) %r incompatible with sherpa ppinyin model",
+                        dropped,
+                    )
+                if not compat:
+                    raise RuntimeError(
+                        "sherpa KWS ppinyin (Chinese) model requires at least one CJK wake phrase; "
+                        f"got incompatible phrase(s): {active_phrases!r}"
+                    )
+                active_phrases = compat
+                tokens = text2token(
+                    active_phrases,
+                    tokens=str(d / "tokens.txt"),
+                    tokens_type="ppinyin",
+                )
+            else:
+                tokens = text2token(
+                    [p.upper() for p in active_phrases],
+                    tokens=str(d / "tokens.txt"),
+                    tokens_type=tokens_type,
+                    bpe_model=str(d / "bpe.model"),
+                )
+
+            kw = tempfile.NamedTemporaryFile(
+                mode="w", suffix=".txt", prefix="hermes-kws-", delete=False, encoding="utf-8"
+            )
+            kw_path = kw.name
+            written = 0
+            try:
+                for p, toks in zip(active_phrases, tokens):
+                    if not toks:
+                        continue
+                    display = _sanitize_sherpa_display(p)
+                    self._display_to_profile[display] = phrase_map[p]
+                    self._display_to_phrase[display] = p
+                    kw.write(" ".join(toks) + f" @{display}\n")
+                    written += 1
+                kw.close()
+                if written == 0:
+                    raise RuntimeError(
+                        f"sherpa KWS produced 0 valid tokenized keywords for phrases {active_phrases!r} "
+                        f"(language={language}, tokens_type={tokens_type})"
+                    )
+
+                def _model_file(pattern: str) -> str:
+                    hits = sorted(d.glob(pattern))
+                    if not hits:
+                        raise RuntimeError(f"sherpa KWS model file missing: {d}/{pattern}")
+                    return str(hits[0])
+
+                spotter = sherpa_onnx.KeywordSpotter(
+                    tokens=str(d / "tokens.txt"),
+                    encoder=_model_file("encoder-*[!8].onnx"),
+                    decoder=_model_file("decoder-*[!8].onnx"),
+                    joiner=_model_file("joiner-*[!8].onnx"),
+                    keywords_file=kw_path,
+                    keywords_threshold=threshold,
+                    num_threads=1,
+                )
+                stream = spotter.create_stream()
+                return spotter, stream, kw_path
+            except Exception:
+                try:
+                    kw.close()
+                except Exception:
+                    pass
+                try:
+                    os.unlink(kw_path)
+                except OSError:
+                    pass
+                raise
+
+        cjk_phrases = [p for p in phrases if _contains_cjk(p)]
+        non_cjk_phrases = [p for p in phrases if not _contains_cjk(p)]
+        is_auto_lang = explicit_lang in ("", "auto")
+
+        try:
+            if is_auto_lang and not model_dir and not explicit_tokens_type and cjk_phrases and non_cjk_phrases:
+                # Multilingual profile routing: run active profile's language as primary
+                # and the secondary language in parallel so neither EN nor ZH phrases drop.
+                primary_lang = "zh" if _contains_cjk(phrase) else "en"
+                ordered_groups = (
+                    [("zh", cjk_phrases), ("en", non_cjk_phrases)]
+                    if primary_lang == "zh"
+                    else [("en", non_cjk_phrases), ("zh", cjk_phrases)]
+                )
+                for idx_group, (grp_lang, grp_phrases) in enumerate(ordered_groups):
+                    try:
+                        self._spotters.append(_build_spotter(grp_phrases, grp_lang, "", ""))
+                    except Exception as exc:
+                        if idx_group == 0:
+                            raise
+                        logger.warning(
+                            "wake word: secondary %s sherpa spotter unavailable (%s); "
+                            "continuing with primary %s spotter only",
+                            grp_lang, exc, primary_lang,
+                        )
+            else:
+                if is_auto_lang:
+                    # Scope auto-language to the active profile's own phrase first so a
+                    # secondary profile's phrase never hijacks and drops the active profile.
+                    language = "zh" if _contains_cjk(phrase) else "en"
+                else:
+                    language = _resolve_sherpa_language(cfg, phrases)
+                self._spotters.append(
+                    _build_spotter(phrases, language, model_dir, explicit_tokens_type)
+                )
+        except Exception:
+            self.close()
+            raise
+
+        # Primary attributes retained for backwards compatibility with callers/tests.
+        self._spotter, self._stream, self._keywords_file = self._spotters[0]
 
     def process(self, frame) -> bool:
         import numpy as np
 
         samples = np.asarray(frame, dtype=np.float32) / 32768.0
-        self._stream.accept_waveform(SAMPLE_RATE, samples)
         fired = False
-        while self._spotter.is_ready(self._stream):
-            self._spotter.decode_stream(self._stream)
-            result = self._spotter.get_result(self._stream)
-            if result:
-                fired = True
-                display = str(result)
-                self.last_match = (
-                    display.replace("_", " ").lower(),
-                    self._display_to_profile.get(display, ""),
-                )
-                # Reset decoder state so one utterance can't fire repeatedly.
-                self._spotter.reset_stream(self._stream)
+        for spotter, stream, _kw in self._spotters:
+            stream.accept_waveform(SAMPLE_RATE, samples)
+            while spotter.is_ready(stream):
+                spotter.decode_stream(stream)
+                result = spotter.get_result(stream)
+                if result:
+                    fired = True
+                    display = str(result)
+                    self.last_match = (
+                        self._display_to_phrase.get(display, display.replace("_", " ").lower()),
+                        self._display_to_profile.get(display, ""),
+                    )
+                    # Reset decoder state so one utterance can't fire repeatedly.
+                    spotter.reset_stream(stream)
         return fired
 
     def reset(self) -> None:
-        # Fresh stream drops all buffered audio/decoder state (pause → resume
+        # Fresh streams drop all buffered audio/decoder state (pause → resume
         # must not re-fire on stale audio).
-        try:
-            self._stream = self._spotter.create_stream()
-        except Exception:
-            pass
+        updated: list[tuple[Any, Any, str]] = []
+        for spotter, stream, kw in self._spotters:
+            try:
+                stream = spotter.create_stream()
+            except Exception:
+                pass
+            updated.append((spotter, stream, kw))
+        self._spotters = updated
+        if self._spotters:
+            self._spotter, self._stream, self._keywords_file = self._spotters[0]
 
     def close(self) -> None:
-        try:
-            os.unlink(self._keywords_file)
-        except OSError:
-            pass
+        for _spotter, _stream, kw_path in self._spotters:
+            try:
+                os.unlink(kw_path)
+            except OSError:
+                pass
+        self._spotters = []
 
 
 class _PorcupineEngine(_Engine):
@@ -772,6 +1084,9 @@ class _PorcupineEngine(_Engine):
             kwargs["keyword_paths"] = [keyword]
         else:
             kwargs["keywords"] = [keyword]
+        model_path = str(sub.get("model_path") or "").strip()
+        if model_path:
+            kwargs["model_path"] = model_path
 
         self._porcupine = pvporcupine.create(**kwargs)
         self.frame_length = self._porcupine.frame_length
@@ -1146,6 +1461,8 @@ class WakeWordDetector:
         except Exception:
             pass
 
+        self.audio_silent = False
+        self._silent_frames = 0
         logger.info("wake word: listening (frame=%d, rate=%d, external=%s)",
                     frame_length, SAMPLE_RATE, self.external_audio)
         ready.set()
@@ -1304,12 +1621,13 @@ def start_listening(
     owner: object,
     config: Optional[Dict[str, Any]] = None,
     external_audio: bool = False,
+    restart: bool = False,
 ) -> WakeWordDetector:
     """Claim, build, and start the detector. Idempotent for the same owner.
 
-    Raises if engine construction fails (missing deps / access key / model);
-    callers should probe :func:`check_wake_word_requirements` first. A different
-    owner, including another process, receives :class:`WakeWordInUse`.
+    Pass ``restart=True`` when the owner updates wake-word settings (mic,
+    provider, custom phrase, sensitivity) so the existing detector is torn down
+    and rebuilt with the fresh config cleanly under the same machine lock.
     """
     if owner is None:
         raise ValueError("wake-word owner must not be None")
@@ -1319,9 +1637,19 @@ def start_listening(
         if _detector is not None:
             if _detector_owner is not owner:
                 raise WakeWordInUse("Wake-word microphone is already owned.")
-            _detector.on_wake = on_wake
-            _detector.resume()
-            return _detector
+            if not restart:
+                _detector.on_wake = on_wake
+                _detector.resume()
+                return _detector
+            old_det = _detector
+            old_lock = _detector_file_lock
+            _detector = None
+            _detector_owner = None
+            _detector_file_lock = None
+            try:
+                old_det.stop()
+            finally:
+                _release_machine_lock(old_lock)
         lock_handle = _acquire_machine_lock()
         try:
             cfg = config if config is not None else load_wake_word_config()

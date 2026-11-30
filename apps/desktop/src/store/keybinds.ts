@@ -1,9 +1,17 @@
 import { atom, computed } from 'nanostores'
 
-import { $registryVersion } from '@/contrib/registry'
-import { allKeybindActions, defaultBindings, keybindAction, type KeybindBindings } from '@/lib/keybinds/actions'
+import { getAreaVersionAtom } from '@/contrib/registry'
+import {
+  allKeybindActions,
+  defaultBindings,
+  keybindAction,
+  type KeybindBindings,
+  KEYBINDS_AREA
+} from '@/lib/keybinds/actions'
 import { canonicalizeCombo } from '@/lib/keybinds/combo'
 import { arraysEqual, persistString, storedString } from '@/lib/storage'
+
+const $keybindsAreaVersion = getAreaVersionAtom(KEYBINDS_AREA)
 
 const STORAGE_KEY = 'hermes.desktop.keybinds'
 
@@ -80,8 +88,8 @@ export function bindingsFor(id: string, bindings: KeybindBindings = $bindings.ge
 // Reverse lookup combo → actionId for dispatch. First action wins on conflict;
 // the panel/edit overlay surface conflicts so users can resolve them. Keys go
 // through `canonicalizeCombo` so a `ctrl+…` binding resolves everywhere.
-// Recomputes on registry mutations so contributed actions dispatch live.
-export const $comboIndex = computed([$bindings, $registryVersion], bindings => {
+// Recomputes only on `keybinds` area mutations so pane/title churn never rebuilds it.
+export const $comboIndex = computed([$bindings, $keybindsAreaVersion], bindings => {
   const index = new Map<string, string>()
 
   for (const action of allKeybindActions()) {
@@ -122,10 +130,11 @@ export function resetAllBindings(): void {
 // Other actions that already use `combo` (excluding `actionId` itself).
 export function conflictsFor(actionId: string, combo: string): string[] {
   const bindings = $bindings.get()
+  const target = canonicalizeCombo(combo)
 
   return allKeybindActions()
     .map(action => action.id)
-    .filter(id => id !== actionId && bindingsFor(id, bindings).includes(combo))
+    .filter(id => id !== actionId && bindingsFor(id, bindings).some(c => canonicalizeCombo(c) === target))
 }
 
 // ── Capture ─────────────────────────────────────────────────────────────────

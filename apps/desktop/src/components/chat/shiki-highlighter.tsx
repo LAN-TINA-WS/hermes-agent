@@ -144,17 +144,24 @@ export const SyntaxHighlighter: FC<HermesSyntaxHighlighterProps> = ({
 
   const plain = defer || exceedsHighlightBudget(trimmed)
 
+  const displayLang = (language || 'text').trim()
+
   return (
     <CodeCard data-streaming={defer ? 'true' : undefined}>
-      <CopyButton
-        appearance="inline"
-        className="absolute right-1.5 top-1.5 z-10 h-5 gap-0 rounded-md px-1 opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100"
-        iconClassName="size-2.5"
-        label={t.assistant.tool.copyCode}
-        showLabel={false}
-        text={trimmed}
-      />
-      <CodeCardBody className="[&_pre]:px-3 [&_pre]:py-2.5">
+      <div className="flex h-8 items-center justify-between border-b border-(--ui-stroke-tertiary)/60 bg-(--ui-bg-tertiary)/35 px-3">
+        <span className="font-mono text-[0.6875rem] font-medium lowercase tracking-wide text-(--ui-text-tertiary)">
+          {displayLang}
+        </span>
+        <CopyButton
+          appearance="inline"
+          className="h-6 gap-1 rounded-md px-2 text-[0.6875rem] text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground"
+          iconClassName="size-3"
+          label={t.assistant.tool.copyCode}
+          showLabel
+          text={trimmed}
+        />
+      </div>
+      <CodeCardBody className="[&_pre]:px-3.5 [&_pre]:py-3">
         <ExpandableBlock>
           <Pre className="aui-shiki m-0 overflow-hidden bg-transparent p-0">
             {plain ? (

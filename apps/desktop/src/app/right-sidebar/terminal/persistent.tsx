@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
 import { type CSSProperties, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
+import { subscribeLayoutTransitionEnd } from '@/components/pane-shell/geometry'
 import { $layoutTree } from '@/components/pane-shell/tree/store'
 import { markRightPanePerf } from '@/debug/right-pane-events'
 import { createRendererLoopPauseController } from '@/lib/renderer-loop-pause'
@@ -107,7 +108,13 @@ export function PersistentTerminal({ onAddSelectionToChat }: PersistentTerminalP
       }
 
       markRightPanePerf('terminal-measure', reason)
-      const r = slot.getBoundingClientRect()
+
+      const slotHidden =
+        !slot.isConnected ||
+        Boolean(slot.closest('[data-pane-hidden], [aria-hidden="true"]')) ||
+        window.getComputedStyle(slot).visibility === 'hidden'
+
+      const r = slotHidden ? { bottom: 0, left: 0, right: 0, top: 0 } : slot.getBoundingClientRect()
       // floor top/left + ceil right/bottom: overlay always covers the slot's
       // full pixel footprint, so half-pixel rects can't leak page bg through.
       const top = Math.floor(r.top)
@@ -180,13 +187,37 @@ export function PersistentTerminal({ onAddSelectionToChat }: PersistentTerminalP
     const scrollTargets: Array<HTMLElement | Window> = [window]
     window.addEventListener('scroll', handleScroll)
 
-    for (let node: HTMLElement | null = slot; node; node = node.parentElement) {
-      positionObserver?.observe(node, {
-        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'data-state'],
+    // Observe ONLY the slot and its direct pane/group container (never walking
+    // up to document.body / <html>, and without childList: true). Observing
+    // document.body woke this tracker on every Radix tooltip/popover portal
+    // mount across the entire app.
+    const mutationTargets = new Set<HTMLElement>([slot])
+    const paneContainer = slot.closest<HTMLElement>('[data-pane-id], [data-tree-group]')
+
+    if (paneContainer && paneContainer !== document.body && paneContainer !== document.documentElement) {
+      mutationTargets.add(paneContainer)
+    } else if (
+      slot.parentElement &&
+      slot.parentElement !== document.body &&
+      slot.parentElement !== document.documentElement
+    ) {
+      mutationTargets.add(slot.parentElement)
+    }
+
+    for (const target of mutationTargets) {
+      positionObserver?.observe(target, {
+        attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'data-state', 'data-pane-hidden'],
         attributes: true,
-        childList: true,
+        childList: false,
         subtree: false
       })
+    }
+
+    for (
+      let node: HTMLElement | null = slot;
+      node && node !== document.body && node !== document.documentElement;
+      node = node.parentElement
+    ) {
       // Scroll does not bubble. Listen only on the slot's own ancestor chain,
       // so a transcript/file-tree/xterm viewport scroll elsewhere cannot wake
       // terminal positioning.
@@ -194,12 +225,12 @@ export function PersistentTerminal({ onAddSelectionToChat }: PersistentTerminalP
       scrollTargets.push(node)
     }
 
-    // Nested layout-tree and pane-state commits can move the slot without
-    // changing its own size. Subscribe to the actual layout authorities instead
-    // of observing every descendant mutation under every ancestor (chat stream
-    // and file-tree updates are unrelated and used to wake this tracker).
+    // Nested layout-tree, pane-state, and sash-drag settle events can move the
+    // slot without changing its own size. Subscribe to the actual layout
+    // authorities instead of observing document.body / ancestor subtrees.
     const unsubscribeLayout = $layoutTree.listen(() => scheduleMeasure('layout-tree'))
     const unsubscribePanes = $paneStates.listen(() => scheduleMeasure('pane-state'))
+    const unsubscribeLayoutEnd = subscribeLayoutTransitionEnd(() => scheduleMeasure('layout-settle'))
 
     const handleResize = () => scheduleMeasure('window-resize')
 
@@ -212,6 +243,7 @@ export function PersistentTerminal({ onAddSelectionToChat }: PersistentTerminalP
       positionObserver?.disconnect()
       unsubscribeLayout()
       unsubscribePanes()
+      unsubscribeLayoutEnd()
       window.removeEventListener('resize', handleResize)
       scrollTargets.forEach(target => target.removeEventListener('scroll', handleScroll))
       pauseController?.dispose()

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { HermesReadDirResult } from '@/global'
 import { $connection } from '@/store/session'
+import { notifyWorkspaceChanged } from '@/store/workspace-events'
 
 import { clearProjectDirCache, readProjectDir } from './ipc'
 import { resetProjectTreeState, useProjectTree } from './use-project-tree'
@@ -268,5 +269,93 @@ describe('useProjectTree', () => {
 
     await waitFor(() => expect(result.current.rootError).toBe('no-bridge'))
     expect(result.current.data).toEqual([])
+  })
+
+  it('backs off 3s -> 10s -> 30s on persistent root errors without resetting attempt mid-retry', async () => {
+    vi.useFakeTimers()
+
+    try {
+      readDir.mockResolvedValue({ entries: [], error: 'ENOENT' })
+
+      const { result } = renderHook(() => useProjectTree('/broken'))
+
+      await act(async () => {
+        await Promise.resolve()
+        await Promise.resolve()
+      })
+
+      expect(result.current.rootError).toBe('ENOENT')
+      expect(readDir).toHaveBeenCalledTimes(1)
+
+      // 1st retry fires at 3s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2_999)
+      })
+      expect(readDir).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(readDir).toHaveBeenCalledTimes(2)
+
+      // 2nd retry backs off to 10s (NOT 3s again!).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(9_999)
+      })
+      expect(readDir).toHaveBeenCalledTimes(2)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(readDir).toHaveBeenCalledTimes(3)
+
+      // 3rd retry backs off to 30s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(29_999)
+      })
+      expect(readDir).toHaveBeenCalledTimes(3)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1)
+      })
+      expect(readDir).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('updates isDirectory on file<->dir flip and clears node.error on revalidation recovery', async () => {
+    readDir
+      .mockResolvedValueOnce(
+        ok([
+          { name: 'entry', path: '/p/entry', isDirectory: false },
+          { name: 'sub', path: '/p/sub', isDirectory: true }
+        ])
+      )
+      .mockResolvedValueOnce({ entries: [], error: 'EACCES' })
+      .mockResolvedValueOnce(
+        ok([
+          { name: 'entry', path: '/p/entry', isDirectory: true },
+          { name: 'sub', path: '/p/sub', isDirectory: true }
+        ])
+      )
+      .mockResolvedValueOnce(ok([{ name: 'ok.ts', path: '/p/sub/ok.ts', isDirectory: false }]))
+
+    const { result } = renderHook(() => useProjectTree('/p'))
+
+    await waitFor(() => expect(result.current.data).toHaveLength(2))
+
+    await act(async () => {
+      await result.current.loadChildren('/p/sub')
+    })
+    expect(result.current.data.find(n => n.id === '/p/sub')?.error).toBe('EACCES')
+
+    act(() => {
+      notifyWorkspaceChanged()
+    })
+
+    await waitFor(() => expect(result.current.data.find(n => n.id === '/p/entry')?.isDirectory).toBe(true))
+    await waitFor(() => expect(result.current.data.find(n => n.id === '/p/sub')?.error).toBeUndefined())
+    expect(result.current.data.find(n => n.id === '/p/sub')?.children?.map(n => n.name)).toEqual(['ok.ts'])
   })
 })

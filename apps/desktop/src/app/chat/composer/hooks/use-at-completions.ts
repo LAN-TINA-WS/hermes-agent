@@ -3,6 +3,7 @@ import { useCallback } from 'react'
 
 import { refChipLabel } from '@/components/assistant-ui/directive-text'
 import type { HermesGateway } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { cachedPathCompletion, hasCachedPathCompletion } from '@/lib/slash-completion-cache'
 import { normalize } from '@/lib/text'
 
@@ -10,9 +11,10 @@ import type { CompletionEntry, CompletionPayload } from './use-live-completion-a
 import { useLiveCompletionAdapter } from './use-live-completion-adapter'
 
 const KIND_RE = /^@(file|folder|url|image|tool|git):(.*)$/
-const REF_STARTERS = new Set(['file', 'folder', 'url', 'image', 'tool', 'git'])
+type RefStarterKind = 'file' | 'folder' | 'git' | 'image' | 'tool' | 'url'
+const REF_STARTERS = new Set<string>(['file', 'folder', 'url', 'image', 'tool', 'git'])
 
-const STARTER_META: Record<string, string> = {
+const STARTER_META: Record<RefStarterKind, string> = {
   file: 'Attach a file reference',
   folder: 'Attach a folder reference',
   url: 'Attach a URL reference',
@@ -21,15 +23,15 @@ const STARTER_META: Record<string, string> = {
   git: 'Attach git context'
 }
 
-function starterEntries(query: string): CompletionEntry[] {
+function starterEntries(query: string, metaByKind?: Partial<Record<RefStarterKind, string>>): CompletionEntry[] {
   const q = normalize(query)
-  const kinds = Array.from(REF_STARTERS)
+  const kinds = Array.from(REF_STARTERS) as RefStarterKind[]
   const filtered = q ? kinds.filter(kind => kind.startsWith(q)) : kinds
 
   return filtered.map(kind => ({
     text: `@${kind}:`,
     display: `@${kind}:`,
-    meta: STARTER_META[kind] || ''
+    meta: metaByKind?.[kind] ?? STARTER_META[kind] ?? ''
   }))
 }
 
@@ -89,6 +91,8 @@ export function useAtCompletions(options: {
   cwd: string | null
 }): { adapter: Unstable_TriggerAdapter; loading: boolean } {
   const { gateway, sessionId, cwd } = options
+  const { t } = useI18n()
+  const atCompletionsCopy = t.composerExtras?.atCompletions
   const enabled = Boolean(gateway)
 
   // Cache key: the completion depends on the query AND the directory it's
@@ -98,7 +102,7 @@ export function useAtCompletions(options: {
 
   const fetcher = useCallback(
     async (query: string): Promise<CompletionPayload> => {
-      const starters = starterEntries(query)
+      const starters = starterEntries(query, atCompletionsCopy)
 
       if (!gateway) {
         return { items: starters, query }
@@ -132,7 +136,7 @@ export function useAtCompletions(options: {
         return { items: starters, query }
       }
     },
-    [cacheKey, gateway, sessionId, cwd]
+    [atCompletionsCopy, cacheKey, gateway, sessionId, cwd]
   )
 
   const toItem = useCallback((entry: CompletionEntry, index: number): Unstable_TriggerItem => {

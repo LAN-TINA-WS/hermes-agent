@@ -17,6 +17,7 @@ vi.mock('@/hermes', () => ({
   getMessagingPlatforms: () => getMessagingPlatforms(),
   getPairing: () => getPairing(),
   revokePairing: (platformId: string, userId: string) => revokePairing(platformId, userId),
+  setApiRequestProfile: vi.fn(),
   updateMessagingPlatform: (id: string, body: unknown) => updateMessagingPlatform(id, body)
 }))
 
@@ -32,6 +33,8 @@ vi.mock('@/store/notifications', () => ({
 vi.mock('@/store/system-actions', () => ({
   runGatewayRestart: vi.fn()
 }))
+
+const { MessagingView } = await import('./index')
 
 function platform(patch: Partial<MessagingPlatformInfo> = {}): MessagingPlatformInfo {
   return {
@@ -59,7 +62,6 @@ afterEach(() => {
 })
 
 async function renderMessaging() {
-  const { MessagingView } = await import('./index')
   let result: ReturnType<typeof render>
   await act(async () => {
     result = render(

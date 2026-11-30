@@ -1,3 +1,4 @@
+import { localizeToolset } from '@/i18n/catalogs'
 import { asText, normalize } from '@/lib/text'
 import type { ConfigFieldSchema, HermesConfigRecord, ToolsetInfo } from '@/types/hermes'
 
@@ -11,8 +12,11 @@ export { asText, includesQuery, prettyName } from '@/lib/text'
 export const stripToolsetLabel = (label: string): string =>
   label.replace(/^[\p{Emoji}\p{Extended_Pictographic}\s]+/u, '').trim() || label
 
-export const toolsetDisplayLabel = (toolset: Pick<ToolsetInfo, 'label' | 'name'>): string =>
-  stripToolsetLabel(asText(toolset.label || toolset.name))
+export const toolsetDisplayLabel = (toolset: Pick<ToolsetInfo, 'label' | 'name'>): string => {
+  const fallback = stripToolsetLabel(asText(toolset.label || toolset.name))
+
+  return localizeToolset(toolset.name, { label: fallback, description: '' }).label
+}
 
 export const toolNames = (t: ToolsetInfo) => (Array.isArray(t.tools) ? t.tools.map(asText).filter(Boolean) : [])
 

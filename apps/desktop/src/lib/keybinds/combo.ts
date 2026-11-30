@@ -105,6 +105,19 @@ export function comboFromEvent(event: KeyboardEvent): string | null {
     return null
   }
 
+  // Windows international keyboards report AltGr as Ctrl+Alt (with AltGraph
+  // modifier state). Ignore AltGr chords — and Ctrl+Alt printable characters
+  // inside editable inputs — so typing @, {, [, ] never triggers mod+alt+*.
+  if (!IS_MAC) {
+    if (event.getModifierState?.('AltGraph')) {
+      return null
+    }
+
+    if (event.ctrlKey && event.altKey && !event.metaKey && event.key.length === 1 && isEditableTarget(event.target)) {
+      return null
+    }
+  }
+
   const base = baseKeyFromEventKey(event.key, event.shiftKey) ?? baseKeyFromCode(event.code)
 
   if (!base) {

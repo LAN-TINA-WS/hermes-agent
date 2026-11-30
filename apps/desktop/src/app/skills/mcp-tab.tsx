@@ -1,23 +1,12 @@
-import {
-  SiFigma,
-  SiGithub,
-  SiGitlab,
-  SiLinear,
-  SiNotion,
-  SiPostgresql,
-  SiSentry,
-  SiStripe,
-  SiSupabase,
-  SiVercel
-} from '@icons-pack/react-simple-icons'
 import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
-import { type ComponentType, type SVGProps, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
 import { type CodeEditorApi } from '@/components/chat/code-editor'
 import { JsonDocumentEditor } from '@/components/chat/json-document-editor'
 import { LogTail } from '@/components/chat/log-tail'
 import { PageLoader } from '@/components/page-loader'
+import { usePaneVisible } from '@/components/pane-shell'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ErrorBanner } from '@/components/ui/error-state'
@@ -39,6 +28,8 @@ import {
   testMcpServer
 } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { localizeMcpEntry, localizeMcpEnvPrompt } from '@/i18n/catalogs'
+import { translateNow } from '@/i18n/runtime'
 import { completeMcpDesktopOAuth } from '@/lib/mcp-dashboard-oauth'
 import { countEnabledTools, isToolEnabled, toggleToolInServer } from '@/lib/mcp-tool-filter'
 import { cn } from '@/lib/utils'
@@ -85,13 +76,13 @@ function parseServersDoc(raw: string): McpServers {
   const parsed = JSON.parse(raw) as unknown
 
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Expected a JSON object')
+    throw new Error(translateNow('skills.detailExtras.mcpInvalidObject'))
   }
 
   const doc = parsed as Record<string, unknown>
 
   if (isServerShape(doc)) {
-    throw new Error('Wrap the server in {"mcpServers": {"name": …}} so it has a name')
+    throw new Error(translateNow('skills.detailExtras.mcpWrapServer'))
   }
 
   const wrapper = doc.mcpServers ?? doc.mcp_servers
@@ -159,9 +150,9 @@ function statusOf(server: Record<string, unknown>, probe: Probe | undefined): Se
 }
 
 const STATUS_DOT: Record<ServerStatus, string> = {
-  ok: 'bg-emerald-500',
-  error: 'bg-red-500',
-  'needs-auth': 'bg-amber-500',
+  ok: 'bg-(--ui-green)',
+  error: 'bg-(--ui-red)',
+  'needs-auth': 'bg-(--ui-yellow)',
   probing: 'animate-pulse bg-foreground/40',
   off: 'bg-foreground/20',
   unknown: 'bg-foreground/20'
@@ -342,7 +333,7 @@ function scanServerBlocks(text: string): ServerBlock[] {
 }
 
 export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.mcp
   const activeSessionId = useStore($activeSessionId)
 
@@ -381,7 +372,11 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
   // regenerated programmatically (list-side mutations); `dirty` guards user
   // edits from being clobbered by those regenerations.
   const [draft, setDraft] = useState('')
+  const draftRef = useRef(draft)
+  draftRef.current = draft
   const [dirty, setDirty] = useState(false)
+  const dirtyRef = useRef(dirty)
+  dirtyRef.current = dirty
   const [docVersion, setDocVersion] = useState(0)
   const [logSource, setLogSource] = useState<'stdio' | 'agent'>('stdio')
 
@@ -409,6 +404,8 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
   }
 
   const servers = useMemo(() => getServers(config ?? null), [config])
+  const serversRef = useRef(servers)
+  serversRef.current = servers
 
   // Config/document order, not alphabetical — the list mirrors mcp.json.
   const names = useMemo(() => Object.keys(servers), [servers])
@@ -438,7 +435,7 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
         (entry.command && entry.command === server.command)
     )
 
-    return match?.description ?? null
+    return match ? localizeMcpEntry(match.name, { description: match.description }, locale).description : null
   }
 
   const resetDraft = (entries: McpServers) => {
@@ -451,7 +448,7 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
   // other edits. Unparseable drafts are left alone — save resolves the race.
   const patchDraft = (mutate: (doc: McpServers) => McpServers) => {
     try {
-      setDraft(wrapDoc(mutate(parseServersDoc(draft))))
+      setDraft(wrapDoc(mutate(parseServersDoc(draftRef.current))))
       setDocVersion(version => version + 1)
     } catch {
       // Draft is mid-edit / invalid JSON; the user's text wins until save.
@@ -597,21 +594,41 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
       }
 
       setProbes(current => ({ ...current, [serverName]: result }))
+      // Read latest servers/dirty state via refs so a slow browser OAuth flow
+      // never overwrites newer edits with a stale render closure.
+      const latestServers = serversRef.current
       // Cache under the POST-auth fingerprint (auth: oauth) on success — that's
       // the config the mount effect will read back, so it hits this entry.
-      const probedConfig = result.ok ? { ...servers[serverName], auth: 'oauth' } : servers[serverName]
+      const probedConfig = result.ok ? { ...latestServers[serverName], auth: 'oauth' } : latestServers[serverName]
       probeCache.set(probeKey(serverName, probedConfig), { at: Date.now(), result })
 
       if (result.ok) {
-        // The endpoint persisted `auth: oauth` — mirror it locally.
-        const nextServers = { ...servers, [serverName]: { ...servers[serverName], auth: 'oauth' } }
-        setConfig(current => (current ? { ...current, mcp_servers: nextServers } : current))
+        // The endpoint persisted `auth: oauth` — mirror it locally against the
+        // latest cache record so concurrent server changes are preserved.
+        let nextServers: McpServers = {
+          ...latestServers,
+          [serverName]: { ...latestServers[serverName], auth: 'oauth' }
+        }
+
+        setConfig(current => {
+          if (!current) {
+            return current
+          }
+
+          const currentServers = getServers(current)
+          nextServers = {
+            ...currentServers,
+            [serverName]: { ...currentServers[serverName], auth: 'oauth' }
+          }
+
+          return { ...current, mcp_servers: nextServers }
+        })
 
         // Mirror `auth: oauth` into the editor too. If we only reset a clean
         // draft, a dirty draft keeps the pre-auth text and the next Save would
         // drop the freshly-persisted auth field — so patch the dirty draft in
         // place instead of clobbering the user's other edits.
-        if (dirty) {
+        if (dirtyRef.current) {
           patchDraft(doc => (doc[serverName] ? { ...doc, [serverName]: { ...doc[serverName], auth: 'oauth' } } : doc))
         } else {
           resetDraft(nextServers)
@@ -1071,7 +1088,7 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
                   key={kind}
                   onClick={() => setLogSource(kind)}
                 >
-                  {kind}
+                  {t.skills.detailExtras.mcpLogTabs[kind]}
                 </TextTab>
               ))}
             </span>
@@ -1223,21 +1240,21 @@ function ServerConfig({
             const on = isToolEnabled(entry, tool.name)
 
             return (
-              <button
-                aria-pressed={on}
-                className={cn(
-                  'rounded-md px-1.5 py-0.5 font-mono text-[0.65rem] text-(--ui-text-tertiary) hover:text-foreground',
-                  saved ? 'cursor-pointer' : 'cursor-default',
-                  on ? 'bg-(--ui-bg-quinary)' : 'line-through opacity-70'
-                )}
-                disabled={!saved}
-                key={tool.name}
-                onClick={() => onToggleTool(tool.name)}
-                title={on ? m.disableTool(tool.name) : m.enableTool(tool.name)}
-                type="button"
-              >
-                {tool.name}
-              </button>
+              <Tip key={tool.name} label={on ? m.disableTool(tool.name) : m.enableTool(tool.name)}>
+                <button
+                  aria-pressed={on}
+                  className={cn(
+                    'rounded-md px-1.5 py-0.5 font-mono text-[0.65rem] text-(--ui-text-tertiary) hover:text-foreground',
+                    saved ? 'cursor-pointer' : 'cursor-default',
+                    on ? 'bg-(--ui-bg-quinary)' : 'line-through opacity-70'
+                  )}
+                  disabled={!saved}
+                  onClick={() => onToggleTool(tool.name)}
+                  type="button"
+                >
+                  {tool.name}
+                </button>
+              </Tip>
             )
           })}
         </div>
@@ -1265,15 +1282,16 @@ function ServerSwitch({
   onToggle: (checked: boolean) => void
 }) {
   return (
-    <Switch
-      aria-label={name}
-      checked={enabled}
-      className={cn('shrink-0 cursor-pointer', !enabled && 'opacity-60', className)}
-      disabled={disabled}
-      onCheckedChange={onToggle}
-      size="xs"
-      title={name}
-    />
+    <Tip label={name}>
+      <Switch
+        aria-label={name}
+        checked={enabled}
+        className={cn('shrink-0 cursor-pointer', !enabled && 'opacity-60', className)}
+        disabled={disabled}
+        onCheckedChange={onToggle}
+        size="xs"
+      />
+    </Tip>
   )
 }
 
@@ -1346,11 +1364,22 @@ function McpCatalog({
   loading: boolean
   onInstalled: () => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.mcp
+  const extras = t.skills.detailExtras
   const [installing, setInstalling] = useState<null | string>(null)
   const [envDrafts, setEnvDrafts] = useState<Record<string, Record<string, string>>>({})
   const [envOpenFor, setEnvOpenFor] = useState<null | string>(null)
+  const mountedRef = useRef(true)
+
+  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   const install = async (entry: McpCatalogEntry) => {
     const required = entry.required_env.filter(env => env.required)
@@ -1379,28 +1408,52 @@ function McpCatalog({
       // can't spawn a second install over the first's tracked process. A non-zero
       // exit is a real failure — surface it instead of a false success.
       if (res.background && res.action) {
-        for (;;) {
+        let finished = false
+
+        for (let attempt = 0; attempt < CATALOG_INSTALL_POLL_MAX; attempt += 1) {
+          if (!mountedRef.current) {
+            return
+          }
+
           const status = await getActionStatus(res.action, 1)
+
+          if (!mountedRef.current) {
+            return
+          }
 
           if (!status.running) {
             if (status.exit_code !== 0) {
               throw new Error(m.catalogInstallFailed(entry.name))
             }
 
+            finished = true
+
             break
           }
 
           await new Promise(resolve => setTimeout(resolve, CATALOG_INSTALL_POLL_MS))
         }
+
+        if (!finished) {
+          throw new Error(m.catalogInstallFailed(entry.name))
+        }
+      }
+
+      if (!mountedRef.current) {
+        return
       }
 
       notify({ kind: 'success', title: m.catalogInstallStarted(entry.name), message: '' })
       setEnvOpenFor(null)
       onInstalled()
     } catch (err) {
-      notifyError(err, m.catalogInstallFailed(entry.name))
+      if (mountedRef.current) {
+        notifyError(err, m.catalogInstallFailed(entry.name))
+      }
     } finally {
-      setInstalling(null)
+      if (mountedRef.current) {
+        setInstalling(null)
+      }
     }
   }
 
@@ -1433,22 +1486,24 @@ function McpCatalog({
                     {prettyName(entry.name)}
                   </span>
                   <CatalogTag>{entry.transport}</CatalogTag>
-                  {entry.auth_type === 'oauth' && <CatalogTag>OAuth</CatalogTag>}
-                  {entry.auth_type === 'api_key' && <CatalogTag>API key</CatalogTag>}
+                  {entry.auth_type === 'oauth' && <CatalogTag>{extras.mcpOAuth}</CatalogTag>}
+                  {entry.auth_type === 'api_key' && <CatalogTag>{extras.mcpApiKey}</CatalogTag>}
                   {entry.needs_install && !entry.installed && <CatalogTag>{m.catalogNeedsInstall}</CatalogTag>}
                   {entry.installed && (
-                    <span className="text-[0.6rem] text-emerald-400">
+                    <span className="text-[0.6rem] text-(--ui-green)">
                       {entry.enabled ? m.catalogEnabled : m.catalogInstalled}
                     </span>
                   )}
                 </div>
-                <p className="mt-0.5 line-clamp-2 text-[0.68rem] text-muted-foreground/70">{entry.description}</p>
+                <p className="mt-0.5 line-clamp-2 text-[0.68rem] text-muted-foreground/70">
+                  {localizeMcpEntry(entry.name, { description: entry.description }, locale).description}
+                </p>
                 {envOpenFor === entry.name && entry.required_env.length > 0 && (
                   <div className="mt-2 grid gap-2">
                     {entry.required_env.map(env => (
                       <label className="grid gap-1" key={env.name}>
                         <span className="text-[0.62rem] text-muted-foreground">
-                          {env.prompt || env.name}
+                          {localizeMcpEnvPrompt(env.name, env.prompt || env.name, locale)}
                           {env.required ? ' *' : ''}
                         </span>
                         <Input
@@ -1492,6 +1547,7 @@ const LOG_POLL_MS = 2000
 
 // Cadence for polling a background (git-bootstrap) catalog install to completion.
 const CATALOG_INSTALL_POLL_MS = 1500
+const CATALOG_INSTALL_POLL_MAX = 200
 
 const STDIO_MARKER_RE = /^===== \[.*\] starting MCP server '(.+)' =====$/
 
@@ -1531,15 +1587,28 @@ function McpLogs({
   source: 'stdio' | 'agent'
 }) {
   const [lines, setLines] = useState<null | string[]>(null)
+  const paneVisible = usePaneVisible()
   // A profile switch reroutes getLogs to the new backend; keying the effect on
   // the active profile tears down the old poll (its `cancelled` flag blocks a
   // late setLines) so profile A's logs never flash in B.
   const activeProfile = useStore($activeGatewayProfile)
 
   useEffect(() => {
+    setLines(null)
+  }, [server, source, activeProfile])
+
+  useEffect(() => {
+    if (!paneVisible) {
+      return
+    }
+
     let cancelled = false
 
     const poll = async () => {
+      if (cancelled || document.hidden) {
+        return
+      }
+
       try {
         const response =
           source === 'stdio'
@@ -1554,15 +1623,22 @@ function McpLogs({
       }
     }
 
-    setLines(null)
+    const onVisibilityChange = () => {
+      if (!document.hidden) {
+        void poll()
+      }
+    }
+
     void poll()
     const timer = window.setInterval(() => void poll(), LOG_POLL_MS)
+    document.addEventListener('visibilitychange', onVisibilityChange)
 
     return () => {
       cancelled = true
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [server, source, activeProfile])
+  }, [paneVisible, server, source, activeProfile])
 
   return <LogTail emptyLabel={emptyLabel} lines={lines} />
 }
@@ -1571,21 +1647,51 @@ function McpLogs({
 // Avatars + list rows
 // ---------------------------------------------------------------------------
 
-// Brand glyphs for well-known MCP providers, exactly the Messaging avatar
-// treatment (simpleicons on a 16% brand tint). Unknown servers fall back to
+// Inline SVG paths for the 10 curated MCP brand glyphs, avoiding the 6.7 MB
+// `@icons-pack/react-simple-icons` barrel import. Unknown servers fall back to
 // the same letter monogram Messaging uses.
-const MCP_BRAND_ICONS: Record<string, { Icon: ComponentType<SVGProps<SVGSVGElement>>; color: string }> = {
-  figma: { Icon: SiFigma, color: '#F24E1E' },
-  github: { Icon: SiGithub, color: '#181717' },
-  gitlab: { Icon: SiGitlab, color: '#FC6D26' },
-  linear: { Icon: SiLinear, color: '#5E6AD2' },
-  notion: { Icon: SiNotion, color: '#000000' },
-  postgres: { Icon: SiPostgresql, color: '#4169E1' },
-  postgresql: { Icon: SiPostgresql, color: '#4169E1' },
-  sentry: { Icon: SiSentry, color: '#362D59' },
-  stripe: { Icon: SiStripe, color: '#635BFF' },
-  supabase: { Icon: SiSupabase, color: '#3FCF8E' },
-  vercel: { Icon: SiVercel, color: '#000000' }
+const POSTGRES_PATH =
+  'M23.5594 14.7228a.5269.5269 0 0 0-.0563-.1191c-.139-.2632-.4768-.3418-1.0074-.2321-1.6533.3411-2.2935.1312-2.5256-.0191 1.342-2.0482 2.445-4.522 3.0411-6.8297.2714-1.0507.7982-3.5237.1222-4.7316a1.5641 1.5641 0 0 0-.1509-.235C21.6931.9086 19.8007.0248 17.5099.0005c-1.4947-.0158-2.7705.3461-3.1161.4794a9.449 9.449 0 0 0-.5159-.0816 8.044 8.044 0 0 0-1.3114-.1278c-1.1822-.0184-2.2038.2642-3.0498.8406-.8573-.3211-4.7888-1.645-7.2219.0788C.9359 2.1526.3086 3.8733.4302 6.3043c.0409.818.5069 3.334 1.2423 5.7436.4598 1.5065.9387 2.7019 1.4334 3.582.553.9942 1.1259 1.5933 1.7143 1.7895.4474.1491 1.1327.1441 1.8581-.7279.8012-.9635 1.5903-1.8258 1.9446-2.2069.4351.2355.9064.3625 1.39.3772a.0569.0569 0 0 0 .0004.0041 11.0312 11.0312 0 0 0-.2472.3054c-.3389.4302-.4094.5197-1.5002.7443-.3102.064-1.1344.2339-1.1464.8115-.0025.1224.0329.2309.0919.3268.2269.4231.9216.6097 1.015.6331 1.3345.3335 2.5044.092 3.3714-.6787-.017 2.231.0775 4.4174.3454 5.0874.2212.5529.7618 1.9045 2.4692 1.9043.2505 0 .5263-.0291.8296-.0941 1.7819-.3821 2.5557-1.1696 2.855-2.9059.1503-.8707.4016-2.8753.5388-4.1012.0169-.0703.0357-.1207.057-.1362.0007-.0005.0697-.0471.4272.0307a.3673.3673 0 0 0 .0443.0068l.2539.0223.0149.001c.8468.0384 1.9114-.1426 2.5312-.4308.6438-.2988 1.8057-1.0323 1.5951-1.6698zM2.371 11.8765c-.7435-2.4358-1.1779-4.8851-1.2123-5.5719-.1086-2.1714.4171-3.6829 1.5623-4.4927 1.8367-1.2986 4.8398-.5408 6.108-.13-.0032.0032-.0066.0061-.0098.0094-2.0238 2.044-1.9758 5.536-1.9708 5.7495-.0002.0823.0066.1989.0162.3593.0348.5873.0996 1.6804-.0735 2.9184-.1609 1.1504.1937 2.2764.9728 3.0892.0806.0841.1648.1631.2518.2374-.3468.3714-1.1004 1.1926-1.9025 2.1576-.5677.6825-.9597.5517-1.0886.5087-.3919-.1307-.813-.5871-1.2381-1.3223-.4796-.839-.9635-2.0317-1.4155-3.5126zm6.0072 5.0871c-.1711-.0428-.3271-.1132-.4322-.1772.0889-.0394.2374-.0902.4833-.1409 1.2833-.2641 1.4815-.4506 1.9143-1.0002.0992-.126.2116-.2687.3673-.4426a.3549.3549 0 0 0 .0737-.1298c.1708-.1513.2724-.1099.4369-.0417.156.0646.3078.26.3695.4752.0291.1016.0619.2945-.0452.4444-.9043 1.2658-2.2216 1.2494-3.1676 1.0128zm2.094-3.988-.0525.141c-.133.3566-.2567.6881-.3334 1.003-.6674-.0021-1.3168-.2872-1.8105-.8024-.6279-.6551-.9131-1.5664-.7825-2.5004.1828-1.3079.1153-2.4468.079-3.0586-.005-.0857-.0095-.1607-.0122-.2199.2957-.2621 1.6659-.9962 2.6429-.7724.4459.1022.7176.4057.8305.928.5846 2.7038.0774 3.8307-.3302 4.7363-.084.1866-.1633.3629-.2311.5454zm7.3637 4.5725c-.0169.1768-.0358.376-.0618.5959l-.146.4383a.3547.3547 0 0 0-.0182.1077c-.0059.4747-.054.6489-.115.8693-.0634.2292-.1353.4891-.1794 1.0575-.11 1.4143-.8782 2.2267-2.4172 2.5565-1.5155.3251-1.7843-.4968-2.0212-1.2217a6.5824 6.5824 0 0 0-.0769-.2266c-.2154-.5858-.1911-1.4119-.1574-2.5551.0165-.5612-.0249-1.9013-.3302-2.6462.0044-.2932.0106-.5909.019-.8918a.3529.3529 0 0 0-.0153-.1126 1.4927 1.4927 0 0 0-.0439-.208c-.1226-.4283-.4213-.7866-.7797-.9351-.1424-.059-.4038-.1672-.7178-.0869.067-.276.1831-.5875.309-.9249l.0529-.142c.0595-.16.134-.3257.213-.5012.4265-.9476 1.0106-2.2453.3766-5.1772-.2374-1.0981-1.0304-1.6343-2.2324-1.5098-.7207.0746-1.3799.3654-1.7088.5321a5.6716 5.6716 0 0 0-.1958.1041c.0918-1.1064.4386-3.1741 1.7357-4.4823a4.0306 4.0306 0 0 1 .3033-.276.3532.3532 0 0 0 .1447-.0644c.7524-.5706 1.6945-.8506 2.802-.8325.4091.0067.8017.0339 1.1742.081 1.939.3544 3.2439 1.4468 4.0359 2.3827.8143.9623 1.2552 1.9315 1.4312 2.4543-1.3232-.1346-2.2234.1268-2.6797.779-.9926 1.4189.543 4.1729 1.2811 5.4964.1353.2426.2522.4522.2889.5413.2403.5825.5515.9713.7787 1.2552.0696.087.1372.1714.1885.245-.4008.1155-1.1208.3825-1.0552 1.717-.0123.1563-.0423.4469-.0834.8148-.0461.2077-.0702.4603-.0994.7662zm.8905-1.6211c-.0405-.8316.2691-.9185.5967-1.0105a2.8566 2.8566 0 0 0 .135-.0406 1.202 1.202 0 0 0 .1342.103c.5703.3765 1.5823.4213 3.0068.1344-.2016.1769-.5189.3994-.9533.6011-.4098.1903-1.0957.333-1.7473.3636-.7197.0336-1.0859-.0807-1.1721-.151zm.5695-9.2712c-.0059.3508-.0542.6692-.1054 1.0017-.055.3576-.112.7274-.1264 1.1762-.0142.4368.0404.8909.0932 1.3301.1066.887.216 1.8003-.2075 2.7014a3.5272 3.5272 0 0 1-.1876-.3856c-.0527-.1276-.1669-.3326-.3251-.6162-.6156-1.1041-2.0574-3.6896-1.3193-4.7446.3795-.5427 1.3408-.5661 2.1781-.463zm.2284 7.0137a12.3762 12.3762 0 0 0-.0853-.1074l-.0355-.0444c.7262-1.1995.5842-2.3862.4578-3.4385-.0519-.4318-.1009-.8396-.0885-1.2226.0129-.4061.0666-.7543.1185-1.0911.0639-.415.1288-.8443.1109-1.3505.0134-.0531.0188-.1158.0118-.1902-.0457-.4855-.5999-1.938-1.7294-3.253-.6076-.7073-1.4896-1.4972-2.6889-2.0395.5251-.1066 1.2328-.2035 2.0244-.1859 2.0515.0456 3.6746.8135 4.8242 2.2824a.908.908 0 0 1 .0667.1002c.7231 1.3556-.2762 6.2751-2.9867 10.5405zm-8.8166-6.1162c-.025.1794-.3089.4225-.6211.4225a.5821.5821 0 0 1-.0809-.0056c-.1873-.026-.3765-.144-.5059-.3156-.0458-.0605-.1203-.178-.1055-.2844.0055-.0401.0261-.0985.0925-.1488.1182-.0894.3518-.1226.6096-.0867.3163.0441.6426.1938.6113.4186zm7.9305-.4114c.0111.0792-.049.201-.1531.3102-.0683.0717-.212.1961-.4079.2232a.5456.5456 0 0 1-.075.0052c-.2935 0-.5414-.2344-.5607-.3717-.024-.1765.2641-.3106.5611-.352.297-.0414.6111.0088.6356.1851z'
+
+const MCP_BRAND_ICONS: Record<string, { color: string; path: string }> = {
+  figma: {
+    color: '#F24E1E',
+    path: 'M15.852 8.981h-4.588V0h4.588c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.491-4.49 4.491zM12.735 7.51h3.117c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-3.117V7.51zm0 1.471H8.148c-2.476 0-4.49-2.014-4.49-4.49S5.672 0 8.148 0h4.588v8.981zm-4.587-7.51c-1.665 0-3.019 1.355-3.019 3.019s1.354 3.02 3.019 3.02h3.117V1.471H8.148zm4.587 15.019H8.148c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h4.588v8.98zM8.148 8.981c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h3.117V8.981H8.148zM8.172 24c-2.489 0-4.515-2.014-4.515-4.49s2.014-4.49 4.49-4.49h4.588v4.441c0 2.503-2.047 4.539-4.563 4.539zm-.024-7.51a3.023 3.023 0 0 0-3.019 3.019c0 1.665 1.365 3.019 3.044 3.019 1.705 0 3.093-1.376 3.093-3.068v-2.97H8.148zm7.704 0h-.098c-2.476 0-4.49-2.014-4.49-4.49s2.014-4.49 4.49-4.49h.098c2.476 0 4.49 2.014 4.49 4.49s-2.014 4.49-4.49 4.49zm-.097-7.509c-1.665 0-3.019 1.355-3.019 3.019s1.355 3.019 3.019 3.019h.098c1.665 0 3.019-1.355 3.019-3.019s-1.355-3.019-3.019-3.019h-.098z'
+  },
+  github: {
+    color: 'var(--dt-foreground)',
+    path: 'M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12'
+  },
+  gitlab: {
+    color: '#FC6D26',
+    path: 'm23.6004 9.5927-.0337-.0862L20.3.9814a.851.851 0 0 0-.3362-.405.8748.8748 0 0 0-.9997.0539.8748.8748 0 0 0-.29.4399l-2.2055 6.748H7.5375l-2.2057-6.748a.8573.8573 0 0 0-.29-.4412.8748.8748 0 0 0-.9997-.0537.8585.8585 0 0 0-.3362.4049L.4332 9.5015l-.0325.0862a6.0657 6.0657 0 0 0 2.0119 7.0105l.0113.0087.03.0213 4.976 3.7264 2.462 1.8633 1.4995 1.1321a1.0085 1.0085 0 0 0 1.2197 0l1.4995-1.1321 2.4619-1.8633 5.006-3.7489.0125-.01a6.0682 6.0682 0 0 0 2.0094-7.003z'
+  },
+  linear: {
+    color: '#5E6AD2',
+    path: 'M2.886 4.18A11.982 11.982 0 0 1 11.99 0C18.624 0 24 5.376 24 12.009c0 3.64-1.62 6.903-4.18 9.105L2.887 4.18ZM1.817 5.626l16.556 16.556c-.524.33-1.075.62-1.65.866L.951 7.277c.247-.575.537-1.126.866-1.65ZM.322 9.163l14.515 14.515c-.71.172-1.443.282-2.195.322L0 11.358a12 12 0 0 1 .322-2.195Zm-.17 4.862 9.823 9.824a12.02 12.02 0 0 1-9.824-9.824Z'
+  },
+  notion: {
+    color: 'var(--dt-foreground)',
+    path: 'M4.459 4.208c.746.606 1.026.56 2.428.466l13.215-.793c.28 0 .047-.28-.046-.326L17.86 1.968c-.42-.326-.981-.7-2.055-.607L3.01 2.295c-.466.046-.56.28-.374.466zm.793 3.08v13.904c0 .747.373 1.027 1.214.98l14.523-.84c.841-.046.935-.56.935-1.167V6.354c0-.606-.233-.933-.748-.887l-15.177.887c-.56.047-.747.327-.747.933zm14.337.745c.093.42 0 .84-.42.888l-.7.14v10.264c-.608.327-1.168.514-1.635.514-.748 0-.935-.234-1.495-.933l-4.577-7.186v6.952L12.21 19s0 .84-1.168.84l-3.222.186c-.093-.186 0-.653.327-.746l.84-.233V9.854L7.822 9.76c-.094-.42.14-1.026.793-1.073l3.456-.233 4.764 7.279v-6.44l-1.215-.139c-.093-.514.28-.887.747-.933zM1.936 1.035l13.31-.98c1.634-.14 2.055-.047 3.082.7l4.249 2.986c.7.513.934.653.934 1.213v16.378c0 1.026-.373 1.634-1.68 1.726l-15.458.934c-.98.047-1.448-.093-1.962-.747l-3.129-4.06c-.56-.747-.793-1.306-.793-1.96V2.667c0-.839.374-1.54 1.447-1.632z'
+  },
+  postgres: { color: '#4169E1', path: POSTGRES_PATH },
+  postgresql: { color: '#4169E1', path: POSTGRES_PATH },
+  sentry: {
+    color: '#9E8CF2',
+    path: 'M13.91 2.505c-.873-1.448-2.972-1.448-3.844 0L6.904 7.92a15.478 15.478 0 0 1 8.53 12.811h-2.221A13.301 13.301 0 0 0 5.784 9.814l-2.926 5.06a7.65 7.65 0 0 1 4.435 5.848H2.194a.365.365 0 0 1-.298-.534l1.413-2.402a5.16 5.16 0 0 0-1.614-.913L.296 19.275a2.182 2.182 0 0 0 .812 2.999 2.24 2.24 0 0 0 1.086.288h6.983a9.322 9.322 0 0 0-3.845-8.318l1.11-1.922a11.47 11.47 0 0 1 4.95 10.24h5.915a17.242 17.242 0 0 0-7.885-15.28l2.244-3.845a.37.37 0 0 1 .504-.13c.255.14 9.75 16.708 9.928 16.9a.365.365 0 0 1-.327.543h-2.287c.029.612.029 1.223 0 1.831h2.297a2.206 2.206 0 0 0 1.922-3.31z'
+  },
+  stripe: {
+    color: '#635BFF',
+    path: 'M13.976 9.15c-2.172-.806-3.356-1.426-3.356-2.409 0-.831.683-1.305 1.901-1.305 2.227 0 4.515.858 6.09 1.631l.89-5.494C18.252.975 15.697 0 12.165 0 9.667 0 7.589.654 6.104 1.872 4.56 3.147 3.757 4.992 3.757 7.218c0 4.039 2.467 5.76 6.476 7.219 2.585.92 3.445 1.574 3.445 2.583 0 .98-.84 1.545-2.354 1.545-1.875 0-4.965-.921-6.99-2.109l-.9 5.555C5.175 22.99 8.385 24 11.714 24c2.641 0 4.843-.624 6.328-1.813 1.664-1.305 2.525-3.236 2.525-5.732 0-4.128-2.524-5.851-6.594-7.305h.003z'
+  },
+  supabase: {
+    color: '#3FCF8E',
+    path: 'M11.9 1.036c-.015-.986-1.26-1.41-1.874-.637L.764 12.05C-.33 13.427.65 15.455 2.409 15.455h9.579l.113 7.51c.014.985 1.259 1.408 1.873.636l9.262-11.653c1.093-1.375.113-3.403-1.645-3.403h-9.642z'
+  },
+  vercel: {
+    color: 'var(--dt-foreground)',
+    path: 'm12 1.608 12 20.784H0Z'
+  }
 }
 
 const brandFor = (name: string) => {
@@ -1612,7 +1718,15 @@ function McpAvatar({ className, name, status }: { className?: string; name: stri
       style={brand ? { backgroundColor: `color-mix(in srgb, ${brand.color} 16%, transparent)` } : undefined}
     >
       {brand ? (
-        <brand.Icon aria-hidden className="size-3.5" style={{ color: brand.color }} />
+        <svg
+          aria-hidden
+          className="size-3.5"
+          fill="currentColor"
+          style={{ color: brand.color }}
+          viewBox="0 0 24 24"
+        >
+          <path d={brand.path} />
+        </svg>
       ) : (
         name.charAt(0).toUpperCase()
       )}
@@ -1653,7 +1767,7 @@ function McpRow({
   return (
     <div
       className={cn(
-        'group/row row-hover flex h-11 w-full shrink-0 items-center gap-2 rounded-md pl-2 pr-1.5 hover:text-foreground',
+        'group/row row-hover flex h-11 w-full shrink-0 items-center gap-2 rounded-md pl-3.5 pr-1.5 hover:text-foreground',
         active ? 'bg-(--ui-row-active-background) text-foreground' : 'text-(--ui-text-secondary)'
       )}
       id={`mcp-server-${name}`}

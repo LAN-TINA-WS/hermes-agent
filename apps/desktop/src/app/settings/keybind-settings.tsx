@@ -1,5 +1,5 @@
 import { useStore } from '@nanostores/react'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
@@ -43,6 +43,18 @@ export function KeybindSettings() {
   const [query, setQuery] = useState('')
 
   const openCombo = bindings[KEYBIND_PANEL_ACTION]?.[0]
+
+  // Disarm mid-capture rebinding on unmount or window blur so leaving Keybind
+  // Settings never leaves the global keydown capture listener hijacking input.
+  useEffect(() => {
+    const cancelCapture = () => endCapture()
+    window.addEventListener('blur', cancelCapture)
+
+    return () => {
+      window.removeEventListener('blur', cancelCapture)
+      endCapture()
+    }
+  }, [])
 
   const toggleCategory = (category: string) =>
     setCollapsed(prev => {
@@ -181,7 +193,7 @@ function CategoryHeader({ label, onToggle, open }: { label: string; onToggle: ()
         {label}
       </span>
       <DisclosureCaret
-        className="text-(--ui-text-tertiary) opacity-0 transition group-hover/kbd-cat:opacity-100"
+        className="text-(--ui-text-tertiary) opacity-0 transition group-hover/kbd-cat:opacity-100 group-focus-visible/kbd-cat:opacity-100"
         open={open}
         size="0.6875rem"
       />
@@ -212,16 +224,21 @@ function KeybindRow({ action }: { action: KeybindActionMeta }) {
       <span className="min-w-0 flex-1 truncate text-[0.82rem] text-foreground/90">{label}</span>
 
       {conflict && (
-        <span className="flex size-4 items-center justify-center text-amber-500/90" title={k.conflictWith(conflict)}>
-          <Codicon name="warning" size="0.8125rem" />
-        </span>
+        <Tip label={k.conflictWith(conflict)}>
+          <span
+            aria-label={k.conflictWith(conflict)}
+            className="flex size-4 items-center justify-center text-amber-700 dark:text-amber-400"
+          >
+            <Codicon name="warning" size="0.8125rem" />
+          </span>
+        </Tip>
       )}
 
       {/* Click the caps to rebind — the on-screen editor does the same thing. */}
       <Tip label={k.rebind}>
         <button
           aria-label={k.rebind}
-          className="flex shrink-0 items-center gap-1 rounded-lg outline-none"
+          className="flex shrink-0 items-center gap-1 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-ring"
           onClick={() => (capturing ? endCapture() : beginCapture(action.id))}
           type="button"
         >
@@ -243,7 +260,7 @@ function KeybindRow({ action }: { action: KeybindActionMeta }) {
         <Tip label={k.reset}>
           <button
             aria-label={k.reset}
-            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground/70 opacity-0 transition-all hover:bg-(--ui-control-active-background) hover:text-foreground group-hover:opacity-100"
+            className="grid size-6 shrink-0 place-items-center rounded-md text-muted-foreground/70 opacity-0 transition-all hover:bg-(--ui-control-active-background) hover:text-foreground group-hover:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-ring"
             onClick={() => resetBinding(action.id)}
             type="button"
           >

@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { getGlobalModelOptions } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { localizeCanonicalProvider } from '@/i18n/catalogs'
 import { Plus, X } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -71,7 +72,7 @@ export function FallbackModelsField({
   value: unknown
   onChange: (next: FallbackEntry[]) => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.model
 
   const modelOptions = useQuery({
@@ -131,7 +132,7 @@ export function FallbackModelsField({
               <SelectContent>
                 {providers.map(provider => (
                   <SelectItem key={provider.slug} value={provider.slug}>
-                    {provider.name}
+                    {localizeCanonicalProvider(provider.slug, { label: provider.name }, locale).label}
                   </SelectItem>
                 ))}
               </SelectContent>

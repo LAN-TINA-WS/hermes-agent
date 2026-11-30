@@ -1,6 +1,7 @@
 import type { ThreadMessageLike } from '@assistant-ui/react'
 import { type BillingBlock, skillInvocationText } from '@hermes/shared'
 
+import { translateNow } from '@/i18n/runtime'
 import { extractImageRefs } from '@/lib/embedded-images'
 import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
 import { mediaDisplayLabel, mediaMarkdownHref } from '@/lib/media'
@@ -356,25 +357,67 @@ export function messageReactions(metadata: SessionMessage['display_metadata']): 
   )
 }
 
+const SYSTEM_MODEL_SWITCH_RE =
+  /^\[System:\s*The active model for this chat has changed to\s+([^\s\]]+)(?:\s+via provider\s+([^\s\]]+))?[\s\S]*?\]$/i
+
+export function parseSystemModelSwitch(text: string): { model: string; provider?: string } | null {
+  const match = text.trim().match(SYSTEM_MODEL_SWITCH_RE)
+
+  if (!match) {
+    return null
+  }
+
+  return {
+    model: match[1].replace(/[.,;]+$/, '').trim(),
+    provider: match[2]?.replace(/[.,;]+$/, '').trim() || undefined
+  }
+}
+
+export function formatModelSwitchToken(info: { model: string; provider?: string }): string {
+  return `model_switch:${info.provider ?? ''}|${info.model}`
+}
+
 function timelineDisplayContent(message: SessionMessage, content: string): string {
   if (message.display_kind === 'model_switch') {
-    return 'model changed'
+    const parsed = parseSystemModelSwitch(content)
+
+    if (parsed) {
+      return formatModelSwitchToken(parsed)
+    }
+
+    const meta = parseDisplayMetadata(message.display_metadata)
+    const metaModel = typeof meta?.model === 'string' ? meta.model.trim() : ''
+    const metaProvider = typeof meta?.provider === 'string' ? meta.provider.trim() : ''
+
+    if (metaModel) {
+      return formatModelSwitchToken({ model: metaModel, provider: metaProvider || undefined })
+    }
+
+    return translateNow('ui.systemMessage.modelChanged')
+  }
+
+  if (message.role === 'user') {
+    const parsed = parseSystemModelSwitch(content)
+
+    if (parsed) {
+      return formatModelSwitchToken(parsed)
+    }
   }
 
   if (message.display_kind === 'auto_continue') {
-    return 'resumed interrupted turn'
+    return translateNow('chatExtras.systemEvents.resumedInterruptedTurn')
   }
 
   if (message.display_kind === 'turn_interrupted') {
-    return content.trim() || 'Interrupted by user.'
+    return content.trim() || translateNow('ui.systemMessage.interruptedByUser')
   }
 
   if (message.display_kind === 'async_delegation_complete') {
     const count = timelineTaskCount(message.display_metadata)
 
     return count === undefined
-      ? 'background agent work finished'
-      : `${count} background agent${count === 1 ? '' : 's'} finished`
+      ? translateNow('chatExtras.systemEvents.backgroundWorkFinished')
+      : translateNow('chatExtras.systemEvents.backgroundAgentsFinished', count)
   }
 
   return content
@@ -974,7 +1017,7 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       const errorText =
         (typeof metadataError === 'string' && metadataError.trim()) ||
         rawDisplayContent?.trim() ||
-        'Hermes reported an error'
+        translateNow('chatExtras.hermesReportedError')
       const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
 
       result.push({
@@ -990,11 +1033,15 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       return
     }
 
+    const isBareSystemModelSwitch =
+      message.role === 'user' && typeof rawDisplayContent === 'string' && rawDisplayContent.startsWith('model_switch:')
+
     const displayRole =
       message.display_kind === 'model_switch' ||
       message.display_kind === 'async_delegation_complete' ||
       message.display_kind === 'auto_continue' ||
-      message.display_kind === 'turn_interrupted'
+      message.display_kind === 'turn_interrupted' ||
+      isBareSystemModelSwitch
         ? 'system'
         : message.role
 

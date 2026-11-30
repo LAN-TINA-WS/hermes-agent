@@ -76,10 +76,8 @@ export function ReviewPane() {
     <aside
       aria-label={c.review}
       className={cn(
-        'before:pointer-events-none relative flex h-full w-full min-w-0 flex-col overflow-hidden border-(--ui-stroke-secondary) bg-(--ui-sidebar-surface-background) pt-(--titlebar-height) text-(--ui-text-tertiary)',
-        panesFlipped
-          ? 'border-r shadow-[inset_-0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]'
-          : 'border-l shadow-[inset_0.0625rem_0_0_color-mix(in_srgb,white_18%,transparent)]'
+        'before:pointer-events-none relative flex h-full w-full min-w-0 flex-col overflow-hidden border-(--ui-stroke-tertiary)/45 bg-(--ui-sidebar-surface-background) pt-(--titlebar-height) text-(--ui-text-tertiary)',
+        panesFlipped ? 'border-r' : 'border-l'
       )}
     >
       {(loading || isRepo) && (
@@ -136,9 +134,11 @@ export function ReviewPane() {
               <Codicon name="refresh" size="0.8125rem" spinning={loading} />
             </Button>
           </Tip>
-          <Button aria-label={c.close} className={ACTION_BTN} onClick={closeReview} size="icon-xs" variant="ghost">
-            <Codicon name="close" size="0.8125rem" />
-          </Button>
+          <Tip label={c.close}>
+            <Button aria-label={c.close} className={ACTION_BTN} onClick={closeReview} size="icon-xs" variant="ghost">
+              <Codicon name="close" size="0.8125rem" />
+            </Button>
+          </Tip>
         </RightSidebarSectionHeader>
       )}
 
@@ -161,12 +161,11 @@ export function ReviewPane() {
       {selectedFile && (
         <div className="flex h-[55%] min-h-40 shrink-0 flex-col border-t border-(--ui-stroke-secondary)">
           <div className="flex items-center gap-1 px-2.5 py-1.5" data-suppress-pane-reveal-side="">
-            <span
-              className="min-w-0 flex-1 truncate font-mono text-[0.66rem] text-(--ui-text-secondary)"
-              title={displayPath(selectedFile.path)}
-            >
-              {displayPath(selectedFile.path)}
-            </span>
+            <Tip label={displayPath(selectedFile.path)}>
+              <span className="min-w-0 flex-1 truncate font-mono text-[0.66rem] text-(--ui-text-secondary)">
+                {displayPath(selectedFile.path)}
+              </span>
+            </Tip>
             <DiffCount added={selectedFile.added} className="text-[0.64rem] leading-4" removed={selectedFile.removed} />
             <Tip label={selectedFile.staged ? c.unstage : c.stage}>
               <Button
@@ -175,7 +174,7 @@ export function ReviewPane() {
                 onClick={() =>
                   void (
                     selectedFile.staged ? unstageReviewFile(selectedFile.path) : stageReviewFile(selectedFile.path)
-                  ).catch(err => notifyError(err, c.stage))
+                  ).catch(err => notifyError(err, selectedFile.staged ? c.unstage : c.stage))
                 }
                 size="icon-xs"
                 variant="ghost"
@@ -183,15 +182,17 @@ export function ReviewPane() {
                 <Codicon name={selectedFile.staged ? 'remove' : 'add'} size="0.8rem" />
               </Button>
             </Tip>
-            <Button
-              aria-label={c.close}
-              className={ACTION_BTN}
-              onClick={clearReviewSelection}
-              size="icon-xs"
-              variant="ghost"
-            >
-              <Codicon name="close" size="0.8rem" />
-            </Button>
+            <Tip label={c.close}>
+              <Button
+                aria-label={c.close}
+                className={ACTION_BTN}
+                onClick={clearReviewSelection}
+                size="icon-xs"
+                variant="ghost"
+              >
+                <Codicon name="close" size="0.8rem" />
+              </Button>
+            </Tip>
           </div>
           <div className="min-h-0 flex-1 overflow-auto px-1 pb-1">
             {diffLoading ? (
@@ -216,12 +217,11 @@ export function ReviewPane() {
             <DialogDescription>
               {revertingAll ? c.revertAllConfirm : c.revertConfirm}
               {!revertingAll && revertTarget?.path && (
-                <span
-                  className="mt-2 block truncate font-mono text-[0.7rem] text-(--ui-text-secondary)"
-                  title={displayPath(revertTarget.path)}
-                >
-                  {displayPath(revertTarget.path)}
-                </span>
+                <Tip label={displayPath(revertTarget.path)}>
+                  <span className="mt-2 block truncate font-mono text-[0.7rem] text-(--ui-text-secondary)">
+                    {displayPath(revertTarget.path)}
+                  </span>
+                </Tip>
               )}
             </DialogDescription>
           </DialogHeader>
