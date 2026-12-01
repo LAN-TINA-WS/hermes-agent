@@ -32,7 +32,12 @@ vi.mock('./virtual-session-list', () => ({
   VirtualSessionList: (props: VirtualSessionListProps) => {
     mockVirtualListPropsHistory.push(props)
 
-    return <div data-testid="virtual-session-list">Virtual List ({props.rows.length} rows)</div>
+    return (
+      <div data-testid="virtual-session-list">
+        {props.scrollHeader ? <div data-testid="virtual-scroll-header">{props.scrollHeader}</div> : null}
+        Virtual List ({props.rows.length} rows)
+      </div>
+    )
   }
 }))
 
@@ -180,5 +185,34 @@ describe('SidebarSessionsSection memoization & virtualizer stability', () => {
 
     const thirdRowsRef = mockVirtualListPropsHistory[2].rows
     expect(thirdRowsRef).not.toBe(secondRowsRef)
+  })
+
+  it('moves scrollHeader and the section header inside VirtualSessionList without duplicating headers', () => {
+    mockVirtualListPropsHistory.length = 0
+
+    const sessions = generateSessions(VIRTUALIZE_THRESHOLD + 5)
+
+    const { getByTestId, queryAllByText } = render(
+      <SidebarSessionsSection
+        activeSessionId={null}
+        emptyState={<div>Empty</div>}
+        label="Sessions"
+        onArchiveSession={noop}
+        onDeleteSession={noop}
+        onResumeSession={noop}
+        onToggle={noop}
+        onTogglePin={noop}
+        open={true}
+        pinned={false}
+        scrollHeader={<div data-testid="pinned-block">Pinned</div>}
+        sessions={sessions}
+        workingSessionIdSet={new Set()}
+      />
+    )
+
+    const virtualHeader = getByTestId('virtual-scroll-header')
+    expect(virtualHeader.textContent).toContain('Pinned')
+    expect(virtualHeader.textContent).toContain('Sessions')
+    expect(queryAllByText('Sessions')).toHaveLength(1)
   })
 })

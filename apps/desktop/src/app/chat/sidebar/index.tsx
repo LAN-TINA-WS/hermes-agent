@@ -1105,9 +1105,6 @@ export function ChatSidebar({
     [agentProjectTree]
   )
 
-  const recentsVirtualizes =
-    !displayAgentGroups?.length && !agentProjectTree?.length && displayAgentSessions.length >= VIRTUALIZE_THRESHOLD
-
   // Keep the persisted parent + worktree orders reconciled with what's on screen:
   // freshly-seen repos/worktrees surface at the top, vanished ones drop out of
   // the saved order.
@@ -1139,6 +1136,46 @@ export function ChatSidebar({
 
   const showSessionSections =
     showSessionSkeletons || sortedSessions.length > 0 || projectModel.length > 0 || messagingGroups.length > 0
+
+  // Mirrors SidebarSessionsSection's exact virtualization predicate so
+  // pinnedInVirtualScroller never diverges from when VirtualSessionList mounts.
+  const recentsVirtualizes =
+    !showSessionSkeletons &&
+    !(worktreeGroupingActive && projectTreeLoading) &&
+    !displayAgentGroups?.length &&
+    !projectOverview?.length &&
+    !(inProject && enteredProjectContent) &&
+    displayAgentSessions.length >= VIRTUALIZE_THRESHOLD
+
+  // Keep Pinned inside the single sidebar scroll container so scrolling Projects
+  // or Sessions reclaims the Pinned area's vertical space instead of locking it
+  // fixed above an inner scroller. When Recents virtualizes (25+ flat sessions),
+  // Pinned rides inside VirtualSessionList's scrollHeader; otherwise the outer
+  // stack scrolls Pinned + Projects/Sessions + trailing sections as one list.
+  const pinnedInVirtualScroller = !trimmedQuery && recentsVirtualizes && agentsOpen
+  const useUnifiedSidebarScroll = showSessionSections && !trimmedQuery && !pinnedInVirtualScroller
+  const unifiedScrollerRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    const node = unifiedScrollerRef.current
+
+    if (!node || !useUnifiedSidebarScroll) {
+      return
+    }
+
+    const syncScrollTop = () => {
+      const next = node.scrollTop > 2 ? 'true' : 'false'
+
+      if (node.dataset.scrolledTop !== next) {
+        node.dataset.scrolledTop = next
+      }
+    }
+
+    syncScrollTop()
+    node.addEventListener('scroll', syncScrollTop, { passive: true })
+
+    return () => node.removeEventListener('scroll', syncScrollTop)
+  }, [useUnifiedSidebarScroll])
 
   const messagingSectionRefs = useRef<Record<string, HTMLDivElement | null>>({})
 
@@ -1240,6 +1277,30 @@ export function ChatSidebar({
         return session ? sessionPinId(session) : id
       })
     )
+
+  const pinnedSectionNode = (
+    <SidebarSessionsSection
+      activeSessionId={activeSidebarSessionId}
+      contentClassName="flex flex-col gap-px rounded-lg pb-2 pt-1"
+      dndSensors={dndSensors}
+      emptyState={<SidebarPinnedEmptyState />}
+      label={s.pinned}
+      onArchiveSession={onArchiveSession}
+      onBranchSession={onBranchSession}
+      onDeleteSession={onDeleteSession}
+      onReorderSessions={reorderPinned}
+      onResumeSession={onResumeSession}
+      onToggle={() => setSidebarPinsOpen(!pinsOpen)}
+      onTogglePin={unpinSession}
+      open={pinsOpen}
+      pinned
+      rootClassName="shrink-0 p-0 pb-1"
+      sessions={pinnedSessions}
+      showProfileTags={showAllProfiles}
+      sortable={pinnedSessions.length > 1}
+      workingSessionIdSet={workingSessionIdSet}
+    />
+  )
 
   return (
     <Sidebar
@@ -1365,7 +1426,14 @@ export function ChatSidebar({
         )}
 
         {showSessionSections && (
-          <div className={cn('flex min-h-0 flex-1 flex-col pb-1.75', SCROLL_Y)}>
+          <div
+            className={cn(
+              'flex min-h-0 flex-1 flex-col pb-1.75',
+              useUnifiedSidebarScroll && 'sidebar-scroll-fade',
+              pinnedInVirtualScroller ? 'overflow-hidden' : SCROLL_Y
+            )}
+            ref={useUnifiedSidebarScroll ? unifiedScrollerRef : undefined}
+          >
             {trimmedQuery && (
               <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
@@ -1396,29 +1464,7 @@ export function ChatSidebar({
               />
             )}
 
-            {!trimmedQuery && (
-              <SidebarSessionsSection
-                activeSessionId={activeSidebarSessionId}
-                contentClassName={cn('flex max-h-[50vh] flex-col gap-px rounded-lg pb-2 pt-1', GROUP_BODY)}
-                dndSensors={dndSensors}
-                emptyState={<SidebarPinnedEmptyState />}
-                label={s.pinned}
-                onArchiveSession={onArchiveSession}
-                onBranchSession={onBranchSession}
-                onDeleteSession={onDeleteSession}
-                onReorderSessions={reorderPinned}
-                onResumeSession={onResumeSession}
-                onToggle={() => setSidebarPinsOpen(!pinsOpen)}
-                onTogglePin={unpinSession}
-                open={pinsOpen}
-                pinned
-                rootClassName="shrink-0 p-0 pb-1"
-                sessions={pinnedSessions}
-                showProfileTags={showAllProfiles}
-                sortable={pinnedSessions.length > 1}
-                workingSessionIdSet={workingSessionIdSet}
-              />
-            )}
+            {!trimmedQuery && !pinnedInVirtualScroller && pinnedSectionNode}
 
             {!trimmedQuery && (
               <SidebarSessionsSection
@@ -1426,14 +1472,12 @@ export function ChatSidebar({
                 activeSessionId={activeSidebarSessionId}
                 collapsible={!inProject}
                 contentClassName={cn(
-                  'sidebar-scroll-fade flex min-h-0 flex-1 flex-col pb-6',
-                  SCROLL_Y,
+                  pinnedInVirtualScroller
+                    ? cn('sidebar-scroll-fade flex min-h-0 flex-1 flex-col pb-6', SCROLL_Y)
+                    : 'flex flex-col pb-6',
                   // Separate profile sections clearly in the ALL view; rows inside
                   // each group keep their own tight gap-px rhythm.
-                  showAllProfiles ? 'gap-3' : 'gap-0.5',
-                  // Flatten into the single scroll when compact — unless this is the
-                  // virtualized long list, which must keep its own scroller.
-                  !recentsVirtualizes && COMPACT_FLAT
+                  showAllProfiles ? 'gap-3' : 'gap-0.5'
                 )}
                 dateGrouped={inProject || !agentOrderManual}
                 dndSensors={dndSensors}
@@ -1571,13 +1615,11 @@ export function ChatSidebar({
                 projectRepoWorktrees={inProject ? scopedRepoWorktrees : undefined}
                 projectsLoading={worktreeGroupingActive ? projectTreeLoading : false}
                 removedSessionIds={inProject ? removedSessionIds : undefined}
-                rootClassName={cn(
-                  agentsOpen ? 'min-h-32 flex-1 overflow-hidden p-0' : 'shrink-0 p-0',
-                  agentsOpen && !recentsVirtualizes && 'compact:min-h-0 compact:flex-none compact:overflow-visible'
-                )}
+                rootClassName={pinnedInVirtualScroller ? 'min-h-32 flex-1 overflow-hidden p-0' : 'shrink-0 p-0'}
                 scrollFooter={
                   !worktreeGroupingActive && messagingGroups.length > 0 ? renderMessagingGroups(true) : undefined
                 }
+                scrollHeader={pinnedInVirtualScroller ? pinnedSectionNode : undefined}
                 sessions={displayAgentSessions}
                 sortable={!showAllProfiles && agentSessions.length > 1}
                 workingSessionIdSet={workingSessionIdSet}

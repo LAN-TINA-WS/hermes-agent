@@ -113,6 +113,8 @@ interface SidebarSessionsSectionProps {
   forceEmptyState?: boolean
   headerAction?: React.ReactNode
   footer?: React.ReactNode
+  /** Leading sections (e.g. Pinned) that scroll INSIDE the virtualized sessions viewport above the list. */
+  scrollHeader?: React.ReactNode
   /** Trailing sections that scroll INSIDE the sessions viewport (e.g. messaging channels). */
   scrollFooter?: React.ReactNode
   groups?: SidebarSessionGroup[]
@@ -183,6 +185,7 @@ export function SidebarSessionsSection({
   forceEmptyState = false,
   headerAction,
   footer,
+  scrollHeader,
   scrollFooter,
   groups,
   projectOverview,
@@ -339,6 +342,20 @@ export function SidebarSessionsSection({
     !projectContent &&
     sessions.length >= VIRTUALIZE_THRESHOLD
 
+  const virtualHasHeader = flatVirtualized && Boolean(scrollHeader)
+
+  const sectionHeader = (
+    <SidebarSectionHeader
+      action={headerAction}
+      collapsible={collapsible}
+      icon={labelIcon}
+      label={label}
+      meta={labelMeta}
+      onToggle={onToggle}
+      open={sectionOpen}
+    />
+  )
+
   // First paint into the grouped view (e.g. the app restoring the Projects tab)
   // has flat recents in `sessions` but no tree yet. Show skeletons rather than
   // flashing the flat session list until the overview/content/groups resolve. A
@@ -429,7 +446,16 @@ export function SidebarSessionsSection({
       .filter(token => token && !/^(?:compact:|overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
       .join(' ')
 
-    const virtual = (
+    const wrapRows =
+      sessionsDraggable && onReorderSessions
+        ? (content: React.ReactNode) => (
+            <ReorderableList ids={sessions.map(s => s.id)} onReorder={onReorderSessions} sensors={dndSensors}>
+              {content}
+            </ReorderableList>
+          )
+        : undefined
+
+    inner = (
       <VirtualSessionList
         activeSessionId={activeSessionId}
         className={virtualClassName}
@@ -449,20 +475,20 @@ export function SidebarSessionsSection({
             </>
           ) : undefined
         }
+        scrollHeader={
+          virtualHasHeader ? (
+            <>
+              {scrollHeader}
+              {sectionHeader}
+            </>
+          ) : undefined
+        }
         showProfileTags={showProfileTags}
         sortable={sessionsDraggable}
         workingSessionIdSet={workingSessionIdSet}
+        wrapRows={wrapRows}
       />
     )
-
-    inner =
-      sessionsDraggable && onReorderSessions ? (
-        <ReorderableList ids={sessions.map(s => s.id)} onReorder={onReorderSessions} sensors={dndSensors}>
-          {virtual}
-        </ReorderableList>
-      ) : (
-        virtual
-      )
   } else if (sessionsDraggable && onReorderSessions) {
     inner = (
       <ReorderableList ids={sessions.map(s => s.id)} onReorder={onReorderSessions} sensors={dndSensors}>
@@ -518,15 +544,7 @@ export function SidebarSessionsSection({
   return (
     <RenameSessionDialogHost>
       <SidebarGroup className={rootClassName}>
-        <SidebarSectionHeader
-          action={headerAction}
-          collapsible={collapsible}
-          icon={labelIcon}
-          label={label}
-          meta={labelMeta}
-          onToggle={onToggle}
-          open={sectionOpen}
-        />
+        {!virtualHasHeader && sectionHeader}
         {isFlexFill ? (
           sectionOpen && (
             <SidebarGroupContent

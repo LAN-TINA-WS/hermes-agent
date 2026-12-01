@@ -940,9 +940,22 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     return { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingEntering, pendingLeaving }
   }
 
-  const isEffectiveCollapsed = (index: number) => childMotionState(index).effectivelyCollapsed
+  const motionStates = tracks.map((_, i) => childMotionState(i))
+  const isEffectiveCollapsed = (index: number) => motionStates[index].effectivelyCollapsed
+  const isAnimatingFixed = (index: number) => {
+    const m = motionStates[index]
 
-  const growable = tracks.map((_, i) => i).filter(i => !isEffectiveCollapsed(i) && !tracks[i].minimized)
+    return Boolean(m.anim || m.pendingLeaving || m.pendingEntering || m.frozenByParent)
+  }
+
+  // Animating / parent-frozen tracks render as fixed `flex: 0 0 <px>` (`flex-grow: 0`).
+  // Excluding them from `growable` keeps non-animating flex siblings normalized to
+  // `sum(flex-grow) === 1` — otherwise a collapsing side whose `track` flipped to `null`
+  // steals grow weight from main, leaving dead space on the far edge and pulling the
+  // collapsing sidebar toward the middle of the window.
+  const growable = tracks
+    .map((_, i) => i)
+    .filter(i => !isEffectiveCollapsed(i) && !tracks[i].minimized && !isAnimatingFixed(i))
   const allFixed = growable.length > 0 && growable.every(i => tracks[i].track !== null)
 
   // Only an uncapped fixed track may absorb leftover. A maxWidth/maxHeight
@@ -994,7 +1007,7 @@ export function TreeSplit({ node, root, rootRow }: { node: SplitNode; root?: boo
     >
       {tracks.map(({ child, minimized, narrowCollapsed, sizing, track }, i) => {
         const { anim, effectivelyCollapsed, entering, frozenByParent, knownPx, leaving, pendingEntering, pendingLeaving } =
-          childMotionState(i)
+          motionStates[i]
 
         const partner = effectivelyCollapsed ? -1 : seamPartner(i)
         const absorbs = i === absorberIndex

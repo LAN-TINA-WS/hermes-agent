@@ -1,7 +1,7 @@
 import { useSortable } from '@dnd-kit/sortable'
 import { useStore } from '@nanostores/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { type CSSProperties, type FC, type ReactNode, useCallback, useEffect, useMemo, useRef } from 'react'
+import { type CSSProperties, type FC, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -39,9 +39,13 @@ export interface VirtualSessionListProps {
   onTogglePin: (sessionId: string) => void
   pinned: boolean
   isSessionPinned?: (session: SessionInfo) => boolean
+  /** Leading sections (e.g. Pinned + section header) that scroll INSIDE the same scroller above virtualized rows. */
+  scrollHeader?: ReactNode
   scrollFooter?: ReactNode
   showProfileTags?: boolean
   sortable: boolean
+  /** Optional wrapper around ONLY the virtualized rows block (keeps sibling DndContexts in scrollHeader un-nested). */
+  wrapRows?: (content: ReactNode) => ReactNode
   workingSessionIdSet: Set<string>
 }
 
@@ -58,15 +62,45 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   onTogglePin,
   pinned,
   isSessionPinned,
+  scrollHeader,
   scrollFooter,
   showProfileTags = false,
   sortable,
+  wrapRows,
   workingSessionIdSet
 }) => {
   const { t } = useI18n()
   const dividerLabels = t.sidebar.dateDivider
   const fontSize = useStore($fontSize)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const headerRef = useRef<HTMLDivElement | null>(null)
+  const [scrollMargin, setScrollMargin] = useState(0)
+
+  useLayoutEffect(() => {
+    const header = headerRef.current
+
+    if (!header || !scrollHeader) {
+      setScrollMargin(0)
+
+      return
+    }
+
+    const syncHeight = () => {
+      const next = Math.round(header.getBoundingClientRect().height || header.offsetHeight)
+      setScrollMargin(prev => (prev === next ? prev : next))
+    }
+
+    syncHeight()
+
+    if (typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    const ro = new ResizeObserver(syncHeight)
+    ro.observe(header)
+
+    return () => ro.disconnect()
+  }, [scrollHeader])
 
   // Toggle data-scrolled-top directly on the DOM node (zero React re-renders on scroll)
   // so the top scroll feather activates smoothly only once scrolled past 2px.
@@ -103,15 +137,22 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.
     initialRect: { height: 600, width: 240 },
-    overscan: OVERSCAN_ROWS
+    overscan: OVERSCAN_ROWS,
+    scrollMargin
   })
 
   useEffect(() => $fontSize.listen(() => virtualizer.measure()), [virtualizer])
+  useEffect(() => {
+    virtualizer.measure()
+  }, [scrollMargin, virtualizer])
 
   const virtualItems = virtualizer.getVirtualItems()
   const totalSize = virtualizer.getTotalSize()
-  const paddingTop = virtualItems[0]?.start ?? 0
-  const paddingBottom = Math.max(0, totalSize - (virtualItems[virtualItems.length - 1]?.end ?? 0))
+  const appliedMargin = virtualizer.options.scrollMargin
+  const paddingTop = virtualItems.length > 0 ? Math.max(0, virtualItems[0].start - appliedMargin) : 0
+  const lastRelativeEnd =
+    virtualItems.length > 0 ? Math.max(0, virtualItems[virtualItems.length - 1].end - appliedMargin) : 0
+  const paddingBottom = Math.max(0, totalSize - lastRelativeEnd)
 
   const rows = virtualItems.map(virtualItem => {
     const row = listRows[virtualItem.index]
@@ -175,9 +216,18 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     .filter(token => token && !/^(?:compact:|overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
     .join(' ')
 
-  // When sortable, the caller wraps this in a ReorderableList that owns the
-  // DndContext + SortableContext (keyed on the same ids); the virtualized rows
-  // just consume that context via useSortable.
+  const rowsContent = (
+    <div
+      className="grid gap-0.5 pt-1"
+      style={{
+        paddingBottom: `${paddingBottom + (scrollFooter ? 4 : 20)}px`,
+        paddingTop: paddingTop > 0 ? `${paddingTop + 4}px` : undefined
+      }}
+    >
+      {rows}
+    </div>
+  )
+
   return (
     <div
       className={cn(
@@ -186,15 +236,8 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       )}
       ref={scrollerRef}
     >
-      <div
-        className="grid gap-0.5 pt-1"
-        style={{
-          paddingBottom: `${paddingBottom + (scrollFooter ? 4 : 20)}px`,
-          paddingTop: paddingTop > 0 ? `${paddingTop + 4}px` : undefined
-        }}
-      >
-        {rows}
-      </div>
+      {scrollHeader ? <div ref={headerRef}>{scrollHeader}</div> : null}
+      {wrapRows ? wrapRows(rowsContent) : rowsContent}
       {scrollFooter ? <div className="pb-5">{scrollFooter}</div> : null}
     </div>
   )
