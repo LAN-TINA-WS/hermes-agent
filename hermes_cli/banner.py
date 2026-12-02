@@ -204,8 +204,39 @@ def _check_via_rev(local_rev: str) -> Optional[int]:
     return 0 if upstream_rev == local_rev else UPDATE_AVAILABLE_NO_COUNT
 
 
+def _resolve_origin_branch(repo_dir: Path) -> str:
+    """Resolve the default branch on ``origin`` without spawning git.
+
+    Reads ``.git/refs/remotes/origin/HEAD`` directly (handling worktree
+    ``.git`` pointer files too) so forks whose default branch is not ``main``
+    (e.g. ``hermesv20``) compare against ``origin/<branch>`` cleanly while
+    preserving ``"main"`` when no symbolic origin HEAD exists.
+    """
+    try:
+        dot_git = repo_dir / ".git"
+        git_dir = dot_git
+        if dot_git.is_file():
+            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("gitdir:"):
+                resolved = Path(raw[len("gitdir:"):].strip())
+                git_dir = resolved if resolved.is_absolute() else (repo_dir / resolved)
+        origin_head = git_dir / "refs" / "remotes" / "origin" / "HEAD"
+        if origin_head.is_file():
+            ref = origin_head.read_text(encoding="utf-8", errors="replace").strip()
+            prefix = "ref: refs/remotes/origin/"
+            if ref.startswith(prefix):
+                branch = ref[len(prefix):].strip()
+                if branch:
+                    return branch
+    except Exception:
+        pass
+    return "main"
+
+
 def _check_via_local_git(repo_dir: Path) -> Optional[int]:
-    """Count commits behind origin/main in a local checkout."""
+    """Count commits behind origin/<default-branch> in a local checkout."""
+    target_branch = _resolve_origin_branch(repo_dir)
+    target_ref = f"origin/{target_branch}"
     origin_url = _git_stdout(["remote", "get-url", "origin"], cwd=repo_dir)
     if _is_official_ssh_remote(origin_url):
         head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
@@ -230,11 +261,11 @@ def _check_via_local_git(repo_dir: Path) -> Optional[int]:
         # An unscoped ``git fetch origin`` transfers every remote head (~1,400
         # on this repo — measured 3.0 s vs 0.55 s scoped) and can burn the full
         # 10 s timeout on slow links. ``cmd_update`` already scopes its fetch
-        # for the same reason. Modern git updates the ``origin/main`` tracking
-        # ref on a scoped fetch, so the ``HEAD..origin/main`` count below is
+        # for the same reason. Modern git updates the ``origin/<branch>`` tracking
+        # ref on a scoped fetch, so the ``HEAD..origin/<branch>`` count below is
         # unaffected; the shallow path compares against FETCH_HEAD, which a
         # scoped fetch also updates.
-        fetch_args = ["git", "fetch", "origin", "main"]
+        fetch_args = ["git", "fetch", "origin", target_branch]
         if is_shallow:
             fetch_args += ["--depth", "1"]
         fetch_args.append("--quiet")
@@ -247,21 +278,26 @@ def _check_via_local_git(repo_dir: Path) -> Optional[int]:
         pass  # Offline or timeout — use stale refs, that's fine
 
     if is_shallow:
-        # No history to count across the shallow boundary. `origin/main` may not
-        # be a tracking ref in a `clone --depth 1`, so prefer FETCH_HEAD (just
-        # updated by the fetch above) and fall back to origin/main.
-        head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
-        target_rev = (
-            _git_stdout(["rev-parse", "FETCH_HEAD"], cwd=repo_dir)
-            or _git_stdout(["rev-parse", "origin/main"], cwd=repo_dir)
-        )
-        if not head_rev or not target_rev:
-            return None
-        return 0 if head_rev == target_rev else UPDATE_AVAILABLE_NO_COUNT
+        # On a shallow clone with no common ancestor across the shallow boundary,
+        # `rev-list --count` would walk the entire remote history and report a
+        # bogus count. Check merge-base first: when HEAD and target_ref DO share
+        # ancestry (e.g. local commits ahead of origin/<branch>), counting
+        # `HEAD..<target_ref>` is exact and avoids misreporting ahead-only
+        # checkouts as "update available".
+        merge_base = _git_stdout(["merge-base", "HEAD", target_ref], cwd=repo_dir)
+        if not merge_base:
+            head_rev = _git_stdout(["rev-parse", "HEAD"], cwd=repo_dir)
+            target_rev = (
+                _git_stdout(["rev-parse", "FETCH_HEAD"], cwd=repo_dir)
+                or _git_stdout(["rev-parse", target_ref], cwd=repo_dir)
+            )
+            if not head_rev or not target_rev:
+                return None
+            return 0 if head_rev == target_rev else UPDATE_AVAILABLE_NO_COUNT
 
     try:
         result = subprocess.run(
-            ["git", "rev-list", "--count", "HEAD..origin/main"],
+            ["git", "rev-list", "--count", f"HEAD..{target_ref}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=5,
             cwd=str(repo_dir),
@@ -404,10 +440,11 @@ def get_git_banner_state(repo_dir: Optional[Path] = None) -> Optional[dict]:
             pass
         return None
 
-    upstream = _git_short_hash(repo_dir, "origin/main")
+    target_ref = f"origin/{_resolve_origin_branch(repo_dir)}"
+    upstream = _git_short_hash(repo_dir, target_ref)
     local = _git_short_hash(repo_dir, "HEAD")
     if not upstream or not local:
-        # Live-git lookup failed (e.g. shallow clone without origin/main).
+        # Live-git lookup failed (e.g. shallow clone without origin/<branch>).
         # Fall back to the baked build SHA if available.
         try:
             from hermes_cli.build_info import get_build_sha
@@ -421,7 +458,7 @@ def get_git_banner_state(repo_dir: Optional[Path] = None) -> Optional[dict]:
     ahead = 0
     try:
         result = subprocess.run(
-            ["git", "rev-list", "--count", "origin/main..HEAD"],
+            ["git", "rev-list", "--count", f"{target_ref}..HEAD"],
             capture_output=True,
             text=True,
             encoding="utf-8",

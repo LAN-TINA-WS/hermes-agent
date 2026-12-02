@@ -4771,6 +4771,9 @@ def _recent_upstream_commits(n: int = 20) -> List[Dict[str, Any]]:
         }
         if sys.platform == "win32":
             run_kwargs["creationflags"] = windows_hide_flags()
+        from hermes_cli.banner import _resolve_origin_branch
+
+        target_ref = f"origin/{_resolve_origin_branch(PROJECT_ROOT)}"
         out = subprocess.run(
             [
                 "git",
@@ -4778,7 +4781,7 @@ def _recent_upstream_commits(n: int = 20) -> List[Dict[str, Any]]:
                 str(PROJECT_ROOT),
                 "log",
                 "--format=%H%x1f%s%x1f%an%x1f%ct",
-                "HEAD..origin/main",
+                f"HEAD..{target_ref}",
                 f"-n{int(n)}",
             ],
             **run_kwargs,
