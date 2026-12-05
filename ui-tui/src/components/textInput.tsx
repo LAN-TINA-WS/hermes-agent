@@ -3,6 +3,8 @@ import * as Ink from '@hermes/ink'
 import { type MutableRefObject, useEffect, useMemo, useRef, useState } from 'react'
 
 import { setInputSelection } from '../app/inputSelectionStore.js'
+import type { Notice } from '../app/interfaces.js'
+import { getUiState, patchUiState } from '../app/uiStore.js'
 import { readClipboardText, writeClipboardText } from '../lib/clipboard.js'
 import { cursorLayout, offsetFromPosition } from '../lib/inputMetrics.js'
 import {
@@ -1137,7 +1139,7 @@ export function TextInput({
         if (range) {
           const text = vRef.current.slice(range.start, range.end)
 
-          void writeClipboardText(text)
+          void copySelectionToClipboard(text)
         }
 
         return
@@ -1418,7 +1420,7 @@ export function TextInput({
           const decision = decideRightClickAction(vRef.current, selRange())
 
           if (decision.action === 'copy') {
-            void writeClipboardText(decision.text)
+            void copySelectionToClipboard(decision.text)
 
             return
           }
@@ -1506,6 +1508,88 @@ interface TextInputProps {
 }
 
 export type RightClickDecision = { action: 'copy'; text: string } | { action: 'paste' }
+
+export const CLIPBOARD_COPY_FAILED_NOTICE_KEY = 'clipboard.copy_failed'
+export const CLIPBOARD_COPY_FAILED_NOTICE_TEXT = '✕ clipboard copy failed'
+const CLIPBOARD_COPY_FAILED_TTL_MS = 4000
+
+let copyFailNoticeTimer: ReturnType<typeof setTimeout> | null = null
+let copyFailNoticeSeq = 0
+let copyFailPriorSticky: Notice | null = null
+
+export function clearClipboardCopyFailure(): void {
+  if (copyFailNoticeTimer !== null) {
+    clearTimeout(copyFailNoticeTimer)
+    copyFailNoticeTimer = null
+  }
+
+  const prior = copyFailPriorSticky
+  copyFailPriorSticky = null
+
+  if (getUiState().notice?.key === CLIPBOARD_COPY_FAILED_NOTICE_KEY) {
+    patchUiState({ notice: prior })
+  }
+}
+
+export function reportClipboardCopyFailure(ttlMs = CLIPBOARD_COPY_FAILED_TTL_MS): void {
+  if (copyFailNoticeTimer !== null) {
+    clearTimeout(copyFailNoticeTimer)
+    copyFailNoticeTimer = null
+  }
+
+  const current = getUiState().notice
+
+  if (current?.key !== CLIPBOARD_COPY_FAILED_NOTICE_KEY) {
+    copyFailPriorSticky = current && current.kind !== 'ttl' ? current : null
+  }
+
+  const id = `${CLIPBOARD_COPY_FAILED_NOTICE_KEY}:${++copyFailNoticeSeq}`
+
+  patchUiState({
+    notice: {
+      id,
+      key: CLIPBOARD_COPY_FAILED_NOTICE_KEY,
+      kind: 'ttl',
+      level: 'error',
+      text: CLIPBOARD_COPY_FAILED_NOTICE_TEXT,
+      ttl_ms: ttlMs
+    }
+  })
+
+  copyFailNoticeTimer = setTimeout(() => {
+    copyFailNoticeTimer = null
+    const prior = copyFailPriorSticky
+    copyFailPriorSticky = null
+
+    if (getUiState().notice?.id === id) {
+      patchUiState({ notice: prior })
+    }
+  }, ttlMs)
+  copyFailNoticeTimer.unref?.()
+}
+
+export async function copySelectionToClipboard(
+  text: string,
+  writer: (value: string) => Promise<boolean> = writeClipboardText,
+  onFailure: () => void = reportClipboardCopyFailure,
+  onSuccess: () => void = clearClipboardCopyFailure
+): Promise<boolean> {
+  try {
+    const ok = await writer(text)
+
+    if (ok) {
+      onSuccess()
+
+      return true
+    }
+  } catch {
+    // Fall through to surface copy failure feedback.
+  }
+
+  onFailure()
+
+  return false
+}
 
 /**
  * Decide what right-click should do on the composer:

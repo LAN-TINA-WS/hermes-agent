@@ -1,6 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { decideRightClickAction } from '../components/textInput.js'
+import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
+import {
+  clearClipboardCopyFailure,
+  CLIPBOARD_COPY_FAILED_NOTICE_KEY,
+  CLIPBOARD_COPY_FAILED_NOTICE_TEXT,
+  copySelectionToClipboard,
+  decideRightClickAction,
+  reportClipboardCopyFailure
+} from '../components/textInput.js'
 
 describe('decideRightClickAction', () => {
   it('returns paste when there is no selection', () => {
@@ -44,5 +52,92 @@ describe('decideRightClickAction', () => {
       action: 'copy',
       text: '  spaced  '
     })
+  })
+})
+
+describe('copySelectionToClipboard failure feedback (H-07)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    clearClipboardCopyFailure()
+    resetUiState()
+  })
+
+  afterEach(() => {
+    clearClipboardCopyFailure()
+    resetUiState()
+    vi.useRealTimers()
+  })
+
+  it('surfaces an error notice when clipboard write returns false and clears after TTL', async () => {
+    const writer = vi.fn().mockResolvedValue(false)
+
+    await expect(copySelectionToClipboard('selected draft', writer)).resolves.toBe(false)
+    expect(writer).toHaveBeenCalledWith('selected draft')
+    expect(getUiState().notice).toMatchObject({
+      key: CLIPBOARD_COPY_FAILED_NOTICE_KEY,
+      kind: 'ttl',
+      level: 'error',
+      text: CLIPBOARD_COPY_FAILED_NOTICE_TEXT
+    })
+
+    vi.advanceTimersByTime(4000)
+    expect(getUiState().notice).toBeNull()
+  })
+
+  it('surfaces an error notice when clipboard write rejects', async () => {
+    const writer = vi.fn().mockRejectedValue(new Error('ENAMETOOLONG'))
+
+    await expect(copySelectionToClipboard('selected draft', writer)).resolves.toBe(false)
+    expect(getUiState().notice).toMatchObject({
+      key: CLIPBOARD_COPY_FAILED_NOTICE_KEY,
+      level: 'error',
+      text: CLIPBOARD_COPY_FAILED_NOTICE_TEXT
+    })
+  })
+
+  it('clears a stale copy-failure notice when a subsequent copy succeeds', async () => {
+    const failWriter = vi.fn().mockResolvedValue(false)
+    const okWriter = vi.fn().mockResolvedValue(true)
+
+    await expect(copySelectionToClipboard('first', failWriter)).resolves.toBe(false)
+    expect(getUiState().notice?.key).toBe(CLIPBOARD_COPY_FAILED_NOTICE_KEY)
+
+    await expect(copySelectionToClipboard('second', okWriter)).resolves.toBe(true)
+    expect(getUiState().notice).toBeNull()
+  })
+
+  it('restores a standing sticky notice after the copy-failure TTL expires', async () => {
+    const sticky = {
+      id: 'credits.warn90',
+      key: 'credits.warn90',
+      kind: 'sticky' as const,
+      level: 'warn' as const,
+      text: '⚠ 90% used'
+    }
+    patchUiState({ notice: sticky })
+
+    reportClipboardCopyFailure(2000)
+    // A second failure while active must not lose the original sticky notice.
+    reportClipboardCopyFailure(2000)
+    expect(getUiState().notice?.key).toBe(CLIPBOARD_COPY_FAILED_NOTICE_KEY)
+
+    vi.advanceTimersByTime(2000)
+    expect(getUiState().notice).toEqual(sticky)
+  })
+
+  it('does not overwrite a newer unrelated notice when the copy-failure TTL expires', () => {
+    reportClipboardCopyFailure(2000)
+    const newer = {
+      id: 'credits.restored',
+      key: 'credits.restored',
+      kind: 'ttl' as const,
+      level: 'success' as const,
+      text: '✓ restored',
+      ttl_ms: 8000
+    }
+    patchUiState({ notice: newer })
+
+    vi.advanceTimersByTime(2000)
+    expect(getUiState().notice).toEqual(newer)
   })
 })

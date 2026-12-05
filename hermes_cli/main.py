@@ -9069,15 +9069,23 @@ def _finalize_update_output(state):
             pass
 
 
-def _resolve_update_branch(args) -> str:
+def _resolve_update_branch(args, repo_dir: Optional[Path] = None) -> str:
     """Normalize ``args.branch`` into a non-empty branch name.
 
-    Centralizes the "default to main, accept --branch override, treat empty
-    or whitespace-only values as the default" parsing so every consumer of
-    ``--branch`` (check path, git-update path, ZIP-fallback path) agrees on
-    the same answer.
+    Honors an explicit non-empty ``--branch`` override. When omitted (or empty
+    / whitespace-only), resolves the checkout's ``origin/HEAD`` default branch
+    via :func:`hermes_cli.banner._resolve_origin_branch` (falling back to
+    ``"main"`` when no ``origin/HEAD`` exists) so ``hermes update --check``,
+    ``hermes update``, Web Dashboard updates, and the startup update banner
+    all agree on the installation's default branch.
     """
-    return (getattr(args, "branch", None) or "main").strip() or "main"
+    explicit = (getattr(args, "branch", None) or "").strip()
+    if explicit:
+        return explicit
+    from hermes_cli.banner import _resolve_origin_branch
+
+    target_root = repo_dir if repo_dir is not None else PROJECT_ROOT
+    return _resolve_origin_branch(target_root)
 
 
 def _size_delta_label(saved_mb: float) -> str:
@@ -9133,7 +9141,7 @@ def cmd_update(args):
         branch = _resolve_update_branch(args)
         _cmd_update_check(
             branch=branch,
-            branch_explicit=bool(getattr(args, "branch", None)),
+            branch_explicit=bool((getattr(args, "branch", None) or "").strip()),
         )
         return
 

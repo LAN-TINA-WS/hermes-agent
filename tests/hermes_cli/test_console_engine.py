@@ -339,3 +339,98 @@ def test_execute_handler_string_exit_returns_error_not_crash(_isolate_hermes_hom
     assert result.output
 
 
+def test_cron_run_completed_oneshot_returns_error_and_preserves_record(_isolate_hermes_home):
+    """H-02: `cron run <job>` on a completed one-shot must report an error
+    instead of falsely printing Triggered and deleting the record on next scan."""
+    from cron.jobs import claim_dispatch, create_job, get_due_jobs, get_job, mark_job_run
+
+    job = create_job(prompt="one-shot work", schedule="30m", name="done-once", repeat=1)
+    assert claim_dispatch(job["id"]) is True
+    mark_job_run(job["id"], success=True)
+
+    engine = HermesConsoleEngine()
+    res = engine.execute(f"cron run {job['id']}", confirmed=True)
+    assert res.status == "error"
+    assert "completed" in res.output.lower()
+
+    assert get_due_jobs() == []
+    stored = get_job(job["id"])
+    assert stored is not None
+    assert stored["state"] == "completed"
+    assert stored["enabled"] is False
+    assert stored["repeat"] == {"times": 1, "completed": 1}
+    assert stored["last_status"] == "ok"
+
+
+def test_cron_resume_past_oneshot_returns_console_error(_isolate_hermes_home):
+    from datetime import datetime, timedelta, timezone
+    from cron.jobs import save_jobs
+
+    past = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
+    save_jobs([{
+        "id": "past-once",
+        "name": "past-once",
+        "prompt": "old",
+        "schedule": {"kind": "once", "run_at": past, "display": "once"},
+        "repeat": {"times": 1, "completed": 0},
+        "enabled": False,
+        "state": "paused",
+        "next_run_at": None,
+        "last_run_at": None,
+        "deliver": "local",
+    }])
+
+    res = HermesConsoleEngine().execute("cron resume past-once", confirmed=True)
+    assert res.status == "error"
+    assert "in the past" in res.output.lower()
+
+
+def test_cron_resume_recently_completed_oneshot_returns_error(_isolate_hermes_home, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from cron.jobs import get_due_jobs, get_job, save_jobs
+
+    now = datetime(2026, 7, 6, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+    recent = (now - timedelta(seconds=5)).isoformat()
+    save_jobs([{
+        "id": "recent-done",
+        "name": "recent-done",
+        "prompt": "done",
+        "schedule": {"kind": "once", "run_at": recent, "display": "once"},
+        "repeat": {"times": 1, "completed": 1},
+        "enabled": False,
+        "state": "completed",
+        "next_run_at": None,
+        "last_run_at": recent,
+        "last_status": "ok",
+        "deliver": "local",
+    }])
+
+    res = HermesConsoleEngine().execute("cron resume recent-done", confirmed=True)
+    assert res.status == "error"
+    assert "completed" in res.output.lower()
+    assert get_due_jobs() == []
+    stored = get_job("recent-done")
+    assert stored is not None
+    assert stored["state"] == "completed"
+    assert stored["enabled"] is False
+    assert stored["next_run_at"] is None
+
+
+def test_cron_resume_completed_finite_recurring_returns_error(_isolate_hermes_home):
+    from cron.jobs import create_job, get_job, mark_job_run
+
+    job = create_job(prompt="finite work", schedule="every 1h", name="finite-int", repeat=1)
+    mark_job_run(job["id"], success=True)
+
+    res = HermesConsoleEngine().execute(f"cron resume {job['id']}", confirmed=True)
+    assert res.status == "error"
+    assert "completed" in res.output.lower()
+    stored = get_job(job["id"])
+    assert stored is not None
+    assert stored["state"] == "completed"
+    assert stored["enabled"] is False
+    assert stored["next_run_at"] is None
+    assert stored["repeat"] == {"times": 1, "completed": 1}
+
+

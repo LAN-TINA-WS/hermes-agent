@@ -47,6 +47,40 @@ import logging
 logger = logging.getLogger(__name__)
 
 
+def _normalize_route_id(value: Any, *, field_name: str = "id") -> Optional[str]:
+    """Normalize a configured route discriminator ID to ``str`` or ``None``.
+
+    Accepts ``None``, ``str``, or non-boolean ``int`` (so bare YAML integers
+    such as ``chat_id: 1234567890`` or ``chat_id: -1001234567890`` match
+    string inbound IDs). Rejects ``bool`` and other unsupported types with
+    ``ValueError``.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"invalid {field_name}: boolean values are not valid IDs ({value!r})")
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        normalized = value.strip()
+        return normalized or None
+    raise ValueError(
+        f"invalid {field_name}: expected string or integer, got {type(value).__name__}"
+    )
+
+
+def _normalize_inbound_id(value: Any) -> Optional[str]:
+    """Normalize an inbound source discriminator ID for matching."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        normalized = value.strip()
+        return normalized or None
+    return None
+
+
 @dataclass(frozen=True)
 class ProfileRoute:
     """A single routing rule that maps a platform scope to a profile."""
@@ -58,6 +92,17 @@ class ProfileRoute:
     chat_id: Optional[str] = None
     thread_id: Optional[str] = None
     enabled: bool = True
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "guild_id", _normalize_route_id(self.guild_id, field_name="guild_id")
+        )
+        object.__setattr__(
+            self, "chat_id", _normalize_route_id(self.chat_id, field_name="chat_id")
+        )
+        object.__setattr__(
+            self, "thread_id", _normalize_route_id(self.thread_id, field_name="thread_id")
+        )
 
     @property
     def specificity(self) -> int:
@@ -93,11 +138,15 @@ class ProfileRoute:
             return False
         if self.platform != platform:
             return False
-        if self.thread_id and self.thread_id != thread_id:
+        norm_thread_id = _normalize_inbound_id(thread_id)
+        norm_chat_id = _normalize_inbound_id(chat_id)
+        norm_parent_chat_id = _normalize_inbound_id(parent_chat_id)
+        norm_guild_id = _normalize_inbound_id(guild_id)
+        if self.thread_id and self.thread_id != norm_thread_id:
             return False
-        if self.chat_id and self.chat_id != chat_id and self.chat_id != parent_chat_id:
+        if self.chat_id and self.chat_id != norm_chat_id and self.chat_id != norm_parent_chat_id:
             return False
-        if self.guild_id and self.guild_id != guild_id:
+        if self.guild_id and self.guild_id != norm_guild_id:
             return False
         return True
 
@@ -134,14 +183,21 @@ def parse_profile_routes(raw: Optional[List[Dict[str, Any]]]) -> List[ProfileRou
         except (ValueError, ImportError):
             logger.warning("Skipping profile route %s: invalid profile name %r", name, profile)
             continue
+        try:
+            guild_id = _normalize_route_id(entry.get("guild_id"), field_name="guild_id")
+            chat_id = _normalize_route_id(entry.get("chat_id"), field_name="chat_id")
+            thread_id = _normalize_route_id(entry.get("thread_id"), field_name="thread_id")
+        except ValueError as exc:
+            logger.warning("Skipping profile route %s: %s", name, exc)
+            continue
         routes.append(
             ProfileRoute(
                 name=name,
                 platform=platform,
                 profile=profile,
-                guild_id=entry.get("guild_id"),
-                chat_id=entry.get("chat_id"),
-                thread_id=entry.get("thread_id"),
+                guild_id=guild_id,
+                chat_id=chat_id,
+                thread_id=thread_id,
                 enabled=entry.get("enabled", True),
             )
         )

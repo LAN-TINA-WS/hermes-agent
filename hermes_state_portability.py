@@ -8,10 +8,12 @@ own; methods access the host's attributes (``self._conn``, ``self.db_path``,
 module-level constants live in hermes_state_common.
 """
 
+import heapq
 import logging
 import json
+import math
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from agent.skill_commands import SKILL_SCAFFOLD_SQL_LIKE
 from hermes_state_common import (
@@ -291,12 +293,91 @@ class SessionPortabilityMixin:
         base["messages"] = [msg for seg in segments for msg in (seg.get("messages") or [])]
         return base
 
+    @staticmethod
+    def _order_sessions_parent_first(
+        items: List[Any],
+        *,
+        session_getter: Optional[Callable[[Any], Dict[str, Any]]] = None,
+    ) -> List[Any]:
+        """Topologically order session entries so parents precede children.
+
+        Preserves relative input order among independent sessions while
+        guaranteeing that within any parent -> child -> grandchild lineage
+        present in ``items``, ancestors are always emitted before descendants.
+        Malformed cycles are broken deterministically at the earliest-indexed
+        node on the cycle so every item is emitted exactly once.
+        """
+        n = len(items)
+        if n <= 1:
+            return list(items)
+
+        get_session = session_getter or (lambda item: item)
+        id_to_pos: Dict[str, int] = {}
+        parent_ids: List[str] = []
+        for pos, item in enumerate(items):
+            sess = get_session(item) or {}
+            sid = str(sess.get("id") or "").strip()
+            pid = str(sess.get("parent_session_id") or "").strip()
+            parent_ids.append(pid)
+            if sid and sid not in id_to_pos:
+                id_to_pos[sid] = pos
+
+        children: Dict[int, List[int]] = {pos: [] for pos in range(n)}
+        parent_pos_map: List[Optional[int]] = [None] * n
+        in_degree: List[int] = [0] * n
+        for pos, pid in enumerate(parent_ids):
+            parent_pos = id_to_pos.get(pid) if pid else None
+            if parent_pos is not None and parent_pos != pos:
+                children[parent_pos].append(pos)
+                parent_pos_map[pos] = parent_pos
+                in_degree[pos] += 1
+
+        ready = [pos for pos in range(n) if in_degree[pos] == 0]
+        heapq.heapify(ready)
+        emitted = [False] * n
+        ordered: List[Any] = []
+
+        def _emit(pos: int) -> None:
+            emitted[pos] = True
+            ordered.append(items[pos])
+            for child_pos in children[pos]:
+                if emitted[child_pos]:
+                    continue
+                in_degree[child_pos] -= 1
+                if in_degree[child_pos] == 0:
+                    heapq.heappush(ready, child_pos)
+
+        while len(ordered) < n:
+            if ready:
+                _emit(heapq.heappop(ready))
+                continue
+            # Only cyclic nodes (and descendants of cycles) remain. Walk parent
+            # pointers from the earliest unemitted node to locate a cycle and
+            # break it at its earliest-indexed member.
+            start = next(pos for pos in range(n) if not emitted[pos])
+            seen_idx: Dict[int, int] = {}
+            path: List[int] = []
+            cur: Optional[int] = start
+            while cur is not None and not emitted[cur] and cur not in seen_idx:
+                seen_idx[cur] = len(path)
+                path.append(cur)
+                cur = parent_pos_map[cur]
+            if cur is not None and cur in seen_idx:
+                cycle_nodes = path[seen_idx[cur]:]
+                break_pos = min(cycle_nodes)
+            else:
+                break_pos = start
+            _emit(break_pos)
+
+        return ordered
+
     def export_all(self, source: str = None) -> List[Dict[str, Any]]:
         """
         Export all sessions (with messages) as a list of dicts.
         Suitable for writing to a JSONL file for backup/analysis.
         """
         sessions = self.search_sessions(source=source, limit=100000)
+        sessions = self._order_sessions_parent_first(sessions)
         results = []
         for session in sessions:
             messages = self.get_messages(session["id"])
@@ -332,12 +413,33 @@ class SessionPortabilityMixin:
 
     @staticmethod
     def _float_or_none(value: Any) -> Optional[float]:
-        if value is None:
+        if value is None or isinstance(value, bool):
             return None
         try:
-            return float(value)
+            parsed = float(value)
         except (TypeError, ValueError):
             return None
+        return parsed if math.isfinite(parsed) else None
+
+    @staticmethod
+    def _bool_flag_or_zero(value: Any) -> int:
+        if value is None:
+            return 0
+        if isinstance(value, bool):
+            return 1 if value else 0
+        if isinstance(value, (int, float)):
+            return 1 if value else 0
+        if isinstance(value, str):
+            text = value.strip().lower()
+            if text in {"1", "true", "yes"}:
+                return 1
+            if text in {"0", "false", "no", ""}:
+                return 0
+            try:
+                return 1 if float(text) else 0
+            except ValueError:
+                return 0
+        return 1 if value else 0
 
     @staticmethod
     def _import_int_or_none(value: Any, field: str) -> Optional[int]:
@@ -546,13 +648,18 @@ class SessionPortabilityMixin:
                 "errors": errors,
             }
 
+        ordered_normalized = self._order_sessions_parent_first(
+            normalized,
+            session_getter=lambda item: item["session"],
+        )
+
         def _do(conn):
             imported_ids: List[str] = []
             skipped_ids: List[str] = []
             parent_updates: List[tuple[str, str]] = []
             detached = 0
 
-            for item in normalized:
+            for item in ordered_normalized:
                 raw = item["session"]
                 messages = item["messages"]
                 session_id = str(raw.get("id") or "").strip()
@@ -567,7 +674,9 @@ class SessionPortabilityMixin:
                 started_at = self._float_or_none(raw.get("started_at"))
                 if started_at is None:
                     started_at = time.time()
-                archived = 1 if raw.get("archived") else 0
+                archived = self._bool_flag_or_zero(raw.get("archived"))
+                pinned = self._bool_flag_or_zero(raw.get("pinned"))
+                last_read_at = self._float_or_none(raw.get("last_read_at"))
                 system_prompt_hash = self._store_system_prompt(
                     conn, raw.get("system_prompt")
                 )
@@ -582,7 +691,8 @@ class SessionPortabilityMixin:
                            cwd, git_branch, git_repo_root,
                            billing_provider, billing_base_url, billing_mode,
                            estimated_cost_usd, actual_cost_usd, cost_status, cost_source,
-                           pricing_version, title, api_call_count, archived
+                           pricing_version, title, api_call_count, archived,
+                           pinned, last_read_at
                        )
                        VALUES (
                            :id, :source, :user_id, :model, :model_config,
@@ -593,7 +703,8 @@ class SessionPortabilityMixin:
                            :billing_provider, :billing_base_url, :billing_mode,
                            :estimated_cost_usd, :actual_cost_usd, :cost_status,
                            :cost_source, :pricing_version, :title,
-                           :api_call_count, :archived
+                           :api_call_count, :archived,
+                           :pinned, :last_read_at
                        )""",
                     {
                         "id": session_id,
@@ -634,6 +745,8 @@ class SessionPortabilityMixin:
                         "title": raw.get("title"),
                         "api_call_count": self._int_or_default(raw.get("api_call_count")),
                         "archived": archived,
+                        "pinned": pinned,
+                        "last_read_at": last_read_at,
                     },
                 )
 

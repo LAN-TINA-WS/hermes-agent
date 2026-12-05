@@ -7784,6 +7784,28 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 current = row["parent_session_id"] if hasattr(row, "keys") else row[0]
         return list(reversed(chain)) or [session_id]
 
+    @staticmethod
+    def _lineage_order_by_sql(
+        session_ids: List[str],
+        column: str = "session_id",
+    ) -> Tuple[str, List[str]]:
+        """Build an ORDER BY clause ordering by lineage segment then row id.
+
+        Within a single segment, messages remain strictly ordered by
+        AUTOINCREMENT ``id`` (true insertion order, avoiding clock-regression
+        hazards). Across segments in a compression lineage, ordering by
+        segment position first (root -> child -> grandchild) guarantees
+        chronological display even when segments were imported out of order
+        and received reversed row IDs.
+        """
+        if len(session_ids) <= 1:
+            return "ORDER BY id", []
+        cases = " ".join(f"WHEN ? THEN {idx}" for idx in range(len(session_ids)))
+        return (
+            f"ORDER BY CASE {column} {cases} ELSE {len(session_ids)} END, id",
+            list(session_ids),
+        )
+
     def get_messages(
         self,
         session_id: str,
@@ -7831,11 +7853,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             params: list = [session_ids[0]]
         else:
             placeholders = ",".join("?" for _ in session_ids)
+            order_sql, order_params = self._lineage_order_by_sql(session_ids)
             sql = (
                 f"SELECT * FROM messages WHERE session_id IN ({placeholders})"
-                f"{active_clause} ORDER BY id"
+                f"{active_clause} {order_sql}"
             )
-            params = list(session_ids)
+            params = list(session_ids) + order_params
         if limit is not None or offset:
             # SQLite's OFFSET requires LIMIT; -1 means "no limit".
             sql += " LIMIT ? OFFSET ?"
@@ -8085,12 +8108,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             session_ids = self._session_lineage_root_to_tip(session_id)
 
         active_clause = "" if include_inactive else " AND active = 1"
+        order_sql, order_params = self._lineage_order_by_sql(session_ids)
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
                 f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders})"
-                # Order by AUTOINCREMENT id (true insertion order), NOT timestamp:
+                # Order by lineage segment (root -> tip) then AUTOINCREMENT id
+                # (true insertion order), NOT timestamp:
                 # append_message stamps rows with time.time(), which is not
                 # monotonic (WSL2, NTP steps, VM/laptop sleep resume). A later
                 # row can carry an earlier timestamp than its predecessor, and
@@ -8098,8 +8123,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # after its tool response, breaking tool-call/response adjacency
                 # and triggering an HTTP 400 on replay. This matches get_messages
                 # — see c03acca50 for the original fix.
-                f"{active_clause} ORDER BY id",
-                tuple(session_ids),
+                f"{active_clause} {order_sql}",
+                tuple(session_ids) + tuple(order_params),
             ).fetchall()
 
         return self._rows_to_conversation(
@@ -8313,15 +8338,17 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         output (see test_get_resume_conversations_matches_separate_reads).
         """
         session_ids = self._session_lineage_root_to_tip(session_id)
+        order_sql, order_params = self._lineage_order_by_sql(session_ids)
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
                 f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders}) AND active = 1 "
-                # ORDER BY id (insertion order) — see get_messages_as_conversation
-                # for why timestamp ordering is unsafe.
-                "ORDER BY id",
-                tuple(session_ids),
+                # ORDER BY lineage segment (root -> tip) then id (insertion
+                # order) — see get_messages_as_conversation for why timestamp
+                # ordering is unsafe and why segment order beats raw row id.
+                f"{order_sql}",
+                tuple(session_ids) + tuple(order_params),
             ).fetchall()
 
         # Tip rows are exactly the model-fed set (get_messages_as_conversation
@@ -8367,13 +8394,14 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         session_ids = self._session_lineage_root_to_tip(session_id)
         if len(session_ids) <= 1:
             return []
+        order_sql, order_params = self._lineage_order_by_sql(session_ids)
         with self._read_ctx() as conn:
             placeholders = ",".join("?" for _ in session_ids)
             rows = conn.execute(
                 f"SELECT session_id, {self._CONVERSATION_ROW_COLUMNS} "
                 f"FROM messages WHERE session_id IN ({placeholders}) AND active = 1 "
-                "ORDER BY id",
-                tuple(session_ids),
+                f"{order_sql}",
+                tuple(session_ids) + tuple(order_params),
             ).fetchall()
         ancestor_rows = [r for r in rows if r["session_id"] != session_id]
         if not ancestor_rows:

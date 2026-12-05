@@ -58,5 +58,59 @@ def test_prefetch_non_blocking():
         assert banner._update_result == 5
 
 
+def test_check_for_updates_supports_linked_worktree(tmp_path, monkeypatch):
+    """H-08: check_for_updates() detects linked worktrees and resolves commondir origin/HEAD."""
+    import subprocess
+    import hermes_cli.banner as banner
 
+    def git(cwd, *args):
+        subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=True,
+        )
 
+    bare = tmp_path / "remote.git"
+    bare.mkdir()
+    git(bare, "init", "--bare", "--initial-branch=hermesv20")
+
+    seed = tmp_path / "seed"
+    git(tmp_path, "clone", str(bare), str(seed))
+    git(seed, "config", "user.email", "test@example.com")
+    git(seed, "config", "user.name", "Test")
+    git(seed, "checkout", "-b", "hermesv20")
+    (seed / "file.txt").write_text("one\n", encoding="utf-8")
+    git(seed, "add", "file.txt")
+    git(seed, "commit", "-m", "c1")
+    git(seed, "push", "-u", "origin", "hermesv20")
+    git(bare, "symbolic-ref", "HEAD", "refs/heads/hermesv20")
+
+    clone = tmp_path / "clone"
+    git(tmp_path, "clone", str(bare), str(clone))
+
+    worktree = tmp_path / "wt"
+    git(clone, "worktree", "add", "-b", "wt-branch", str(worktree), "HEAD")
+
+    (seed / "file.txt").write_text("two\n", encoding="utf-8")
+    git(seed, "add", "file.txt")
+    git(seed, "commit", "-m", "c2")
+    git(seed, "push", "origin", "hermesv20")
+
+    fake_banner_file = worktree / "hermes_cli" / "banner.py"
+    fake_banner_file.parent.mkdir(parents=True, exist_ok=True)
+    fake_banner_file.write_text("# stub\n", encoding="utf-8")
+
+    hermes_home = tmp_path / "home"
+    hermes_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes_home))
+    monkeypatch.delenv("HERMES_REVISION", raising=False)
+    monkeypatch.setattr(banner, "__file__", str(fake_banner_file))
+    monkeypatch.setattr("hermes_cli.config.detect_install_method", lambda _root=None: "git")
+
+    assert (worktree / ".git").is_file()
+    assert banner._resolve_repo_dir() == worktree.resolve()
+    assert banner.check_for_updates() == 1

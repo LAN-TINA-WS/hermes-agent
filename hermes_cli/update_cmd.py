@@ -2189,17 +2189,24 @@ def _run_logged_subprocess(cmd, *, cwd=None, env=None):
     _log_only_write(result.stdout or "")
     return result
 
-def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
+def _cmd_update_check(branch: Optional[str] = None, *, branch_explicit: bool = False):
     """Implement ``hermes update --check``: fetch and report without installing.
 
-    ``branch`` selects which branch the check compares against. Default is
-    "main"; callers can pass another branch to ask "are there new commits
-    on origin/<branch>?" without performing the update.
+    ``branch`` selects which branch the check compares against. When omitted
+    or blank, defaults to the checkout's ``origin/HEAD`` branch (or ``"main"``
+    when no symbolic ``origin/HEAD`` exists); callers can pass another branch
+    to ask "are there new commits on origin/<branch>?" without performing the
+    update.
 
     ``branch_explicit`` is True iff the caller passed --branch on the CLI.
     Installs that can't honor non-default branches (e.g. Docker) surface a
     one-line notice instead of silently dropping the flag.
     """
+    branch = (branch or "").strip()
+    if not branch:
+        from hermes_cli.banner import _resolve_origin_branch
+
+        branch = _resolve_origin_branch(_m().PROJECT_ROOT)
     from hermes_cli.config import detect_install_method, recommended_update_command_for_method
     method = detect_install_method(_m().PROJECT_ROOT)
     if method == "docker":
@@ -2284,7 +2291,8 @@ def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False):
             upstream_exists = False
             compare_branch = f"origin/{branch}"
     else:
-        # Non-default branch: compare against origin/<branch> directly.
+        # Non-main branch (fork default branch or explicit --branch):
+        # compare against origin/<branch> directly.
         print("→ Fetching from origin...")
         fetch_result = subprocess.run(
             git_cmd + ["fetch"] + depth_args + ["origin", branch],

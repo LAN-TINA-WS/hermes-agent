@@ -1791,11 +1791,38 @@ def pause_job(job_id: str, reason: Optional[str] = None) -> Optional[Dict[str, A
     )
 
 
+def _reject_if_job_completed(job: Dict[str, Any], *, action: str) -> None:
+    """Raise ``ValueError`` if ``job`` is already completed or repeat-exhausted."""
+    repeat = job.get("repeat")
+    times = repeat.get("times") if isinstance(repeat, dict) else None
+    completed = repeat.get("completed", 0) if isinstance(repeat, dict) else 0
+    repeat_exhausted = (
+        isinstance(times, int)
+        and not isinstance(times, bool)
+        and times > 0
+        and isinstance(completed, int)
+        and not isinstance(completed, bool)
+        and completed >= times
+    )
+    if job.get("state") == "completed" or repeat_exhausted:
+        label = job.get("name") or job["id"]
+        if repeat_exhausted:
+            raise ValueError(
+                f"Cannot {action} completed job '{label}': repeat limit reached "
+                f"({completed}/{times}). Recreate the job or update its repeat/schedule to run it again."
+            )
+        raise ValueError(
+            f"Cannot {action} completed job '{label}': job has already completed. "
+            "Recreate the job or update its schedule to run it again."
+        )
+
+
 def resume_job(job_id: str) -> Optional[Dict[str, Any]]:
     """Resume a paused job and compute the next future run from now. Accepts a job ID or name."""
     job = resolve_job_ref(job_id)
     if not job:
         return None
+    _reject_if_job_completed(job, action="resume")
 
     next_run_at = compute_next_run(job["schedule"])
     if next_run_at is None and job["schedule"].get("kind") == "once":
@@ -1821,6 +1848,7 @@ def trigger_job(job_id: str) -> Optional[Dict[str, Any]]:
     job = resolve_job_ref(job_id)
     if not job:
         return None
+    _reject_if_job_completed(job, action="trigger")
     return update_job(
         job["id"],
         {
@@ -2685,6 +2713,26 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                                     completed,
                                     times,
                                 )
+                                continue
+                            if job.get("last_run_at") is not None:
+                                # Mirror claim_dispatch(): a prior run completed
+                                # normally, so retire and retain the terminal
+                                # completed record instead of deleting it as a
+                                # wedged claim.
+                                logger.info(
+                                    "Job '%s': one-shot dispatch limit reached (%d/%d) "
+                                    "with completed run — marking completed",
+                                    job.get("name", job.get("id", "?")),
+                                    completed,
+                                    times,
+                                )
+                                for rj in raw_jobs:
+                                    if rj["id"] == job["id"]:
+                                        rj["enabled"] = False
+                                        rj["state"] = "completed"
+                                        rj["next_run_at"] = None
+                                        needs_save = True
+                                        break
                                 continue
                             logger.info(
                                 "Job '%s': one-shot dispatch limit reached (%d/%d) "

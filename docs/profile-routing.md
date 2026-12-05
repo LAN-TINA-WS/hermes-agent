@@ -61,10 +61,12 @@ profile_routes:
 | `name` | yes | Human-readable route identifier (used in logs). |
 | `platform` | yes | Adapter platform: `discord`, `telegram`, `feishu`, `slack`, … |
 | `profile` | yes | Target profile name (must exist under `~/.hermes/profiles/<name>`). |
-| `guild_id` | no | Server/guild (Discord). |
-| `chat_id` | no | Channel/group/DM id. |
-| `thread_id` | no | Thread id within a channel. |
+| `guild_id` | no | Server/guild id (Discord). String recommended; bare YAML integers are normalized to strings. |
+| `chat_id` | no | Channel/group/DM id. String recommended (e.g. `"-1001234567890"`); bare YAML integers are normalized to strings. |
+| `thread_id` | no | Thread id within a channel. String recommended; bare YAML integers are normalized to strings. |
 | `enabled` | no | Default `true`; set `false` to disable a route without removing it. |
+
+> **ID types:** Quote `guild_id`, `chat_id`, and `thread_id` as strings in YAML to avoid formatting surprises (such as leading zeros). Bare YAML integers (like `1234567890` or `-1001234567890`) are automatically normalized to strings on load; boolean or non-scalar values are rejected and the route is skipped.
 
 ## Matching rules
 

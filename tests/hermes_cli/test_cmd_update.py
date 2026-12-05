@@ -71,6 +71,44 @@ def _patch_managed_uv(request):
         yield
 
 
+@pytest.fixture(autouse=True)
+def _isolate_windows_update_guards(request, monkeypatch):
+    """Keep cmd_update unit tests hermetic on live Windows machines.
+
+    Without these patches, running cmd_update tests on a machine with live
+    gateways, a desktop backend, or sibling test processes would trigger live
+    gateway pause/resume/kill, the Windows venv-holder exit(2) guard, or real
+    ``npm install --workspaces=false`` (via ``subprocess.Popen``) mutating the
+    repo's ``node_modules``.
+    """
+    from hermes_cli import main as hm, update_cmd
+
+    monkeypatch.setattr(hm, "_detect_venv_python_processes", lambda: [])
+    monkeypatch.setattr(hm, "_pause_windows_gateways_for_update", lambda: None)
+    monkeypatch.setattr(hm, "_resume_windows_gateways_after_update", lambda _state=None: None)
+    monkeypatch.setattr(hm, "_run_pre_update_backup", lambda _args=None: None)
+    monkeypatch.setattr(update_cmd, "_finish_dashboard_update_cleanup", lambda *_a, **_k: None)
+    monkeypatch.setattr("hermes_cli.gateway.find_gateway_pids", lambda *_a, **_k: [])
+
+    cls_name = request.cls.__name__ if request.cls is not None else ""
+    if cls_name not in {"TestCmdUpdateNpmLockfileCache", "TestNodeRuntimeNpmResolution"}:
+        monkeypatch.setattr(update_cmd, "_update_node_dependencies", lambda: [])
+        monkeypatch.setattr(hm, "_update_node_dependencies", lambda: [])
+        monkeypatch.setattr(hm, "_build_web_ui", lambda *_a, **_k: None)
+        monkeypatch.setattr(hm, "_desktop_packaged_executable", lambda *_a, **_k: None)
+        monkeypatch.setattr(hm, "_desktop_dist_exists", lambda *_a, **_k: False)
+        monkeypatch.setattr(
+            hm,
+            "_run_with_idle_timeout",
+            lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )
+        monkeypatch.setattr(
+            hm,
+            "_run_logged_subprocess",
+            lambda cmd, **_k: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+        )
+
+
 class TestCmdUpdateNpmLockfileCache:
     @staticmethod
     def _cache_file(hermes_root, project_root):
@@ -204,10 +242,11 @@ class TestCmdUpdateBranchFallback:
 
 
 
+    @patch("hermes_cli.banner._resolve_origin_branch", return_value="main")
     @patch("shutil.which", return_value=None)
     @patch("subprocess.run")
     def test_update_on_fork_checks_upstream_when_origin_up_to_date(
-        self, mock_run, _mock_which, mock_args, capsys
+        self, mock_run, _mock_which, _mock_origin_branch, mock_args, capsys
     ):
         """Regression for issue #26172: forks whose local HEAD already matches
         origin/main must still consult upstream/main before printing
@@ -610,10 +649,11 @@ class TestCmdUpdateCheckBranchFlag:
         commands = [" ".join(str(a) for a in c.args[0]) for c in mock_run.call_args_list]
         assert not any("rev-list" in c for c in commands), commands
 
+    @patch("hermes_cli.banner._resolve_origin_branch", return_value="main")
     @patch("hermes_cli.config.detect_install_method", return_value="git")
     @patch("subprocess.run")
     def test_check_default_main_still_prefers_upstream(
-        self, mock_run, _mock_method, capsys
+        self, mock_run, _mock_method, _mock_origin_branch, capsys
     ):
         """No --branch (or --branch=None) preserves the upstream-then-origin probe."""
         mock_run.side_effect = self._check_side_effect(
@@ -753,3 +793,122 @@ class TestNodeRuntimeNpmResolution:
             not call.args or not call.args[0] or call.args[0][0] != windows_npm
             for call in mock_run.call_args_list
         )
+
+
+class TestCmdUpdateOriginHeadDefaultBranch:
+    """H-01: Default CLI --check, CLI apply, and Web Dashboard update follow origin/HEAD."""
+
+    def test_resolve_update_branch_uses_origin_head_and_preserves_explicit_override(self, tmp_path):
+        from hermes_cli import main as hm
+
+        repo_v20 = tmp_path / "repo_v20"
+        origin_head = repo_v20 / ".git" / "refs" / "remotes" / "origin" / "HEAD"
+        origin_head.parent.mkdir(parents=True)
+        origin_head.write_text("ref: refs/remotes/origin/hermesv20\n", encoding="utf-8")
+
+        repo_plain = tmp_path / "repo_plain"
+        (repo_plain / ".git").mkdir(parents=True)
+
+        assert hm._resolve_update_branch(SimpleNamespace(branch=None), repo_dir=repo_v20) == "hermesv20"
+        assert hm._resolve_update_branch(SimpleNamespace(branch="   "), repo_dir=repo_v20) == "hermesv20"
+        assert hm._resolve_update_branch(SimpleNamespace(branch="custom-dev"), repo_dir=repo_v20) == "custom-dev"
+        assert hm._resolve_update_branch(SimpleNamespace(branch="main"), repo_dir=repo_v20) == "main"
+        assert hm._resolve_update_branch(SimpleNamespace(branch=None), repo_dir=repo_plain) == "main"
+
+    def test_real_git_repo_check_and_apply_default_to_origin_head(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """Real temp git repo with origin/HEAD -> hermesv20 (and NO main branch)."""
+        from hermes_cli import banner, main as hm, web_server
+
+        def git(cwd, *args):
+            res = subprocess.run(
+                ["git", *args],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=True,
+            )
+            return res.stdout.strip()
+
+        bare = tmp_path / "origin.git"
+        bare.mkdir()
+        git(bare, "init", "--bare", "--initial-branch=hermesv20")
+
+        seed = tmp_path / "seed"
+        git(tmp_path, "clone", str(bare), str(seed))
+        git(seed, "config", "user.email", "test@example.com")
+        git(seed, "config", "user.name", "Test")
+        git(seed, "checkout", "-b", "hermesv20")
+        (seed / "app.txt").write_text("v1\n", encoding="utf-8")
+        git(seed, "add", "app.txt")
+        git(seed, "commit", "-m", "initial commit")
+        git(seed, "push", "-u", "origin", "hermesv20")
+        git(bare, "symbolic-ref", "HEAD", "refs/heads/hermesv20")
+
+        checkout = tmp_path / "checkout"
+        git(tmp_path, "clone", str(bare), str(checkout))
+
+        # Advance origin/hermesv20 by 1 commit (there is still NO 'main' branch).
+        (seed / "app.txt").write_text("v2\n", encoding="utf-8")
+        git(seed, "add", "app.txt")
+        git(seed, "commit", "-m", "second commit")
+        git(seed, "push", "origin", "hermesv20")
+
+        monkeypatch.setattr(hm, "PROJECT_ROOT", checkout)
+        monkeypatch.setattr(web_server, "PROJECT_ROOT", checkout)
+        monkeypatch.setattr("hermes_cli.config.detect_install_method", lambda _root=None: "git")
+
+        # 1. Banner update check agrees on origin/hermesv20 -> 1 commit behind.
+        assert banner._resolve_origin_branch(checkout) == "hermesv20"
+        assert banner._check_via_local_git(checkout) == 1
+
+        # 2. Web Dashboard recent upstream commits agrees on origin/hermesv20.
+        commits = web_server._recent_upstream_commits(5)
+        assert len(commits) == 1
+        assert commits[0]["summary"] == "second commit"
+
+        # 3. Default `hermes update --check` (no --branch) targets origin/hermesv20, NOT main.
+        cmd_update(SimpleNamespace(check=True, branch=None))
+        check_out = capsys.readouterr().out
+        assert "1 commit behind origin/hermesv20" in check_out
+
+        # 4. Explicit `--branch main` still honors the user override (and fails cleanly since main is absent).
+        with pytest.raises(SystemExit) as exc_info:
+            cmd_update(SimpleNamespace(check=True, branch="main"))
+        assert exc_info.value.code == 1
+        err_out = capsys.readouterr().out
+        assert "Failed to fetch" in err_out or "not found" in err_out
+
+        # 5. Default `hermes update` apply path (same command Web Dashboard spawns as ["update"])
+        # fetches origin/hermesv20, stays on hermesv20, and fast-forwards against origin/hermesv20.
+        seen_cmds = []
+        real_run = subprocess.run
+
+        def spy_run(cmd, *a, **kw):
+            seen_cmds.append([str(c) for c in cmd])
+            if cmd and str(cmd[0]) == "git":
+                return real_run(cmd, *a, **kw)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("subprocess.run", side_effect=spy_run), \
+             patch("shutil.which", return_value=None), \
+             patch.object(hm, "_validate_critical_files_syntax", return_value=(True, None, None)), \
+             patch.object(hm, "_reload_updated_runtime_modules", return_value=None), \
+             patch.object(hm, "_upgrade_pip_before_lazy_refresh", return_value=None), \
+             patch.object(hm, "_refresh_active_lazy_features", return_value=True), \
+             patch.object(hm, "_update_node_dependencies", return_value=[]), \
+             patch("hermes_cli.config.get_missing_env_vars", return_value=[]), \
+             patch("hermes_cli.config.get_missing_config_fields", return_value=[]), \
+             patch("hermes_cli.config.check_config_version", return_value=(5, 5)), \
+             patch("hermes_cli.config.migrate_config", return_value={"env_added": [], "config_added": []}):
+            cmd_update(SimpleNamespace(check=False, branch=None, yes=True))
+
+        joined = [" ".join(c) for c in seen_cmds]
+        assert any("fetch origin hermesv20" in c for c in joined), joined
+        assert any("merge --ff-only origin/hermesv20" in c for c in joined), joined
+        assert not any("origin/main" in c or "fetch origin main" in c for c in joined), joined
+        assert (checkout / "app.txt").read_text(encoding="utf-8") == "v2\n"
+        assert git(checkout, "rev-parse", "--abbrev-ref", "HEAD") == "hermesv20"

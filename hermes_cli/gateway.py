@@ -7267,12 +7267,14 @@ def _gateway_command_inner(args):
                 from hermes_cli import gateway_windows
 
                 # On Windows, even without a registered Scheduled Task / Startup
-                # entry, gateway_windows.start() uses the safe detached
-                # pythonw.exe launcher.  Do not fall back to run_gateway() here:
-                # when invoked from a gateway-hosted agent/tool call, foreground
-                # run_gateway() is tied to the very gateway process we just
-                # stopped and can die before the replacement is stable.
-                gateway_windows.start()
+                # entry, gateway_windows.start(prompt_install=False) uses the
+                # safe detached launcher in the same no-start-on-login mode
+                # without prompting to register a login startup entry.  Do not
+                # fall back to run_gateway() here: when invoked from a
+                # gateway-hosted agent/tool call, foreground run_gateway() is
+                # tied to the very gateway process we just stopped and can die
+                # before the replacement is stable.
+                gateway_windows.start(prompt_install=False)
             else:
                 run_gateway(verbose=0)
             return

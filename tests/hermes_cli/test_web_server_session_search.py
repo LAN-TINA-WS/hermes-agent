@@ -141,3 +141,39 @@ def test_desktop_session_search_merges_id_matches_before_content_matches(monkeyp
         ]
     }
     assert _FakeSessionDB.opened_read_only is True
+
+
+def test_desktop_session_search_preserves_boolean_operators_and_cjk(tmp_path, monkeypatch):
+    """H-06: /api/sessions/search must not corrupt AND/OR/NOT into AND*/OR*/NOT*
+    or append literal '*' to CJK terms."""
+    from hermes_cli.web_routers import sessions as sessions_router
+    from hermes_state import SessionDB
+
+    db_path = tmp_path / "search_cjk.db"
+    db = SessionDB(db_path=db_path)
+    try:
+        db.create_session("s_both", source="cli")
+        db.append_message("s_both", role="user", content="茶 猫 both")
+        db.create_session("s_tea", source="cli")
+        db.append_message("s_tea", role="user", content="茶 tea")
+        db.create_session("s_cat", source="cli")
+        db.append_message("s_cat", role="user", content="猫 cat")
+    finally:
+        db.close()
+
+    monkeypatch.setattr(
+        sessions_router,
+        "_open_session_db_for_profile",
+        lambda _profile, read_only=True: SessionDB(db_path=db_path, read_only=read_only),
+    )
+
+    def _sids(query: str) -> set[str]:
+        resp = asyncio.run(web_server.search_sessions(q=query, limit=10))
+        return {r["session_id"] for r in resp["results"]}
+
+    assert _sids("茶 AND 猫") == {"s_both"}
+    assert _sids("茶 NOT 猫") == {"s_tea"}
+    assert _sids("茶 OR 猫") == {"s_both", "s_tea", "s_cat"}
+    assert _sids("tea OR cat") == {"s_tea", "s_cat"}
+    assert _sids("tea NOT cat") == {"s_tea"}
+

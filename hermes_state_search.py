@@ -1256,7 +1256,182 @@ class SessionSearchMixin:
         return run == 1
 
     @staticmethod
-    def _trigram_eligible_tokens(query: str) -> bool:
+    def _tokenize_search_query(query: str) -> List[Tuple[str, str]]:
+        """Tokenize a sanitized FTS5 query into ``("TERM", text)`` and ``("OP", op)``.
+
+        - Double-quoted phrases ``"..."`` are preserved verbatim as ``TERM``
+          (even if the quoted text is ``"AND"`` / ``"OR"`` / ``"NOT"``).
+        - Unquoted uppercase ``AND`` / ``OR`` / ``NOT`` emit ``("OP", tok)``,
+          matching SQLite FTS5's case-sensitive boolean operators.
+        - Trailing unquoted FTS5 prefix wildcards (``*``) are stripped from
+          ``TERM`` tokens because LIKE ``%term%`` and substring FTS tables match
+          prefixes natively and would otherwise search for a literal asterisk.
+        """
+        tokens: List[Tuple[str, str]] = []
+        for raw_tok in re.findall(r'"[^"]*"|\S+', (query or "").strip()):
+            if raw_tok.startswith('"') and raw_tok.endswith('"') and len(raw_tok) >= 2:
+                inner = raw_tok[1:-1].strip()
+                if inner:
+                    tokens.append(("TERM", inner))
+            elif raw_tok in {"AND", "OR", "NOT"}:
+                tokens.append(("OP", raw_tok))
+            else:
+                cleaned = raw_tok.rstrip("*")
+                if cleaned:
+                    tokens.append(("TERM", cleaned))
+        return tokens
+
+    @classmethod
+    def _build_fts_quoted_query(cls, query: str) -> str:
+        """Quote every TERM token for substring FTS5 tables while preserving boolean ops."""
+        tokens = cls._tokenize_search_query(query)
+        parts: List[str] = []
+        for kind, val in tokens:
+            if kind == "OP":
+                if not parts:
+                    continue
+                if val == "NOT" and parts[-1] == "AND":
+                    parts[-1] = "NOT"
+                elif parts[-1] in {"AND", "OR", "NOT"}:
+                    continue
+                else:
+                    parts.append(val)
+            else:
+                parts.append('"' + val.replace('"', '""') + '"')
+        while parts and parts[-1] in {"AND", "OR", "NOT"}:
+            parts.pop()
+        return " ".join(parts)
+
+    @classmethod
+    def _build_like_boolean_clause(
+        cls,
+        query: str,
+    ) -> Optional[Tuple[str, List[str], str]]:
+        """Compile a sanitized FTS5 boolean query into a SQLite LIKE predicate.
+
+        Matches SQLite FTS5 boolean semantics and precedence (highest to lowest):
+          1. ``NOT`` (binary ``A NOT B`` => ``A AND NOT B``, left-associative;
+             also accepts ``A AND NOT B`` / unary ``NOT B``)
+          2. ``AND`` (explicit ``AND`` or implicit whitespace adjacency)
+          3. ``OR`` (lowest precedence, left-associative)
+
+        Each term checks ``COALESCE(m.content, '')``, ``COALESCE(m.tool_name, '')``,
+        and ``COALESCE(m.tool_calls, '')`` with ``ESCAPE '\\'`` so ``NOT (...)``
+        never collapses to SQL ``NULL`` when ``tool_name``/``tool_calls`` are NULL.
+
+        Returns ``(where_sql, params, snippet_anchor)`` or ``None`` if no
+        searchable terms remain.
+        """
+        tokens = cls._tokenize_search_query(query)
+        if not tokens:
+            return None
+
+        pos = 0
+        n = len(tokens)
+
+        def _parse_atom():
+            nonlocal pos
+            while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
+                pos += 1
+            negated = False
+            while pos < n and tokens[pos] == ("OP", "NOT"):
+                pos += 1
+                negated = not negated
+                while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
+                    pos += 1
+            if pos >= n:
+                return None
+            _, val = tokens[pos]
+            pos += 1
+            term_node = ("TERM", val)
+            return ("NOT", term_node) if negated else term_node
+
+        def _parse_not_factors() -> List[Any]:
+            nonlocal pos
+            first = _parse_atom()
+            if first is None:
+                return []
+            factors = [first]
+            while pos < n and tokens[pos] == ("OP", "NOT"):
+                pos += 1
+                rhs = _parse_atom()
+                if rhs is None:
+                    break
+                if rhs[0] == "NOT":
+                    factors.append(rhs[1])
+                else:
+                    factors.append(("NOT", rhs))
+            return factors
+
+        def _parse_and():
+            nonlocal pos
+            factors = _parse_not_factors()
+            if not factors:
+                return None
+            while pos < n:
+                tok = tokens[pos]
+                if tok == ("OP", "OR"):
+                    break
+                if tok == ("OP", "AND"):
+                    pos += 1
+                more = _parse_not_factors()
+                if not more:
+                    break
+                factors.extend(more)
+            return factors[0] if len(factors) == 1 else ("AND", factors)
+
+        def _parse_or():
+            nonlocal pos
+            first = _parse_and()
+            if first is None:
+                return None
+            branches = [first]
+            while pos < n and tokens[pos] == ("OP", "OR"):
+                pos += 1
+                rhs = _parse_and()
+                if rhs is None:
+                    break
+                branches.append(rhs)
+            return branches[0] if len(branches) == 1 else ("OR", branches)
+
+        ast = _parse_or()
+        if ast is None:
+            return None
+
+        params: List[str] = []
+        positive_terms: List[str] = []
+        all_terms: List[str] = []
+
+        def _emit(node, negated: bool = False) -> str:
+            tag = node[0]
+            if tag == "TERM":
+                term = node[1]
+                all_terms.append(term)
+                if not negated:
+                    positive_terms.append(term)
+                esc = _escape_like(term)
+                pat = f"%{esc}%"
+                params.extend([pat, pat, pat])
+                return (
+                    "(COALESCE(m.content, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(m.tool_name, '') LIKE ? ESCAPE '\\' "
+                    "OR COALESCE(m.tool_calls, '') LIKE ? ESCAPE '\\')"
+                )
+            if tag == "NOT":
+                return f"(NOT {_emit(node[1], negated=not negated)})"
+            if tag in {"AND", "OR"}:
+                parts = [_emit(child, negated=negated) for child in node[1]]
+                return f"({f' {tag} '.join(parts)})"
+            raise ValueError(f"Unexpected LIKE AST node: {node!r}")
+
+        where_expr = _emit(ast)
+        snippet_anchor = (
+            positive_terms[0] if positive_terms else (all_terms[0] if all_terms else "")
+        )
+        return where_expr, params, snippet_anchor
+
+    @classmethod
+    def _trigram_eligible_tokens(cls, query: str) -> bool:
         """True when every non-operator token is long enough for the trigram
         tokenizer to match (>=3 chars).
 
@@ -1267,8 +1442,8 @@ class SessionSearchMixin:
         when every searchable token qualifies.
         """
         tokens = [
-            t for t in query.strip('"').strip().split()
-            if t.upper() not in {"AND", "OR", "NOT"}
+            val for kind, val in cls._tokenize_search_query(query)
+            if kind == "TERM"
         ]
         return bool(tokens) and all(len(t) >= 3 for t in tokens)
 
@@ -1302,14 +1477,9 @@ class SessionSearchMixin:
         executed (e.g. the tokenizer is unavailable at runtime) so the
         caller can fall back to another strategy.
         """
-        tokens = raw_query.split()
-        parts = []
-        for tok in tokens:
-            if tok.upper() in {"AND", "OR", "NOT"}:
-                parts.append(tok)
-            else:
-                parts.append('"' + tok.replace('"', '""') + '"')
-        trigram_query = " ".join(parts)
+        trigram_query = self._build_fts_quoted_query(raw_query)
+        if not trigram_query:
+            return []
         tri_where = [f"{table} MATCH ?"]
         tri_params: list = [trigram_query]
         if not include_inactive:
@@ -1411,11 +1581,14 @@ class SessionSearchMixin:
             raw = sanitized.strip('"').strip()
             if self._fts_cjk_available and not self._has_lone_cjk_run(raw):
                 return "fts_cjk"
-            tokens = [
-                t for t in raw.split()
-                if t.upper() not in {"AND", "OR", "NOT"} and self._contains_cjk(t)
+            term_tokens = [
+                val for kind, val in self._tokenize_search_query(sanitized)
+                if kind == "TERM"
             ]
-            short = any(self._count_cjk(t) < 3 for t in tokens)
+            cjk_tokens = [t for t in term_tokens if self._contains_cjk(t)]
+            short = any(self._count_cjk(t) < 3 for t in cjk_tokens) or any(
+                len(t) < 3 for t in term_tokens
+            )
             if self._count_cjk(raw) >= 3 and not short and self._trigram_available:
                 return "trigram"
             return "like_scan"
@@ -1553,21 +1726,23 @@ class SessionSearchMixin:
         # bytes = 3 CJK chars), so we fall back to LIKE.
         matches: List[Dict[str, Any]] = []
         is_cjk = self._contains_cjk(query)
+        _used_like_fallback = False
         if is_cjk:
             raw_query = query.strip('"').strip()
             cjk_count = self._count_cjk(raw_query)
 
-            # Per-token CJK length check (#20494): trigram needs >=3 CJK chars
-            # per token. A query like "广西 OR 桂林 OR 漓江" has cjk_count=6
-            # (>=3) but each individual token is only 2 chars — trigram returns 0.
-            # Route to LIKE when any non-operator CJK token is <3 CJK chars.
-            _tokens_for_check = [
-                t for t in raw_query.split()
-                if t.upper() not in {"AND", "OR", "NOT"} and self._contains_cjk(t)
+            # Per-token length check (#20494): trigram needs >=3 chars per token
+            # (and >=3 CJK chars for CJK tokens). A query like "广西 OR 桂林 OR 漓江"
+            # has cjk_count=6 (>=3) but each individual token is only 2 chars —
+            # trigram returns 0. Route to LIKE when any term is too short.
+            _term_tokens = [
+                val for kind, val in self._tokenize_search_query(query)
+                if kind == "TERM"
             ]
+            _cjk_tokens = [t for t in _term_tokens if self._contains_cjk(t)]
             _any_short_cjk = any(
-                self._count_cjk(t) < 3 for t in _tokens_for_check
-            )
+                self._count_cjk(t) < 3 for t in _cjk_tokens
+            ) or any(len(t) < 3 for t in _term_tokens)
 
             _trigram_succeeded = False
             # Tool rows are excluded from the trigram index (they're ~90% of
@@ -1591,14 +1766,7 @@ class SessionSearchMixin:
                 and not _wants_tool_rows
                 and not self._has_lone_cjk_run(raw_query)
             ):
-                tokens = raw_query.split()
-                parts = []
-                for tok in tokens:
-                    if tok.upper() in {"AND", "OR", "NOT"}:
-                        parts.append(tok)
-                    else:
-                        parts.append('"' + tok.replace('"', '""') + '"')
-                cjk_query = " ".join(parts)
+                cjk_query = self._build_fts_quoted_query(query)
                 cjk_where = ["messages_fts_cjk MATCH ?"]
                 cjk_params: list = [cjk_query]
                 if not include_inactive:
@@ -1679,14 +1847,7 @@ class SessionSearchMixin:
                 # Trigram FTS5 path — quote each non-operator token to handle
                 # FTS5 special chars (%, *, etc.) while preserving boolean
                 # operators (AND, OR, NOT) for multi-term queries.
-                tokens = raw_query.split()
-                parts = []
-                for tok in tokens:
-                    if tok.upper() in {"AND", "OR", "NOT"}:
-                        parts.append(tok)
-                    else:
-                        parts.append('"' + tok.replace('"', '""') + '"')
-                trigram_query = " ".join(parts)
+                trigram_query = self._build_fts_quoted_query(query)
                 tri_where = ["messages_fts_trigram MATCH ?"]
                 tri_params: list = [trigram_query]
                 if not include_inactive:
@@ -1762,56 +1923,49 @@ class SessionSearchMixin:
                         )
             if not _trigram_succeeded:
                 # Short / mixed CJK query, trigram unavailable, or trigram
-                # <3 CJK chars. Fall back to LIKE substring search.
-                # For multi-token OR queries (e.g. "广西 OR 桂林 OR 漓江"),
-                # build one LIKE condition per non-operator token so each term
-                # is matched independently (#20494).
-                non_op_tokens = [
-                    t for t in raw_query.split()
-                    if t.upper() not in {"AND", "OR", "NOT"}
-                ] or [raw_query]
-                token_clauses = []
-                like_params: list = []
-                for tok in non_op_tokens:
-                    esc = _escape_like(tok)
-                    token_clauses.append(
-                        "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' OR m.tool_calls LIKE ? ESCAPE '\\')"
-                    )
-                    like_params += [f"%{esc}%", f"%{esc}%", f"%{esc}%"]
-                like_where = [f"({' OR '.join(token_clauses)})"]
-                if not include_inactive:
-                    # Same visibility rule as the FTS5 paths: live rows and
-                    # compaction-archived rows are discoverable; rewind/undo
-                    # rows (active=0, compacted=0) are hidden (#38763).
-                    like_where.append("(m.active = 1 OR m.compacted = 1)")
-                if source_filter is not None:
-                    like_where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
-                    like_params.extend(source_filter)
-                if exclude_sources is not None:
-                    like_where.append(f"s.source NOT IN ({','.join('?' for _ in exclude_sources)})")
-                    like_params.extend(exclude_sources)
-                if role_filter:
-                    like_where.append(f"m.role IN ({','.join('?' for _ in role_filter)})")
-                    like_params.extend(role_filter)
-                like_sql = f"""
-                    SELECT m.id, m.session_id, m.role,
-                           substr(m.content,
-                                  max(1, instr(m.content, ?) - 40),
-                                  120) AS snippet,
-                           m.timestamp, m.tool_name,
-                           s.source, s.model, s.started_at AS session_started
-                    FROM messages m
-                    JOIN sessions s ON s.id = m.session_id
-                    WHERE {' AND '.join(like_where)}
-                    ORDER BY m.timestamp DESC
-                    LIMIT ? OFFSET ?
-                """
-                like_params.extend([limit, offset])
-                # instr() for snippet uses first search token
-                like_params = [non_op_tokens[0]] + like_params
-                with self._read_ctx() as conn:
-                    like_cursor = conn.execute(like_sql, like_params)
-                    matches = [dict(row) for row in like_cursor.fetchall()]
+                # <3 CJK chars. Fall back to LIKE substring search while
+                # faithfully preserving FTS5 boolean semantics (AND, NOT, OR,
+                # and implicit whitespace AND) with NULL-safe negation.
+                _used_like_fallback = True
+                built_like = self._build_like_boolean_clause(query)
+                if built_like is None:
+                    matches = []
+                else:
+                    like_expr, like_params, snippet_anchor = built_like
+                    like_where = [like_expr]
+                    if not include_inactive:
+                        # Same visibility rule as the FTS5 paths: live rows and
+                        # compaction-archived rows are discoverable; rewind/undo
+                        # rows (active=0, compacted=0) are hidden (#38763).
+                        like_where.append("(m.active = 1 OR m.compacted = 1)")
+                    if source_filter is not None:
+                        like_where.append(f"s.source IN ({','.join('?' for _ in source_filter)})")
+                        like_params.extend(source_filter)
+                    if exclude_sources is not None:
+                        like_where.append(f"s.source NOT IN ({','.join('?' for _ in exclude_sources)})")
+                        like_params.extend(exclude_sources)
+                    if role_filter:
+                        like_where.append(f"m.role IN ({','.join('?' for _ in role_filter)})")
+                        like_params.extend(role_filter)
+                    like_sql = f"""
+                        SELECT m.id, m.session_id, m.role,
+                               substr(m.content,
+                                      max(1, instr(m.content, ?) - 40),
+                                      120) AS snippet,
+                               m.timestamp, m.tool_name,
+                               s.source, s.model, s.started_at AS session_started
+                        FROM messages m
+                        JOIN sessions s ON s.id = m.session_id
+                        WHERE {' AND '.join(like_where)}
+                        ORDER BY m.timestamp DESC
+                        LIMIT ? OFFSET ?
+                    """
+                    like_params.extend([limit, offset])
+                    # instr() for snippet uses first positive search term
+                    like_params = [snippet_anchor] + like_params
+                    with self._read_ctx() as conn:
+                        like_cursor = conn.execute(like_sql, like_params)
+                        matches = [dict(row) for row in like_cursor.fetchall()]
         else:
             try:
                 with self._read_ctx() as conn:
@@ -1843,7 +1997,7 @@ class SessionSearchMixin:
         # so this cost decays to zero. The CJK LIKE-fallback path above
         # already scans the whole base table and needs no supplement.
         rebuild_status = self.fts_rebuild_status()
-        if rebuild_status is not None and len(matches) < limit:
+        if not _used_like_fallback and rebuild_status is not None and len(matches) < limit:
             try:
                 gap_matches = self._search_unindexed_gap(
                     query,
@@ -2013,26 +2167,13 @@ class SessionSearchMixin:
             return []
         progress, high_water = status["indexed"], status["total"]
 
-        # Degrade the FTS query to LIKE terms: strip operators/wildcards,
-        # keep quoted phrases intact, AND the rest.
-        terms: List[str] = []
-        for raw_tok in re.findall(r'"[^"]+"|\S+', fts_query):
-            tok = raw_tok.strip('"').strip("*").strip()
-            if not tok or tok.upper() in {"AND", "OR", "NOT", "NEAR"}:
-                continue
-            terms.append(tok)
-        if not terms:
+        built_like = self._build_like_boolean_clause(fts_query)
+        if built_like is None:
             return []
+        like_expr, like_params, snippet_anchor = built_like
 
-        where = ["m.id > ? AND m.id <= ?"]
-        params: list = [progress, high_water]
-        for term in terms:
-            esc = _escape_like(term)
-            where.append(
-                "(m.content LIKE ? ESCAPE '\\' OR m.tool_name LIKE ? ESCAPE '\\' "
-                "OR m.tool_calls LIKE ? ESCAPE '\\')"
-            )
-            params += [f"%{esc}%"] * 3
+        where = ["m.id > ? AND m.id <= ?", like_expr]
+        params: list = [progress, high_water] + like_params
         if not include_inactive:
             where.append("(m.active = 1 OR m.compacted = 1)")
         if source_filter is not None:
@@ -2058,7 +2199,7 @@ class SessionSearchMixin:
             ORDER BY m.timestamp DESC
             LIMIT ?
         """
-        params = [terms[0]] + params + [limit]
+        params = [snippet_anchor] + params + [limit]
         with self._read_ctx() as conn:
             rows = conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]

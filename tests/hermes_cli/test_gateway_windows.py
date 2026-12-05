@@ -309,6 +309,191 @@ def test_spawn_detached_continues_when_rotation_locked(monkeypatch, tmp_path):
     assert pid == 54321
 
 
+class TestWindowsNoLoginRestartAndSingleSpawn:
+    """Regressions for H-03 (no-start-on-login restart) and H-11 (double spawn on first start)."""
+
+    def test_h03_restart_preserves_detached_no_start_on_login_mode(self, monkeypatch):
+        """A gateway started via `install --start-now --no-start-on-login`
+        must restart in detached background via `hermes gateway restart`
+        without failing out of start() or falling back to foreground."""
+        from types import SimpleNamespace
+
+        state = {"running_pids": [], "spawns": [], "stops": 0, "next_pid": 1001}
+
+        def fake_spawn_detached(*, break_parent: bool = False) -> int:
+            pid = state["next_pid"]
+            state["next_pid"] += 1
+            state["spawns"].append(pid)
+            state["running_pids"] = [pid]
+            return pid
+
+        def fake_stop() -> None:
+            state["stops"] += 1
+            state["running_pids"] = []
+
+        monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+        monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: False)
+        monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: False)
+        monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: list(state["running_pids"]))
+        monkeypatch.setattr(gateway_windows, "_spawn_detached", fake_spawn_detached)
+        monkeypatch.setattr(gateway_windows, "_wait_for_gateway_ready", lambda timeout_s=6.0, interval_s=0.4: list(state["running_pids"]))
+        monkeypatch.setattr(gateway_windows, "_wait_for_gateway_absent", lambda timeout_s=30.0, interval_s=0.5: not state["running_pids"])
+        monkeypatch.setattr(gateway_windows, "stop", fake_stop)
+        monkeypatch.setattr(gateway_windows.time, "sleep", lambda _s: None)
+
+        prompts = []
+        monkeypatch.setattr(setup, "prompt_yes_no", lambda msg, default=True: prompts.append(msg) or False)
+
+        # 1. Start initially via --start-now --no-start-on-login
+        gateway_windows.install(start_now=True, start_on_login=False)
+        assert state["spawns"] == [1001]
+        assert state["running_pids"] == [1001]
+
+        # 2. Restart through gateway_command("restart") on Windows
+        monkeypatch.setattr(gateway, "supports_systemd_services", lambda: False)
+        monkeypatch.setattr(gateway, "is_macos", lambda: False)
+        monkeypatch.setattr(gateway, "is_windows", lambda: True)
+        monkeypatch.setattr(gateway, "_dispatch_via_service_manager_if_s6", lambda action: False)
+        fg_calls = []
+        monkeypatch.setattr(gateway, "run_gateway", lambda **kw: fg_calls.append(kw))
+
+        gateway.gateway_command(SimpleNamespace(gateway_command="restart", system=False, all=False))
+
+        assert state["stops"] == 1
+        assert state["spawns"] == [1001, 1002]
+        assert state["running_pids"] == [1002]
+        assert fg_calls == [], "restart must NOT fall back to foreground run_gateway()"
+        assert prompts == [], "restart of no-start-on-login gateway should not prompt to install login item"
+
+    def test_h03_restart_all_windows_no_start_on_login_relaunches_detached(self, monkeypatch):
+        """`hermes gateway restart --all` on Windows without a login startup
+        item must relaunch the detached background gateway."""
+        from types import SimpleNamespace
+
+        state = {"running_pids": [2001], "spawns": []}
+
+        def fake_kill_all(*, force=False, exclude_pids=None, all_profiles=False):
+            assert all_profiles is True
+            killed = len(state["running_pids"])
+            state["running_pids"] = []
+            return killed
+
+        def fake_spawn_detached(*, break_parent: bool = False) -> int:
+            state["spawns"].append(2002)
+            state["running_pids"] = [2002]
+            return 2002
+
+        monkeypatch.setattr(gateway, "supports_systemd_services", lambda: False)
+        monkeypatch.setattr(gateway, "is_macos", lambda: False)
+        monkeypatch.setattr(gateway, "is_windows", lambda: True)
+        monkeypatch.setattr(gateway, "_dispatch_all_via_service_manager_if_s6", lambda action: False)
+        monkeypatch.setattr(gateway, "kill_gateway_processes", fake_kill_all)
+        monkeypatch.setattr(gateway, "_wait_for_gateway_exit", lambda timeout=10.0, force_after=5.0: True)
+        fg_calls = []
+        monkeypatch.setattr(gateway, "run_gateway", lambda **kw: fg_calls.append(kw))
+
+        monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+        monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: False)
+        monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: False)
+        monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: list(state["running_pids"]))
+        monkeypatch.setattr(gateway_windows, "_spawn_detached", fake_spawn_detached)
+        monkeypatch.setattr(gateway_windows, "_wait_for_gateway_ready", lambda timeout_s=6.0, interval_s=0.4: list(state["running_pids"]))
+
+        prompts = []
+        monkeypatch.setattr(setup, "prompt_yes_no", lambda msg, default=True: prompts.append(msg) or False)
+
+        gateway.gateway_command(SimpleNamespace(gateway_command="restart", system=False, all=True))
+
+        assert state["spawns"] == [2002]
+        assert state["running_pids"] == [2002]
+        assert fg_calls == []
+        assert prompts == []
+
+    def test_h03_start_declining_login_install_still_spawns_detached(self, monkeypatch):
+        """Declining the login auto-start install prompt during `gateway start`
+        should still start the gateway in detached background."""
+        spawns = []
+        monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+        monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: False)
+        monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: False)
+        monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: [])
+        monkeypatch.setattr(gateway_windows, "_spawn_detached", lambda *, break_parent=False: spawns.append(3001) or 3001)
+        monkeypatch.setattr(gateway_windows, "_wait_for_gateway_ready", lambda timeout_s=6.0, interval_s=0.4: [3001])
+        monkeypatch.setattr(setup, "prompt_yes_no", lambda msg, default=True: False)
+
+        gateway_windows.start()
+        assert spawns == [3001]
+
+    def test_h11_first_start_accepting_install_and_start_now_spawns_only_once(self, monkeypatch, tmp_path):
+        """First `hermes gateway start` when not installed and user accepts
+        installing + starting now must request only ONE detached spawn."""
+        registered = {"task": False}
+        spawns = []
+        script_path = tmp_path / "Hermes_Gateway.cmd"
+
+        monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+        monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: registered["task"])
+        monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: False)
+        # Keep _gateway_pids() empty to reproduce the startup race where the
+        # freshly spawned process has not yet written gateway.pid.
+        monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: [])
+        monkeypatch.setattr(gateway_windows, "get_task_name", lambda: "Hermes_Gateway")
+        monkeypatch.setattr(gateway_windows, "_write_task_script", lambda: script_path)
+        monkeypatch.setattr(gateway_windows, "_is_running_as_admin", lambda: True)
+        monkeypatch.setattr(gateway_windows, "_prompt_install_choices", lambda sn=None, sol=None: (True, True))
+
+        def fake_install_task(task_name, path):
+            registered["task"] = True
+            return True, f"Registered Scheduled Task {task_name!r}"
+
+        monkeypatch.setattr(gateway_windows, "_install_scheduled_task", fake_install_task)
+        monkeypatch.setattr(gateway_windows, "_spawn_detached", lambda *, break_parent=False: spawns.append(4001) or 4001)
+        monkeypatch.setattr(gateway_windows, "_report_gateway_start", lambda via: None)
+        monkeypatch.setattr(gateway_windows, "_print_next_steps", lambda: None)
+        monkeypatch.setattr(setup, "prompt_yes_no", lambda msg, default=True: True)
+
+        gateway_windows.start()
+
+        assert registered["task"] is True
+        assert len(spawns) == 1, f"expected exactly 1 detached spawn, got {len(spawns)}"
+
+    def test_h11_first_start_startup_fallback_spawns_only_once(self, monkeypatch, tmp_path):
+        """First `hermes gateway start` falling back to Startup folder with
+        start_now=True must also spawn only ONE detached process."""
+        registered = {"startup": False}
+        spawns = []
+        script_path = tmp_path / "Hermes_Gateway.cmd"
+        startup_entry = tmp_path / "Startup" / "Hermes_Gateway.vbs"
+
+        monkeypatch.setattr(gateway_windows, "_assert_windows", lambda: None)
+        monkeypatch.setattr(gateway_windows, "is_task_registered", lambda: False)
+        monkeypatch.setattr(gateway_windows, "is_startup_entry_installed", lambda: registered["startup"])
+        monkeypatch.setattr(gateway_windows, "_gateway_pids", lambda: [])
+        monkeypatch.setattr(gateway, "find_gateway_pids", lambda: [])
+        monkeypatch.setattr(gateway_windows, "get_task_name", lambda: "Hermes_Gateway")
+        monkeypatch.setattr(gateway_windows, "_write_task_script", lambda: script_path)
+        monkeypatch.setattr(gateway_windows, "_is_running_as_admin", lambda: False)
+        monkeypatch.setattr(gateway_windows, "_prompt_install_choices", lambda sn=None, sol=None: (True, True))
+
+        def fake_install_startup(path):
+            registered["startup"] = True
+            return startup_entry
+
+        monkeypatch.setattr(gateway_windows, "_install_startup_entry", fake_install_startup)
+        monkeypatch.setattr(gateway_windows, "_spawn_detached", lambda *, break_parent=False: spawns.append(5001) or 5001)
+        monkeypatch.setattr(gateway_windows, "_report_gateway_start", lambda via: None)
+        monkeypatch.setattr(gateway_windows, "_print_next_steps", lambda: None)
+
+        # First prompt ("Install it now...") -> True; second prompt ("Open the UAC prompt now?") -> False
+        answers = iter([True, False])
+        monkeypatch.setattr(setup, "prompt_yes_no", lambda msg, default=True: next(answers))
+
+        gateway_windows.start()
+
+        assert registered["startup"] is True
+        assert len(spawns) == 1, f"expected exactly 1 detached spawn, got {len(spawns)}"
+
+
 
 
 

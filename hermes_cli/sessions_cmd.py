@@ -366,13 +366,15 @@ def cmd_sessions(args, sessions_parser=None):
                     if len(candidates) > 100:
                         print(f"  ... {len(candidates) - 100} more")
                     return None
-                return [
+                exported = [
                     s
                     for s in (
                         _redact(db.export_session(row["id"])) for row in candidates
                     )
                     if s
                 ]
+                order_fn = getattr(db, "_order_sessions_parent_first", None)
+                return order_fn(exported) if callable(order_fn) else exported
             if args.dry_run:
                 print("--dry-run requires at least one filter.")
                 return None
@@ -594,6 +596,9 @@ def cmd_sessions(args, sessions_parser=None):
                         )
                         if s
                     ]
+                    order_fn = getattr(db, "_order_sessions_parent_first", None)
+                    if callable(order_fn):
+                        sessions = order_fn(sessions)
                 else:
                     if args.dry_run:
                         print("--dry-run requires at least one filter.")

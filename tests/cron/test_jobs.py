@@ -1423,3 +1423,111 @@ class TestWindowsJobsLockFailureCleanup:
             pass
 
         assert calls == [1], f"expected only LK_LOCK call without LK_UNLCK, got {calls}"
+
+
+class TestCompletedOneshotTriggerRegression:
+    """H-02: triggering an already-completed one-shot must not silently drop it."""
+
+    def test_trigger_job_rejects_completed_oneshot_and_preserves_record(self, tmp_cron_dir):
+        from cron.jobs import trigger_job
+
+        job = create_job(prompt="Once only", schedule="30m", name="done-once", repeat=1)
+        assert claim_dispatch(job["id"]) is True
+        mark_job_run(job["id"], success=True)
+
+        before = get_job(job["id"])
+        assert before is not None
+        assert before["state"] == "completed"
+        assert before["enabled"] is False
+        assert before["repeat"] == {"times": 1, "completed": 1}
+        assert before["last_status"] == "ok"
+
+        with pytest.raises(ValueError, match="Cannot trigger completed job"):
+            trigger_job(job["id"])
+
+        assert get_due_jobs() == []
+        after = get_job(job["id"])
+        assert after is not None, "completed one-shot record was deleted"
+        assert after["state"] == "completed"
+        assert after["enabled"] is False
+        assert after["next_run_at"] is None
+        assert after["repeat"] == {"times": 1, "completed": 1}
+        assert after["last_status"] == "ok"
+
+    def test_get_due_jobs_retains_completed_oneshot_with_last_run_at(self, tmp_cron_dir):
+        """If a completed one-shot (last_run_at set) is ever re-armed as due,
+        get_due_jobs() must retire it as completed rather than deleting it."""
+        past = (datetime.now(timezone.utc) - timedelta(seconds=10)).isoformat()
+        save_jobs([{
+            "id": "os-completed",
+            "name": "completed-oneshot",
+            "prompt": "done",
+            "enabled": True,
+            "state": "scheduled",
+            "schedule": {"kind": "once", "run_at": past},
+            "repeat": {"times": 1, "completed": 1},
+            "next_run_at": past,
+            "last_run_at": past,
+            "last_status": "ok",
+        }])
+
+        assert get_due_jobs() == []
+        stored = get_job("os-completed")
+        assert stored is not None, "completed one-shot with last_run_at was deleted"
+        assert stored["state"] == "completed"
+        assert stored["enabled"] is False
+        assert stored["next_run_at"] is None
+        assert stored["last_status"] == "ok"
+
+    def test_resume_job_rejects_recently_completed_oneshot_within_grace(self, tmp_cron_dir, monkeypatch):
+        """A completed one-shot within ONESHOT_GRACE_SECONDS must not be
+        resumed back to scheduled/enabled."""
+        now = datetime(2026, 7, 6, 12, 0, 0, tzinfo=timezone.utc)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+        recent = (now - timedelta(seconds=5)).isoformat()
+        save_jobs([{
+            "id": "os-recent-done",
+            "name": "recent-done-oneshot",
+            "prompt": "once",
+            "enabled": False,
+            "state": "completed",
+            "schedule": {"kind": "once", "run_at": recent, "display": "once"},
+            "repeat": {"times": 1, "completed": 1},
+            "next_run_at": None,
+            "last_run_at": recent,
+            "last_status": "ok",
+            "deliver": "local",
+        }])
+
+        with pytest.raises(ValueError, match="Cannot resume completed job"):
+            resume_job("os-recent-done")
+
+        assert get_due_jobs() == []
+        stored = get_job("os-recent-done")
+        assert stored is not None
+        assert stored["state"] == "completed"
+        assert stored["enabled"] is False
+        assert stored["next_run_at"] is None
+        assert stored["repeat"] == {"times": 1, "completed": 1}
+
+    def test_resume_job_rejects_completed_finite_recurring_job(self, tmp_cron_dir):
+        """A finite-repeat recurring job that reached its repeat limit must not
+        be resumed past its limit."""
+        job = create_job(prompt="Finite interval", schedule="every 1h", name="finite-int", repeat=1)
+        mark_job_run(job["id"], success=True)
+
+        before = get_job(job["id"])
+        assert before is not None
+        assert before["state"] == "completed"
+        assert before["enabled"] is False
+        assert before["repeat"] == {"times": 1, "completed": 1}
+
+        with pytest.raises(ValueError, match="Cannot resume completed job"):
+            resume_job(job["id"])
+
+        after = get_job(job["id"])
+        assert after is not None
+        assert after["state"] == "completed"
+        assert after["enabled"] is False
+        assert after["next_run_at"] is None
+        assert after["repeat"] == {"times": 1, "completed": 1}

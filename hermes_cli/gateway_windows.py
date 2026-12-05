@@ -1287,6 +1287,15 @@ def _prompt_install_choices(
     return start_now, start_on_login
 
 
+_INSTALL_OUTCOME_STACK: list[list[str | None]] = []
+
+
+def _record_install_outcome(outcome: str) -> None:
+    """Record how ``install()`` handled startup for an enclosing ``start()`` call."""
+    if _INSTALL_OUTCOME_STACK:
+        _INSTALL_OUTCOME_STACK[-1][0] = outcome
+
+
 def _install_startup_fallback(script_path: Path, start_now: bool, detail: str) -> None:
     """Install the Startup-folder fallback and optionally start once."""
     print(f"↻ Scheduled Task install blocked ({detail.splitlines()[0]}) — using Startup folder fallback")
@@ -1303,14 +1312,17 @@ def _install_startup_fallback(script_path: Path, start_now: bool, detail: str) -
     running_pids = list(find_gateway_pids())
     if running_pids:
         print(f"✓ Gateway already running (PID: {', '.join(map(str, running_pids))})")
+        _record_install_outcome("already_running")
     elif start_now:
         pid = _spawn_detached()
         _report_gateway_start(f"direct spawn (PID {pid})")
+        _record_install_outcome("started")
     else:
         profile_arg = _profile_arg()
         start_cmd = f"hermes {profile_arg} gateway start" if profile_arg else "hermes gateway start"
         print("ℹ Startup fallback installed; gateway not started now.")
         print(f"  Start manually with: {start_cmd}")
+        _record_install_outcome("skipped_start")
     _print_next_steps()
 
 
@@ -1336,12 +1348,15 @@ def install(
             running_pids = _gateway_pids()
             if running_pids:
                 print(f"✓ Gateway already running (PID: {', '.join(map(str, running_pids))})")
+                _record_install_outcome("already_running")
             else:
                 pid = _spawn_detached()
                 _report_gateway_start(f"direct spawn (PID {pid})")
+                _record_install_outcome("started")
         else:
             print("ℹ Gateway not started and no auto-start service installed.")
             print("  Run later with: hermes gateway start")
+            _record_install_outcome("skipped_start")
         return
 
     task_name = get_task_name()
@@ -1363,6 +1378,7 @@ def install(
                     print("  Approve the Windows UAC prompt; the elevated install will start the gateway afterwards.")
                 else:
                     print("  Approve the Windows UAC prompt, then run: hermes gateway status")
+                _record_install_outcome("elevated")
                 return
             print("⚠ Falling back to Startup folder because elevation was unavailable or cancelled.")
         else:
@@ -1379,12 +1395,15 @@ def install(
             running_pids = _gateway_pids()
             if running_pids:
                 print(f"✓ Gateway already running (PID: {', '.join(map(str, running_pids))})")
+                _record_install_outcome("already_running")
             else:
                 pid = _spawn_detached()
                 _report_gateway_start(f"direct spawn (PID {pid})")
+                _record_install_outcome("started")
         else:
             print("ℹ Gateway not started now.")
             print("  Start manually with: hermes gateway start")
+            _record_install_outcome("skipped_start")
         _print_next_steps()
         return
 
@@ -1404,6 +1423,7 @@ def install(
                     print("  Approve the Windows UAC prompt; the elevated install will start the gateway afterwards.")
                 else:
                     print("  Approve the Windows UAC prompt, then run: hermes gateway status")
+                _record_install_outcome("elevated")
                 return
             print("⚠ Falling back to Startup folder because elevation was unavailable or cancelled.")
         else:
@@ -1425,14 +1445,17 @@ def install(
         running_pids = list(find_gateway_pids())
         if running_pids:
             print(f"✓ Gateway already running (PID: {', '.join(map(str, running_pids))})")
+            _record_install_outcome("already_running")
         elif start_now:
             pid = _spawn_detached()
             _report_gateway_start(f"direct spawn (PID {pid})")
+            _record_install_outcome("started")
         else:
             profile_arg = _profile_arg()
             start_cmd = f"hermes {profile_arg} gateway start" if profile_arg else "hermes gateway start"
             print("ℹ Startup fallback installed; gateway not started now.")
             print(f"  Start manually with: {start_cmd}")
+            _record_install_outcome("skipped_start")
         _print_next_steps()
         return
 
@@ -1750,7 +1773,7 @@ def status(deep: bool = False) -> None:
         print("  hermes gateway install")
 
 
-def start() -> None:
+def start(*, prompt_install: bool = True) -> None:
     """Start the gateway using the canonical detached Windows launch path."""
     _assert_windows()
     running_pids = _gateway_pids()
@@ -1762,19 +1785,33 @@ def start() -> None:
     startup_installed = is_startup_entry_installed()
 
     if not task_installed and not startup_installed:
-        from hermes_cli.setup import prompt_yes_no
+        if prompt_install:
+            from hermes_cli.setup import prompt_yes_no
 
-        print("✗ Gateway service is not installed")
-        if not prompt_yes_no("  Install it now so the gateway starts on login?", True):
-            print("  Run: hermes gateway install")
-            return
-        install(force=False)
-        task_installed = is_task_registered()
-        startup_installed = is_startup_entry_installed()
-        if not task_installed and not startup_installed:
-            print("⚠ Gateway install did not complete in this process.")
-            print("  If a UAC prompt opened, approve it, then run: hermes gateway start")
-            return
+            print("✗ Gateway service is not installed")
+            if prompt_yes_no("  Install it now so the gateway starts on login?", True):
+                slot: list[str | None] = [None]
+                _INSTALL_OUTCOME_STACK.append(slot)
+                try:
+                    install(force=False)
+                finally:
+                    _INSTALL_OUTCOME_STACK.pop()
+                install_outcome = slot[0]
+                if install_outcome in {"started", "already_running", "elevated", "skipped_start"}:
+                    return
+                if _gateway_pids():
+                    return
+                task_installed = is_task_registered()
+                startup_installed = is_startup_entry_installed()
+                if not task_installed and not startup_installed:
+                    print("⚠ Gateway install did not complete in this process.")
+                    print("  If a UAC prompt opened, approve it, then run: hermes gateway start")
+                    return
+            else:
+                print("ℹ Starting gateway in detached background without Windows login auto-start.")
+                print("  To enable login auto-start later, run: hermes gateway install")
+        else:
+            print("ℹ Starting gateway in detached background (no Windows login auto-start installed).")
 
     # Manual starts use the same console-less direct spawn path as restart()
     # and install --start-now. Scheduled Task / Startup entries are only login
@@ -1966,7 +2003,7 @@ def restart() -> None:
 
     # Give Windows a moment to release the listening port.
     time.sleep(1.0)
-    start()
+    start(prompt_install=False)
 
     if not _wait_for_gateway_ready(timeout_s=15.0):
         raise RuntimeError(

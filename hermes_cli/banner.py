@@ -204,30 +204,108 @@ def _check_via_rev(local_rev: str) -> Optional[int]:
     return 0 if upstream_rev == local_rev else UPDATE_AVAILABLE_NO_COUNT
 
 
+def _resolve_git_dirs(repo_dir: Path) -> tuple[Path, Path]:
+    """Return ``(git_dir, common_dir)`` for a standard checkout or linked worktree.
+
+    In a linked worktree, ``<repo>/.git`` is a file containing
+    ``gitdir: <path>`` pointing to ``.git/worktrees/<name>``, and shared refs
+    (including ``refs/remotes/origin/HEAD`` and ``packed-refs``) live under the
+    directory referenced by ``<git_dir>/commondir``.
+    """
+    dot_git = repo_dir / ".git"
+    git_dir = dot_git
+    if dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8", errors="replace")
+        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if first_line.startswith("gitdir:"):
+            raw_gitdir = first_line[len("gitdir:"):].strip()
+            if raw_gitdir:
+                resolved = Path(raw_gitdir)
+                git_dir = (resolved if resolved.is_absolute() else (repo_dir / resolved)).resolve()
+
+    common_dir = git_dir
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        text = commondir_file.read_text(encoding="utf-8", errors="replace")
+        raw_common = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if raw_common:
+            resolved_common = Path(raw_common)
+            common_dir = (
+                resolved_common
+                if resolved_common.is_absolute()
+                else (git_dir / resolved_common)
+            ).resolve()
+
+    return git_dir, common_dir
+
+
+def _resolve_origin_branch_from_packed_refs(
+    common_dir: Path,
+    *,
+    head_sha: Optional[str] = None,
+) -> Optional[str]:
+    """Best-effort fallback to resolve ``origin/HEAD`` via ``packed-refs``."""
+    packed_refs = common_dir / "packed-refs"
+    if not packed_refs.is_file():
+        return None
+    target_sha = head_sha
+    branches_by_sha: dict[str, list[str]] = {}
+    prefix = "refs/remotes/origin/"
+    for raw_line in packed_refs.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("^"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        sha, refname = parts
+        if refname == "refs/remotes/origin/HEAD":
+            if not target_sha:
+                target_sha = sha
+        elif refname.startswith(prefix):
+            branch = refname[len(prefix):].strip()
+            if branch:
+                branches_by_sha.setdefault(sha, []).append(branch)
+    if target_sha and target_sha in branches_by_sha:
+        matches = branches_by_sha[target_sha]
+        if len(matches) == 1:
+            return matches[0]
+        if "main" in matches:
+            return "main"
+    return None
+
+
 def _resolve_origin_branch(repo_dir: Path) -> str:
     """Resolve the default branch on ``origin`` without spawning git.
 
-    Reads ``.git/refs/remotes/origin/HEAD`` directly (handling worktree
-    ``.git`` pointer files too) so forks whose default branch is not ``main``
-    (e.g. ``hermesv20``) compare against ``origin/<branch>`` cleanly while
-    preserving ``"main"`` when no symbolic origin HEAD exists.
+    Reads ``refs/remotes/origin/HEAD`` directly from the checkout's git dir or
+    shared worktree ``commondir`` (with a safe ``packed-refs`` fallback) so
+    forks whose default branch is not ``main`` (e.g. ``hermesv20``) compare
+    against ``origin/<branch>`` cleanly in both standard checkouts and linked
+    worktrees while preserving ``"main"`` when no ``origin/HEAD`` exists.
     """
     try:
-        dot_git = repo_dir / ".git"
-        git_dir = dot_git
-        if dot_git.is_file():
-            raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
-            if raw.startswith("gitdir:"):
-                resolved = Path(raw[len("gitdir:"):].strip())
-                git_dir = resolved if resolved.is_absolute() else (repo_dir / resolved)
-        origin_head = git_dir / "refs" / "remotes" / "origin" / "HEAD"
-        if origin_head.is_file():
-            ref = origin_head.read_text(encoding="utf-8", errors="replace").strip()
-            prefix = "ref: refs/remotes/origin/"
-            if ref.startswith(prefix):
-                branch = ref[len(prefix):].strip()
-                if branch:
-                    return branch
+        git_dir, common_dir = _resolve_git_dirs(repo_dir)
+        candidate_dirs = [git_dir] if common_dir == git_dir else [git_dir, common_dir]
+        prefix = "ref: refs/remotes/origin/"
+        detached_sha: Optional[str] = None
+        for base_dir in candidate_dirs:
+            origin_head = base_dir / "refs" / "remotes" / "origin" / "HEAD"
+            if origin_head.is_file():
+                ref = origin_head.read_text(encoding="utf-8", errors="replace").strip()
+                if ref.startswith(prefix):
+                    branch = ref[len(prefix):].strip()
+                    if branch:
+                        return branch
+                elif ref and not ref.startswith("ref:"):
+                    detached_sha = ref
+
+        packed_branch = _resolve_origin_branch_from_packed_refs(
+            common_dir,
+            head_sha=detached_sha,
+        )
+        if packed_branch:
+            return packed_branch
     except Exception:
         pass
     return "main"

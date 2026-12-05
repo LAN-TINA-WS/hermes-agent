@@ -1565,7 +1565,7 @@ def _cron_resume(_engine: HermesConsoleEngine, args: list[str]) -> str:
 
     try:
         job = resume_job(args[0])
-    except AmbiguousJobReference as exc:
+    except (AmbiguousJobReference, ValueError) as exc:
         raise ConsoleCommandError(str(exc)) from exc
     if not job:
         raise ConsoleCommandError(f"Job not found: {args[0]}")
@@ -1579,7 +1579,7 @@ def _cron_run(_engine: HermesConsoleEngine, args: list[str]) -> str:
 
     try:
         job = trigger_job(args[0])
-    except AmbiguousJobReference as exc:
+    except (AmbiguousJobReference, ValueError) as exc:
         raise ConsoleCommandError(str(exc)) from exc
     if not job:
         raise ConsoleCommandError(f"Job not found: {args[0]}")

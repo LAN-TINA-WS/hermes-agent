@@ -313,11 +313,19 @@ async def search_sessions(
 
             # Auto-add prefix wildcards so partial words match
             # e.g. "nimb" → "nimb*" matches "nimby"
-            # Preserve quoted phrases and existing wildcards as-is
+            # Preserve quoted phrases, existing wildcards, FTS5 boolean
+            # operators (AND/OR/NOT), and CJK tokens as-is.
             import re
+            from hermes_state_search import SessionSearchMixin
+
             terms = []
             for token in re.findall(r'"[^"]*"|\S+', q.strip()):
-                if token.startswith('"') or token.endswith("*"):
+                if (
+                    token.startswith('"')
+                    or token.endswith("*")
+                    or token in {"AND", "OR", "NOT"}
+                    or SessionSearchMixin._contains_cjk(token)
+                ):
                     terms.append(token)
                 else:
                     terms.append(token + "*")

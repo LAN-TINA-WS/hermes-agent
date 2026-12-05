@@ -1035,12 +1035,15 @@ del _alias, _canonical
 
 
 def _to_decimal(value: Any) -> Optional[Decimal]:
-    if value is None:
+    if value is None or isinstance(value, bool):
         return None
     try:
-        return Decimal(str(value))
+        dec = Decimal(str(value))
     except Exception:
         return None
+    if not dec.is_finite():
+        return None
+    return dec
 
 
 def _to_int(value: Any) -> int:
@@ -1234,7 +1237,8 @@ def _pricing_entry_from_metadata(
             resolved_id = base_id
         else:
             return None
-    pricing = metadata[resolved_id].get("pricing") or {}
+    raw_pricing = metadata[resolved_id].get("pricing")
+    pricing = raw_pricing if isinstance(raw_pricing, dict) else {}
 
     def _non_negative_decimal(raw: Any) -> Optional[Decimal]:
         val = _to_decimal(raw)
@@ -1242,18 +1246,24 @@ def _pricing_entry_from_metadata(
             return None
         return val
 
-    prompt = _non_negative_decimal(pricing.get("prompt"))
-    completion = _non_negative_decimal(pricing.get("completion"))
-    request = _non_negative_decimal(pricing.get("request"))
-    cache_read = _non_negative_decimal(
-        pricing.get("cache_read")
-        or pricing.get("cached_prompt")
-        or pricing.get("input_cache_read")
+    def _first_pricing_decimal(*keys: str) -> Optional[Decimal]:
+        for key in keys:
+            raw = pricing.get(key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            val = _non_negative_decimal(raw)
+            if val is not None:
+                return val
+        return None
+
+    prompt = _first_pricing_decimal("prompt")
+    completion = _first_pricing_decimal("completion")
+    request = _first_pricing_decimal("request")
+    cache_read = _first_pricing_decimal(
+        "cache_read", "cached_prompt", "input_cache_read"
     )
-    cache_write = _non_negative_decimal(
-        pricing.get("cache_write")
-        or pricing.get("cache_creation")
-        or pricing.get("input_cache_write")
+    cache_write = _first_pricing_decimal(
+        "cache_write", "cache_creation", "input_cache_write"
     )
     if prompt is None and completion is None and (request is None or request == _ZERO):
         return None

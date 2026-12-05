@@ -312,3 +312,142 @@ def test_vertex_default_model_estimates_cached_usage(monkeypatch):
 
     assert result.status == "estimated"
     assert result.amount_usd is not None and result.amount_usd > 0
+
+
+def test_custom_model_explicit_zero_cache_rates_stay_zero(monkeypatch):
+    """H-10 regression: numeric JSON 0 / 0.0 cache_read & cache_write rates from
+    an OpenAI-compatible /models response must be preserved as $0 instead of
+    being dropped as falsy and falling back to the full prompt input rate.
+    """
+    from decimal import Decimal
+    from agent.model_metadata import _extract_pricing
+
+    base_url = "https://custom.example.test/v1"
+    model_id = "custom-zero-cache-model"
+    cache_only_usage = CanonicalUsage(
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=1_000_000,
+        cache_write_tokens=1_000_000,
+    )
+
+    for raw_zero in (0, 0.0, "0"):
+        extracted = _extract_pricing(
+            {
+                "id": model_id,
+                "pricing": {
+                    "prompt": 0.000001,  # $1 / 1M tokens
+                    "completion": 0.000002,
+                    "cache_read": raw_zero,
+                    "cache_write": raw_zero,
+                },
+            }
+        )
+        monkeypatch.setattr(
+            "agent.usage_pricing.fetch_endpoint_model_metadata",
+            lambda *_args, _p=extracted, **_kwargs: {model_id: {"pricing": _p}},
+        )
+
+        entry = get_pricing_entry(model_id, provider="custom", base_url=base_url)
+        assert entry is not None, raw_zero
+        assert entry.input_cost_per_million == Decimal("1"), raw_zero
+        assert entry.cache_read_cost_per_million == Decimal("0"), raw_zero
+        assert entry.cache_write_cost_per_million == Decimal("0"), raw_zero
+
+        result = estimate_usage_cost(
+            model_id,
+            cache_only_usage,
+            provider="custom",
+            base_url=base_url,
+        )
+        assert result.status == "estimated", raw_zero
+        assert result.amount_usd == Decimal("0"), raw_zero
+        assert result.notes == (), raw_zero
+
+
+def test_custom_model_missing_or_bool_cache_rates_fall_back_to_prompt_rate(monkeypatch):
+    """When cache_read / cache_write are omitted, None, or invalid booleans,
+    estimate_usage_cost must still fall back to the prompt input rate."""
+    from decimal import Decimal
+
+    base_url = "https://custom.example.test/v1"
+    model_id = "custom-fallback-cache-model"
+    cache_only_usage = CanonicalUsage(
+        input_tokens=0,
+        output_tokens=0,
+        cache_read_tokens=1_000_000,
+        cache_write_tokens=1_000_000,
+    )
+
+    for pricing_payload in (
+        {"prompt": 0.000001},
+        {"prompt": 0.000001, "cache_read": None, "cache_write": None},
+        {"prompt": 0.000001, "cache_read": False, "cache_write": True},
+    ):
+        monkeypatch.setattr(
+            "agent.usage_pricing.fetch_endpoint_model_metadata",
+            lambda *_args, _p=pricing_payload, **_kwargs: {model_id: {"pricing": _p}},
+        )
+
+        entry = get_pricing_entry(model_id, provider="custom", base_url=base_url)
+        assert entry is not None
+        assert entry.cache_read_cost_per_million is None
+        assert entry.cache_write_cost_per_million is None
+
+        result = estimate_usage_cost(
+            model_id,
+            cache_only_usage,
+            provider="custom",
+            base_url=base_url,
+        )
+        assert result.status == "estimated"
+        assert result.amount_usd == Decimal("2")
+        assert len(result.notes) == 2
+
+
+def test_custom_model_zero_primary_cache_key_not_overridden_by_alias(monkeypatch):
+    """Explicit numeric 0 on primary cache_read/cache_write must not fall
+    through to secondary alias keys or be dropped when aliases are numeric 0."""
+    from decimal import Decimal
+
+    base_url = "https://custom.example.test/v1"
+    model_id = "custom-alias-cache-model"
+
+    # Primary key is explicit 0 while alias has a non-zero rate -> keep 0.
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: {
+            model_id: {
+                "pricing": {
+                    "prompt": 0.000001,
+                    "cache_read": 0,
+                    "cached_prompt": 0.000005,
+                    "cache_write": 0.0,
+                    "cache_creation": 0.000006,
+                }
+            }
+        },
+    )
+    entry = get_pricing_entry(model_id, provider="custom", base_url=base_url)
+    assert entry is not None
+    assert entry.cache_read_cost_per_million == Decimal("0")
+    assert entry.cache_write_cost_per_million == Decimal("0")
+
+    # Primary key omitted/None while alias is numeric 0 -> keep 0.
+    monkeypatch.setattr(
+        "agent.usage_pricing.fetch_endpoint_model_metadata",
+        lambda *_args, **_kwargs: {
+            model_id: {
+                "pricing": {
+                    "prompt": 0.000001,
+                    "cache_read": None,
+                    "input_cache_read": 0,
+                    "input_cache_write": 0.0,
+                }
+            }
+        },
+    )
+    entry_alias = get_pricing_entry(model_id, provider="custom", base_url=base_url)
+    assert entry_alias is not None
+    assert entry_alias.cache_read_cost_per_million == Decimal("0")
+    assert entry_alias.cache_write_cost_per_million == Decimal("0")
