@@ -662,3 +662,183 @@ class TestH06SingleCharCJKBooleanSearch:
             } == {"s_tool_cat", "s_tool_tea"}
         finally:
             db.close()
+
+
+class TestR211CJKImplicitAndPrecedence:
+    """R2-11: short-token CJK LIKE fallback must match native SQLite FTS5 precedence.
+
+    Native SQLite FTS5 precedence (highest to lowest):
+      implicit adjacency (space) > NOT > explicit AND > OR.
+    """
+
+    def test_cjk_not_implicit_and_vs_explicit_and_repro(self, tmp_path):
+        """Exact R2-11 repro: '茶 NOT 猫 狗' vs '茶 NOT 猫 AND 狗' vs '茶 NOT 猫'."""
+        import sqlite3
+
+        db = _make_db(tmp_path, "r2_11_repro.db")
+        try:
+            docs = {
+                "s_tea": "茶",
+                "s_tea_dog": "茶 狗",
+                "s_tea_cat": "茶 猫",
+                "s_tea_cat_dog": "茶 猫 狗",
+                "s_tea_fish": "茶 鱼",
+            }
+            for sid, text in docs.items():
+                db.create_session(sid, source="cli")
+                db.append_message(sid, role="user", content=text)
+
+            # Live SQLite FTS5 reference on the exact same 5 documents
+            ref = sqlite3.connect(":memory:")
+            ref.execute("CREATE VIRTUAL TABLE docs USING fts5(sid UNINDEXED, content)")
+            for sid, text in docs.items():
+                ref.execute("INSERT INTO docs(sid, content) VALUES (?, ?)", (sid, text))
+
+            def _fts(q: str) -> set[str]:
+                return {
+                    r[0]
+                    for r in ref.execute(
+                        "SELECT sid FROM docs WHERE docs MATCH ?", (q,)
+                    ).fetchall()
+                }
+
+            def _hermes(q: str) -> set[str]:
+                return {
+                    r["session_id"]
+                    for r in db.search_messages(q, role_filter=["user"])
+                }
+
+            def _tool(q: str) -> set[str]:
+                data = json.loads(
+                    session_search(query=q, role_filter=["user"], limit=10, db=db)
+                )
+                assert data["success"] is True
+                return {r["session_id"] for r in data["results"]}
+
+            # Implicit adjacency binds tighter than NOT: 茶 NOT (猫 AND 狗)
+            expected_implicit = {"s_tea", "s_tea_dog", "s_tea_cat", "s_tea_fish"}
+            assert _fts("茶 NOT 猫 狗") == expected_implicit
+            assert _hermes("茶 NOT 猫 狗") == expected_implicit
+            assert _tool("茶 NOT 猫 狗") == expected_implicit
+
+            # Explicit AND binds looser than NOT: (茶 NOT 猫) AND 狗
+            expected_explicit = {"s_tea_dog"}
+            assert _fts("茶 NOT 猫 AND 狗") == expected_explicit
+            assert _hermes("茶 NOT 猫 AND 狗") == expected_explicit
+            assert _tool("茶 NOT 猫 AND 狗") == expected_explicit
+
+            # Simple binary NOT
+            expected_simple = {"s_tea", "s_tea_dog", "s_tea_fish"}
+            assert _fts("茶 NOT 猫") == expected_simple
+            assert _hermes("茶 NOT 猫") == expected_simple
+            assert _tool("茶 NOT 猫") == expected_simple
+            ref.close()
+        finally:
+            db.close()
+
+    def test_exhaustive_fts5_boolean_precedence_parity_matrix(self, tmp_path):
+        """All 2-, 3-, and 4-term operator combinations must match live SQLite FTS5."""
+        import sqlite3
+        from itertools import product
+
+        db = _make_db(tmp_path, "r2_11_matrix.db")
+        ref = sqlite3.connect(":memory:")
+        try:
+            ref.execute("CREATE VIRTUAL TABLE docs USING fts5(sid UNINDEXED, content)")
+            cjk_terms = ["茶", "猫", "狗", "鱼"]
+            ascii_terms = ["alpha", "beta", "gamma", "delta"]
+            for idx, bits in enumerate(product([0, 1], repeat=4), 1):
+                sid = f"doc_{idx:02d}"
+                cjk_text = " ".join(t for t, v in zip(cjk_terms, bits) if v) or "空"
+                ascii_text = " ".join(t for t, v in zip(ascii_terms, bits) if v) or "empty"
+                db.create_session(sid, source="cli")
+                db.append_message(sid, role="user", content=cjk_text)
+                ref.execute("INSERT INTO docs(sid, content) VALUES (?, ?)", (sid, ascii_text))
+
+            ops = ["", "AND", "OR", "NOT"]
+            checked = 0
+            for arity in (2, 3, 4):
+                ct = cjk_terms[:arity]
+                at = ascii_terms[:arity]
+                for comb in product(ops, repeat=arity - 1):
+                    cjk_parts = [ct[0]]
+                    ascii_parts = [at[0]]
+                    for op, c_tok, a_tok in zip(comb, ct[1:], at[1:]):
+                        if op:
+                            cjk_parts.append(op)
+                            ascii_parts.append(op)
+                        cjk_parts.append(c_tok)
+                        ascii_parts.append(a_tok)
+                    cjk_query = " ".join(cjk_parts)
+                    ascii_query = " ".join(ascii_parts)
+
+                    fts_hits = {
+                        r[0]
+                        for r in ref.execute(
+                            "SELECT sid FROM docs WHERE docs MATCH ?", (ascii_query,)
+                        ).fetchall()
+                    }
+                    like_hits = {
+                        r["session_id"]
+                        for r in db.search_messages(cjk_query, role_filter=["user"], limit=50)
+                    }
+                    assert like_hits == fts_hits, (
+                        f"Precedence mismatch for {cjk_query!r} ({ascii_query!r}): "
+                        f"LIKE={sorted(like_hits)} vs FTS5={sorted(fts_hits)}"
+                    )
+                    checked += 1
+            assert checked == 4 + 16 + 64
+        finally:
+            ref.close()
+            db.close()
+
+    def test_and_not_phrases_unary_not_and_snippet_anchor(self, tmp_path):
+        """AND NOT, quoted phrases, unary NOT, and snippet anchor stay consistent."""
+        db = _make_db(tmp_path, "r2_11_edges.db")
+        try:
+            docs = {
+                "s_tea": "茶 solo",
+                "s_tea_dog": "茶 狗 pair",
+                "s_tea_cat": "茶 猫 pair",
+                "s_tea_cat_dog": "茶 猫 狗 triple",
+                "s_tea_fish_cat": "茶 鱼 猫 combo",
+                "s_cat_dog": "猫 狗 no_tea",
+            }
+            for sid, text in docs.items():
+                db.create_session(sid, source="cli")
+                db.append_message(sid, role="user", content=text)
+
+            def _hits(q: str) -> set[str]:
+                return {
+                    r["session_id"]
+                    for r in db.search_messages(q, role_filter=["user"], limit=20)
+                }
+
+            # AND NOT binds the same way as _build_fts_quoted_query (rewrites AND NOT -> NOT)
+            assert _hits("茶 AND NOT 猫 狗") == {
+                "s_tea", "s_tea_dog", "s_tea_cat", "s_tea_fish_cat"
+            }
+            assert _hits("茶 AND NOT 猫 AND 狗") == {"s_tea_dog"}
+            # Left-associative NOT with implicit-AND right operand
+            assert _hits("茶 NOT 猫 狗 NOT 鱼") == {"s_tea", "s_tea_dog", "s_tea_cat"}
+            # Quoted phrase + implicit-AND right of NOT
+            assert _hits('"茶 猫" NOT 狗 鱼') == {"s_tea_cat", "s_tea_cat_dog"}
+            # Snippet anchor ignores negated implicit-AND operands
+            built = db._build_like_boolean_clause("茶 NOT 猫 狗")
+            assert built is not None
+            _, _, anchor = built
+            assert anchor == "茶"
+            # Direct unary NOT over implicit AND
+            unary = db._build_like_boolean_clause("NOT 猫 狗")
+            assert unary is not None
+            where_sql, params, unary_anchor = unary
+            assert unary_anchor == "猫"
+            with db._lock:
+                rows = db._conn.execute(
+                    f"SELECT session_id FROM messages m WHERE {where_sql}", params
+                ).fetchall()
+            assert {r["session_id"] for r in rows} == {
+                "s_tea", "s_tea_dog", "s_tea_cat", "s_tea_fish_cat"
+            }
+        finally:
+            db.close()

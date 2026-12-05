@@ -290,3 +290,147 @@ async def test_late_arrival_drain_still_fires_when_no_in_band_drain():
         "late-arrival drain did not spawn a drain task — a message that "
         "landed during cleanup awaits was silently dropped"
     )
+
+
+def test_shutdown_during_stop_typing_handoff_preserves_pending_message(tmp_path, monkeypatch):
+    """R2-02: cancelling during _stop_typing_task() in the in-band pending
+    handoff must NOT drop the queued message — shutdown flush must persist it."""
+    import json
+
+    flush_dir = tmp_path / "pending_messages"
+    flush_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
+
+    async def _run():
+        # Control run: allow _stop_typing_refresh to complete -> both messages processed.
+        control_adapter = _make_adapter()
+        control_seen: list[str] = []
+        control_first_done = asyncio.Event()
+        control_stop_entered = asyncio.Event()
+        control_release_stop = asyncio.Event()
+        control_stop_calls = 0
+
+        async def control_handler(event):
+            control_seen.append(event.text)
+            if event.text == "first":
+                await control_first_done.wait()
+            return "ok"
+
+        async def control_stop_typing(chat_id, typing_task=None, **kwargs):
+            nonlocal control_stop_calls
+            control_stop_calls += 1
+            if control_stop_calls == 1:
+                control_stop_entered.set()
+                await control_release_stop.wait()
+
+        control_adapter._message_handler = control_handler
+        control_adapter._stop_typing_refresh = control_stop_typing
+
+        await control_adapter.handle_message(_make_event(text="first"))
+        await asyncio.sleep(0)
+        await control_adapter.handle_message(_make_event(text="queued"))
+        control_first_done.set()
+        await asyncio.wait_for(control_stop_entered.wait(), timeout=2.0)
+        control_release_stop.set()
+        for _ in range(200):
+            if len(control_seen) >= 2 and _sk() not in control_adapter._active_sessions:
+                break
+            await asyncio.sleep(0.01)
+        await control_adapter.cancel_background_tasks()
+        assert control_seen == ["first", "queued"]
+        assert list(flush_dir.glob("*.json")) == []
+
+        # Shutdown run: cancel_background_tasks fires while awaiting _stop_typing_task().
+        shutdown_adapter = _make_adapter()
+        shutdown_seen: list[str] = []
+        first_release = asyncio.Event()
+        stop_entered = asyncio.Event()
+        stop_gate = asyncio.Event()
+        stop_calls = 0
+
+        async def shutdown_handler(event):
+            shutdown_seen.append(event.text)
+            if event.text == "first":
+                await first_release.wait()
+            return "ok"
+
+        async def blocking_stop_typing(chat_id, typing_task=None, **kwargs):
+            nonlocal stop_calls
+            stop_calls += 1
+            if stop_calls == 1:
+                stop_entered.set()
+                await stop_gate.wait()
+
+        shutdown_adapter._message_handler = shutdown_handler
+        shutdown_adapter._stop_typing_refresh = blocking_stop_typing
+
+        await shutdown_adapter.handle_message(_make_event(text="first"))
+        await asyncio.sleep(0)
+        await shutdown_adapter.handle_message(_make_event(text="queued"))
+        first_release.set()
+
+        await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+        await asyncio.wait_for(shutdown_adapter.cancel_background_tasks(), timeout=2.0)
+
+        assert shutdown_seen == ["first"]
+        flush_files = list(flush_dir.glob("*.json"))
+        assert len(flush_files) == 1, (
+            f"expected queued message to be flushed to disk on shutdown, got {flush_files}"
+        )
+        payload = json.loads(flush_files[0].read_text(encoding="utf-8"))
+        assert payload["session_key"] == _sk()
+        assert payload["data"]["text"] == "queued"
+
+    asyncio.run(_run())
+
+
+def test_shutdown_during_inflight_handler_does_not_spawn_or_drop_pending(tmp_path, monkeypatch):
+    """R2-02 symmetric finally-path check: cancelling an in-flight handler while
+    a follow-up is queued in _pending_messages must NOT spawn a doomed drain
+    task in finally — it must preserve the queued event for shutdown flush."""
+    import json
+
+    flush_dir = tmp_path / "pending_messages"
+    flush_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr("gateway.shutdown_flush._get_flush_dir", lambda: flush_dir)
+
+    async def _run():
+        adapter = _make_adapter()
+        seen: list[str] = []
+        first_started = asyncio.Event()
+
+        async def handler(event):
+            seen.append(event.text)
+            first_started.set()
+            await asyncio.sleep(10)
+            return "ok"
+
+        adapter._message_handler = handler
+
+        await adapter.handle_message(_make_event(text="first"))
+        await asyncio.wait_for(first_started.wait(), timeout=2.0)
+        await adapter.handle_message(_make_event(text="queued_during_handler"))
+
+        await asyncio.wait_for(adapter.cancel_background_tasks(), timeout=2.0)
+
+        assert seen == ["first"]
+        flush_files = list(flush_dir.glob("*.json"))
+        assert len(flush_files) == 1
+        payload = json.loads(flush_files[0].read_text(encoding="utf-8"))
+        assert payload["data"]["text"] == "queued_during_handler"
+
+    asyncio.run(_run())
+
+
+def test_restore_pending_message_preserves_order_with_newer_arrival():
+    """Restoring an unstarted pending event when a newer message already landed
+    must preserve original ordering (older before newer)."""
+    adapter = _make_adapter()
+    sk = _sk()
+    older = _make_event(text="queued_first")
+    newer = _make_event(text="arrived_later")
+    adapter._pending_messages[sk] = newer
+
+    adapter._restore_pending_message(sk, older)
+
+    assert adapter._pending_messages[sk].text == "queued_first\narrived_later"

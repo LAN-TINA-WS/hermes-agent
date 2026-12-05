@@ -89,8 +89,12 @@ def is_auto_model_fallback_enabled(config: dict[str, Any] | None) -> bool:
     return True
 
 
-def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """Return the effective fallback chain merged across old and new config keys.
+def get_configured_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return the configured fallback chain merged across old and new config keys.
+
+    Unlike :func:`get_fallback_chain`, this ignores ``agent.auto_model_fallback``
+    so configuration management commands (``hermes fallback list/add/remove/clear``)
+    inspect and edit the saved entries even while automatic fallback is paused.
 
     ``fallback_providers`` remains the primary source of truth and keeps its
     order. Legacy ``fallback_model`` entries are appended afterwards unless
@@ -99,8 +103,6 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
     """
 
     config = config or {}
-    if not is_auto_model_fallback_enabled(config):
-        return []
     chain: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -113,3 +115,17 @@ def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
             chain.append(entry)
 
     return chain
+
+
+def get_fallback_chain(config: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """Return the active runtime fallback chain merged across old and new config keys.
+
+    Returns an empty list when ``agent.auto_model_fallback`` is explicitly
+    disabled. Use :func:`get_configured_fallback_chain` when inspecting or
+    editing the saved configuration.
+    """
+
+    config = config or {}
+    if not is_auto_model_fallback_enabled(config):
+        return []
+    return get_configured_fallback_chain(config)

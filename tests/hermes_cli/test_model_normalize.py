@@ -110,6 +110,17 @@ class TestDeepseekVSeriesPassThrough:
         result = normalize_model_for_provider("deepseek-v4-pro", "deepseek")
         assert result == "deepseek-v4-pro"
 
+    @pytest.mark.parametrize("raw,expected", [
+        ("deepseek-flash", "deepseek-flash"),
+        ("deepseek/deepseek-flash", "deepseek-flash"),
+        ("DEEPSEEK-FLASH", "deepseek-flash"),
+        ("deepseek-flash-20261205", "deepseek-flash-20261205"),
+        ("deepseek-v4-flash", "deepseek-v4-flash"),
+    ])
+    def test_deepseek_provider_preserves_flash_and_v4_flash(self, raw, expected):
+        """deepseek-flash must pass through verbatim (not rewrite to deprecated deepseek-v4-flash)."""
+        assert normalize_model_for_provider(raw, "deepseek") == expected
+
 
 # ── DeepSeek post-2026-07-24 alias remapping ───────────────────────────
 

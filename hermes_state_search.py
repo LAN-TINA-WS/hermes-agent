@@ -1310,10 +1310,13 @@ class SessionSearchMixin:
         """Compile a sanitized FTS5 boolean query into a SQLite LIKE predicate.
 
         Matches SQLite FTS5 boolean semantics and precedence (highest to lowest):
-          1. ``NOT`` (binary ``A NOT B`` => ``A AND NOT B``, left-associative;
+          1. Implicit whitespace adjacency (``A B`` => ``A AND B``; binds
+             tighter than ``NOT``, so ``A NOT B C`` == ``A AND NOT (B AND C)``)
+          2. ``NOT`` (binary ``A NOT B`` => ``A AND NOT B``, left-associative;
              also accepts ``A AND NOT B`` / unary ``NOT B``)
-          2. ``AND`` (explicit ``AND`` or implicit whitespace adjacency)
-          3. ``OR`` (lowest precedence, left-associative)
+          3. Explicit ``AND`` (``A NOT B AND C`` => ``(A AND NOT B) AND C``,
+             left-associative)
+          4. ``OR`` (lowest precedence, left-associative)
 
         Each term checks ``COALESCE(m.content, '')``, ``COALESCE(m.tool_name, '')``,
         and ``COALESCE(m.tool_calls, '')`` with ``ESCAPE '\\'`` so ``NOT (...)``
@@ -1329,7 +1332,17 @@ class SessionSearchMixin:
         pos = 0
         n = len(tokens)
 
-        def _parse_atom():
+        def _parse_implicit_and():
+            nonlocal pos
+            terms = []
+            while pos < n and tokens[pos][0] == "TERM":
+                terms.append(("TERM", tokens[pos][1]))
+                pos += 1
+            if not terms:
+                return None
+            return terms[0] if len(terms) == 1 else ("AND", terms)
+
+        def _parse_unary_or_implicit():
             nonlocal pos
             while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
                 pos += 1
@@ -1339,45 +1352,40 @@ class SessionSearchMixin:
                 negated = not negated
                 while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
                     pos += 1
-            if pos >= n:
+            node = _parse_implicit_and()
+            if node is None:
                 return None
-            _, val = tokens[pos]
-            pos += 1
-            term_node = ("TERM", val)
-            return ("NOT", term_node) if negated else term_node
+            return ("NOT", node) if negated else node
 
-        def _parse_not_factors() -> List[Any]:
+        def _parse_not():
             nonlocal pos
-            first = _parse_atom()
+            first = _parse_unary_or_implicit()
             if first is None:
-                return []
+                return None
             factors = [first]
             while pos < n and tokens[pos] == ("OP", "NOT"):
                 pos += 1
-                rhs = _parse_atom()
+                rhs = _parse_unary_or_implicit()
                 if rhs is None:
                     break
                 if rhs[0] == "NOT":
                     factors.append(rhs[1])
                 else:
                     factors.append(("NOT", rhs))
-            return factors
+            return factors[0] if len(factors) == 1 else ("AND", factors)
 
         def _parse_and():
             nonlocal pos
-            factors = _parse_not_factors()
-            if not factors:
+            first = _parse_not()
+            if first is None:
                 return None
-            while pos < n:
-                tok = tokens[pos]
-                if tok == ("OP", "OR"):
+            factors = [first]
+            while pos < n and tokens[pos] == ("OP", "AND"):
+                pos += 1
+                rhs = _parse_not()
+                if rhs is None:
                     break
-                if tok == ("OP", "AND"):
-                    pos += 1
-                more = _parse_not_factors()
-                if not more:
-                    break
-                factors.extend(more)
+                factors.append(rhs)
             return factors[0] if len(factors) == 1 else ("AND", factors)
 
         def _parse_or():

@@ -115,6 +115,21 @@ describe('createSlashHandler', () => {
     expect(ctx.composer.openEditor).toHaveBeenCalledTimes(1)
   })
 
+  it('surfaces launch errors from /prompt instead of failing silently', async () => {
+    const ctx = buildCtx()
+    ctx.composer.openEditor = vi.fn(async () => {
+      throw new Error('could not launch editor "missing-editor": command not found')
+    })
+
+    expect(createSlashHandler(ctx)('/prompt')).toBe(true)
+    await Promise.resolve()
+    await Promise.resolve()
+
+    expect(ctx.transcript.sys).toHaveBeenCalledWith(
+      'editor failed: could not launch editor "missing-editor": command not found'
+    )
+  })
+
   it('exits locally for /quit', () => {
     const ctx = buildCtx()
 

@@ -773,11 +773,58 @@ def _should_hide_from_provider_catalog(provider: str, model_id: str) -> bool:
     return False
 
 
+def _is_deprecated_entry(entry: Any) -> bool:
+    """Return True when a raw models.dev entry has ``status == 'deprecated'``."""
+    if not isinstance(entry, dict):
+        return False
+    return str(entry.get("status") or "").strip().lower() == "deprecated"
+
+
+def is_model_deprecated(
+    provider: str, model: str, *, allow_network: bool = False
+) -> bool:
+    """Return True if *model* under *provider* is marked deprecated in models.dev.
+
+    Safe for offline / CI / uncached environments: defaults to cache-only
+    (``allow_network=False``) and returns ``False`` on any cache miss,
+    unknown provider/model, or error.
+    """
+    if not provider or not model:
+        return False
+    try:
+        mdev_provider_id = (
+            _resolve_mdev_provider_id(provider) or (provider or "").strip().lower()
+        )
+        if not mdev_provider_id:
+            return False
+        if allow_network:
+            data = fetch_models_dev()
+        else:
+            try:
+                data = fetch_models_dev(allow_network=False)
+            except TypeError:
+                # Test suites often monkeypatch fetch_models_dev with a
+                # zero-argument lambda (e.g. ``lambda: {...}``).
+                data = fetch_models_dev()
+        if not isinstance(data, dict):
+            return False
+        provider_data = data.get(mdev_provider_id)
+        if not isinstance(provider_data, dict):
+            return False
+        models = provider_data.get("models")
+        if not isinstance(models, dict):
+            return False
+        entry = _find_model_entry(models, model)
+        return _is_deprecated_entry(entry)
+    except Exception:
+        return False
+
+
 def list_agentic_models(provider: str) -> List[str]:
     """Return model IDs suitable for agentic use from models.dev.
 
-    Filters for tool_call=True and excludes noise (TTS, embedding,
-    dated preview snapshots, live/streaming, image-only models).
+    Filters for tool_call=True and excludes deprecated models and noise
+    (TTS, embedding, dated preview snapshots, live/streaming, image-only).
     Returns an empty list on any failure.
     """
     models = _get_provider_models(provider)
@@ -789,6 +836,8 @@ def list_agentic_models(provider: str) -> List[str]:
         if not isinstance(entry, dict):
             continue
         if _should_hide_from_provider_catalog(provider, mid):
+            continue
+        if _is_deprecated_entry(entry):
             continue
         if not entry.get("tool_call", False):
             continue

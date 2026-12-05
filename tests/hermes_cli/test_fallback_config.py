@@ -50,7 +50,11 @@ class TestAutoModelFallbackFlag:
         assert get_fallback_chain(cfg) == [{"provider": "deepseek", "model": "deepseek-flash"}]
 
     def test_auto_model_fallback_disabled_suppresses_chain(self):
-        from hermes_cli.fallback_config import get_fallback_chain, is_auto_model_fallback_enabled
+        from hermes_cli.fallback_config import (
+            get_configured_fallback_chain,
+            get_fallback_chain,
+            is_auto_model_fallback_enabled,
+        )
 
         for raw in (False, "false", "0", "off", "no"):
             cfg = {
@@ -59,4 +63,10 @@ class TestAutoModelFallbackFlag:
                 "fallback_model": {"provider": "yeta", "model": "deepseek-v4"},
             }
             assert is_auto_model_fallback_enabled(cfg) is False
+            # Runtime lookup stays disabled
             assert get_fallback_chain(cfg) == []
+            # Configured chain lookup preserves saved entries for CLI inspection/editing
+            assert get_configured_fallback_chain(cfg) == [
+                {"provider": "deepseek", "model": "deepseek-flash"},
+                {"provider": "yeta", "model": "deepseek-v4"},
+            ]

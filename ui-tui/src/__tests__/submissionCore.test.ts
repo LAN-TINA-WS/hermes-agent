@@ -1,27 +1,44 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { isSessionBusyError, markSubmitting, submitPrompt, type SubmitPromptDeps } from '../app/submissionCore.js'
+import { turnController } from '../app/turnController.js'
 import { getUiState, patchUiState, resetUiState } from '../app/uiStore.js'
 import type { GatewayClient } from '../gatewayClient.js'
 
-// A gateway double whose `input.detect_drop` resolution we control, so we can
-// observe UI state DURING the async gap — the exact window the queue-mode race
-// lived in.
+// A gateway double whose `input.detect_drop` (and optionally `prompt.submit`)
+// resolution we control, so we can observe UI state DURING the async gap — the
+// exact window the queue-mode and session-switch races lived in.
 function makeDeferredGateway() {
   let resolveDrop: (v: unknown) => void = () => {}
+  let rejectDrop: (e: Error) => void = () => {}
+  let resolveSubmit: (v: unknown) => void = () => {}
+  let rejectSubmit: (e: Error) => void = () => {}
+  let deferSubmit = false
 
-  const dropPromise = new Promise(res => {
+  const dropPromise = new Promise((res, rej) => {
     resolveDrop = res
+    rejectDrop = rej
+  })
+
+  const submitPromise = new Promise((res, rej) => {
+    resolveSubmit = res
+    rejectSubmit = rej
   })
 
   const calls: string[] = []
+  const requests: Array<{ method: string; params: Record<string, unknown> | undefined }> = []
 
   const gw = {
-    request: vi.fn((method: string) => {
+    request: vi.fn((method: string, params?: Record<string, unknown>) => {
       calls.push(method)
+      requests.push({ method, params })
 
       if (method === 'input.detect_drop') {
         return dropPromise
+      }
+
+      if (method === 'prompt.submit' && deferSubmit) {
+        return submitPromise
       }
 
       // prompt.submit et al: resolve immediately with a success shape.
@@ -29,7 +46,24 @@ function makeDeferredGateway() {
     })
   } as unknown as GatewayClient
 
-  return { calls, gw, resolveDrop: (v: unknown = { matched: false }) => resolveDrop(v) }
+  return {
+    calls,
+    gw,
+    rejectDrop: (e: Error) => rejectDrop(e),
+    rejectSubmit: (e: Error) => rejectSubmit(e),
+    requests,
+    resolveDrop: (v: unknown = { matched: false }) => resolveDrop(v),
+    resolveSubmit: (v: unknown = { status: 'streaming' }) => resolveSubmit(v),
+    setDeferSubmit: (v: boolean) => {
+      deferSubmit = v
+    }
+  }
+}
+
+const flushMicrotasks = async () => {
+  await Promise.resolve()
+  await Promise.resolve()
+  await Promise.resolve()
 }
 
 function makeDeps(gw: GatewayClient, over: Partial<SubmitPromptDeps> = {}): SubmitPromptDeps {
@@ -107,6 +141,172 @@ describe('submissionCore.submitPrompt — synchronous busy (queue-race fix)', ()
     await Promise.resolve()
 
     expect(calls).toContain('prompt.submit')
+  })
+})
+
+describe('submissionCore.submitPrompt — session switch during preflight (R2-03)', () => {
+  beforeEach(() => {
+    resetUiState()
+    turnController.fullReset()
+    patchUiState({ busy: false, sid: 'sess-A', status: 'ready' })
+  })
+
+  it('cancels stale preflight when active session switches to an idle session before detect_drop resolves', async () => {
+    const { gw, requests, resolveDrop } = makeDeferredGateway()
+    const deps = makeDeps(gw)
+
+    submitPrompt('prompt authored in A', deps)
+    expect(requests).toEqual([
+      { method: 'input.detect_drop', params: { session_id: 'sess-A', text: 'prompt authored in A' } }
+    ])
+
+    // Switch to idle Session B while input.detect_drop(A) is still in flight.
+    patchUiState({ busy: false, sid: 'sess-B', status: 'ready' })
+
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    expect(requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(deps.appendMessage).not.toHaveBeenCalled()
+    expect(deps.setLastUserMsg).not.toHaveBeenCalled()
+    expect(getUiState().sid).toBe('sess-B')
+    expect(getUiState().busy).toBe(false)
+    expect(getUiState().status).toBe('ready')
+    expect(deps.sys).toHaveBeenCalledWith('submission cancelled: active session changed')
+  })
+
+  it('cancels stale preflight even when detect_drop matches or rejects after session switch', async () => {
+    const matched = makeDeferredGateway()
+    const matchedDeps = makeDeps(matched.gw)
+
+    submitPrompt('/tmp/file.txt', matchedDeps)
+    patchUiState({ busy: false, sid: 'sess-B', status: 'ready' })
+    matched.resolveDrop({ matched: true, text: 'read /tmp/file.txt' })
+    await flushMicrotasks()
+
+    expect(matched.requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(matchedDeps.appendMessage).not.toHaveBeenCalled()
+    expect(matchedDeps.sys).toHaveBeenCalledWith('submission cancelled: active session changed')
+
+    patchUiState({ busy: false, sid: 'sess-A', status: 'ready' })
+    const failed = makeDeferredGateway()
+    const failedDeps = makeDeps(failed.gw)
+
+    submitPrompt('prompt on failed drop', failedDeps)
+    patchUiState({ busy: false, sid: 'sess-B', status: 'ready' })
+    failed.rejectDrop(new Error('rpc timeout'))
+    await flushMicrotasks()
+
+    expect(failed.requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(failedDeps.appendMessage).not.toHaveBeenCalled()
+    expect(failedDeps.sys).toHaveBeenCalledWith('submission cancelled: active session changed')
+  })
+
+  it('never pollutes a busy target session transcript, busy flag, or streaming buffer', async () => {
+    const { gw, requests, resolveDrop } = makeDeferredGateway()
+    const deps = makeDeps(gw)
+
+    submitPrompt('prompt for A', deps)
+
+    // Switch to Session B which is actively streaming.
+    patchUiState({ busy: true, sid: 'sess-B', status: 'running…' })
+    turnController.bufRef = 'B streaming partial'
+
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    expect(requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(deps.appendMessage).not.toHaveBeenCalled()
+    expect(getUiState().sid).toBe('sess-B')
+    expect(getUiState().busy).toBe(true)
+    expect(getUiState().status).toBe('running…')
+    expect(turnController.bufRef).toBe('B streaming partial')
+    expect(deps.sys).toHaveBeenCalledWith('submission cancelled: active session changed')
+  })
+
+  it('cancels stale preflight if the user switches A -> B -> A before detect_drop resolves', async () => {
+    const { gw, requests, resolveDrop } = makeDeferredGateway()
+    const deps = makeDeps(gw)
+
+    submitPrompt('stale prompt in A', deps)
+
+    patchUiState({ busy: false, sid: 'sess-B', status: 'ready' })
+    patchUiState({ busy: false, sid: 'sess-A', status: 'ready' })
+
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    expect(requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(deps.appendMessage).not.toHaveBeenCalled()
+    expect(getUiState().busy).toBe(false)
+    expect(deps.sys).toHaveBeenCalledWith('submission cancelled: active session changed')
+  })
+
+  it('releases the optimistic busy latch cleanly when the active session closes mid-preflight', async () => {
+    const { gw, requests, resolveDrop } = makeDeferredGateway()
+    const deps = makeDeps(gw)
+
+    submitPrompt('prompt before close', deps)
+    expect(getUiState().busy).toBe(true)
+
+    // Session closed / disconnected without clearing the optimistic busy flag.
+    patchUiState({ sid: null })
+
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    expect(requests.filter(r => r.method === 'prompt.submit')).toEqual([])
+    expect(deps.appendMessage).not.toHaveBeenCalled()
+    expect(getUiState().busy).toBe(false)
+    expect(getUiState().status).toBe('ready')
+    expect(deps.sys).toHaveBeenCalledWith('submission cancelled: session closed before send')
+  })
+
+  it('ignores late prompt.submit settle/error callbacks once active session has moved to B', async () => {
+    const { gw, rejectSubmit, requests, resolveDrop, setDeferSubmit } = makeDeferredGateway()
+    setDeferSubmit(true)
+    const deps = makeDeps(gw)
+
+    submitPrompt('prompt sent to A', deps)
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    // prompt.submit went strictly to sess-A while sess-A was still active.
+    expect(requests).toEqual([
+      { method: 'input.detect_drop', params: { session_id: 'sess-A', text: 'prompt sent to A' } },
+      { method: 'prompt.submit', params: { session_id: 'sess-A', text: 'prompt sent to A' } }
+    ])
+
+    // Now switch to busy Session B before prompt.submit(A) finishes.
+    patchUiState({ busy: true, sid: 'sess-B', status: 'running…' })
+
+    rejectSubmit(new Error('session busy'))
+    await flushMicrotasks()
+
+    // Late rejection from A must not enqueue into B or clobber B's status/notices.
+    expect(deps.enqueue).not.toHaveBeenCalled()
+    expect(deps.sys).not.toHaveBeenCalled()
+    expect(getUiState().sid).toBe('sess-B')
+    expect(getUiState().busy).toBe(true)
+    expect(getUiState().status).toBe('running…')
+  })
+
+  it('ignores late voice_stopped response from A after switching to busy Session B', async () => {
+    const { gw, resolveDrop, resolveSubmit, setDeferSubmit } = makeDeferredGateway()
+    setDeferSubmit(true)
+    const deps = makeDeps(gw)
+
+    submitPrompt('stop voice in A', deps)
+    resolveDrop({ matched: false })
+    await flushMicrotasks()
+
+    patchUiState({ busy: true, sid: 'sess-B', status: 'running…' })
+    resolveSubmit({ status: 'stopped', voice_stopped: true })
+    await flushMicrotasks()
+
+    expect(getUiState().sid).toBe('sess-B')
+    expect(getUiState().busy).toBe(true)
+    expect(getUiState().status).toBe('running…')
   })
 })
 

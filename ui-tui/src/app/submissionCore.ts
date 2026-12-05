@@ -3,15 +3,29 @@ import type { InputDetectDropResponse, PromptSubmitResponse } from '../gatewayTy
 import type { Msg } from '../types.js'
 
 import { turnController } from './turnController.js'
-import { getUiState, patchUiState } from './uiStore.js'
+import { $uiState, getUiState, patchUiState } from './uiStore.js'
 
 const SESSION_BUSY_RE = /session busy|waiting for model response/i
 
 export const isSessionBusyError = (e: unknown) => e instanceof Error && SESSION_BUSY_RE.test(e.message)
 
+let trackedSid = getUiState().sid
+let sessionEpoch = 0
+
+$uiState.listen(state => {
+  if (state.sid !== trackedSid) {
+    trackedSid = state.sid
+    sessionEpoch += 1
+  }
+})
+
+export const getSessionEpoch = () => sessionEpoch
+
+export const isSessionCurrent = (sid: string, epoch: number) => getUiState().sid === sid && sessionEpoch === epoch
+
 export interface SubmitPromptDeps {
   appendMessage: (msg: Msg) => void
-  enqueue: (text: string) => void
+  enqueue: (text: string, display?: string) => void
   expand: (text: string) => string
   gw: GatewayClient
   setLastUserMsg: (value: string) => void
@@ -51,20 +65,32 @@ export function submitPrompt(
   showUserMessage = true,
   displayOverride?: string
 ): void {
-  const sid = getUiState().sid
+  const originSid = getUiState().sid
+  const originEpoch = getSessionEpoch()
 
-  if (!sid) {
+  if (!originSid) {
     return deps.sys('session not ready yet')
   }
+
+  const isOriginActive = () => isSessionCurrent(originSid, originEpoch)
 
   // Close the async-busy gap up front, before the detect_drop round-trip.
   markSubmitting()
 
   const startSubmit = (displayText: string, submitText: string, show = true) => {
-    const liveSid = getUiState().sid
+    if (!isOriginActive()) {
+      const live = getUiState()
 
-    if (!liveSid) {
-      return deps.sys('session not ready yet')
+      // Release a stale submitting latch only if no new session took ownership
+      // of the UI state (if another session is now active, it owns its own
+      // busy/status flags and transcript).
+      if (!live.sid && live.busy) {
+        patchUiState({ busy: false, status: 'ready' })
+      }
+
+      return deps.sys(
+        live.sid ? 'submission cancelled: active session changed' : 'submission cancelled: session closed before send'
+      )
     }
 
     turnController.clearStatusTimer()
@@ -79,25 +105,31 @@ export function submitPrompt(
     turnController.interrupted = false
 
     deps.gw
-      .request<PromptSubmitResponse>('prompt.submit', { session_id: liveSid, text: submitText })
+      .request<PromptSubmitResponse>('prompt.submit', { session_id: originSid, text: submitText })
       .then(r => {
         // The gateway consumed a typed voice stop phrase server-side (voice
         // chat ended, no turn started) — release the busy latch; the
         // voice.transcript {stop_phrase} event handles the mode flags + notice.
-        if (r?.voice_stopped) {
+        if (r?.voice_stopped && isOriginActive()) {
           patchUiState({ busy: false, status: 'ready' })
         }
       })
       .catch((e: Error) => {
+        if (!isOriginActive()) {
+          return
+        }
+
         // Defensive: prompt.submit no longer rejects a mid-turn send with
         // "session busy" (the gateway queues it and returns success), but keep
         // the re-queue path as a safety net for any future/legacy gateway that
         // still errors, so a message is never silently dropped.
         if (isSessionBusyError(e)) {
-          deps.enqueue(submitText)
+          const display = displayOverride || displayText
+
+          deps.enqueue(submitText, display)
           patchUiState({ busy: true, status: 'queued for next turn' })
 
-          return deps.sys(`queued: "${submitText.slice(0, 50)}${submitText.length > 50 ? '…' : ''}"`)
+          return deps.sys(`queued: "${display.slice(0, 50)}${display.length > 50 ? '…' : ''}"`)
         }
 
         deps.sys(`error: ${e.message}`)
@@ -114,7 +146,7 @@ export function submitPrompt(
   // in place. Announcing it a second time above the status bar was the old
   // out-of-band attachment UI.
   deps.gw
-    .request<InputDetectDropResponse>('input.detect_drop', { session_id: sid, text })
+    .request<InputDetectDropResponse>('input.detect_drop', { session_id: originSid, text })
     .then(r => {
       if (!r?.matched) {
         return startSubmit(text, deps.expand(text), showUserMessage)

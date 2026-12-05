@@ -189,3 +189,46 @@ class TestRealisticStreaming:
         s = StreamingThinkScrubber()
         deltas = ["Hello ", "world ", "how ", "are ", "you?"]
         assert _drive(s, deltas) == "Hello world how are you?"
+
+
+class TestUnicodeCaseFoldingOffsets:
+    """R2-07: characters whose str.lower() expands length (e.g. 'İ' -> 'i\\u0307')
+    must never shift tag offsets or corrupt visible text."""
+
+    def test_turkish_capital_i_inside_block_preserves_following_visible_text(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["<think>", "İstanbul</think>Visible"]) == "Visible"
+
+    def test_multiple_expanding_unicode_chars_inside_block(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["<think>", "İİİ İstanbul</THINK>Visible"]) == "Visible"
+
+    def test_expanding_unicode_prefix_before_closed_pair_no_stray_angle_bracket(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["İ<think>secret</think>Visible"]) == "İVisible"
+        s2 = StreamingThinkScrubber()
+        assert _drive(s2, ["İstanbul <think>İ secret</think>Visible"]) == "İstanbul Visible"
+
+    def test_expanding_unicode_before_boundary_open_tag(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["İ\n<think>secret", "</think>Visible"]) == "İ\nVisible"
+
+    def test_expanding_unicode_before_orphan_close_tag(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["İstanbul</think>Visible"]) == "İstanbulVisible"
+        s2 = StreamingThinkScrubber()
+        assert _drive(s2, ["İstanbul</THINK>   Visible"]) == "İstanbulVisible"
+
+    def test_expanding_unicode_with_partial_tag_split_across_deltas(self) -> None:
+        s = StreamingThinkScrubber()
+        assert _drive(s, ["İ<", "think>İstanbul</think>Visible"]) == "İVisible"
+        s2 = StreamingThinkScrubber()
+        assert _drive(s2, ["<think>İstanbul<", "/think>Visible"]) == "Visible"
+
+    def test_char_by_char_with_expanding_unicode(self) -> None:
+        s = StreamingThinkScrubber()
+        text = "İstanbul\n<think>İstanbul</think>Visible"
+        assert _drive(s, list(text)) == "İstanbul\nVisible"
+        # Single-delta inline closed pair with expanding Unicode on both sides.
+        s2 = StreamingThinkScrubber()
+        assert _drive(s2, ["İstanbul<think>İstanbul</think>Visible"]) == "İstanbulVisible"

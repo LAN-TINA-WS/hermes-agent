@@ -753,6 +753,52 @@ def _resolve_schedule_tz(ref: Optional[datetime] = None):
     return tz or datetime.now().astimezone().tzinfo
 
 
+def _is_ambiguous_wall_clock(naive_dt: datetime, tz) -> bool:
+    """Return True if *naive_dt* occurs twice in *tz* (DST fall-back window)."""
+    try:
+        off0 = naive_dt.replace(tzinfo=tz, fold=0).utcoffset()
+        off1 = naive_dt.replace(tzinfo=tz, fold=1).utcoffset()
+        return off0 is not None and off1 is not None and off0 != off1
+    except Exception:
+        return False
+
+
+def _last_ambiguous_wall_clock_second(naive_dt: datetime, tz) -> Optional[datetime]:
+    """Return the final naive wall-clock second of an ambiguous fall-back window.
+
+    When a cron schedule is evaluated inside the repeated hour of a DST
+    fall-back (e.g. ``01:15 EST`` in ``America/New_York``), ``croniter``
+    yields naive candidates inside the repeated window (``01:16``..``01:59``)
+    whose ``fold=0`` instants are already in the past. Advancing the croniter
+    cursor to the final ambiguous second (``01:59:59``) lets the next
+    ``get_next()`` land directly on the first post-transition occurrence
+    (e.g. ``02:00 EST``) in O(log(shift)) without stepping minute-by-minute.
+    """
+    t0 = naive_dt.replace(microsecond=0)
+    try:
+        off0 = t0.replace(tzinfo=tz, fold=0).utcoffset()
+        off1 = t0.replace(tzinfo=tz, fold=1).utcoffset()
+    except Exception:
+        return None
+    if off0 is None or off1 is None or off0 == off1:
+        return None
+
+    shift_secs = max(1, int(abs((off0 - off1).total_seconds())))
+    lo = 0
+    hi = shift_secs
+    while _is_ambiguous_wall_clock(t0 + timedelta(seconds=hi), tz):
+        hi *= 2
+        if hi > 86400:
+            return None
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if _is_ambiguous_wall_clock(t0 + timedelta(seconds=mid), tz):
+            lo = mid
+        else:
+            hi = mid
+    return t0 + timedelta(seconds=lo)
+
+
 def _localize_wall_clock(naive_dt: datetime, tz) -> datetime:
     """Attach *tz* to a naive wall-clock datetime, resolving DST gaps cleanly.
 
@@ -788,6 +834,25 @@ def _ensure_aware(dt: datetime) -> datetime:
         local_tz = datetime.now().astimezone().tzinfo
         return dt.replace(tzinfo=local_tz).astimezone(target_tz)
     return dt.astimezone(target_tz)
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Convert *dt* to UTC for PEP 495-safe instant comparisons and deltas.
+
+    Python compares and subtracts two aware datetimes that share the same
+    ``tzinfo`` object (e.g. ``ZoneInfo("America/New_York")``) using naive
+    wall-clock fields, ignoring ``fold`` and ``utcoffset()``. Converting to
+    ``timezone.utc`` guarantees exact chronological ordering and elapsed
+    durations across DST transitions.
+    """
+    if dt.tzinfo is None:
+        return _ensure_aware(dt).astimezone(timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _elapsed_seconds(later: datetime, earlier: datetime) -> float:
+    """Return exact elapsed seconds ``later - earlier`` via UTC."""
+    return (_to_utc(later) - _to_utc(earlier)).total_seconds()
 
 
 def _add_elapsed(dt: datetime, delta: timedelta) -> datetime:
@@ -853,7 +918,7 @@ def _recoverable_oneshot_run_at(
         run_at_dt = _ensure_aware(datetime.fromisoformat(run_at))
     except Exception:
         return None
-    if run_at_dt >= now - timedelta(seconds=ONESHOT_GRACE_SECONDS):
+    if _to_utc(run_at_dt) >= _to_utc(now) - timedelta(seconds=ONESHOT_GRACE_SECONDS):
         return run_at
     return None
 
@@ -880,7 +945,7 @@ def _compute_grace_seconds(schedule: dict) -> int:
         if expr:
             try:
                 now = _hermes_now()
-                cron = croniter(expr, now)
+                cron = croniter(expr, now.replace(tzinfo=None))
                 first = cron.get_next(datetime)
                 second = cron.get_next(datetime)
                 period_seconds = int((second - first).total_seconds())
@@ -963,6 +1028,15 @@ def compute_next_run(schedule: Dict[str, Any], last_run_at: Optional[str] = None
             if cand_aware.astimezone(timezone.utc) > base_utc:
                 next_run = cand_aware
                 break
+            # If the candidate landed inside a DST fall-back repeated window
+            # whose first occurrence (fold=0) is already in the past, jump the
+            # croniter cursor to the final ambiguous second so the very next
+            # get_next() lands cleanly on the first post-transition occurrence
+            # (e.g. 02:00 EST) instead of exhausting the retry bound on
+            # high-frequency schedules like "* * * * *".
+            last_ambiguous = _last_ambiguous_wall_clock_second(cand_naive, tz)
+            if last_ambiguous is not None and last_ambiguous > cand_naive:
+                cron = croniter(expr, last_ambiguous)
         if next_run is None:
             return None
         return next_run.isoformat()
@@ -2297,7 +2371,7 @@ def _claim_is_fresh(claim: Any, now: datetime, ttl_seconds: float) -> bool:
         return False
     try:
         claimed_at = _ensure_aware(datetime.fromisoformat(raw_at))
-        age = (now - claimed_at).total_seconds()
+        age = _elapsed_seconds(now, claimed_at)
         return 0 <= age < ttl_seconds
     except Exception:
         return False
@@ -2378,7 +2452,7 @@ def _sweep_completed_oneshots(raw_jobs: List[Dict[str, Any]], now: datetime) -> 
     retention_days = _completed_oneshot_retention_days()
     if retention_days <= 0:
         return False
-    cutoff = now - timedelta(days=retention_days)
+    cutoff_utc = _to_utc(now) - timedelta(days=retention_days)
     removed = False
     for rj in list(raw_jobs):
         try:
@@ -2395,7 +2469,7 @@ def _sweep_completed_oneshots(raw_jobs: List[Dict[str, Any]], now: datetime) -> 
                 last_run_dt = _ensure_aware(datetime.fromisoformat(last_run))
             except Exception:
                 continue
-            if last_run_dt >= cutoff:
+            if _to_utc(last_run_dt) >= cutoff_utc:
                 continue
             raw_jobs.remove(rj)
             removed = True
@@ -2436,6 +2510,7 @@ def get_due_jobs() -> List[Dict[str, Any]]:
 def _get_due_jobs_locked() -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
     now = _hermes_now()
+    now_utc = _to_utc(now)
     raw_jobs = load_jobs()
     needs_save = False
 
@@ -2609,6 +2684,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
             kind = schedule.get("kind")
 
             next_run_dt = _ensure_aware(raw_next_run_dt)
+            next_run_utc = _to_utc(next_run_dt)
             # Migration repair: a cron job persists next_run_at as an absolute
             # instant, but the cron expr describes local wall-clock intent. If the
             # configured/system timezone changed after persistence, the stored
@@ -2626,7 +2702,7 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
             # rare relative to the double-fire bug this prevents (#28934).
             if (
                 kind == "cron"
-                and next_run_dt <= now
+                and next_run_utc <= now_utc
                 and _timezone_offset_mismatch(raw_next_run_dt, now)
                 and _stored_wall_clock_is_future(raw_next_run_dt, now)
             ):
@@ -2647,13 +2723,13 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
                             break
                     continue
 
-            if next_run_dt <= now:
+            if next_run_utc <= now_utc:
 
                 # For recurring jobs, check if the scheduled time is stale
                 # (gateway was down and missed the window). Fast-forward to
                 # the next future occurrence instead of firing a stale run.
                 grace = _compute_grace_seconds(schedule)
-                if kind in {"cron", "interval"} and (now - next_run_dt).total_seconds() > grace:
+                if kind in {"cron", "interval"} and (now_utc - next_run_utc).total_seconds() > grace:
                     # Job is past its catch-up grace window — skip accumulated
                     # missed runs but still execute once now to avoid deferring
                     # indefinitely (e.g. a long-running job just finished).

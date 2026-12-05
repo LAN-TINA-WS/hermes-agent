@@ -1244,5 +1244,234 @@ class TestMemoryProviderExternalPaths:
         assert not (hermes_home / "_external").exists()
 
 
+class TestQuickSnapshotLabelSanitization:
+    """R2-14: Snapshot labels with Windows-forbidden characters must not crash."""
 
+    def test_sanitize_snapshot_label_handles_forbidden_and_reserved(self):
+        from hermes_cli.backup import _sanitize_snapshot_label
+
+        assert _sanitize_snapshot_label("before: migration") == "before-migration"
+        assert _sanitize_snapshot_label('a<b>c:d"e/f\\g|h?i*j') == "a-b-c-d-e-f-g-h-i-j"
+        assert _sanitize_snapshot_label("pre-update") == "pre-update"
+        assert _sanitize_snapshot_label("..leading...trailing..") == "leading...trailing"
+        assert _sanitize_snapshot_label(":::") == ""
+        assert _sanitize_snapshot_label("   ") == ""
+        assert _sanitize_snapshot_label("\x00\x1fhello\nworld") == "hello-world"
+        assert _sanitize_snapshot_label("CON") == "label-CON"
+        assert _sanitize_snapshot_label("con.txt") == "label-con.txt"
+        assert _sanitize_snapshot_label("NUL") == "label-NUL"
+        assert _sanitize_snapshot_label("com1") == "label-com1"
+        assert _sanitize_snapshot_label("LPT9.bak") == "label-LPT9.bak"
+
+    def test_quick_snapshot_colon_label_roundtrips_and_preserves_manifest_label(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        from hermes_cli.backup import (
+            create_quick_snapshot,
+            list_quick_snapshots,
+            restore_quick_snapshot,
+            run_quick_backup,
+        )
+
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        (home / "config.yaml").write_text("model: initial\n", encoding="utf-8", newline="\n")
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+        snap_id = create_quick_snapshot(label="before: migration", hermes_home=home)
+        assert snap_id is not None
+        assert ":" not in snap_id
+        assert snap_id.endswith("-before-migration")
+
+        snaps = list_quick_snapshots(hermes_home=home)
+        assert len(snaps) == 1
+        assert snaps[0]["id"] == snap_id
+        assert snaps[0]["label"] == "before: migration"
+
+        # Mutate config and restore using the sanitized snap_id
+        (home / "config.yaml").write_text("model: changed\n", encoding="utf-8", newline="\n")
+        assert restore_quick_snapshot(snap_id, hermes_home=home) is True
+        assert (home / "config.yaml").read_text(encoding="utf-8") == "model: initial\n"
+
+        # CLI helper `run_quick_backup` also succeeds cleanly with colon label
+        _advance_backup_clock()
+        run_quick_backup(Namespace(label="before: migration"))
+        out = capsys.readouterr().out
+        assert "State snapshot created:" in out
+        assert "before-migration" in out
+
+
+class TestQuickSnapshotRestoreLocking:
+    """R2-01: Locked state.db must never be silently skipped with a clean success."""
+
+    def _setup_state_and_snapshot(self, tmp_path):
+        from hermes_cli.backup import create_quick_snapshot
+        from hermes_state import SessionDB
+
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        cfg_path = home / "config.yaml"
+        cfg_path.write_text("model:\n  default: old-model\n", encoding="utf-8", newline="\n")
+
+        db = SessionDB(db_path=home / "state.db")
+        db.create_session("sess_before", source="cli", model="old-model")
+        db.close()
+
+        snap_id = create_quick_snapshot(label="before-change", hermes_home=home)
+        assert snap_id is not None
+
+        # Mutate both config.yaml and state.db after snapshot
+        cfg_path.write_text("model:\n  default: new-model\n", encoding="utf-8", newline="\n")
+        db = SessionDB(db_path=home / "state.db")
+        db.create_session("sess_after", source="cli", model="new-model")
+        return home, snap_id, db
+
+    def test_locked_state_db_aborts_cleanly_on_windows_and_restores_after_close(self, tmp_path):
+        import sys
+        from hermes_cli.backup import (
+            restore_quick_snapshot,
+            restore_quick_snapshot_detailed,
+        )
+        from hermes_state import SessionDB
+
+        home, snap_id, db = self._setup_state_and_snapshot(tmp_path)
+        try:
+            if sys.platform == "win32":
+                res = restore_quick_snapshot_detailed(snap_id, hermes_home=home)
+                assert res.found is True
+                assert res.aborted is True
+                assert res.ok is False
+                assert "state.db" in res.failed
+                assert res.restored == []
+                # Sibling config.yaml was NOT overwritten (consistent abort)
+                assert "new-model" in (home / "config.yaml").read_text(encoding="utf-8")
+                # Boolean wrapper also refuses to report success
+                assert restore_quick_snapshot(snap_id, hermes_home=home) is False
+        finally:
+            db.close()
+
+        # Once the lock is released, restore succeeds completely for both files
+        res_after = restore_quick_snapshot_detailed(snap_id, hermes_home=home)
+        assert res_after.ok is True
+        assert res_after.failed == {}
+        assert "state.db" in res_after.restored
+        assert "config.yaml" in res_after.restored
+        assert "old-model" in (home / "config.yaml").read_text(encoding="utf-8")
+
+        check_db = SessionDB(db_path=home / "state.db")
+        try:
+            assert check_db.get_session("sess_before") is not None
+            assert check_db.get_session("sess_after") is None
+        finally:
+            check_db.close()
+
+    def test_partial_failure_mid_restore_reports_exact_failed_item(self, tmp_path, monkeypatch):
+        import hermes_cli.backup as backup_mod
+        from hermes_cli.backup import (
+            restore_quick_snapshot,
+            restore_quick_snapshot_detailed,
+        )
+
+        home, snap_id, db = self._setup_state_and_snapshot(tmp_path)
+        db.close()
+
+        real_replace = backup_mod.os.replace
+
+        def fail_on_state_db(src, dst):
+            if Path(dst).name == "state.db":
+                raise PermissionError(13, "WinError 32: file in use", str(dst))
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(backup_mod.os, "replace", fail_on_state_db)
+
+        res = restore_quick_snapshot_detailed(
+            snap_id, hermes_home=home, check_db_locks=False
+        )
+        assert res.found is True
+        assert res.aborted is False
+        assert res.ok is False
+        assert res.partial is True
+        assert "config.yaml" in res.restored
+        assert "state.db" in res.failed
+        assert "WinError 32" in res.failed["state.db"]
+        # Temp staging file must be cleaned up on failure
+        assert not (home / ".state.db.snap_restore").exists()
+        # Boolean wrapper returns False on partial restore
+        assert restore_quick_snapshot(snap_id, hermes_home=home) is False
+
+    def test_cli_snapshot_restore_releases_own_db_and_warns_on_external_lock(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        import sys
+        from hermes_cli.cli_commands_mixin import CLICommandsMixin
+        from hermes_state import SessionDB
+
+        home, snap_id, cli_db = self._setup_state_and_snapshot(tmp_path)
+        monkeypatch.setenv("HERMES_HOME", str(home))
+
+        class _DummyCLI(CLICommandsMixin):
+            def __init__(self, session_db):
+                self._session_db = session_db
+                self._agent_running = False
+                self.agent = None
+
+        cli = _DummyCLI(cli_db)
+        try:
+            if sys.platform == "win32":
+                # Keep an EXTERNAL SessionDB open (simulating gateway/desktop).
+                # Even after CLI closes its own handle, state.db stays locked.
+                ext_db = SessionDB(db_path=home / "state.db")
+                try:
+                    cli._handle_snapshot_command(f"/snapshot restore {snap_id}")
+                    out = capsys.readouterr().out
+                    assert "Restored state from:" not in out
+                    assert "state.db" in out
+                    assert "aborted" in out.lower() or "partially" in out.lower() or "failed" in out.lower()
+                    # CLI reopened its own SessionDB handle cleanly
+                    assert cli._session_db is not None
+                finally:
+                    ext_db.close()
+
+            # With only the CLI holding self._session_db, /snapshot restore
+            # cleanly releases it, restores state.db + config.yaml, and reopens.
+            cli._handle_snapshot_command(f"/snapshot restore {snap_id}")
+            out = capsys.readouterr().out
+            assert f"Restored state from: {snap_id}" in out
+            assert "old-model" in (home / "config.yaml").read_text(encoding="utf-8")
+            assert cli._session_db is not None
+            assert cli._session_db.get_session("sess_before") is not None
+            assert cli._session_db.get_session("sess_after") is None
+        finally:
+            if cli._session_db is not None:
+                cli._session_db.close()
+
+    def test_cli_snapshot_restore_prints_partial_warning(self, tmp_path, monkeypatch, capsys):
+        from hermes_cli.backup import QuickSnapshotRestoreResult
+        from hermes_cli.cli_commands_mixin import CLICommandsMixin
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        partial_result = QuickSnapshotRestoreResult(
+            snapshot_id="20261205-120000-demo",
+            found=True,
+            restored=["config.yaml"],
+            failed={"state.db": "[WinError 32] The process cannot access the file"},
+            aborted=False,
+        )
+        monkeypatch.setattr(
+            "hermes_cli.backup.restore_quick_snapshot_detailed",
+            lambda _sid: partial_result,
+        )
+
+        class _DummyCLI(CLICommandsMixin):
+            _session_db = None
+            _agent_running = False
+            agent = None
+
+        _DummyCLI()._handle_snapshot_command("/snapshot restore 20261205-120000-demo")
+        out = capsys.readouterr().out
+        assert "Restored state from:" not in out
+        assert "partially completed" in out.lower()
+        assert "config.yaml" in out
+        assert "state.db" in out
+        assert "WinError 32" in out
 

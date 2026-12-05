@@ -1531,3 +1531,98 @@ class TestCompletedOneshotTriggerRegression:
         assert after["enabled"] is False
         assert after["next_run_at"] is None
         assert after["repeat"] == {"times": 1, "completed": 1}
+
+
+class TestDSTFallBackDueAndHighFrequencyCron:
+    """R2-08 & R2-09: PEP 495 same-ZoneInfo comparisons and fall-back cron scheduling."""
+
+    def test_interval_across_fall_back_is_not_due_early(self, tmp_cron_dir, monkeypatch):
+        """R2-08: creating 'every 30m' at 2026-11-01 01:45 EDT (05:45 UTC) stores
+        01:15 EST (06:15 UTC) and must NOT be returned as due until 06:15 UTC."""
+        from zoneinfo import ZoneInfo
+
+        ny = ZoneInfo("America/New_York")
+        t_create = datetime(2026, 11, 1, 1, 45, tzinfo=ny, fold=0)  # 05:45 UTC
+        current_now = [t_create]
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: current_now[0])
+
+        job = create_job(prompt="check", schedule="every 30m", name="fallback-interval")
+        assert job["next_run_at"] == "2026-11-01T01:15:00-05:00"
+
+        # Same instant (01:45 EDT = 05:45 UTC): 30m before 06:15 UTC -> NOT due.
+        assert get_due_jobs() == []
+
+        # 1 minute before due (01:14 EST, fold=1 = 06:14 UTC) -> NOT due.
+        current_now[0] = datetime(2026, 11, 1, 1, 14, tzinfo=ny, fold=1)
+        assert get_due_jobs() == []
+
+        # Exact due instant (01:15 EST, fold=1 = 06:15 UTC) -> DUE.
+        current_now[0] = datetime(2026, 11, 1, 1, 15, tzinfo=ny, fold=1)
+        due = get_due_jobs()
+        assert [j["id"] for j in due] == [job["id"]]
+
+    def test_due_check_and_claim_freshness_when_now_is_fold1_and_stored_is_fold0(self, tmp_cron_dir, monkeypatch):
+        """R2-08 symmetric direction: a job due at 01:45 EDT (05:45 UTC) MUST be
+        due at 01:05 EST (06:05 UTC), and a claim from 01:55 EDT is still fresh
+        at 01:05 EST (10m elapsed, not -50m)."""
+        from zoneinfo import ZoneInfo
+        from cron.jobs import _claim_is_fresh
+
+        ny = ZoneInfo("America/New_York")
+        t_due = datetime(2026, 11, 1, 1, 45, tzinfo=ny, fold=0)  # 05:45 UTC
+        t_now = datetime(2026, 11, 1, 1, 5, tzinfo=ny, fold=1)   # 06:05 UTC (20m later)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: t_now)
+
+        save_jobs([{
+            "id": "fb-past",
+            "name": "fallback-past",
+            "prompt": "run",
+            "enabled": True,
+            "state": "scheduled",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "repeat": {"times": None, "completed": 0},
+            "next_run_at": t_due.isoformat(),
+            "last_run_at": None,
+        }])
+
+        due = get_due_jobs()
+        assert [j["id"] for j in due] == ["fb-past"]
+
+        claim = {"at": datetime(2026, 11, 1, 1, 55, tzinfo=ny, fold=0).isoformat(), "by": "test"}
+        assert _claim_is_fresh(claim, t_now, ttl_seconds=900) is True
+        assert _claim_is_fresh(claim, t_now, ttl_seconds=300) is False
+
+    def test_high_frequency_cron_during_fall_back_repeated_hour_schedules_0200(self, tmp_cron_dir, monkeypatch):
+        """R2-09: creating '* * * * *' at 2026-11-01 01:15 EST (fold=1) must NOT
+        save next_run_at=None and must schedule 02:00 EST without skipping it."""
+        from zoneinfo import ZoneInfo
+        from cron.jobs import compute_next_run
+
+        ny = ZoneInfo("America/New_York")
+        t_fold1 = datetime(2026, 11, 1, 1, 15, tzinfo=ny, fold=1)  # 06:15 UTC
+        current_now = [t_fold1]
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: current_now[0])
+
+        job = create_job(prompt="ping", schedule="* * * * *", name="every-minute-fb")
+        assert job["enabled"] is True
+        assert job["state"] == "scheduled"
+        assert job["next_run_at"] == "2026-11-01T02:00:00-05:00"
+
+        # Not due during repeated hour, due right at 02:00 EST (never skipped).
+        assert get_due_jobs() == []
+        current_now[0] = datetime(2026, 11, 1, 1, 59, tzinfo=ny, fold=1)
+        assert get_due_jobs() == []
+        current_now[0] = datetime(2026, 11, 1, 2, 0, tzinfo=ny)
+        due = get_due_jobs()
+        assert [j["id"] for j in due] == [job["id"]]
+
+        # Also check other frequencies and 30-min DST fall-back (Lord Howe Island).
+        assert compute_next_run({"kind": "cron", "expr": "*/2 * * * *"}, t_fold1.isoformat()) == "2026-11-01T02:00:00-05:00"
+        assert compute_next_run({"kind": "cron", "expr": "*/5 * * * *"}, t_fold1.isoformat()) == "2026-11-01T02:00:00-05:00"
+        # Daily 01:30 cron must NOT double-fire during fold=1 — advances to next day.
+        assert compute_next_run({"kind": "cron", "expr": "30 1 * * *"}, t_fold1.isoformat()) == "2026-11-02T01:30:00-05:00"
+
+        lh = ZoneInfo("Australia/Lord_Howe")
+        t_lh = datetime(2026, 4, 5, 1, 35, tzinfo=lh, fold=1)
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: t_lh)
+        assert compute_next_run({"kind": "cron", "expr": "* * * * *"}, t_lh.isoformat()) == "2026-04-05T02:00:00+10:30"

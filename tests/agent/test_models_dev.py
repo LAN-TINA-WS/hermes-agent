@@ -12,6 +12,8 @@ from agent.models_dev import (
     fetch_models_dev,
     get_model_capabilities,
     get_provider_info,
+    is_model_deprecated,
+    list_agentic_models,
     lookup_models_dev_context,
 )
 
@@ -389,4 +391,102 @@ class TestGetModelCapabilities:
             caps = get_model_capabilities("gemini", "weird-model")
         assert caps is not None
         assert caps.supports_vision is False
+
+
+# ---------------------------------------------------------------------------
+# Deprecated model filtering (list_agentic_models + is_model_deprecated)
+# ---------------------------------------------------------------------------
+
+
+DEPRECATED_REGISTRY = {
+    "deepseek": {
+        "id": "deepseek",
+        "models": {
+            "deepseek-flash": {"id": "deepseek-flash", "tool_call": True},
+            "deepseek-v4-pro": {"id": "deepseek-v4-pro", "tool_call": True},
+            "deepseek-v4-flash": {
+                "id": "deepseek-v4-flash",
+                "tool_call": True,
+                "status": "deprecated",
+            },
+            "deepseek-v4-flash-vision-exp": {
+                "id": "deepseek-v4-flash-vision-exp",
+                "tool_call": True,
+                "status": " DEPRECATED ",
+            },
+            "deepseek-embed": {"id": "deepseek-embed", "tool_call": False},
+        },
+    },
+    "minimax": {
+        "id": "minimax",
+        "models": {
+            "MiniMax-M4": {"id": "MiniMax-M4", "tool_call": True, "status": "beta"},
+            "MiniMax-M3": {"id": "MiniMax-M3", "tool_call": True},
+            "MiniMax-M2.7": {
+                "id": "MiniMax-M2.7",
+                "tool_call": True,
+                "status": "deprecated",
+            },
+            "MiniMax-M2.5": {
+                "id": "MiniMax-M2.5",
+                "tool_call": True,
+                "status": "deprecated",
+            },
+        },
+    },
+    "alibaba-coding-plan": {
+        "id": "alibaba-coding-plan",
+        "models": {
+            "qwen3.7-plus": {"id": "qwen3.7-plus", "tool_call": True},
+            "qwen3.5-plus": {
+                "id": "qwen3.5-plus",
+                "tool_call": True,
+                "status": "deprecated",
+            },
+        },
+    },
+}
+
+
+class TestDeprecatedModelFiltering:
+    def test_list_agentic_models_skips_deprecated_entries(self):
+        with patch("agent.models_dev.fetch_models_dev", return_value=DEPRECATED_REGISTRY):
+            ds = list_agentic_models("deepseek")
+            mm = list_agentic_models("minimax")
+
+        assert ds == ["deepseek-flash", "deepseek-v4-pro"]
+        assert mm == ["MiniMax-M4", "MiniMax-M3"]
+
+    def test_is_model_deprecated_exact_case_insensitive_and_provider_mapping(self):
+        # Also verifies zero-arg lambda monkeypatch compatibility.
+        with patch("agent.models_dev.fetch_models_dev", lambda: DEPRECATED_REGISTRY):
+            assert is_model_deprecated("deepseek", "deepseek-v4-flash") is True
+            assert is_model_deprecated("deepseek", "DEEPSEEK-V4-FLASH-VISION-EXP") is True
+            assert is_model_deprecated("deepseek", "deepseek-flash") is False
+            assert is_model_deprecated("deepseek", "unknown-preview") is False
+            # Mapped Hermes provider -> models.dev provider (minimax-oauth -> minimax)
+            assert is_model_deprecated("minimax-oauth", "minimax-m2.7") is True
+            assert is_model_deprecated("minimax-oauth", "MiniMax-M4") is False
+            # Direct models.dev provider ID fallback (alibaba-coding-plan)
+            assert is_model_deprecated("alibaba-coding-plan", "qwen3.5-plus") is True
+            assert is_model_deprecated("alibaba-coding-plan", "qwen3.7-plus") is False
+
+    @patch("agent.models_dev.requests.get")
+    def test_is_model_deprecated_offline_cache_miss_returns_false_without_network(
+        self, mock_get
+    ):
+        import agent.models_dev as md
+
+        md._models_dev_cache = {}
+        md._models_dev_cache_time = 0
+        with patch.object(md, "_load_disk_cache", return_value={}):
+            assert is_model_deprecated("deepseek", "deepseek-v4-flash") is False
+        mock_get.assert_not_called()
+
+    def test_is_model_deprecated_swallows_errors(self):
+        with patch(
+            "agent.models_dev.fetch_models_dev",
+            side_effect=RuntimeError("boom"),
+        ):
+            assert is_model_deprecated("deepseek", "deepseek-v4-flash") is False
 

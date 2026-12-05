@@ -21,7 +21,10 @@ from __future__ import annotations
 import copy
 from typing import Any, Dict, List, Optional
 
-from hermes_cli.fallback_config import get_fallback_chain
+from hermes_cli.fallback_config import (
+    get_configured_fallback_chain,
+    is_auto_model_fallback_enabled,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -29,14 +32,15 @@ from hermes_cli.fallback_config import get_fallback_chain
 # ---------------------------------------------------------------------------
 
 def _read_chain(config: Dict[str, Any]) -> List[Dict[str, Any]]:
-    """Return the normalized fallback chain as a list of dicts.
+    """Return the normalized saved fallback chain as a list of dicts.
 
     Accepts both the new list format (``fallback_providers``) and the legacy
-    ``fallback_model`` format. When both are present, the effective chain is
-    merged with ``fallback_providers`` entries kept first. The returned list is
-    always a fresh copy — callers can mutate without touching the config dict.
+    ``fallback_model`` format. Reads saved entries even when
+    ``agent.auto_model_fallback`` is paused so CLI inspection/editing preserves
+    existing entries. The returned list is always a fresh copy — callers can
+    mutate without touching the config dict.
     """
-    return get_fallback_chain(config)
+    return get_configured_fallback_chain(config)
 
 
 def _write_chain(config: Dict[str, Any], chain: List[Dict[str, Any]]) -> None:
@@ -110,10 +114,13 @@ def cmd_fallback_list(args) -> None:  # noqa: ARG001
 
     config = load_config()
     chain = _read_chain(config)
+    auto_enabled = is_auto_model_fallback_enabled(config)
 
     print()
     if not chain:
         print("  No fallback providers configured.")
+        if not auto_enabled:
+            print("  Automatic model fallback is paused (agent.auto_model_fallback: false).")
         print()
         print("  Add one with:  hermes fallback add")
         print()
@@ -123,11 +130,17 @@ def cmd_fallback_list(args) -> None:  # noqa: ARG001
     if primary:
         print(f"  Primary:   {primary}")
         print()
+    if not auto_enabled:
+        print("  Auto-fallback: paused (agent.auto_model_fallback: false)")
+        print()
     print(f"  Fallback chain ({len(chain)} {'entry' if len(chain) == 1 else 'entries'}):")
     for i, entry in enumerate(chain, 1):
         print(f"    {i}. {_format_entry(entry)}")
     print()
-    print("  Tried in order when the primary fails (rate-limit, 5xx, connection errors).")
+    if auto_enabled:
+        print("  Tried in order when the primary fails (rate-limit, 5xx, connection errors).")
+    else:
+        print("  Saved entries are inactive while agent.auto_model_fallback is false.")
     print("  Docs: https://hermes-agent.nousresearch.com/docs/user-guide/features/fallback-providers")
     print()
 
@@ -243,6 +256,8 @@ def cmd_fallback_add(args) -> None:
     print()
     print(f"  Added fallback: {_format_entry(new_entry)}")
     print(f"  Chain is now {len(chain)} {'entry' if len(chain) == 1 else 'entries'} long.")
+    if not is_auto_model_fallback_enabled(final_cfg):
+        print("  Note: automatic model fallback is currently paused (agent.auto_model_fallback: false).")
     print()
     print("  Run `hermes fallback list` to view, or `hermes fallback remove` to delete.")
 

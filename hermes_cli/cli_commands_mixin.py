@@ -287,9 +287,9 @@ class CLICommandsMixin:
         """
         from hermes_cli.backup import (
             create_quick_snapshot, list_quick_snapshots,
-            restore_quick_snapshot, prune_quick_snapshots,
+            restore_quick_snapshot_detailed, prune_quick_snapshots,
         )
-        from hermes_constants import display_hermes_home
+        from hermes_constants import display_hermes_home, get_hermes_home
 
         parts = command.split()
         subcmd = parts[1].lower() if len(parts) > 1 else "list"
@@ -342,11 +342,94 @@ class CLICommandsMixin:
                     return
             except ValueError:
                 pass
-            if restore_quick_snapshot(snap_id):
-                print(f"  Restored state from: {snap_id}")
+            if getattr(self, "_agent_running", False):
+                print("  Cannot restore a snapshot while an agent turn is running.")
+                print("  Wait for the current response to finish and retry.")
+                return
+
+            # Release this CLI session's own SessionDB handle(s) before
+            # replacing state.db so Windows does not block the restore on our
+            # own open SQLite connection, then reopen them afterward.
+            snap_manifest = get_hermes_home() / "state-snapshots" / snap_id / "manifest.json"
+            released_dbs = []
+            reopen_specs = {}
+            if (
+                snap_id
+                and "/" not in snap_id
+                and "\\" not in snap_id
+                and snap_id not in (".", "..")
+                and snap_manifest.is_file()
+            ):
+                try:
+                    from hermes_state import SessionDB
+                except Exception:
+                    SessionDB = None
+                if SessionDB is not None:
+                    agent = getattr(self, "agent", None)
+                    for owner_attr, owner_obj in (
+                        ("self", self),
+                        ("agent", agent),
+                    ):
+                        if owner_obj is None:
+                            continue
+                        db_obj = getattr(owner_obj, "_session_db", None)
+                        if isinstance(db_obj, SessionDB):
+                            db_key = id(db_obj)
+                            released_dbs.append((owner_attr, owner_obj, db_key))
+                            if db_key not in reopen_specs:
+                                reopen_specs[db_key] = (
+                                    getattr(db_obj, "db_path", None),
+                                    getattr(db_obj, "read_only", False),
+                                )
+                                try:
+                                    db_obj.close()
+                                except Exception:
+                                    pass
+
+            try:
+                result = restore_quick_snapshot_detailed(snap_id)
+            finally:
+                if released_dbs:
+                    reopened_by_key = {}
+                    for db_key, (db_path, read_only) in reopen_specs.items():
+                        try:
+                            from hermes_state import SessionDB
+                            reopened_by_key[db_key] = SessionDB(
+                                db_path=db_path, read_only=read_only
+                            )
+                        except Exception:
+                            reopened_by_key[db_key] = None
+                    for owner_attr, owner_obj, db_key in released_dbs:
+                        setattr(owner_obj, "_session_db", reopened_by_key.get(db_key))
+                        if owner_attr == "agent" and hasattr(owner_obj, "_session_db_created"):
+                            owner_obj._session_db_created = False
+
+            if not result.found:
+                print(f"  Snapshot not found: {snap_id}")
+            elif result.aborted:
+                print(f"  Snapshot restore aborted (no files modified): {snap_id}")
+                if result.error:
+                    print(f"  Reason: {result.error}")
+                for rel, reason in result.failed.items():
+                    print(f"    - {rel}: {reason}")
+                print("  Close any other Hermes processes (CLI, gateway, desktop) using this profile and retry.")
+            elif result.failed:
+                if result.partial:
+                    print(f"  ⚠ Snapshot restore partially completed (incomplete): {snap_id}")
+                    print(f"  Restored ({len(result.restored)}): {', '.join(result.restored)}")
+                else:
+                    print(f"  Snapshot restore failed: {snap_id}")
+                print(f"  Failed ({len(result.failed)}):")
+                for rel, reason in result.failed.items():
+                    print(f"    - {rel}: {reason}")
+                if result.partial:
+                    print("  Warning: restored files and failed files may be from different points in time.")
+                print("  Close any other Hermes processes (CLI, gateway, desktop) using this profile and retry.")
+            elif result.ok:
+                print(f"  Restored state from: {snap_id} ({len(result.restored)} file(s))")
                 print("  Restart recommended for state.db changes to take effect.")
             else:
-                print(f"  Snapshot not found: {snap_id}")
+                print(f"  Snapshot {snap_id} contained no restorable files.")
 
         elif subcmd == "prune":
             keep = 20

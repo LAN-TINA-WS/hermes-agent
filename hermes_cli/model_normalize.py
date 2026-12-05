@@ -12,14 +12,14 @@ Different LLM providers expect model identifiers in different formats:
   model IDs, but Claude still uses hyphenated native names like
   ``claude-sonnet-4-6``.
 - **OpenCode Go** preserves dots in model names: ``minimax-m2.7``.
-- **DeepSeek** accepts only the first-class V-series IDs
-  (``deepseek-v4-pro``, ``deepseek-v4-flash``, and any future
-  ``deepseek-v<N>-*``).  The legacy aliases ``deepseek-chat`` and
-  ``deepseek-reasoner`` were retired on 2026-07-24 and are remapped to
-  ``deepseek-v4-flash`` (official non-thinking / thinking shims).  Older
-  Hermes revisions folded every non-reasoner input into
-  ``deepseek-chat``, which on aggregators routes to V3 — so a user
-  picking V4 Pro was silently downgraded.
+- **DeepSeek** accepts first-class IDs (``deepseek-flash``,
+  ``deepseek-v4-pro``, ``deepseek-v4-flash``, and any future
+  ``deepseek-v<N>-*`` / ``deepseek-flash-*``).  The legacy aliases
+  ``deepseek-chat`` and ``deepseek-reasoner`` were retired on 2026-07-24
+  and are remapped to ``deepseek-v4-flash`` (official non-thinking /
+  thinking shims).  Older Hermes revisions folded every non-reasoner
+  input into ``deepseek-chat``, which on aggregators routes to V3 — so a
+  user picking V4 Pro was silently downgraded.
 - **Custom** and remaining providers pass the name through as-is.
 
 This module centralises that translation so callers can simply write::
@@ -155,8 +155,9 @@ _DEEPSEEK_RETIRED_ALIASES: frozenset[str] = frozenset({
 })
 
 _DEEPSEEK_CANONICAL_MODELS: frozenset[str] = frozenset({
+    "deepseek-flash",      # Flash — first-class model ID
     "deepseek-v4-pro",     # V4 Pro — first-class model ID
-    "deepseek-v4-flash",   # V4 Flash — first-class model ID
+    "deepseek-v4-flash",   # V4 Flash — kept for backward compatibility
 })
 
 # First-class V-series IDs (``deepseek-v4-pro``, ``deepseek-v4-flash``,
@@ -174,8 +175,8 @@ def _normalize_for_deepseek(model_name: str) -> str:
     Rules:
     - Retired aliases ``deepseek-chat`` / ``deepseek-reasoner`` (cut off
       2026-07-24) -> ``deepseek-v4-flash``.
-    - Already a known canonical (``deepseek-v4-pro``/``deepseek-v4-flash``)
-      -> pass through.
+    - Already a known canonical (``deepseek-flash``, ``deepseek-v4-pro``,
+      ``deepseek-v4-flash``) or ``deepseek-flash-*`` variant -> pass through.
     - Matches the V-series pattern ``deepseek-v<digit>...`` -> pass through
       (covers future ``deepseek-v5-*`` and dated variants without a release).
     - Contains a reasoner keyword (r1, think, reasoning, cot, reasoner)
@@ -195,7 +196,7 @@ def _normalize_for_deepseek(model_name: str) -> str:
     if bare in _DEEPSEEK_RETIRED_ALIASES:
         return "deepseek-v4-flash"
 
-    if bare in _DEEPSEEK_CANONICAL_MODELS:
+    if bare in _DEEPSEEK_CANONICAL_MODELS or bare.startswith("deepseek-flash-"):
         return bare
 
     # V-series first-class IDs (v4-pro, v4-flash, future v5-*, dated variants)

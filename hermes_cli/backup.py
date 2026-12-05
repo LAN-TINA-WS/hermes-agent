@@ -8,9 +8,11 @@ Backup and import commands for hermes CLI.
 HERMES_HOME root.
 """
 
+import ctypes
 import json
 import logging
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -19,6 +21,7 @@ import threading
 import time
 import zipfile
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -1121,6 +1124,39 @@ _QUICK_STATE_FILES = (
 _QUICK_SNAPSHOTS_DIR = "state-snapshots"
 _QUICK_DEFAULT_KEEP = 20
 
+_WINDOWS_RESERVED_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+})
+_SNAPSHOT_LABEL_INVALID_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f\s]+')
+_SNAPSHOT_LABEL_MAX_LEN = 80
+
+
+def _sanitize_snapshot_label(label: Optional[str]) -> str:
+    """Convert a human-readable snapshot label into a cross-platform directory slug.
+
+    Replaces characters forbidden in Windows or POSIX path components
+    (``<>:"/\\|?*``, ASCII control chars, whitespace) with ``-``, trims leading
+    and trailing dots/dashes, avoids Windows reserved device names (CON, PRN,
+    AUX, NUL, COM1-9, LPT1-9), and bounds length. The original label is still
+    stored verbatim in ``manifest.json``.
+    """
+    if not label:
+        return ""
+    slug = _SNAPSHOT_LABEL_INVALID_RE.sub("-", label.strip())
+    slug = re.sub(r"-{2,}", "-", slug).strip("-.")
+    if not slug:
+        return ""
+    if len(slug) > _SNAPSHOT_LABEL_MAX_LEN:
+        slug = slug[:_SNAPSHOT_LABEL_MAX_LEN].rstrip("-.")
+        if not slug:
+            return ""
+    stem = slug.split(".", 1)[0].upper()
+    if stem in _WINDOWS_RESERVED_NAMES:
+        slug = f"label-{slug}"
+    return slug
+
 
 def _quick_snapshot_root(hermes_home: Optional[Path] = None) -> Path:
     home = hermes_home or get_hermes_home()
@@ -1194,7 +1230,8 @@ def _create_quick_snapshot_locked(
         return True
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    base_snap_id = f"{ts}-{label}" if label else ts
+    label_slug = _sanitize_snapshot_label(label)
+    base_snap_id = f"{ts}-{label_slug}" if label_slug else ts
     snap_id = base_snap_id
     suffix = 2
     while (root / snap_id).exists():
@@ -1397,14 +1434,111 @@ def list_quick_snapshots(
     return results
 
 
-def restore_quick_snapshot(
+@dataclass
+class QuickSnapshotRestoreResult:
+    """Structured outcome of restoring a quick state snapshot."""
+
+    snapshot_id: str
+    found: bool
+    restored: List[str] = field(default_factory=list)
+    failed: Dict[str, str] = field(default_factory=dict)
+    aborted: bool = False
+    error: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        """True only when the snapshot existed and every restorable file succeeded."""
+        return (
+            self.found
+            and not self.aborted
+            and not self.failed
+            and len(self.restored) > 0
+        )
+
+    @property
+    def partial(self) -> bool:
+        """True when some files were restored and others failed."""
+        return bool(self.restored) and bool(self.failed)
+
+
+def _check_windows_file_replaceable(path: Path) -> Optional[str]:
+    """Return an error reason if *path* is locked against replacement on Windows.
+
+    Returns ``None`` on non-Windows platforms, when *path* does not exist, or
+    when exclusive DELETE access succeeds (indicating no open handle without
+    ``FILE_SHARE_DELETE`` blocks replacing the file).
+    """
+    if sys.platform != "win32" or not path.exists():
+        return None
+    try:
+        import ctypes.wintypes as wt
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateFileW.argtypes = [
+            wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.LPVOID,
+            wt.DWORD, wt.DWORD, wt.HANDLE,
+        ]
+        kernel32.CreateFileW.restype = wt.HANDLE
+        kernel32.CloseHandle.argtypes = [wt.HANDLE]
+        kernel32.CloseHandle.restype = wt.BOOL
+
+        invalid_handle = ctypes.c_void_p(-1).value
+        delete_access = 0x00010000
+        open_existing = 3
+        file_attribute_normal = 0x80
+
+        handle = kernel32.CreateFileW(
+            str(path),
+            delete_access,
+            0,
+            None,
+            open_existing,
+            file_attribute_normal,
+            None,
+        )
+        if handle == invalid_handle:
+            err = ctypes.get_last_error()
+            if err == 32:
+                return (
+                    "file is in use by another process or open connection "
+                    "(WinError 32)"
+                )
+            if err == 5:
+                return "access denied (WinError 5)"
+            return f"file cannot be replaced (WinError {err})"
+        kernel32.CloseHandle(handle)
+        return None
+    except Exception as exc:
+        logger.debug("Windows lock pre-check skipped for %s: %s", path, exc)
+        return None
+
+
+def _check_db_replaceable(dst: Path) -> Optional[str]:
+    """Check whether a SQLite DB and any active sidecar files can be replaced."""
+    reason = _check_windows_file_replaceable(dst)
+    if reason:
+        return reason
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{dst}{suffix}")
+        sidecar_reason = _check_windows_file_replaceable(sidecar)
+        if sidecar_reason:
+            return f"{sidecar.name}: {sidecar_reason}"
+    return None
+
+
+def restore_quick_snapshot_detailed(
     snapshot_id: str,
     hermes_home: Optional[Path] = None,
-) -> bool:
-    """Restore state from a quick snapshot.
+    *,
+    check_db_locks: bool = True,
+) -> QuickSnapshotRestoreResult:
+    """Restore state from a quick snapshot and return per-file results.
 
-    Overwrites current state files with the snapshot's copies.
-    Returns True if at least one file was restored.
+    Pre-checks SQLite database replaceability on Windows (when
+    ``check_db_locks=True``) so a locked ``state.db`` aborts cleanly before
+    modifying sibling files like ``config.yaml``. Tracks both restored and
+    failed files with exact error reasons so callers never mistake a partial
+    or aborted restore for a clean success.
     """
     home = hermes_home or get_hermes_home()
     root = _quick_snapshot_root(home)
@@ -1413,7 +1547,11 @@ def restore_quick_snapshot(
     # traversal sequences so that `root / snapshot_id` stays inside root.
     if not snapshot_id or "/" in snapshot_id or "\\" in snapshot_id or snapshot_id in (".", ".."):
         logger.error("Invalid snapshot_id: %s", snapshot_id)
-        return False
+        return QuickSnapshotRestoreResult(
+            snapshot_id=snapshot_id,
+            found=False,
+            error=f"Invalid snapshot_id: {snapshot_id}",
+        )
 
     snap_dir = root / snapshot_id
 
@@ -1422,55 +1560,154 @@ def restore_quick_snapshot(
         snap_dir.resolve().relative_to(root.resolve())
     except ValueError:
         logger.error("Snapshot path traversal blocked for id: %s", snapshot_id)
-        return False
+        return QuickSnapshotRestoreResult(
+            snapshot_id=snapshot_id,
+            found=False,
+            error=f"Snapshot path traversal blocked for id: {snapshot_id}",
+        )
 
     if not snap_dir.is_dir():
-        return False
+        return QuickSnapshotRestoreResult(
+            snapshot_id=snapshot_id,
+            found=False,
+            error=f"Snapshot not found: {snapshot_id}",
+        )
 
     manifest_path = snap_dir / "manifest.json"
     if not manifest_path.exists():
-        return False
+        return QuickSnapshotRestoreResult(
+            snapshot_id=snapshot_id,
+            found=False,
+            error=f"Snapshot manifest missing: {snapshot_id}",
+        )
 
-    with open(manifest_path, encoding="utf-8") as f:
-        meta = json.load(f)
+    try:
+        with open(manifest_path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except (json.JSONDecodeError, OSError) as exc:
+        logger.error("Failed to read manifest for snapshot %s: %s", snapshot_id, exc)
+        return QuickSnapshotRestoreResult(
+            snapshot_id=snapshot_id,
+            found=True,
+            aborted=True,
+            error=f"Could not read snapshot manifest: {exc}",
+        )
 
-    restored = 0
+    restored_files: List[str] = []
+    failed_files: Dict[str, str] = {}
+    targets: List[tuple[str, Path, Path]] = []
+
+    snap_root_resolved = snap_dir.resolve()
+    home_resolved = home.resolve()
+
     for rel in meta.get("files", {}):
         # Security: reject absolute paths and traversals in manifest entries
         src = snap_dir / rel
         try:
-            src.resolve().relative_to(snap_dir.resolve())
+            src.resolve().relative_to(snap_root_resolved)
         except ValueError:
             logger.error("Manifest path traversal blocked: %s", rel)
+            failed_files[rel] = "manifest path traversal blocked"
             continue
 
         dst = home / rel
         try:
-            dst.resolve().relative_to(home.resolve())
+            dst.resolve().relative_to(home_resolved)
         except ValueError:
             logger.error("Manifest path traversal blocked: %s", rel)
+            failed_files[rel] = "manifest path traversal blocked"
             continue
 
         if not src.exists():
+            logger.error("Snapshot file missing: %s", rel)
+            failed_files[rel] = "file missing from snapshot"
             continue
 
+        targets.append((rel, src, dst))
+
+    if check_db_locks and sys.platform == "win32":
+        locked_dbs: Dict[str, str] = {}
+        for rel, _src, dst in targets:
+            if dst.suffix == ".db":
+                reason = _check_db_replaceable(dst)
+                if reason:
+                    locked_dbs[rel] = reason
+        if locked_dbs:
+            failed_files.update(locked_dbs)
+            logger.error(
+                "Aborted restore of snapshot %s: locked database file(s): %s",
+                snapshot_id,
+                ", ".join(f"{k} ({v})" for k, v in locked_dbs.items()),
+            )
+            return QuickSnapshotRestoreResult(
+                snapshot_id=snapshot_id,
+                found=True,
+                restored=[],
+                failed=failed_files,
+                aborted=True,
+                error="One or more database files are locked and cannot be replaced.",
+            )
+
+    for rel, src, dst in targets:
         dst.parent.mkdir(parents=True, exist_ok=True)
 
         try:
             if dst.suffix == ".db":
-                # Atomic-ish replace for databases
+                # Atomic-ish replace for databases: avoid unlinking dst before
+                # os.replace succeeds so a locked DB is never half-removed, and
+                # clean up stale WAL/SHM/journal sidecars after replacement.
                 tmp = dst.parent / f".{dst.name}.snap_restore"
-                shutil.copy2(src, tmp)
-                dst.unlink(missing_ok=True)
-                shutil.move(str(tmp), str(dst))
+                try:
+                    shutil.copy2(src, tmp)
+                    os.replace(str(tmp), str(dst))
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    raise
+                for suffix in ("-wal", "-shm", "-journal"):
+                    sidecar = Path(f"{dst}{suffix}")
+                    if sidecar.exists():
+                        sidecar.unlink()
             else:
                 shutil.copy2(src, dst)
-            restored += 1
+            restored_files.append(rel)
         except (OSError, PermissionError) as exc:
             logger.error("Failed to restore %s: %s", rel, exc)
+            failed_files[rel] = str(exc)
 
-    logger.info("Restored %d files from snapshot %s", restored, snapshot_id)
-    return restored > 0
+    if failed_files:
+        logger.warning(
+            "Snapshot %s restore incomplete: restored %d file(s), failed %d file(s) (%s)",
+            snapshot_id,
+            len(restored_files),
+            len(failed_files),
+            ", ".join(failed_files),
+        )
+    else:
+        logger.info(
+            "Restored %d files from snapshot %s", len(restored_files), snapshot_id
+        )
+
+    return QuickSnapshotRestoreResult(
+        snapshot_id=snapshot_id,
+        found=True,
+        restored=restored_files,
+        failed=failed_files,
+        aborted=False,
+    )
+
+
+def restore_quick_snapshot(
+    snapshot_id: str,
+    hermes_home: Optional[Path] = None,
+) -> bool:
+    """Restore state from a quick snapshot.
+
+    Overwrites current state files with the snapshot's copies.
+    Returns True only if at least one file was restored and no files failed.
+    """
+    return restore_quick_snapshot_detailed(
+        snapshot_id, hermes_home=hermes_home
+    ).ok
 
 
 # Relative path of the cron job database inside HERMES_HOME. Kept in sync with

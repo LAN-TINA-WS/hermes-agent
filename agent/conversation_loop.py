@@ -3954,13 +3954,28 @@ def run_conversation(
                         base_url=agent.base_url,
                         api_key=getattr(agent, "api_key", ""),
                     )
+                    _early_est_delta = (
+                        float(_early_cost.amount_usd)
+                        if _early_cost.amount_usd is not None
+                        else None
+                    )
                     _early_actual_cost = _early_usage.actual_cost_usd
-                    if _early_cost.amount_usd is not None:
-                        agent.session_estimated_cost_usd += float(_early_cost.amount_usd)
+                    if _early_est_delta is not None:
+                        agent.session_estimated_cost_usd += _early_est_delta
                     if _early_actual_cost is not None:
                         agent.session_actual_cost_usd = (
                             float(getattr(agent, "session_actual_cost_usd", 0.0) or 0.0)
                             + float(_early_actual_cost)
+                        )
+                    _early_effective_cost = (
+                        float(_early_actual_cost)
+                        if _early_actual_cost is not None
+                        else _early_est_delta
+                    )
+                    if _early_effective_cost is not None:
+                        agent.session_effective_cost_usd = (
+                            float(getattr(agent, "session_effective_cost_usd", 0.0) or 0.0)
+                            + _early_effective_cost
                         )
                     _early_cost_status = (
                         "actual" if _early_actual_cost is not None else _early_cost.status
@@ -3970,7 +3985,19 @@ def run_conversation(
                         if _early_actual_cost is not None
                         else _early_cost.source
                     )
-                    agent.session_cost_status = _early_cost_status
+                    _prev_early_status = getattr(agent, "session_cost_status", "unknown")
+                    _prev_early_calls = max(0, int(getattr(agent, "session_api_calls", 1) or 1) - 1)
+                    if _prev_early_status == "mixed":
+                        agent.session_cost_status = "mixed"
+                    elif _prev_early_status == "actual" and _early_cost_status != "actual":
+                        agent.session_cost_status = "mixed"
+                    elif _early_cost_status == "actual" and (
+                        _prev_early_status in ("estimated", "included")
+                        or (_prev_early_calls > 0 and _prev_early_status != "actual")
+                    ):
+                        agent.session_cost_status = "mixed"
+                    else:
+                        agent.session_cost_status = _early_cost_status
                     agent.session_cost_source = _early_cost_source
                     if agent._session_db and agent.session_id:
                         try:
@@ -3983,12 +4010,9 @@ def run_conversation(
                                 cache_read_tokens=_early_usage.cache_read_tokens,
                                 cache_write_tokens=_early_usage.cache_write_tokens,
                                 reasoning_tokens=_early_usage.reasoning_tokens,
-                                estimated_cost_usd=(
-                                    float(_early_cost.amount_usd)
-                                    if _early_cost.amount_usd is not None
-                                    else None
-                                ),
+                                estimated_cost_usd=_early_est_delta,
                                 actual_cost_usd=_early_actual_cost,
+                                effective_cost_usd=_early_effective_cost,
                                 cost_status=_early_cost_status,
                                 cost_source=_early_cost_source,
                                 billing_provider=agent.provider,
@@ -4663,13 +4687,22 @@ def run_conversation(
                         base_url=_agg_cost_base_url,
                         api_key=getattr(agent, "api_key", ""),
                     )
+                    # Per-call cost delta = aggregator cost + MoA
+                    # advisor cost (each priced at its own rate). Folded
+                    # here so both in-memory counters and state.db's
+                    # estimated_cost_usd / effective_cost_usd include the
+                    # full MoA spend, matching the folded token counts.
+                    _cost_delta = None
                     if cost_result.amount_usd is not None:
-                        agent.session_estimated_cost_usd += float(cost_result.amount_usd)
+                        _cost_delta = float(cost_result.amount_usd)
+                        agent.session_estimated_cost_usd += _cost_delta
                     # Add MoA advisor cost (already priced per-advisor at each
                     # advisor's own model rate) on top of the aggregator cost.
                     if _moa_ref_cost is not None:
                         try:
-                            agent.session_estimated_cost_usd += float(_moa_ref_cost)
+                            _moa_ref_cost_f = float(_moa_ref_cost)
+                            agent.session_estimated_cost_usd += _moa_ref_cost_f
+                            _cost_delta = (_cost_delta or 0.0) + _moa_ref_cost_f
                         except (TypeError, ValueError):  # pragma: no cover - defensive
                             pass
                     _actual_cost_delta = canonical_usage.actual_cost_usd
@@ -4677,6 +4710,16 @@ def run_conversation(
                         agent.session_actual_cost_usd = (
                             float(getattr(agent, "session_actual_cost_usd", 0.0) or 0.0)
                             + float(_actual_cost_delta)
+                        )
+                    _effective_cost_delta = (
+                        float(_actual_cost_delta)
+                        if _actual_cost_delta is not None
+                        else _cost_delta
+                    )
+                    if _effective_cost_delta is not None:
+                        agent.session_effective_cost_usd = (
+                            float(getattr(agent, "session_effective_cost_usd", 0.0) or 0.0)
+                            + _effective_cost_delta
                         )
                     _effective_cost_status = (
                         "actual" if _actual_cost_delta is not None else cost_result.status
@@ -4686,7 +4729,19 @@ def run_conversation(
                         if _actual_cost_delta is not None
                         else cost_result.source
                     )
-                    agent.session_cost_status = _effective_cost_status
+                    _prev_cost_status = getattr(agent, "session_cost_status", "unknown")
+                    _prev_api_calls = max(0, int(getattr(agent, "session_api_calls", 1) or 1) - 1)
+                    if _prev_cost_status == "mixed":
+                        agent.session_cost_status = "mixed"
+                    elif _prev_cost_status == "actual" and _effective_cost_status != "actual":
+                        agent.session_cost_status = "mixed"
+                    elif _effective_cost_status == "actual" and (
+                        _prev_cost_status in ("estimated", "included")
+                        or (_prev_api_calls > 0 and _prev_cost_status != "actual")
+                    ):
+                        agent.session_cost_status = "mixed"
+                    else:
+                        agent.session_cost_status = _effective_cost_status
                     agent.session_cost_source = _effective_cost_source
 
                     # Persist token counts to session DB for /insights.
@@ -4706,18 +4761,6 @@ def run_conversation(
                             # affects 0 rows without error).
                             if not agent._session_db_created:
                                 agent._ensure_db_session()
-                            # Per-call cost delta = aggregator cost + MoA
-                            # advisor cost (each priced at its own rate). Folded
-                            # here so state.db's estimated_cost_usd includes the
-                            # full MoA spend, matching the folded token counts.
-                            _cost_delta = None
-                            if cost_result.amount_usd is not None:
-                                _cost_delta = float(cost_result.amount_usd)
-                            if _moa_ref_cost is not None:
-                                try:
-                                    _cost_delta = (_cost_delta or 0.0) + float(_moa_ref_cost)
-                                except (TypeError, ValueError):  # pragma: no cover
-                                    pass
                             # Enqueued, not written: the background writer
                             # applies the delta off the turn thread (a cold
                             # state.db UPDATE here stalled the tool loop for
@@ -4732,6 +4775,7 @@ def run_conversation(
                                 reasoning_tokens=canonical_usage.reasoning_tokens,
                                 estimated_cost_usd=_cost_delta,
                                 actual_cost_usd=_actual_cost_delta,
+                                effective_cost_usd=_effective_cost_delta,
                                 cost_status=_effective_cost_status,
                                 cost_source=_effective_cost_source,
                                 billing_provider=agent.provider,

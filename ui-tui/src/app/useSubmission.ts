@@ -8,10 +8,11 @@ import type { SessionSteerResponse, ShellExecResponse } from '../gatewayTypes.js
 import { queueItem, type QueueItem } from '../hooks/useQueue.js'
 import { asRpcResult } from '../lib/rpc.js'
 import { hasInterpolation, INTERPOLATION_RE } from '../protocol/interpolation.js'
+import { PASTE_SNIPPET_RE } from '../protocol/paste.js'
 import type { Msg } from '../types.js'
 
 import type { ComposerActions, ComposerRefs, ComposerState, ComposerToken } from './interfaces.js'
-import { submitPrompt } from './submissionCore.js'
+import { getSessionEpoch, isSessionCurrent, submitPrompt } from './submissionCore.js'
 import { turnController } from './turnController.js'
 import { getUiState, patchUiState } from './uiStore.js'
 
@@ -19,6 +20,89 @@ const DOUBLE_ENTER_MS = 450
 
 const spliceMatches = (text: string, matches: RegExpMatchArray[], results: string[]) =>
   matches.reduceRight((acc, m, i) => acc.slice(0, m.index!) + results[i] + acc.slice(m.index! + m[0].length), text)
+
+/**
+ * Resolve visible `{!...}` matches from a queued item's collapsed `display`
+ * into its expanded `text` without touching `{!...}` inside expanded pastes.
+ */
+export function spliceQueuedInterpolation(item: QueueItem, matches: RegExpMatchArray[], results: string[]): QueueItem {
+  const display = spliceMatches(item.display, matches, results)
+
+  if (item.display === item.text) {
+    return queueItem(display, display)
+  }
+
+  const pasteLabels = [...item.display.matchAll(new RegExp(PASTE_SNIPPET_RE.source, 'g'))]
+
+  if (!pasteLabels.length) {
+    return queueItem(spliceMatches(item.text, matches, results), display)
+  }
+
+  const chunks: Array<{ displayEnd: number; displayStart: number; raw: string }> = []
+  let pos = 0
+
+  for (const label of pasteLabels) {
+    const start = label.index!
+    chunks.push({ displayEnd: start, displayStart: pos, raw: item.display.slice(pos, start) })
+    pos = start + label[0].length
+  }
+
+  chunks.push({ displayEnd: item.display.length, displayStart: pos, raw: item.display.slice(pos) })
+
+  let tailLimit = item.text.length
+  const lastChunk = chunks.at(-1)!
+  const lastTextStart =
+    lastChunk.raw && item.text.endsWith(lastChunk.raw) ? item.text.length - lastChunk.raw.length : -1
+
+  if (lastTextStart >= 0) {
+    tailLimit = lastTextStart
+  }
+
+  let cursor = 0
+  let rebuilt = ''
+
+  for (let idx = 0; idx < chunks.length; idx++) {
+    const chunk = chunks[idx]!
+    const isLast = idx === chunks.length - 1
+    let foundAt: number
+
+    if (idx === 0 && item.text.startsWith(chunk.raw)) {
+      foundAt = 0
+    } else if (isLast && lastTextStart >= cursor) {
+      foundAt = lastTextStart
+    } else {
+      foundAt = chunk.raw ? item.text.indexOf(chunk.raw, cursor) : cursor
+
+      if (foundAt < 0 || (!isLast && foundAt > tailLimit)) {
+        rebuilt += item.text.slice(cursor)
+        cursor = item.text.length
+
+        break
+      }
+    }
+
+    rebuilt += item.text.slice(cursor, foundAt)
+
+    const chunkMatches = matches
+      .map((m, i) => ({ m, result: results[i]! }))
+      .filter(({ m }) => m.index! >= chunk.displayStart && m.index! + m[0].length <= chunk.displayEnd)
+
+    let piece = chunk.raw
+
+    for (let k = chunkMatches.length - 1; k >= 0; k--) {
+      const { m, result } = chunkMatches[k]!
+      const relStart = m.index! - chunk.displayStart
+      piece = piece.slice(0, relStart) + result + piece.slice(relStart + m[0].length)
+    }
+
+    rebuilt += piece
+    cursor = foundAt + chunk.raw.length
+  }
+
+  rebuilt += item.text.slice(cursor)
+
+  return queueItem(rebuilt, display)
+}
 
 export const expandPasteTokens = (tokens: ComposerToken[]) =>
   expandTokens(tokens.filter(token => token.kind === 'paste'))
@@ -130,8 +214,8 @@ export function useSubmission(opts: UseSubmissionOptions) {
     [appendMessage, gw, sys]
   )
 
-  const interpolate = useCallback(
-    (text: string, then: (result: string) => void) => {
+  const resolveInterpolationMatches = useCallback(
+    (text: string, then: (matches: RegExpMatchArray[], results: string[]) => void) => {
       patchUiState({ status: 'interpolating…' })
       const matches = [...text.matchAll(new RegExp(INTERPOLATION_RE.source, 'g'))]
 
@@ -146,26 +230,54 @@ export function useSubmission(opts: UseSubmissionOptions) {
             })
             .catch(() => '(error)')
         )
-      ).then(results => then(spliceMatches(text, matches, results)))
+      ).then(results => then(matches, results))
     },
     [gw]
   )
 
+  const interpolate = useCallback(
+    (text: string, then: (result: string) => void) => {
+      resolveInterpolationMatches(text, (matches, results) => then(spliceMatches(text, matches, results)))
+    },
+    [resolveInterpolationMatches]
+  )
+
   const sendQueued = useCallback(
-    (text: string) => {
-      if (text.startsWith('!')) {
-        return shellExec(text.slice(1).trim())
+    (entry: QueueItem | string) => {
+      const item = typeof entry === 'string' ? queueItem(entry) : entry
+
+      if (item.text.startsWith('!')) {
+        return shellExec(item.text.slice(1).trim())
       }
 
-      if (hasInterpolation(text)) {
+      if (shouldInterpolateSubmission(item.display)) {
+        const originSid = getUiState().sid
+        const originEpoch = getSessionEpoch()
         patchUiState({ busy: true })
 
-        return interpolate(text, send)
+        return resolveInterpolationMatches(item.display, (matches, results) => {
+          if (originSid && !isSessionCurrent(originSid, originEpoch)) {
+            const live = getUiState()
+
+            if (!live.sid && live.busy) {
+              patchUiState({ busy: false, status: 'ready' })
+            }
+
+            return sys(
+              live.sid
+                ? 'submission cancelled: active session changed'
+                : 'submission cancelled: session closed before send'
+            )
+          }
+
+          const resolved = spliceQueuedInterpolation(item, matches, results)
+          send(resolved.text, true, resolved.display, value => value)
+        })
       }
 
-      send(text)
+      send(item.text, true, item.display, value => value)
     },
-    [interpolate, send, shellExec]
+    [resolveInterpolationMatches, send, shellExec, sys]
   )
 
   // Honors `display.busy_input_mode` from config.yaml (CLI parity):
@@ -202,15 +314,28 @@ export function useSubmission(opts: UseSubmissionOptions) {
       }
 
       if (mode === 'steer' && live.sid) {
-        gw.request<SessionSteerResponse>('session.steer', { session_id: live.sid, text: item.text })
+        const originSid = live.sid
+        const originEpoch = getSessionEpoch()
+
+        gw.request<SessionSteerResponse>('session.steer', { session_id: originSid, text: item.text })
           .then(raw => {
+            if (!isSessionCurrent(originSid, originEpoch)) {
+              return
+            }
+
             const r = asRpcResult<SessionSteerResponse>(raw)
 
             if (r?.status !== 'queued') {
               fallback('steer rejected — message queued for next turn')
             }
           })
-          .catch(() => fallback('steer failed — message queued for next turn'))
+          .catch(() => {
+            if (!isSessionCurrent(originSid, originEpoch)) {
+              return
+            }
+
+            fallback('steer failed — message queued for next turn')
+          })
 
         return
       }
@@ -219,7 +344,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
       // the agent is in model generation, tool execution, or an older runtime.
       // Reuse the normal submit pipeline so the correction gets its user bubble
       // and file-drop interpolation exactly once.
-      send(item.text)
+      send(item.text, true, item.display, value => value)
     },
     [composerActions, gw, send, sys]
   )
@@ -253,7 +378,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
           composerActions.enqueue(queued.text, queued.display)
           sys(`queued: "${queued.display.slice(0, 50)}${queued.display.length > 50 ? '…' : ''}"`)
         } else {
-          slashRef.current(full)
+          slashRef.current(parsed.name === 'steer' ? queuePayload : full)
         }
 
         composerActions.clearIn()
@@ -271,7 +396,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       if (!live.sid) {
         composerActions.pushHistory(toHistory)
-        composerActions.enqueue(full)
+        composerActions.enqueue(queuePayload, full)
         composerActions.clearIn()
 
         return
@@ -281,12 +406,17 @@ export function useSubmission(opts: UseSubmissionOptions) {
       composerActions.clearIn()
 
       if (editIdx !== null) {
-        const picked = composerActions.takeQueue(editIdx, full)
+        const rawPicked = composerActions.takeQueue(editIdx, full)
         composerActions.setQueueEdit(null)
 
-        if (!picked || !live.sid) {
+        if (!rawPicked || !live.sid) {
           return
         }
+
+        const hasPasteTokens = submissionTokens.some(token => token.kind === 'paste')
+        const picked = hasPasteTokens
+          ? queueItem(expandPasteTokens(submissionTokens)(rawPicked.text), rawPicked.display)
+          : rawPicked
 
         if (getUiState().busy) {
           // 'interrupt' / 'steer' should reach the live turn instead of
@@ -299,21 +429,37 @@ export function useSubmission(opts: UseSubmissionOptions) {
           return handleBusyInput(picked, { fallbackToFront: true })
         }
 
-        return sendQueued(picked.text)
+        return sendQueued(picked)
       }
 
       composerActions.pushHistory(toHistory)
 
       if (getUiState().busy) {
-        return handleBusyInput(queueItem(full))
+        return handleBusyInput(queueItem(queuePayload, full))
       }
 
       if (shouldInterpolateSubmission(full)) {
+        const originSid = live.sid
+        const originEpoch = getSessionEpoch()
         patchUiState({ busy: true })
 
-        return interpolate(full, text =>
+        return interpolate(full, text => {
+          if (!isSessionCurrent(originSid, originEpoch)) {
+            const current = getUiState()
+
+            if (!current.sid && current.busy) {
+              patchUiState({ busy: false, status: 'ready' })
+            }
+
+            return sys(
+              current.sid
+                ? 'submission cancelled: active session changed'
+                : 'submission cancelled: session closed before send'
+            )
+          }
+
           send(prepareSubmission(text, submissionTokens).text, true, text, value => value)
-        )
+        })
       }
 
       send(submission.text, true, submission.display, value => value)
@@ -358,11 +504,16 @@ export function useSubmission(opts: UseSubmissionOptions) {
         }
 
         if (doubleTap && live.sid && composerRefs.queueRef.current.length) {
-          const next = composerActions.dequeue()
+          const next = composerActions.takeQueue(0)
 
           if (next) {
             composerActions.setQueueEdit(null)
-            dispatchSubmission(next)
+
+            if (looksLikeSlashCommand(next.text)) {
+              dispatchSubmission(next.text)
+            } else {
+              sendQueued(next)
+            }
           }
         }
 
@@ -379,7 +530,7 @@ export function useSubmission(opts: UseSubmissionOptions) {
 
       dispatchSubmission([...composerState.inputBuf, value].join('\n'))
     },
-    [appendMessage, composerActions, composerRefs, composerState, dispatchSubmission, gw, sys]
+    [appendMessage, composerActions, composerRefs, composerState, dispatchSubmission, gw, sendQueued, sys]
   )
 
   submitRef.current = submit

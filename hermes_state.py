@@ -2293,6 +2293,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._token_enqueue_seq: Dict[str, int] = {}
         self._deleted_token_cutoff: Dict[str, int] = {}
         self._token_apply_ctx = threading.local()
+        self._has_session_effective_cost_col: Optional[bool] = None
+        self._has_smu_effective_cost_col: Optional[bool] = None
         try:
             if read_only:
                 # Read-only attach for cross-profile aggregation: SELECT-only,
@@ -2511,6 +2513,110 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             if isinstance(exc, Exception):
                 _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
+
+    def _init_schema(self):
+        super()._init_schema()
+        self._ensure_effective_cost_columns()
+
+    def _ensure_effective_cost_columns(self) -> None:
+        """Idempotently add nullable ``effective_cost_usd`` to cost tables.
+
+        Tracks per-call blended USD spend (``actual`` when reported, else
+        ``estimated``) so mixed actual+estimated sessions on the same model
+        route sum accurately instead of collapsing to ``MAX(actual, est)``.
+        Kept nullable so legacy pre-migration rows stay ``NULL`` and fall
+        back cleanly without colliding with genuine ``$0.00`` actual calls.
+        """
+        if self._conn is None or self.read_only:
+            return
+        cursor = self._conn.cursor()
+        altered = False
+        has_cols = {}
+        for table_name in ("sessions", "session_model_usage"):
+            try:
+                rows = cursor.execute(
+                    f'PRAGMA table_info("{table_name}")'
+                ).fetchall()
+            except sqlite3.OperationalError:
+                has_cols[table_name] = False
+                continue
+            live_cols = {
+                row[1] if isinstance(row, (tuple, list)) else row["name"]
+                for row in rows
+            }
+            if "effective_cost_usd" not in live_cols:
+                try:
+                    cursor.execute(
+                        f'ALTER TABLE "{table_name}" ADD COLUMN "effective_cost_usd" REAL'
+                    )
+                    altered = True
+                    live_cols.add("effective_cost_usd")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column name" in str(exc).lower():
+                        live_cols.add("effective_cost_usd")
+                    else:
+                        logger.debug(
+                            "effective_cost_usd column add skipped for %s: %s",
+                            table_name,
+                            exc,
+                        )
+            has_cols[table_name] = "effective_cost_usd" in live_cols
+        if altered:
+            self._conn.commit()
+        self._has_session_effective_cost_col = has_cols.get("sessions", False)
+        self._has_smu_effective_cost_col = has_cols.get("session_model_usage", False)
+
+    def _effective_cost_column_flags(
+        self, conn: Optional[sqlite3.Connection] = None
+    ) -> Tuple[bool, bool]:
+        """Return ``(has_sessions_col, has_session_model_usage_col)``."""
+        if (
+            self._has_session_effective_cost_col is not None
+            and self._has_smu_effective_cost_col is not None
+        ):
+            return (
+                self._has_session_effective_cost_col,
+                self._has_smu_effective_cost_col,
+            )
+
+        def _probe(c: sqlite3.Connection) -> Tuple[bool, bool]:
+            flags = []
+            for table_name in ("sessions", "session_model_usage"):
+                try:
+                    rows = c.execute(
+                        f'PRAGMA table_info("{table_name}")'
+                    ).fetchall()
+                    cols = {
+                        row[1] if isinstance(row, (tuple, list)) else row["name"]
+                        for row in rows
+                    }
+                    flags.append("effective_cost_usd" in cols)
+                except sqlite3.OperationalError:
+                    flags.append(False)
+            return flags[0], flags[1]
+
+        if conn is not None:
+            has_sess, has_smu = _probe(conn)
+        else:
+            with self._read_ctx() as read_conn:
+                if read_conn is None:
+                    return False, False
+                has_sess, has_smu = _probe(read_conn)
+        self._has_session_effective_cost_col = has_sess
+        self._has_smu_effective_cost_col = has_smu
+        return has_sess, has_smu
+
+    @staticmethod
+    def _call_effective_cost(
+        estimated_cost_usd: Optional[float],
+        actual_cost_usd: Optional[float],
+    ) -> Optional[float]:
+        """Effective USD cost for one API call: actual if reported, else estimate."""
+        if actual_cost_usd is not None:
+            return float(actual_cost_usd)
+        if estimated_cost_usd is not None:
+            return float(estimated_cost_usd)
+        return None
 
     # ── Lazy FTS capability probing (read-only connections) ──
 
@@ -4970,7 +5076,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         "input_tokens", "output_tokens", "cache_read_tokens",
         "cache_write_tokens", "reasoning_tokens", "api_call_count",
     )
-    _TOKEN_DELTA_COST_FIELDS = ("estimated_cost_usd", "actual_cost_usd")
+    _TOKEN_DELTA_COST_FIELDS = (
+        "estimated_cost_usd",
+        "actual_cost_usd",
+        "effective_cost_usd",
+    )
     _TOKEN_DELTA_ROUTE_FIELDS = (
         "model", "cost_status", "cost_source", "pricing_version",
         "billing_provider", "billing_base_url", "billing_mode",
@@ -5169,8 +5279,17 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         for session_id, kwargs in batch:
             key = None
             if not kwargs.get("absolute"):
-                key = (session_id,) + tuple(
-                    kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS
+                # Never merge an actual-billed delta with an estimated-only
+                # delta (even when cost_status is omitted) or mix explicit and
+                # derived effective_cost_usd deltas; doing so would collapse
+                # per-call actual-vs-estimated attribution.
+                key = (
+                    (session_id,)
+                    + tuple(kwargs.get(f) for f in self._TOKEN_DELTA_ROUTE_FIELDS)
+                    + (
+                        kwargs.get("actual_cost_usd") is not None,
+                        kwargs.get("effective_cost_usd") is not None,
+                    )
                 )
             if groups and key is not None and groups[-1][0] == key:
                 merged = groups[-1][2]
@@ -5261,6 +5380,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         reasoning_tokens: int = 0,
         estimated_cost_usd: Optional[float] = None,
         actual_cost_usd: Optional[float] = None,
+        effective_cost_usd: Optional[float] = None,
         cost_status: Optional[str] = None,
         cost_source: Optional[str] = None,
         pricing_version: Optional[str] = None,
@@ -5299,6 +5419,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                        WHEN ? IS NULL THEN actual_cost_usd
                        ELSE ?
                    END,
+                   effective_cost_usd = ?,
                    cost_status = COALESCE(?, cost_status),
                    cost_source = COALESCE(?, cost_source),
                    pricing_version = COALESCE(?, pricing_version),
@@ -5320,6 +5441,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                        WHEN ? IS NULL THEN actual_cost_usd
                        ELSE COALESCE(actual_cost_usd, 0) + ?
                    END,
+                   effective_cost_usd = ?,
                    cost_status = COALESCE(?, cost_status),
                    cost_source = COALESCE(?, cost_source),
                    pricing_version = COALESCE(?, pricing_version),
@@ -5329,29 +5451,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                    model = COALESCE(model, ?),
                    api_call_count = COALESCE(api_call_count, 0) + ?
                    WHERE id = ?"""
+        call_effective_cost = (
+            float(effective_cost_usd)
+            if effective_cost_usd is not None
+            else self._call_effective_cost(estimated_cost_usd, actual_cost_usd)
+        )
         has_accounted_usage = bool(
             input_tokens or output_tokens or cache_read_tokens
             or cache_write_tokens or reasoning_tokens or api_call_count
-            or estimated_cost_usd or actual_cost_usd
-        )
-        params = (
-            input_tokens,
-            output_tokens,
-            cache_read_tokens,
-            cache_write_tokens,
-            reasoning_tokens,
-            estimated_cost_usd,
-            actual_cost_usd,
-            actual_cost_usd,
-            cost_status,
-            cost_source,
-            pricing_version,
-            billing_provider if has_accounted_usage else None,
-            billing_base_url if has_accounted_usage else None,
-            billing_mode if has_accounted_usage else None,
-            model if has_accounted_usage else None,
-            api_call_count,
-            session_id,
+            or estimated_cost_usd or actual_cost_usd or effective_cost_usd
         )
         # Per-model usage attribution.  ``update_token_counts`` is the single
         # chokepoint every per-API-call delta flows through (CLI, gateway, cron,
@@ -5369,7 +5477,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         record_model_usage = (not absolute) and (
             input_tokens or output_tokens or cache_read_tokens
             or cache_write_tokens or reasoning_tokens or api_call_count
-            or estimated_cost_usd or actual_cost_usd
+            or estimated_cost_usd or actual_cost_usd or effective_cost_usd
         )
 
         def _do(conn):
@@ -5377,19 +5485,20 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 return
             row = conn.execute(
                 "SELECT model, billing_provider, api_call_count, "
-                "estimated_cost_usd, actual_cost_usd, cost_status "
+                "estimated_cost_usd, actual_cost_usd, effective_cost_usd, cost_status "
                 "FROM sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
             existing_model = row["model"] if row is not None else None
             existing_provider = row["billing_provider"] if row is not None else None
             existing_api_calls = int((row["api_call_count"] if row is not None else 0) or 0)
+            existing_est = float(row["estimated_cost_usd"] or 0.0) if row is not None else 0.0
+            existing_actual = row["actual_cost_usd"] if row is not None else None
+            existing_effective = row["effective_cost_usd"] if row is not None else None
+            existing_status = row["cost_status"] if row is not None else None
 
             effective_cost_status = cost_status
             if not absolute and row is not None:
-                existing_est = float(row["estimated_cost_usd"] or 0.0)
-                existing_actual = row["actual_cost_usd"]
-                existing_status = row["cost_status"]
                 prior_has_non_actual = (
                     existing_status == "mixed"
                     or (
@@ -5430,6 +5539,49 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 elif prior_has_actual and incoming_is_non_actual:
                     effective_cost_status = "mixed"
 
+            if absolute:
+                if effective_cost_usd is not None:
+                    next_effective_cost = float(effective_cost_usd)
+                elif cost_status == "mixed":
+                    next_effective_cost = None
+                elif actual_cost_usd is not None:
+                    next_effective_cost = float(actual_cost_usd)
+                elif estimated_cost_usd is not None and existing_actual is None:
+                    next_effective_cost = float(estimated_cost_usd)
+                else:
+                    next_effective_cost = None
+            else:
+                if call_effective_cost is None:
+                    next_effective_cost = existing_effective
+                else:
+                    if existing_effective is not None:
+                        prior_effective = float(existing_effective)
+                    elif row is None:
+                        prior_effective = 0.0
+                    elif existing_status == "mixed":
+                        smu_sum_row = conn.execute(
+                            """SELECT SUM(
+                                   CASE
+                                       WHEN effective_cost_usd IS NOT NULL THEN effective_cost_usd
+                                       WHEN cost_status = 'actual' THEN COALESCE(actual_cost_usd, 0)
+                                       WHEN cost_status = 'mixed' THEN MAX(COALESCE(estimated_cost_usd, 0), COALESCE(actual_cost_usd, 0))
+                                       ELSE COALESCE(estimated_cost_usd, 0)
+                                   END
+                               ) FROM session_model_usage
+                               WHERE session_id = ? AND task = ''""",
+                            (session_id,),
+                        ).fetchone()
+                        smu_sum = smu_sum_row[0] if smu_sum_row is not None else None
+                        if smu_sum is not None:
+                            prior_effective = float(smu_sum)
+                        else:
+                            prior_effective = max(float(existing_actual or 0.0), existing_est)
+                    elif existing_actual is not None:
+                        prior_effective = float(existing_actual)
+                    else:
+                        prior_effective = existing_est
+                    next_effective_cost = prior_effective + call_effective_cost
+
             # Session creation records the requested primary route before any API
             # call. If it fails and fallback succeeds, the first accounted usage
             # event is the first authoritative route. After that, preserve the
@@ -5450,7 +5602,24 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     (model, billing_provider, billing_base_url, billing_mode, session_id),
                 )
             effective_params = (
-                params[:8] + (effective_cost_status,) + params[9:]
+                input_tokens,
+                output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                reasoning_tokens,
+                estimated_cost_usd,
+                actual_cost_usd,
+                actual_cost_usd,
+                next_effective_cost,
+                effective_cost_status,
+                cost_source,
+                pricing_version,
+                billing_provider if has_accounted_usage else None,
+                billing_base_url if has_accounted_usage else None,
+                billing_mode if has_accounted_usage else None,
+                model if has_accounted_usage else None,
+                api_call_count,
+                session_id,
             )
             conn.execute(sql, effective_params)
             if record_model_usage:
@@ -5468,6 +5637,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     reasoning_tokens=reasoning_tokens,
                     estimated_cost_usd=estimated_cost_usd,
                     actual_cost_usd=actual_cost_usd,
+                    effective_cost_usd=call_effective_cost,
                     cost_status=cost_status,
                     cost_source=cost_source,
                     api_call_count=api_call_count,
@@ -5490,6 +5660,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         reasoning_tokens: int,
         estimated_cost_usd: Optional[float],
         actual_cost_usd: Optional[float],
+        effective_cost_usd: Optional[float] = None,
         cost_status: Optional[str],
         cost_source: Optional[str],
         api_call_count: int,
@@ -5533,14 +5704,42 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             eff_base_url = billing_base_url or sess_base_url or ""
             eff_billing_mode = billing_mode or sess_billing_mode or ""
         now = time.time()
+        d_eff_cost = (
+            float(effective_cost_usd)
+            if effective_cost_usd is not None
+            else self._call_effective_cost(estimated_cost_usd, actual_cost_usd)
+        )
+        incoming_is_actual = actual_cost_usd is not None or cost_status == "actual"
+        incoming_is_non_actual = (
+            actual_cost_usd is None
+            and (
+                (estimated_cost_usd is not None and estimated_cost_usd > 0)
+                or (cost_status is not None and cost_status != "actual")
+                or (
+                    cost_status is None
+                    and bool(
+                        input_tokens
+                        or output_tokens
+                        or cache_read_tokens
+                        or cache_write_tokens
+                        or api_call_count
+                    )
+                )
+            )
+        )
+        row_cost_status = (
+            cost_status
+            if cost_status is not None
+            else ("actual" if actual_cost_usd is not None else None)
+        )
         conn.execute(
             """INSERT INTO session_model_usage (
                    session_id, model, billing_provider, billing_base_url, billing_mode,
                    task, api_call_count, input_tokens, output_tokens,
                    cache_read_tokens, cache_write_tokens, reasoning_tokens,
-                   estimated_cost_usd, actual_cost_usd, cost_status, cost_source,
-                   first_seen, last_seen
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   estimated_cost_usd, actual_cost_usd, effective_cost_usd,
+                   cost_status, cost_source, first_seen, last_seen
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(session_id, model, billing_provider, billing_base_url, billing_mode, task)
                DO UPDATE SET
                    api_call_count = api_call_count + excluded.api_call_count,
@@ -5551,8 +5750,24 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                    reasoning_tokens = reasoning_tokens + excluded.reasoning_tokens,
                    estimated_cost_usd = estimated_cost_usd + excluded.estimated_cost_usd,
                    actual_cost_usd = actual_cost_usd + excluded.actual_cost_usd,
+                   effective_cost_usd = CASE
+                       WHEN excluded.effective_cost_usd IS NULL THEN session_model_usage.effective_cost_usd
+                       ELSE COALESCE(
+                           session_model_usage.effective_cost_usd,
+                           CASE
+                               WHEN session_model_usage.cost_status = 'actual' THEN COALESCE(session_model_usage.actual_cost_usd, 0)
+                               WHEN session_model_usage.cost_status = 'mixed' THEN MAX(COALESCE(session_model_usage.estimated_cost_usd, 0), COALESCE(session_model_usage.actual_cost_usd, 0))
+                               ELSE COALESCE(session_model_usage.estimated_cost_usd, 0)
+                           END
+                       ) + excluded.effective_cost_usd
+                   END,
                    cost_status = CASE
                        WHEN cost_status = 'mixed' THEN 'mixed'
+                       WHEN (cost_status = 'actual' OR actual_cost_usd > 0) AND ? THEN 'mixed'
+                       WHEN (
+                           (cost_status IS NOT NULL AND cost_status != 'actual')
+                           OR (cost_status IS NULL AND (estimated_cost_usd > 0 OR api_call_count > 0))
+                       ) AND ? THEN 'mixed'
                        WHEN cost_status IS NOT NULL
                             AND excluded.cost_status IS NOT NULL
                             AND cost_status != excluded.cost_status
@@ -5577,10 +5792,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 reasoning_tokens or 0,
                 float(estimated_cost_usd or 0.0),
                 float(actual_cost_usd or 0.0),
-                cost_status,
+                d_eff_cost,
+                row_cost_status,
                 cost_source,
                 now,
                 now,
+                1 if incoming_is_non_actual else 0,
+                1 if incoming_is_actual else 0,
             ),
         )
         day = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
@@ -9260,8 +9478,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             self._remove_session_files(sessions_dir, sid)
         return count
 
-    @staticmethod
     def _prune_filter_where(
+        self,
         *,
         last_active_before: Optional[float] = None,
         last_active_after: Optional[float] = None,
@@ -9301,8 +9519,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         and branch names vary in prefix format); ``provider`` / ``user_id``
         / ``chat_id`` / ``chat_type`` / ``source`` / ``end_reason`` are
         exact (case-insensitive for provider). Token bounds apply to
-        ``input_tokens + output_tokens``; cost bounds apply to
-        ``COALESCE(actual_cost_usd, estimated_cost_usd)``.
+        ``input_tokens + output_tokens``; cost bounds apply to per-call
+        blended effective cost (``effective_cost_usd``, using provider actual
+        when reported and estimate otherwise, with legacy fallback to
+        ``session_model_usage`` / ``COALESCE(actual_cost_usd, estimated_cost_usd)``).
 
         The clause references the ``s`` table alias — callers must select
         ``FROM sessions s``.
@@ -9382,13 +9602,25 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "(COALESCE(s.input_tokens, 0) + COALESCE(s.output_tokens, 0)) <= ?"
             )
             params.append(max_tokens)
-        effective_cost_sql = """(
+        if min_cost is not None or max_cost is not None:
+            has_sess_eff, has_smu_eff = self._effective_cost_column_flags()
+            smu_eff_branch = (
+                "WHEN u.effective_cost_usd IS NOT NULL THEN u.effective_cost_usd\n                                "
+                if has_smu_eff
+                else ""
+            )
+            sess_eff_branch = (
+                "WHEN s.effective_cost_usd IS NOT NULL THEN s.effective_cost_usd\n                "
+                if has_sess_eff
+                else ""
+            )
+            effective_cost_sql = f"""(
             CASE
-                WHEN s.cost_status = 'mixed' THEN
+                {sess_eff_branch}WHEN s.cost_status = 'mixed' THEN
                     COALESCE(
                         (SELECT SUM(
                             CASE
-                                WHEN u.cost_status = 'actual' THEN u.actual_cost_usd
+                                {smu_eff_branch}WHEN u.cost_status = 'actual' THEN u.actual_cost_usd
                                 WHEN u.cost_status = 'mixed' THEN MAX(COALESCE(u.estimated_cost_usd, 0), COALESCE(u.actual_cost_usd, 0))
                                 ELSE COALESCE(u.estimated_cost_usd, 0)
                             END
@@ -9398,12 +9630,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 ELSE COALESCE(s.actual_cost_usd, s.estimated_cost_usd, 0)
             END
         )"""
-        if min_cost is not None:
-            clauses.append(f"{effective_cost_sql} >= ?")
-            params.append(min_cost)
-        if max_cost is not None:
-            clauses.append(f"{effective_cost_sql} <= ?")
-            params.append(max_cost)
+            if min_cost is not None:
+                clauses.append(f"{effective_cost_sql} >= ?")
+                params.append(min_cost)
+            if max_cost is not None:
+                clauses.append(f"{effective_cost_sql} <= ?")
+                params.append(max_cost)
         if min_tool_calls is not None:
             clauses.append("COALESCE(s.tool_call_count, 0) >= ?")
             params.append(min_tool_calls)
@@ -9472,6 +9704,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             filters["last_active_before"] = time.time() - (
                 older_than_days * 86400
             )
+        self.flush_token_counts()
         where, params = self._prune_filter_where(source=source, **filters)
         if exclude_live_compression_ancestors:
             sql = (

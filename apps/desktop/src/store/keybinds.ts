@@ -44,15 +44,16 @@ function readStoredOverrides(): Record<string, string[]> {
 
 const storedOverrides = readStoredOverrides()
 
-// Defaults overlaid with the user's stored overrides. Unknown / stale action
-// ids are dropped; actions added in a later release pick up their shipped
-// default; late-registered contributed actions resolve via `bindingsFor`.
+// Defaults overlaid with the user's stored overrides. Actions added in a later
+// release pick up their shipped default; late-registered or temporarily
+// disabled contributed actions keep their saved entries in `storedOverrides`
+// and resolve via `bindingsFor`.
 function loadBindings(): KeybindBindings {
   const base = defaultBindings()
 
   for (const id of Object.keys(base)) {
-    if (storedOverrides[id]) {
-      base[id] = storedOverrides[id]
+    if (Object.hasOwn(storedOverrides, id)) {
+      base[id] = [...storedOverrides[id]!]
     }
   }
 
@@ -60,16 +61,27 @@ function loadBindings(): KeybindBindings {
 }
 
 // Persist only the actions whose combos differ from their shipped default, so
-// changing a default never gets shadowed by a stored snapshot.
+// changing a default never gets shadowed by a stored snapshot. Stored overrides
+// for actions that have not registered yet (e.g. late-loaded or disabled
+// plugins) are preserved verbatim rather than dropped on startup or unrelated
+// edits.
 function persistBindings(bindings: KeybindBindings): void {
   const defaults = defaultBindings()
   const diff: KeybindBindings = {}
+  const registeredIds = new Set<string>()
 
   for (const action of allKeybindActions()) {
-    const current = bindings[action.id] ?? []
+    registeredIds.add(action.id)
+    const current = bindingsFor(action.id, bindings)
 
     if (!arraysEqual(current, defaults[action.id] ?? [])) {
-      diff[action.id] = current
+      diff[action.id] = [...current]
+    }
+  }
+
+  for (const [id, combos] of Object.entries(storedOverrides)) {
+    if (!registeredIds.has(id)) {
+      diff[id] = [...combos]
     }
   }
 
@@ -78,11 +90,21 @@ function persistBindings(bindings: KeybindBindings): void {
 
 export const $bindings = atom<KeybindBindings>(loadBindings())
 
-$bindings.subscribe(persistBindings)
+// Listen (not subscribe) so boot never rewrites storage before late plugins
+// register their contributed actions.
+$bindings.listen(persistBindings)
 
 /** Live combos for an action: explicit binding → stored override → default. */
 export function bindingsFor(id: string, bindings: KeybindBindings = $bindings.get()): string[] {
-  return bindings[id] ?? storedOverrides[id] ?? [...(keybindAction(id)?.defaults ?? [])]
+  if (Object.hasOwn(bindings, id) && bindings[id] !== undefined) {
+    return bindings[id]!
+  }
+
+  if (Object.hasOwn(storedOverrides, id) && storedOverrides[id] !== undefined) {
+    return storedOverrides[id]!
+  }
+
+  return [...(keybindAction(id)?.defaults ?? [])]
 }
 
 // Reverse lookup combo → actionId for dispatch. First action wins on conflict;
@@ -106,11 +128,21 @@ export const $comboIndex = computed([$bindings, $keybindsAreaVersion], bindings 
 })
 
 export function setBinding(actionId: string, combos: string[]): void {
-  if (!keybindAction(actionId)) {
+  const action = keybindAction(actionId)
+
+  if (!action) {
     return
   }
 
-  $bindings.set({ ...$bindings.get(), [actionId]: [...combos] })
+  const next = [...combos]
+
+  if (arraysEqual(next, [...action.defaults])) {
+    delete storedOverrides[actionId]
+  } else {
+    storedOverrides[actionId] = next
+  }
+
+  $bindings.set({ ...$bindings.get(), [actionId]: next })
 }
 
 export function resetBinding(actionId: string): void {
@@ -120,10 +152,15 @@ export function resetBinding(actionId: string): void {
     return
   }
 
+  delete storedOverrides[actionId]
   $bindings.set({ ...$bindings.get(), [actionId]: [...action.defaults] })
 }
 
 export function resetAllBindings(): void {
+  for (const id of Object.keys(storedOverrides)) {
+    delete storedOverrides[id]
+  }
+
   $bindings.set(defaultBindings())
 }
 

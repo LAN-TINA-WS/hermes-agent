@@ -167,6 +167,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
   )
 
   const cancelResumeScrollRef = useRef<null | (() => void)>(null)
+  const activateSeqRef = useRef(0)
 
   const resetSession = useCallback(() => {
     cancelResumeScrollRef.current?.()
@@ -311,17 +312,22 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   const activateLiveSession = useCallback(
     (id: string) => {
+      const seq = ++activateSeqRef.current
       patchOverlayState({ sessions: false })
       patchUiState({ status: 'switching session…' })
 
       gw.request<SessionActivateResponse>('session.activate', { session_id: id })
         .then(raw => {
+          if (seq !== activateSeqRef.current) {
+            return
+          }
+
           const r = asRpcResult<SessionActivateResponse>(raw)
 
           if (!r) {
             sys('error: invalid response: session.activate')
 
-            return patchUiState({ status: 'ready' })
+            return patchUiState({ status: getUiState().busy ? 'running…' : 'ready' })
           }
 
           const info = r.info ?? null
@@ -344,8 +350,12 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           cancelResumeScrollRef.current = scheduleResumeScrollToBottom(scrollRef)
         })
         .catch((e: Error) => {
+          if (seq !== activateSeqRef.current) {
+            return
+          }
+
           sys(`error: ${e.message}`)
-          patchUiState({ status: 'ready' })
+          patchUiState({ status: getUiState().busy ? 'running…' : 'ready' })
         })
     },
     [gw, resetSession, scrollRef, setHistoryItems, setSessionStartedAt, sys]

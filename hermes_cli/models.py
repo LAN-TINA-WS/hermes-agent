@@ -412,8 +412,8 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "claude-haiku-4-5-20251001",
     ],
     "deepseek": [
+        "deepseek-flash",
         "deepseek-v4-pro",
-        "deepseek-v4-flash",
     ],
     "xiaomi": [
         "mimo-v2.5-pro",
@@ -2282,9 +2282,10 @@ def _provider_keys(provider: str) -> set[str]:
 
 
 # Retired model IDs kept for /model auto-detect only — not shown in pickers.
-# DeepSeek cut these off on 2026-07-24; model_normalize remaps them on the wire.
+# DeepSeek cut off deepseek-chat/reasoner on 2026-07-24 (remapped on the wire)
+# and later deprecated deepseek-v4-flash in favor of deepseek-flash.
 _PROVIDER_RETIRED_ALIASES: dict[str, tuple[str, ...]] = {
-    "deepseek": ("deepseek-chat", "deepseek-reasoner"),
+    "deepseek": ("deepseek-chat", "deepseek-reasoner", "deepseek-v4-flash"),
 }
 
 
@@ -2753,15 +2754,55 @@ def _model_dedup_key(model_id: str) -> str:
         return key
 
 
+def _filter_deprecated_curated(
+    provider: str,
+    curated: list[str],
+    *,
+    keep_live: set[str] | None = None,
+) -> list[str]:
+    """Drop curated model IDs explicitly marked deprecated in models.dev.
+
+    When *keep_live* is provided (dedup keys from a live ``/v1/models``
+    response), curated entries that the live endpoint still actively serves
+    are preserved.
+
+    When *keep_live* is None (offline/static fallback), if filtering would
+    empty the list we fall back to the full *curated* list so the picker
+    never goes blank.
+    """
+    if not curated:
+        return []
+    try:
+        from agent.models_dev import is_model_deprecated
+    except Exception:
+        return list(curated)
+
+    filtered: list[str] = []
+    for mid in curated:
+        if keep_live is not None and _model_dedup_key(mid) in keep_live:
+            filtered.append(mid)
+            continue
+        if is_model_deprecated(provider, mid):
+            continue
+        filtered.append(mid)
+
+    if keep_live is None and not filtered:
+        return list(curated)
+    return filtered
+
+
 def _merge_with_models_dev(provider: str, curated: list[str]) -> list[str]:
     """Merge curated list with fresh models.dev entries for a preferred provider.
 
     Returns models.dev entries first (in models.dev order), then any
-    curated-only entries appended. Preserves case for curated fallbacks
-    (e.g. ``MiniMax-M2.7``) while trusting models.dev for newer variants.
+    non-deprecated curated-only entries appended. Preserves case for curated
+    fallbacks (e.g. ``MiniMax-M2.7``) while trusting models.dev for newer
+    variants and dropping curated entries that models.dev marks deprecated.
 
     If models.dev is unreachable or returns nothing, the curated list is
-    returned unchanged — this is the offline/CI fallback path.
+    returned (filtered against cached deprecation status when available, with
+    a full-list fallback if filtering would empty it) — this is the
+    offline/CI fallback path.
     """
     try:
         from agent.models_dev import list_agentic_models
@@ -2770,7 +2811,12 @@ def _merge_with_models_dev(provider: str, curated: list[str]) -> list[str]:
         mdev = []
 
     if not mdev:
-        return list(curated)
+        return _filter_deprecated_curated(provider, list(curated))
+
+    try:
+        from agent.models_dev import is_model_deprecated
+    except Exception:
+        is_model_deprecated = None
 
     # Case-insensitive dedup while preserving order and curated casing.
     seen_lower: set[str] = set()
@@ -2784,6 +2830,8 @@ def _merge_with_models_dev(provider: str, curated: list[str]) -> list[str]:
     for mid in curated:
         key = str(mid).lower()
         if key in seen_lower:
+            continue
+        if is_model_deprecated is not None and is_model_deprecated(provider, mid):
             continue
         seen_lower.add(key)
         merged.append(mid)
@@ -2905,7 +2953,11 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
             # is enumerated by the models endpoint). Surface curated entries
             # first, then append any live-only models, so a fresh curated
             # model never disappears just because the API hasn't listed it yet.
-            curated = list(_PROVIDER_MODELS.get("anthropic", []))
+            curated = _filter_deprecated_curated(
+                "anthropic",
+                list(_PROVIDER_MODELS.get("anthropic", [])),
+                keep_live={_model_dedup_key(m) for m in live},
+            )
             merged = list(curated)
             merged_lower = {m.lower() for m in curated}
             for m in live:
@@ -2913,7 +2965,9 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
                     merged.append(m)
                     merged_lower.add(m.lower())
             return merged
-        return list(_PROVIDER_MODELS.get("anthropic", []))
+        return _filter_deprecated_curated(
+            "anthropic", list(_PROVIDER_MODELS.get("anthropic", []))
+        )
     if normalized == "ai-gateway":
         live = _fetch_ai_gateway_models()
         if live:
@@ -3042,6 +3096,14 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
                         _p.fallback_models or ()
                     )
                     if curated:
+                        # Do not resurrect curated-only models that the live
+                        # API stopped serving AND models.dev marks deprecated,
+                        # while keeping any model live still actively returns.
+                        live_keys = {_model_dedup_key(m) for m in live}
+                        curated = _filter_deprecated_curated(
+                            normalized, curated, keep_live=live_keys
+                        )
+                    if curated:
                         if normalized in _LIVE_FIRST_PICKER_PROVIDERS:
                             primary, secondary = live, curated
                         else:
@@ -3056,14 +3118,17 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
                     return live
             # Use profile's fallback_models if defined
             if _p.fallback_models:
-                return list(_p.fallback_models)
+                fallback_list = list(_p.fallback_models)
+                if normalized in _MODELS_DEV_PREFERRED:
+                    return _merge_with_models_dev(normalized, fallback_list)
+                return _filter_deprecated_curated(normalized, fallback_list)
     except Exception:
         pass
 
     curated_static = list(_PROVIDER_MODELS.get(normalized, []))
     if normalized in _MODELS_DEV_PREFERRED:
         return _merge_with_models_dev(normalized, curated_static)
-    return curated_static
+    return _filter_deprecated_curated(normalized, curated_static)
 
 
 # ---------------------------------------------------------------------------

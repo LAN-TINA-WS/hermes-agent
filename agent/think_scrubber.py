@@ -56,9 +56,17 @@ intentional, bounded construct.
 
 from __future__ import annotations
 
+import string
 from typing import Tuple
 
 __all__ = ["StreamingThinkScrubber"]
+
+# Length-preserving ASCII case-folding table.  Python's ``str.lower()`` can
+# change string length for Unicode characters such as ``İ`` (U+0130 -> "i\u0307"),
+# which shifts indices computed on the lowered string relative to the original
+# buffer and corrupts slicing.  All reasoning tags are pure ASCII, so folding
+# only ASCII A-Z guarantees 1-to-1 index correspondence for all Unicode inputs.
+_ASCII_LOWER_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 
 
 class StreamingThinkScrubber:
@@ -88,6 +96,12 @@ class StreamingThinkScrubber:
     # operations, not regex compilation per feed().
     _OPEN_TAGS: Tuple[str, ...] = tuple(f"<{name}>" for name in _OPEN_TAG_NAMES)
     _CLOSE_TAGS: Tuple[str, ...] = tuple(f"</{name}>" for name in _OPEN_TAG_NAMES)
+    _OPEN_TAGS_LOWER: Tuple[str, ...] = tuple(
+        tag.translate(_ASCII_LOWER_TABLE) for tag in _OPEN_TAGS
+    )
+    _CLOSE_TAGS_LOWER: Tuple[str, ...] = tuple(
+        tag.translate(_ASCII_LOWER_TABLE) for tag in _CLOSE_TAGS
+    )
 
     # Pre-compute the longest tag (for partial-tag hold-back bound).
     _MAX_TAG_LEN: int = max(len(tag) for tag in _OPEN_TAGS + _CLOSE_TAGS)
@@ -235,21 +249,32 @@ class StreamingThinkScrubber:
     # ── internal helpers ───────────────────────────────────────────────
 
     @staticmethod
+    def _ascii_lower(text: str) -> str:
+        """Lowercase ASCII A-Z only, strictly preserving string length."""
+        return text.translate(_ASCII_LOWER_TABLE)
+
+    @classmethod
     def _find_first_tag(
-        buf: str, tags: Tuple[str, ...],
+        cls, buf: str, tags: Tuple[str, ...],
     ) -> Tuple[int, int]:
         """Return (earliest_index, tag_length) over *tags*, or (-1, 0).
 
-        Case-insensitive match.
+        Case-insensitive ASCII match with 1-to-1 character indices.
         """
-        buf_lower = buf.lower()
+        buf_lower = cls._ascii_lower(buf)
+        if tags is cls._CLOSE_TAGS:
+            tags_lower = cls._CLOSE_TAGS_LOWER
+        elif tags is cls._OPEN_TAGS:
+            tags_lower = cls._OPEN_TAGS_LOWER
+        else:
+            tags_lower = tuple(cls._ascii_lower(tag) for tag in tags)
         best_idx = -1
         best_len = 0
-        for tag in tags:
-            idx = buf_lower.find(tag.lower())
+        for tag_lower in tags_lower:
+            idx = buf_lower.find(tag_lower)
             if idx != -1 and (best_idx == -1 or idx < best_idx):
                 best_idx = idx
-                best_len = len(tag)
+                best_len = len(tag_lower)
         return best_idx, best_len
 
     def _find_earliest_closed_pair(self, buf: str):
@@ -262,11 +287,9 @@ class StreamingThinkScrubber:
         variants could both match, the one whose open tag appears
         earlier wins.
         """
-        buf_lower = buf.lower()
+        buf_lower = self._ascii_lower(buf)
         best: "tuple[int, int] | None" = None
-        for open_tag, close_tag in zip(self._OPEN_TAGS, self._CLOSE_TAGS):
-            open_lower = open_tag.lower()
-            close_lower = close_tag.lower()
+        for open_lower, close_lower in zip(self._OPEN_TAGS_LOWER, self._CLOSE_TAGS_LOWER):
             open_idx = buf_lower.find(open_lower)
             if open_idx == -1:
                 continue
@@ -287,11 +310,10 @@ class StreamingThinkScrubber:
 
         Returns (-1, 0) if no boundary-legal opener is present.
         """
-        buf_lower = buf.lower()
+        buf_lower = self._ascii_lower(buf)
         best_idx = -1
         best_len = 0
-        for tag in self._OPEN_TAGS:
-            tag_lower = tag.lower()
+        for tag_lower in self._OPEN_TAGS_LOWER:
             search_start = 0
             while True:
                 idx = buf_lower.find(tag_lower, search_start)
@@ -300,7 +322,7 @@ class StreamingThinkScrubber:
                 if self._is_block_boundary(buf, idx, already_emitted):
                     if best_idx == -1 or idx < best_idx:
                         best_idx = idx
-                        best_len = len(tag)
+                        best_len = len(tag_lower)
                     break  # first boundary hit for this tag is enough
                 search_start = idx + 1
         return best_idx, best_len
@@ -352,12 +374,17 @@ class StreamingThinkScrubber:
         """
         if not buf:
             return 0
-        buf_lower = buf.lower()
+        buf_lower = cls._ascii_lower(buf)
+        if tags is cls._CLOSE_TAGS:
+            tags_lower = cls._CLOSE_TAGS_LOWER
+        elif tags is cls._OPEN_TAGS:
+            tags_lower = cls._OPEN_TAGS_LOWER
+        else:
+            tags_lower = tuple(cls._ascii_lower(tag) for tag in tags)
         max_check = min(len(buf_lower), cls._MAX_TAG_LEN - 1)
         for i in range(max_check, 0, -1):
             suffix = buf_lower[-i:]
-            for tag in tags:
-                tag_lower = tag.lower()
+            for tag_lower in tags_lower:
                 if len(tag_lower) > i and tag_lower.startswith(suffix):
                     return i
         return 0
@@ -372,14 +399,13 @@ class StreamingThinkScrubber:
         """
         if "</" not in text:
             return text
-        text_lower = text.lower()
+        text_lower = cls._ascii_lower(text)
         out: list[str] = []
         i = 0
         while i < len(text):
             matched = False
             if text_lower[i:i + 2] == "</":
-                for tag in cls._CLOSE_TAGS:
-                    tag_lower = tag.lower()
+                for tag_lower in cls._CLOSE_TAGS_LOWER:
                     tag_len = len(tag_lower)
                     if text_lower[i:i + tag_len] == tag_lower:
                         # Skip the tag and any trailing whitespace,

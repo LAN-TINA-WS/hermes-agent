@@ -40,10 +40,48 @@ class TestMergeHelper:
         """Dedup is case-insensitive but preserves the first occurrence's casing."""
         mdev = ["MiniMax-M2.7"]
         curated = ["minimax-m2.7", "minimax-m2.5"]
-        with patch("agent.models_dev.list_agentic_models", return_value=mdev):
+        with (
+            patch("agent.models_dev.list_agentic_models", return_value=mdev),
+            patch("agent.models_dev.is_model_deprecated", return_value=False),
+        ):
             out = _merge_with_models_dev("minimax", curated)
         # models.dev casing wins since it came first
         assert out == ["MiniMax-M2.7", "minimax-m2.5"]
+
+    def test_merge_drops_deprecated_curated_only_models(self):
+        """Curated-only models marked deprecated in models.dev must not be resurrected."""
+        mdev_registry = {
+            "deepseek": {
+                "models": {
+                    "deepseek-flash": {"tool_call": True},
+                    "deepseek-v4-pro": {"tool_call": True},
+                    "deepseek-v4-flash": {"tool_call": True, "status": "deprecated"},
+                }
+            }
+        }
+        with patch("agent.models_dev.fetch_models_dev", return_value=mdev_registry):
+            out = _merge_with_models_dev(
+                "deepseek",
+                ["deepseek-v4-pro", "deepseek-v4-flash", "deepseek-next-preview"],
+            )
+        assert out == ["deepseek-flash", "deepseek-v4-pro", "deepseek-next-preview"]
+        assert "deepseek-v4-flash" not in out
+
+    def test_merge_offline_fallback_keeps_curated_if_all_deprecated(self):
+        """When list_agentic_models is empty and all curated entries are deprecated, do not return []."""
+        mdev_registry = {
+            "deepseek": {
+                "models": {
+                    "deepseek-v4-flash": {"tool_call": True, "status": "deprecated"},
+                }
+            }
+        }
+        with patch("agent.models_dev.fetch_models_dev", return_value=mdev_registry):
+            out = _merge_with_models_dev("deepseek", ["deepseek-v4-flash"])
+        assert out == ["deepseek-v4-flash"]
+
+    def test_deepseek_static_catalog_uses_deepseek_flash(self):
+        assert _PROVIDER_MODELS["deepseek"] == ["deepseek-flash", "deepseek-v4-pro"]
 
 
 class TestProviderModelIdsPreferred:

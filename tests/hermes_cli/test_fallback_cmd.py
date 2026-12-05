@@ -112,6 +112,23 @@ class TestListCommand:
         # Primary should be shown too
         assert "claude-sonnet-4-6" in out
 
+    def test_list_while_auto_fallback_disabled_shows_saved_entries(self, isolated_home, capsys):
+        """R2-04: Pausing auto_model_fallback must not hide saved entries in `list`."""
+        _write_config(isolated_home, {
+            "agent": {"auto_model_fallback": False},
+            "model": {"provider": "anthropic", "default": "claude-sonnet-4-6"},
+            "fallback_providers": [
+                {"provider": "openrouter", "model": "anthropic/claude-sonnet-4.6"},
+            ],
+        })
+        from hermes_cli.fallback_cmd import cmd_fallback_list
+        cmd_fallback_list(types.SimpleNamespace())
+        out = capsys.readouterr().out
+        assert "No fallback providers configured" not in out
+        assert "Fallback chain (1 entry)" in out
+        assert "anthropic/claude-sonnet-4.6" in out
+        assert "paused" in out.lower()
+
 
 # ---------------------------------------------------------------------------
 # cmd_fallback_add — mock select_provider_and_model
@@ -216,6 +233,46 @@ class TestAddCommand:
         assert len(cfg["fallback_providers"]) == 1
         assert cfg["fallback_providers"][0]["provider"] == "openrouter"
 
+    def test_add_while_auto_fallback_disabled_preserves_existing_chain(self, isolated_home, capsys):
+        """R2-04: Adding a fallback while auto_model_fallback is false must append, not wipe."""
+        _write_config(isolated_home, {
+            "agent": {"auto_model_fallback": False},
+            "model": {"provider": "anthropic", "default": "claude-sonnet-4-6"},
+            "fallback_providers": [
+                {"provider": "openrouter", "model": "model-a"},
+            ],
+        })
+
+        def fake_picker(args=None):
+            from hermes_cli.config import load_config, save_config
+            cfg = load_config()
+            cfg["model"] = {"provider": "nous", "default": "model-b"}
+            save_config(cfg)
+
+        with patch("hermes_cli.main.select_provider_and_model", side_effect=fake_picker), \
+                patch("hermes_cli.main._require_tty"):
+            from hermes_cli.fallback_cmd import cmd_fallback_add
+            cmd_fallback_add(types.SimpleNamespace())
+
+        cfg = _read_config(isolated_home)
+        assert cfg["agent"]["auto_model_fallback"] is False
+        assert cfg["fallback_providers"] == [
+            {"provider": "openrouter", "model": "model-a"},
+            {"provider": "nous", "model": "model-b"},
+        ]
+        out = capsys.readouterr().out
+        assert "Chain is now 2 entries long" in out
+        assert "paused" in out.lower()
+
+        # Re-enabling auto_model_fallback restores both entries for runtime lookup
+        from hermes_cli.fallback_config import get_fallback_chain
+        assert get_fallback_chain(cfg) == []
+        cfg["agent"]["auto_model_fallback"] = True
+        assert get_fallback_chain(cfg) == [
+            {"provider": "openrouter", "model": "model-a"},
+            {"provider": "nous", "model": "model-b"},
+        ]
+
 
 # ---------------------------------------------------------------------------
 # cmd_fallback_remove
@@ -245,6 +302,25 @@ class TestRemoveCommand:
         out = capsys.readouterr().out
         assert "Removed fallback" in out
         assert "Hermes-4" in out
+
+    def test_remove_while_auto_fallback_disabled_edits_saved_chain(self, isolated_home, capsys):
+        """R2-04: Removing a fallback while paused operates on saved entries."""
+        _write_config(isolated_home, {
+            "agent": {"auto_model_fallback": False},
+            "fallback_providers": [
+                {"provider": "openrouter", "model": "model-a"},
+                {"provider": "nous", "model": "model-b"},
+            ],
+        })
+        with patch("hermes_cli.setup._curses_prompt_choice", return_value=0):
+            from hermes_cli.fallback_cmd import cmd_fallback_remove
+            cmd_fallback_remove(types.SimpleNamespace())
+
+        cfg = _read_config(isolated_home)
+        assert cfg["fallback_providers"] == [{"provider": "nous", "model": "model-b"}]
+        out = capsys.readouterr().out
+        assert "Removed fallback" in out
+        assert "model-a" in out
 
 
 # ---------------------------------------------------------------------------

@@ -134,3 +134,16 @@ def test_login_subparser_help_is_suppressed():
     assert "Authenticate with an inference provider" not in help_text
     # And no leaked SUPPRESS placeholder row.
     assert "==SUPPRESS==" not in help_text
+
+
+def test_update_branch_help_describes_origin_head_default():
+    """Bonus 2: `hermes update --branch` help must describe origin/HEAD (fallback main)."""
+    parser = argparse.ArgumentParser(prog="hermes")
+    sub = parser.add_subparsers(dest="command")
+    build_update_parser(sub, cmd_update=_h("update"))
+
+    update_parser = sub.choices["update"]
+    help_text = " ".join(update_parser.format_help().split())
+    assert "default (main)" not in help_text
+    assert "origin/HEAD" in help_text
+    assert "falling back to main" in help_text

@@ -17,7 +17,7 @@ Non-thinking models (``deepseek-v3-*`` variants) are left as no-ops so we
 don't perturb the V3 wire format.
 
 The legacy aliases ``deepseek-chat`` / ``deepseek-reasoner`` were retired on
-2026-07-24.  Use ``deepseek-v4-flash`` or ``deepseek-v4-pro``; Hermes remaps
+2026-07-24.  Use ``deepseek-flash`` or ``deepseek-v4-pro``; Hermes remaps
 the retired IDs in ``hermes_cli.model_normalize``.
 """
 
@@ -32,13 +32,16 @@ from providers.base import ProviderProfile
 def _model_supports_thinking(model: str | None) -> bool:
     """DeepSeek thinking-capable model families.
 
-    Currently covers the V4 family (``deepseek-v4-pro``, ``deepseek-v4-flash``,
-    and any future ``deepseek-v4-*`` variants).  Retired aliases are remapped
-    before requests leave Hermes, so they are not listed here.
+    Covers ``deepseek-flash`` (and ``deepseek-flash-*`` variants) as well as
+    the V4+ family (``deepseek-v4-pro``, ``deepseek-v4-flash``, and any future
+    ``deepseek-v<N>-*`` variants).  Retired aliases are remapped before
+    requests leave Hermes, so they are not listed here.
     """
     m = (model or "").strip().lower()
     if not m:
         return False
+    if m == "deepseek-flash" or m.startswith("deepseek-flash-"):
+        return True
     if m.startswith("deepseek-v") and not m.startswith("deepseek-v3"):
         # deepseek-v4-*, deepseek-v5-*, etc. — every V4+ generation has
         # thinking. v3 explicitly excluded.
@@ -92,11 +95,11 @@ deepseek = DeepSeekProfile(
     description="DeepSeek — native DeepSeek API",
     signup_url="https://platform.deepseek.com/",
     fallback_models=(
+        "deepseek-flash",
         "deepseek-v4-pro",
-        "deepseek-v4-flash",
     ),
     base_url="https://api.deepseek.com/v1",
-    default_aux_model="deepseek-v4-flash",
+    default_aux_model="deepseek-flash",
 )
 
 register_provider(deepseek)

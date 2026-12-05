@@ -455,7 +455,8 @@ export const coreCommands: SlashCommand[] = [
       }
 
       void ctx.composer.openEditor().catch((err: unknown) => {
-        ctx.transcript.sys(`editor failed: ${String(err)}`)
+        const message = err instanceof Error ? err.message : String(err)
+        ctx.transcript.sys(`editor failed: ${message}`)
       })
     }
   },

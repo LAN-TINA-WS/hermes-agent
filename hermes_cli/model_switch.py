@@ -102,6 +102,117 @@ def _declared_model_ids(value: Any) -> list[str]:
     return ids
 
 
+def _entry_has_custom_base_url(cfg: Any) -> bool:
+    """Return True when a provider or per-model config dict declares a custom URL."""
+    if not isinstance(cfg, dict):
+        return False
+    return bool(
+        str(cfg.get("base_url") or cfg.get("api") or cfg.get("url") or "").strip()
+    )
+
+
+def _builtin_configured_model_ids(
+    provider_slug: str,
+    configured: dict[str, Any],
+    discovered_model_ids: list[str],
+    *,
+    current_model: str = "",
+    is_current_provider: bool = False,
+) -> list[str]:
+    """Return ``providers.<built-in>.models`` IDs safe to merge into a built-in row.
+
+    When a built-in slug overrides its provider-level ``base_url`` (e.g. a
+    custom proxy stored under a built-in slug) or when no live/catalog models
+    were discovered yet, all declared model IDs are preserved verbatim.
+
+    Otherwise (standard built-in provider with a non-empty discovered catalog),
+    keep entries that:
+      - are already present in *discovered_model_ids* (preserving metadata/order),
+      - match the active *current_model*,
+      - declare a per-model ``base_url`` (routing to a separate endpoint), or
+      - declare non-empty metadata for a non-deprecated model (e.g. a brand-new
+        preview model configured before models.dev knows it).
+
+    Drop stale ghost entries absent from *discovered_model_ids* with no
+    provider/model ``base_url`` that are not *current_model* when EITHER:
+      (a) their dict config is empty ``{}`` / ``None`` (stale placeholder), or
+      (b) ``models.dev`` marks them ``status == "deprecated"`` (retired override).
+    """
+    raw_models = configured.get("models")
+    if not raw_models:
+        return []
+
+    if _entry_has_custom_base_url(configured) or not discovered_model_ids:
+        return _declared_model_ids(raw_models)
+
+    discovered_lower = {
+        m.strip().lower()
+        for m in discovered_model_ids
+        if isinstance(m, str) and m.strip()
+    }
+    active_model_lower = (
+        (current_model or "").strip().lower() if is_current_provider else ""
+    )
+
+    try:
+        from agent.models_dev import is_model_deprecated
+    except Exception:
+        is_model_deprecated = None
+
+    ids: list[str] = []
+    seen: set[str] = set()
+
+    def _keep_candidate(raw_mid: Any, entry_cfg: Any, *, from_dict: bool) -> None:
+        if not isinstance(raw_mid, str):
+            return
+        mid = raw_mid.strip()
+        if not mid:
+            return
+        mid_lower = mid.lower()
+        if mid_lower in seen:
+            return
+
+        in_discovered = mid_lower in discovered_lower
+        is_active = bool(active_model_lower and mid_lower == active_model_lower)
+        has_model_url = _entry_has_custom_base_url(entry_cfg)
+
+        if not (in_discovered or is_active or has_model_url):
+            if from_dict and (
+                entry_cfg is None
+                or (isinstance(entry_cfg, dict) and not entry_cfg)
+            ):
+                return
+            if is_model_deprecated is not None and is_model_deprecated(
+                provider_slug, mid
+            ):
+                return
+
+        seen.add(mid_lower)
+        ids.append(mid)
+
+    if isinstance(raw_models, dict):
+        for model_id, entry_cfg in raw_models.items():
+            _keep_candidate(model_id, entry_cfg, from_dict=True)
+        return ids
+
+    if isinstance(raw_models, str):
+        _keep_candidate(raw_models, None, from_dict=False)
+        return ids
+
+    if isinstance(raw_models, (list, tuple)):
+        for item in raw_models:
+            if isinstance(item, str):
+                _keep_candidate(item, None, from_dict=False)
+            elif isinstance(item, dict):
+                model_id = item.get("id")
+                if not isinstance(model_id, str) or not model_id.strip():
+                    model_id = item.get("name")
+                _keep_candidate(model_id, item, from_dict=False)
+        return ids
+
+    return ids
+
+
 def _models_config_is_allowlist(value: Any) -> bool:
     """Return True when ``models:`` is an intentional ID allowlist.
 
@@ -2046,7 +2157,8 @@ def list_authenticated_providers(
     from hermes_cli.auth import PROVIDER_REGISTRY
     from hermes_cli.models import (
         OPENROUTER_MODELS, _PROVIDER_MODELS,
-        _MODELS_DEV_PREFERRED, _merge_with_models_dev, cached_provider_model_ids,
+        _MODELS_DEV_PREFERRED, _filter_deprecated_curated,
+        _merge_with_models_dev, cached_provider_model_ids,
         clear_provider_models_cache, get_curated_nous_model_ids,
     )
 
@@ -2410,14 +2522,27 @@ def list_authenticated_providers(
             model_ids = curated.get(hermes_id, [])
             if hermes_id in _MODELS_DEV_PREFERRED:
                 model_ids = _merge_with_models_dev(hermes_id, model_ids)
+            else:
+                model_ids = _filter_deprecated_curated(hermes_id, model_ids)
+        is_row_current = (
+            slug == current_provider
+            or hermes_id == current_provider
+            or mdev_id == current_provider
+        )
         # A providers.<built-in>.models block extends the provider's discovered
         # catalog. Section 3 cannot emit it later because this built-in row owns
-        # the slug, so merge declarations here before applying max_models.
+        # the slug, so merge non-stale declarations here before max_models.
         configured_models: list[str] = []
         if isinstance(user_providers, dict):
             configured = user_providers.get(hermes_id)
             if isinstance(configured, dict):
-                configured_models = _declared_model_ids(configured.get("models"))
+                configured_models = _builtin_configured_model_ids(
+                    hermes_id,
+                    configured,
+                    model_ids,
+                    current_model=current_model,
+                    is_current_provider=is_row_current or not current_provider,
+                )
         model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
         total = len(model_ids)
         if hermes_id in _UNCAPPED_PICKER_PROVIDERS:
@@ -2431,11 +2556,7 @@ def list_authenticated_providers(
         results.append({
             "slug": slug,
             "name": display_name,
-            "is_current": (
-                slug == current_provider
-                or hermes_id == current_provider
-                or mdev_id == current_provider
-            ),
+            "is_current": is_row_current,
             "is_user_defined": False,
             "models": top,
             "total_models": total,
@@ -2601,11 +2722,20 @@ def list_authenticated_providers(
                 model_ids = curated.get(hermes_slug, []) or curated.get(pid, [])
                 if hermes_slug in _MODELS_DEV_PREFERRED:
                     model_ids = _merge_with_models_dev(hermes_slug, model_ids)
+                else:
+                    model_ids = _filter_deprecated_curated(hermes_slug, model_ids)
+        is_row_current = hermes_slug == current_provider or pid == current_provider
         configured_models: list[str] = []
         if isinstance(user_providers, dict):
             configured = user_providers.get(hermes_slug) or user_providers.get(pid)
             if isinstance(configured, dict):
-                configured_models = _declared_model_ids(configured.get("models"))
+                configured_models = _builtin_configured_model_ids(
+                    hermes_slug,
+                    configured,
+                    model_ids,
+                    current_model=current_model,
+                    is_current_provider=is_row_current or not current_provider,
+                )
         if configured_models:
             model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
         total = len(model_ids)
@@ -2617,7 +2747,7 @@ def list_authenticated_providers(
         results.append({
             "slug": hermes_slug,
             "name": get_label(hermes_slug),
-            "is_current": hermes_slug == current_provider or pid == current_provider,
+            "is_current": is_row_current,
             "is_user_defined": False,
             "models": top,
             "total_models": total,

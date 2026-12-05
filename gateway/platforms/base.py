@@ -2809,6 +2809,7 @@ class BasePlatformAdapter(ABC):
         # registered by a fresher run for the same session.
         self._post_delivery_callbacks: Dict[str, Any] = {}
         self._expected_cancelled_tasks: set[asyncio.Task] = set()
+        self._cancelling_background_tasks: bool = False
         self._busy_session_handler: Optional[Callable[[MessageEvent, str], Awaitable[bool]]] = None
         # Optional authorization check, registered by GatewayRunner. Used by
         # adapters that fetch external context (e.g. Slack thread history) to
@@ -5802,11 +5803,28 @@ class BasePlatformAdapter(ABC):
             max_ms = 2500
         return random.uniform(min_ms / 1000.0, max_ms / 1000.0)
 
+    def _restore_pending_message(self, session_key: str, pending_event: MessageEvent) -> None:
+        """Put an unstarted pending event back into ``_pending_messages``.
+
+        Preserves ordering if a newer message arrived for ``session_key`` while
+        ``pending_event`` was popped during handoff.
+        """
+        newer = self._pending_messages.pop(session_key, None)
+        self._pending_messages[session_key] = pending_event
+        if newer is not None:
+            merge_pending_message_event(
+                self._pending_messages,
+                session_key,
+                newer,
+                merge_text=getattr(newer, "message_type", None) == MessageType.TEXT,
+            )
+
     async def _process_message_background(self, event: MessageEvent, session_key: str) -> None:
         """Background task that actually processes the message."""
         # Track delivery outcomes for the processing-complete hook
         delivery_attempted = False
         delivery_succeeded = False
+        was_cancelled = False
 
         def _record_delivery(result):
             nonlocal delivery_attempted, delivery_succeeded
@@ -6324,7 +6342,6 @@ class BasePlatformAdapter(ABC):
 
             # Check if there's a pending message that was queued during our processing
             if session_key in self._pending_messages:
-                pending_event = self._pending_messages.pop(session_key)
                 logger.debug("[%s] Processing queued follow-up message", self.name)
                 # Keep the _active_sessions entry live across the turn chain
                 # and only CLEAR the interrupt Event — do NOT delete the entry.
@@ -6338,30 +6355,43 @@ class BasePlatformAdapter(ABC):
                 _active = self._active_sessions.get(session_key)
                 if _active is not None:
                     _active.clear()
+                # Stop typing BEFORE popping _pending_messages so cancellation
+                # during shutdown (or an error/timeout inside _stop_typing_task)
+                # never drops the queued follow-up between pop and task spawn.
                 await _stop_typing_task()
-                # Spawn a fresh task for the pending message instead of
-                # recursing.  Issue #17758: `await
-                # self._process_message_background(...)` here grew the
-                # call stack one frame per chained follow-up, and under
-                # sustained pending-queue activity the C stack would
-                # exhaust at ~2000 frames and SIGSEGV the process.
-                # Mirror the late-arrival drain pattern below: hand off
-                # to a new task and return so this frame can unwind.
-                drain_task = asyncio.create_task(
-                    self._process_message_background(pending_event, session_key)
-                )
-                # Hand ownership of the session to the drain task so
-                # stale-lock detection keeps working while it runs.
-                self._session_tasks[session_key] = drain_task
-                try:
-                    self._background_tasks.add(drain_task)
-                    drain_task.add_done_callback(self._background_tasks.discard)
-                except TypeError:
-                    # Tests stub create_task() with non-hashable sentinels; tolerate.
-                    pass
-                return  # Drain task owns the session now.
+                await self._flush_text_debounce_now(session_key)
+                if getattr(self, "_cancelling_background_tasks", False):
+                    return
+                pending_event = self._pending_messages.pop(session_key, None)
+                if pending_event is not None:
+                    # Spawn a fresh task for the pending message instead of
+                    # recursing.  Issue #17758: `await
+                    # self._process_message_background(...)` here grew the
+                    # call stack one frame per chained follow-up, and under
+                    # sustained pending-queue activity the C stack would
+                    # exhaust at ~2000 frames and SIGSEGV the process.
+                    # Mirror the late-arrival drain pattern below: hand off
+                    # to a new task and return so this frame can unwind.
+                    try:
+                        drain_task = asyncio.create_task(
+                            self._process_message_background(pending_event, session_key)
+                        )
+                    except BaseException:
+                        self._restore_pending_message(session_key, pending_event)
+                        raise
+                    # Hand ownership of the session to the drain task so
+                    # stale-lock detection keeps working while it runs.
+                    self._session_tasks[session_key] = drain_task
+                    try:
+                        self._background_tasks.add(drain_task)
+                        drain_task.add_done_callback(self._background_tasks.discard)
+                    except TypeError:
+                        # Tests stub create_task() with non-hashable sentinels; tolerate.
+                        pass
+                    return  # Drain task owns the session now.
                 
         except asyncio.CancelledError:
+            was_cancelled = True
             current_task = asyncio.current_task()
             outcome = ProcessingOutcome.CANCELLED
             if current_task is None or current_task not in self._expected_cancelled_tasks:
@@ -6447,7 +6477,19 @@ class BasePlatformAdapter(ABC):
             # busy-handler path.  Without this block, we would delete the
             # active-session entry and the queued message would be silently
             # dropped (user never gets a reply).
-            late_pending = self._pending_messages.pop(session_key, None)
+            # Do not pop _pending_messages or spawn a new drain task when this
+            # task was cancelled or the adapter is shutting down — leaving the
+            # queued message in _pending_messages allows cancel_background_tasks()
+            # to persist it via flush_pending_to_file() (and lets session
+            # commands like /stop / /reset drain it in order).
+            _skip_late_drain = (
+                was_cancelled
+                or getattr(self, "_cancelling_background_tasks", False)
+            )
+            late_pending = (
+                None if _skip_late_drain
+                else self._pending_messages.pop(session_key, None)
+            )
             if late_pending is not None:
                 current_task = asyncio.current_task()
                 existing_task = self._session_tasks.get(session_key)
@@ -6463,7 +6505,7 @@ class BasePlatformAdapter(ABC):
                     # (#17758 follow-up: prevents the create_task path
                     # from racing with itself across the in-band/finally
                     # boundary).
-                    self._pending_messages[session_key] = late_pending
+                    self._restore_pending_message(session_key, late_pending)
                 else:
                     logger.debug(
                         "[%s] Late-arrival pending message during cleanup — spawning drain task",
@@ -6472,9 +6514,13 @@ class BasePlatformAdapter(ABC):
                     _active = self._active_sessions.get(session_key)
                     if _active is not None:
                         _active.clear()
-                    drain_task = asyncio.create_task(
-                        self._process_message_background(late_pending, session_key)
-                    )
+                    try:
+                        drain_task = asyncio.create_task(
+                            self._process_message_background(late_pending, session_key)
+                        )
+                    except BaseException:
+                        self._restore_pending_message(session_key, late_pending)
+                        raise
                     # Hand ownership of the session to the drain task so stale-lock
                     # detection keeps working while it runs.
                     self._session_tasks[session_key] = drain_task
@@ -6549,45 +6595,56 @@ class BasePlatformAdapter(ABC):
         # until it completes on its own.  Retrying the drain until the
         # task set stabilizes closes the window.
         MAX_DRAIN_ROUNDS = 5
-        for _ in range(MAX_DRAIN_ROUNDS):
-            tasks = [task for task in self._background_tasks if not task.done()]
-            if not tasks:
-                break
-            for task in tasks:
-                self._expected_cancelled_tasks.add(task)
-                task.cancel()
-            try:
-                await asyncio.wait_for(
-                    asyncio.gather(
-                        *(asyncio.shield(t) for t in tasks),
-                        return_exceptions=True,
-                    ),
-                    timeout=5.0,
-                )
-            except asyncio.TimeoutError:
-                logger.warning(
-                    "[%s] %d background task(s) did not exit within 5s; "
-                    "releasing tracking and letting them unwind in the background",
-                    self.name, len([t for t in tasks if not t.done()]),
-                )
-                break
-            # Loop: late-arrival tasks spawned during the gather above
-            # will be in self._background_tasks now.  Re-check.
-        self._background_tasks.clear()
-        self._expected_cancelled_tasks.clear()
-        self._session_tasks.clear()
-        # Flush pending messages to disk before clearing (#72680).
+        self._cancelling_background_tasks = True
         try:
-            from gateway.shutdown_flush import flush_pending_to_file
-            flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
-        except Exception:
-            pass
-        self._pending_messages.clear()
-        self._active_sessions.clear()
-        for state in list(self._text_debounce_store().values()):
-            if state.task is not None and not state.task.done():
-                state.task.cancel()
-        self._text_debounce_store().clear()
+            for _ in range(MAX_DRAIN_ROUNDS):
+                tasks = [task for task in self._background_tasks if not task.done()]
+                if not tasks:
+                    break
+                for task in tasks:
+                    self._expected_cancelled_tasks.add(task)
+                    task.cancel()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.gather(
+                            *(asyncio.shield(t) for t in tasks),
+                            return_exceptions=True,
+                        ),
+                        timeout=5.0,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "[%s] %d background task(s) did not exit within 5s; "
+                        "releasing tracking and letting them unwind in the background",
+                        self.name, len([t for t in tasks if not t.done()]),
+                    )
+                    break
+                # Loop: late-arrival tasks spawned during the gather above
+                # will be in self._background_tasks now.  Re-check.
+            self._background_tasks.clear()
+            self._expected_cancelled_tasks.clear()
+            self._session_tasks.clear()
+            # Flush any buffered text-debounce bursts into _pending_messages
+            # before persisting pending state to disk.
+            for sk in list(self._text_debounce_store().keys()):
+                try:
+                    await self._flush_text_debounce_now(sk)
+                except Exception:
+                    pass
+            for state in list(self._text_debounce_store().values()):
+                if state.task is not None and not state.task.done():
+                    state.task.cancel()
+            self._text_debounce_store().clear()
+            # Flush pending messages to disk before clearing (#72680).
+            try:
+                from gateway.shutdown_flush import flush_pending_to_file
+                flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
+            except Exception:
+                pass
+            self._pending_messages.clear()
+            self._active_sessions.clear()
+        finally:
+            self._cancelling_background_tasks = False
 
     def has_pending_interrupt(self, session_key: str) -> bool:
         """Check if there's a pending interrupt for a session."""

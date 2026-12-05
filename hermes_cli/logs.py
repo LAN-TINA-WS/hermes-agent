@@ -24,7 +24,7 @@ import sys
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional, Sequence
+from typing import List, Optional, Sequence, Tuple
 
 from hermes_constants import get_hermes_home, display_hermes_home
 
@@ -58,6 +58,23 @@ _LOGGER_NAME_RE = re.compile(
 
 # Level ordering for >= filtering
 _LEVEL_ORDER = {"DEBUG": 0, "INFO": 1, "WARNING": 2, "ERROR": 3, "CRITICAL": 4}
+
+# Chunk size for reverse log scanning (keeps memory usage bounded on huge logs).
+_TAIL_CHUNK_SIZE = 65_536
+
+# Safety cap for reverse filtered scans (100 MiB). If a huge log file has fewer
+# than *num_lines* matching entries within this tail window, tail_log() prints
+# an explicit notice that older matches may exist.
+_MAX_FILTER_SCAN_BYTES = 100 * 1024 * 1024
+
+
+def _format_byte_limit(num_bytes: int) -> str:
+    """Format a byte count concisely for user-facing scan notices."""
+    if num_bytes < 1024:
+        return f"{num_bytes}B"
+    if num_bytes < 1024 * 1024:
+        return f"{num_bytes / 1024:.1f}KB"
+    return f"{num_bytes / (1024 * 1024):.1f}MB"
 
 
 def _parse_since(since_str: str) -> Optional[datetime]:
@@ -214,10 +231,20 @@ def tail_log(
     )
 
     # Read and display the tail
+    scan_truncated = False
     try:
-        lines = _read_tail(log_path, num_lines, has_filters=has_filters,
-                           min_level=min_level, session_filter=session,
-                           since=since_dt, component_prefixes=component_prefixes)
+        if has_filters:
+            lines, scan_truncated = _read_filtered_tail_chunks(
+                log_path,
+                num_lines,
+                min_level=min_level,
+                session_filter=session,
+                since=since_dt,
+                component_prefixes=component_prefixes,
+                max_scan_bytes=_MAX_FILTER_SCAN_BYTES,
+            )
+        else:
+            lines = _read_tail(log_path, num_lines, has_filters=False)
     except PermissionError:
         print(f"Permission denied: {log_path}")
         sys.exit(1)
@@ -242,6 +269,12 @@ def tail_log(
     for line in lines:
         print(line, end="")
 
+    if scan_truncated:
+        print(
+            f"--- notice: stopped scanning after {_format_byte_limit(_MAX_FILTER_SCAN_BYTES)} "
+            f"from end of file (found {len(lines)}/{num_lines} matches); older matches may exist ---"
+        )
+
     if not follow:
         return
 
@@ -253,6 +286,94 @@ def tail_log(
         print("\n--- stopped ---")
 
 
+def _read_filtered_tail_chunks(
+    path: Path,
+    num_lines: int,
+    *,
+    min_level: Optional[str] = None,
+    session_filter: Optional[str] = None,
+    since: Optional[datetime] = None,
+    component_prefixes: Optional[Sequence[str]] = None,
+    chunk_size: int = _TAIL_CHUNK_SIZE,
+    max_scan_bytes: Optional[int] = _MAX_FILTER_SCAN_BYTES,
+) -> Tuple[List[str], bool]:
+    """Scan backward from EOF in bounded chunks until *num_lines* matches are found.
+
+    Returns ``(matches, truncated)`` where ``matches`` is ordered chronologically
+    (oldest-to-newest among the last *num_lines* matches) and ``truncated`` is
+    True if *max_scan_bytes* stopped scanning before BOF with fewer than
+    *num_lines* matches collected.
+    """
+    if num_lines <= 0:
+        return [], False
+
+    size = path.stat().st_size
+    if size == 0:
+        return [], False
+
+    effective_chunk = max(1, int(chunk_size))
+    matches_rev: List[str] = []
+    pos = size
+    bytes_scanned = 0
+    carry = b""
+    at_eof = True
+    truncated = False
+
+    with open(path, "rb") as f:
+        while pos > 0 and len(matches_rev) < num_lines:
+            read_size = min(effective_chunk, pos)
+            hit_limit = False
+            if max_scan_bytes is not None:
+                remaining_budget = max_scan_bytes - bytes_scanned
+                if remaining_budget <= 0:
+                    truncated = True
+                    break
+                if read_size > remaining_budget:
+                    read_size = remaining_budget
+                    hit_limit = True
+
+            pos -= read_size
+            f.seek(pos)
+            chunk = f.read(read_size)
+            bytes_scanned += len(chunk)
+
+            buf = chunk + carry
+            if at_eof:
+                at_eof = False
+                if buf.endswith(b"\n"):
+                    buf = buf[:-1]
+
+            parts = buf.split(b"\n")
+            if pos > 0:
+                carry = parts[0]
+                complete_lines = parts[1:]
+            else:
+                carry = b""
+                complete_lines = parts
+
+            for raw in reversed(complete_lines):
+                if raw.endswith(b"\r"):
+                    raw = raw[:-1]
+                line = raw.decode("utf-8", errors="replace") + "\n"
+                if _matches_filters(
+                    line,
+                    min_level=min_level,
+                    session_filter=session_filter,
+                    since=since,
+                    component_prefixes=component_prefixes,
+                ):
+                    matches_rev.append(line)
+                    if len(matches_rev) >= num_lines:
+                        break
+
+            if hit_limit and pos > 0 and len(matches_rev) < num_lines:
+                truncated = True
+                break
+
+    matches_rev.reverse()
+    return matches_rev, truncated
+
+
 def _read_tail(
     path: Path,
     num_lines: int,
@@ -262,24 +383,28 @@ def _read_tail(
     session_filter: Optional[str] = None,
     since: Optional[datetime] = None,
     component_prefixes: Optional[Sequence[str]] = None,
+    max_scan_bytes: Optional[int] = _MAX_FILTER_SCAN_BYTES,
 ) -> list:
     """Read the last *num_lines* matching lines from a log file.
 
-    When filters are active, we read more raw lines to find enough matches.
+    When filters are active, scans backward from EOF in bounded chunks until
+    *num_lines* matches are found or BOF (or *max_scan_bytes*) is reached,
+    returning them in chronological order.
     """
+    if num_lines <= 0:
+        return []
     if has_filters:
-        # Read more lines to ensure we get enough after filtering.
-        # For large files, read last 10K lines and filter down.
-        raw_lines = _read_last_n_lines(path, max(num_lines * 20, 2000))
-        filtered = [
-            l for l in raw_lines
-            if _matches_filters(l, min_level=min_level,
-                                session_filter=session_filter, since=since,
-                                component_prefixes=component_prefixes)
-        ]
-        return filtered[-num_lines:]
-    else:
-        return _read_last_n_lines(path, num_lines)
+        matches, _truncated = _read_filtered_tail_chunks(
+            path,
+            num_lines,
+            min_level=min_level,
+            session_filter=session_filter,
+            since=since,
+            component_prefixes=component_prefixes,
+            max_scan_bytes=max_scan_bytes,
+        )
+        return matches
+    return _read_last_n_lines(path, num_lines)
 
 
 def _read_last_n_lines(path: Path, n: int) -> list:
@@ -288,6 +413,8 @@ def _read_last_n_lines(path: Path, n: int) -> list:
     For files under 1MB, reads the whole file (fast, simple).
     For larger files, reads chunks from the end.
     """
+    if n <= 0:
+        return []
     try:
         size = path.stat().st_size
         if size == 0:
