@@ -247,6 +247,23 @@ def _(rid, params: dict) -> dict:
         from hermes_cli.config import reload_env
 
         count = reload_env()
+        # Recover any live sessions tombstoned by a missing-credential build
+        # failure so adding an API key to ~/.hermes/.env and running /reload
+        # unblocks them immediately without restarting or re-picking a model.
+        with _sessions_lock:
+            live_sessions = list(_sessions.items())
+        for sid, sess in live_sessions:
+            if not isinstance(sess, dict) or sess.get("agent") is not None:
+                continue
+            ready = sess.get("agent_ready")
+            if sess.get("agent_error") or (ready is not None and ready.is_set()):
+                if _reset_failed_agent_build(sess):
+                    is_running_lazy_watch = bool(
+                        sess.get("lazy")
+                        and _child_run_active(str(sess.get("session_key") or ""))
+                    )
+                    if not is_running_lazy_watch:
+                        _schedule_agent_build(sid, delay=0.0)
         return _ok(rid, {"updated": int(count)})
     except Exception as e:
         return _err(rid, 5015, str(e))

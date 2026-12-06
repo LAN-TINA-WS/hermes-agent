@@ -2,6 +2,13 @@ import { useEffect } from 'react'
 
 import { getSessionMessages, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { toChatMessages } from '@/lib/chat-messages'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { publishSessionState, setSessionTileDelegate } from '@/store/session-states'
 import type { SessionResumeResponse } from '@/types/hermes'
@@ -89,6 +96,7 @@ export function useSessionTileDelegate({
         // the same cross-profile bleed the recovery resumes had (#67603).
         const profile = await resolveSessionProfile(storedSessionId)
         const resolvedProfile = normalizeProfileKey(profile ?? $activeGatewayProfile.get())
+        const pendingOverride = getPendingSessionModel(storedSessionId)
 
         const [prefetch, resumed] = await Promise.all([
           getSessionMessages(storedSessionId, profile).catch(() => null),
@@ -96,7 +104,8 @@ export function useSessionTileDelegate({
             session_id: storedSessionId,
             cols: 96,
             omit_messages: true,
-            ...(profile ? { profile } : {})
+            ...(profile ? { profile } : {}),
+            ...resumeModelOverrideParams(pendingOverride)
           })
         ])
 
@@ -104,6 +113,42 @@ export function useSessionTileDelegate({
 
         if (!runtimeId) {
           throw new Error('resume returned no session id')
+        }
+
+        const effectiveStoredId = resumed?.session_key || resumed?.resumed || storedSessionId
+        const latestPending =
+          getPendingSessionModel(storedSessionId) ?? getPendingSessionModel(effectiveStoredId) ?? pendingOverride
+
+        let effectiveInfo = resumed?.info
+
+        if (latestPending) {
+          try {
+            const sync = await syncResumedSessionModel({
+              desired: latestPending,
+              requestGateway,
+              resumedInfo: resumed?.info,
+              runtimeSessionId: runtimeId,
+              storedSessionIds: [storedSessionId, effectiveStoredId]
+            })
+
+            if (sync.applied) {
+              effectiveInfo = {
+                ...(resumed?.info ?? {}),
+                model: latestPending.model,
+                ...(latestPending.provider ? { provider: latestPending.provider } : {})
+              }
+            }
+          } catch (syncErr) {
+            clearPendingSessionModelIfMatches(latestPending, storedSessionId, effectiveStoredId)
+
+            if (isBusySessionModelSwitch(syncErr)) {
+              effectiveInfo = {
+                ...(resumed?.info ?? {}),
+                model: latestPending.model,
+                ...(latestPending.provider ? { provider: latestPending.provider } : {})
+              }
+            }
+          }
         }
 
         let effectiveMessages = prefetch?.messages ?? resumed?.messages ?? []
@@ -130,7 +175,7 @@ export function useSessionTileDelegate({
         const hydratedMessages =
           resumed?.inflight || resumed?.queued ? appendLiveSessionProjection(hydratedBase, resumed) : hydratedBase
 
-        const runtimeInfo = applyRuntimeInfo(resumed?.info, { foreground: false })
+        const runtimeInfo = applyRuntimeInfo(effectiveInfo, { foreground: false })
         const tileRunning = Boolean(resumed?.running ?? resumed?.info?.running)
 
         updateSessionState(

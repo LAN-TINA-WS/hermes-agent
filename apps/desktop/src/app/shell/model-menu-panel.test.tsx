@@ -2,9 +2,27 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { DropdownMenu, DropdownMenuContent } from '@/components/ui/dropdown-menu'
+import { createClientSessionState } from '@/lib/chat-runtime'
+import { $modelPresets } from '@/store/model-presets'
+import { clearNotifications } from '@/store/notifications'
 import { $collapsedProviders, toggleCollapsedProvider } from '@/store/provider-collapse'
-import { $activeSessionId, $currentModel, $currentProvider } from '@/store/session'
+import {
+  $activeSessionId,
+  $currentFastMode,
+  $currentModel,
+  $currentProvider,
+  setCurrentFastMode,
+  setCurrentReasoningEffort
+} from '@/store/session'
+import {
+  $sessionStates,
+  $sessionTileDelegate,
+  clearAllSessionStates,
+  publishSessionState,
+  setSessionTileDelegate
+} from '@/store/session-states'
 
 import { ModelMenuPanel } from './model-menu-panel'
 
@@ -45,29 +63,38 @@ beforeEach(() => {
   $activeSessionId.set('runtime-1')
   $currentModel.set('')
   $currentProvider.set('')
+  setCurrentReasoningEffort('')
+  setCurrentFastMode(false)
+  $modelPresets.set({})
   $collapsedProviders.set([])
+  clearAllSessionStates()
+  clearNotifications()
+  $sessionTileDelegate.set(null)
   getGlobalModelOptions.mockResolvedValue({ providers: MOCK_PROVIDERS })
 })
 
 afterEach(() => {
   cleanup()
+  clearAllSessionStates()
+  clearNotifications()
+  $sessionTileDelegate.set(null)
   vi.clearAllMocks()
 })
 
-function renderPanel(onSelectModel = vi.fn()) {
+function renderPanel(onSelectModel = vi.fn(), requestGateway = vi.fn()) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
 
   const content = render(
     <QueryClientProvider client={client}>
       <DropdownMenu open>
         <DropdownMenuContent>
-          <ModelMenuPanel onSelectModel={onSelectModel} requestGateway={vi.fn() as never} />
+          <ModelMenuPanel onSelectModel={onSelectModel} requestGateway={requestGateway as never} />
         </DropdownMenuContent>
       </DropdownMenu>
     </QueryClientProvider>
   )
 
-  return { onSelectModel, content }
+  return { onSelectModel, requestGateway, content }
 }
 
 describe('ModelMenuPanel MoA presets', () => {
@@ -398,5 +425,104 @@ describe('ModelMenuPanel provider collapse', () => {
 
     expect($collapsedProviders.get()).toContain('google')
     expect($collapsedProviders.get()).toContain('deepseek')
+  })
+})
+
+describe('ModelMenuPanel primary re-sync and runtime slice option updates', () => {
+  it('clicking the already-current model row re-invokes onSelectModel to force a gateway re-sync', async () => {
+    $currentProvider.set('google')
+    $currentModel.set('gemini-3.1-pro')
+    const { content, onSelectModel } = renderPanel()
+
+    const currentRow = await content.findByText(/Gemini 3\.1 Pro/i)
+    fireEvent.click(currentRow)
+
+    await vi.waitFor(() => {
+      expect(onSelectModel).toHaveBeenCalledWith({
+        model: 'gemini-3.1-pro',
+        provider: 'google',
+        sessionId: 'runtime-1'
+      })
+    })
+  })
+
+  it('patches $sessionStates[activeSessionId] on primary reasoning and fast changes and rolls back on failure', async () => {
+    $activeSessionId.set('runtime-1')
+    setCurrentReasoningEffort('medium')
+    setCurrentFastMode(false)
+    publishSessionState('runtime-1', {
+      ...createClientSessionState('stored-1'),
+      fast: false,
+      model: 'gemini-3.1-pro',
+      provider: 'google',
+      reasoningEffort: 'medium'
+    })
+
+    setSessionTileDelegate({
+      archiveSession: vi.fn(),
+      branchSession: vi.fn(),
+      deleteSession: vi.fn(),
+      executeSlash: vi.fn(),
+      interruptSession: vi.fn(),
+      resumeTile: vi.fn(),
+      submitToSession: vi.fn(),
+      updateSession: (id, updater) => {
+        const current = $sessionStates.get()[id] ?? createClientSessionState('stored-1')
+        const next = updater(current)
+        publishSessionState(id, next)
+
+        return next
+      }
+    })
+
+    getGlobalModelOptions.mockResolvedValue({
+      providers: [
+        {
+          capabilities: { 'gemini-3.1-pro': { fast: true, reasoning: true } },
+          models: ['gemini-3.1-pro'],
+          name: 'Google',
+          slug: 'google'
+        }
+      ]
+    })
+
+    const requestGateway = vi.fn(async () => ({}))
+    const { content } = renderPanel(vi.fn(), requestGateway)
+
+    const trigger = (await content.findByText(/Gemini 3\.1 Pro/i)).closest('[role="menuitem"]')!
+    // Open the hover submenu via keyboard ArrowRight on the SubTrigger.
+    fireEvent.keyDown(trigger, { key: 'ArrowRight' })
+
+    const highRadio = await screen.findByRole('menuitemradio', { name: /^High$/i })
+    fireEvent.click(highRadio)
+
+    await vi.waitFor(() => {
+      expect(requestGateway).toHaveBeenCalledWith('config.set', {
+        key: 'reasoning',
+        session_id: 'runtime-1',
+        value: 'high'
+      })
+    })
+    expect($sessionStates.get()['runtime-1']?.reasoningEffort).toBe('high')
+    expect(PRIMARY_SESSION_VIEW.$reasoningEffort.get()).toBe('high')
+
+    // Fast toggle patches $sessionStates[runtime-1] on primary, and rolls back on gateway failure.
+    const switches = screen.getAllByRole('switch')
+    const fastSwitch = switches[1]!
+    requestGateway.mockRejectedValueOnce(new Error('fast mode unsupported'))
+    fireEvent.click(fastSwitch)
+
+    await vi.waitFor(() => {
+      expect(requestGateway).toHaveBeenCalledWith('config.set', {
+        key: 'fast',
+        session_id: 'runtime-1',
+        value: 'fast'
+      })
+    })
+    await vi.waitFor(() => {
+      expect($sessionStates.get()['runtime-1']?.fast).toBe(false)
+    })
+    expect(PRIMARY_SESSION_VIEW.$fast.get()).toBe(false)
+    expect($currentFastMode.get()).toBe(false)
   })
 })

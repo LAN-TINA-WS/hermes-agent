@@ -5,6 +5,7 @@ import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
 import { attachmentDisplayText, optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { setMutableRef } from '@/lib/mutable-ref'
 import {
   isVoicePlaybackActive,
@@ -20,17 +21,28 @@ import {
 } from '@/store/composer'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { requestDesktopOnboarding } from '@/store/onboarding'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  type PendingSessionModelOverride,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
+  $messages,
   $sessions,
   resolveComposerSessionKey,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
+  setCurrentModel,
+  setCurrentProvider,
   setMessages,
   touchSessionActivity
 } from '@/store/session'
 import { $sessionStates, dropSessionState } from '@/store/session-states'
+import type { SessionRuntimeInfo } from '@/types/hermes'
 
 import type { ClientSessionState } from '../../../types'
 import { sessionContextDrift } from '../session-context-drift'
@@ -516,17 +528,22 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // live session was orphan-reaped, a timeout/reconnect cleared it, or a
         // background queue drain only has the durable id). Continue that target
         // conversation; only a genuine new-chat draft may create a new session.
+        let resumedInfoForSeed: SessionRuntimeInfo | undefined
+        let appliedPendingModel: PendingSessionModelOverride | undefined
+
         try {
           // Re-register on the session's OWNING profile — resuming on whichever
           // profile is live would fork the conversation into the wrong DB (#67603).
           const resumeProfile = await resolveSessionProfile(targetStoredSessionId)
           resolvedTargetProfile = normalizeProfileKey(resumeProfile ?? $activeGatewayProfile.get())
+          const pendingOverride = getPendingSessionModel(targetStoredSessionId)
 
-          const resumed = await requestGateway<{ session_id: string }>('session.resume', {
+          const resumed = await requestGateway<{ info?: SessionRuntimeInfo; session_id: string }>('session.resume', {
             session_id: targetStoredSessionId,
             source: 'desktop',
             omit_messages: true,
-            ...(resumeProfile ? { profile: resumeProfile } : {})
+            ...(resumeProfile ? { profile: resumeProfile } : {}),
+            ...resumeModelOverrideParams(pendingOverride)
           })
 
           const resumeDrift = sessionDriftReason()
@@ -539,10 +556,92 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
           if (resumed?.session_id) {
             sessionId = resumed.session_id
+            resumedInfoForSeed = resumed.info
 
-            if (targetIsCurrentView()) {
-              activeSessionIdRef.current = sessionId
-              scope.onRuntimeRecovered?.(sessionId, targetStoredSessionId)
+            const latestPending = getPendingSessionModel(targetStoredSessionId) ?? pendingOverride
+
+            if (latestPending) {
+              const abortAfterModelSyncFailure = (recoveredRuntimeId: string): false => {
+                if (targetIsCurrentView()) {
+                  const preservedMessages = $messages.get().filter(m => m.id !== optimisticId)
+                  scope.setMessages(current => current.filter(m => m.id !== optimisticId))
+
+                  const fallbackModel = resumedInfoForSeed?.model?.trim() || ''
+                  const fallbackProvider = resumedInfoForSeed?.provider?.trim() || ''
+
+                  if (fallbackModel) {
+                    setCurrentModel(fallbackModel)
+                  }
+
+                  if (fallbackProvider) {
+                    setCurrentProvider(fallbackProvider)
+                  }
+
+                  if (fallbackModel || fallbackProvider || $sessionStates.get()[recoveredRuntimeId]) {
+                    activeSessionIdRef.current = recoveredRuntimeId
+                    scope.onRuntimeRecovered?.(recoveredRuntimeId, targetStoredSessionId)
+                    updateSessionState(
+                      recoveredRuntimeId,
+                      state => ({
+                        ...state,
+                        messages:
+                          state.messages.length > 0
+                            ? state.messages.filter(m => m.id !== optimisticId)
+                            : preservedMessages,
+                        ...(fallbackModel ? { model: fallbackModel } : {}),
+                        ...(fallbackProvider ? { provider: fallbackProvider } : {}),
+                        busy: false,
+                        awaitingResponse: false,
+                        pendingBranchGroup: null
+                      }),
+                      targetStoredSessionId,
+                      resolvedTargetProfile
+                    )
+                  }
+                }
+
+                releaseBusy()
+
+                return false
+              }
+
+              try {
+                const sync = await syncResumedSessionModel({
+                  desired: latestPending,
+                  requestGateway,
+                  resumedInfo: resumed.info,
+                  runtimeSessionId: sessionId,
+                  storedSessionIds: [targetStoredSessionId]
+                })
+
+                if (sync.confirmRequired) {
+                  if (targetIsCurrentView()) {
+                    notify({
+                      kind: 'warning',
+                      title: copy.modelSwitchFailed,
+                      message: sync.confirmMessage || copy.modelSwitchFailed
+                    })
+                  }
+
+                  return abortAfterModelSyncFailure(sessionId)
+                }
+
+                if (sync.applied) {
+                  appliedPendingModel = latestPending
+                }
+              } catch (syncErr) {
+                clearPendingSessionModelIfMatches(latestPending, targetStoredSessionId)
+
+                if (isBusySessionModelSwitch(syncErr)) {
+                  appliedPendingModel = latestPending
+                } else {
+                  if (targetIsCurrentView()) {
+                    notifyError(syncErr, copy.modelSwitchFailed)
+                  }
+
+                  return abortAfterModelSyncFailure(sessionId)
+                }
+              }
             }
           }
         } catch {
@@ -559,14 +658,35 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         if (resumeSettleDrift) {
           console.warn('[submit-drift-abort]', resumeSettleDrift, { phase: 'post-resume-settle' })
 
-          return abortForSessionSwitch(sessionId)
+          return abortForSessionSwitch(null)
         }
 
         if (!sessionId) {
           return abortForSessionSwitch(null)
         }
 
+        if (targetIsCurrentView()) {
+          activeSessionIdRef.current = sessionId
+          scope.onRuntimeRecovered?.(sessionId, targetStoredSessionId)
+        }
+
         seedOptimistic(sessionId, resolvedTargetProfile)
+
+        const syncedModel = appliedPendingModel?.model || resumedInfoForSeed?.model?.trim()
+        const syncedProvider = appliedPendingModel?.provider || resumedInfoForSeed?.provider?.trim()
+
+        if (syncedModel || syncedProvider) {
+          updateSessionState(
+            sessionId,
+            state => ({
+              ...state,
+              ...(syncedModel ? { model: syncedModel } : {}),
+              ...(syncedProvider ? { provider: syncedProvider } : {})
+            }),
+            targetStoredSessionId,
+            resolvedTargetProfile
+          )
+        }
       }
 
       if (!sessionId) {
@@ -693,13 +813,26 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             // backend loop (#55578 symptom d) rejects the submit even though
             // the stored session is fine — resume + retry instead of erroring
             // out and losing the session binding.
+            const previousSessionId = sessionId
+            const previousState = $sessionStates.get()[previousSessionId]
+            const pendingOverride = getPendingSessionModel(recoverStoredSessionId)
+            const desiredModel: PendingSessionModelOverride | undefined =
+              pendingOverride ??
+              (previousState?.model?.trim()
+                ? {
+                    model: previousState.model.trim(),
+                    provider: previousState.provider?.trim() ?? ''
+                  }
+                : undefined)
+
             const resumeProfile = await resolveSessionProfile(recoverStoredSessionId)
 
-            const resumed = await requestGateway<{ session_id: string }>('session.resume', {
+            const resumed = await requestGateway<{ info?: SessionRuntimeInfo; session_id: string }>('session.resume', {
               session_id: recoverStoredSessionId,
               source: 'desktop',
               omit_messages: true,
-              ...(resumeProfile ? { profile: resumeProfile } : {})
+              ...(resumeProfile ? { profile: resumeProfile } : {}),
+              ...resumeModelOverrideParams(desiredModel)
             })
 
             const resumeRetryDrift = sessionDriftReason()
@@ -713,7 +846,10 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             const recoveredId = resumed?.session_id
 
             if (recoveredId) {
-              const previousSessionId = sessionId
+              const latestDesired = getPendingSessionModel(recoverStoredSessionId) ?? desiredModel
+              const recoveredProfile = resumeProfile
+                ? normalizeProfileKey(resumeProfile)
+                : (previousState?.profile ?? resolvedTargetProfile)
 
               // Update the active runtime ref BEFORE `updateSessionState` so
               // foreground view sync runs for `recoveredId` instead of being
@@ -724,12 +860,6 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
               }
 
               if (recoveredId !== previousSessionId) {
-                const previousState = $sessionStates.get()[previousSessionId]
-
-                const recoveredProfile = resumeProfile
-                  ? normalizeProfileKey(resumeProfile)
-                  : (previousState?.profile ?? resolvedTargetProfile)
-
                 if (previousState) {
                   discardQueuedDeltas?.(recoveredId)
                   onTurnStart?.(recoveredId)
@@ -737,6 +867,12 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                     recoveredId,
                     state => ({
                       ...previousState,
+                      ...(latestDesired
+                        ? {
+                            model: latestDesired.model,
+                            ...(latestDesired.provider ? { provider: latestDesired.provider } : {})
+                          }
+                        : {}),
                       storedSessionId: recoverStoredSessionId ?? previousState.storedSessionId ?? state.storedSessionId,
                       busy: true,
                       awaitingResponse: true,
@@ -766,18 +902,85 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
               sessionId = recoveredId
 
-              // Clear stale `attachedSessionId` so staged files/images are
-              // re-uploaded onto the recovered runtime instead of referencing
-              // the reaped session's workspace.
-              const retryAttachments =
-                recoveredId !== previousSessionId
-                  ? attachments.map(item => (item.attachedSessionId ? { ...item, attachedSessionId: undefined } : item))
-                  : attachments
+              // Preserve the session's picked model/provider across recovery:
+              // if an older backend ignored `session.resume` `model`/`provider`
+              // (or a newer pick landed mid-resume), replay `config.set` before
+              // `prompt.submit` so the turn cannot revert to a stale DB provider.
+              if (latestDesired) {
+                const restoreResumedModel = () => {
+                  const fallbackModel = resumed.info?.model?.trim()
+                  const fallbackProvider = resumed.info?.provider?.trim()
 
-              const retried = await syncAndSubmit(recoveredId, retryAttachments)
+                  if (fallbackModel || fallbackProvider) {
+                    updateSessionState(
+                      recoveredId,
+                      state => ({
+                        ...state,
+                        ...(fallbackModel ? { model: fallbackModel } : {}),
+                        ...(fallbackProvider ? { provider: fallbackProvider } : {})
+                      }),
+                      recoverStoredSessionId,
+                      recoveredProfile
+                    )
+                  }
+                }
 
-              if (!retried) {
-                return false
+                try {
+                  const sync = await syncResumedSessionModel({
+                    desired: latestDesired,
+                    requestGateway,
+                    resumedInfo: resumed.info,
+                    runtimeSessionId: recoveredId,
+                    storedSessionIds: [recoverStoredSessionId]
+                  })
+
+                  if (sync.confirmRequired) {
+                    restoreResumedModel()
+
+                    if (targetIsCurrentView()) {
+                      notify({
+                        kind: 'warning',
+                        title: copy.modelSwitchFailed,
+                        message: sync.confirmMessage || copy.modelSwitchFailed
+                      })
+                    }
+
+                    return abortForSessionSwitch(recoveredId)
+                  }
+                } catch (syncErr) {
+                  clearPendingSessionModelIfMatches(latestDesired, recoverStoredSessionId)
+
+                  if (!isBusySessionModelSwitch(syncErr)) {
+                    restoreResumedModel()
+                    submitErr = syncErr
+                  }
+                }
+              }
+
+              if (submitErr === null) {
+                const postModelSyncDrift = sessionDriftReason()
+
+                if (postModelSyncDrift) {
+                  console.warn('[submit-drift-abort]', postModelSyncDrift, { phase: 'post-resume-model-sync' })
+
+                  return abortForSessionSwitch(recoveredId)
+                }
+
+                // Clear stale `attachedSessionId` so staged files/images are
+                // re-uploaded onto the recovered runtime instead of referencing
+                // the reaped session's workspace.
+                const retryAttachments =
+                  recoveredId !== previousSessionId
+                    ? attachments.map(item =>
+                        item.attachedSessionId ? { ...item, attachedSessionId: undefined } : item
+                      )
+                    : attachments
+
+                const retried = await syncAndSubmit(recoveredId, retryAttachments)
+
+                if (!retried) {
+                  return false
+                }
               }
             } else {
               submitErr = firstErr

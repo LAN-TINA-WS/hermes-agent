@@ -1,4 +1,10 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import {
+  clearAllPendingSessionModels,
+  getPendingSessionModel,
+  setPendingSessionModel
+} from '@/store/pending-session-model'
 
 import { resolveTargetSessionId } from './resolve-target-session'
 
@@ -22,6 +28,9 @@ function deps(overrides: Partial<Parameters<typeof resolveTargetSessionId>[0]> =
 }
 
 describe('resolveTargetSessionId', () => {
+  afterEach(() => {
+    clearAllPendingSessionModels()
+  })
   it('resumes the routed stored session instead of minting a new one when the runtime binding is gone', async () => {
     // The exact condition behind "/goal status says No active goal": the
     // runtime binding was cleared (profile swap / reconnect / orphan-reap) but
@@ -140,5 +149,36 @@ describe('resolveTargetSessionId', () => {
     )
 
     expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: STORED }))
+  })
+
+  it('ships a pending stored-session model override on session.resume and replays config.set when resumed info disagrees', async () => {
+    setPendingSessionModel(STORED, { model: 'grok-4.7', provider: 'yeta' })
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: RECOVERED }
+      }
+
+      return {}
+    })
+
+    const resolved = await resolveTargetSessionId(
+      deps({ requestGateway: requestGateway as never, routedStoredSessionId: STORED })
+    )
+
+    expect(resolved).toBe(RECOVERED)
+    expect(requestGateway).toHaveBeenNthCalledWith(1, 'session.resume', {
+      session_id: STORED,
+      source: 'desktop',
+      profile: 'work',
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(requestGateway).toHaveBeenNthCalledWith(2, 'config.set', {
+      session_id: RECOVERED,
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect(getPendingSessionModel(STORED)).toBeUndefined()
   })
 })

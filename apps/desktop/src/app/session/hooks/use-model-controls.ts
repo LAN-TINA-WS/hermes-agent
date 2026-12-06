@@ -6,12 +6,14 @@ import { getGlobalModelInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { manualPickRemoved, modelOptionsQueryKey } from '@/lib/model-options'
-import { notifyError } from '@/store/notifications'
+import { notify, notifyError } from '@/store/notifications'
+import { clearPendingSessionModel, setPendingSessionModel } from '@/store/pending-session-model'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $activeSessionId,
   $currentModel,
   $currentProvider,
+  $selectedStoredSessionId,
   getComposerSelectionGeneration,
   getCurrentModelSource,
   markComposerSelectionManual,
@@ -216,39 +218,7 @@ export function useModelControls({ queryClient, requestGateway }: ModelControlsO
         liveGatewayProfile
       )
 
-      // No live session yet: the pick is pure UI state. session.create reads
-      // $currentModel/$currentProvider and applies it as that session's override.
-      if (!liveSessionId) {
-        return true
-      }
-
-      try {
-        const result = await requestGateway<{ deferred?: boolean }>('config.set', {
-          session_id: liveSessionId,
-          key: 'model',
-          value: `${selection.model} --provider ${selection.provider} --session`
-        })
-
-        // A pick made DURING a turn is queued by the gateway and applied at the
-        // next turn start (`deferred`). Re-fetching now would answer with the
-        // model still running and repaint the old name over the user's choice —
-        // the switch publishes session.info when it lands, and that is what
-        // re-syncs every surface.
-        if (!result?.deferred) {
-          void queryClient.invalidateQueries({ queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId) })
-        }
-
-        return true
-      } catch (err) {
-        // An OLDER gateway refuses a mid-turn switch outright (4009) instead of
-        // deferring it. Don't punish the user for a backend they haven't
-        // updated: keep the pick painted as the composer's selection, which is
-        // what the NEXT turn runs anyway. Current gateways never take this
-        // path — they answer `deferred`.
-        if (isBusySessionModelSwitch(err)) {
-          return true
-        }
-
+      const rollbackOptimisticSelection = () => {
         if (touchesPrimary) {
           setCurrentModel(prevModel)
           setCurrentProvider(prevProvider)
@@ -276,6 +246,82 @@ export function useModelControls({ queryClient, requestGateway }: ModelControlsO
           touchesPrimary && !liveSessionId,
           liveGatewayProfile
         )
+      }
+
+      // No live session yet:
+      // - For a fresh draft (`$selectedStoredSessionId` is null), the pick is
+      //   plain UI state shipped on the next `session.create`.
+      // - For an unresumed / REST-fallback stored session, record a pending
+      //   per-stored-session override so the next `session.resume` applies it
+      //   instead of silently falling back to the stale DB provider/model.
+      if (!liveSessionId) {
+        const selectedStoredId = touchesPrimary ? $selectedStoredSessionId.get() : null
+
+        if (selectedStoredId) {
+          setPendingSessionModel(selectedStoredId, {
+            model: selection.model,
+            provider: selection.provider
+          })
+        }
+
+        return true
+      }
+
+      try {
+        const result = await requestGateway<{
+          confirm_message?: string
+          confirm_required?: boolean
+          deferred?: boolean
+          warning?: string
+        }>('config.set', {
+          session_id: liveSessionId,
+          key: 'model',
+          value: `${selection.model} --provider ${selection.provider} --session`
+        })
+
+        // Backend rejected the switch pending expensive-model confirmation
+        // without changing the session model or emitting `session.info`. Roll
+        // back optimistic state and return `false` so callers don't apply
+        // presets onto an un-switched session.
+        if (result?.confirm_required) {
+          rollbackOptimisticSelection()
+
+          const confirmMessage = result.confirm_message?.trim() || result.warning?.trim() || copy.modelSwitchFailed
+          notify({
+            kind: 'warning',
+            title: copy.modelSwitchFailed,
+            message: confirmMessage
+          })
+
+          return false
+        }
+
+        clearPendingSessionModel(
+          prevRuntimeState?.storedSessionId,
+          touchesPrimary ? $selectedStoredSessionId.get() : null
+        )
+
+        // A pick made DURING a turn is queued by the gateway and applied at the
+        // next turn start (`deferred`). Re-fetching now would answer with the
+        // model still running and repaint the old name over the user's choice —
+        // the switch publishes session.info when it lands, and that is what
+        // re-syncs every surface.
+        if (!result?.deferred) {
+          void queryClient.invalidateQueries({ queryKey: modelOptionsQueryKey(liveGatewayProfile, liveSessionId) })
+        }
+
+        return true
+      } catch (err) {
+        // An OLDER gateway refuses a mid-turn switch outright (4009) instead of
+        // deferring it. Don't punish the user for a backend they haven't
+        // updated: keep the pick painted as the composer's selection, which is
+        // what the NEXT turn runs anyway. Current gateways never take this
+        // path — they answer `deferred`.
+        if (isBusySessionModelSwitch(err)) {
+          return true
+        }
+
+        rollbackOptimisticSelection()
         notifyError(err, copy.modelSwitchFailed)
 
         return false

@@ -15,11 +15,19 @@ export function sessionInfoStatePatch(payload: GatewayEventPayload | undefined):
   const patch: SessionRuntimeStatePatch = {}
 
   if (typeof payload?.model === 'string') {
-    patch.model = payload.model || ''
+    const model = payload.model.trim()
+
+    if (model) {
+      patch.model = model
+    }
   }
 
   if (typeof payload?.provider === 'string') {
-    patch.provider = payload.provider || ''
+    const provider = payload.provider.trim()
+
+    if (provider) {
+      patch.provider = provider
+    }
   }
 
   if (typeof payload?.cwd === 'string') {

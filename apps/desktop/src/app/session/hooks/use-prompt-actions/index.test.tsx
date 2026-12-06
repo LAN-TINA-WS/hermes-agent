@@ -3,6 +3,7 @@ import type { MutableRefObject } from 'react'
 import { useEffect, useRef } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import { getSession } from '@/hermes'
 import { chatMessageText, textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
@@ -12,10 +13,17 @@ import { $backgroundStatusBySession } from '@/store/composer-status'
 import { $gateway } from '@/store/gateway'
 import { $notifications, clearNotifications } from '@/store/notifications'
 import {
+  clearAllPendingSessionModels,
+  getPendingSessionModel,
+  setPendingSessionModel
+} from '@/store/pending-session-model'
+import {
   $activeSessionId,
   $busy,
   $connection,
   $currentCwd,
+  $currentModel,
+  $currentProvider,
   $currentUsage,
   $messages,
   $sessions,
@@ -23,6 +31,8 @@ import {
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
+  setCurrentModel,
+  setCurrentProvider,
   setCurrentUsage,
   setMessages,
   setSessions
@@ -5279,5 +5289,268 @@ describe('usePromptActions rewind parity & /compress rotation regressions', () =
     const tail = latestMessages[latestMessages.length - 1]
     expect(tail.id.startsWith('user-redirect-queued-')).toBe(true)
     expect(tail.rewindable).toBe(false)
+  })
+})
+
+describe('usePromptActions dead-provider model preservation across session.resume', () => {
+  afterEach(() => {
+    cleanup()
+    clearAllPendingSessionModels()
+    clearAllSessionStates()
+    clearNotifications()
+    $sessions.set([])
+    vi.restoreAllMocks()
+  })
+
+  it('applies a pending per-stored-session override on send-time session.resume and replays config.set if backend disagrees before prompt.submit', async () => {
+    const STORED = 'stored-unresumed-1'
+    const RECOVERED = 'rt-unresumed-1'
+    setPendingSessionModel(STORED, { model: 'grok-4.7', provider: 'yeta' })
+
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: RECOVERED } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        activeSessionId={null}
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={STORED}
+      />
+    )
+
+    const ok = await handle!.submitText('hello after dead-provider switch')
+
+    expect(ok).toBe(true)
+    expect(calls.map(c => c.method)).toEqual(['session.resume', 'config.set', 'prompt.submit'])
+    expect(calls[0]?.params).toEqual({
+      session_id: STORED,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(calls[1]?.params).toEqual({
+      session_id: RECOVERED,
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect(calls[2]?.params).toEqual({
+      session_id: RECOVERED,
+      text: 'hello after dead-provider switch'
+    })
+    expect(getPendingSessionModel(STORED)).toBeUndefined()
+  })
+
+  it('preserves picked model/provider across session-not-found recovery and replays config.set before prompt.submit when resumed.info disagrees', async () => {
+    const STORED = 'stored-stale-1'
+    const RECOVERED = 'rt-stale-recovered'
+
+    publishSessionState(RUNTIME_SESSION_ID, {
+      ...createClientSessionState(STORED),
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    let submits = 0
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'prompt.submit') {
+        submits += 1
+
+        if (submits === 1) {
+          throw new Error('session not found')
+        }
+
+        return {} as never
+      }
+
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: RECOVERED } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={STORED}
+      />
+    )
+
+    const ok = await handle!.submitText('retry on new model')
+
+    expect(ok).toBe(true)
+    expect(calls.map(c => c.method)).toEqual(['prompt.submit', 'session.resume', 'config.set', 'prompt.submit'])
+    expect(calls[1]?.params).toEqual({
+      session_id: STORED,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(calls[2]?.params).toEqual({
+      session_id: RECOVERED,
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect(calls[3]?.params).toEqual({
+      session_id: RECOVERED,
+      text: 'retry on new model'
+    })
+  })
+
+  it('skips redundant config.set during recovery when session.resume already confirms the desired model/provider', async () => {
+    const STORED = 'stored-stale-2'
+    const RECOVERED = 'rt-stale-recovered-2'
+
+    publishSessionState(RUNTIME_SESSION_ID, {
+      ...createClientSessionState(STORED),
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    let submits = 0
+
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'prompt.submit') {
+        submits += 1
+
+        if (submits === 1) {
+          throw new Error('session not found')
+        }
+
+        return {} as never
+      }
+
+      if (method === 'session.resume') {
+        return { info: { model: 'grok-4.7', provider: 'yeta' }, session_id: RECOVERED } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId={STORED}
+      />
+    )
+
+    const ok = await handle!.submitText('confirmed on resume')
+
+    expect(ok).toBe(true)
+    expect(calls.map(c => c.method)).toEqual(['prompt.submit', 'session.resume', 'prompt.submit'])
+    expect(calls[1]?.params).toEqual({
+      session_id: STORED,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+  })
+
+  it('preserves visible REST transcript and restores resumed.info model/provider when unresumed send model-sync aborts on confirm_required or error', async () => {
+    const STORED = 'stored-rest-fallback'
+    const RECOVERED = 'rt-rest-recovered'
+    const historicalMessages = [
+      { id: 'hist-1', role: 'user' as const, parts: [textPart('earlier question')] },
+      { id: 'hist-2', role: 'assistant' as const, parts: [textPart('earlier answer')] }
+    ]
+
+    for (const mode of ['confirm_required', 'error'] as const) {
+      cleanup()
+      clearAllPendingSessionModels()
+      clearAllSessionStates()
+      clearNotifications()
+      setActiveSessionId(null)
+      setMessages(historicalMessages)
+      setCurrentModel('opus-ultra')
+      setCurrentProvider('anthropic')
+      setPendingSessionModel(STORED, { model: 'opus-ultra', provider: 'anthropic' })
+
+      const calls: { method: string; params?: Record<string, unknown> }[] = []
+
+      const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+        calls.push({ method, params })
+
+        if (method === 'session.resume') {
+          return { info: { model: 'step-5', provider: 'stepfun' }, session_id: RECOVERED } as never
+        }
+
+        if (method === 'config.set') {
+          if (mode === 'confirm_required') {
+            return { confirm_required: true, confirm_message: 'Model costs $60/M tokens' } as never
+          }
+
+          throw new Error('provider rejected model')
+        }
+
+        return {} as never
+      })
+
+      let handle: HarnessHandle | null = null
+      await actRender(
+        <Harness
+          activeSessionId={null}
+          onReady={h => (handle = h)}
+          onUpdateState={(sid, storedId, next) => {
+            const state = {
+              ...createClientSessionState(storedId),
+              ...(next as Record<string, unknown>)
+            }
+            publishSessionState(sid, state as never)
+            setMessages(state.messages as never)
+          }}
+          refreshSessions={async () => undefined}
+          requestGateway={requestGateway}
+          storedSessionId={STORED}
+        />
+      )
+
+      const ok = await handle!.submitText('new prompt that should abort cleanly')
+
+      expect(ok).toBe(false)
+      expect(calls.map(c => c.method)).toEqual(['session.resume', 'config.set'])
+      // Historical REST transcript stays intact; only the optimistic user bubble is dropped.
+      expect($messages.get().map(m => m.id)).toEqual(['hist-1', 'hist-2'])
+      expect($sessionStates.get()[RECOVERED]?.messages.map(m => m.id)).toEqual(['hist-1', 'hist-2'])
+      // Model/provider restore to resumed.info instead of blanking to '' (spinner).
+      expect($currentModel.get()).toBe('step-5')
+      expect($currentProvider.get()).toBe('stepfun')
+      expect($sessionStates.get()[RECOVERED]).toMatchObject({ model: 'step-5', provider: 'stepfun', busy: false })
+      expect(PRIMARY_SESSION_VIEW.$model.get()).toBe('step-5')
+      expect(PRIMARY_SESSION_VIEW.$provider.get()).toBe('stepfun')
+      expect($notifications.get().length).toBeGreaterThan(0)
+    }
+
+    setActiveSessionId(null)
+    setMessages([])
+    setCurrentModel('')
+    setCurrentProvider('')
   })
 })

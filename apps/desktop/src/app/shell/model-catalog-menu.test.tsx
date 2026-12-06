@@ -42,15 +42,17 @@ afterEach(() => {
 
 // A minimal controller — these tests are about the CATALOG's own behaviour
 // (what it lists, what it offers), not about what any host does with a pick.
-function renderMenu() {
+function renderMenu(overrides: Partial<ModelMenuController> = {}) {
+  const applyPreset = vi.fn()
   const select = vi.fn()
 
   const controller: ModelMenuController = {
-    applyPreset: vi.fn(),
+    applyPreset,
     current: { effort: '', fast: false, model: '', provider: '' },
     presetFor: () => ({}),
     select,
-    setOptions: vi.fn()
+    setOptions: vi.fn(),
+    ...overrides
   }
 
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -65,7 +67,7 @@ function renderMenu() {
     </QueryClientProvider>
   )
 
-  return select
+  return { applyPreset: controller.applyPreset, select: controller.select }
 }
 
 // Curation is ONE global preference, so it belongs to the catalog rather than
@@ -104,5 +106,38 @@ describe('the catalog owns model curation', () => {
     fireEvent.click(screen.getByText('Edit Models…'))
 
     expect($modelVisibilityOpen.get()).toBe(true)
+  })
+
+  it('re-invokes select when clicking an already-current model row so pill/backend desyncs can be force-synced', async () => {
+    const { applyPreset, select } = renderMenu({
+      current: { effort: 'max', fast: false, model: 'gemini-3.1-pro', provider: 'google' }
+    })
+
+    const activeRow = await screen.findByText(/Gemini 3\.1 Pro/i)
+    fireEvent.click(activeRow)
+
+    await vi.waitFor(() => {
+      expect(select).toHaveBeenCalledWith('gemini-3.1-pro', 'google')
+    })
+    // Preserves active live effort ('max') instead of resetting to default when no saved preset overrides it.
+    expect(applyPreset).toHaveBeenCalledWith(
+      { effort: 'max', fast: undefined },
+      { model: 'gemini-3.1-pro', provider: 'google' }
+    )
+  })
+
+  it('skips applyPreset when controller.select returns false (e.g. confirm_required)', async () => {
+    const { applyPreset, select } = renderMenu({
+      current: { effort: 'medium', fast: false, model: 'gemini-2.5-flash', provider: 'google' },
+      select: vi.fn(async () => false)
+    })
+
+    const targetRow = await screen.findByText(/Gemini 3\.1 Pro/i)
+    fireEvent.click(targetRow)
+
+    await vi.waitFor(() => {
+      expect(select).toHaveBeenCalledWith('gemini-3.1-pro', 'google')
+    })
+    expect(applyPreset).not.toHaveBeenCalled()
   })
 })

@@ -38,6 +38,20 @@ describe('sessionInfoStatePatch / hasSessionInfoStatePatch', () => {
     expect(hasSessionInfoStatePatch(patch)).toBe(true)
     expect(hasSessionInfoStatePatch(sessionInfoStatePatch(payload({})))).toBe(false)
   })
+
+  it('omits empty or whitespace-only model/provider so agentless session.info frames never blank the pill', () => {
+    const emptyOnly = sessionInfoStatePatch(payload({ model: '', provider: '   ' }))
+    expect(emptyOnly).toEqual({})
+    expect(hasSessionInfoStatePatch(emptyOnly)).toBe(false)
+
+    const partial = sessionInfoStatePatch(payload({ model: '', provider: '', cwd: '/workspace', fast: true }))
+    expect(partial).toEqual({ cwd: '/workspace', fast: true })
+    expect('model' in partial).toBe(false)
+    expect('provider' in partial).toBe(false)
+
+    const trimmed = sessionInfoStatePatch(payload({ model: ' grok-4.7 ', provider: ' yeta ' }))
+    expect(trimmed).toEqual({ model: 'grok-4.7', provider: 'yeta' })
+  })
 })
 
 describe('delegateTaskPayloads', () => {

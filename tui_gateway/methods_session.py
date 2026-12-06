@@ -385,6 +385,8 @@ def _(rid, params: dict) -> dict:
             profile_home
         )
         persisted_usage = _persisted_usage_from_session_row(found)
+        explicit_resume_model = str(params.get("model") or "").strip()
+        explicit_resume_provider = str(params.get("provider") or "").strip()
 
         def _reuse_live_payload(sid: str, session: dict) -> dict:
             payload = _live_session_payload(
@@ -405,11 +407,49 @@ def _(rid, params: dict) -> dict:
             return payload
 
         # Fast path: if the session is already live, reuse it under the lock.
+        live_switch_target = None
         with _session_resume_lock:
             live = _find_live_session_by_key(target)
             if live is not None:
-                _replay_parked_notifications(target)
-                return _ok(rid, _reuse_live_payload(*live))
+                live_sid, live_session = live
+                if explicit_resume_model and not live_session.get("running"):
+                    cur_agent = live_session.get("agent")
+                    cur_ov = live_session.get("model_override")
+                    cur_model = str(
+                        (getattr(cur_agent, "model", None) if cur_agent is not None else None)
+                        or (cur_ov.get("model") if isinstance(cur_ov, dict) else "")
+                        or ""
+                    ).strip()
+                    cur_provider = str(
+                        (getattr(cur_agent, "provider", None) if cur_agent is not None else None)
+                        or (cur_ov.get("provider") if isinstance(cur_ov, dict) else "")
+                        or ""
+                    ).strip()
+                    if (
+                        cur_model != explicit_resume_model
+                        or (bool(explicit_resume_provider) and cur_provider != explicit_resume_provider)
+                        or (cur_agent is None and bool(live_session.get("agent_error")))
+                    ):
+                        live_switch_target = (live_sid, live_session)
+                if live_switch_target is None:
+                    _replay_parked_notifications(target)
+                    return _ok(rid, _reuse_live_payload(*live))
+        if live_switch_target is not None:
+            live_sid, live_session = live_switch_target
+            raw_switch = (
+                f"{explicit_resume_model} --provider {explicit_resume_provider} --session"
+                if explicit_resume_provider
+                else f"{explicit_resume_model} --session"
+            )
+            try:
+                _apply_model_switch(live_sid, live_session, raw_switch)
+            except Exception:
+                logger.debug(
+                    "session.resume explicit model override on live session failed",
+                    exc_info=True,
+                )
+            _replay_parked_notifications(target)
+            return _ok(rid, _reuse_live_payload(live_sid, live_session))
 
         # Lazy/watch resume: register the live session WITHOUT building an agent.
         # Used by the desktop's subagent windows — the child runs inside the
@@ -438,6 +478,14 @@ def _(rid, params: dict) -> dict:
                     lease.release()
                 return _err(rid, 5000, f"resume failed: {e}")
             cwd = profile_resume_cwd or _default_session_cwd()
+            lazy_model_override = (
+                {
+                    "model": explicit_resume_model,
+                    "provider": explicit_resume_provider or None,
+                }
+                if explicit_resume_model
+                else None
+            )
             record = _deferred_session_record(
                 target,
                 cols=cols,
@@ -448,8 +496,11 @@ def _(rid, params: dict) -> dict:
                 close_on_disconnect=is_truthy_value(params.get("close_on_disconnect", False)),
                 profile_home=profile_home,
                 lazy=True,
+                model_override=lazy_model_override,
                 persisted_usage_baseline=persisted_usage,
             )
+            if lazy_model_override is not None:
+                record["_explicit_model_override"] = True
             if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
                 return _ok(rid, _reuse_live_payload(*live))
             # A delegated child mid-run emits no session events of its own — report
@@ -487,6 +538,8 @@ def _(rid, params: dict) -> dict:
                     "messages_omitted": omit_messages,
                     "info": _lazy_resume_info(
                         cwd,
+                        model=explicit_resume_model,
+                        provider=explicit_resume_provider,
                         profile=profile,
                         usage=_session_usage_snapshot(record),
                     ),
@@ -544,7 +597,35 @@ def _(rid, params: dict) -> dict:
             # Restore the model/provider/reasoning/tier this chat last used so the
             # deferred build (and the info below) match the eager path — without them
             # the build drops the provider ("No LLM provider configured").
+            # Honor optional explicit model/provider params (mirroring session.create)
+            # when the client wants to resume directly onto a user-picked runtime.
             overrides = _stored_session_runtime_overrides(found) or {}
+            explicit_resume_override = False
+            if explicit_resume_model:
+                explicit_resume_override = True
+                overrides = dict(overrides)
+                overrides["model_override"] = {
+                    "model": explicit_resume_model,
+                    "provider": explicit_resume_provider or None,
+                }
+                if explicit_resume_provider:
+                    overrides["provider_override"] = explicit_resume_provider
+                else:
+                    overrides.pop("provider_override", None)
+                overrides["_explicit_resume_override"] = True
+            elif explicit_resume_provider:
+                explicit_resume_override = True
+                overrides = dict(overrides)
+                overrides["provider_override"] = explicit_resume_provider
+                prev_mo = overrides.get("model_override")
+                if isinstance(prev_mo, dict) and prev_mo.get("model"):
+                    # Drop stale base_url/api_mode from the stored provider so a
+                    # dead endpoint URL cannot leak onto the newly selected provider.
+                    overrides["model_override"] = {
+                        "model": prev_mo["model"],
+                        "provider": explicit_resume_provider,
+                    }
+                overrides["_explicit_resume_override"] = True
             model_override = overrides.get("model_override") or {}
             cwd = profile_resume_cwd or _default_session_cwd()
             record = _deferred_session_record(
@@ -561,6 +642,8 @@ def _(rid, params: dict) -> dict:
                 resume_runtime_overrides=overrides or None,
                 persisted_usage_baseline=persisted_usage,
             )
+            if explicit_resume_override:
+                record["_explicit_model_override"] = True
             if (live := _claim_or_reuse_live(sid, target, record, lease)) is not None:
                 return _ok(rid, _reuse_live_payload(*live))
 
@@ -659,13 +742,40 @@ def _(rid, params: dict) -> dict:
                 # stored session row so switching chats does not inherit whatever
                 # global model another chat last selected.
                 stored_runtime_overrides = _stored_session_runtime_overrides(found)
+                explicit_resume_override = False
+                if explicit_resume_model:
+                    explicit_resume_override = True
+                    stored_runtime_overrides = dict(stored_runtime_overrides)
+                    stored_runtime_overrides["model_override"] = {
+                        "model": explicit_resume_model,
+                        "provider": explicit_resume_provider or None,
+                    }
+                    if explicit_resume_provider:
+                        stored_runtime_overrides["provider_override"] = explicit_resume_provider
+                    else:
+                        stored_runtime_overrides.pop("provider_override", None)
+                elif explicit_resume_provider:
+                    explicit_resume_override = True
+                    stored_runtime_overrides = dict(stored_runtime_overrides)
+                    stored_runtime_overrides["provider_override"] = explicit_resume_provider
+                    prev_mo = stored_runtime_overrides.get("model_override")
+                    if isinstance(prev_mo, dict) and prev_mo.get("model"):
+                        # Drop stale base_url/api_mode from the stored provider so a
+                        # dead endpoint URL cannot leak onto the newly selected provider.
+                        stored_runtime_overrides["model_override"] = {
+                            "model": prev_mo["model"],
+                            "provider": explicit_resume_provider,
+                        }
+                make_agent_kw = dict(stored_runtime_overrides)
+                if stored_runtime_overrides and not explicit_resume_override:
+                    make_agent_kw["fallback_to_startup_default"] = True
                 agent = _make_agent(
                     sid,
                     target,
                     session_id=target,
                     session_db=db,
                     platform_override=source,
-                    **stored_runtime_overrides,
+                    **make_agent_kw,
                 )
             finally:
                 _clear_session_context(tokens)
@@ -731,10 +841,15 @@ def _(rid, params: dict) -> dict:
                     if init_secret_token is not None:
                         reset_secret_scope(init_secret_token)
                 if sid in _sessions:
-                    if stored_runtime_overrides.get("model_override") is not None:
+                    if (
+                        stored_runtime_overrides.get("model_override") is not None
+                        and getattr(agent, "_stale_provider_fallback_info", None) is None
+                    ):
                         _sessions[sid]["model_override"] = stored_runtime_overrides[
                             "model_override"
                         ]
+                    if explicit_resume_override:
+                        _sessions[sid]["_explicit_model_override"] = True
                     _sessions[sid]["display_history_prefix"] = display_history_prefix
                     _sessions[sid]["persisted_usage_baseline"] = persisted_usage
                     # Remember the profile home so each turn re-binds HERMES_HOME (the
@@ -754,6 +869,10 @@ def _(rid, params: dict) -> dict:
                     lease.release()
                 return _err(rid, 5000, f"resume failed: {e}")
             session = _sessions.get(sid) or {}
+        if session:
+            fb_recovered = _finalize_stale_provider_fallback(sid, session, agent)
+            if fb_recovered is None and explicit_resume_override:
+                _sync_and_persist_resolved_agent_runtime(session, agent)
         auto_continue = (
             _maybe_schedule_auto_continue(sid, session, target) if session else None
         )

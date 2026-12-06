@@ -3,6 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type * as HermesModule from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
+import {
+  clearAllPendingSessionModels,
+  getPendingSessionModel,
+  setPendingSessionModel
+} from '@/store/pending-session-model'
 import { setSessions } from '@/store/session'
 import { sessionTileDelegate } from '@/store/session-states'
 import type { SessionInfo } from '@/types/hermes'
@@ -51,11 +56,13 @@ function renderTile(requestGateway: ReturnType<typeof vi.fn>) {
 
 describe('useSessionTileDelegate resumeTile', () => {
   beforeEach(() => {
+    clearAllPendingSessionModels()
     setSessions([])
     vi.mocked(getSessionMessages).mockClear()
   })
 
   afterEach(() => {
+    clearAllPendingSessionModels()
     setSessions([])
   })
 
@@ -144,5 +151,57 @@ describe('useSessionTileDelegate resumeTile', () => {
       total: 15_000
     })
     expect(capturedState.cwd).toBe('/tile/repo')
+  })
+
+  it('ships a pending stored-session model override on tile resume and replays config.set when backend ignores it', async () => {
+    setSessions([row({ id: 'stored-pending', profile: 'default' })])
+    setPendingSessionModel('stored-pending', { model: 'grok-4.7', provider: 'yeta' })
+
+    let capturedState = createClientSessionState('stored-pending')
+
+    const requestGateway = vi.fn(async (method: string) =>
+      method === 'session.resume'
+        ? ({
+            info: { model: 'step-5', provider: 'stepfun' },
+            session_id: 'runtime-pending'
+          } as never)
+        : ({} as never)
+    )
+
+    renderHook(() =>
+      useSessionTileDelegate({
+        archiveSession: vi.fn(async () => undefined),
+        branchStoredSession: vi.fn(async () => undefined),
+        executeSlashCommand: vi.fn(async () => undefined) as never,
+        removeSession: vi.fn(async () => undefined),
+        requestGateway: requestGateway as never,
+        runtimeIdByStoredSessionIdRef: { current: new Map() },
+        sessionStateByRuntimeIdRef: { current: new Map() },
+        updateSessionState: (_rid, updater) => {
+          capturedState = updater(capturedState)
+
+          return capturedState
+        }
+      })
+    )
+
+    await sessionTileDelegate()!.resumeTile('stored-pending')
+
+    expect(requestGateway).toHaveBeenCalledWith('session.resume', {
+      session_id: 'stored-pending',
+      cols: 96,
+      profile: 'default',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(requestGateway).toHaveBeenCalledWith('config.set', {
+      session_id: 'runtime-pending',
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect(capturedState.model).toBe('grok-4.7')
+    expect(capturedState.provider).toBe('yeta')
+    expect(getPendingSessionModel('stored-pending')).toBeUndefined()
   })
 })

@@ -17,12 +17,20 @@ import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
 import { SLASH_COMMAND_RE } from '@/lib/chat-runtime'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { triggerHaptic } from '@/lib/haptics'
 import { clearInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { clearClarifyRequest } from '@/store/clarify'
 import type { ComposerAttachment } from '@/store/composer'
 import { resetSessionBackground } from '@/store/composer-status'
 import { notifyError } from '@/store/notifications'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  type PendingSessionModelOverride,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { clearAllPrompts } from '@/store/prompts'
 import {
@@ -39,7 +47,7 @@ import { pruneDelegateFallbackSubagents, pruneFinishedSessionSubagents } from '@
 import { clearSessionTodos } from '@/store/todos'
 import { setSessionDraftingTool } from '@/store/tool-drafting'
 import { setSessionWaitStatus } from '@/store/wait-status'
-import type { SessionInfo } from '@/types/hermes'
+import type { SessionInfo, SessionRuntimeInfo } from '@/types/hermes'
 
 import { uploadComposerAttachment } from '../session/hooks/use-prompt-actions'
 import {
@@ -418,13 +426,25 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
         return null
       }
 
+      const snapshot = optimisticState ?? $sessionStates.get()[previousSessionId]
+      const pendingOverride = getPendingSessionModel(targetStoredId)
+      const desiredModel: PendingSessionModelOverride | undefined =
+        pendingOverride ??
+        (snapshot?.model?.trim()
+          ? {
+              model: snapshot.model.trim(),
+              provider: snapshot.provider?.trim() ?? ''
+            }
+          : undefined)
+
       const resumeProfile = await resolveSessionProfile(targetStoredId)
 
-      const resumed = await requestGateway<{ session_id: string }>('session.resume', {
+      const resumed = await requestGateway<{ info?: SessionRuntimeInfo; session_id: string }>('session.resume', {
         session_id: targetStoredId,
         source: 'desktop',
         omit_messages: true,
-        ...(resumeProfile ? { profile: resumeProfile } : {})
+        ...(resumeProfile ? { profile: resumeProfile } : {}),
+        ...resumeModelOverrideParams(desiredModel)
       })
 
       const recoveredId = resumed?.session_id
@@ -433,16 +453,22 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
         return null
       }
 
+      const latestDesired = getPendingSessionModel(targetStoredId) ?? desiredModel
+
       runtimeIdRef.current = recoveredId
       patchSessionTile(targetStoredId, { runtimeId: recoveredId })
 
       if (recoveredId !== previousSessionId) {
-        const snapshot = optimisticState ?? $sessionStates.get()[previousSessionId]
-
         if (snapshot) {
           sessionTileDelegate()?.discardQueuedDeltas?.(recoveredId)
           sessionTileDelegate()?.updateSession(recoveredId, state => ({
             ...snapshot,
+            ...(latestDesired
+              ? {
+                  model: latestDesired.model,
+                  ...(latestDesired.provider ? { provider: latestDesired.provider } : {})
+                }
+              : {}),
             storedSessionId: targetStoredId ?? snapshot.storedSessionId ?? state.storedSessionId
           }))
         }
@@ -450,9 +476,46 @@ export function useSessionTileActions({ runtimeId, scope, storedSessionId }: Ses
         sessionTileDelegate()?.evictRuntime?.(previousSessionId)
       }
 
+      if (latestDesired) {
+        const restoreResumedModel = () => {
+          const fallbackModel = resumed.info?.model?.trim()
+          const fallbackProvider = resumed.info?.provider?.trim()
+
+          if (fallbackModel || fallbackProvider) {
+            sessionTileDelegate()?.updateSession(recoveredId, state => ({
+              ...state,
+              ...(fallbackModel ? { model: fallbackModel } : {}),
+              ...(fallbackProvider ? { provider: fallbackProvider } : {})
+            }))
+          }
+        }
+
+        try {
+          const sync = await syncResumedSessionModel({
+            desired: latestDesired,
+            requestGateway,
+            resumedInfo: resumed.info,
+            runtimeSessionId: recoveredId,
+            storedSessionIds: [targetStoredId]
+          })
+
+          if (sync.confirmRequired) {
+            restoreResumedModel()
+            throw new Error(sync.confirmMessage || copy.modelSwitchFailed)
+          }
+        } catch (syncErr) {
+          clearPendingSessionModelIfMatches(latestDesired, targetStoredId)
+
+          if (!isBusySessionModelSwitch(syncErr)) {
+            restoreResumedModel()
+            throw syncErr
+          }
+        }
+      }
+
       return recoveredId
     },
-    [requestGateway]
+    [copy.modelSwitchFailed, requestGateway]
   )
 
   const reloadFromMessage = useCallback(

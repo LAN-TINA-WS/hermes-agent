@@ -3,23 +3,34 @@ import { cleanup, render, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { getGlobalModelInfo } from '@/hermes'
+import { createClientSessionState } from '@/lib/chat-runtime'
 import { modelOptionsQueryKey } from '@/lib/model-options'
+import { clearAllPendingSessionModels, getPendingSessionModel } from '@/store/pending-session-model'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $activeSessionId,
   $currentModel,
   $currentProvider,
+  $selectedStoredSessionId,
   getCurrentModelSource,
   setCurrentModel,
   setCurrentModelSource,
   setCurrentProvider
 } from '@/store/session'
+import {
+  $sessionStates,
+  clearAllSessionStates,
+  publishSessionState,
+  type SessionTileDelegate
+} from '@/store/session-states'
 import type * as SessionStates from '@/store/session-states'
 
 import { useModelControls } from './use-model-controls'
 
 const setGlobalModel = vi.fn()
+const notify = vi.fn()
 const notifyError = vi.fn()
+let testTileDelegate: SessionTileDelegate | null = null
 
 function deferred<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -42,7 +53,7 @@ vi.mock('@/store/session-states', async importOriginal => {
 
   return {
     ...actual,
-    sessionTileDelegate: () => null
+    sessionTileDelegate: () => testTileDelegate
   }
 })
 
@@ -57,6 +68,7 @@ vi.mock('@/i18n', () => ({
 }))
 
 vi.mock('@/store/notifications', () => ({
+  notify: (...args: Parameters<typeof notify>) => notify(...args),
   notifyError: (...args: Parameters<typeof notifyError>) => notifyError(...args)
 }))
 
@@ -81,8 +93,14 @@ function Harness({
 
 describe('useModelControls', () => {
   beforeEach(() => {
+    notify.mockReset()
+    notifyError.mockReset()
+    testTileDelegate = null
+    clearAllPendingSessionModels()
+    clearAllSessionStates()
     $activeGatewayProfile.set('default')
     $activeSessionId.set(null)
+    $selectedStoredSessionId.set(null)
     setCurrentModel('')
     setCurrentModelSource('')
     setCurrentProvider('')
@@ -91,8 +109,12 @@ describe('useModelControls', () => {
   afterEach(() => {
     cleanup()
     vi.restoreAllMocks()
+    testTileDelegate = null
+    clearAllPendingSessionModels()
+    clearAllSessionStates()
     $activeGatewayProfile.set('default')
     $activeSessionId.set(null)
+    $selectedStoredSessionId.set(null)
     setCurrentModel('')
     setCurrentModelSource('')
     setCurrentProvider('')
@@ -557,5 +579,136 @@ describe('useModelControls', () => {
       provider: 'anthropic'
     })
     expect(queryClient.getQueryData(modelOptionsQueryKey('default', 'tile-runtime'))).toBeUndefined()
+  })
+
+  it('records a pending per-stored-session override when liveSessionId is null on a selected stored session', async () => {
+    $activeSessionId.set(null)
+    $selectedStoredSessionId.set('stored-dead-provider')
+    const requestGateway = vi.fn()
+    const { result } = renderHook(() => useModelControls({ queryClient: new QueryClient(), requestGateway }))
+
+    await expect(
+      result.current.selectModel({
+        model: 'grok-4.7',
+        provider: 'yeta',
+        sessionId: null
+      })
+    ).resolves.toBe(true)
+
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect($currentModel.get()).toBe('grok-4.7')
+    expect($currentProvider.get()).toBe('yeta')
+    expect(getPendingSessionModel('stored-dead-provider')).toEqual({
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+
+    // Fresh draft (no selected stored session) must NOT register a stored override.
+    $selectedStoredSessionId.set(null)
+    await expect(
+      result.current.selectModel({
+        model: 'claude-sonnet-4.6',
+        provider: 'anthropic',
+        sessionId: null
+      })
+    ).resolves.toBe(true)
+
+    expect(getPendingSessionModel('stored-dead-provider')).toEqual({
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+  })
+
+  it('rolls back optimistic state, notifies, and returns false when config.set returns confirm_required', async () => {
+    const queryClient = new QueryClient()
+    $activeSessionId.set('rt-1')
+    $selectedStoredSessionId.set('stored-1')
+    setCurrentModel('claude-sonnet-4')
+    setCurrentProvider('anthropic')
+    setCurrentModelSource('default')
+
+    publishSessionState('rt-1', {
+      ...createClientSessionState('stored-1'),
+      model: 'claude-sonnet-4',
+      provider: 'anthropic'
+    })
+    testTileDelegate = {
+      archiveSession: vi.fn(),
+      branchSession: vi.fn(),
+      deleteSession: vi.fn(),
+      executeSlash: vi.fn(),
+      interruptSession: vi.fn(),
+      resumeTile: vi.fn(),
+      submitToSession: vi.fn(),
+      updateSession: (id, updater) => {
+        const current = $sessionStates.get()[id] ?? createClientSessionState('stored-1')
+        const next = updater(current)
+        publishSessionState(id, next)
+
+        return next
+      }
+    }
+
+    queryClient.setQueryData(modelOptionsQueryKey('default', 'rt-1'), {
+      model: 'claude-sonnet-4',
+      provider: 'anthropic',
+      providers: []
+    })
+
+    const requestGateway = vi.fn(
+      async () =>
+        ({
+          confirm_message: 'Switching to Opus Ultra costs $60/M tokens. Confirm?',
+          confirm_required: true,
+          warning: 'Expensive model warning'
+        }) as never
+    )
+
+    const { result } = renderHook(() => useModelControls({ queryClient, requestGateway }))
+
+    await expect(
+      result.current.selectModel({
+        model: 'claude-opus-ultra',
+        provider: 'anthropic'
+      })
+    ).resolves.toBe(false)
+
+    expect($currentModel.get()).toBe('claude-sonnet-4')
+    expect($currentProvider.get()).toBe('anthropic')
+    expect(getCurrentModelSource()).toBe('default')
+    expect($sessionStates.get()['rt-1']).toMatchObject({
+      model: 'claude-sonnet-4',
+      provider: 'anthropic'
+    })
+    expect(queryClient.getQueryData(modelOptionsQueryKey('default', 'rt-1'))).toMatchObject({
+      model: 'claude-sonnet-4',
+      provider: 'anthropic'
+    })
+    expect(notify).toHaveBeenCalledWith({
+      kind: 'warning',
+      title: 'Model switch failed',
+      message: 'Switching to Opus Ultra costs $60/M tokens. Confirm?'
+    })
+    expect(notifyError).not.toHaveBeenCalled()
+
+    // Falls back to `warning` when `confirm_message` is absent.
+    notify.mockClear()
+    requestGateway.mockResolvedValueOnce({
+      confirm_required: true,
+      warning: 'High-cost model requires confirmation'
+    } as never)
+
+    await expect(
+      result.current.selectModel({
+        model: 'claude-opus-ultra',
+        provider: 'anthropic'
+      })
+    ).resolves.toBe(false)
+
+    expect(notify).toHaveBeenCalledWith({
+      kind: 'warning',
+      title: 'Model switch failed',
+      message: 'High-cost model requires confirmation'
+    })
   })
 })

@@ -15,12 +15,14 @@ import { $modelPresets, applyModelPreset, modelPresetKey, setModelPreset } from 
 import { $visibleModels } from '@/store/model-visibility'
 import { notifyError } from '@/store/notifications'
 import {
+  $currentFastMode,
+  $currentReasoningEffort,
   $defaultReasoningEffort,
   markComposerSelectionManual,
   setCurrentFastMode,
   setCurrentReasoningEffort
 } from '@/store/session'
-import { sessionTileDelegate } from '@/store/session-states'
+import { $sessionStates, sessionTileDelegate } from '@/store/session-states'
 import type { ModelOptionsResponse } from '@/types/hermes'
 
 import { ModelCatalogMenu, type ModelMenuController } from './model-catalog-menu'
@@ -109,10 +111,20 @@ export function ModelMenuPanel({ gateway, onSelectModel, profile = 'default', re
 
   // Push a reasoning change onto the session that owns it, with rollback.
   const patchReasoning = async (next: string, previous: string, provider: string, model: string) => {
+    const prevRuntimeState = activeSessionId ? $sessionStates.get()[activeSessionId] : undefined
+    const prevRuntimeEffort = prevRuntimeState?.reasoningEffort ?? previous
+    const prevPrimaryEffort = touchesPrimary ? $currentReasoningEffort.get() : previous
+
     if (touchesPrimary) {
       markComposerSelectionManual()
       setCurrentReasoningEffort(next)
-    } else if (activeSessionId) {
+    }
+
+    // Patch `$sessionStates[activeSessionId]` for primary sessions too (not
+    // only tiles): `PRIMARY_SESSION_VIEW.$reasoningEffort` reads the runtime
+    // slice when one exists, and when `agent is None` the gateway does not
+    // emit `session.info` to reflect the change back.
+    if (activeSessionId) {
       sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, reasoningEffort: next }))
     }
 
@@ -127,10 +139,10 @@ export function ModelMenuPanel({ gateway, onSelectModel, profile = 'default', re
       await requestGateway('config.set', { key: 'reasoning', session_id: activeSessionId, value: next })
     } catch (err) {
       if (touchesPrimary) {
-        setCurrentReasoningEffort(previous)
-      } else {
-        sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, reasoningEffort: previous }))
+        setCurrentReasoningEffort(prevPrimaryEffort)
       }
+
+      sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, reasoningEffort: prevRuntimeEffort }))
 
       setModelPreset(provider, model, { effort: previous })
       notifyError(err, t.shell.modelOptions.updateFailed)
@@ -138,10 +150,16 @@ export function ModelMenuPanel({ gateway, onSelectModel, profile = 'default', re
   }
 
   const patchFast = async (enabled: boolean, provider: string, model: string) => {
+    const prevRuntimeState = activeSessionId ? $sessionStates.get()[activeSessionId] : undefined
+    const prevRuntimeFast = prevRuntimeState?.fast ?? !enabled
+    const prevPrimaryFast = touchesPrimary ? $currentFastMode.get() : !enabled
+
     if (touchesPrimary) {
       markComposerSelectionManual()
       setCurrentFastMode(enabled)
-    } else if (activeSessionId) {
+    }
+
+    if (activeSessionId) {
       sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, fast: enabled }))
     }
 
@@ -157,10 +175,10 @@ export function ModelMenuPanel({ gateway, onSelectModel, profile = 'default', re
       })
     } catch (err) {
       if (touchesPrimary) {
-        setCurrentFastMode(!enabled)
-      } else {
-        sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, fast: !enabled }))
+        setCurrentFastMode(prevPrimaryFast)
       }
+
+      sessionTileDelegate()?.updateSession(activeSessionId, state => ({ ...state, fast: prevRuntimeFast }))
 
       setModelPreset(provider, model, { fast: !enabled })
       notifyError(err, t.shell.modelOptions.fastFailed)

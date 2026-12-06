@@ -7,6 +7,11 @@ import { noteActiveTreeGroup, revealTreePane } from '@/components/pane-shell/tre
 import { getSession, getSessionMessages, type SessionInfo } from '@/hermes'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { clearSessionDraft, stashSessionDraft, takeSessionDraft } from '@/store/composer'
+import {
+  clearAllPendingSessionModels,
+  getPendingSessionModel,
+  setPendingSessionModel
+} from '@/store/pending-session-model'
 import { $activeGatewayProfile, $newChatProfile, ensureGatewayProfile } from '@/store/profile'
 import { $projectScope, $projectTree, ALL_PROJECTS } from '@/store/projects'
 import {
@@ -1631,6 +1636,99 @@ describe('resumeSession warm-cache mapping integrity', () => {
     expect(requestGateway.mock.calls.map(([method]) => method)).not.toContain('session.resume')
     expect(runtimeIdByStoredSessionIdRef.current.get('stored-A')).toBe('rt-A')
     expect(sessionStateByRuntimeIdRef.current.get('rt-A')?.messages[0]?.id).toBe('user-optimistic')
+  })
+
+  it('ships a pending per-stored-session model override on cold session.resume and clears it when confirmed', async () => {
+    clearAllPendingSessionModels()
+    setPendingSessionModel('stored-dead', { model: 'grok-4.7', provider: 'yeta' })
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return {
+          info: { model: 'grok-4.7', provider: 'yeta' },
+          message_count: 0,
+          messages: [],
+          resumed: 'stored-dead',
+          session_id: 'rt-dead-confirmed'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-dead' } as never)
+
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+    render(<ResumeHarness onReady={r => (resume = r)} requestGateway={requestGateway} />)
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    await resume!('stored-dead', true)
+
+    expect(requestGateway).toHaveBeenCalledWith('session.resume', {
+      session_id: 'stored-dead',
+      cols: 96,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(requestGateway).not.toHaveBeenCalledWith('config.set', expect.anything())
+    expect(getPendingSessionModel('stored-dead')).toBeUndefined()
+    expect($currentModel.get()).toBe('grok-4.7')
+    expect($currentProvider.get()).toBe('yeta')
+  })
+
+  it('replays config.set --session when an older backend ignores model/provider on session.resume', async () => {
+    clearAllPendingSessionModels()
+    setPendingSessionModel('stored-legacy', { model: 'grok-4.7', provider: 'yeta' })
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return {
+          info: { model: 'step-5', provider: 'stepfun' },
+          message_count: 0,
+          messages: [],
+          resumed: 'stored-legacy',
+          session_id: 'rt-legacy-1'
+        } as never
+      }
+
+      return {} as never
+    })
+
+    vi.mocked(getSessionMessages).mockResolvedValue({ messages: [], session_id: 'stored-legacy' } as never)
+
+    let resumedState: ClientSessionState | undefined
+    let resume: ((storedSessionId: string, replaceRoute?: boolean) => Promise<unknown>) | null = null
+    render(
+      <ResumeHarness
+        onReady={r => (resume = r)}
+        onStateUpdate={(_sid, next) => (resumedState = next)}
+        requestGateway={requestGateway}
+      />
+    )
+    await waitFor(() => expect(resume).not.toBeNull())
+
+    await resume!('stored-legacy', true)
+
+    expect(requestGateway).toHaveBeenCalledWith('session.resume', {
+      session_id: 'stored-legacy',
+      cols: 96,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(requestGateway).toHaveBeenCalledWith('config.set', {
+      session_id: 'rt-legacy-1',
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect(getPendingSessionModel('stored-legacy')).toBeUndefined()
+    expect($currentModel.get()).toBe('grok-4.7')
+    expect($currentProvider.get()).toBe('yeta')
+    expect(resumedState?.model).toBe('grok-4.7')
+    expect(resumedState?.provider).toBe('yeta')
   })
 })
 

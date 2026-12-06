@@ -8,6 +8,7 @@ import { type ChatMessage, textPart } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { createComposerAttachmentScope } from '@/store/composer'
 import { clearNotifications } from '@/store/notifications'
+import { clearAllPendingSessionModels } from '@/store/pending-session-model'
 import { $sessions } from '@/store/session'
 import {
   $sessionStates,
@@ -84,6 +85,7 @@ describe('useSessionTileActions rewind parity', () => {
     evicted.length = 0
     _submitInFlight.clear()
     clearNotifications()
+    clearAllPendingSessionModels()
     clearAllSessionStates()
     $sessions.set([])
 
@@ -113,6 +115,7 @@ describe('useSessionTileActions rewind parity', () => {
   afterEach(() => {
     cleanup()
     _submitInFlight.clear()
+    clearAllPendingSessionModels()
     clearAllSessionStates()
     $sessionTileDelegate.set(null)
     vi.restoreAllMocks()
@@ -303,5 +306,62 @@ describe('useSessionTileActions rewind parity', () => {
       1_800_000
     )
     expect(evicted).toContain(RUNTIME_ID)
+  })
+
+  it('preserves picked model/provider across tile stale-runtime session.resume recovery and replays config.set when resumed.info disagrees', async () => {
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    let submits = 0
+    mockRequestGateway.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'prompt.submit') {
+        submits += 1
+
+        if (submits === 1) {
+          throw new Error('session not found')
+        }
+
+        return { status: 'streaming' }
+      }
+
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: RECOVERED_ID }
+      }
+
+      return {}
+    })
+
+    publishSessionState(RUNTIME_ID, {
+      ...createClientSessionState(STORED_ID, [
+        { id: 'row-40-user', rowId: 40, role: 'user', parts: [textPart('recover tile model')] },
+        { id: 'row-41-assistant', rowId: 41, role: 'assistant', parts: [textPart('old reply')] }
+      ]),
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+
+    const handle = await mountTile()
+
+    await act(async () => {
+      await handle.restoreToMessage('row-40-user')
+    })
+
+    expect(calls.map(c => c.method)).toEqual(['prompt.submit', 'session.resume', 'config.set', 'prompt.submit'])
+    expect(calls[1]?.params).toEqual({
+      session_id: STORED_ID,
+      source: 'desktop',
+      omit_messages: true,
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    expect(calls[2]?.params).toEqual({
+      session_id: RECOVERED_ID,
+      key: 'model',
+      value: 'grok-4.7 --provider yeta --session'
+    })
+    expect($sessionStates.get()[RECOVERED_ID]).toMatchObject({
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
   })
 })

@@ -6,7 +6,7 @@ import { revealTreePane } from '@/components/pane-shell/tree/store'
 import { deleteSession, getSessionMessages, setSessionArchived } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type ChatMessage, preserveLocalAssistantErrors, toChatMessages } from '@/lib/chat-messages'
-import { isMissingRpcMethod } from '@/lib/gateway-rpc'
+import { isBusySessionModelSwitch, isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { setSessionYolo } from '@/lib/yolo-session'
 import { migrateSessionDraft } from '@/store/composer'
@@ -14,6 +14,13 @@ import { migrateQueuedPrompts } from '@/store/composer-queue'
 import { getGatewayForProfile } from '@/store/gateway'
 import { $pinnedSessionIds } from '@/store/layout'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
+import {
+  clearPendingSessionModel,
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import { $activeGatewayProfile, $newChatProfile, ensureGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
   beginSessionMutation,
@@ -45,6 +52,8 @@ import {
   setCurrentBranch,
   setCurrentCwd,
   setCurrentCwdTransient,
+  setCurrentModel,
+  setCurrentProvider,
   setCurrentServiceTier,
   setCurrentUsage,
   setFreshDraftReady,
@@ -875,7 +884,59 @@ export function useSessionActions({
               sessionStateByRuntimeIdRef.current.delete(cachedRuntimeId)
               dropSessionState(cachedRuntimeId)
             } else {
-              const runtimeInfo = applyRuntimeInfo(activated.info)
+              const activatedStoredId = activated.session_key || activated.resumed || storedSessionId
+              const pendingWarmOverride =
+                getPendingSessionModel(storedSessionId) ?? getPendingSessionModel(activatedStoredId)
+
+              let activatedInfo = activated.info
+
+              if (pendingWarmOverride) {
+                try {
+                  const sync = await syncResumedSessionModel({
+                    desired: pendingWarmOverride,
+                    requestGateway,
+                    resumedInfo: activated.info,
+                    runtimeSessionId: cachedRuntimeId,
+                    storedSessionIds: [storedSessionId, activatedStoredId]
+                  })
+
+                  if (!isCurrentResume()) {
+                    return
+                  }
+
+                  if (sync.confirmRequired) {
+                    notify({
+                      kind: 'warning',
+                      title: copy.modelSwitchFailed,
+                      message: sync.confirmMessage || copy.modelSwitchFailed
+                    })
+                  } else if (sync.applied) {
+                    activatedInfo = {
+                      ...(activated.info ?? {}),
+                      model: pendingWarmOverride.model,
+                      ...(pendingWarmOverride.provider ? { provider: pendingWarmOverride.provider } : {})
+                    }
+                  }
+                } catch (syncErr) {
+                  if (!isCurrentResume()) {
+                    return
+                  }
+
+                  clearPendingSessionModelIfMatches(pendingWarmOverride, storedSessionId, activatedStoredId)
+
+                  if (isBusySessionModelSwitch(syncErr)) {
+                    activatedInfo = {
+                      ...(activated.info ?? {}),
+                      model: pendingWarmOverride.model,
+                      ...(pendingWarmOverride.provider ? { provider: pendingWarmOverride.provider } : {})
+                    }
+                  } else {
+                    notifyError(syncErr, copy.modelSwitchFailed)
+                  }
+                }
+              }
+
+              const runtimeInfo = applyRuntimeInfo(activatedInfo)
               const activatedOmitted = Boolean(activated.messages_omitted) || activated.messages.length === 0
               const running = Boolean(activated.running ?? cachedViewState.busy)
 
@@ -1045,7 +1106,14 @@ export function useSessionActions({
       const stored =
         $sessions.get().find(session => sessionMatchesStoredId(session, storedSessionId)) ?? storedForProfile
 
+      const pendingModelOverride = getPendingSessionModel(storedSessionId)
+
       applyStoredSessionPreviewRuntimeInfo(stored)
+
+      if (pendingModelOverride) {
+        setCurrentModel(pendingModelOverride.model)
+        setCurrentProvider(pendingModelOverride.provider)
+      }
 
       if (stored) {
         applyStoredUsage(stored)
@@ -1086,7 +1154,8 @@ export function useSessionActions({
           // (MCP discovery / prompt build), and the agent pre-warms in the
           // background while the prefetch above paints the transcript.
           ...(watchWindow ? { lazy: true } : { omit_messages: true }),
-          ...(sessionProfile ? { profile: sessionProfile } : {})
+          ...(sessionProfile ? { profile: sessionProfile } : {}),
+          ...resumeModelOverrideParams(pendingModelOverride)
         })
 
         // The rejection is consumed by the `await` below; this guard only
@@ -1252,9 +1321,62 @@ export function useSessionActions({
         const hydratedMessagesForView = pendingPrompts.messages
         const hasPendingPrompt = pendingPrompts.hasPendingPrompt || hasPendingPromptForSession(resumed.session_id)
 
+        const latestPendingOverride =
+          getPendingSessionModel(storedSessionId) ??
+          getPendingSessionModel(effectiveStoredSessionId) ??
+          pendingModelOverride
+
+        let effectiveResumedInfo = resumed.info
+
+        if (latestPendingOverride) {
+          try {
+            const sync = await syncResumedSessionModel({
+              desired: latestPendingOverride,
+              requestGateway,
+              resumedInfo: resumed.info,
+              runtimeSessionId: resumed.session_id,
+              storedSessionIds: [storedSessionId, effectiveStoredSessionId]
+            })
+
+            if (!isCurrentResume()) {
+              return
+            }
+
+            if (sync.confirmRequired) {
+              notify({
+                kind: 'warning',
+                title: copy.modelSwitchFailed,
+                message: sync.confirmMessage || copy.modelSwitchFailed
+              })
+            } else if (sync.applied) {
+              effectiveResumedInfo = {
+                ...(resumed.info ?? {}),
+                model: latestPendingOverride.model,
+                ...(latestPendingOverride.provider ? { provider: latestPendingOverride.provider } : {})
+              }
+            }
+          } catch (syncErr) {
+            if (!isCurrentResume()) {
+              return
+            }
+
+            clearPendingSessionModelIfMatches(latestPendingOverride, storedSessionId, effectiveStoredSessionId)
+
+            if (isBusySessionModelSwitch(syncErr)) {
+              effectiveResumedInfo = {
+                ...(resumed.info ?? {}),
+                model: latestPendingOverride.model,
+                ...(latestPendingOverride.provider ? { provider: latestPendingOverride.provider } : {})
+              }
+            } else {
+              notifyError(syncErr, copy.modelSwitchFailed)
+            }
+          }
+        }
+
         setActiveSessionId(resumed.session_id)
         activeSessionIdRef.current = resumed.session_id
-        const runtimeInfo = applyRuntimeInfo(resumed.info)
+        const runtimeInfo = applyRuntimeInfo(effectiveResumedInfo)
 
         patchSessionWorkspace(effectiveStoredSessionId, runtimeInfo?.cwd)
 
@@ -1680,6 +1802,7 @@ export function useSessionActions({
           runtimeIds: [closingRuntimeId, tiledRuntimeId],
           storedIds: [...removedIds, removedPinId]
         })
+        clearPendingSessionModel(...removedIds, removedPinId)
       } catch (err) {
         if (removed) {
           setSessions(prev => [removed, ...prev])
@@ -1788,6 +1911,7 @@ export function useSessionActions({
           runtimeIds: [closingRuntimeId, tiledRuntimeId],
           storedIds: [...archivedIds, archivedPinId]
         })
+        clearPendingSessionModel(...archivedIds, archivedPinId)
 
         notify({ durationMs: 2_000, kind: 'success', message: copy.archived })
       } catch (err) {

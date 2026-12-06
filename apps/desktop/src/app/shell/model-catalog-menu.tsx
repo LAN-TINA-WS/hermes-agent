@@ -186,21 +186,31 @@ export function ModelCatalogMenu({
   const selectFamily = async (family: ModelFamily, provider: ModelOptionProvider) => {
     const caps = provider.capabilities?.[family.id]
     const preset = controller.presetFor(provider.slug, family.id)
+    const isCurrentFamily =
+      provider.slug === current.provider && (current.model === family.id || current.model === family.fastId)
 
     // Variant-fast models (no speed param) express "fast" as a separate `-fast`
     // id, so honor the remembered preset by selecting that sibling. Param-fast
-    // is applied through setOptions below instead.
+    // is applied through setOptions below instead. When re-selecting an already
+    // active family (e.g. forcing a gateway re-sync), preserve the live
+    // variant/effort/fast when no saved preset overrides them.
     const variantFast = !(caps?.fast ?? false) && !!family.fastId
-    const targetId = variantFast && preset.fast === true ? family.fastId! : family.id
+    const useFastVariant =
+      variantFast &&
+      (preset.fast === true || (preset.fast === undefined && isCurrentFamily && current.model === family.fastId))
+    const targetId = useFastVariant ? family.fastId! : family.id
 
     if ((await controller.select(targetId, provider.slug)) === false) {
       return
     }
 
+    const effectiveEffort = preset.effort ?? (isCurrentFamily && current.effort ? current.effort : undefined)
+    const effectiveFast = preset.fast ?? (isCurrentFamily ? current.fast : undefined)
+
     controller.applyPreset(
       {
-        effort: (caps?.reasoning ?? true) ? (preset.effort ?? defaultEffort) : undefined,
-        fast: (caps?.fast ?? false) ? (preset.fast ?? false) : undefined
+        effort: (caps?.reasoning ?? true) ? (effectiveEffort ?? defaultEffort) : undefined,
+        fast: (caps?.fast ?? false) ? (effectiveFast ?? false) : undefined
       },
       { model: family.id, provider: provider.slug }
     )
@@ -281,7 +291,10 @@ export function ModelCatalogMenu({
       return
     }
 
-    if (row.key !== currentKey && !(row.provider.slug === current.provider && row.family.fastId === current.model)) {
+    const isCurrentRow =
+      row.key === currentKey || (row.provider.slug === current.provider && row.family.fastId === current.model)
+
+    if (!isCurrentRow || Boolean(q) || kbOverride !== null) {
       void selectFamily(row.family, row.provider)
     }
 
@@ -421,11 +434,11 @@ export function ModelCatalogMenu({
                     // Clicking the row commits the model and closes; the edit
                     // submenu (reasoning/fast) is reached by HOVER, so you can
                     // tweak those without the click dismissing everything.
+                    // Always invoke `selectFamily` — even when `isCurrent` — so
+                    // clicking the active row forces a re-sync to the gateway
+                    // if the pill and backend ever desynced.
                     const activate = () => {
-                      if (!isCurrent) {
-                        void selectFamily(family, group.provider)
-                      }
-
+                      void selectFamily(family, group.provider)
                       closeMenu()
                     }
 

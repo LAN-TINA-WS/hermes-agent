@@ -1,3 +1,10 @@
+import {
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
+import type { SessionRuntimeInfo } from '@/types/hermes'
+
 import { resolveSessionProfile } from '../use-session-actions/utils'
 
 import type { GatewayRequest } from './utils'
@@ -90,14 +97,32 @@ export async function resolveTargetSessionId(deps: ResolveTargetSessionDeps): Pr
   if (storedTarget) {
     try {
       const profile = await resolveSessionProfile(storedTarget)
+      const pendingOverride = getPendingSessionModel(storedTarget)
 
-      const resumed = await requestGateway<{ session_id?: string }>('session.resume', {
+      const resumed = await requestGateway<{ info?: SessionRuntimeInfo; session_id?: string }>('session.resume', {
         session_id: storedTarget,
         source: 'desktop',
-        ...(profile ? { profile } : {})
+        ...(profile ? { profile } : {}),
+        ...resumeModelOverrideParams(pendingOverride)
       })
 
-      return resumed?.session_id || null
+      const recoveredId = resumed?.session_id || null
+
+      if (recoveredId) {
+        const latestPending = getPendingSessionModel(storedTarget) ?? pendingOverride
+
+        if (latestPending) {
+          await syncResumedSessionModel({
+            desired: latestPending,
+            requestGateway,
+            resumedInfo: resumed.info,
+            runtimeSessionId: recoveredId,
+            storedSessionIds: [storedTarget]
+          }).catch(() => undefined)
+        }
+      }
+
+      return recoveredId
     } catch {
       // A targeted durable conversation whose runtime cannot be rebound must
       // NOT fall through to createSession() — that is precisely the fork this

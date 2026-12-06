@@ -3,8 +3,8 @@ import { atom } from 'nanostores'
 import { persistString, storedString } from '@/lib/storage'
 
 import { notifyError } from './notifications'
-import { setCurrentFastMode, setCurrentReasoningEffort } from './session'
-import { sessionTileDelegate } from './session-states'
+import { $currentFastMode, $currentReasoningEffort, setCurrentFastMode, setCurrentReasoningEffort } from './session'
+import { $sessionStates, sessionTileDelegate } from './session-states'
 
 const STORAGE_KEY = 'hermes.desktop.model-presets'
 
@@ -64,7 +64,14 @@ export async function applyModelPreset(
   { effort, fast }: ModelPreset,
   ctx: { failMessage: string; primary?: boolean; request: RequestGateway; sessionId: null | string }
 ): Promise<void> {
-  if (ctx.primary ?? true) {
+  const isPrimary = ctx.primary ?? true
+  const prevPrimaryEffort = isPrimary ? $currentReasoningEffort.get() : undefined
+  const prevPrimaryFast = isPrimary ? $currentFastMode.get() : undefined
+  const prevRuntimeState = ctx.sessionId ? $sessionStates.get()[ctx.sessionId] : undefined
+  const prevRuntimeEffort = prevRuntimeState?.reasoningEffort ?? prevPrimaryEffort ?? ''
+  const prevRuntimeFast = prevRuntimeState?.fast ?? prevPrimaryFast ?? false
+
+  if (isPrimary) {
     if (effort !== undefined) {
       setCurrentReasoningEffort(effort)
     }
@@ -72,7 +79,13 @@ export async function applyModelPreset(
     if (fast !== undefined) {
       setCurrentFastMode(fast)
     }
-  } else if (ctx.sessionId) {
+  }
+
+  // Patch `$sessionStates[sessionId]` for primary sessions too (not only tiles):
+  // `PRIMARY_SESSION_VIEW.$reasoningEffort` / `.$fast` read the runtime slice
+  // when one exists, and when `agent is None` the gateway does not emit
+  // `session.info` to reflect the change back.
+  if (ctx.sessionId && (effort !== undefined || fast !== undefined)) {
     sessionTileDelegate()?.updateSession(ctx.sessionId, state => ({
       ...state,
       ...(effort !== undefined ? { reasoningEffort: effort } : {}),
@@ -84,15 +97,39 @@ export async function applyModelPreset(
     return
   }
 
+  let effortApplied = false
+
   try {
     if (effort !== undefined) {
       await ctx.request('config.set', { key: 'reasoning', session_id: ctx.sessionId, value: effort })
+      effortApplied = true
     }
 
     if (fast !== undefined) {
       await ctx.request('config.set', { key: 'fast', session_id: ctx.sessionId, value: fast ? 'fast' : 'normal' })
     }
   } catch (err) {
+    const rollbackEffort = effort !== undefined && !effortApplied
+    const rollbackFast = fast !== undefined
+
+    if (isPrimary) {
+      if (rollbackEffort && prevPrimaryEffort !== undefined) {
+        setCurrentReasoningEffort(prevPrimaryEffort)
+      }
+
+      if (rollbackFast && prevPrimaryFast !== undefined) {
+        setCurrentFastMode(prevPrimaryFast)
+      }
+    }
+
+    if (rollbackEffort || rollbackFast) {
+      sessionTileDelegate()?.updateSession(ctx.sessionId, state => ({
+        ...state,
+        ...(rollbackEffort ? { reasoningEffort: prevRuntimeEffort } : {}),
+        ...(rollbackFast ? { fast: prevRuntimeFast } : {})
+      }))
+    }
+
     notifyError(err, ctx.failMessage)
   }
 }
