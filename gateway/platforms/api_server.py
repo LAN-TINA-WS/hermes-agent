@@ -1342,6 +1342,73 @@ class _ProviderAuthResolutionError(RuntimeError):
     """
 
 
+class _RunEventStream:
+    """Fan-out SSE event stream for a single ``/v1/runs/{run_id}`` execution.
+
+    Decouples run lifecycle from individual client HTTP connections so:
+    - Transient client disconnects only unsubscribe that client without
+      destroying the run stream (reconnecting clients can resume).
+    - Concurrent SSE subscribers each receive their own queue keyed by
+      subscriber ID instead of stealing alternating events from a shared queue.
+    - Bounded history preserves events emitted before the first subscriber
+      connects or during brief disconnects until run completion + TTL sweep.
+    """
+
+    _MAX_HISTORY = 1000
+
+    def __init__(self) -> None:
+        self._subscribers: Dict[str, "asyncio.Queue[Optional[Dict[str, Any]]]"] = {}
+        self._history: list[Dict[str, Any]] = []
+        self._closed: bool = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def subscriber_count(self) -> int:
+        return len(self._subscribers)
+
+    def has_subscribers(self) -> bool:
+        return bool(self._subscribers)
+
+    def subscribe(
+        self, subscriber_id: Optional[str] = None
+    ) -> tuple[str, "asyncio.Queue[Optional[Dict[str, Any]]]"]:
+        sub_id = subscriber_id or uuid.uuid4().hex
+        sub_q: "asyncio.Queue[Optional[Dict[str, Any]]]" = asyncio.Queue()
+        for ev in self._history:
+            sub_q.put_nowait(ev)
+        if self._closed:
+            sub_q.put_nowait(None)
+        else:
+            self._subscribers[sub_id] = sub_q
+        return sub_id, sub_q
+
+    def unsubscribe(self, subscriber_id: str) -> None:
+        self._subscribers.pop(subscriber_id, None)
+
+    def publish(self, event: Optional[Dict[str, Any]]) -> None:
+        if self._closed:
+            return
+        if event is None:
+            self._closed = True
+            for sub_q in list(self._subscribers.values()):
+                sub_q.put_nowait(None)
+            return
+        self._history.append(event)
+        if len(self._history) > self._MAX_HISTORY:
+            del self._history[: len(self._history) - self._MAX_HISTORY]
+        for sub_q in list(self._subscribers.values()):
+            sub_q.put_nowait(event)
+
+    def close(self) -> None:
+        self.publish(None)
+
+    def put_nowait(self, event: Optional[Dict[str, Any]]) -> None:
+        self.publish(event)
+
+
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -1412,11 +1479,11 @@ class APIServerAdapter(BasePlatformAdapter):
         self._runner: Optional["web.AppRunner"] = None
         self._site: Optional["web.TCPSite"] = None
         self._response_store = ResponseStore()
-        # Active run streams: run_id -> asyncio.Queue of SSE event dicts
-        self._run_streams: Dict[str, "asyncio.Queue[Optional[Dict]]"] = {}
+        # Active run streams: run_id -> _RunEventStream (fan-out to per-subscriber queues)
+        self._run_streams: Dict[str, Any] = {}
         # Creation timestamps for orphaned-run TTL sweep
         self._run_streams_created: Dict[str, float] = {}
-        # Runs with a connected SSE consumer; their queue is actively draining.
+        # Runs with >= 1 connected SSE subscriber; kept in sync with _RunEventStream.
         self._run_stream_subscribers: set[str] = set()
         # Active run agent/task references for stop support
         self._active_run_agents: Dict[str, Any] = {}
@@ -6201,19 +6268,28 @@ class APIServerAdapter(BasePlatformAdapter):
         self._run_statuses[run_id] = current
         return current
 
+    def _publish_run_event(self, run_id: str, event: Optional[Dict[str, Any]]) -> None:
+        """Publish an event (or terminal None) to a run's SSE fan-out stream."""
+        stream = self._run_streams.get(run_id)
+        if stream is None:
+            return
+        if isinstance(stream, _RunEventStream):
+            stream.publish(event)
+        else:
+            stream.put_nowait(event)
+
     def _make_run_event_callback(self, run_id: str, loop: "asyncio.AbstractEventLoop"):
-        """Return a tool_progress_callback that pushes structured events to the run's SSE queue."""
+        """Return a tool_progress_callback that pushes structured events to the run's SSE stream."""
         def _push(event: Dict[str, Any]) -> None:
             self._set_run_status(
                 run_id,
                 self._run_statuses.get(run_id, {}).get("status", "running"),
                 last_event=event.get("event"),
             )
-            q = self._run_streams.get(run_id)
-            if q is None:
+            if run_id not in self._run_streams:
                 return
             try:
-                loop.call_soon_threadsafe(q.put_nowait, event)
+                loop.call_soon_threadsafe(self._publish_run_event, run_id, event)
             except Exception:
                 pass
 
@@ -6391,18 +6467,18 @@ class APIServerAdapter(BasePlatformAdapter):
         approval_session_key = run_id
         ephemeral_system_prompt = instructions
         loop = asyncio.get_running_loop()
-        q: "asyncio.Queue[Optional[Dict]]" = asyncio.Queue()
+        stream = _RunEventStream()
         created_at = time.time()
-        self._run_streams[run_id] = q
+        self._run_streams[run_id] = stream
         self._run_streams_created[run_id] = created_at
         self._run_approval_sessions[run_id] = approval_session_key
 
         event_cb = self._make_run_event_callback(run_id, loop)
 
         def _put_event_if_active(event: Optional[Dict]) -> None:
-            """Enqueue only while this run still owns live transport state."""
-            if self._run_streams.get(run_id) is q:
-                q.put_nowait(event)
+            """Publish only while this run still owns live transport state."""
+            if self._run_streams.get(run_id) is stream:
+                stream.publish(event)
 
         # Also wire stream_delta_callback so message.delta events flow through.
         def _text_cb(delta: Optional[str]) -> None:
@@ -6486,7 +6562,7 @@ class APIServerAdapter(BasePlatformAdapter):
                         last_event="approval.request",
                     )
                     try:
-                        loop.call_soon_threadsafe(q.put_nowait, event)
+                        loop.call_soon_threadsafe(_put_event_if_active, event)
                     except Exception:
                         pass
 
@@ -6733,7 +6809,12 @@ class APIServerAdapter(BasePlatformAdapter):
         else:
             return web.json_response(_openai_error(f"Run not found: {run_id}", code="run_not_found"), status=404)
 
-        q = self._run_streams[run_id]
+        stream = self._run_streams[run_id]
+        sub_id: Optional[str] = None
+        if isinstance(stream, _RunEventStream):
+            sub_id, q = stream.subscribe()
+        else:
+            q = stream
         self._run_stream_subscribers.add(run_id)
 
         response = web.StreamResponse(
@@ -6744,9 +6825,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 "X-Accel-Buffering": "no",
             },
         )
-        await response.prepare(request)
 
         try:
+            await response.prepare(request)
             while True:
                 try:
                     event = await asyncio.wait_for(q.get(), timeout=30.0)
@@ -6762,9 +6843,12 @@ class APIServerAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[api_server] SSE stream error for run %s: %s", run_id, exc)
         finally:
-            self._run_stream_subscribers.discard(run_id)
-            self._run_streams.pop(run_id, None)
-            self._run_streams_created.pop(run_id, None)
+            if isinstance(stream, _RunEventStream) and sub_id is not None:
+                stream.unsubscribe(sub_id)
+                if not stream.has_subscribers():
+                    self._run_stream_subscribers.discard(run_id)
+            else:
+                self._run_stream_subscribers.discard(run_id)
 
         return response
 
@@ -6837,18 +6921,16 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         self._set_run_status(run_id, "running", last_event="approval.responded")
-        q = self._run_streams.get(run_id)
-        if q is not None:
-            try:
-                q.put_nowait({
-                    "event": "approval.responded",
-                    "run_id": run_id,
-                    "timestamp": time.time(),
-                    "choice": choice,
-                    "resolved": resolved,
-                })
-            except Exception:
-                pass
+        try:
+            self._publish_run_event(run_id, {
+                "event": "approval.responded",
+                "run_id": run_id,
+                "timestamp": time.time(),
+                "choice": choice,
+                "resolved": resolved,
+            })
+        except Exception:
+            pass
 
         return web.json_response({
             "object": "hermes.run.approval_response",
@@ -6920,7 +7002,9 @@ class APIServerAdapter(BasePlatformAdapter):
                     pass
             # The transport TTL always bounds buffering. Live control state is
             # independent and survives until the executor-backed task returns.
-            self._run_streams.pop(run_id, None)
+            stream = self._run_streams.pop(run_id, None)
+            if isinstance(stream, _RunEventStream):
+                stream.close()
             self._run_streams_created.pop(run_id, None)
             if task_done:
                 self._active_run_agents.pop(run_id, None)

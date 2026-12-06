@@ -369,6 +369,31 @@ describe('renderTable CJK width alignment', () => {
     // align with the rest now.
     expect(qwenCol2).toBe(headerCol2)
   })
+
+  it('hard-breaks overflowing second-word CJK cells instead of collapsing the table to vertical cards (B-08)', async () => {
+    const { stringWidth } = await import('@hermes/ink')
+
+    const md = [
+      '| 模块 | 说明 |',
+      '|------|------|',
+      '| Core | API 接口说明文档非常长的一段中文内容 |',
+      '| Auth | OK |'
+    ].join('\n')
+
+    const cols = 30
+    const lines = renderPlain(
+      React.createElement(
+        Box,
+        { width: cols },
+        React.createElement(Md, { cols, compact: true, t: DEFAULT_THEME, text: md })
+      )
+    ).filter(line => line.trim().length > 0)
+
+    // Table must stay tabular (contains horizontal header separator `─`) rather than
+    // collapsing to vertical cards due to overflowing `wrapCell`'s else-branch word.
+    expect(lines.some(line => line.includes('──'))).toBe(true)
+    expect(lines.every(line => stringWidth(line) <= cols)).toBe(true)
+  })
 })
 
 describe('body prose stays in the theme palette', () => {

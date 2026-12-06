@@ -19,7 +19,7 @@ import binascii
 import concurrent.futures
 import copy
 import functools
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -817,33 +817,54 @@ DASHBOARD_HEALTH = DashboardHealth()
 
 
 # ---------------------------------------------------------------------------
-# Middleware stack (Starlette wraps LIFO: innermost first -> outermost last).
-# Incoming request execution order:
-#   1. _dashboard_health_middleware (outermost: counts 5xx / unhandled errors)
-#   2. host_header_middleware       (rejects DNS-rebinding Host headers -> 400)
-#   3. CORSMiddleware               (handles localhost OPTIONS preflight -> 200)
-#   4. _token_auth_seam             (non-interactive service bearer token)
-#   5. auth_middleware              (loopback session token check -> 401)
-#   6. _dashboard_auth_gate         (non-loopback OAuth/cookie gate)
-#   7. _plugin_api_runtime_gate     (innermost: 404 disabled plugins post-auth)
+# Pure ASGI Middleware stack (Starlette wraps LIFO: innermost first -> outermost last).
+# Incoming HTTP request execution order:
+#   1. _DashboardHealthMiddleware     (outermost: counts 5xx / unhandled errors)
+#   2. _HostHeaderMiddleware          (rejects DNS-rebinding Host headers -> 400)
+#   3. CORSMiddleware                 (handles localhost OPTIONS preflight -> 200)
+#   4. _TokenAuthSeamMiddleware       (non-interactive service bearer token)
+#   5. _AuthMiddleware                (loopback session token check -> 401)
+#   6. _DashboardAuthGateMiddleware   (non-loopback OAuth/cookie gate)
+#   7. _PluginApiRuntimeGateMiddleware (innermost: 404 disabled plugins post-auth)
+#
+# All 6 custom layers are pure ASGI middlewares (no BaseHTTPMiddleware),
+# eliminating per-request anyio task groups / memory streams and preventing
+# client-disconnect EndOfStream -> RuntimeError("No response returned.") crashes.
 # ---------------------------------------------------------------------------
 
 
-@app.middleware("http")
-async def _plugin_api_runtime_gate(request: Request, call_next):
-    """Block requests to disabled plugin API routes at request time.
+def _is_plugin_api_enabled(plugin_name: str) -> bool:
+    """Return True if *plugin_name*'s API routes are currently enabled."""
+    if not plugin_name:
+        return True
+    try:
+        from hermes_cli.plugins_cmd import (
+            _get_enabled_set,
+            _get_disabled_set,
+        )
+        enabled_set = _get_enabled_set()
+        disabled_set = _get_disabled_set()
+    except Exception:
+        enabled_set = set()
+        disabled_set = set()
+    # Determine plugin source. Check the cached plugin list;
+    # if not found, assume user plugin (safe default — blocks).
+    plugins = _get_dashboard_plugins()
+    plugin = next(
+        (p for p in plugins if p.get("name") == plugin_name),
+        None,
+    )
+    source = plugin.get("source") if plugin else "user"
+    if source == "user":
+        return plugin_name not in disabled_set and plugin_name in enabled_set
+    if source == "bundled":
+        return plugin_name not in disabled_set
+    return True
 
-    :func:`_mount_plugin_api_routes` gates at import time, but if a plugin
-    is disabled *after* the dashboard is already running, its FastAPI router
-    remains mounted until restart.  This middleware enforces the enabled/
-    disabled policy on every request to ``/api/plugins/{name}/...`` so that
-    runtime config changes take effect immediately.
 
-    Registered FIRST (innermost) so it executes AFTER the auth middlewares: a
-    request that hasn't cleared auth must get auth's 401 first, never this
-    gate's 404 — otherwise an unauthenticated caller could fingerprint which
-    plugins are installed/enabled by reading the status code.
-    """
+def _check_plugin_api_runtime_gate(request: Request) -> Optional[JSONResponse]:
+    """Return a 404 JSONResponse when an authenticated request targets a
+    disabled plugin's API route, else None."""
     path = request.url.path
     if path.startswith("/api/plugins/"):
         # Only gate authenticated requests. Unauthenticated ones fall
@@ -859,64 +880,67 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
             # Extract plugin name from /api/plugins/<name>/...
             parts = path.split("/")
             # parts: ['', 'api', 'plugins', '<name>', ...]
-            if len(parts) >= 4:
-                plugin_name = parts[3]
-                if plugin_name:
-                    try:
-                        from hermes_cli.plugins_cmd import (
-                            _get_enabled_set,
-                            _get_disabled_set,
-                        )
-                        enabled_set = _get_enabled_set()
-                        disabled_set = _get_disabled_set()
-                    except Exception:
-                        enabled_set = set()
-                        disabled_set = set()
-                    # Determine plugin source.  Check the cached plugin list;
-                    # if not found, assume user plugin (safe default — blocks).
-                    plugins = _get_dashboard_plugins()
-                    plugin = next(
-                        (p for p in plugins if p.get("name") == plugin_name),
-                        None,
+            if len(parts) >= 4 and parts[3]:
+                if not _is_plugin_api_enabled(parts[3]):
+                    return JSONResponse(
+                        status_code=404,
+                        content={"detail": "Plugin not found"},
                     )
-                    source = plugin.get("source") if plugin else "user"
-                    if source == "user":
-                        if plugin_name in disabled_set or plugin_name not in enabled_set:
-                            return JSONResponse(
-                                status_code=404,
-                                content={"detail": "Plugin not found"},
-                            )
-                    elif source == "bundled":
-                        if plugin_name in disabled_set:
-                            return JSONResponse(
-                                status_code=404,
-                                content={"detail": "Plugin not found"},
-                            )
+    return None
+
+
+async def _plugin_api_runtime_gate(request: Request, call_next):
+    """Legacy callable shim retained for direct unit-test invocation."""
+    blocked = _check_plugin_api_runtime_gate(request)
+    if blocked is not None:
+        return blocked
     return await call_next(request)
 
 
-# Dashboard OAuth auth gate — engaged only when start_server flags the
-# bind as non-loopback-without-insecure.  No-op pass-through in loopback
-# mode so auth_middleware handles those binds via ``_SESSION_TOKEN``.
-@app.middleware("http")
-async def _dashboard_auth_gate(request: Request, call_next):
-    from hermes_cli.dashboard_auth.middleware import gated_auth_middleware
-    return await gated_auth_middleware(request, call_next)
+class _PluginApiRuntimeGateMiddleware:
+    """Innermost pure ASGI gate blocking disabled plugin API routes post-auth."""
+
+    def __init__(self, app_inner):
+        self.app = app_inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        blocked = _check_plugin_api_runtime_gate(Request(scope))
+        if blocked is not None:
+            await blocked(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
-@app.middleware("http")
-async def auth_middleware(request: Request, call_next):
+class _DashboardAuthGateMiddleware:
+    """Pure ASGI OAuth/cookie gate (engaged when ``app.state.auth_required``)."""
+
+    def __init__(self, app_inner):
+        self.app = app_inner
+        self._inner = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if self._inner is None:
+            from hermes_cli.dashboard_auth.middleware import GatedAuthMiddleware
+            self._inner = GatedAuthMiddleware(self.app)
+        await self._inner(scope, receive, send)
+
+
+def _check_loopback_auth(request: Request) -> Optional[JSONResponse]:
     """Require the session token on all /api/ routes except the public list."""
-    # A request already authenticated by the token-auth seam (a service caller
-    # presenting a bearer token on a registered token route) carries
+    # A request already authenticated by the token-auth seam carries
     # ``token_authenticated`` — never bounce it through the cookie/session gate.
     if getattr(request.state, "token_authenticated", False):
-        return await call_next(request)
-    # When the OAuth gate is active, cookie-based auth (gated_auth_middleware)
-    # is authoritative.  The legacy _SESSION_TOKEN path is loopback-only
-    # and is skipped here so the gate's session attachment isn't overridden.
+        return None
+    # When the OAuth gate is active, cookie-based auth (GatedAuthMiddleware)
+    # is authoritative.
     if getattr(request.app.state, "auth_required", False):
-        return await call_next(request)
+        return None
     path = request.url.path
     is_mcp_oauth_callback = path.startswith("/api/mcp/oauth/callback/")
     if path.startswith("/api/") and path not in _PUBLIC_API_PATHS and not is_mcp_oauth_callback:
@@ -925,80 +949,159 @@ async def auth_middleware(request: Request, call_next):
                 status_code=401,
                 content={"detail": "Unauthorized"},
             )
+    return None
+
+
+async def auth_middleware(request: Request, call_next):
+    """Legacy callable shim retained for compatibility."""
+    blocked = _check_loopback_auth(request)
+    if blocked is not None:
+        return blocked
     return await call_next(request)
 
 
-@app.middleware("http")
-async def _token_auth_seam(request: Request, call_next):
-    """Non-interactive bearer-token auth for opted-in routes.
+class _AuthMiddleware:
+    """Pure ASGI loopback session-token auth middleware."""
 
-    Executes before ``auth_middleware`` and ``_dashboard_auth_gate`` (and after
-    ``CORSMiddleware`` and ``host_header_middleware``). A registered token route
-    is authenticated here, attaching the principal + ``token_authenticated``
-    flag so downstream cookie/session gates skip enforcement.
-    """
-    from hermes_cli.dashboard_auth.token_auth import token_auth_middleware
-    return await token_auth_middleware(request, call_next)
+    def __init__(self, app_inner):
+        self.app = app_inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        blocked = _check_loopback_auth(Request(scope))
+        if blocked is not None:
+            await blocked(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
-# CORS: restrict to localhost origins only.  The web UI is intended to run
-# locally; binding to 0.0.0.0 with allow_origins=["*"] would let any website
-# read/modify config and secrets. Registered outside auth middlewares so
-# unauthenticated OPTIONS preflight requests receive CORS headers.
+class _TokenAuthSeamMiddleware:
+    """Pure ASGI non-interactive bearer-token auth for opted-in routes."""
+
+    def __init__(self, app_inner):
+        self.app = app_inner
+        self._inner = None
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        if self._inner is None:
+            from hermes_cli.dashboard_auth.token_auth import TokenAuthMiddleware
+            self._inner = TokenAuthMiddleware(self.app)
+        await self._inner(scope, receive, send)
+
+
+class _HostHeaderMiddleware:
+    """Pure ASGI Host-header validator defending against DNS rebinding."""
+
+    def __init__(self, app_inner):
+        self.app = app_inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        bound_host = getattr(app.state, "bound_host", None)
+        if bound_host:
+            host_header = ""
+            for key, value in scope.get("headers", ()):
+                if key.lower() == b"host":
+                    host_header = value.decode("latin-1")
+                    break
+            if not _is_accepted_host(host_header, bound_host):
+                resp = JSONResponse(
+                    status_code=400,
+                    content={
+                        "detail": (
+                            "Invalid Host header. Dashboard requests must use "
+                            "the hostname the server was bound to."
+                        ),
+                    },
+                )
+                await resp(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+_CLIENT_DISCONNECT_EXC_NAMES: frozenset[str] = frozenset({
+    "ClientDisconnect",
+    "EndOfStream",
+    "ClosedResourceError",
+    "BrokenResourceError",
+})
+
+
+def _is_client_disconnect_error(exc: BaseException) -> bool:
+    """Return True when *exc* represents an abrupt client disconnect rather
+    than an application error."""
+    seen: set[int] = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return True
+        if type(cur).__name__ in _CLIENT_DISCONNECT_EXC_NAMES:
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
+class _DashboardHealthMiddleware:
+    """Outermost pure ASGI middleware: count unhandled exceptions and 5xx
+    responses into :data:`DASHBOARD_HEALTH`, skipping client disconnects."""
+
+    def __init__(self, app_inner):
+        self.app = app_inner
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "")
+        client_disconnected = False
+        status_code_seen: Optional[int] = None
+
+        async def monitored_receive():
+            nonlocal client_disconnected
+            message = await receive()
+            if message.get("type") == "http.disconnect":
+                client_disconnected = True
+            return message
+
+        async def monitored_send(message):
+            nonlocal status_code_seen
+            if message.get("type") == "http.response.start":
+                status_code_seen = int(message.get("status", 200))
+            await send(message)
+
+        try:
+            await self.app(scope, monitored_receive, monitored_send)
+        except Exception as exc:
+            if not client_disconnected and not _is_client_disconnect_error(exc):
+                DASHBOARD_HEALTH.record_error(type(exc).__name__, path)
+            raise
+        if status_code_seen is not None and status_code_seen >= 500:
+            DASHBOARD_HEALTH.record_error(f"http_{status_code_seen}", path)
+
+
+# Register pure ASGI middlewares innermost-first -> outermost-last (LIFO):
+app.add_middleware(_PluginApiRuntimeGateMiddleware)
+app.add_middleware(_DashboardAuthGateMiddleware)
+app.add_middleware(_AuthMiddleware)
+app.add_middleware(_TokenAuthSeamMiddleware)
+# CORS: restrict to localhost origins only. Registered outside auth middlewares
+# so unauthenticated OPTIONS preflight requests receive CORS headers.
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-
-@app.middleware("http")
-async def host_header_middleware(request: Request, call_next):
-    """Reject requests whose Host header doesn't match the bound interface.
-
-    Defends against DNS rebinding: a victim browser on a localhost
-    dashboard is tricked into fetching from an attacker hostname that
-    TTL-flips to 127.0.0.1. CORS and same-origin checks don't help —
-    the browser now treats the attacker origin as same-origin with the
-    dashboard. Host-header validation at the app layer catches it.
-
-    Registered outside CORS and auth middlewares so forged Host headers are
-    rejected with 400 before auth or CORS processing. See GHSA-ppp5-vxwm-4cf7.
-    """
-    bound_host = getattr(app.state, "bound_host", None)
-    if bound_host:
-        host_header = request.headers.get("host", "")
-        if not _is_accepted_host(host_header, bound_host):
-            return JSONResponse(
-                status_code=400,
-                content={
-                    "detail": (
-                        "Invalid Host header. Dashboard requests must use "
-                        "the hostname the server was bound to."
-                    ),
-                },
-            )
-    return await call_next(request)
-
-
-@app.middleware("http")
-async def _dashboard_health_middleware(request: Request, call_next):
-    """Outermost middleware: count unhandled exceptions and 5xx responses.
-
-    Registered LAST so it is the outermost layer (Starlette middleware is
-    outermost-last) — nothing below can raise past it unseen. Records into
-    :data:`DASHBOARD_HEALTH` and re-raises; never swallows or alters the
-    response.
-    """
-    try:
-        response = await call_next(request)
-    except Exception as exc:
-        DASHBOARD_HEALTH.record_error(type(exc).__name__, request.url.path)
-        raise
-    if response.status_code >= 500:
-        DASHBOARD_HEALTH.record_error(f"http_{response.status_code}", request.url.path)
-    return response
+app.add_middleware(_HostHeaderMiddleware)
+app.add_middleware(_DashboardHealthMiddleware)
 
 
 # ---------------------------------------------------------------------------
@@ -2569,6 +2672,8 @@ def _managed_file_entry(policy: ManagedFilesPolicy, target: Path) -> Dict[str, A
         raise HTTPException(status_code=400, detail="Invalid path")
     if policy.locked_root is not None and not _path_is_under(policy.locked_root, resolved):
         raise HTTPException(status_code=403, detail="Path outside managed files root")
+    if _is_sensitive_path(resolved):
+        raise HTTPException(status_code=403, detail="Access to sensitive files is not allowed")
 
     try:
         st = resolved.stat()
@@ -2703,15 +2808,23 @@ async def list_managed_files(request: Request, path: Optional[str] = None):
             raise HTTPException(status_code=400, detail="Path is not a directory")
 
         try:
-            entries = [
-                _managed_file_entry(policy, child)
-                for child in target.iterdir()
-                if not _is_sensitive_path(child)
-            ]
+            children = list(target.iterdir())
         except PermissionError:
             raise HTTPException(status_code=403, detail="Directory is not readable")
         except OSError as exc:
             raise HTTPException(status_code=500, detail=f"Could not read directory: {exc}")
+
+        entries = []
+        for child in children:
+            if _is_sensitive_path(child):
+                continue
+            try:
+                entries.append(_managed_file_entry(policy, child))
+            except (HTTPException, OSError, RuntimeError):
+                # Skip dangling symlinks, symlinks escaping locked_root, or
+                # transiently unreadable entries per-item (mirroring fs_list)
+                # rather than failing the whole directory listing.
+                continue
 
         entries.sort(key=lambda item: (not item["is_directory"], str(item["name"]).lower()))
         locked_root = policy.locked_root
@@ -2850,26 +2963,29 @@ async def upload_managed_file_stream(
     path: str = Form(...),
     overwrite: bool = Form(True),
 ):
-    policy, target, display_path = _resolve_managed_path(path, request, for_write=True)
-    _check_managed_sensitive(target, path)
-    if target.exists() and target.is_dir():
-        raise HTTPException(status_code=409, detail="A directory already exists at that path")
-    if target.exists() and not overwrite:
-        raise HTTPException(status_code=409, detail="File already exists")
+    def _prepare():
+        policy, target, display_path = _resolve_managed_path(path, request, for_write=True)
+        _check_managed_sensitive(target, path)
+        if target.exists() and target.is_dir():
+            raise HTTPException(status_code=409, detail="A directory already exists at that path")
+        if target.exists() and not overwrite:
+            raise HTTPException(status_code=409, detail="File already exists")
 
-    try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-    except PermissionError:
-        raise HTTPException(status_code=403, detail="File is not writable")
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f"Could not create parent directory: {exc}")
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+        except PermissionError:
+            raise HTTPException(status_code=403, detail="File is not writable")
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f"Could not create parent directory: {exc}")
 
-    # Write to a sibling temp file first so a partial/aborted upload never
-    # clobbers an existing file, then atomically rename into place.
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent)
-    )
-    tmp_path = Path(tmp_name)
+        # Write to a sibling temp file first so a partial/aborted upload never
+        # clobbers an existing file, then atomically rename into place.
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.", suffix=".upload", dir=str(target.parent)
+        )
+        return policy, target, display_path, tmp_fd, Path(tmp_name)
+
+    policy, target, display_path, tmp_fd, tmp_path = await asyncio.to_thread(_prepare)
     total = 0
     renamed = False
     try:
@@ -2881,8 +2997,8 @@ async def upload_managed_file_stream(
                 total += len(chunk)
                 if total > _MANAGED_FILE_MAX_BYTES:
                     raise HTTPException(status_code=413, detail="File is too large")
-                out.write(chunk)
-        os.replace(tmp_path, target)
+                await asyncio.to_thread(out.write, chunk)
+        await asyncio.to_thread(os.replace, tmp_path, target)
         renamed = True
     except HTTPException:
         raise
@@ -2897,12 +3013,13 @@ async def upload_managed_file_stream(
         # upload mid-stream (the exact NS-501 scenario). os.replace clears
         # tmp_path on success, so only unlink when the rename didn't happen.
         if not renamed:
-            tmp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp_path.unlink, True)
         await file.close()
 
+    entry = await asyncio.to_thread(_managed_file_entry, policy, target)
     return {
         "ok": True,
-        "entry": _managed_file_entry(policy, target),
+        "entry": entry,
         "path": display_path,
         **_managed_response_meta(policy),
     }
@@ -3065,15 +3182,26 @@ async def fs_write_text(payload: FsWriteText, request: Request):
         if not target.parent.is_dir():
             raise HTTPException(status_code=400, detail="Parent directory does not exist")
 
-        tmp = target.with_name(f".{target.name}.hermes-tmp-{os.getpid()}")
+        tmp_path: Optional[Path] = None
         try:
-            tmp.write_text(text, encoding="utf-8")
-            os.replace(tmp, target)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(target.parent),
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tf:
+                tmp_path = Path(tf.name)
+                tf.write(text)
+            os.replace(tmp_path, target)
         except PermissionError:
-            tmp.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=403, detail="File is not writable")
         except OSError as exc:
-            tmp.unlink(missing_ok=True)
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise HTTPException(status_code=500, detail=f"Could not write file: {exc}")
 
         _invalidate_web_git_repo_caches_safe(target.parent)
@@ -3557,13 +3685,72 @@ async def get_health():
     }
 
 
+def _status_request_is_authenticated(request: Optional[Request]) -> bool:
+    """Return True if *request* is authenticated for privileged /api/status
+    fields (``profiles``, ``?profile=`` scoping).
+
+    ``/api/status`` is in ``PUBLIC_API_PATHS`` so external liveness probes can
+    reach it without a cookie even when ``app.state.auth_required`` is True.
+    Because the auth gate skips public paths, we perform a lightweight,
+    read-only credential check here when ``auth_required`` is True.
+    """
+    if not getattr(app.state, "auth_required", False):
+        return True
+    if request is None:
+        return False
+    if getattr(request.state, "token_authenticated", False):
+        return True
+    if getattr(request.state, "session", None) is not None:
+        return True
+    try:
+        from hermes_cli.dashboard_auth.cookies import (
+            read_session_cookies,
+            read_session_provider,
+        )
+        from hermes_cli.dashboard_auth.middleware import (
+            _extract_bearer,
+            _ordered_session_providers,
+            _verify_bearer,
+        )
+
+        bearer = _extract_bearer(request)
+        if bearer:
+            try:
+                return _verify_bearer(request, access_token=bearer) is not None
+            except Exception:
+                return False
+
+        at, _rt = read_session_cookies(request)
+        if not at:
+            return False
+        provider_hint = read_session_provider(request)
+        for provider in _ordered_session_providers(provider_hint):
+            try:
+                if provider.verify_session(access_token=at) is not None:
+                    return True
+            except Exception:
+                continue
+    except Exception:
+        return False
+    return False
+
+
 @app.get("/api/status")
-async def get_status(profile: Optional[str] = None):
+async def get_status(profile: Optional[str] = None, request: Request = None):
     status_scope = None
     requested_profile = (profile or "").strip()
+    auth_required_now = bool(getattr(app.state, "auth_required", False))
+    status_authed = (
+        True
+        if not auth_required_now
+        else await asyncio.to_thread(_status_request_is_authenticated, request)
+    )
     # Plain /api/status stays the machine-level public liveness probe. The
     # dashboard adds ?profile= when its management switcher targets another
-    # profile, so its gateway badge reflects the selected profile.
+    # profile, so its gateway badge reflects the selected profile. When
+    # auth_required is True, reject unauthenticated ?profile= queries before
+    # resolving any profile directory so /api/status cannot act as a 404-vs-200
+    # profile-name enumeration oracle.
     #
     # Use the config-only (contextvar) scope, NOT _profile_scope: this handler
     # awaits the remote-health probe, and _profile_scope swaps process-global
@@ -3572,6 +3759,11 @@ async def get_status(profile: Optional[str] = None):
     # (config/env/gateway state), which the task-local contextvar covers.
     profile_dir: Optional[Path] = None
     if requested_profile and requested_profile.lower() != "current":
+        if auth_required_now and not status_authed:
+            raise HTTPException(
+                status_code=401,
+                detail="Authentication required for profile-scoped status",
+            )
         profile_dir = _resolve_profile_dir(requested_profile)
         status_scope = _config_profile_scope(requested_profile)
         status_scope.__enter__()
@@ -3583,20 +3775,29 @@ async def get_status(profile: Optional[str] = None):
             The resolver only reaches this rung when the local PID probe came
             up empty, so the timeout is paid at most once per request and only
             in the cross-container case that needs it.
+
+            Shut down with ``wait=False, cancel_futures=True`` so a timed-out
+            HTTP probe does not block on ``ThreadPoolExecutor.__exit__``'s
+            default ``shutdown(wait=True)``.
             """
-            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                future = pool.submit(_probe_gateway_health)
-                try:
-                    return future.result(timeout=_GATEWAY_HEALTH_ROUTE_TIMEOUT)
-                except concurrent.futures.TimeoutError:
-                    _log.warning(
-                        "/api/status gateway health probe exceeded %.2fs; "
-                        "using local status",
-                        _GATEWAY_HEALTH_ROUTE_TIMEOUT,
-                    )
-                    return False, None
-                except Exception:
-                    return False, None
+            pool = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="hermes-gw-health",
+            )
+            future = pool.submit(_probe_gateway_health)
+            try:
+                return future.result(timeout=_GATEWAY_HEALTH_ROUTE_TIMEOUT)
+            except concurrent.futures.TimeoutError:
+                _log.warning(
+                    "/api/status gateway health probe exceeded %.2fs; "
+                    "using local status",
+                    _GATEWAY_HEALTH_ROUTE_TIMEOUT,
+                )
+                return False, None
+            except Exception:
+                return False, None
+            finally:
+                pool.shutdown(wait=False, cancel_futures=True)
 
         def _leg_liveness():
             local_rt = (
@@ -3817,8 +4018,9 @@ async def get_status(profile: Optional[str] = None):
         if fts_rebuild is not None:
             status["fts_rebuild"] = fts_rebuild
 
-        status["profiles"] = topology["profiles"]
         status["gateway_mode"] = topology["gateway_mode"]
+        if not auth_required or status_authed:
+            status["profiles"] = topology["profiles"]
 
         if not auth_required:
             status.update({
@@ -6767,11 +6969,210 @@ async def update_memory_provider_config(
         raise HTTPException(status_code=500, detail="Internal server error")
 
 
+_WEB_CONFIG_SECRET_KEYS: frozenset[str] = frozenset({
+    "api_key",
+    "apikey",
+    "token",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "secret",
+    "client_secret",
+    "signing_secret",
+    "webhook_secret",
+    "bot_token",
+    "password",
+    "password_hash",
+    "passwd",
+    "authorization",
+    "private_key",
+    "bearer",
+    "jwt",
+    "session_key",
+})
+_WEB_CONFIG_SECRET_DICT_KEYS: frozenset[str] = frozenset({
+    "headers",
+    "extra_headers",
+})
+
+
+def _mask_web_config_secret(value: str) -> str:
+    from agent.redact import mask_secret
+    return mask_secret(value)
+
+
+def _redact_web_config_mapping_values(mapping: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in mapping.items():
+        if isinstance(v, str) and v:
+            out[k] = _mask_web_config_secret(v)
+        elif isinstance(v, dict):
+            out[k] = _redact_web_config_mapping_values(v)
+        elif isinstance(v, list):
+            out[k] = [
+                _mask_web_config_secret(item) if isinstance(item, str) and item else item
+                for item in v
+            ]
+        else:
+            out[k] = v
+    return out
+
+
+def _redact_config_for_web(
+    obj: Any,
+    *,
+    _path: Tuple[str, ...] = (),
+    _depth: int = 0,
+) -> Any:
+    """Recursively mask secret fields for ``GET /api/config`` responses.
+
+    Masks scalar credentials (``api_key``, ``token``, ``secret``, ``password``,
+    etc.), every value inside ``headers`` / ``extra_headers`` dicts, and every
+    value inside ``mcp_servers.<name>.env`` dicts while leaving non-secret
+    Settings UI fields untouched.
+    """
+    if _depth > 24:
+        return obj
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            key_lower = key_str.lower()
+            next_path = _path + (key_lower,)
+            if key_lower in _WEB_CONFIG_SECRET_KEYS and isinstance(v, str) and v:
+                out[k] = _mask_web_config_secret(v)
+            elif key_lower in _WEB_CONFIG_SECRET_DICT_KEYS and isinstance(v, dict):
+                out[k] = _redact_web_config_mapping_values(v)
+            elif (
+                key_lower == "env"
+                and len(_path) == 2
+                and _path[0] == "mcp_servers"
+                and isinstance(v, dict)
+            ):
+                out[k] = _redact_web_config_mapping_values(v)
+            else:
+                out[k] = _redact_config_for_web(v, _path=next_path, _depth=_depth + 1)
+        return out
+    if isinstance(obj, list):
+        return [
+            _redact_config_for_web(item, _path=_path, _depth=_depth + 1)
+            for item in obj
+        ]
+    return obj
+
+
+def _restore_redacted_mapping_values(
+    incoming: Dict[str, Any],
+    existing: Dict[str, Any],
+) -> Dict[str, Any]:
+    out = dict(incoming)
+    for k, v in incoming.items():
+        orig = existing.get(k)
+        if isinstance(v, str) and isinstance(orig, str) and orig:
+            if v == _mask_web_config_secret(orig):
+                out[k] = orig
+        elif isinstance(v, dict) and isinstance(orig, dict):
+            out[k] = _restore_redacted_mapping_values(v, orig)
+    return out
+
+
+def _restore_redacted_config_secrets(
+    incoming: Any,
+    existing: Any,
+    *,
+    _path: Tuple[str, ...] = (),
+    _depth: int = 0,
+) -> Any:
+    """Prevent ``PUT /api/config`` round-trips from overwriting stored secrets
+    with masked placeholders emitted by ``GET /api/config``."""
+    if _depth > 24 or existing is None:
+        return incoming
+    if isinstance(incoming, dict) and isinstance(existing, dict):
+        out: Dict[str, Any] = {}
+        for k, v in incoming.items():
+            key_lower = str(k).lower()
+            next_path = _path + (key_lower,)
+            orig = existing.get(k)
+            if (
+                key_lower in _WEB_CONFIG_SECRET_KEYS
+                and isinstance(v, str)
+                and isinstance(orig, str)
+                and orig
+                and v == _mask_web_config_secret(orig)
+            ):
+                out[k] = orig
+            elif (
+                key_lower in _WEB_CONFIG_SECRET_DICT_KEYS
+                and isinstance(v, dict)
+                and isinstance(orig, dict)
+            ):
+                out[k] = _restore_redacted_mapping_values(v, orig)
+            elif (
+                key_lower == "env"
+                and len(_path) == 2
+                and _path[0] == "mcp_servers"
+                and isinstance(v, dict)
+                and isinstance(orig, dict)
+            ):
+                out[k] = _restore_redacted_mapping_values(v, orig)
+            else:
+                out[k] = _restore_redacted_config_secrets(
+                    v, orig, _path=next_path, _depth=_depth + 1
+                )
+        return out
+    if isinstance(incoming, list) and isinstance(existing, list):
+        restored: List[Any] = []
+        for idx, item in enumerate(incoming):
+            orig_item = existing[idx] if idx < len(existing) else None
+            restored.append(
+                _restore_redacted_config_secrets(
+                    item, orig_item, _path=_path, _depth=_depth + 1
+                )
+            )
+        return restored
+    return incoming
+
+
+def _load_unexpanded_config_for_web() -> Dict[str, Any]:
+    """Load config.yaml merged with DEFAULT_CONFIG WITHOUT expanding ``${VAR}``
+    environment references, matching ``load_config()``'s schema normalization."""
+    from hermes_cli.config import (
+        _normalize_max_turns_config,
+        _normalize_root_model_keys,
+    )
+
+    user_raw = read_raw_config()
+    if not isinstance(user_raw, dict):
+        user_raw = {}
+    else:
+        user_raw = copy.deepcopy(user_raw)
+
+    if "max_turns" in user_raw:
+        agent_user_cfg = dict(user_raw.get("agent") or {})
+        if agent_user_cfg.get("max_turns") is None:
+            agent_user_cfg["max_turns"] = user_raw["max_turns"]
+        user_raw["agent"] = agent_user_cfg
+        user_raw.pop("max_turns", None)
+
+    merged = _deep_merge(copy.deepcopy(DEFAULT_CONFIG), user_raw)
+    normalized = _normalize_root_model_keys(_normalize_max_turns_config(merged))
+    try:
+        from hermes_cli import managed_scope
+        managed_cfg = managed_scope.load_managed_config()
+        if managed_cfg:
+            normalized = _deep_merge(normalized, copy.deepcopy(managed_cfg))
+    except Exception:
+        pass
+    return normalized
+
+
 @app.get("/api/config")
 async def get_config(profile: Optional[str] = None):
     def _run():
         with _config_profile_scope(profile):
-            config = _normalize_config_for_web(load_config())
+            raw_merged = _load_unexpanded_config_for_web()
+            config = _normalize_config_for_web(raw_merged)
+            config = _redact_config_for_web(config)
         # Strip internal keys that the frontend shouldn't see or send back
         return {k: v for k, v in config.items() if not k.startswith("_")}
 
@@ -7618,6 +8019,7 @@ async def update_config(body: ConfigUpdate, profile: Optional[str] = None):
             incoming = _denormalize_config_from_web(
                 body.config, existing_config=existing
             )
+            incoming = _restore_redacted_config_secrets(incoming, existing)
             merged = _deep_merge(existing, incoming)
             # Only replace merged["model"] when _denormalize_config_from_web
             # reconstructed a full model dict from a flat web model string:
@@ -13153,7 +13555,10 @@ def _pause_cron_job_sync(job_id: str, profile: Optional[str] = None):
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
     profile_name, profile_home = _cron_profile_home(selected)
-    job = _call_cron_for_profile(profile_name, "pause_job", job_id)
+    try:
+        job = _call_cron_for_profile(profile_name, "pause_job", job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     _notify_provider_jobs_changed_safe(profile_home)
@@ -13167,7 +13572,10 @@ def _resume_cron_job_sync(job_id: str, profile: Optional[str] = None):
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
     profile_name, profile_home = _cron_profile_home(selected)
-    job = _call_cron_for_profile(profile_name, "resume_job", job_id)
+    try:
+        job = _call_cron_for_profile(profile_name, "resume_job", job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     _notify_provider_jobs_changed_safe(profile_home)
@@ -13181,7 +13589,10 @@ def _trigger_cron_job_sync(job_id: str, profile: Optional[str] = None):
     if not selected:
         raise HTTPException(status_code=404, detail="Job not found")
     profile_name, profile_home = _cron_profile_home(selected)
-    job = _call_cron_for_profile(profile_name, "trigger_job", job_id)
+    try:
+        job = _call_cron_for_profile(profile_name, "trigger_job", job_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not job:
         raise HTTPException(status_code=404, detail="Job not found")
     _notify_provider_jobs_changed_safe(profile_home)
@@ -13386,14 +13797,47 @@ from hermes_cli.web_routers.mcp import (  # noqa: E402,F401 — legacy re-export
 
 _MCP_DASHBOARD_OAUTH_TTL = 15 * 60
 _MAX_PENDING_MCP_OAUTH_FLOWS = 8
+_MAX_MCP_OAUTH_TRANSACTIONS = 256
 _mcp_oauth_flows: dict[str, "DashboardOAuthFlow"] = {}
 _mcp_oauth_flows_lock = threading.Lock()
 _mcp_oauth_transactions: dict[tuple[str, str], threading.Lock] = {}
+_mcp_oauth_transactions_last_used: dict[tuple[str, str], float] = {}
 _mcp_oauth_transactions_lock = threading.Lock()
 
 
+def _gc_mcp_oauth_transactions(now: Optional[float] = None) -> None:
+    """Sweep expired (>15 min idle) unlocked MCP OAuth transaction locks and
+    enforce a hard cap so abandoned flows cannot grow memory indefinitely."""
+    ts = time.time() if now is None else now
+    cutoff = ts - _MCP_DASHBOARD_OAUTH_TTL
+    with _mcp_oauth_transactions_lock:
+        stale = [
+            key
+            for key, lock in _mcp_oauth_transactions.items()
+            if _mcp_oauth_transactions_last_used.get(key, 0.0) < cutoff
+            and not lock.locked()
+        ]
+        for key in stale:
+            _mcp_oauth_transactions.pop(key, None)
+            _mcp_oauth_transactions_last_used.pop(key, None)
+        if len(_mcp_oauth_transactions) > _MAX_MCP_OAUTH_TRANSACTIONS:
+            candidates = sorted(
+                (
+                    (_mcp_oauth_transactions_last_used.get(k, 0.0), k)
+                    for k, lock in _mcp_oauth_transactions.items()
+                    if not lock.locked()
+                ),
+                key=lambda item: item[0],
+            )
+            excess = len(_mcp_oauth_transactions) - _MAX_MCP_OAUTH_TRANSACTIONS
+            for _, key in candidates[:excess]:
+                _mcp_oauth_transactions.pop(key, None)
+                _mcp_oauth_transactions_last_used.pop(key, None)
+
+
 def _gc_mcp_oauth_flows() -> None:
-    cutoff = time.time() - _MCP_DASHBOARD_OAUTH_TTL
+    now = time.time()
+    cutoff = now - _MCP_DASHBOARD_OAUTH_TTL
     with _mcp_oauth_flows_lock:
         stale = [
             flow_id
@@ -13402,6 +13846,7 @@ def _gc_mcp_oauth_flows() -> None:
         ]
         for flow_id in stale:
             _mcp_oauth_flows.pop(flow_id, None)
+    _gc_mcp_oauth_transactions(now=now)
 
 
 def _mcp_oauth_callback_url_from_base(base_url: str, server_name: str) -> str:
@@ -13429,8 +13874,12 @@ def _mcp_oauth_callback_url(request: Request, server_name: str) -> str:
 
 def _mcp_oauth_transaction(flow) -> threading.Lock:
     key = (flow.hermes_home, flow.server_name)
+    now = time.time()
+    _gc_mcp_oauth_transactions(now=now)
     with _mcp_oauth_transactions_lock:
-        return _mcp_oauth_transactions.setdefault(key, threading.Lock())
+        lock = _mcp_oauth_transactions.setdefault(key, threading.Lock())
+        _mcp_oauth_transactions_last_used[key] = now
+        return lock
 
 
 def _run_dashboard_mcp_oauth(flow, cfg: dict) -> None:
@@ -13892,82 +14341,88 @@ def _pool_entry_summary(entry: Any, index: int) -> Dict[str, Any]:
 
 @app.get("/api/credentials/pool")
 async def list_credential_pool():
-    from agent.credential_pool import load_pool
-    from hermes_cli.auth import read_credential_pool
+    def _run():
+        from agent.credential_pool import load_pool
+        from hermes_cli.auth import read_credential_pool
 
-    providers = []
-    # read_credential_pool(None) lists every provider that has pooled entries;
-    # load_pool() then gives us the rich PooledCredential objects per provider.
-    raw_pool = read_credential_pool()
-    for provider_id in sorted(raw_pool.keys()):
-        try:
-            pool = load_pool(provider_id)
-        except Exception:
-            _log.exception("load_pool(%s) failed", provider_id)
-            continue
-        entries = pool.entries()
-        if not entries:
-            continue
-        providers.append({
-            "provider": provider_id,
-            "entries": [
-                _pool_entry_summary(e, i) for i, e in enumerate(entries, start=1)
-            ],
-        })
-    return {"providers": providers}
+        providers = []
+        # read_credential_pool(None) lists every provider that has pooled entries;
+        # load_pool() then gives us the rich PooledCredential objects per provider.
+        raw_pool = read_credential_pool()
+        for provider_id in sorted(raw_pool.keys()):
+            try:
+                pool = load_pool(provider_id)
+            except Exception:
+                _log.exception("load_pool(%s) failed", provider_id)
+                continue
+            entries = pool.entries()
+            if not entries:
+                continue
+            providers.append({
+                "provider": provider_id,
+                "entries": [
+                    _pool_entry_summary(e, i) for i, e in enumerate(entries, start=1)
+                ],
+            })
+        return {"providers": providers}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.post("/api/credentials/pool")
 async def add_credential_pool_entry(body: CredentialPoolAdd):
-    import uuid as _uuid
-    from agent.credential_pool import (
-        load_pool,
-        PooledCredential,
-        AUTH_TYPE_API_KEY,
-        CUSTOM_POOL_PREFIX,
-        SOURCE_MANUAL,
-    )
-
     provider = (body.provider or "").strip().lower()
     api_key = (body.api_key or "").strip()
     if not provider or not api_key:
         raise HTTPException(status_code=400, detail="provider and api_key are required")
 
-    try:
-        pool = load_pool(provider)
-        label = (body.label or "").strip() or f"key #{len(pool.entries()) + 1}"
-        entry = PooledCredential(
-            provider=provider,
-            id=_uuid.uuid4().hex[:6],
-            label=label,
-            auth_type=AUTH_TYPE_API_KEY,
-            priority=0,
-            source=SOURCE_MANUAL,
-            access_token=api_key,
+    def _run():
+        import uuid as _uuid
+        from agent.credential_pool import (
+            load_pool,
+            PooledCredential,
+            AUTH_TYPE_API_KEY,
+            CUSTOM_POOL_PREFIX,
+            SOURCE_MANUAL,
         )
-        pool.add_entry(entry)
-        # Re-adding a credential is an explicit re-engagement signal: lift
-        # every suppression for this provider so a source deleted earlier
-        # (via DELETE below or `hermes auth remove`) can seed again.
-        # Mirrors the `hermes auth add` behaviour in auth_commands.py.
-        if not provider.startswith(CUSTOM_POOL_PREFIX):
-            try:
-                from hermes_cli.auth import (
-                    _load_auth_store,
-                    unsuppress_credential_source,
-                )
-                suppressed = _load_auth_store().get("suppressed_sources", {})
-                for src in list(suppressed.get(provider, []) or []):
-                    unsuppress_credential_source(provider, src)
-            except Exception:
-                _log.exception("unsuppress after pool add failed (non-fatal)")
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _log.exception("POST /api/credentials/pool failed")
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _invalidate_model_options_cache_safe()
-    return {"ok": True, "provider": provider, "count": len(pool.entries())}
+
+        try:
+            pool = load_pool(provider)
+            label = (body.label or "").strip() or f"key #{len(pool.entries()) + 1}"
+            entry = PooledCredential(
+                provider=provider,
+                id=_uuid.uuid4().hex[:6],
+                label=label,
+                auth_type=AUTH_TYPE_API_KEY,
+                priority=0,
+                source=SOURCE_MANUAL,
+                access_token=api_key,
+            )
+            pool.add_entry(entry)
+            # Re-adding a credential is an explicit re-engagement signal: lift
+            # every suppression for this provider so a source deleted earlier
+            # (via DELETE below or `hermes auth remove`) can seed again.
+            # Mirrors the `hermes auth add` behaviour in auth_commands.py.
+            if not provider.startswith(CUSTOM_POOL_PREFIX):
+                try:
+                    from hermes_cli.auth import (
+                        _load_auth_store,
+                        unsuppress_credential_source,
+                    )
+                    suppressed = _load_auth_store().get("suppressed_sources", {})
+                    for src in list(suppressed.get(provider, []) or []):
+                        unsuppress_credential_source(provider, src)
+                except Exception:
+                    _log.exception("unsuppress after pool add failed (non-fatal)")
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _log.exception("POST /api/credentials/pool failed")
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        _invalidate_model_options_cache_safe()
+        return {"ok": True, "provider": provider, "count": len(pool.entries())}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/credentials/pool/{provider}/{index}")
@@ -13983,50 +14438,54 @@ async def remove_credential_pool_entry(provider: str, index: int):
     it.  Manual entries have no registered step — nothing external to clean,
     no suppression needed (they aren't re-seeded).
     """
-    from agent.credential_pool import load_pool
-    from agent.credential_sources import find_removal_step
-    from hermes_cli.auth import suppress_credential_source
+    norm_provider = (provider or "").strip().lower()
 
-    provider = (provider or "").strip().lower()
-    try:
-        pool = load_pool(provider)
-        removed = pool.remove_index(index)
-    except Exception as exc:
-        _log.exception("DELETE /api/credentials/pool failed")
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if removed is None:
-        raise HTTPException(status_code=404, detail="No pool entry at that index")
+    def _run():
+        from agent.credential_pool import load_pool
+        from agent.credential_sources import find_removal_step
+        from hermes_cli.auth import suppress_credential_source
 
-    cleaned: List[str] = []
-    hints: List[str] = []
-    step = find_removal_step(provider, removed.source or "")
-    if step is not None:
         try:
-            result = step.remove_fn(provider, removed)
-            cleaned = list(result.cleaned)
-            hints = list(result.hints)
-            if result.suppress:
-                suppress_credential_source(provider, removed.source)
-        except Exception:
-            # Cleanup is best-effort, but suppression is the actual bug fix —
-            # without it the entry resurrects on the next load_pool().  Apply
-            # it even when source-specific cleanup blew up.
-            _log.exception(
-                "credential source cleanup failed for %s/%s; suppressing anyway",
-                provider, removed.source,
-            )
+            pool = load_pool(norm_provider)
+            removed = pool.remove_index(index)
+        except Exception as exc:
+            _log.exception("DELETE /api/credentials/pool failed")
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if removed is None:
+            raise HTTPException(status_code=404, detail="No pool entry at that index")
+
+        cleaned: List[str] = []
+        hints: List[str] = []
+        step = find_removal_step(norm_provider, removed.source or "")
+        if step is not None:
             try:
-                suppress_credential_source(provider, removed.source)
+                result = step.remove_fn(norm_provider, removed)
+                cleaned = list(result.cleaned)
+                hints = list(result.hints)
+                if result.suppress:
+                    suppress_credential_source(norm_provider, removed.source)
             except Exception:
-                _log.exception("suppress_credential_source failed")
-    _invalidate_model_options_cache_safe()
-    return {
-        "ok": True,
-        "provider": provider,
-        "count": len(pool.entries()),
-        "cleaned": cleaned,
-        "hints": hints,
-    }
+                # Cleanup is best-effort, but suppression is the actual bug fix —
+                # without it the entry resurrects on the next load_pool().  Apply
+                # it even when source-specific cleanup blew up.
+                _log.exception(
+                    "credential source cleanup failed for %s/%s; suppressing anyway",
+                    norm_provider, removed.source,
+                )
+                try:
+                    suppress_credential_source(norm_provider, removed.source)
+                except Exception:
+                    _log.exception("suppress_credential_source failed")
+        _invalidate_model_options_cache_safe()
+        return {
+            "ok": True,
+            "provider": norm_provider,
+            "count": len(pool.entries()),
+            "cleaned": cleaned,
+            "hints": hints,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 # ---------------------------------------------------------------------------
@@ -14175,36 +14634,108 @@ def _new_dashboard_backup_path() -> Path:
     return _dashboard_backup_dir() / f"hermes-backup-{stamp}-{secrets.token_hex(4)}.zip"
 
 
-@app.post("/api/ops/backup")
-async def run_backup(body: BackupRequest, profile: Optional[str] = None):
-    target_profile = getattr(body, "profile", None) or profile
-    args = ["backup"]
-    archive: Optional[Path] = None
-    output = (body.output or "").strip()
-    with _config_profile_scope(target_profile):
-        if output:
-            args.extend(["-o", output])
+def _resolve_archive_path(
+    raw_path: str,
+    request: Optional[Request],
+    *,
+    staging_dir: Path,
+    for_write: bool,
+    allow_unrestricted_desktop: bool = False,
+) -> Path:
+    """Validate and contain a backup/export/import archive path.
+
+    Enforces ``ManagedFilesPolicy.locked_root`` (when configured) and/or the
+    dedicated ``staging_dir`` BEFORE any existence check so callers cannot
+    overwrite arbitrary files or probe filesystem existence via 404 vs 200.
+    Returns HTTP 403 for any path escaping the allowed root(s).
+    """
+    text = _path_text(raw_path)
+    if not text:
+        raise HTTPException(status_code=400, detail="Path is required")
+
+    policy = _managed_files_policy(request, create_root=False)
+    staging_root = staging_dir.expanduser().resolve(strict=False)
+
+    candidate = Path(text).expanduser()
+    if not candidate.is_absolute():
+        base_root = policy.locked_root if policy.locked_root is not None else staging_root
+        candidate = base_root / candidate
+
+    try:
+        if for_write and not candidate.exists() and not candidate.is_symlink():
+            resolved = candidate.parent.resolve(strict=False) / candidate.name
         else:
-            archive = _new_dashboard_backup_path()
-            try:
-                archive.parent.mkdir(parents=True, exist_ok=True)
-            except OSError as exc:
-                raise HTTPException(
-                    status_code=500,
-                    detail=f"Could not create backup directory: {exc}",
+            resolved = candidate.resolve(strict=False)
+    except (OSError, RuntimeError):
+        raise HTTPException(status_code=400, detail="Invalid archive path")
+
+    if policy.locked_root is not None:
+        allowed_roots: Optional[Tuple[Path, ...]] = (policy.locked_root, staging_root)
+    elif allow_unrestricted_desktop and os.getenv("HERMES_DESKTOP") == "1":
+        allowed_roots = None
+    else:
+        allowed_roots = (staging_root,)
+
+    if allowed_roots is not None and not any(
+        _path_is_under(root, resolved) for root in allowed_roots
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Archive path is outside the allowed backup/export directory",
+        )
+
+    _check_managed_sensitive(resolved, raw_path)
+    return resolved
+
+
+@app.post("/api/ops/backup")
+async def run_backup(body: BackupRequest, profile: Optional[str] = None, request: Request = None):
+    target_profile = getattr(body, "profile", None) or profile
+    output = (body.output or "").strip()
+
+    def _run():
+        args = ["backup"]
+        archive: Optional[Path] = None
+        with _config_profile_scope(target_profile):
+            if output:
+                resolved_out = _resolve_archive_path(
+                    output,
+                    request,
+                    staging_dir=_dashboard_backup_dir(),
+                    for_write=True,
                 )
-            args.extend(["-o", str(archive)])
-        try:
-            proc = _spawn_profile_hermes_action(args, "backup", target_profile)
-        except HTTPException:
-            raise
-        except Exception as exc:
-            _log.exception("Failed to spawn backup")
-            raise HTTPException(status_code=500, detail=f"Failed to run backup: {exc}")
-    response = {"ok": True, "pid": proc.pid, "name": "backup"}
-    if archive is not None:
-        response["archive"] = str(archive)
-    return response
+                try:
+                    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Could not create backup directory: {exc}",
+                    )
+                archive = resolved_out
+                args.extend(["-o", str(resolved_out)])
+            else:
+                archive = _new_dashboard_backup_path()
+                try:
+                    archive.parent.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=500,
+                        detail=f"Could not create backup directory: {exc}",
+                    )
+                args.extend(["-o", str(archive)])
+            try:
+                proc = _spawn_profile_hermes_action(args, "backup", target_profile)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                _log.exception("Failed to spawn backup")
+                raise HTTPException(status_code=500, detail=f"Failed to run backup: {exc}")
+        response = {"ok": True, "pid": proc.pid, "name": "backup"}
+        if archive is not None:
+            response["archive"] = str(archive)
+        return response
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/ops/backup/download")
@@ -14232,25 +14763,36 @@ async def download_dashboard_backup(archive: str, profile: Optional[str] = None)
 
 
 @app.post("/api/ops/import")
-async def run_import(body: ImportRequest, profile: Optional[str] = None):
+async def run_import(body: ImportRequest, profile: Optional[str] = None, request: Request = None):
     target_profile = getattr(body, "profile", None) or profile
     archive = (body.archive or "").strip()
     if not archive:
         raise HTTPException(status_code=400, detail="archive path is required")
-    if not os.path.isfile(archive):
-        raise HTTPException(status_code=404, detail=f"Archive not found: {archive}")
-    args = ["import", archive]
-    if body.force:
-        args.append("--force")
-    try:
-        _invalidate_ro_session_db_cache(wait_timeout=2.0)
-        proc = _spawn_profile_hermes_action(args, "import", target_profile)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _log.exception("Failed to spawn import")
-        raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
-    return {"ok": True, "pid": proc.pid, "name": "import"}
+
+    def _run():
+        with _config_profile_scope(target_profile):
+            resolved_archive = _resolve_archive_path(
+                archive,
+                request,
+                staging_dir=_dashboard_backup_dir(),
+                for_write=False,
+            )
+        if not resolved_archive.is_file():
+            raise HTTPException(status_code=404, detail=f"Archive not found: {archive}")
+        args = ["import", str(resolved_archive)]
+        if body.force:
+            args.append("--force")
+        try:
+            _invalidate_ro_session_db_cache(wait_timeout=2.0)
+            proc = _spawn_profile_hermes_action(args, "import", target_profile)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _log.exception("Failed to spawn import")
+            raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
+        return {"ok": True, "pid": proc.pid, "name": "import"}
+
+    return await asyncio.to_thread(_run)
 
 
 def _safe_backup_upload_name(filename: str | None) -> str:
@@ -14269,25 +14811,28 @@ async def run_import_upload(
     force: bool = Form(False),
     profile: Optional[str] = None,
 ):
-    with _config_profile_scope(profile):
-        staging_dir = _dashboard_backup_dir()
-    try:
-        staging_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Could not create import staging directory: {exc}",
-        )
+    def _prepare():
+        with _config_profile_scope(profile):
+            staging_dir = _dashboard_backup_dir()
+        try:
+            staging_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HTTPException(
+                status_code=500,
+                detail=f"Could not create import staging directory: {exc}",
+            )
 
-    safe_name = _safe_backup_upload_name(file.filename)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    target = staging_dir / f"dashboard-import-{stamp}-{secrets.token_hex(4)}-{safe_name}"
-    tmp_fd, tmp_name = tempfile.mkstemp(
-        prefix=f".{target.name}.",
-        suffix=".upload",
-        dir=str(staging_dir),
-    )
-    tmp_path = Path(tmp_name)
+        safe_name = _safe_backup_upload_name(file.filename)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        target = staging_dir / f"dashboard-import-{stamp}-{secrets.token_hex(4)}-{safe_name}"
+        tmp_fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.name}.",
+            suffix=".upload",
+            dir=str(staging_dir),
+        )
+        return target, tmp_fd, Path(tmp_name)
+
+    target, tmp_fd, tmp_path = await asyncio.to_thread(_prepare)
     total = 0
     renamed = False
     try:
@@ -14299,8 +14844,8 @@ async def run_import_upload(
                 total += len(chunk)
                 if total > _MANAGED_FILE_MAX_BYTES:
                     raise HTTPException(status_code=413, detail="Archive is too large")
-                out.write(chunk)
-        os.replace(tmp_path, target)
+                await asyncio.to_thread(out.write, chunk)
+        await asyncio.to_thread(os.replace, tmp_path, target)
         renamed = True
     except HTTPException:
         raise
@@ -14316,34 +14861,37 @@ async def run_import_upload(
         )
     finally:
         if not renamed:
-            tmp_path.unlink(missing_ok=True)
+            await asyncio.to_thread(tmp_path.unlink, True)
         await file.close()
 
-    if not zipfile.is_zipfile(target):
-        target.unlink(missing_ok=True)
-        raise HTTPException(
-            status_code=400,
-            detail="Uploaded archive is not a valid zip file",
-        )
+    def _finish():
+        if not zipfile.is_zipfile(target):
+            target.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=400,
+                detail="Uploaded archive is not a valid zip file",
+            )
 
-    args = ["import", str(target)]
-    if force:
-        args.append("--force")
-    try:
-        _invalidate_ro_session_db_cache(wait_timeout=2.0)
-        proc = _spawn_profile_hermes_action(args, "import", profile)
-    except HTTPException:
-        raise
-    except Exception as exc:
-        _log.exception("Failed to spawn import")
-        raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
-    return {
-        "ok": True,
-        "pid": proc.pid,
-        "name": "import",
-        "archive": str(target),
-        "uploaded_bytes": total,
-    }
+        args = ["import", str(target)]
+        if force:
+            args.append("--force")
+        try:
+            _invalidate_ro_session_db_cache(wait_timeout=2.0)
+            proc = _spawn_profile_hermes_action(args, "import", profile)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            _log.exception("Failed to spawn import")
+            raise HTTPException(status_code=500, detail=f"Failed to run import: {exc}")
+        return {
+            "ok": True,
+            "pid": proc.pid,
+            "name": "import",
+            "archive": str(target),
+            "uploaded_bytes": total,
+        }
+
+    return await asyncio.to_thread(_finish)
 
 
 @app.get("/api/ops/hooks")
@@ -14406,89 +14954,95 @@ async def create_hook(body: HookCreate):
     consent in the allowlist so the hook actually fires.  Takes effect on the
     next session / gateway restart.
     """
-    from agent import shell_hooks
-
     event = (body.event or "").strip()
     command = (body.command or "").strip()
     if not event or not command:
         raise HTTPException(status_code=400, detail="event and command are required")
 
-    try:
-        from hermes_cli.plugins import VALID_HOOKS
-        if event not in VALID_HOOKS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unknown event '{event}'. Valid: {', '.join(sorted(VALID_HOOKS))}",
-            )
-    except HTTPException:
-        raise
-    except Exception:
-        pass
+    def _run():
+        from agent import shell_hooks
 
-    cfg = load_config()
-    hooks_cfg = cfg.get("hooks")
-    if not isinstance(hooks_cfg, dict):
-        hooks_cfg = {}
-        cfg["hooks"] = hooks_cfg
-    entries = hooks_cfg.get(event)
-    if not isinstance(entries, list):
-        entries = []
-        hooks_cfg[event] = entries
-
-    new_entry: Dict[str, Any] = {"command": command}
-    if body.matcher:
-        new_entry["matcher"] = body.matcher
-    if body.timeout is not None:
-        new_entry["timeout"] = int(body.timeout)
-    entries.append(new_entry)
-    save_config(cfg)
-
-    approved = False
-    if body.approve:
         try:
-            shell_hooks._record_approval(event, command)
-            approved = True
+            from hermes_cli.plugins import VALID_HOOKS
+            if event not in VALID_HOOKS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown event '{event}'. Valid: {', '.join(sorted(VALID_HOOKS))}",
+                )
+        except HTTPException:
+            raise
         except Exception:
-            _log.exception("hook consent record failed")
+            pass
 
-    return {"ok": True, "event": event, "command": command, "approved": approved}
+        cfg = load_config()
+        hooks_cfg = cfg.get("hooks")
+        if not isinstance(hooks_cfg, dict):
+            hooks_cfg = {}
+            cfg["hooks"] = hooks_cfg
+        entries = hooks_cfg.get(event)
+        if not isinstance(entries, list):
+            entries = []
+            hooks_cfg[event] = entries
+
+        new_entry: Dict[str, Any] = {"command": command}
+        if body.matcher:
+            new_entry["matcher"] = body.matcher
+        if body.timeout is not None:
+            new_entry["timeout"] = int(body.timeout)
+        entries.append(new_entry)
+        save_config(cfg)
+
+        approved = False
+        if body.approve:
+            try:
+                shell_hooks._record_approval(event, command)
+                approved = True
+            except Exception:
+                _log.exception("hook consent record failed")
+
+        return {"ok": True, "event": event, "command": command, "approved": approved}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.delete("/api/ops/hooks")
 async def delete_hook(body: HookDelete):
     """Remove a hook from config.yaml and revoke its consent allowlist entry."""
-    from agent import shell_hooks
-
     event = (body.event or "").strip()
     command = (body.command or "").strip()
     if not event or not command:
         raise HTTPException(status_code=400, detail="event and command are required")
 
-    cfg = load_config()
-    hooks_cfg = cfg.get("hooks")
-    removed = False
-    if isinstance(hooks_cfg, dict) and isinstance(hooks_cfg.get(event), list):
-        before = len(hooks_cfg[event])
-        hooks_cfg[event] = [
-            e for e in hooks_cfg[event]
-            if not (isinstance(e, dict) and e.get("command") == command)
-        ]
-        removed = len(hooks_cfg[event]) < before
-        if not hooks_cfg[event]:
-            del hooks_cfg[event]
-        if not hooks_cfg:
-            cfg.pop("hooks", None)
-        save_config(cfg)
+    def _run():
+        from agent import shell_hooks
 
-    # Revoke consent regardless so a re-add re-prompts.
-    try:
-        shell_hooks.revoke(command)
-    except Exception:
-        pass
+        cfg = load_config()
+        hooks_cfg = cfg.get("hooks")
+        removed = False
+        if isinstance(hooks_cfg, dict) and isinstance(hooks_cfg.get(event), list):
+            before = len(hooks_cfg[event])
+            hooks_cfg[event] = [
+                e for e in hooks_cfg[event]
+                if not (isinstance(e, dict) and e.get("command") == command)
+            ]
+            removed = len(hooks_cfg[event]) < before
+            if not hooks_cfg[event]:
+                del hooks_cfg[event]
+            if not hooks_cfg:
+                cfg.pop("hooks", None)
+            save_config(cfg)
 
-    if not removed:
-        raise HTTPException(status_code=404, detail="No matching hook found")
-    return {"ok": True}
+        # Revoke consent regardless so a re-add re-prompts.
+        try:
+            shell_hooks.revoke(command)
+        except Exception:
+            pass
+
+        if not removed:
+            raise HTTPException(status_code=404, detail="No matching hook found")
+        return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @app.get("/api/ops/checkpoints")
@@ -15141,8 +15695,9 @@ def _terminal_cfg_value(terminal_cfg: dict, key: str, env_var: str) -> str:
 
 
 _TERMINAL_WHICH_CACHE_TTL_SECONDS = 60.0
+_TERMINAL_WHICH_CACHE_MAX_ENTRIES = 128
 _terminal_which_cache_lock = threading.Lock()
-_terminal_which_cache: Dict[tuple[Any, ...], tuple[float, Optional[str]]] = {}
+_terminal_which_cache: "OrderedDict[tuple[Any, ...], tuple[float, Optional[str]]]" = OrderedDict()
 
 
 def _cached_terminal_which(binary: str) -> Optional[str]:
@@ -15152,10 +15707,22 @@ def _cached_terminal_which(binary: str) -> Optional[str]:
     with _terminal_which_cache_lock:
         entry = _terminal_which_cache.get(key)
         if entry is not None and now - entry[0] < _TERMINAL_WHICH_CACHE_TTL_SECONDS:
+            _terminal_which_cache.move_to_end(key)
             return entry[1]
     resolved = which_fn(binary)
+    now = time.monotonic()
     with _terminal_which_cache_lock:
-        _terminal_which_cache[key] = (time.monotonic(), resolved)
+        _terminal_which_cache[key] = (now, resolved)
+        _terminal_which_cache.move_to_end(key)
+        if len(_terminal_which_cache) > _TERMINAL_WHICH_CACHE_MAX_ENTRIES:
+            expired = [
+                k for k, (ts, _) in _terminal_which_cache.items()
+                if now - ts >= _TERMINAL_WHICH_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                _terminal_which_cache.pop(k, None)
+            while len(_terminal_which_cache) > _TERMINAL_WHICH_CACHE_MAX_ENTRIES:
+                _terminal_which_cache.popitem(last=False)
     return resolved
 
 
@@ -15396,6 +15963,45 @@ def _db_execute_fetchall(db, sql: str, params: tuple = ()) -> list:
         with lock:
             return conn.execute(sql, params).fetchall()
     return conn.execute(sql, params).fetchall()
+
+
+def _db_execute_stream_batches(
+    db,
+    sql: str,
+    params: tuple,
+    batch_size: int,
+    on_batch,
+) -> None:
+    """Execute *sql* and feed ``fetchmany(batch_size)`` batches to *on_batch*.
+
+    Stops early when ``on_batch(batch)`` returns truthy, keeping peak memory
+    bounded and avoiding full-result materialization on huge transcripts.
+    """
+    conn = getattr(db, "_conn", None)
+    if conn is None:
+        return
+    lock = getattr(db, "_lock", None)
+
+    def _run() -> None:
+        cursor = conn.execute(sql, params)
+        try:
+            while True:
+                batch = cursor.fetchmany(batch_size)
+                if not batch:
+                    break
+                if on_batch(batch):
+                    break
+        finally:
+            try:
+                cursor.close()
+            except Exception:
+                pass
+
+    if lock is not None:
+        with lock:
+            _run()
+    else:
+        _run()
 
 
 def _db_table_columns(db, table_name: str) -> set[str]:
@@ -16229,10 +16835,18 @@ def _get_usage_analytics(days: int = 30, profile: Optional[str] = None):
             "total_actual_cost": fin_tot["actual_cost"],
         }
 
-        lock = getattr(db, "_lock", None)
-        if lock is not None:
-            with lock:
-                usage = InsightsEngine(db).get_usage_breakdown(days=days)
+        read_ctx = getattr(db, "_read_ctx", None)
+        if callable(read_ctx):
+            with read_ctx() as read_conn:
+                class _InsightsReadConnAdapter:
+                    __slots__ = ("_conn",)
+
+                    def __init__(self, conn):
+                        self._conn = conn
+
+                usage = InsightsEngine(
+                    _InsightsReadConnAdapter(read_conn)
+                ).get_usage_breakdown(days=days)
         else:
             usage = InsightsEngine(db).get_usage_breakdown(days=days)
 
@@ -16264,8 +16878,9 @@ async def get_usage_analytics(
 
 
 _MODEL_CAPS_CACHE_TTL_SECONDS = 600.0
+_MODEL_CAPS_CACHE_MAX_ENTRIES = 512
 _model_caps_cache_lock = threading.Lock()
-_model_caps_cache: Dict[Tuple[str, str], Tuple[float, Dict[str, Any]]] = {}
+_model_caps_cache: "OrderedDict[Tuple[str, str], Tuple[float, Dict[str, Any]]]" = OrderedDict()
 
 
 def _get_model_capabilities_cached(provider: str, model_name: str) -> Dict[str, Any]:
@@ -16274,6 +16889,7 @@ def _get_model_capabilities_cached(provider: str, model_name: str) -> Dict[str, 
     with _model_caps_cache_lock:
         hit = _model_caps_cache.get(key)
         if hit is not None and now - hit[0] < _MODEL_CAPS_CACHE_TTL_SECONDS:
+            _model_caps_cache.move_to_end(key)
             return dict(hit[1])
     caps: Dict[str, Any] = {}
     try:
@@ -16290,8 +16906,19 @@ def _get_model_capabilities_cached(provider: str, model_name: str) -> Dict[str, 
             }
     except Exception:
         caps = {}
+    now = time.monotonic()
     with _model_caps_cache_lock:
-        _model_caps_cache[key] = (time.monotonic(), dict(caps))
+        _model_caps_cache[key] = (now, dict(caps))
+        _model_caps_cache.move_to_end(key)
+        if len(_model_caps_cache) > _MODEL_CAPS_CACHE_MAX_ENTRIES:
+            expired = [
+                k for k, (ts, _) in _model_caps_cache.items()
+                if now - ts >= _MODEL_CAPS_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                _model_caps_cache.pop(k, None)
+            while len(_model_caps_cache) > _MODEL_CAPS_CACHE_MAX_ENTRIES:
+                _model_caps_cache.popitem(last=False)
     return caps
 
 
@@ -16751,11 +17378,69 @@ def _get_artifacts_sync(limit: int = 30, profile: Optional[str] = None) -> Dict[
             active_clause = "AND active = 1" if "active" in msg_cols else ""
             found: Dict[str, Dict[str, Any]] = {}
             _CHUNK = 900
+            _ARTIFACTS_MAX_ITEMS = 500
+            _ARTIFACTS_FETCHMANY_BATCH = 200
+            sql_row_limit = min(max(limit * 40, 400), 2000)
+            remaining_item_budget = max(0, _ARTIFACTS_MAX_ITEMS - len(all_items))
+            if remaining_item_budget == 0:
+                break
             for start in range(0, len(query_sids), _CHUNK):
+                if len(found) >= remaining_item_budget:
+                    break
                 chunk = query_sids[start : start + _CHUNK]
                 placeholders = ",".join("?" for _ in chunk)
+
+                def _consume_batch(batch: list) -> bool:
+                    for m_sid, m_role, m_content, m_tool_calls, m_ts in batch:
+                        if len(found) >= remaining_item_budget:
+                            return True
+                        sess = tip_by_sid.get(str(m_sid))
+                        if sess is None:
+                            continue
+                        tip_sid = str(sess["id"])
+                        sess_title = (
+                            (sess.get("title") or "").strip()
+                            or (sess.get("preview") or "").strip()
+                            or "Untitled session"
+                        )
+                        ts_val = (
+                            float(m_ts)
+                            if m_ts
+                            else float(
+                                sess.get("last_active")
+                                or sess.get("started_at")
+                                or time.time()
+                            )
+                        )
+
+                        def _push(candidate: str) -> None:
+                            if len(found) >= remaining_item_budget:
+                                return
+                            val = _artifact_normalize_value(candidate)
+                            if not val or not _artifact_looks_like_artifact(val):
+                                return
+                            key = f"{tip_sid}:{val}"
+                            if key in found:
+                                return
+                            found[key] = {
+                                "id": key,
+                                "kind": _artifact_kind(val),
+                                "value": val,
+                                "href": _artifact_href(val),
+                                "label": _artifact_label(val),
+                                "sessionId": tip_sid,
+                                "sessionTitle": sess_title,
+                                "profile": prof_name,
+                                "timestamp": ts_val,
+                            }
+
+                        _extract_artifacts_from_message(
+                            str(m_role or ""), m_content, m_tool_calls, _push
+                        )
+                    return len(found) >= remaining_item_budget
+
                 try:
-                    msg_rows = _db_execute_fetchall(
+                    _db_execute_stream_batches(
                         db,
                         f"""
                         SELECT session_id, role, content, tool_calls, timestamp
@@ -16777,58 +17462,19 @@ def _get_artifacts_sync(limit: int = 30, profile: Optional[str] = None) -> Dict[
                               OR (tool_calls IS NOT NULL AND tool_calls != '' AND tool_calls != '[]')
                           )
                         ORDER BY timestamp DESC, id DESC
+                        LIMIT ?
                         """,
-                        tuple(chunk),
+                        (*chunk, sql_row_limit),
+                        _ARTIFACTS_FETCHMANY_BATCH,
+                        _consume_batch,
                     )
                 except Exception:
                     continue
 
-                for m_sid, m_role, m_content, m_tool_calls, m_ts in msg_rows:
-                    sess = tip_by_sid.get(str(m_sid))
-                    if sess is None:
-                        continue
-                    tip_sid = str(sess["id"])
-                    sess_title = (
-                        (sess.get("title") or "").strip()
-                        or (sess.get("preview") or "").strip()
-                        or "Untitled session"
-                    )
-                    ts_val = (
-                        float(m_ts)
-                        if m_ts
-                        else float(
-                            sess.get("last_active")
-                            or sess.get("started_at")
-                            or time.time()
-                        )
-                    )
-
-                    def _push(candidate: str) -> None:
-                        val = _artifact_normalize_value(candidate)
-                        if not val or not _artifact_looks_like_artifact(val):
-                            return
-                        key = f"{tip_sid}:{val}"
-                        if key in found:
-                            return
-                        found[key] = {
-                            "id": key,
-                            "kind": _artifact_kind(val),
-                            "value": val,
-                            "href": _artifact_href(val),
-                            "label": _artifact_label(val),
-                            "sessionId": tip_sid,
-                            "sessionTitle": sess_title,
-                            "profile": prof_name,
-                            "timestamp": ts_val,
-                        }
-
-                    _extract_artifacts_from_message(
-                        str(m_role or ""), m_content, m_tool_calls, _push
-                    )
-
             all_items.extend(found.values())
 
         all_items.sort(key=lambda item: item.get("timestamp") or 0, reverse=True)
+        all_items = all_items[:500]
         payload = {
             "items": all_items,
             "total_sessions_scanned": len(top_sessions),
@@ -19246,9 +19892,15 @@ async def get_dashboard_plugins():
     return await asyncio.to_thread(_run)
 
 
+@app.post("/api/dashboard/plugins/rescan")
 @app.get("/api/dashboard/plugins/rescan")
 async def rescan_dashboard_plugins():
-    """Force re-scan of dashboard plugins."""
+    """Force re-scan of dashboard plugins.
+
+    Registered as ``POST`` (preferred mutating verb, protected by cookie-auth
+    CSRF validation) while retaining a compatible ``GET`` alias until the web
+    SPA (``web/src/lib/api.ts:960``) migrates to ``POST`` in Wave 2B.
+    """
     def _run():
         _invalidate_messaging_catalog_cache()
         plugins = _get_dashboard_plugins(force_rescan=True)

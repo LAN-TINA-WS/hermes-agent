@@ -272,7 +272,9 @@ class TurnController {
   idle() {
     this.endReasoningPhase()
     this.activeTools = []
+    this.reasoningTimer = clear(this.reasoningTimer)
     this.streamTimer = clear(this.streamTimer)
+    this.toolProgressTimer = clear(this.toolProgressTimer)
     this.bufRef = ''
     this.pendingSegmentTools = []
     this.segmentMessages = []
@@ -359,11 +361,11 @@ class TurnController {
     })
   }
 
-  private syncReasoningSegment() {
+  private syncReasoningSegment(publish = true): boolean {
     const thinking = this.activeReasoningText.trim()
 
     if (!thinking) {
-      return
+      return false
     }
 
     const msg: Msg = {
@@ -382,7 +384,11 @@ class TurnController {
       this.segmentMessages = this.segmentMessages.map((item, i) => (i === this.reasoningSegmentIndex ? msg : item))
     }
 
-    patchTurnState({ streamSegments: this.segmentMessages })
+    if (publish) {
+      patchTurnState({ streamSegments: this.segmentMessages })
+    }
+
+    return true
   }
 
   private closeReasoningSegment() {
@@ -409,6 +415,10 @@ class TurnController {
       this.activeReasoningText = split.reasoning
       patchTurnState({ reasoning: this.reasoningText, reasoningTokens: estimateTokensRough(this.reasoningText) })
       this.syncReasoningSegment()
+    } else if (this.activeReasoningText.trim()) {
+      // Flush any batched reasoning segment before pushing subsequent
+      // assistant/tool segments so chronological order is preserved.
+      this.syncReasoningSegment(false)
     }
 
     const msg: Msg = {
@@ -431,7 +441,11 @@ class TurnController {
 
   pulseReasoningStreaming() {
     this.reasoningStreamingTimer = clear(this.reasoningStreamingTimer)
-    patchTurnState({ reasoningActive: true, reasoningStreaming: true })
+    const cur = getTurnState()
+
+    if (!cur.reasoningActive || !cur.reasoningStreaming) {
+      patchTurnState({ reasoningActive: true, reasoningStreaming: true })
+    }
 
     this.reasoningStreamingTimer = setTimeout(() => {
       this.reasoningStreamingTimer = null
@@ -779,8 +793,11 @@ class TurnController {
       this.reasoningText = this.reasoningText.slice(-60_000)
     }
 
+    if (this.activeReasoningText.length > 80_000) {
+      this.activeReasoningText = this.activeReasoningText.slice(-60_000)
+    }
+
     this.scheduleReasoning()
-    this.syncReasoningSegment()
     this.pulseReasoningStreaming()
   }
 
@@ -867,6 +884,7 @@ class TurnController {
   }
 
   private publishToolState() {
+    this.toolProgressTimer = clear(this.toolProgressTimer)
     patchTurnState({
       streamPendingTools: this.pendingSegmentTools,
       tools: this.activeTools,
@@ -918,6 +936,7 @@ class TurnController {
   reset() {
     this.clearReasoning()
     this.clearStatusTimer()
+    this.toolProgressTimer = clear(this.toolProgressTimer)
     this.idle()
     this.bufRef = ''
     this.interrupted = false
@@ -949,9 +968,12 @@ class TurnController {
 
     this.reasoningTimer = setTimeout(() => {
       this.reasoningTimer = null
+      const segmentUpdated = this.syncReasoningSegment(false)
+
       patchTurnState({
         reasoning: this.reasoningText,
-        reasoningTokens: estimateTokensRough(this.reasoningText)
+        reasoningTokens: estimateTokensRough(this.reasoningText),
+        ...(segmentUpdated ? { streamSegments: this.segmentMessages } : {})
       })
     }, STREAM_BATCH_MS)
   }
@@ -980,6 +1002,7 @@ class TurnController {
   startMessage() {
     this.endReasoningPhase()
     this.clearReasoning()
+    this.toolProgressTimer = clear(this.toolProgressTimer)
     this.activeTools = []
     this.activeReasoningText = ''
     this.reasoningSegmentIndex = null

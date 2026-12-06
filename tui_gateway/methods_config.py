@@ -395,15 +395,12 @@ def _(rid, params: dict) -> dict:
         from hermes_cli.main import _has_any_provider_configured
 
         cache_key = ("setup.status", _setup_cache_sig(id(_has_any_provider_configured)))
-        now = time.monotonic()
-        with _setup_cache_lock:
-            cached = _setup_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < _SETUP_CACHE_TTL_S:
-            return _ok(rid, dict(cached[1]))
+        cached_payload = _setup_cache_get(cache_key)
+        if cached_payload is not None:
+            return _ok(rid, cached_payload)
 
         payload = {"provider_configured": bool(_has_any_provider_configured())}
-        with _setup_cache_lock:
-            _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+        _setup_cache_put(cache_key, payload)
         return _ok(rid, payload)
     except Exception as e:
         return _err(rid, 5016, str(e))
@@ -431,11 +428,9 @@ def _(rid, params: dict) -> dict:
             requested or "",
             _setup_cache_sig(id(resolve_runtime_provider), id(_has_any_provider_configured)),
         )
-        now = time.monotonic()
-        with _setup_cache_lock:
-            cached = _setup_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < _SETUP_CACHE_TTL_S:
-            return _ok(rid, dict(cached[1]))
+        cached_payload = _setup_cache_get(cache_key)
+        if cached_payload is not None:
+            return _ok(rid, cached_payload)
 
         runtime = resolve_runtime_provider(requested=requested)
         provider_configured = bool(_has_any_provider_configured())
@@ -453,8 +448,7 @@ def _(rid, params: dict) -> dict:
                 "error": "No Hermes provider is configured.",
                 "provider_configured": provider_configured,
             }
-            with _setup_cache_lock:
-                _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+            _setup_cache_put(cache_key, payload)
             return _ok(rid, payload)
 
         api_key = runtime.get("api_key")
@@ -475,8 +469,7 @@ def _(rid, params: dict) -> dict:
                 "error": f"No usable credentials found for {provider}.",
                 "provider_configured": provider_configured,
             }
-            with _setup_cache_lock:
-                _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+            _setup_cache_put(cache_key, payload)
             return _ok(rid, payload)
 
         payload = {
@@ -486,8 +479,7 @@ def _(rid, params: dict) -> dict:
             "source": runtime.get("source"),
             "provider_configured": provider_configured,
         }
-        with _setup_cache_lock:
-            _setup_cache[cache_key] = (time.monotonic(), dict(payload))
+        _setup_cache_put(cache_key, payload)
         return _ok(rid, payload)
     except Exception as e:
         return _ok(rid, {"ok": False, "error": str(e)})

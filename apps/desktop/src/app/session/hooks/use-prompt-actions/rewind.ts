@@ -14,10 +14,18 @@ import type { AppendMessage, ThreadMessage } from '@assistant-ui/react'
 import type { ClientSessionState } from '@/app/types'
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { translateNow } from '@/i18n'
-import { branchGroupForUser, type ChatMessage, chatMessageText, textPart } from '@/lib/chat-messages'
+import {
+  branchGroupForUser,
+  type ChatMessage,
+  chatMessageText,
+  isSyntheticNonCountableUserText,
+  textPart
+} from '@/lib/chat-messages'
+import { DATA_IMAGE_URL_RE } from '@/lib/embedded-images'
 
 import {
   appendText,
+  isFailedTurnAt,
   isSessionBusyError,
   visibleUserIndexAtOrdinal,
   visibleUserOrdinal,
@@ -178,13 +186,101 @@ export function activeReplyInsertionIndex(messages: ChatMessage[], streamId?: nu
   return hasOutput ? -1 : targetIndex
 }
 
-function messageReplayText(message: ChatMessage, fallbackText?: string): { bodyText: string; submitText: string } {
-  const bodyText = (chatMessageText(message).trim() || fallbackText?.trim() || '').trim()
-  const refs = (message.attachmentRefs ?? []).map(ref => ref.trim()).filter(Boolean)
-  const extraRefs = refs.filter(ref => !bodyText.includes(ref))
-  const submitText = [bodyText, ...extraRefs].filter(Boolean).join('\n').trim()
+function isInlineDataRef(ref: string): boolean {
+  const trimmed = ref.trim()
 
-  return { bodyText, submitText }
+  return DATA_IMAGE_URL_RE.test(trimmed) || /^data:/i.test(trimmed)
+}
+
+function isQueuedOrCorrectionId(id: string): boolean {
+  return (
+    id.startsWith('user-queued-') ||
+    id.startsWith('user-redirect-queued-') ||
+    id.startsWith('user-inflight-correction-')
+  )
+}
+
+function isSyntheticUserMessage(message: ChatMessage): boolean {
+  if (message.role !== 'user') {
+    return false
+  }
+
+  const text = chatMessageText(message).trim()
+
+  return Boolean(text) && isSyntheticNonCountableUserText(text)
+}
+
+function isNonRewindableMessage(message: ChatMessage): boolean {
+  return (
+    message.rewindable === false ||
+    Boolean(message.compacted) ||
+    isQueuedOrCorrectionId(message.id) ||
+    isSyntheticUserMessage(message)
+  )
+}
+
+/** True when `messages[userIndex]` is a trailing optimistic user prompt that
+ *  failed before reaching backend history (no durable rowId, followed only by
+ *  optional system notices and an errored assistant bubble). */
+export function isTrailingUnpersistedFailedTurn(messages: readonly ChatMessage[], userIndex: number): boolean {
+  const source = messages[userIndex]
+
+  if (!source || source.role !== 'user' || source.rowId !== undefined) {
+    return false
+  }
+
+  if (!isFailedTurnAt(messages, userIndex)) {
+    return false
+  }
+
+  return messages
+    .slice(userIndex + 1)
+    .every(m => m.hidden || m.role === 'system' || (m.role === 'assistant' && Boolean(m.error)))
+}
+
+export function isStaleTargetError(err: unknown): boolean {
+  return /no longer in session history|not in session history/i.test(err instanceof Error ? err.message : String(err))
+}
+
+/** Only allow a non-truncating resend when rewinding/editing a trailing
+ *  unpersisted user turn with no real assistant reply yet — never on an earlier
+ *  or persisted turn (doing so after compaction would append to the end while
+ *  the UI looks truncated). */
+export function canFallbackToPlainResend(
+  messages: readonly ChatMessage[],
+  plan: { isFailedTurn?: boolean; rowId?: number; sourceIndex: number }
+): boolean {
+  return (
+    !plan.isFailedTurn &&
+    plan.rowId === undefined &&
+    messages
+      .slice(plan.sourceIndex + 1)
+      .every(m => m.hidden || m.role === 'system' || (m.role === 'assistant' && Boolean(m.error)))
+  )
+}
+
+function messageReplayText(message: ChatMessage, fallbackText?: string): { expectedText: string; submitText: string } {
+  const displayBody = (chatMessageText(message).trim() || fallbackText?.trim() || '').trim()
+  const submittedBody = message.submittedText?.trim() || ''
+  const cleanSubmitted = submittedBody && !isInlineDataRef(submittedBody) ? submittedBody : ''
+  const cleanDisplay = displayBody && !isInlineDataRef(displayBody) ? displayBody : ''
+
+  const replayRefs = (message.replayRefs ?? []).map(ref => ref.trim()).filter(ref => ref && !isInlineDataRef(ref))
+  const displayRefs = (message.attachmentRefs ?? []).map(ref => ref.trim()).filter(ref => ref && !isInlineDataRef(ref))
+  const refs = replayRefs.length > 0 ? replayRefs : displayRefs
+
+  const baseBody = cleanSubmitted || cleanDisplay
+  const extraRefs = refs.filter(ref => !baseBody.includes(ref))
+  const submitText = [baseBody, ...extraRefs].filter(Boolean).join('\n').trim()
+
+  const explicitExpected = message.rewindExpectedText?.trim() || ''
+  const expectedText =
+    (explicitExpected && !isInlineDataRef(explicitExpected) ? explicitExpected : '') ||
+    cleanSubmitted ||
+    cleanDisplay ||
+    submitText
+
+  return { expectedText, submitText }
 }
 
 // ---------------------------------------------------------------------------
@@ -194,9 +290,10 @@ function messageReplayText(message: ChatMessage, fallbackText?: string): { bodyT
 export interface ReloadPlan {
   branchGroupId: string
   expectedText: string
+  isFailedTurn: boolean
   rowId?: number
   text: string
-  truncateOrdinal: number
+  truncateOrdinal: number | undefined
   userIndex: number
 }
 
@@ -214,11 +311,17 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
   const userIndex = parentIndex - userBack
   const userMessage = messages[userIndex]
 
-  if (!userMessage) {
+  if (!userMessage || isNonRewindableMessage(userMessage)) {
     return null
   }
 
-  const { bodyText, submitText } = messageReplayText(userMessage)
+  const isFailedTurn = isTrailingUnpersistedFailedTurn(messages, userIndex)
+
+  if (userMessage.rowId === undefined && isFailedTurnAt(messages, userIndex) && !isFailedTurn) {
+    return null
+  }
+
+  const { expectedText, submitText } = messageReplayText(userMessage)
 
   if (!submitText) {
     return null
@@ -231,18 +334,26 @@ export function planReload(messages: ChatMessage[], parentId: null | string): nu
 
   return {
     branchGroupId: targetAssistant?.branchGroupId ?? branchGroupForUser(userMessage),
-    expectedText: bodyText || submitText,
-    rowId: userMessage.rowId,
+    expectedText,
+    isFailedTurn,
+    rowId: isFailedTurn ? undefined : userMessage.rowId,
     text: submitText,
-    truncateOrdinal: visibleUserOrdinal(messages, userIndex),
+    truncateOrdinal: isFailedTurn ? undefined : visibleUserOrdinal(messages, userIndex),
     userIndex
   }
 }
 
-/** Optimistic reload state: keep the user turn, hide the branch's assistants. */
+/** Optimistic reload state: keep the user turn (clearing its soon-to-be-replaced
+ *  durable rowId so a subsequent rewind never sends a soft-deleted id), hide
+ *  the branch's assistants. */
 export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPlan): ClientSessionState {
   const nextUserIndex = state.messages.findIndex((m, i) => i > plan.userIndex && m.role === 'user')
   const end = nextUserIndex < 0 ? state.messages.length : nextUserIndex
+  const userMessage = state.messages[plan.userIndex]
+
+  const keptPrefix = userMessage
+    ? [...state.messages.slice(0, plan.userIndex), { ...userMessage, rowId: undefined }]
+    : state.messages.slice(0, plan.userIndex + 1)
 
   return {
     ...state,
@@ -251,7 +362,7 @@ export function applyReloadOptimistic(state: ClientSessionState, plan: ReloadPla
     interimBoundaryPending: false,
     interrupted: false,
     messages: [
-      ...state.messages.slice(0, plan.userIndex + 1),
+      ...keptPrefix,
       ...state.messages
         .slice(plan.userIndex + 1, end)
         .map(m => (m.role === 'assistant' ? { ...m, branchGroupId: plan.branchGroupId, hidden: true } : m))
@@ -275,10 +386,11 @@ export interface RestoreTarget {
 
 export interface RestorePlan {
   expectedText: string
+  isFailedTurn: boolean
   rowId?: number
   sourceIndex: number
   text: string
-  truncateOrdinal: number
+  truncateOrdinal: number | undefined
 }
 
 /** Resolve the user turn to rewind to; throws with a user-facing reason. */
@@ -293,25 +405,32 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
   // If the clicked id was stale AND the transcript is windowed, `target.userOrdinal`
   // is relative to the windowed tail rather than full `$messages`. When `target.text`
   // disagrees with `fallbackIndex`, prefer a unique exact-text match in `$messages`
-  // so we never silently slice an earlier turn.
+  // — and fail closed (-1) if ambiguous/missing so we never silently slice an
+  // unrelated earlier turn via a window-relative ordinal.
   const targetText = target?.text?.trim() || ''
 
-  if (idIndex < 0 && targetText) {
-    const fallbackMatchesText =
-      fallbackIndex >= 0 && chatMessageText(messages[fallbackIndex]).trim() === targetText
+  if (idIndex < 0) {
+    if (targetText) {
+      const fallbackMatchesText = fallbackIndex >= 0 && chatMessageText(messages[fallbackIndex]).trim() === targetText
 
-    if (!fallbackMatchesText) {
-      const textMatches = messages.reduce<number[]>((acc, message, idx) => {
-        if (message.role === 'user' && !message.hidden && chatMessageText(message).trim() === targetText) {
-          acc.push(idx)
-        }
+      if (!fallbackMatchesText) {
+        const textMatches = messages.reduce<number[]>((acc, message, idx) => {
+          if (
+            message.role === 'user' &&
+            !message.hidden &&
+            !isNonRewindableMessage(message) &&
+            chatMessageText(message).trim() === targetText
+          ) {
+            acc.push(idx)
+          }
 
-        return acc
-      }, [])
+          return acc
+        }, [])
 
-      if (textMatches.length === 1) {
-        fallbackIndex = textMatches[0]
+        fallbackIndex = textMatches.length === 1 ? textMatches[0] : -1
       }
+    } else if (fallbackIndex >= 0 && chatMessageText(messages[fallbackIndex]).trim() !== '') {
+      fallbackIndex = -1
     }
   }
 
@@ -322,7 +441,21 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
     throw new Error(translateNow('chatExtras.rewindMessageNotFound'))
   }
 
-  const { bodyText, submitText } = messageReplayText(source, target?.text)
+  if (isQueuedOrCorrectionId(source.id) || isSyntheticUserMessage(source)) {
+    throw new Error(translateNow('chatExtras.rewindMessageNotFound'))
+  }
+
+  if (source.rewindable === false || source.compacted) {
+    throw new Error(translateNow('notifications.errors.rewindCompactedOrArchived'))
+  }
+
+  const isFailedTurn = isTrailingUnpersistedFailedTurn(messages, sourceIndex)
+
+  if (source.rowId === undefined && isFailedTurnAt(messages, sourceIndex) && !isFailedTurn) {
+    throw new Error(translateNow('chatExtras.rewindMessageNotFound'))
+  }
+
+  const { expectedText, submitText } = messageReplayText(source, target?.text)
 
   if (!submitText) {
     throw new Error(translateNow('chatExtras.rewindEmptyMessage'))
@@ -332,11 +465,12 @@ export function planRestore(messages: ChatMessage[], messageId: string, target?:
   // `sourceIndex` is resolved. `target.userOrdinal` comes from `assistant-ui`'s
   // `s.thread.messages`, which is a windowed tail slice on long sessions — using
   // it directly silently slices the wrong turn or wipes the whole session (ordinal 0).
-  const truncateOrdinal = visibleUserOrdinal(messages, sourceIndex)
+  const truncateOrdinal = isFailedTurn ? undefined : visibleUserOrdinal(messages, sourceIndex)
 
   return {
-    expectedText: bodyText || submitText,
-    rowId: source.rowId,
+    expectedText,
+    isFailedTurn,
+    rowId: isFailedTurn ? undefined : source.rowId,
     sourceIndex,
     text: submitText,
     truncateOrdinal
@@ -366,22 +500,66 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
     return null
   }
 
-  const sourceIndex = messages.findIndex(m => m.id === sourceId)
+  let sourceIndex = messages.findIndex(m => m.id === sourceId)
+
+  // If hydration rotated the edited user message's id (`user-*` -> `row-*-user`)
+  // while the inline edit composer was open, anchor from `parentId` (the
+  // immediately preceding message) to find the next visible user message.
+  if (sourceIndex < 0 && edited.sourceId && edited.parentId) {
+    const parentIndex = messages.findIndex(m => m.id === edited.parentId)
+
+    if (parentIndex >= 0) {
+      for (let i = parentIndex + 1; i < messages.length; i += 1) {
+        const candidate = messages[i]
+
+        if (candidate.hidden || candidate.role === 'system') {
+          continue
+        }
+
+        if (candidate.role === 'user' && !isNonRewindableMessage(candidate)) {
+          sourceIndex = i
+        }
+
+        break
+      }
+    }
+  }
+
   const source = messages[sourceIndex]
 
-  if (!source || source.role !== 'user' || chatMessageText(source).trim() === text) {
+  if (!source || source.role !== 'user' || isNonRewindableMessage(source) || chatMessageText(source).trim() === text) {
     return null
   }
 
-  // Failed turn: the optimistic user msg never reached the gateway, so a
-  // truncate-by-ordinal would 422 — resubmit plainly instead.
-  const nextMessage = messages[sourceIndex + 1]
-  const isFailedTurn = nextMessage?.role === 'assistant' && Boolean(nextMessage.error)
-  const originalText = chatMessageText(source).trim()
+  // Trailing unpersisted failed turn: the optimistic user msg never reached the
+  // gateway, so a truncate-by-ordinal would 4018 — resubmit plainly instead.
+  const isFailedTurn = isTrailingUnpersistedFailedTurn(messages, sourceIndex)
+
+  if (source.rowId === undefined && isFailedTurnAt(messages, sourceIndex) && !isFailedTurn) {
+    return null
+  }
+
+  const { expectedText } = messageReplayText(source)
+
+  // Drop old out-of-band attachmentRefs (including inline `data:` image URLs)
+  // that the edited prompt text does not resubmit.
+  const keptAttachmentRefs = source.attachmentRefs?.filter(ref => {
+    const trimmed = ref.trim()
+
+    return Boolean(trimmed) && !isInlineDataRef(trimmed) && text.includes(trimmed)
+  })
 
   return {
-    editedMessage: { ...source, parts: [textPart(text)] },
-    expectedText: originalText,
+    editedMessage: {
+      ...source,
+      parts: [textPart(text)],
+      rowId: undefined,
+      submittedText: undefined,
+      rewindExpectedText: undefined,
+      replayRefs: undefined,
+      attachmentRefs: keptAttachmentRefs?.length ? keptAttachmentRefs : undefined
+    },
+    expectedText,
     isFailedTurn,
     rowId: isFailedTurn ? undefined : source.rowId,
     sourceIndex,
@@ -391,7 +569,9 @@ export function planEdit(messages: ChatMessage[], edited: AppendMessage): EditPl
 }
 
 /** Optimistic rewind-to state for restore/edit: drop everything after the
- *  source turn (edit swaps in the edited message; restore keeps the original).
+ *  source turn (edit swaps in the edited message; restore keeps the original),
+ *  and clear `rowId` on the resubmitted user message because the backend soft-
+ *  deletes/replaces that row and inserts a fresh AUTOINCREMENT id.
  *  Pass `holdInterrupted: true` when interrupting an active turn so late
  *  stream deltas/completion from the cancelled turn are dropped until the
  *  fresh rewound submit is accepted by the gateway. */
@@ -401,14 +581,22 @@ export function applyRewindOptimistic(
   editedMessage?: ChatMessage,
   holdInterrupted = false
 ): ClientSessionState {
+  const sourceMessage = state.messages[sourceIndex]
+
+  const keptMessage = editedMessage
+    ? { ...editedMessage, rowId: undefined }
+    : sourceMessage
+      ? { ...sourceMessage, rowId: undefined }
+      : undefined
+
   return {
     ...state,
     awaitingResponse: true,
     busy: true,
     interimBoundaryPending: false,
     interrupted: holdInterrupted,
-    messages: editedMessage
-      ? [...state.messages.slice(0, sourceIndex), editedMessage]
+    messages: keptMessage
+      ? [...state.messages.slice(0, sourceIndex), keptMessage]
       : state.messages.slice(0, sourceIndex + 1),
     pendingBranchGroup: null,
     sawAssistantPayload: false,

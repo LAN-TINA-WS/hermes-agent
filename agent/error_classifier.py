@@ -485,6 +485,9 @@ _CONTENT_POLICY_BLOCKED_PATTERNS = [
     # filter name and is narrow enough that billing / format / auth error
     # strings will not collide. See #32421.
     "new_sensitive",
+    # StepFun HTTP 451 safety/censorship refusal:
+    # {"type":"censorship_blocked","message":"The content you provided or machine outputted is blocked."}
+    "censorship_blocked",
 ]
 
 # Auth patterns (non-status-code signals)
@@ -689,31 +692,30 @@ def classify_api_error(
     # "context length exceeded") is only in the inner JSON.
     _raw_msg = str(error).lower()
     _body_msg = ""
+    _body_type = ""
     _metadata_msg = ""
     if isinstance(body, dict):
         _err_obj = body.get("error", {})
         if isinstance(_err_obj, dict):
             _body_msg = str(_err_obj.get("message") or "").lower()
-            # Parse metadata.raw for wrapped provider errors
+            # Parse metadata.raw for wrapped provider errors (JSON object,
+            # JSON array from Gemini/Vertex, flat dict, or plain text).
             _metadata = _err_obj.get("metadata", {})
             if isinstance(_metadata, dict):
-                _raw_json = _metadata.get("raw") or ""
-                if isinstance(_raw_json, str) and _raw_json.strip():
-                    try:
-                        import json
-                        _inner = json.loads(_raw_json)
-                        if isinstance(_inner, dict):
-                            _inner_err = _inner.get("error", {})
-                            if isinstance(_inner_err, dict):
-                                _metadata_msg = str(_inner_err.get("message") or "").lower()
-                    except (json.JSONDecodeError, TypeError):
-                        pass
+                _metadata_msg = _extract_openrouter_upstream_error(
+                    _metadata.get("raw")
+                ).lower()
         if not _body_msg:
             _body_msg = str(body.get("message") or "").lower()
+        _top_type = body.get("type")
+        if isinstance(_top_type, str) and _top_type.strip().lower() not in {"", "error"}:
+            _body_type = _top_type.strip().lower()
     # Combine all message sources for pattern matching
     parts = [_raw_msg]
     if _body_msg and _body_msg not in _raw_msg:
         parts.append(_body_msg)
+    if _body_type and _body_type not in _raw_msg and _body_type not in _body_msg:
+        parts.append(_body_type)
     if _metadata_msg and _metadata_msg not in _raw_msg and _metadata_msg not in _body_msg:
         parts.append(_metadata_msg)
     error_msg = " ".join(parts)
@@ -1157,6 +1159,24 @@ def _classify_by_status(
         )
 
     if status_code == 429:
+        # Check depleted-billing / zero-quota 429s BEFORE transient rate_limit.
+        # OpenAI returns HTTP 429 with error code ``insufficient_quota`` /
+        # "exceeded your current quota", and Gemini returns HTTP 429 with
+        # "limit: 0" when the free-tier / billing quota is 0. Retrying a
+        # depleted credential for 45-90s is futile — fail fast to billing
+        # credential rotation / fallback.
+        _code_lower_429 = error_code.lower()
+        if (
+            _code_lower_429 in _BILLING_ERROR_CODES
+            or any(p in error_msg for p in _BILLING_PATTERNS)
+            or "limit: 0" in error_msg
+        ):
+            return result_fn(
+                FailoverReason.billing,
+                retryable=False,
+                should_rotate_credential=True,
+                should_fallback=True,
+            )
         # Already checked long_context_tier above. Some providers (notably
         # Z.AI / Zhipu) reuse HTTP 429 for server-wide overload — same status
         # code as a true per-credential rate limit, but the credential is
@@ -1272,6 +1292,16 @@ def _classify_by_status(
     # aborts a 400 Bad Request.
     if status_code in {408, 499}:
         return result_fn(FailoverReason.timeout, retryable=True)
+
+    # 451 Unavailable For Legal Reasons — deterministic provider censorship /
+    # safety block (e.g. StepFun ``censorship_blocked``). Do not retry unchanged;
+    # fall back to another model/provider when available.
+    if status_code == 451:
+        return result_fn(
+            FailoverReason.content_policy_blocked,
+            retryable=False,
+            should_fallback=True,
+        )
 
     # Other 4xx — non-retryable
     if 400 <= status_code < 500:
@@ -1863,6 +1893,63 @@ def _extract_message(error: Exception, body: dict) -> str:
                 return reason.strip()[:500]
     # Fallback to str(error)
     return str(error)[:500]
+
+
+def _extract_openrouter_upstream_error(raw: Any) -> str:
+    """Extract an upstream provider error string from OpenRouter ``metadata.raw``.
+
+    Handles:
+      - Nested JSON objects: ``{"error": {"message": "...", ...}}``
+      - JSON arrays (Gemini/Vertex): ``[{"error": {"message": "..."}}]``
+      - Flat dicts: ``{"message": "..."}`` / ``{"detail": "..."}`` / ``{"error": "str"}``
+      - Non-JSON plain text strings
+    """
+    if raw is None:
+        return ""
+
+    def _from_obj(obj: Any) -> str:
+        if isinstance(obj, list):
+            parts: list[str] = []
+            for item in obj:
+                extracted = _from_obj(item)
+                if extracted:
+                    parts.append(extracted)
+            return " ".join(parts).strip()
+        if isinstance(obj, dict):
+            err = obj.get("error")
+            if isinstance(err, dict):
+                msg = str(err.get("message") or "").strip()
+                if msg:
+                    return msg
+                status = str(err.get("status") or err.get("code") or err.get("type") or "").strip()
+                if status:
+                    return status
+            elif isinstance(err, str) and err.strip():
+                return err.strip()
+            for key in ("message", "detail", "errorMessage", "reason"):
+                val = obj.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
+            return ""
+        if isinstance(obj, str):
+            return obj.strip()
+        return ""
+
+    if isinstance(raw, (dict, list)):
+        return _from_obj(raw)
+    if not isinstance(raw, str):
+        return ""
+    raw_stripped = raw.strip()
+    if not raw_stripped:
+        return ""
+    try:
+        import json
+
+        parsed = json.loads(raw_stripped)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw_stripped[:2000]
+    extracted = _from_obj(parsed)
+    return extracted if extracted else raw_stripped[:2000]
 
 
 def _is_openrouter_upstream_error(body: Any, provider: str) -> bool:

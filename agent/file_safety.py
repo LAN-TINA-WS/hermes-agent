@@ -25,12 +25,17 @@ def _hermes_root_path() -> Path:
         return Path(os.path.expanduser("~/.hermes"))
 
 
+def _norm_real(path: str | os.PathLike[str]) -> str:
+    """Canonicalize symlinks and platform case for safe path comparisons."""
+    return os.path.normcase(os.path.realpath(os.path.expanduser(str(path))))
+
+
 def build_write_denied_paths(home: str) -> set[str]:
     """Return exact sensitive paths that must never be written."""
     hermes_home = _hermes_home_path()
     hermes_root = _hermes_root_path()
     return {
-        os.path.realpath(p)
+        _norm_real(p)
         for p in [
             os.path.join(home, ".ssh", "authorized_keys"),
             os.path.join(home, ".ssh", "id_rsa"),
@@ -46,7 +51,9 @@ def build_write_denied_paths(home: str) -> set[str]:
             # Top-level Anthropic PKCE credential store remains sensitive even
             # when a profile is active; default/non-profile sessions still read it.
             str(hermes_root / ".anthropic_oauth.json"),
-            # Bitwarden Secrets Manager encrypted disk cache.
+            # Bitwarden Secrets Manager disk caches (plaintext and encrypted).
+            str(hermes_home / "cache" / "bws_cache.json"),
+            str(hermes_root / "cache" / "bws_cache.json"),
             str(hermes_home / "cache" / "bws_cache.enc.json"),
             str(hermes_root / "cache" / "bws_cache.enc.json"),
             os.path.join(home, ".netrc"),
@@ -64,7 +71,7 @@ def build_write_denied_paths(home: str) -> set[str]:
 def build_write_denied_prefixes(home: str) -> list[str]:
     """Return sensitive directory prefixes that must never be written."""
     return [
-        os.path.realpath(p) + os.sep
+        _norm_real(p) + os.sep
         for p in [
             os.path.join(home, ".ssh"),
             os.path.join(home, ".aws"),
@@ -100,13 +107,14 @@ def get_safe_write_roots() -> set[str]:
 
 def _classify_write_denial(path: str) -> Optional[str]:
     """Return ``'credential'``, ``'safe_root'``, or ``None`` if writes are allowed."""
-    home = os.path.realpath(os.path.expanduser("~"))
-    resolved = os.path.realpath(os.path.expanduser(str(path)))
+    home = _norm_real("~")
+    resolved = _norm_real(path)
 
-    if resolved in build_write_denied_paths(home):
+    denied_paths = {os.path.normcase(p) for p in build_write_denied_paths(home)}
+    if resolved in denied_paths:
         return "credential"
     for prefix in build_write_denied_prefixes(home):
-        if resolved.startswith(prefix):
+        if resolved.startswith(os.path.normcase(prefix)):
             return "credential"
 
     mcp_tokens_dir_name = "mcp-tokens"
@@ -114,7 +122,7 @@ def _classify_write_denial(path: str) -> Optional[str]:
     hermes_dirs = []
     for base in (_hermes_home_path(), _hermes_root_path()):
         try:
-            real = os.path.realpath(base)
+            real = _norm_real(base)
             if real not in hermes_dirs:
                 hermes_dirs.append(real)
         except Exception:
@@ -125,27 +133,27 @@ def _classify_write_denial(path: str) -> Optional[str]:
         # generic file tools rewrite state.db or legacy JSON snapshots can
         # falsify conversation history and invalidate resume/compression state.
         try:
-            if resolved == os.path.realpath(os.path.join(base_real, "state.db")):
+            if resolved == _norm_real(os.path.join(base_real, "state.db")):
                 return True
-            sessions_real = os.path.realpath(os.path.join(base_real, "sessions"))
+            sessions_real = _norm_real(os.path.join(base_real, "sessions"))
             if resolved == sessions_real or resolved.startswith(sessions_real + os.sep):
                 return True
         except Exception:
             pass
         try:
-            mcp_real = os.path.realpath(os.path.join(base_real, mcp_tokens_dir_name))
+            mcp_real = _norm_real(os.path.join(base_real, mcp_tokens_dir_name))
             if resolved == mcp_real or resolved.startswith(mcp_real + os.sep):
                 return "credential"
         except Exception:
             pass
         try:
-            pairing_real = os.path.realpath(os.path.join(base_real, "pairing"))
+            pairing_real = _norm_real(os.path.join(base_real, "pairing"))
             if resolved == pairing_real or resolved.startswith(pairing_real + os.sep):
                 return "credential"
         except Exception:
             pass
 
-    safe_roots = get_safe_write_roots()
+    safe_roots = {os.path.normcase(r) for r in get_safe_write_roots()}
     if safe_roots:
         allowed = False
         for safe_root in safe_roots:
@@ -278,10 +286,10 @@ def get_read_block_error(path: str) -> Optional[str]:
         ".env",
         "webhook_subscriptions.json",
         os.path.join("auth", "google_oauth.json"),
-        # Bitwarden Secrets Manager disk cache: stores plaintext secret values
-        # to avoid re-fetching across back-to-back CLI invocations. The file
-        # was introduced by #31968 but not added to this guard.
+        # Bitwarden Secrets Manager disk caches (plaintext and encrypted):
+        # store cached secrets to avoid re-fetching across CLI invocations.
         os.path.join("cache", "bws_cache.json"),
+        os.path.join("cache", "bws_cache.enc.json"),
     )
     for hd in hermes_dirs:
         for name in credential_file_names:

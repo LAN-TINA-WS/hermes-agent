@@ -44,6 +44,7 @@ breaking changes (renaming ``providers``, changing ``models`` shape).
 
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import threading
@@ -54,7 +55,7 @@ from pathlib import Path
 from typing import Any
 
 from hermes_cli import __version__ as _HERMES_VERSION
-from utils import atomic_replace
+from utils import atomic_json_write, atomic_replace
 
 logger = logging.getLogger(__name__)
 
@@ -82,9 +83,17 @@ _HERMES_USER_AGENT = f"hermes-cli/{_HERMES_VERSION}"
 
 # In-process cache to avoid repeated disk + parse work across multiple
 # calls within the same session. Invalidated by TTL against the disk file's
-# mtime, so calling code never has to think about this.
+# mtime and keyed by (cache_path, url) so profile/config switches never collide.
+_catalog_cache_lock = threading.Lock()
 _catalog_cache: dict[str, Any] | None = None
 _catalog_cache_source_mtime: float = 0.0
+_catalog_cache_key: tuple[str, str] | None = None
+
+# Negative-failure TTL cache so an unreachable remote manifest (e.g. offline
+# or firewalled host with no disk cache yet) does not stall every /model
+# picker open for 2 × DEFAULT_FETCH_TIMEOUT seconds.
+_CATALOG_FAILURE_TTL_SECONDS = 300.0
+_catalog_failure_cache: dict[tuple[str, str], float] = {}
 
 
 # ---------------------------------------------------------------------------
@@ -221,11 +230,7 @@ def _write_disk_cache(data: dict[str, Any]) -> None:
     path = _cache_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2)
-            fh.write("\n")
-        atomic_replace(tmp, path)
+        atomic_json_write(path, data, indent=2)
     except OSError as exc:
         logger.info("model catalog cache write failed: %s", exc)
 
@@ -245,6 +250,8 @@ def _spawn_catalog_swr_refresh(url: str) -> None:
             return
         _catalog_swr_inflight = True
 
+    ctx = contextvars.copy_context()
+
     def _refresh() -> None:
         global _catalog_swr_inflight
         try:
@@ -257,7 +264,9 @@ def _spawn_catalog_swr_refresh(url: str) -> None:
             with _catalog_swr_lock:
                 _catalog_swr_inflight = False
 
-    threading.Thread(target=_refresh, daemon=True, name="model-catalog-swr").start()
+    threading.Thread(
+        target=ctx.run, args=(_refresh,), daemon=True, name="model-catalog-swr"
+    ).start()
 
 
 # ---------------------------------------------------------------------------
@@ -271,61 +280,83 @@ def get_catalog(*, force_refresh: bool = False) -> dict[str, Any]:
     Callers should treat a missing provider/model as "use the in-repo fallback"
     — never raise from this function so the CLI keeps working offline.
     """
-    global _catalog_cache, _catalog_cache_source_mtime
+    global _catalog_cache, _catalog_cache_source_mtime, _catalog_cache_key
 
     cfg = _load_catalog_config()
     if not cfg["enabled"]:
         return {}
 
     ttl_seconds = max(0.0, cfg["ttl_hours"] * 3600.0)
+    cache_key = (str(_cache_path()), cfg["url"])
 
     disk_data, disk_mtime = _read_disk_cache()
     now = time.time()
     disk_fresh = disk_data is not None and (now - disk_mtime) < ttl_seconds
 
-    # In-process cache hit: disk hasn't changed since we loaded it and still fresh.
-    if (
-        not force_refresh
-        and _catalog_cache is not None
-        and disk_data is not None
-        and disk_mtime == _catalog_cache_source_mtime
-        and disk_fresh
-    ):
-        return _catalog_cache
+    with _catalog_cache_lock:
+        # In-process cache hit: disk hasn't changed since we loaded it and still fresh.
+        if (
+            not force_refresh
+            and _catalog_cache is not None
+            and _catalog_cache_key == cache_key
+            and disk_data is not None
+            and disk_mtime == _catalog_cache_source_mtime
+            and disk_fresh
+        ):
+            return _catalog_cache
 
-    # Disk is fresh enough — use it without a network hit.
-    if not force_refresh and disk_fresh and disk_data is not None:
-        _catalog_cache = disk_data
-        _catalog_cache_source_mtime = disk_mtime
-        return disk_data
+        # Disk is fresh enough — use it without a network hit.
+        if not force_refresh and disk_fresh and disk_data is not None:
+            _catalog_cache = disk_data
+            _catalog_cache_source_mtime = disk_mtime
+            _catalog_cache_key = cache_key
+            return disk_data
 
-    # Stale-while-revalidate: an expired disk copy is served immediately and
-    # refreshed off-thread, so interactive surfaces (the /model picker calls
-    # this via get_curated_nous_model_ids on every open) never block on the
-    # manifest fetch. Only a cold cache (no disk copy at all) still blocks.
-    if not force_refresh and disk_data is not None:
-        _catalog_cache = disk_data
-        _catalog_cache_source_mtime = disk_mtime
-        _spawn_catalog_swr_refresh(cfg["url"])
-        return disk_data
+        # Stale-while-revalidate: an expired disk copy is served immediately and
+        # refreshed off-thread, so interactive surfaces (the /model picker calls
+        # this via get_curated_nous_model_ids on every open) never block on the
+        # manifest fetch. Only a cold cache (no disk copy at all) still blocks.
+        if not force_refresh and disk_data is not None:
+            _catalog_cache = disk_data
+            _catalog_cache_source_mtime = disk_mtime
+            _catalog_cache_key = cache_key
+            _spawn_catalog_swr_refresh(cfg["url"])
+            return disk_data
+
+        # Negative-failure TTL cache: if a cold fetch recently failed, return
+        # empty immediately instead of stalling another 16s on every open.
+        if not force_refresh:
+            failed_at = _catalog_failure_cache.get(cache_key)
+            if (
+                failed_at is not None
+                and (time.monotonic() - failed_at) < _CATALOG_FAILURE_TTL_SECONDS
+            ):
+                return {}
 
     # Need to (re)fetch. If it fails, fall back to any stale disk copy.
     fetched = _fetch_manifest_with_fallback(cfg["url"], DEFAULT_FETCH_TIMEOUT)
     if fetched is not None:
         _write_disk_cache(fetched)
         new_disk_data, new_mtime = _read_disk_cache()
-        if new_disk_data is not None:
-            _catalog_cache = new_disk_data
-            _catalog_cache_source_mtime = new_mtime
-            return new_disk_data
-        _catalog_cache = fetched
-        _catalog_cache_source_mtime = now
-        return fetched
+        with _catalog_cache_lock:
+            _catalog_failure_cache.pop(cache_key, None)
+            if new_disk_data is not None:
+                _catalog_cache = new_disk_data
+                _catalog_cache_source_mtime = new_mtime
+                _catalog_cache_key = cache_key
+                return new_disk_data
+            _catalog_cache = fetched
+            _catalog_cache_source_mtime = now
+            _catalog_cache_key = cache_key
+            return fetched
 
-    if disk_data is not None:
-        _catalog_cache = disk_data
-        _catalog_cache_source_mtime = disk_mtime
-        return disk_data
+    with _catalog_cache_lock:
+        _catalog_failure_cache[cache_key] = time.monotonic()
+        if disk_data is not None:
+            _catalog_cache = disk_data
+            _catalog_cache_source_mtime = disk_mtime
+            _catalog_cache_key = cache_key
+            return disk_data
 
     return {}
 
@@ -421,11 +452,14 @@ def get_default_model_from_cache(provider: str) -> str | None:
     when no cached manifest exists (fresh install, offline), returns None and
     the caller falls back to the in-repo constant.
     """
-    if _catalog_cache is not None:
-        block = _catalog_cache.get("providers", {}).get(provider)
-        found = _default_model_from_block(block)
-        if found:
-            return found
+    cfg = _load_catalog_config()
+    cache_key = (str(_cache_path()), cfg["url"])
+    with _catalog_cache_lock:
+        if _catalog_cache is not None and _catalog_cache_key == cache_key:
+            block = _catalog_cache.get("providers", {}).get(provider)
+            found = _default_model_from_block(block)
+            if found:
+                return found
     disk_data, _mtime = _read_disk_cache()
     if disk_data is not None:
         block = disk_data.get("providers", {}).get(provider)
@@ -466,6 +500,9 @@ def seed_cache_from_checkout(project_root: "Path | str") -> bool:
 
 def reset_cache() -> None:
     """Clear the in-process cache. Used by tests and ``hermes model --refresh``."""
-    global _catalog_cache, _catalog_cache_source_mtime
-    _catalog_cache = None
-    _catalog_cache_source_mtime = 0.0
+    global _catalog_cache, _catalog_cache_source_mtime, _catalog_cache_key
+    with _catalog_cache_lock:
+        _catalog_cache = None
+        _catalog_cache_source_mtime = 0.0
+        _catalog_cache_key = None
+        _catalog_failure_cache.clear()

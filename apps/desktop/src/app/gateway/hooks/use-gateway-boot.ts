@@ -35,12 +35,20 @@ import {
   $sessions,
   ensureDefaultWorkspaceCwd,
   sessionMatchesStoredId,
+  setAwaitingResponse,
+  setBusy,
   setConnection,
   setCurrentBranch,
   setCurrentCwd,
-  setSessionsLoading
+  setSessionsLoading,
+  setTurnStartedAt
 } from '@/store/session'
-import { $liveSessionProfiles, $sessionStates, resetTileRuntimeBindings } from '@/store/session-states'
+import {
+  $liveSessionProfiles,
+  $sessionStates,
+  resetTileRuntimeBindings,
+  settleAllBusySessionStates
+} from '@/store/session-states'
 import type { RpcEvent } from '@/types/hermes'
 
 import { stashGatewaySurvivor, survivorIsStale, takeGatewaySurvivor } from './gateway-hmr-survivor'
@@ -572,6 +580,13 @@ export function useGatewayBoot({
       if ($gatewaySwitching.get()) {
         return
       }
+
+      // Settle every in-flight session and foreground busy flag so a post-boot
+      // backend crash never permanently strands spinners or locks prompt submit.
+      settleAllBusySessionStates()
+      setBusy(false)
+      setAwaitingResponse(false)
+      setTurnStartedAt(null)
 
       if ($desktopBoot.get().running || $desktopBoot.get().visible) {
         failDesktopBoot(translateNow('boot.errors.backgroundExitedDuringStartup'))

@@ -24,6 +24,8 @@ import shutil
 import subprocess
 from typing import Dict, List
 
+from hermes_cli._subprocess_compat import windows_hide_flags
+
 _GIT_TIMEOUT = 15
 _MAX_UNTRACKED_FILES = 50  # sanity cap so a node_modules explosion can't hang us
 
@@ -34,9 +36,15 @@ def _run(args: List[str], cwd: str, timeout: int = _GIT_TIMEOUT):
     """Run git, returning (returncode, stdout). Never raises on git failure."""
     proc = subprocess.run(
         ["git", "-c", "core.quotePath=false", *args],
-        cwd=cwd, capture_output=True, text=True, timeout=timeout,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        creationflags=windows_hide_flags(),
     )
-    return proc.returncode, proc.stdout
+    return proc.returncode, proc.stdout or ""
 
 
 def _untracked_files(cwd: str) -> List[str]:

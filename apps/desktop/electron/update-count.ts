@@ -1,16 +1,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+import { assertSafeGitBranchRef } from './git-ref-validation'
+
 interface GitCommandResult {
   code: number
   stdout: string
   stderr: string
 }
 
-type RunGitFn = (
-  args: string[],
-  options?: { cwd?: string; timeoutMs?: number }
-) => Promise<GitCommandResult>
+type RunGitFn = (args: string[], options?: { cwd?: string; timeoutMs?: number }) => Promise<GitCommandResult>
 
 interface ResolvedUpdateTarget {
   ref: string
@@ -137,11 +136,7 @@ async function resolveUpdateTargetRef(
   return null
 }
 
-async function readGitCommitLog(
-  runGitFn: RunGitFn,
-  cwd: string,
-  targetRef: string
-): Promise<UpdateCommitEntry[]> {
+async function readGitCommitLog(runGitFn: RunGitFn, cwd: string, targetRef: string): Promise<UpdateCommitEntry[]> {
   const SEP = '\x1f'
   const REC = '\x1e'
 
@@ -194,6 +189,20 @@ function resolveBehindCount({ countStr, currentSha, targetSha, isShallow, hasMer
   return Number.parseInt(countStr, 10) || 0
 }
 
+function parseDesktopUpdateBranch(rawBranch: unknown, defaultBranch: string): string {
+  const trimmed = typeof rawBranch === 'string' ? rawBranch.trim() : ''
+
+  if (!trimmed) {
+    return defaultBranch
+  }
+
+  try {
+    return assertSafeGitBranchRef(trimmed, 'update branch')
+  } catch {
+    return defaultBranch
+  }
+}
+
 async function evaluateGitUpdateCheck({
   updateRoot,
   branch,
@@ -203,12 +212,13 @@ async function evaluateGitUpdateCheck({
   branch: string
   runGitFn: RunGitFn
 }) {
-  const fetched = await runGitFn(['fetch', '--quiet', 'origin', branch], { cwd: updateRoot })
+  const safeBranch = assertSafeGitBranchRef(branch, 'update branch')
+  const fetched = await runGitFn(['fetch', '--quiet', '--', 'origin', safeBranch], { cwd: updateRoot })
 
   if (fetched.code !== 0) {
     return {
       supported: true,
-      branch,
+      branch: safeBranch,
       error: 'fetch-failed',
       message: firstLine(fetched.stderr) || 'git fetch failed.',
       hermesRoot: updateRoot,
@@ -216,14 +226,14 @@ async function evaluateGitUpdateCheck({
     }
   }
 
-  const target = await resolveUpdateTargetRef(runGitFn, updateRoot, branch)
+  const target = await resolveUpdateTargetRef(runGitFn, updateRoot, safeBranch)
 
   if (!target) {
     return {
       supported: true,
-      branch,
+      branch: safeBranch,
       error: 'target-ref-unresolved',
-      message: `Unable to resolve fetched target ref for origin/${branch}.`,
+      message: `Unable to resolve fetched target ref for origin/${safeBranch}.`,
       hermesRoot: updateRoot,
       fetchedAt: Date.now()
     }
@@ -258,7 +268,7 @@ async function evaluateGitUpdateCheck({
     if (parsedCount === null) {
       return {
         supported: true,
-        branch,
+        branch: safeBranch,
         error: 'rev-list-failed',
         message: firstLine(countRes.stderr) || `Failed to count commits between HEAD and ${target.ref}.`,
         hermesRoot: updateRoot,
@@ -281,7 +291,7 @@ async function evaluateGitUpdateCheck({
 
   return {
     supported: true,
-    branch,
+    branch: safeBranch,
     currentBranch,
     behind,
     currentSha,
@@ -293,12 +303,142 @@ async function evaluateGitUpdateCheck({
   }
 }
 
+// ── Pre-flight state.db integrity guard (#68474) ─────────────────────
+// Asynchronously verify state.db and snapshot state.db alongside any SQLite
+// WAL/SHM sidecars (-wal / -shm) AFTER backends are quiesced so we never block
+// the Electron main thread or capture a torn/stale WAL snapshot.
+async function preflightStateDbAsync(
+  hermesHome: string,
+  rememberLog: (msg: string) => void,
+  fsImpl: typeof fs = fs
+): Promise<{ backupPath: string | null; walCopied: boolean; shmCopied: boolean }> {
+  const stateDbPath = path.join(hermesHome, 'state.db')
+  let stat: fs.Stats
+
+  try {
+    stat = await fsImpl.promises.stat(stateDbPath)
+  } catch (err: any) {
+    if (err?.code === 'ENOENT') {
+      rememberLog('[updates] state.db pre-flight: not found (fresh install?)')
+
+      return { backupPath: null, shmCopied: false, walCopied: false }
+    }
+
+    rememberLog(`[updates] could not stat state.db before update: ${err?.message || err}`)
+
+    return { backupPath: null, shmCopied: false, walCopied: false }
+  }
+
+  if (!stat.isFile()) {
+    rememberLog('[updates] state.db pre-flight: not a regular file')
+
+    return { backupPath: null, shmCopied: false, walCopied: false }
+  }
+
+  if (stat.size <= 100) {
+    rememberLog(`[updates] state.db too small (${stat.size} bytes) for a valid SQLite database`)
+
+    return { backupPath: null, shmCopied: false, walCopied: false }
+  }
+
+  try {
+    const header = Buffer.alloc(16)
+    const handle = await fsImpl.promises.open(stateDbPath, 'r')
+
+    try {
+      await handle.read(header, 0, 16, 0)
+    } finally {
+      await handle.close()
+    }
+
+    const expectedHeader = Buffer.from('SQLite format 3\0')
+    const headerOk = header.equals(expectedHeader)
+
+    rememberLog(
+      `[updates] state.db pre-flight: size=${stat.size}, ` + `headerOk=${headerOk}, headerHex=${header.toString('hex')}`
+    )
+
+    if (!headerOk) {
+      rememberLog(
+        '[updates] state.db header is INVALID before update — ' +
+          'this indicates pre-existing corruption or a concurrent write issue'
+      )
+    }
+
+    const ts = new Date().toISOString().replace(/[:.]/g, '-')
+    const emergencyPath = path.join(hermesHome, `state.db.pre-update-emergency-${ts}.bak`)
+
+    try {
+      await fsImpl.promises.copyFile(stateDbPath, emergencyPath)
+
+      const copyCompanion = async (suffix: '-wal' | '-shm'): Promise<boolean> => {
+        try {
+          await fsImpl.promises.copyFile(`${stateDbPath}${suffix}`, `${emergencyPath}${suffix}`)
+
+          return true
+        } catch (err: any) {
+          if (err?.code !== 'ENOENT') {
+            rememberLog(`[updates] emergency state.db${suffix} backup skipped: ${err?.message || err}`)
+          }
+
+          return false
+        }
+      }
+
+      const [walCopied, shmCopied] = await Promise.all([copyCompanion('-wal'), copyCompanion('-shm')])
+      const emergStat = await fsImpl.promises.stat(emergencyPath)
+      const companionNote = [walCopied ? '+wal' : '', shmCopied ? '+shm' : ''].filter(Boolean).join('')
+
+      rememberLog(
+        `[updates] emergency state.db backup: ${emergencyPath} ` +
+          `(${emergStat.size} bytes${companionNote ? `, ${companionNote}` : ''})`
+      )
+
+      // Prune to the 2 most recent emergency backups (plus their WAL/SHM companions).
+      try {
+        const homeDir = await fsImpl.promises.readdir(hermesHome)
+        const backups = homeDir
+          .filter(
+            f =>
+              f.startsWith('state.db.pre-update-emergency-') && f.endsWith('.bak') && f !== path.basename(emergencyPath)
+          )
+          .sort()
+          .reverse()
+
+        for (const old of backups.slice(2)) {
+          for (const suffix of ['', '-wal', '-shm']) {
+            try {
+              await fsImpl.promises.unlink(path.join(hermesHome, `${old}${suffix}`))
+            } catch {
+              void 0
+            }
+          }
+        }
+      } catch {
+        void 0
+      }
+
+      return { backupPath: emergencyPath, shmCopied, walCopied }
+    } catch (copyErr: any) {
+      rememberLog(`[updates] emergency state.db backup failed: ${copyErr?.message || copyErr}`)
+
+      return { backupPath: null, shmCopied: false, walCopied: false }
+    }
+  } catch (statErr: any) {
+    rememberLog(`[updates] could not read state.db before update: ${statErr?.message || statErr}`)
+
+    return { backupPath: null, shmCopied: false, walCopied: false }
+  }
+}
+
 export {
   evaluateGitUpdateCheck,
   isGitCheckoutAsync,
   isGitCheckoutSync,
   parseCommitCount,
+  parseDesktopUpdateBranch,
   pickGitUpdateRoot,
+  preflightStateDbAsync,
   readGitCommitLog,
   resolveBehindCount,
   resolveUpdateTargetRef,

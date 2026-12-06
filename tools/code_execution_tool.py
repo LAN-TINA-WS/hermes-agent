@@ -1375,6 +1375,9 @@ def execute_code(
     server_sock = None
     proc = None
     stop_event = threading.Event()
+    pipe_stop_event = threading.Event()
+    stdout_reader = None
+    stderr_reader = None
 
     try:
         # Write the auto-generated hermes_tools module.
@@ -1516,14 +1519,112 @@ def execute_code(
         _STDOUT_HEAD_BYTES = int(MAX_STDOUT_BYTES * 0.4)   # 40% head
         _STDOUT_TAIL_BYTES = MAX_STDOUT_BYTES - _STDOUT_HEAD_BYTES  # 60% tail
 
+        def _iter_pipe_chunks(pipe):
+            """Yield raw byte chunks from ``pipe`` without blocking forever on
+            orphaned grandchild pipe holders.
+
+            On Windows, a blocking ``pipe.read()``/``os.read()`` holds UCRT's
+            per-fd ``_lock_fhandle`` so closing the stream from the main thread
+            deadlocks permanently if a background grandchild inherited stdout or
+            stderr. Poll via ``PeekNamedPipe`` and read only the currently
+            available byte count.
+            """
+            if pipe is None:
+                return
+            fileno_fn = getattr(pipe, "fileno", None)
+            try:
+                fd = fileno_fn() if callable(fileno_fn) else None
+            except Exception:
+                fd = None
+            if not isinstance(fd, int) or fd < 0:
+                while not pipe_stop_event.is_set():
+                    data = pipe.read(4096)
+                    if not data:
+                        break
+                    yield data
+                return
+
+            if _IS_WINDOWS:
+                import msvcrt
+                from tools.environments.base import (
+                    _WIN_ERROR_INVALID_FUNCTION,
+                    _WIN_ERROR_INVALID_HANDLE,
+                    _windows_peek_named_pipe,
+                )
+
+                pipe_handle = None
+                try:
+                    candidate_handle = msvcrt.get_osfhandle(fd)
+                    ok, _avail, err = _windows_peek_named_pipe(candidate_handle)
+                    if ok or err not in (
+                        _WIN_ERROR_INVALID_FUNCTION,
+                        _WIN_ERROR_INVALID_HANDLE,
+                    ):
+                        pipe_handle = candidate_handle
+                except (OSError, ValueError):
+                    pipe_handle = None
+
+                if pipe_handle is not None:
+                    idle_after_exit = 0
+                    poll_sleep = 0.005
+                    while True:
+                        ok, avail, _err = _windows_peek_named_pipe(pipe_handle)
+                        if ok and avail > 0:
+                            data = os.read(fd, min(4096, avail))
+                            if not data:
+                                break
+                            yield data
+                            idle_after_exit = 0
+                            poll_sleep = 0.005
+                            continue
+                        if not ok:
+                            break
+                        if pipe_stop_event.is_set():
+                            break
+                        if proc.poll() is not None:
+                            idle_after_exit += 1
+                            if idle_after_exit >= 3:
+                                break
+                            pipe_stop_event.wait(0.1)
+                        else:
+                            idle_after_exit = 0
+                            pipe_stop_event.wait(poll_sleep)
+                            poll_sleep = min(poll_sleep * 1.5, 0.05)
+                    return
+
+                while not pipe_stop_event.is_set():
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    yield data
+                return
+
+            import select as _select
+
+            idle_after_exit = 0
+            while True:
+                try:
+                    ready, _, _ = _select.select([fd], [], [], 0.1)
+                except (ValueError, OSError):
+                    break
+                if ready:
+                    data = os.read(fd, 4096)
+                    if not data:
+                        break
+                    yield data
+                    idle_after_exit = 0
+                elif pipe_stop_event.is_set():
+                    break
+                elif proc.poll() is not None:
+                    idle_after_exit += 1
+                    if idle_after_exit >= 3:
+                        break
+
         def _drain(pipe, chunks, max_bytes):
             """Simple head-only drain (used for stderr)."""
             total = 0
             try:
-                while True:
-                    data = pipe.read(4096)
-                    if not data:
-                        break
+                for data in _iter_pipe_chunks(pipe):
                     if total < max_bytes:
                         keep = max_bytes - total
                         chunks.append(data[:keep])
@@ -1540,10 +1641,7 @@ def execute_code(
             tail_buf = deque()
             tail_collected = 0
             try:
-                while True:
-                    data = pipe.read(4096)
-                    if not data:
-                        break
+                for data in _iter_pipe_chunks(pipe):
                     total_ref[0] += len(data)
                     # Fill head buffer first
                     if head_collected < head_bytes:
@@ -1614,8 +1712,16 @@ def execute_code(
             poll_interval = min(0.2, poll_interval * 1.5)
 
         # Wait for readers to finish draining
+        if status in ("timeout", "interrupted"):
+            pipe_stop_event.set()
         stdout_reader.join(timeout=3)
         stderr_reader.join(timeout=3)
+        if stdout_reader.is_alive() or stderr_reader.is_alive():
+            pipe_stop_event.set()
+            if stdout_reader.is_alive():
+                stdout_reader.join(timeout=1)
+            if stderr_reader.is_alive():
+                stderr_reader.join(timeout=1)
 
         stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
 
@@ -1719,8 +1825,17 @@ def execute_code(
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 pass
-            for _stream in (proc.stdout, proc.stderr):
-                if _stream is not None:
+            pipe_stop_event.set()
+            for _reader in (stdout_reader, stderr_reader):
+                if _reader is not None and _reader.is_alive():
+                    _reader.join(timeout=1)
+            # Never close a pipe whose reader thread is still alive: on Windows
+            # UCRT, closing an fd held by a blocked read deadlocks on _lock_fhandle.
+            for _stream, _reader in (
+                (proc.stdout, stdout_reader),
+                (proc.stderr, stderr_reader),
+            ):
+                if _stream is not None and (_reader is None or not _reader.is_alive()):
                     try:
                         _stream.close()
                     except OSError:

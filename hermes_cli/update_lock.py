@@ -50,8 +50,10 @@ Two mechanisms recognize the orchestrating parent, and either suffices:
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -168,20 +170,15 @@ class UpdateHolder:
     age_seconds: float
 
 
-def read_live_update(*, path: Path | None = None) -> UpdateHolder | None:
-    """Return the live update holding the lock, or ``None``.
+_FRESH_MARKER_RETRY_WINDOW_SECONDS = 0.05
+_FRESH_MARKER_RETRY_DELAY_SECONDS = 0.01
+_OPEN_EXCL_FLAGS = (
+    os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+)
 
-    Mirrors ``readLiveUpdateMarker`` in ``electron/update-marker.ts``: absent,
-    unreadable, malformed, dead-pid, and past-the-ceiling all mean "no live
-    update", and a stale marker file is deleted so it can't strand future runs.
-    Never raises.
-    """
-    marker = path or update_marker_path()
-    try:
-        raw = marker.read_text(encoding="utf-8")
-    except OSError:
-        return None  # absent or unreadable => no live update
 
+def _parse_marker_body(raw: str) -> tuple[int, float]:
+    """Parse ``<pid>\\n<started_at>`` marker text into ``(pid, started_at)``."""
     lines = raw.splitlines()
     try:
         pid = int(lines[0].strip())
@@ -191,13 +188,153 @@ def read_live_update(*, path: Path | None = None) -> UpdateHolder | None:
         started_at = float(lines[1].strip())
     except (IndexError, ValueError):
         started_at = float("-inf")
+    return pid, started_at
+
+
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write to update marker")
+        written += n
+
+
+def _unlink_if_unchanged(
+    marker: Path, expected_sig: tuple[int, int, int]
+) -> bool:
+    """Unlink *marker* only if ``(st_ino, st_mtime_ns, st_size)`` still matches.
+
+    Prevents the ABA stale-reclaim race where reader B observes a dead marker,
+    process A reclaims it with a fresh live marker, and then B unlinks A's
+    brand-new live marker.
+    """
+    try:
+        cur = marker.stat()
+    except OSError:
+        return False
+    if (cur.st_ino, cur.st_mtime_ns, cur.st_size) != expected_sig:
+        return False
+    try:
+        marker.unlink()
+        return True
+    except OSError:
+        return False
+
+
+def _atomic_create_marker(marker: Path, payload: bytes) -> None:
+    """Atomically create *marker* with *payload*, raising ``FileExistsError`` if present.
+
+    Stages the complete payload in a unique sibling temp file created via
+    ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` + ``fsync`` and publishes it
+    with ``os.link`` so concurrent readers NEVER see an empty/truncated file
+    and unlink a live lock mid-write. Falls back to direct
+    ``os.open(..., O_CREAT | O_EXCL | O_WRONLY)`` + single write on
+    filesystems that do not support hard links.
+    """
+    tmp_path = marker.with_name(
+        f".{marker.name}.{os.getpid()}-{threading.get_ident()}-{time.monotonic_ns()}.tmp"
+    )
+    tmp_fd = os.open(str(tmp_path), _OPEN_EXCL_FLAGS, 0o644)
+    try:
+        try:
+            _write_all(tmp_fd, payload)
+            os.fsync(tmp_fd)
+        finally:
+            os.close(tmp_fd)
+
+        try:
+            os.link(str(tmp_path), str(marker))
+            return
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno not in (
+                errno.EPERM,
+                errno.EACCES,
+                errno.EXDEV,
+                errno.EOPNOTSUPP,
+                getattr(errno, "ENOTSUP", errno.EOPNOTSUPP),
+                errno.EMLINK,
+            ):
+                raise
+    finally:
+        try:
+            os.unlink(str(tmp_path))
+        except OSError:
+            pass
+
+    fd = os.open(str(marker), _OPEN_EXCL_FLAGS, 0o644)
+    try:
+        _write_all(fd, payload)
+        os.fsync(fd)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(str(marker))
+        except OSError:
+            pass
+        raise
+    else:
+        os.close(fd)
+
+
+def read_live_update(*, path: Path | None = None) -> UpdateHolder | None:
+    """Return the live update holding the lock, or ``None``.
+
+    Mirrors ``readLiveUpdateMarker`` in ``electron/update-marker.ts``: absent,
+    unreadable, malformed, dead-pid, and past-the-ceiling all mean "no live
+    update", and a stale marker file is deleted so it can't strand future runs.
+    Never raises.
+    """
+    marker = path or update_marker_path()
+
+    def _read_once() -> tuple[str, tuple[int, int, int], float] | None:
+        try:
+            with open(marker, "rb") as f:
+                st = os.fstat(f.fileno())
+                raw_bytes = f.read()
+        except FileNotFoundError:
+            return None
+        except PermissionError:
+            # Brief retry on Windows transient sharing violation during publish.
+            time.sleep(_FRESH_MARKER_RETRY_DELAY_SECONDS)
+            try:
+                with open(marker, "rb") as f:
+                    st = os.fstat(f.fileno())
+                    raw_bytes = f.read()
+            except OSError:
+                return None
+        except OSError:
+            return None
+        sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        return raw_bytes.decode("utf-8", errors="replace"), sig, st.st_mtime
+
+    snap = _read_once()
+    if snap is None:
+        return None
+    raw, sig, mtime = snap
+    pid, started_at = _parse_marker_body(raw)
+
+    # Guard against unlinking a freshly-created marker mid-write (e.g. direct
+    # O_CREAT|O_EXCL fallback or external Rust writer between open and write).
+    if (pid <= 0 or started_at == float("-inf")) and (
+        time.time() - mtime < _FRESH_MARKER_RETRY_WINDOW_SECONDS
+    ):
+        time.sleep(_FRESH_MARKER_RETRY_DELAY_SECONDS)
+        retry_snap = _read_once()
+        if retry_snap is None:
+            return None
+        raw, sig, mtime = retry_snap
+        pid, started_at = _parse_marker_body(raw)
 
     age = time.time() - started_at
     if not _pid_alive(pid) or age > UPDATE_MARKER_MAX_AGE_SECONDS:
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+        _unlink_if_unchanged(marker, sig)
         return None
 
     return UpdateHolder(pid=pid, age_seconds=age)
@@ -242,25 +379,44 @@ class UpdateLock:
         the parent's marker untouched. The ancestry path exists because staged
         updaters older than the HANDOFF_PID_ENV export never send the env var.
         """
-        existing = read_live_update(path=self.path)
-        if existing is not None:
-            if existing.pid == _handoff_pid() or _is_ancestor_pid(existing.pid):
-                return True
-            self.holder = existing
-            return False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                f"{os.getpid()}\n{int(time.time())}\n", encoding="utf-8"
-            )
         except OSError as exc:
             # Best-effort, exactly like the Rust guard: an unwritable marker
             # must not block the update itself (that would be a worse failure
             # than the race it prevents). Degrade to the pre-lock behavior.
             logger.debug("Could not write update marker %s: %s", self.path, exc)
             return True
-        self.acquired = True
-        return True
+
+        payload = f"{os.getpid()}\n{int(time.time())}\n".encode("utf-8")
+        for _ in range(8):
+            try:
+                _atomic_create_marker(self.path, payload)
+            except FileExistsError:
+                existing = read_live_update(path=self.path)
+                if existing is not None:
+                    if existing.pid == _handoff_pid() or _is_ancestor_pid(existing.pid):
+                        return True
+                    self.holder = existing
+                    return False
+                # Stale marker was cleared (or holder just released) — retry.
+                continue
+            except OSError as exc:
+                # Best-effort, exactly like the Rust guard: an unwritable marker
+                # must not block the update itself (that would be a worse failure
+                # than the race it prevents). Degrade to the pre-lock behavior.
+                logger.debug("Could not write update marker %s: %s", self.path, exc)
+                return True
+
+            self.acquired = True
+            return True
+
+        existing = read_live_update(path=self.path)
+        if existing is not None:
+            if existing.pid == _handoff_pid() or _is_ancestor_pid(existing.pid):
+                return True
+            self.holder = existing
+        return False
 
     def release(self) -> None:
         """Drop the marker if this process still owns it. Never raises."""
@@ -268,7 +424,9 @@ class UpdateLock:
             return
         self.acquired = False
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            with open(self.path, "rb") as f:
+                st = os.fstat(f.fileno())
+                raw = f.read().decode("utf-8", errors="replace")
             owner = int(raw.splitlines()[0].strip())
         except (OSError, IndexError, ValueError):
             return
@@ -276,10 +434,7 @@ class UpdateLock:
             # A handoff partner took ownership (e.g. the Tauri updater wrote
             # its own pid). Leave it alone — it's still a live update.
             return
-        try:
-            self.path.unlink()
-        except OSError:
-            pass
+        _unlink_if_unchanged(self.path, (st.st_ino, st.st_mtime_ns, st.st_size))
 
     def __enter__(self) -> "UpdateLock":
         self.acquire()

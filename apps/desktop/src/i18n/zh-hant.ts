@@ -135,7 +135,10 @@ export const zhHant = defineLocale({
       microphonePermission: '麥克風權限已被拒絕。',
       openaiRejectedApiKey: 'OpenAI 拒絕了該 API 金鑰。',
       openaiRejectedApiKeyWithStatus: status => `OpenAI 拒絕了該 API 金鑰 (${status} invalid_api_key)。`,
-      openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。'
+      openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。',
+      rewindCompactedOrArchived: '這條早期訊息已被壓縮或封存，無法回退到此位置。',
+      rewindEmptyTranscriptRefused: '為防止清空整個工作階段紀錄，本次回退已被攔截。請先重新整理工作階段後再試。',
+      rewindTargetMissing: '目標訊息已不在目前工作階段歷史中，請重新整理或重新開啟工作階段後再試。'
     },
     voice: {
       configureSpeechToText: '設定語音轉文字後即可使用語音模式。',
@@ -706,7 +709,8 @@ export const zhHant = defineLocale({
       phraseDescLabel: '僅用於介面提示文案的顯示名稱。',
       phrasePlaceholder: '例如：你好星貓 或 hey hermes',
       sherpaLangTitle: 'Sherpa 語言模型',
-      sherpaLangDesc: '自動模式會依喚醒詞自動選擇中文 WenetSpeech（拼音）或英文 GigaSpeech（首次使用自動下載約 13 MB）。',
+      sherpaLangDesc:
+        '自動模式會依喚醒詞自動選擇中文 WenetSpeech（拼音）或英文 GigaSpeech（首次使用自動下載約 13 MB）。',
       sherpaLangAuto: '自動辨識（中 / 英）',
       sherpaLangZh: '中文（WenetSpeech 拼音）',
       sherpaLangEn: '英文（GigaSpeech）',

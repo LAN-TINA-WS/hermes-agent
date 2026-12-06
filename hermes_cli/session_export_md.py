@@ -180,11 +180,45 @@ def render_session_markdown(
     return before_verification
 
 
+_WINDOWS_RESERVED_STEMS = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f\x7f]+')
+
+
+def sanitize_session_id_for_filename(session_id: str) -> str:
+    """Return a cross-platform filename-safe component for a session ID.
+
+    Preserves ordinary IDs (e.g. ``20260405_143022_abc123``) verbatim while
+    neutralizing Windows-illegal characters, path separators/traversal (``..``),
+    control characters, leading/trailing dots or spaces, and Windows reserved
+    device names. Falls back to a deterministic SHA-256 hash when empty.
+    """
+    raw = str(session_id or "")
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub("_", raw)
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned.strip(" .")
+    if not cleaned or not cleaned.strip("._- "):
+        digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+        return f"session-{digest}"
+    stem = cleaned.split(".", 1)[0].lower()
+    if stem in _WINDOWS_RESERVED_STEMS:
+        digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+        return f"session-{cleaned}-{digest}"
+    if len(cleaned) > 120:
+        digest = hashlib.sha256(raw.encode("utf-8", errors="replace")).hexdigest()[:12]
+        cleaned = f"{cleaned[:107]}-{digest}"
+    return cleaned
+
+
 def safe_session_filename(session: dict[str, Any], *, fmt: str = "md") -> str:
     """Return a deterministic, path-safe filename for a session export."""
     if fmt not in {"md", "qmd"}:
         raise ValueError("fmt must be 'md' or 'qmd'")
-    session_id = _session_id(session)
+    session_id = sanitize_session_id_for_filename(_session_id(session))
     title = str(session.get("title") or "session")
     slug = re.sub(r"[^A-Za-z0-9._-]+", "-", title).strip(".-_").lower()
     if not slug:
@@ -253,7 +287,14 @@ def write_session_markdown(
     """
     out_dir = Path(output_dir).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
+    resolved_out_dir = out_dir.resolve()
     path = out_dir / safe_session_filename(session, fmt=fmt)
+    try:
+        path.resolve().relative_to(resolved_out_dir)
+    except ValueError as exc:
+        raise ValueError(
+            f"Refusing to write session export outside output directory: {path}"
+        ) from exc
     if path.exists() and not force:
         raise FileExistsError(str(path))
     path.write_text(render_session_markdown(session, fmt=fmt), encoding="utf-8")

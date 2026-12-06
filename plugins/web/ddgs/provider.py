@@ -178,8 +178,12 @@ def _run_ddgs_search_bounded(query: str, safe_limit: int) -> list[dict[str, Any]
     # see them (TUI gateway inherits stdin; #14036).
     extra_kwargs: dict[str, Any] = {}
     if sys.platform == "win32":
-        # New process group so terminate/kill reach the worker cleanly on Windows.
-        extra_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        from hermes_cli._subprocess_compat import windows_hide_flags
+        # New process group so terminate/kill reach the worker cleanly on Windows,
+        # OR'd with CREATE_NO_WINDOW to avoid console window flashes in Desktop mode.
+        extra_kwargs["creationflags"] = (
+            subprocess.CREATE_NEW_PROCESS_GROUP | windows_hide_flags()
+        )
     else:
         # Own session so a hung primp/libcurl grandchild can be reaped with the worker.
         extra_kwargs["start_new_session"] = True

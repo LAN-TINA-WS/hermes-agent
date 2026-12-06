@@ -228,7 +228,8 @@ def _config_overrides(config: dict) -> dict[str, str]:
     
     Returns a flat dict of dotpath -> value for interesting overrides.
     """
-    from hermes_cli.config import DEFAULT_CONFIG
+    from agent.redact import redact_sensitive_text
+    from hermes_cli.config import DEFAULT_CONFIG, redact_config_value
 
     overrides = {}
 
@@ -260,7 +261,9 @@ def _config_overrides(config: dict) -> dict[str, str]:
         default_val = default_section.get(key)
         user_val = user_section.get(key)
         if user_val is not None and user_val != default_val:
-            overrides[f"{section}.{key}"] = str(user_val)
+            overrides[f"{section}.{key}"] = redact_sensitive_text(
+                str(redact_config_value(user_val)), force=True
+            )
 
     # Toolsets (if different from default)
     default_toolsets = DEFAULT_CONFIG.get("toolsets", [])
@@ -268,10 +271,14 @@ def _config_overrides(config: dict) -> dict[str, str]:
     if user_toolsets != default_toolsets:
         overrides["toolsets"] = str(user_toolsets)
 
-    # Fallback providers
+    # Fallback providers — load_config() expands ${ENV_VAR} references into raw
+    # secrets, so mask credential-shaped keys/headers structurally and scrub any
+    # residual secret patterns before emitting into support dumps.
     fallbacks = config.get("fallback_providers", [])
     if fallbacks:
-        overrides["fallback_providers"] = str(fallbacks)
+        overrides["fallback_providers"] = redact_sensitive_text(
+            str(redact_config_value(fallbacks)), force=True
+        )
 
     return overrides
 

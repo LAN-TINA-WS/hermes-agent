@@ -13,10 +13,12 @@ the late-binding seam in :mod:`hermes_cli.web_deps` so tests that
 """
 
 import asyncio  # noqa: F401 — used by handlers
+import contextlib
 import json
 import logging
+import sys
 import time  # noqa: F401
-from typing import Any, Dict, List, Optional  # noqa: F401
+from typing import Any, Callable, Dict, List, Optional, Set  # noqa: F401
 
 from fastapi import APIRouter, HTTPException, Query, Request, Response  # noqa: F401
 
@@ -435,6 +437,125 @@ async def search_sessions(
         raise HTTPException(status_code=500, detail="Search failed")
 
 
+def _close_short_lived_writable_db(db: Any) -> None:
+    """Close a short-lived writable SessionDB with non-blocking PASSIVE WAL
+    checkpointing so quick dashboard mutations never stall active readers or
+    writers behind ``PRAGMA wal_checkpoint(TRUNCATE)``."""
+    close_fn = getattr(db, "close", None)
+    if not callable(close_fn):
+        return
+    try:
+        close_fn(checkpoint_mode="PASSIVE")
+    except TypeError:
+        close_fn()
+
+
+def _collect_session_lineage_ids(db: Any, session_id: str) -> Set[str]:
+    """Collect *session_id* plus its compression-chain ancestors and descendants."""
+    ids: Set[str] = {str(session_id)}
+    # Walk ancestors via parent_session_id (bounded to avoid cycles).
+    cur: Optional[str] = str(session_id)
+    for _ in range(64):
+        if not cur:
+            break
+        try:
+            row = db.get_session(cur)
+        except Exception:
+            break
+        if not isinstance(row, dict):
+            break
+        parent = row.get("parent_session_id")
+        if not parent or str(parent) in ids:
+            break
+        ids.add(str(parent))
+        cur = str(parent)
+
+    # Walk descendants via _session_latest_descendant / resolve_resume_session_id.
+    try:
+        latest, path = _session_latest_descendant(session_id, db)
+        if latest:
+            ids.add(str(latest))
+        for p in path or ():
+            if p:
+                ids.add(str(p))
+    except Exception:
+        pass
+    try:
+        resumed = db.resolve_resume_session_id(session_id)
+        if resumed:
+            ids.add(str(resumed))
+    except Exception:
+        pass
+    return ids
+
+
+def _run_with_live_session_delete_guard(
+    db: Any,
+    target_ids: List[str],
+    delete_fn: Callable[[], Any],
+) -> Any:
+    """Check in-process ``tui_gateway.server._sessions`` under canonical lock
+    order (``_session_resume_lock`` -> ``_sessions_lock``) before deleting any
+    session row, raising HTTP 409 if any target (or its compression lineage) is
+    currently live."""
+    tg_server = sys.modules.get("tui_gateway.server")
+    if tg_server is None:
+        return delete_fn()
+
+    resume_lock = getattr(tg_server, "_session_resume_lock", None)
+    sessions_lock = getattr(tg_server, "_sessions_lock", None)
+    sessions_map = getattr(tg_server, "_sessions", None)
+
+    resume_ctx = resume_lock if resume_lock is not None else contextlib.nullcontext()
+    with resume_ctx:
+        sessions_ctx = sessions_lock if sessions_lock is not None else contextlib.nullcontext()
+        try:
+            with sessions_ctx:
+                snapshot = (
+                    list(sessions_map.values())
+                    if isinstance(sessions_map, dict)
+                    else []
+                )
+        except Exception as exc:
+            # Fail closed if active sessions cannot be enumerated safely.
+            raise HTTPException(
+                status_code=503,
+                detail=f"Could not verify active sessions: {exc}",
+            ) from exc
+
+        active_seeds: Set[str] = set()
+        for sess in snapshot:
+            if not isinstance(sess, dict) or sess.get("_finalized"):
+                continue
+            skey = sess.get("session_key")
+            if skey:
+                active_seeds.add(str(skey))
+            agent = sess.get("agent")
+            asid = getattr(agent, "session_id", None) if agent is not None else None
+            if asid:
+                active_seeds.add(str(asid))
+
+        if active_seeds and target_ids:
+            active_ids: Set[str] = set(active_seeds)
+            for seed in list(active_seeds):
+                try:
+                    active_ids.update(_collect_session_lineage_ids(db, seed))
+                except Exception:
+                    pass
+
+            for tid in target_ids:
+                if not tid:
+                    continue
+                target_lineage = _collect_session_lineage_ids(db, str(tid))
+                if target_lineage & active_ids:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="Cannot delete an active session",
+                    )
+
+        return delete_fn()
+
+
 @manage_router.post("/api/sessions/bulk-delete")
 async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
     """Delete every session in ``body.ids`` in a single DB transaction.
@@ -454,9 +575,9 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
       batch.
     * Children of every deleted parent are orphaned, not cascade-
       deleted.
-    * Active and archived sessions ARE deleted when explicitly
-      selected — unlike ``DELETE /api/sessions/empty``, the user
-      hand-picked the rows so we trust the selection.
+    * Live in-process TUI sessions (and their compression lineages) are
+      protected with HTTP 409 so a running agent's rows are never yanked
+      out from under it.
     * Like the other session-delete endpoints, this does NOT pass a
       ``sessions_dir`` through; on-disk transcript / request-dump
       cleanup runs at the CLI/agent layer on the next prune pass.
@@ -480,9 +601,19 @@ async def bulk_delete_sessions_endpoint(body: BulkDeleteSessions):
     def _delete() -> int:
         db = _open_session_db_for_profile(body.profile, read_only=False)
         try:
-            return db.delete_sessions(body.ids)
+            resolved_targets: List[str] = []
+            for raw_id in body.ids:
+                if not raw_id:
+                    continue
+                sid = db.resolve_session_id(raw_id)
+                resolved_targets.append(sid or str(raw_id))
+            return _run_with_live_session_delete_guard(
+                db,
+                resolved_targets,
+                lambda: db.delete_sessions(body.ids),
+            )
         finally:
-            db.close()
+            _close_short_lived_writable_db(db)
 
     deleted = await asyncio.to_thread(_delete)
     return {"ok": True, "deleted": deleted}
@@ -557,7 +688,7 @@ async def delete_empty_sessions_endpoint(profile: Optional[str] = None):
         try:
             return db.delete_empty_sessions()
         finally:
-            db.close()
+            _close_short_lived_writable_db(db)
 
     deleted = await asyncio.to_thread(_delete)
     return {"ok": True, "deleted": deleted}
@@ -675,6 +806,10 @@ def _is_large_messages_payload(messages: Any) -> bool:
     return False
 
 
+_SESSION_MESSAGES_DEFAULT_LIMIT = 500
+_SESSION_MESSAGES_MAX_LIMIT = 500
+
+
 @manage_router.get("/api/sessions/{session_id}/messages")
 async def get_session_messages(
     session_id: str,
@@ -689,18 +824,31 @@ async def get_session_messages(
             if not sid:
                 return None
             sid = db.resolve_resume_session_id(sid)
-            # Clamp limit to prevent abuse (max 500 per page)
-            _limit = min(limit, 500) if limit is not None else None
-            try:
-                messages = db.get_messages(
-                    sid,
-                    limit=_limit,
-                    offset=offset,
-                    include_ancestors=True,
-                    sanitize_display=True,
-                )
-            except TypeError:
-                messages = db.get_messages(sid, limit=_limit, offset=offset)
+            # Enforce a sane default & hard cap (500 per page) so omitting
+            # ``limit`` never materializes entire multi-segment histories in
+            # one JSON response.
+            _limit = (
+                min(limit, _SESSION_MESSAGES_MAX_LIMIT)
+                if limit is not None
+                else _SESSION_MESSAGES_DEFAULT_LIMIT
+            )
+            if _limit == 0:
+                messages = []
+                has_more = False
+            else:
+                fetch_limit = _limit + 1
+                try:
+                    fetched = db.get_messages(
+                        sid,
+                        limit=fetch_limit,
+                        offset=offset,
+                        include_ancestors=True,
+                        sanitize_display=True,
+                    )
+                except TypeError:
+                    fetched = db.get_messages(sid, limit=fetch_limit, offset=offset)
+                has_more = len(fetched) > _limit
+                messages = fetched[:_limit]
             payload = {
                 "session_id": sid,
                 "messages": messages,
@@ -708,6 +856,7 @@ async def get_session_messages(
                     "limit": _limit,
                     "offset": offset,
                     "returned": len(messages),
+                    "has_more": has_more,
                 },
             }
             # Serialize large transcripts inside the worker thread so multi-MB
@@ -753,10 +902,14 @@ async def delete_session_endpoint(session_id: str, profile: Optional[str] = None
             sid = db.resolve_session_id(session_id)
             if not sid:
                 return {"ok": True, "already_absent": True}
-            db.delete_session(sid)
+            _run_with_live_session_delete_guard(
+                db,
+                [sid],
+                lambda: db.delete_session(sid),
+            )
             return {"ok": True}
         finally:
-            db.close()
+            _close_short_lived_writable_db(db)
 
     return await asyncio.to_thread(_delete)
 
@@ -805,7 +958,7 @@ async def rename_session_endpoint(
                 result["pinned"] = bool(body.pinned)
             return result
         finally:
-            db.close()
+            _close_short_lived_writable_db(db)
 
     return await asyncio.to_thread(_rename)
 

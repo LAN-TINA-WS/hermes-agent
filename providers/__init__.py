@@ -34,6 +34,7 @@ import importlib
 import importlib.util
 import logging
 import sys
+import threading
 from pathlib import Path
 
 from providers.base import OMIT_TEMPERATURE, ProviderProfile  # noqa: F401
@@ -44,6 +45,8 @@ _REGISTRY: dict[str, ProviderProfile] = {}
 _ALIASES: dict[str, str] = {}
 _PROVIDER_LIST_CACHE: list[ProviderProfile] | None = None
 _discovered = False
+_DISCOVERY_LOCK = threading.RLock()
+_discovering_thread: int | None = None
 
 # Repo-root ``plugins/model-providers/`` — populated at discovery time.
 _BUNDLED_PLUGINS_DIR = (
@@ -59,10 +62,11 @@ def register_provider(profile: ProviderProfile) -> None:
     bundled profiles without editing repo code.
     """
     global _PROVIDER_LIST_CACHE
-    _REGISTRY[profile.name] = profile
-    for alias in profile.aliases:
-        _ALIASES[alias] = profile.name
-    _PROVIDER_LIST_CACHE = None
+    with _DISCOVERY_LOCK:
+        _REGISTRY[profile.name] = profile
+        for alias in profile.aliases:
+            _ALIASES[alias] = profile.name
+        _PROVIDER_LIST_CACHE = None
 
 
 def get_provider_profile(name: str) -> ProviderProfile | None:
@@ -155,44 +159,51 @@ def _discover_providers() -> None:
     Each step imports its plugins, which call ``register_provider()`` at
     module-level. Later steps win on name collision.
     """
-    global _discovered
+    global _discovered, _discovering_thread
     if _discovered:
         return
-    _discovered = True
+    tid = threading.get_ident()
+    with _DISCOVERY_LOCK:
+        if _discovered or _discovering_thread == tid:
+            return
+        _discovering_thread = tid
+        try:
+            # 1. Bundled plugins — shipped with hermes-agent.
+            if _BUNDLED_PLUGINS_DIR.is_dir():
+                for child in sorted(_BUNDLED_PLUGINS_DIR.iterdir()):
+                    if not child.is_dir() or child.name.startswith(("_", ".")):
+                        continue
+                    _import_plugin_dir(child, "bundled")
 
-    # 1. Bundled plugins — shipped with hermes-agent.
-    if _BUNDLED_PLUGINS_DIR.is_dir():
-        for child in sorted(_BUNDLED_PLUGINS_DIR.iterdir()):
-            if not child.is_dir() or child.name.startswith(("_", ".")):
-                continue
-            _import_plugin_dir(child, "bundled")
+            # 2. User plugins — under $HERMES_HOME/plugins/model-providers/<name>/.
+            #    These can override any bundled profile of the same name (last-writer-wins
+            #    in register_provider()).
+            user_dir = _user_plugins_dir()
+            if user_dir is not None:
+                for child in sorted(user_dir.iterdir()):
+                    if not child.is_dir() or child.name.startswith(("_", ".")):
+                        continue
+                    _import_plugin_dir(child, "user")
 
-    # 2. User plugins — under $HERMES_HOME/plugins/model-providers/<name>/.
-    #    These can override any bundled profile of the same name (last-writer-wins
-    #    in register_provider()).
-    user_dir = _user_plugins_dir()
-    if user_dir is not None:
-        for child in sorted(user_dir.iterdir()):
-            if not child.is_dir() or child.name.startswith(("_", ".")):
-                continue
-            _import_plugin_dir(child, "user")
-
-    # 3. Legacy single-file profiles at providers/<name>.py. Kept for
-    #    back-compat — if someone drops a ``providers/foo.py`` into an
-    #    editable install, it still works without the plugin layout.
-    try:
-        import pkgutil
-
-        import providers as _pkg
-
-        for _importer, modname, _ispkg in pkgutil.iter_modules(_pkg.__path__):
-            if modname.startswith("_") or modname == "base":
-                continue
+            # 3. Legacy single-file profiles at providers/<name>.py. Kept for
+            #    back-compat — if someone drops a ``providers/foo.py`` into an
+            #    editable install, it still works without the plugin layout.
             try:
-                importlib.import_module(f"providers.{modname}")
-            except ImportError as exc:
-                logger.warning(
-                    "Failed to import legacy provider module %s: %s", modname, exc
-                )
-    except Exception:
-        pass
+                import pkgutil
+
+                import providers as _pkg
+
+                for _importer, modname, _ispkg in pkgutil.iter_modules(_pkg.__path__):
+                    if modname.startswith("_") or modname == "base":
+                        continue
+                    try:
+                        importlib.import_module(f"providers.{modname}")
+                    except ImportError as exc:
+                        logger.warning(
+                            "Failed to import legacy provider module %s: %s", modname, exc
+                        )
+            except Exception:
+                pass
+        finally:
+            _discovering_thread = None
+            _discovered = True

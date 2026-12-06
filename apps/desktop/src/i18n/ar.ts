@@ -122,7 +122,10 @@ export const ar = defineLocale({
       microphonePermission: 'تم رفض إذن الميكروفون.',
       openaiRejectedApiKey: 'رفض OpenAI مفتاح API.',
       openaiRejectedApiKeyWithStatus: status => `رفض OpenAI مفتاح API (${status} invalid_api_key).`,
-      openaiTtsNeedsKey: 'يتطلب OpenAI TTS المفتاح VOICE_TOOLS_OPENAI_KEY أو OPENAI_API_KEY.'
+      openaiTtsNeedsKey: 'يتطلب OpenAI TTS المفتاح VOICE_TOOLS_OPENAI_KEY أو OPENAI_API_KEY.',
+      rewindCompactedOrArchived: 'تم ضغط هذه الرسالة السابقة أو أرشفتها بالفعل ولا يمكن التراجع إليها.',
+      rewindEmptyTranscriptRefused: 'تم حظر التراجع لمنع مسح سجل الجلسة بالكامل. حاول تحديث الجلسة أولاً.',
+      rewindTargetMissing: 'لم تعد هذه الرسالة موجودة في سجل الجلسة النشطة. أعد فتح الجلسة ثم حاول مرة أخرى.'
     },
     voice: {
       configureSpeechToText: 'اضبط تحويل الكلام إلى نص لاستخدام وضع الصوت.',

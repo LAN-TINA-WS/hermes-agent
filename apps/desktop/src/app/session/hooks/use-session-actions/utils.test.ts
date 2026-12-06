@@ -5,7 +5,14 @@ import { type ChatMessage, type ChatMessagePart, chatMessageText } from '@/lib/c
 import { $approvalModes, approvalModeForProfile } from '@/store/approval-mode'
 import { $desktopOnboarding } from '@/store/onboarding'
 import { $activeGatewayProfile } from '@/store/profile'
-import { $currentBranch, $currentCwd, $currentUsage, setCurrentBranch, setCurrentCwd, setCurrentUsage } from '@/store/session'
+import {
+  $currentBranch,
+  $currentCwd,
+  $currentUsage,
+  setCurrentBranch,
+  setCurrentCwd,
+  setCurrentUsage
+} from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
 import {
@@ -1271,5 +1278,37 @@ describe('appendLiveSessionProjection', () => {
     const errored = restored.filter(message => message.role === 'assistant' && message.error)
     expect(errored).toHaveLength(1)
     expect(errored[0].rowId).toBe(223306)
+  })
+
+  it('marks projected queued and inflight-correction user bubbles as rewindable: false', () => {
+    const projected = appendLiveSessionProjection([], {
+      session_id: 'runtime-1',
+      inflight: {
+        user: 'running prompt',
+        corrections: ['steer correction'],
+        streaming: true
+      },
+      queued: {
+        user: 'queued prompt'
+      }
+    })
+
+    const inflight = projected.find(m => m.id === 'user-inflight-runtime-1')
+    const correction = projected.find(m => m.id === 'user-inflight-correction-0-runtime-1')
+    const queued = projected.find(m => m.id === 'user-queued-runtime-1')
+
+    expect(inflight?.rewindable).toBeUndefined()
+    expect(correction?.rewindable).toBe(false)
+    expect(queued?.rewindable).toBe(false)
+  })
+
+  it('chatMessagesEquivalent detects rowId, rewindable, compacted, and sessionId changes so hydration commits', () => {
+    const base = msg('user-1', 'user', 'hello')
+
+    expect(chatMessagesEquivalent(base, { ...base, rowId: 42 })).toBe(false)
+    expect(chatMessagesEquivalent(base, { ...base, rewindable: false })).toBe(false)
+    expect(chatMessagesEquivalent(base, { ...base, compacted: true })).toBe(false)
+    expect(chatMessagesEquivalent(base, { ...base, sessionId: 'tip-1' })).toBe(false)
+    expect(chatMessagesEquivalent({ ...base, rowId: 42 }, { ...base, rowId: 42 })).toBe(true)
   })
 })

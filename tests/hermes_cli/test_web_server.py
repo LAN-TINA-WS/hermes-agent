@@ -151,17 +151,37 @@ class TestReloadEnv:
         os.environ.pop("TEST_RELOAD_VAR", None)
 
 
-    def test_removes_deleted_known_vars(self, tmp_path):
-        """reload_env() removes known Hermes vars not present in .env."""
+    def test_preserves_shell_vars_and_clears_profile_managed_keys(self, tmp_path):
+        """reload_env() is non-destructive for shell-exported vars absent from .env,
+        while still scrubbing stale profile-managed routing keys and honoring
+        explicit empty ``KEY=`` clears."""
         env_file = tmp_path / ".env"
-        env_file.write_text("")  # empty .env
-        # Pick a known key from OPTIONAL_ENV_VARS
+        env_file.write_text("OPENROUTER_API_KEY=\n", encoding="utf-8")
+        # Pick a known key from OPTIONAL_ENV_VARS (simulating shell export / vault)
         known_key = next(iter(OPTIONAL_ENV_VARS.keys()))
-        with patch.dict(reload_env.__globals__, {"get_env_path": lambda: env_file}):
-            os.environ[known_key] = "stale_value"
-            count = reload_env()
-            assert known_key not in os.environ
-            assert count >= 1
+        prev_known = os.environ.get(known_key)
+        prev_or = os.environ.get("OPENROUTER_API_KEY")
+        prev_acp = os.environ.get("HERMES_ACP_AUTH_METHOD")
+        try:
+            with patch.dict(reload_env.__globals__, {"get_env_path": lambda: env_file}):
+                os.environ[known_key] = "shell_exported_value"
+                os.environ["OPENROUTER_API_KEY"] = "sk-old"
+                os.environ["HERMES_ACP_AUTH_METHOD"] = "stale_acp"
+                count = reload_env()
+                assert os.environ.get(known_key) == "shell_exported_value"
+                assert os.environ.get("OPENROUTER_API_KEY") == ""
+                assert "HERMES_ACP_AUTH_METHOD" not in os.environ
+                assert count >= 2
+        finally:
+            for k, prev in (
+                (known_key, prev_known),
+                ("OPENROUTER_API_KEY", prev_or),
+                ("HERMES_ACP_AUTH_METHOD", prev_acp),
+            ):
+                if prev is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = prev
 
 
 # ---------------------------------------------------------------------------

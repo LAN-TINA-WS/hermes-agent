@@ -18,7 +18,9 @@ def _(rid, params: dict) -> dict:
     if not text:
         return _err(rid, 4004, "empty paste")
 
-    _paste_counter += 1
+    with _paste_lock:
+        _paste_counter += 1
+        paste_num = _paste_counter
     line_count = text.count("\n") + 1
     paste_dir = _hermes_home / "pastes"
     paste_dir.mkdir(parents=True, exist_ok=True)
@@ -26,12 +28,17 @@ def _(rid, params: dict) -> dict:
     from datetime import datetime
 
     paste_file = (
-        paste_dir / f"paste_{_paste_counter}_{datetime.now().strftime('%H%M%S')}.txt"
+        paste_dir
+        / f"paste_{paste_num}_{datetime.now().strftime('%H%M%S')}_{uuid.uuid4().hex[:8]}.txt"
     )
     paste_file.write_text(text, encoding="utf-8")
+    try:
+        _prune_stale_pastes(paste_dir)
+    except Exception:
+        pass
 
     placeholder = (
-        f"[Pasted text #{_paste_counter}: {line_count} lines \u2192 {paste_file}]"
+        f"[Pasted text #{paste_num}: {line_count} lines \u2192 {paste_file}]"
     )
     return _ok(
         rid, {"placeholder": placeholder, "path": str(paste_file), "lines": line_count}

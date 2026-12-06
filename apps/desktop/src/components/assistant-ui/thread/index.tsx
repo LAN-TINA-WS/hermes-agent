@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { AssistantMessage } from '@/components/assistant-ui/thread/assistant-message'
 import { ThreadMessageList } from '@/components/assistant-ui/thread/list'
@@ -57,6 +57,12 @@ export const Thread = memo(function Thread({
     (RestoreMessageTarget & { messageId: string }) | null
   >(null)
 
+  // Clear any open restore confirmation when switching sessions so Confirm
+  // cannot invoke onRestoreToMessage against the newly active session.
+  useEffect(() => {
+    setRestoreConfirmTarget(null)
+  }, [sessionId, sessionKey])
+
   const closeRestoreConfirm = useCallback(() => setRestoreConfirmTarget(null), [])
 
   const confirmRestore = useCallback(() => {
@@ -70,7 +76,13 @@ export const Thread = memo(function Thread({
     void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
       notifyError(error, t.chatExtras.restoreFailed)
     })
-  }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget, t.chatExtras.restoreFailed, t.chatExtras.restoreUnavailable])
+  }, [
+    closeRestoreConfirm,
+    onRestoreToMessage,
+    restoreConfirmTarget,
+    t.chatExtras.restoreFailed,
+    t.chatExtras.restoreUnavailable
+  ])
 
   const requestRestoreConfirm = useCallback((messageId: string, target: RestoreMessageTarget) => {
     setRestoreConfirmTarget({ messageId, ...target })
@@ -119,12 +131,7 @@ export const Thread = memo(function Thread({
     const stableOnRequestRestoreConfirm = hasRestoreToMessage ? requestRestoreConfirm : undefined
 
     const ThreadAssistantMessage = memo(function ThreadAssistantMessage() {
-      return (
-        <AssistantMessage
-          onBranchInNewChat={stableOnBranchInNewChat}
-          onDismissError={stableOnDismissError}
-        />
-      )
+      return <AssistantMessage onBranchInNewChat={stableOnBranchInNewChat} onDismissError={stableOnDismissError} />
     })
 
     const ThreadUserEditComposer = () => {
@@ -134,12 +141,7 @@ export const Thread = memo(function Thread({
     }
 
     const ThreadUserMessage = memo(function ThreadUserMessage() {
-      return (
-        <UserMessage
-          onCancel={stableOnCancel}
-          onRequestRestoreConfirm={stableOnRequestRestoreConfirm}
-        />
-      )
+      return <UserMessage onCancel={stableOnCancel} onRequestRestoreConfirm={stableOnRequestRestoreConfirm} />
     })
 
     return {

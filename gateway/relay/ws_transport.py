@@ -30,6 +30,7 @@ least two Class-1 platforms validate it.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 import uuid
@@ -458,30 +459,49 @@ class WebSocketRelayTransport:
         self._dormant = False
         headers = self._upgrade_headers()
         if headers:
-            self._ws = await websockets.connect(self._url, additional_headers=headers)  # type: ignore[union-attr]
+            ws = await websockets.connect(self._url, additional_headers=headers)  # type: ignore[union-attr]
         else:
-            self._ws = await websockets.connect(self._url)  # type: ignore[union-attr]
-        self._reader = asyncio.create_task(self._read_loop(), name="relay-ws-reader")
+            ws = await websockets.connect(self._url)  # type: ignore[union-attr]
+        self._ws = ws
+        reader = asyncio.create_task(self._read_loop(), name="relay-ws-reader")
+        self._reader = reader
         # Send one hello PER fronted identity (Phase 1.5 Shape A). The connector
         # accumulates them into its advertised set (the first sets the session
         # default; each adds to the egress-allowed set). A single-platform gateway
         # sends exactly one hello — byte-identical to before. The descriptor for
         # the FIRST identity resolves handshake(); later descriptors are absorbed.
-        for platform, bot_id in self._identities:
-            hello: Dict[str, Any] = {"type": "hello", "platform": platform, "botId": bot_id}
-            # Phase 4: declare the gateway's slash-command set on the Discord
-            # hello. The connector (which holds the bot token) reconciles
-            # Discord's global registration against it — idempotent, detached,
-            # best-effort on its side; a connector predating the field ignores
-            # it (additive). Only Discord has an app-command registry.
-            if platform == "discord":
-                try:
-                    from gateway.relay.command_manifest import build_relay_command_manifest
+        try:
+            for platform, bot_id in self._identities:
+                hello: Dict[str, Any] = {"type": "hello", "platform": platform, "botId": bot_id}
+                # Phase 4: declare the gateway's slash-command set on the Discord
+                # hello. The connector (which holds the bot token) reconciles
+                # Discord's global registration against it — idempotent, detached,
+                # best-effort on its side; a connector predating the field ignores
+                # it (additive). Only Discord has an app-command registry.
+                if platform == "discord":
+                    try:
+                        from gateway.relay.command_manifest import build_relay_command_manifest
 
-                    hello["command_manifest"] = build_relay_command_manifest()
-                except Exception:  # noqa: BLE001 - manifest is enrichment, never blocks the handshake
-                    logger.debug("relay command manifest build failed", exc_info=True)
-            await self._send(hello)
+                        hello["command_manifest"] = build_relay_command_manifest()
+                    except Exception:  # noqa: BLE001 - manifest is enrichment, never blocks the handshake
+                        logger.debug("relay command manifest build failed", exc_info=True)
+                await self._send(hello)
+        except BaseException:
+            # Handshake/hello failed: tear down reader and socket cleanly so neither leaks.
+            reader.cancel()
+            try:
+                await asyncio.wait_for(reader, timeout=_TEARDOWN_AWAIT_TIMEOUT_S)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            if self._reader is reader:
+                self._reader = None
+            try:
+                await asyncio.wait_for(ws.close(), timeout=_TEARDOWN_AWAIT_TIMEOUT_S)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+            if self._ws is ws:
+                self._ws = None
+            raise
 
     def _upgrade_headers(self) -> Dict[str, str]:
         """Auth headers for the WS upgrade, or {} when no secret is configured.
@@ -719,6 +739,8 @@ class WebSocketRelayTransport:
             return await asyncio.wait_for(fut, timeout=self._outbound_timeout_s)
         except asyncio.TimeoutError:
             return {"success": False, "error": "relay outbound timed out"}
+        except Exception as exc:  # noqa: BLE001 - connection closed / send failed
+            return {"success": False, "error": str(exc) or "relay transport disconnected"}
         finally:
             self._pending.pop(request_id, None)
 
@@ -729,19 +751,34 @@ class WebSocketRelayTransport:
         await self._ws.send(json.dumps(frame) + "\n")
 
     async def _read_loop(self) -> None:
-        assert self._ws is not None
+        ws = self._ws
+        assert ws is not None
         buf = ""
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        close_reason = "relay connection closed"
         try:
-            async for chunk in self._ws:
-                buf += chunk if isinstance(chunk, str) else chunk.decode("utf-8")
+            async for chunk in ws:
+                if isinstance(chunk, str):
+                    buf += chunk
+                else:
+                    buf += utf8_decoder.decode(chunk, final=False)
                 # Newline-delimited frames; keep any trailing partial line.
                 *lines, buf = buf.split("\n")
                 for line in lines:
                     if line.strip():
                         await self._handle_frame(line)
+            tail = utf8_decoder.decode(b"", final=True)
+            if tail:
+                buf += tail
+                *lines, buf = buf.split("\n")
+                for line in lines:
+                    if line.strip():
+                        await self._handle_frame(line)
         except asyncio.CancelledError:
+            close_reason = "relay reader cancelled"
             raise
         except Exception as exc:  # noqa: BLE001 - log + let the task end; reconnection handled below
+            close_reason = f"relay connection closed: {exc}"
             # Phase 7 Unit 7d-B: detect a 4401 (unauthorized) close. After a prior
             # successful handshake this is a REVOCATION (opt-out / deprovision) —
             # the per-gateway secret is gone, so reconnecting is futile. Latch a
@@ -756,6 +793,17 @@ class WebSocketRelayTransport:
                     )
             elif not self._closing:
                 logger.warning("relay ws read loop ended: %s", exc)
+        finally:
+            if self._ws is ws:
+                self._ws = None
+            # Fail all pending outbound futures immediately so _request_response()
+            # never hangs for the full outbound timeout after an unclean close.
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(ConnectionError(close_reason))
+            self._pending.clear()
+            if self._going_idle_ack is not None and not self._going_idle_ack.done():
+                self._going_idle_ack.set_exception(ConnectionError(close_reason))
         # Phase 5 §5.3: the socket closed. If reconnect is enabled and this was
         # NOT a deliberate disconnect(), kick the reconnect supervisor so the
         # gateway re-dials + re-handshakes (which triggers the connector's

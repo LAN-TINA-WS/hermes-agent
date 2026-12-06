@@ -79,6 +79,10 @@ const { FakeWebSocket } = vi.hoisted(() => {
       this.emit('message', { data })
     }
 
+    error(err: unknown = new Error('ws error')) {
+      this.emit('error', err)
+    }
+
     private emit(type: string, event: any) {
       const entries = [...(this.listeners.get(type) ?? [])]
 
@@ -490,6 +494,86 @@ describe('GatewayClient websocket attach mode', () => {
     expect(tail).not.toContain('alice')
     expect(tail).not.toContain('hunter2')
     expect(tail).not.toContain('token=secret')
+
+    gw.kill()
+  })
+
+  it('preserves subscription across crash-recovery start() and implicit reconnect (B-01)', async () => {
+    process.env.HERMES_TUI_GATEWAY_URL = 'ws://gateway.test/api/ws?token=abc'
+    const gw = new GatewayClient()
+    const events: string[] = []
+    const exits: Array<null | number> = []
+
+    gw.start()
+    const firstSocket = FakeWebSocket.instances[0]!
+    firstSocket.open()
+
+    gw.on('event', ev => events.push(ev.type))
+    gw.on('exit', code => exits.push(code))
+    gw.drain()
+    await Promise.resolve()
+
+    // Gateway crashes and recovery calls gw.start() WITHOUT re-calling gw.drain().
+    firstSocket.close(1011)
+    expect(exits).toEqual([1011])
+
+    gw.start()
+    const recoveredSocket = FakeWebSocket.instances[1]!
+    recoveredSocket.open()
+    recoveredSocket.message(
+      JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: {} } })
+    )
+
+    expect(events).toEqual(['gateway.ready'])
+
+    // Implicit reconnect triggered inside request() after a subsequent close also stays subscribed.
+    recoveredSocket.close(1006)
+    const req = gw.request<{ ok: boolean }>('session.list', {})
+    const reconnectedSocket = FakeWebSocket.instances[2]!
+    reconnectedSocket.open()
+    await vi.waitFor(() => expect(reconnectedSocket.sent).toHaveLength(1))
+
+    reconnectedSocket.message(
+      JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: {} } })
+    )
+    expect(events).toEqual(['gateway.ready', 'gateway.ready'])
+
+    const frame = JSON.parse(reconnectedSocket.sent[0] ?? '{}') as { id: string }
+    reconnectedSocket.message(JSON.stringify({ id: frame.id, jsonrpc: '2.0', result: { ok: true } }))
+    await expect(req).resolves.toEqual({ ok: true })
+
+    gw.kill()
+  })
+
+  it('ignores stale websocket message and error events from a replaced socket (B-01)', async () => {
+    process.env.HERMES_TUI_GATEWAY_URL = 'ws://gateway.test/api/ws?token=abc'
+    const gw = new GatewayClient()
+    const events: Array<{ payload?: unknown; type: string }> = []
+
+    gw.on('event', ev => events.push(ev as { payload?: unknown; type: string }))
+    gw.start()
+    const staleSocket = FakeWebSocket.instances[0]!
+    staleSocket.open()
+    gw.drain()
+    await Promise.resolve()
+
+    // Replace transport with a fresh socket.
+    gw.start()
+    const activeSocket = FakeWebSocket.instances[1]!
+    activeSocket.open()
+
+    // Late message + error from the discarded socket must be dropped.
+    staleSocket.message(
+      JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: { stale: true } } })
+    )
+    staleSocket.error()
+    expect(events).toEqual([])
+
+    // Live events on the active socket still arrive normally.
+    activeSocket.message(
+      JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type: 'gateway.ready', payload: { stale: false } } })
+    )
+    expect(events).toEqual([{ payload: { stale: false }, type: 'gateway.ready' }])
 
     gw.kill()
   })

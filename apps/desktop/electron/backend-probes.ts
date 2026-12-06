@@ -33,7 +33,8 @@
  * as bootstrap-platform.ts and hardening.ts).
  */
 
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import fs from 'node:fs'
 
 /** Default probe budget. 5s false-negativeed healthy Windows cold starts (#61764). */
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000
@@ -66,13 +67,7 @@ const PROBE_TIMEOUT_MS = resolveProbeTimeoutMs()
 //   0x40010004 (1073807364) — DBG_TERMINATE_PROCESS
 //   0xC000013A (3221225786 / -1073741510) — STATUS_CONTROL_C_EXIT
 //   0xC0000142 (3221225794 / -1073741502) — STATUS_DLL_INIT_FAILED
-const WINDOWS_TRANSIENT_TERMINATION_STATUSES = new Set([
-  0x40010004,
-  0xc000013a,
-  -1073741510,
-  0xc0000142,
-  -1073741502
-])
+const WINDOWS_TRANSIENT_TERMINATION_STATUSES = new Set([0x40010004, 0xc000013a, -1073741510, 0xc0000142, -1073741502])
 
 function isTimeoutError(err: unknown): boolean {
   if (!err || typeof err !== 'object') {
@@ -111,13 +106,17 @@ function isTransientProbeError(err: unknown): boolean {
     return false
   }
 
-  const e = err as { signal?: string | null; status?: number | null }
+  const e = err as { code?: string | number; signal?: string | null; status?: number | null }
 
   if (typeof e.signal === 'string' && e.signal.length > 0) {
     return true
   }
 
   if (typeof e.status === 'number' && WINDOWS_TRANSIENT_TERMINATION_STATUSES.has(e.status)) {
+    return true
+  }
+
+  if (typeof e.code === 'number' && WINDOWS_TRANSIENT_TERMINATION_STATUSES.has(e.code)) {
     return true
   }
 
@@ -135,10 +134,10 @@ function describeProbeError(err: unknown): string {
     return String(err ?? 'unknown error')
   }
 
-  const e = err as { code?: string; message?: string; signal?: string | null; status?: number | null }
+  const e = err as { code?: string | number; message?: string; signal?: string | null; status?: number | null }
   const parts: string[] = []
 
-  if (e.code) {
+  if (e.code !== undefined && e.code !== null && e.code !== '') {
     parts.push(`code=${e.code}`)
   }
 
@@ -151,6 +150,93 @@ function describeProbeError(err: unknown): string {
   }
 
   return parts.length > 0 ? parts.join(', ') : e.message || 'probe failed'
+}
+
+export interface ExecProbeOptions {
+  cwd?: string
+  env?: NodeJS.ProcessEnv
+  stdio?: 'ignore'
+  timeout: number
+  shell?: boolean
+  windowsHide?: boolean
+  windowsVerbatimArguments?: boolean
+}
+
+function execFileOnceAsync(command: string, args: string[], options: ExecProbeOptions): Promise<void> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      command,
+      args,
+      {
+        cwd: options.cwd,
+        env: options.env,
+        maxBuffer: 1024 * 1024,
+        shell: options.shell,
+        timeout: options.timeout,
+        windowsHide: options.windowsHide ?? true,
+        windowsVerbatimArguments: options.windowsVerbatimArguments
+      },
+      err => {
+        if (err) {
+          reject(err)
+
+          return
+        }
+
+        resolve()
+      }
+    )
+  })
+}
+
+/**
+ * Non-blocking equivalent of `execProbeSync`: runs `execFile` asynchronously so
+ * cold Python/CLI probes never freeze the Electron main thread, retrying once on
+ * timeout only.
+ */
+async function execProbeAsync(command: string, args: string[], options: ExecProbeOptions): Promise<void> {
+  try {
+    await execFileOnceAsync(command, args, options)
+  } catch (err) {
+    if (!isTimeoutError(err)) {
+      throw err
+    }
+
+    await execFileOnceAsync(command, args, options)
+  }
+}
+
+// Cache ONLY passing import probes keyed by `(pythonPath, PYTHONPATH, mtimeMs)`.
+// Avoids repeating multi-second Python import checks across packaged startup and
+// every secondary profile pool spawn while automatically invalidating if the
+// interpreter binary is replaced/updated on disk.
+const passingImportProbeCache = new Map<string, number>()
+const inflightImportProbes = new Map<string, Promise<ProbeOutcome>>()
+
+function probeCacheKey(pythonPath: string, opts: { env?: Record<string, string> }): string {
+  const pythonPathEnv = opts.env?.PYTHONPATH ?? process.env.PYTHONPATH ?? ''
+
+  return `${pythonPath}\0${pythonPathEnv}`
+}
+
+function clearProbeCache(): void {
+  passingImportProbeCache.clear()
+}
+
+function readBinaryMtimeSync(filePath: string): number | null {
+  try {
+    return fs.statSync(filePath).mtimeMs
+  } catch {
+    return null
+  }
+}
+
+async function readBinaryMtimeAsync(filePath: string): Promise<number | null> {
+  try {
+    return (await fs.promises.stat(filePath)).mtimeMs
+  } catch {
+    return null
+  }
 }
 
 /**
@@ -211,9 +297,19 @@ function hermesRuntimeImportProbe() {
  * @param {object} [opts.env] - Additional environment for the probe.
  * @returns {boolean}
  */
-function probeHermesCliImport(pythonPath: string, opts: { env?: Record<string, string> } = {}): ProbeOutcome {
+function probeHermesCliImport(
+  pythonPath: string,
+  opts: { env?: Record<string, string>; bypassCache?: boolean } = {}
+): ProbeOutcome {
   if (!pythonPath) {
     return { ok: false, transient: false, reason: 'missing python path' }
+  }
+
+  const key = probeCacheKey(pythonPath, opts)
+  const mtimeMs = opts.bypassCache ? null : readBinaryMtimeSync(pythonPath)
+
+  if (!opts.bypassCache && mtimeMs !== null && passingImportProbeCache.get(key) === mtimeMs) {
+    return { ok: true, transient: false }
   }
 
   try {
@@ -224,14 +320,90 @@ function probeHermesCliImport(pythonPath: string, opts: { env?: Record<string, s
       windowsHide: true
     })
 
+    if (mtimeMs !== null) {
+      passingImportProbeCache.set(key, mtimeMs)
+    }
+
     return { ok: true, transient: false }
   } catch (err) {
+    passingImportProbeCache.delete(key)
+
     return { ok: false, transient: isTransientProbeError(err), reason: describeProbeError(err) }
   }
 }
 
-function canImportHermesCli(pythonPath: string, opts: { env?: Record<string, string> } = {}) {
+async function probeHermesCliImportAsync(
+  pythonPath: string,
+  opts: {
+    env?: Record<string, string>
+    bypassCache?: boolean
+    execAsync?: (command: string, args: string[], options: ExecProbeOptions) => Promise<void>
+  } = {}
+): Promise<ProbeOutcome> {
+  if (!pythonPath) {
+    return { ok: false, transient: false, reason: 'missing python path' }
+  }
+
+  const key = probeCacheKey(pythonPath, opts)
+  const mtimeMs = opts.bypassCache ? null : await readBinaryMtimeAsync(pythonPath)
+
+  if (!opts.bypassCache && mtimeMs !== null && passingImportProbeCache.get(key) === mtimeMs) {
+    return { ok: true, transient: false }
+  }
+
+  const inflightKey = mtimeMs !== null ? `${key}\0${mtimeMs}` : key
+
+  if (!opts.bypassCache && !opts.execAsync) {
+    const existing = inflightImportProbes.get(inflightKey)
+
+    if (existing) {
+      return existing
+    }
+  }
+
+  const runner = opts.execAsync ?? execProbeAsync
+  const pending = (async (): Promise<ProbeOutcome> => {
+    try {
+      await runner(pythonPath, ['-c', hermesRuntimeImportProbe()], {
+        env: { ...process.env, ...(opts.env || {}) },
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        windowsHide: true
+      })
+
+      if (mtimeMs !== null) {
+        passingImportProbeCache.set(key, mtimeMs)
+      }
+
+      return { ok: true, transient: false }
+    } catch (err) {
+      passingImportProbeCache.delete(key)
+
+      return { ok: false, transient: isTransientProbeError(err), reason: describeProbeError(err) }
+    }
+  })()
+
+  if (!opts.bypassCache && !opts.execAsync) {
+    inflightImportProbes.set(inflightKey, pending)
+    void pending.finally(() => {
+      if (inflightImportProbes.get(inflightKey) === pending) {
+        inflightImportProbes.delete(inflightKey)
+      }
+    })
+  }
+
+  return pending
+}
+
+function canImportHermesCli(pythonPath: string, opts: { env?: Record<string, string>; bypassCache?: boolean } = {}) {
   return probeHermesCliImport(pythonPath, opts).ok
+}
+
+async function canImportHermesCliAsync(
+  pythonPath: string,
+  opts: { env?: Record<string, string>; bypassCache?: boolean } = {}
+): Promise<boolean> {
+  return (await probeHermesCliImportAsync(pythonPath, opts)).ok
 }
 
 /**
@@ -298,20 +470,61 @@ function probeHermesCliVersion(hermesCommand: string, opts?: { shell?: boolean }
   }
 }
 
+async function probeHermesCliVersionAsync(hermesCommand: string, opts?: { shell?: boolean }): Promise<ProbeOutcome> {
+  if (!hermesCommand) {
+    return { ok: false, transient: false, reason: 'missing command' }
+  }
+
+  try {
+    if (process.platform === 'win32' && opts?.shell) {
+      const comSpec = process.env.ComSpec || 'cmd.exe'
+      const safeCmd = hermesCommand.replace(/"/g, '')
+
+      await execProbeAsync(comSpec, ['/d', '/s', '/c', `""${safeCmd}" --version"`], {
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        windowsHide: true,
+        windowsVerbatimArguments: true
+      })
+    } else {
+      await execProbeAsync(hermesCommand, ['--version'], {
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        shell: Boolean(opts?.shell),
+        windowsHide: true
+      })
+    }
+
+    return { ok: true, transient: false }
+  } catch (err) {
+    return { ok: false, transient: isTransientProbeError(err), reason: describeProbeError(err) }
+  }
+}
+
 function verifyHermesCli(hermesCommand: string, opts?: { shell?: boolean }) {
   return probeHermesCliVersion(hermesCommand, opts).ok
 }
 
+async function verifyHermesCliAsync(hermesCommand: string, opts?: { shell?: boolean }): Promise<boolean> {
+  return (await probeHermesCliVersionAsync(hermesCommand, opts)).ok
+}
+
 export {
   canImportHermesCli,
+  canImportHermesCliAsync,
+  clearProbeCache,
   DEFAULT_PROBE_TIMEOUT_MS,
+  execProbeAsync,
   execProbeSync,
   hermesRuntimeImportProbe,
   isTransientProbeError,
   PROBE_TIMEOUT_MS,
   probeHermesCliImport,
+  probeHermesCliImportAsync,
   probeHermesCliVersion,
+  probeHermesCliVersionAsync,
   resolveProbeTimeoutMs,
   shouldTrustHermesOverride,
-  verifyHermesCli
+  verifyHermesCli,
+  verifyHermesCliAsync
 }

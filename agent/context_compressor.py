@@ -17,6 +17,7 @@ Improvements over v2:
 """
 
 import hashlib
+import inspect
 import json
 import logging
 import sqlite3
@@ -209,6 +210,35 @@ def _template_visible_role(message: Any) -> Optional[str]:
     if role == "assistant" and message.get("tool_calls"):
         return None
     return role
+
+
+def _supports_row_ids_out(fn: Any) -> bool:
+    """Return True when *fn* accepts a ``row_ids_out`` keyword argument."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD or param.name == "row_ids_out":
+            return True
+    return False
+
+
+def _stamp_compacted_row_ids(
+    messages: List[Dict[str, Any]],
+    row_ids: List[int],
+) -> None:
+    """Stamp newly persisted SQLite row IDs onto in-memory compacted dicts.
+
+    Clears stale ``_merged_row_ids`` so post-compaction rewinds target the
+    freshly-inserted active DB rows rather than archived pre-compaction IDs.
+    """
+    if not row_ids or len(row_ids) != len(messages):
+        return
+    for msg, rid in zip(messages, row_ids):
+        if isinstance(msg, dict):
+            msg["_row_id"] = rid
+            msg.pop("_merged_row_ids", None)
 
 
 def _strip_persistence_markers(messages: List[Dict[str, Any]]) -> None:
@@ -3181,13 +3211,20 @@ class ContextCompressor(ContextEngine):
         next_rearm_tokens = after + runway
         if session_db and session_id:
             # The capability gate above guarantees archive_and_compact exists.
+            _inserted_row_ids: List[int] = []
+            _archive_fn = session_db.archive_and_compact
+            _archive_kwargs: Dict[str, Any] = {
+                "model_config_patch": {
+                    PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens,
+                },
+            }
+            if _supports_row_ids_out(_archive_fn):
+                _archive_kwargs["row_ids_out"] = _inserted_row_ids
             try:
-                session_db.archive_and_compact(
+                _archive_fn(
                     session_id,
                     pruned_msgs,
-                    model_config_patch={
-                        PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY: next_rearm_tokens,
-                    },
+                    **_archive_kwargs,
                 )
             except Exception as exc:
                 logger.warning(
@@ -3196,6 +3233,7 @@ class ContextCompressor(ContextEngine):
                     exc,
                 )
                 return messages, 0
+            _stamp_compacted_row_ids(pruned_msgs, _inserted_row_ids)
             for msg in pruned_msgs:
                 if isinstance(msg, dict):
                     msg[_DB_PERSISTED_MARKER] = True
@@ -5919,7 +5957,17 @@ This compaction should PRIORITISE preserving all information related to the focu
         if not session_db or not session_id:
             return
         try:
-            session_db.archive_and_compact(session_id, compacted_messages)
+            _inserted_row_ids: List[int] = []
+            _archive_fn = session_db.archive_and_compact
+            if _supports_row_ids_out(_archive_fn):
+                _archive_fn(
+                    session_id,
+                    compacted_messages,
+                    row_ids_out=_inserted_row_ids,
+                )
+            else:
+                _archive_fn(session_id, compacted_messages)
+            _stamp_compacted_row_ids(compacted_messages, _inserted_row_ids)
             for msg in compacted_messages:
                 if isinstance(msg, dict):
                     msg[_DB_PERSISTED_MARKER] = True

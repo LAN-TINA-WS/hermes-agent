@@ -25,10 +25,15 @@ Usage:
     result = file_ops.search("TODO", path=".", file_glob="*.py")
 """
 
+import codecs
 import os
+import ntpath
 import re
 import difflib
 import hashlib
+import shutil
+import stat as stat_mod
+import tempfile
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, List, Dict, Any, ClassVar
@@ -360,7 +365,7 @@ def _search_stdout_and_limit(result: ExecuteResult) -> tuple[str, Optional[str]]
     return result.stdout, None
 
 
-def _split_tool_diagnostics(output: str) -> tuple[str, str]:
+def _split_tool_diagnostics(output: str, *, output_mode: str = "content") -> tuple[str, str]:
     """Separate rg/grep diagnostic lines from real match output.
 
     ``_exec`` runs commands with ``stderr=subprocess.STDOUT``, so error and
@@ -392,15 +397,25 @@ def _split_tool_diagnostics(output: str) -> tuple[str, str]:
         # ".../pytest-686/..."), which the shape regex would otherwise treat
         # as a match line.
         stripped = line.lstrip()
-        if stripped.startswith("rg: ") or stripped.startswith("grep: "):
+        if stripped.startswith(("rg: ", "grep: ", "error: ", "warning: ", "regex parse error:")):
             diagnostics.append(line)
+            continue
+        if output_mode == "files_only":
+            # In files_only mode (-l), each real match line is a raw path that
+            # may legitimately contain spaces (e.g. "Program Files/a.py" or
+            # "My Documents/notes.txt"). Reject indented diagnostic continuations
+            # (rg's caret/snippet lines) and colon-prefixed lines.
+            if line != stripped or stripped.startswith(":"):
+                diagnostics.append(line)
+            else:
+                payload.append(line)
             continue
         # Otherwise classify by output shape. rg's regex-parse-error block
         # also emits an indented caret line and a trailing "error: ..." line
         # with no tool prefix; neither matches a search-output shape, so they
         # fall through to diagnostics.
         #   match / count : "<path>:<...>"   (has a colon; rg -c uses path:count)
-        #   files_only    : "<path>"         (no whitespace, no leading colon)
+        #   files_only    : "<path>"         (no leading whitespace or colon)
         #   context line  : "<path>-<line>-" or the "--" group separator
         if line == "--" or _SEARCH_OUTPUT_RE.match(line):
             payload.append(line)
@@ -716,10 +731,11 @@ LINTERS_INPROC = {
 # visible to the caller, just not a write-blocking refusal.
 _FAIL_CLOSED_INPROC_EXTS = frozenset({'.json', '.yaml', '.yml', '.toml'})
 
-# Max limits for read operations
+# Max limits for read/edit operations
 MAX_LINES = 2000
 MAX_LINE_LENGTH = 2000
 MAX_FILE_SIZE = 50 * 1024  # 50KB
+MAX_EDITABLE_FILE_SIZE = 20 * 1024 * 1024  # 20MB cap for full-file read/patch
 DEFAULT_READ_OFFSET = 1
 DEFAULT_READ_LIMIT = 2000
 DEFAULT_SEARCH_OFFSET = 0
@@ -899,11 +915,10 @@ class ShellFileOperations(FileOperations):
             # turned into U+FFFD. That char is "printable" (ord 65533), so the
             # non-printable ratio below never catches it — and returning the
             # lossy text would let a read→edit→write round-trip silently
-            # overwrite the original bytes with mojibake. Treat a file whose
-            # sample carries the replacement char as binary (read-only) so the
-            # agent can't corrupt it. Legitimate UTF-8 text effectively never
-            # contains U+FFFD.
-            if "\ufffd" in content_sample[:1000]:
+            # overwrite the original bytes with mojibake. Scan the full sample
+            # (not just the first 1 KB) for U+FFFD or NUL bytes so files with
+            # >1 KB ASCII headers followed by GBK/binary bytes are caught too.
+            if "\ufffd" in content_sample:
                 return True
             non_printable = sum(1 for c in content_sample[:1000]
                                if ord(c) < 32 and c not in '\n\r\t')
@@ -942,6 +957,593 @@ class ShellFileOperations(FileOperations):
             numbered.append(f"{i}|{line}")
         return '\n'.join(numbered)
     
+    def _use_local_fast_path(self) -> bool:
+        """Return True when direct Python host I/O can safely replace shell spawns.
+
+        Enabled strictly for unpatched ``LocalEnvironment`` instances whose
+        ``execute`` and this instance's ``_exec`` have not been monkeypatched
+        (so test harnesses mocking ``env.execute`` or ``ops._exec`` continue to
+        exercise the shell command layer verbatim).
+        """
+        from tools.environments.local import LocalEnvironment
+
+        if not isinstance(self.env, LocalEnvironment):
+            return False
+        if "execute" in getattr(self.env, "__dict__", {}):
+            return False
+        if getattr(type(self.env).execute, "__qualname__", "") not in (
+            "LocalEnvironment.execute",
+            "BaseEnvironment.execute",
+        ):
+            return False
+        if "_exec" in self.__dict__:
+            return False
+        if _REAL_SHELL_FILE_OPS_EXEC is not None and type(self)._exec is not _REAL_SHELL_FILE_OPS_EXEC:
+            return False
+        return True
+
+    def _resolve_local_path(self, path: str) -> str:
+        """Resolve *path* against the live local environment cwd on the host."""
+        from tools.environments.local import _msys_to_windows_path
+
+        expanded = os.path.expanduser(path) if path else path
+        if os.name == "nt":
+            expanded = _msys_to_windows_path(expanded)
+            if ntpath.isabs(expanded):
+                return ntpath.normpath(expanded)
+            effective_cwd = getattr(self.env, "cwd", None) or self.cwd or os.getcwd()
+            effective_cwd = _msys_to_windows_path(os.path.expanduser(str(effective_cwd)))
+            return ntpath.normpath(ntpath.join(effective_cwd, expanded))
+        if os.path.isabs(expanded):
+            return os.path.normpath(expanded)
+        effective_cwd = getattr(self.env, "cwd", None) or self.cwd or os.getcwd()
+        return os.path.normpath(os.path.join(os.path.expanduser(str(effective_cwd)), expanded))
+
+    def _suggest_similar_files_local(self, display_path: str, local_path: str) -> ReadResult:
+        """Native Python equivalent of ``_suggest_similar_files`` (zero shell spawns)."""
+        dir_path = os.path.dirname(display_path) or "."
+        local_dir = os.path.dirname(local_path) or "."
+        filename = os.path.basename(display_path)
+        basename_no_ext = os.path.splitext(filename)[0]
+        ext = os.path.splitext(filename)[1].lower()
+        lower_name = filename.lower()
+
+        entries: list[str] = []
+        try:
+            with os.scandir(local_dir) as it:
+                for entry in it:
+                    entries.append(entry.name)
+            entries.sort()
+            entries = entries[:50]
+        except OSError:
+            entries = []
+
+        scored: list = []
+        for f in entries:
+            if not f:
+                continue
+            lf = f.lower()
+            score = 0
+            if lf == lower_name:
+                score = 100
+            elif os.path.splitext(f)[0].lower() == basename_no_ext.lower():
+                score = 90
+            elif lf.startswith(lower_name) or lower_name.startswith(lf):
+                score = 70
+            elif lower_name in lf:
+                score = 60
+            elif lf in lower_name and len(lf) > 2:
+                score = 40
+            elif ext and os.path.splitext(f)[1].lower() == ext:
+                common = set(lower_name) & set(lf)
+                if len(common) >= max(len(lower_name), len(lf)) * 0.4:
+                    score = 30
+            if score > 0:
+                scored.append((score, os.path.join(dir_path, f)))
+
+        scored.sort(key=lambda x: -x[0])
+        similar = [fp for _, fp in scored[:5]]
+        return ReadResult(
+            error=f"File not found: {display_path}",
+            similar_files=similar,
+        )
+
+    @staticmethod
+    def _decode_utf8_strict_or_binary(raw_bytes: bytes) -> Optional[str]:
+        """Decode *raw_bytes* strictly as UTF-8, returning None if NUL/non-UTF-8."""
+        if b"\x00" in raw_bytes:
+            return None
+        try:
+            return raw_bytes.decode("utf-8", errors="strict")
+        except UnicodeDecodeError:
+            return None
+
+    def _read_file_local(self, path: str, offset: int, limit: int) -> ReadResult:
+        """Native Python fast-path for local ``read_file`` (0 subprocess spawns)."""
+        local_path = self._resolve_local_path(path)
+        try:
+            st = os.stat(local_path)
+        except OSError:
+            return self._suggest_similar_files_local(path, local_path)
+
+        if stat_mod.S_ISDIR(st.st_mode):
+            return self._suggest_similar_files_local(path, local_path)
+
+        file_size = st.st_size
+        if self._is_image(path):
+            return ReadResult(
+                is_image=True,
+                is_binary=True,
+                file_size=file_size,
+                hint=(
+                    "Image file detected. Automatically redirected to vision_analyze tool. "
+                    "Use vision_analyze with this file path to inspect the image contents."
+                ),
+            )
+
+        if os.path.splitext(path)[1].lower() in BINARY_EXTENSIONS:
+            return ReadResult(
+                is_binary=True,
+                file_size=file_size,
+                error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+            )
+
+        end_line = offset + limit - 1
+        _SMALL_READ_LIMIT = 2 * 1024 * 1024
+        try:
+            if file_size <= _SMALL_READ_LIMIT:
+                with open(local_path, "rb") as fh:
+                    raw = fh.read()
+                decoded = self._decode_utf8_strict_or_binary(raw)
+                if decoded is None or self._is_likely_binary(path, decoded):
+                    return ReadResult(
+                        is_binary=True,
+                        file_size=file_size,
+                        error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+                    )
+                total_lines = raw.count(b"\n")
+                text = decoded.replace("\r\n", "\n") if os.name == "nt" else decoded
+                if offset == 1:
+                    text, _ = _strip_bom(text)
+                if not text:
+                    read_output = ""
+                else:
+                    raw_parts = text.split("\n")
+                    if raw_parts and raw_parts[-1] == "":
+                        lines_with_nl = [seg + "\n" for seg in raw_parts[:-1]]
+                    else:
+                        lines_with_nl = [seg + "\n" for seg in raw_parts[:-1]] + [raw_parts[-1]]
+                    read_output = "".join(lines_with_nl[offset - 1 : end_line])
+            else:
+                # Validate the first 64 KB chunk BEFORE scanning the rest of
+                # the file so an extensionless multi-hundred-MB binary file
+                # without newlines is rejected in O(1) memory/time.
+                with open(local_path, "rb") as fh:
+                    sample_bytes = fh.read(65536)
+                    if b"\x00" in sample_bytes:
+                        return ReadResult(
+                            is_binary=True,
+                            file_size=file_size,
+                            error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+                        )
+                    try:
+                        inc_dec = codecs.getincrementaldecoder("utf-8")("strict")
+                        sample_text = inc_dec.decode(sample_bytes, final=False)
+                    except UnicodeDecodeError:
+                        return ReadResult(
+                            is_binary=True,
+                            file_size=file_size,
+                            error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+                        )
+                    if self._is_likely_binary(path, sample_text):
+                        return ReadResult(
+                            is_binary=True,
+                            file_size=file_size,
+                            error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+                        )
+
+                    # Stream in fixed 64 KB chunks so skipped lines never
+                    # allocate large buffers even on multi-hundred-MB files.
+                    fh.seek(0)
+                    page_chunks: list[bytes] = []
+                    page_bytes_collected = 0
+                    current_line = 1
+                    total_lines = 0
+                    while True:
+                        chunk = fh.read(65536)
+                        if not chunk:
+                            break
+                        nl_count = chunk.count(b"\n")
+                        total_lines += nl_count
+                        if current_line > end_line or current_line + nl_count < offset:
+                            current_line += nl_count
+                            continue
+                        pos = 0
+                        chunk_len = len(chunk)
+                        while pos < chunk_len:
+                            nl_idx = chunk.find(b"\n", pos)
+                            if nl_idx == -1:
+                                if offset <= current_line <= end_line:
+                                    seg = chunk[pos:]
+                                    if page_bytes_collected + len(seg) <= MAX_EDITABLE_FILE_SIZE:
+                                        page_chunks.append(seg)
+                                        page_bytes_collected += len(seg)
+                                break
+                            if offset <= current_line <= end_line:
+                                seg = chunk[pos : nl_idx + 1]
+                                if page_bytes_collected + len(seg) <= MAX_EDITABLE_FILE_SIZE:
+                                    page_chunks.append(seg)
+                                    page_bytes_collected += len(seg)
+                            current_line += 1
+                            pos = nl_idx + 1
+
+                page_raw = b"".join(page_chunks)
+                page_text = self._decode_utf8_strict_or_binary(page_raw)
+                if page_text is None or self._is_likely_binary(path, page_text):
+                    return ReadResult(
+                        is_binary=True,
+                        file_size=file_size,
+                        error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+                    )
+                read_output = page_text.replace("\r\n", "\n") if os.name == "nt" else page_text
+                if offset == 1:
+                    read_output, _ = _strip_bom(read_output)
+        except OSError as exc:
+            return ReadResult(error=f"Failed to read file: {exc}")
+
+        truncated = total_lines > end_line
+        hint = None
+        if truncated:
+            hint = f"Use offset={end_line + 1} to continue reading (showing {offset}-{end_line} of {total_lines} lines)"
+
+        return ReadResult(
+            content=self._add_line_numbers(read_output, offset),
+            total_lines=total_lines,
+            file_size=file_size,
+            truncated=truncated,
+            hint=hint,
+        )
+
+    def _read_file_raw_local(self, path: str) -> ReadResult:
+        """Native Python fast-path for local ``read_file_raw`` (0 subprocess spawns)."""
+        local_path = self._resolve_local_path(path)
+        try:
+            st = os.stat(local_path)
+        except OSError:
+            return self._suggest_similar_files_local(path, local_path)
+
+        if stat_mod.S_ISDIR(st.st_mode):
+            return self._suggest_similar_files_local(path, local_path)
+
+        file_size = st.st_size
+        if self._is_image(path):
+            return ReadResult(is_image=True, is_binary=True, file_size=file_size)
+
+        if os.path.splitext(path)[1].lower() in BINARY_EXTENSIONS:
+            return ReadResult(
+                is_binary=True,
+                file_size=file_size,
+                error="Binary file — cannot display as text.",
+            )
+
+        if file_size > MAX_EDITABLE_FILE_SIZE:
+            return ReadResult(
+                file_size=file_size,
+                error=(
+                    f"File too large to read/edit as text ({file_size:,} bytes, "
+                    f"max {MAX_EDITABLE_FILE_SIZE:,} bytes)."
+                ),
+            )
+
+        try:
+            with open(local_path, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            return ReadResult(error=f"Failed to read file: {exc}")
+
+        decoded = self._decode_utf8_strict_or_binary(raw)
+        if decoded is None or self._is_likely_binary(path, decoded):
+            return ReadResult(
+                is_binary=True,
+                file_size=file_size,
+                error="Binary or non-UTF-8 file — cannot display or edit safely as UTF-8 text.",
+            )
+        raw_content, _ = _strip_bom(decoded)
+        return ReadResult(
+            content=raw_content,
+            file_size=file_size,
+        )
+
+    @staticmethod
+    def _read_posix_umask() -> int:
+        """Read current process umask on Linux without mutating process-wide state."""
+        try:
+            with open("/proc/self/status", "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    if line.startswith("Umask:"):
+                        return int(line.split(":", 1)[1].strip(), 8)
+        except Exception:
+            pass
+        return 0o022
+
+    def _write_file_local(
+        self,
+        path: str,
+        content: str,
+        pre_content: Optional[str] = None,
+    ) -> WriteResult:
+        """Native Python fast-path for local ``write_file`` (0 subprocess spawns)."""
+        ext = os.path.splitext(path)[1].lower()
+        want_pre = ext in LINTERS_INPROC or self._lsp_handles_extension(ext)
+
+        local_path = self._resolve_local_path(path)
+        denied = get_write_denied_error(local_path)
+        if denied:
+            return WriteResult(error=denied)
+        target_path = local_path
+        if os.path.islink(local_path):
+            try:
+                resolved_link = os.path.realpath(local_path)
+                if resolved_link:
+                    target_path = resolved_link
+            except OSError:
+                pass
+
+        existing_mode: Optional[int] = None
+        had_bom = False
+        raw_head_text = ""
+        try:
+            st = os.stat(target_path)
+            if not stat_mod.S_ISDIR(st.st_mode):
+                existing_mode = st.st_mode
+                need_full_pre = (
+                    want_pre
+                    and pre_content is None
+                    and st.st_size <= MAX_EDITABLE_FILE_SIZE
+                )
+                with open(target_path, "rb") as fh:
+                    if need_full_pre:
+                        existing_bytes = fh.read()
+                        had_bom = existing_bytes.startswith(b"\xef\xbb\xbf")
+                        decoded_pre = existing_bytes.decode("utf-8", errors="replace")
+                        pre_content = decoded_pre
+                        raw_head_text = decoded_pre[:4096]
+                    else:
+                        head_bytes = fh.read(4096)
+                        had_bom = head_bytes.startswith(b"\xef\xbb\xbf")
+                        raw_head_text = head_bytes.decode("utf-8", errors="replace")
+        except OSError:
+            pass
+
+        original_ending = (
+            _detect_line_ending(pre_content)
+            if pre_content
+            else _detect_line_ending(raw_head_text)
+        )
+        if original_ending == "\r\n":
+            content = _normalize_line_endings(content, "\r\n")
+
+        if had_bom and not _has_bom(content):
+            content = _UTF8_BOM + content
+
+        self._snapshot_lsp_baseline(path)
+
+        parent = os.path.dirname(path)
+        dirs_created = bool(parent)
+        target_parent = os.path.dirname(target_path) or "."
+
+        content_bytes = content.encode("utf-8", "surrogatepass")
+        bytes_written = len(content_bytes)
+
+        tmp_name: Optional[str] = None
+        try:
+            os.makedirs(target_parent, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_parent,
+                prefix=".hermes-tmp.",
+                delete=False,
+            ) as tf:
+                tmp_name = tf.name
+                tf.write(content_bytes)
+            if os.name != "nt":
+                try:
+                    if existing_mode is not None:
+                        os.chmod(tmp_name, stat_mod.S_IMODE(existing_mode))
+                    else:
+                        os.chmod(tmp_name, 0o666 & ~self._read_posix_umask())
+                except OSError:
+                    pass
+            os.replace(tmp_name, target_path)
+            tmp_name = None
+        except OSError as exc:
+            if tmp_name:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+            return WriteResult(error=f"Failed to write file: {exc}")
+
+        content_verified: Optional[bool] = None
+        try:
+            with open(target_path, "rb") as fh:
+                disk_bytes = fh.read()
+            expected_sha = hashlib.sha256(content_bytes).hexdigest()
+            disk_sha = hashlib.new("sha256", disk_bytes).hexdigest()
+            content_verified = (disk_bytes == content_bytes) and (disk_sha == expected_sha)
+            if not content_verified:
+                return WriteResult(
+                    error=(
+                        f"Post-write verification failed for {path}: on-disk "
+                        "content hash differs from the intended write. The "
+                        "write did not persist correctly — re-read the file "
+                        "and retry."
+                    )
+                )
+        except Exception:
+            content_verified = None
+
+        lint_result = self._check_lint_delta(path, pre_content=pre_content, post_content=content)
+
+        lsp_diagnostics: Optional[str] = None
+        if lint_result.success or lint_result.skipped:
+            block = self._maybe_lsp_diagnostics(
+                path, pre_content=pre_content, post_content=content
+            )
+            if block:
+                lsp_diagnostics = block
+
+        return WriteResult(
+            bytes_written=bytes_written,
+            dirs_created=dirs_created,
+            verified=content_verified,
+            lint=lint_result.to_dict() if lint_result else None,
+            lsp_diagnostics=lsp_diagnostics,
+        )
+
+    def _patch_replace_local(
+        self,
+        path: str,
+        old_string: str,
+        new_string: str,
+        replace_all: bool = False,
+    ) -> PatchResult:
+        """Native Python fast-path for local ``patch_replace`` (0 subprocess spawns)."""
+        local_path = self._resolve_local_path(path)
+        denied = get_write_denied_error(local_path)
+        if denied:
+            return PatchResult(error=denied)
+        if os.path.splitext(path)[1].lower() in BINARY_EXTENSIONS:
+            return PatchResult(error=f"Cannot patch binary file: {path}")
+        try:
+            st = os.stat(local_path)
+        except OSError:
+            return PatchResult(error=f"Failed to read file: {path}")
+        if stat_mod.S_ISDIR(st.st_mode):
+            return PatchResult(error=f"Failed to read file: {path}")
+        if st.st_size > MAX_EDITABLE_FILE_SIZE:
+            return PatchResult(
+                error=(
+                    f"File too large to patch ({st.st_size:,} bytes, "
+                    f"max {MAX_EDITABLE_FILE_SIZE:,} bytes): {path}"
+                )
+            )
+        try:
+            with open(local_path, "rb") as fh:
+                raw_bytes = fh.read()
+        except OSError:
+            return PatchResult(error=f"Failed to read file: {path}")
+
+        raw_content = self._decode_utf8_strict_or_binary(raw_bytes)
+        if raw_content is None or "\ufffd" in raw_content:
+            return PatchResult(
+                error=(
+                    f"Cannot patch binary or non-UTF-8 file '{path}': refusing "
+                    "lossy UTF-8 round-trip to prevent corrupting original bytes."
+                )
+            )
+
+        content, _ = _strip_bom(raw_content)
+
+        from tools.fuzzy_match import fuzzy_find_and_replace
+
+        new_content, match_count, _strategy, error = fuzzy_find_and_replace(
+            content, old_string, new_string, replace_all
+        )
+
+        if error or match_count == 0:
+            from tools.fuzzy_match import is_already_applied
+
+            if is_already_applied(content, old_string, new_string):
+                return PatchResult(
+                    success=True,
+                    no_change=True,
+                    note=(
+                        f"File already contains the target text — the edit "
+                        f"appears to be already applied to {path}. No write "
+                        "performed; do not re-send this patch."
+                    ),
+                )
+            err_msg = error or f"Could not find match for old_string in {path}"
+            try:
+                from tools.fuzzy_match import format_no_match_hint
+                err_msg += format_no_match_hint(err_msg, match_count, old_string, content)
+            except Exception:
+                pass
+            return PatchResult(error=err_msg)
+
+        file_ending = _detect_line_ending(content)
+        if file_ending:
+            new_content = _normalize_line_endings(new_content, file_ending)
+
+        write_result = self.write_file(path, new_content, pre_content=raw_content)
+        if write_result.error:
+            return PatchResult(error=f"Failed to write changes: {write_result.error}")
+
+        try:
+            with open(local_path, "rb") as fh:
+                verify_text = fh.read().decode("utf-8", errors="surrogatepass")
+        except OSError:
+            return PatchResult(error=f"Post-write verification failed: could not re-read {path}")
+
+        _verify_bomless, _ = _strip_bom(verify_text)
+        _verify_stdout_normalized = _verify_bomless.replace("\r\n", "\n").replace("\r", "\n")
+        _new_content_normalized = new_content.replace("\r\n", "\n").replace("\r", "\n")
+        if _verify_stdout_normalized != _new_content_normalized:
+            return PatchResult(error=(
+                f"Post-write verification failed for {path}: on-disk content "
+                f"differs from intended write "
+                f"(wrote {len(_new_content_normalized)} chars, read back "
+                f"{len(_verify_stdout_normalized)} chars after normalizing line endings). "
+                "The patch did not persist. Re-read the file and try again."
+            ))
+
+        diff = self._unified_diff(content, new_content, path)
+        lint_result = self._check_lint_delta(path, pre_content=content, post_content=new_content)
+
+        return PatchResult(
+            success=True,
+            diff=diff,
+            files_modified=[path],
+            lint=lint_result.to_dict() if lint_result else None,
+            lsp_diagnostics=write_result.lsp_diagnostics,
+        )
+
+    def _delete_local(self, path: str, recursive: bool) -> WriteResult:
+        """Native Python fast-path for local file/dir deletion (0 subprocess spawns)."""
+        local_path = self._resolve_local_path(path)
+        denied = get_write_denied_error(local_path, verb="Delete")
+        if denied:
+            return WriteResult(error=denied)
+        p = Path(local_path)
+        try:
+            if p.is_dir() and not p.is_symlink():
+                if recursive:
+                    shutil.rmtree(p)
+                else:
+                    return WriteResult(error=f"Failed to delete {path}: is a directory: {local_path}")
+            else:
+                p.unlink()
+        except FileNotFoundError:
+            pass
+        except Exception as exc:
+            return WriteResult(error=f"Failed to delete {path}: {exc}")
+        return WriteResult()
+
+    def _move_file_local(self, src: str, dst: str) -> WriteResult:
+        """Native Python fast-path for local file move (0 subprocess spawns)."""
+        local_src = self._resolve_local_path(src)
+        local_dst = self._resolve_local_path(dst)
+        for lp in (local_src, local_dst):
+            denied = get_write_denied_error(lp, verb="Move")
+            if denied:
+                return WriteResult(error=denied)
+        try:
+            shutil.move(local_src, local_dst)
+        except Exception as exc:
+            return WriteResult(error=f"Failed to move {src} -> {dst}: {exc}")
+        return WriteResult()
+
     def _expand_path(self, path: str) -> str:
         """
         Expand shell-style paths like ~ and ~user to absolute paths.
@@ -954,6 +1556,8 @@ class ShellFileOperations(FileOperations):
         
         # Handle ~ and ~user
         if path.startswith('~'):
+            if self._use_local_fast_path():
+                return os.path.expanduser(path)
             # Get home directory via the terminal environment
             result = self._exec("echo $HOME")
             if result.exit_code == 0 and result.stdout.strip():
@@ -1159,6 +1763,9 @@ class ShellFileOperations(FileOperations):
         path = self._expand_path(path)
         
         offset, limit = normalize_read_pagination(offset, limit)
+
+        if self._use_local_fast_path():
+            return self._read_file_local(path, offset, limit)
         
         # Check if file exists and get size (wc -c is POSIX, works on Linux + macOS)
         stat_cmd = f"wc -c < {self._escape_shell_path(path)} 2>/dev/null"
@@ -1211,6 +1818,13 @@ class ShellFileOperations(FileOperations):
         if read_result.exit_code != 0:
             return ReadResult(error=f"Failed to read file: {read_result.stdout}")
         read_output = _strip_terminal_fence_leaks(read_result.stdout)
+        # Catch non-UTF-8 / NUL bytes beyond the 1 KB initial sample.
+        if "\ufffd" in read_output or "\x00" in read_output:
+            return ReadResult(
+                is_binary=True,
+                file_size=file_size,
+                error="Binary file - cannot display as text. Use appropriate tools to handle this file type.",
+            )
         # Strip a leading UTF-8 BOM so the model never sees a phantom U+FEFF
         # before the first real character. Only meaningful on the first
         # chunk (the marker lives at byte 0); later pages can't carry it.
@@ -1299,6 +1913,8 @@ class ShellFileOperations(FileOperations):
         Uses cat so the full file is returned regardless of size.
         """
         path = self._expand_path(path)
+        if self._use_local_fast_path():
+            return self._read_file_raw_local(path)
         stat_cmd = f"wc -c < {self._escape_shell_path(path)} 2>/dev/null"
         stat_result = self._exec(stat_cmd)
         if stat_result.exit_code != 0:
@@ -1310,6 +1926,14 @@ class ShellFileOperations(FileOperations):
             file_size = 0
         if self._is_image(path):
             return ReadResult(is_image=True, is_binary=True, file_size=file_size)
+        if file_size > MAX_EDITABLE_FILE_SIZE:
+            return ReadResult(
+                file_size=file_size,
+                error=(
+                    f"File too large to read/edit as text ({file_size:,} bytes, "
+                    f"max {MAX_EDITABLE_FILE_SIZE:,} bytes)."
+                ),
+            )
         sample_result = self._exec(f"head -c 1000 {self._escape_shell_path(path)} 2>/dev/null")
         sample_output = _strip_terminal_fence_leaks(sample_result.stdout)
         if self._is_likely_binary(path, sample_output):
@@ -1326,6 +1950,12 @@ class ShellFileOperations(FileOperations):
         # back out — it re-probes the on-disk file, which still has the
         # marker — so the round-trip preserves it.
         raw_content, _ = _strip_bom(_strip_terminal_fence_leaks(cat_result.stdout))
+        if "\ufffd" in raw_content or "\x00" in raw_content:
+            return ReadResult(
+                is_binary=True,
+                file_size=file_size,
+                error="Binary or non-UTF-8 file — cannot display or edit safely as UTF-8 text.",
+            )
         return ReadResult(
             content=raw_content,
             file_size=file_size,
@@ -1354,6 +1984,8 @@ class ShellFileOperations(FileOperations):
         denied = get_write_denied_error(path, verb="Delete")
         if denied:
             return WriteResult(error=denied)
+        if self._use_local_fast_path():
+            return self._delete_local(path, recursive=recursive)
 
         # We can't shell out to ``rm`` here — it doesn't exist on Windows
         # ``cmd.exe`` or PowerShell, so this code path is what's left when
@@ -1401,6 +2033,8 @@ class ShellFileOperations(FileOperations):
             denied = get_write_denied_error(p, verb="Move")
             if denied:
                 return WriteResult(error=denied)
+        if self._use_local_fast_path():
+            return self._move_file_local(src, dst)
         result = self._exec(
             f"mv {self._escape_shell_path(src)} {self._escape_shell_path(dst)}"
         )
@@ -1498,6 +2132,9 @@ class ShellFileOperations(FileOperations):
                         "NOT created or modified. Fix the content and retry."
                     )
                 )
+
+        if self._use_local_fast_path():
+            return self._write_file_local(path, content, pre_content=pre_content)
 
         # Capture pre-write content.  Two consumers want it:
         #
@@ -1679,6 +2316,29 @@ class ShellFileOperations(FileOperations):
         if denied:
             return PatchResult(error=denied)
 
+        if self._use_local_fast_path():
+            return self._patch_replace_local(
+                path, old_string, new_string, replace_all=replace_all
+            )
+
+        if os.path.splitext(path)[1].lower() in BINARY_EXTENSIONS:
+            return PatchResult(error=f"Cannot patch binary file: {path}")
+
+        # Guard against multi-GB OOM before reading full content over stdout.
+        stat_result = self._exec(f"wc -c < {self._escape_shell_path(path)} 2>/dev/null")
+        if stat_result.exit_code == 0:
+            try:
+                remote_size = int(_strip_terminal_fence_leaks(stat_result.stdout).strip())
+            except ValueError:
+                remote_size = 0
+            if remote_size > MAX_EDITABLE_FILE_SIZE:
+                return PatchResult(
+                    error=(
+                        f"File too large to patch ({remote_size:,} bytes, "
+                        f"max {MAX_EDITABLE_FILE_SIZE:,} bytes): {path}"
+                    )
+                )
+
         # Read current content
         read_cmd = f"cat {self._escape_shell_path(path)} 2>/dev/null"
         read_result = self._exec(read_cmd)
@@ -1687,6 +2347,13 @@ class ShellFileOperations(FileOperations):
             return PatchResult(error=f"Failed to read file: {path}")
         
         content = read_result.stdout
+        if "\ufffd" in content or "\x00" in content:
+            return PatchResult(
+                error=(
+                    f"Cannot patch binary or non-UTF-8 file '{path}': refusing "
+                    "lossy UTF-8 round-trip to prevent corrupting original bytes."
+                )
+            )
         # Preserve raw content (including BOM) for write_file's pre_content
         # so write_file can detect/restore BOM correctly.
         raw_content = content
@@ -2261,18 +2928,42 @@ class ShellFileOperations(FileOperations):
         search every existing path, merge results, and note skipped parts.
         Returns None when this doesn't look like a multi-path string.
         """
-        parts = [p for chunk in path.split(",") for p in chunk.split() if p.strip()]
-        if len(parts) < 2:
-            return None
-        existing, missing = [], []
-        for p in parts:
-            expanded = self._expand_path(p)
-            chk = self._exec(
-                f"test -e {self._escape_shell_path(expanded)} && echo exists || echo not_found"
-            )
-            (existing if "exists" in chk.stdout else missing).append(expanded)
+        def _split_and_probe(candidates: list[str]) -> tuple[list[str], list[str]]:
+            found_existing, found_missing = [], []
+            use_local = self._use_local_fast_path()
+            for cand in candidates:
+                expanded = self._expand_path(cand)
+                if use_local:
+                    exists = os.path.exists(self._resolve_local_path(expanded))
+                else:
+                    chk = self._exec(
+                        f"test -e {self._escape_shell_path(expanded)} && echo exists || echo not_found"
+                    )
+                    exists = "exists" in chk.stdout
+                (found_existing if exists else found_missing).append(expanded)
+            return found_existing, found_missing
+
+        # Prefer comma-only splitting when commas are present so resolved paths
+        # containing spaces (e.g. "C:\My Project\dir1,C:\My Project\dir2") are
+        # not shattered on whitespace. Fall back to whitespace splitting when
+        # no commas exist or when none of the comma-delimited entries exist.
+        parts: list[str] = []
+        existing: list[str] = []
+        missing: list[str] = []
+        if "," in path:
+            comma_parts = [c.strip() for c in path.split(",") if c.strip()]
+            if len(comma_parts) >= 2:
+                existing, missing = _split_and_probe(comma_parts)
+                if existing:
+                    parts = comma_parts
         if not existing:
-            return None
+            ws_parts = [p for chunk in path.split(",") for p in chunk.split() if p.strip()]
+            if len(ws_parts) < 2:
+                return None
+            existing, missing = _split_and_probe(ws_parts)
+            if not existing:
+                return None
+            parts = ws_parts
 
         merged = SearchResult()
         for p in existing:
@@ -2314,7 +3005,7 @@ class ShellFileOperations(FileOperations):
         glob_expr = f" --glob {self._escape_shell_arg(file_glob)}" if file_glob else ""
         probe = self._exec(
             f"rg -i --count-matches{glob_expr} "
-            f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
+            f"-e {self._escape_shell_arg(pattern)} -- {self._escape_shell_path(path)} "
             f"2>/dev/null | head -50",
             timeout=30,
         )
@@ -2336,7 +3027,7 @@ class ShellFileOperations(FileOperations):
         # missing from results).
         hidden = self._exec(
             f"rg --hidden --no-ignore --count-matches{glob_expr} "
-            f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
+            f"-e {self._escape_shell_arg(pattern)} -- {self._escape_shell_path(path)} "
             f"2>/dev/null | head -50",
             timeout=30,
         )
@@ -2356,7 +3047,7 @@ class ShellFileOperations(FileOperations):
         if re.search(r"[.\[\](){}?*+^$\\|]", pattern):
             fixed = self._exec(
                 f"rg -F --count-matches{glob_expr} "
-                f"{self._escape_shell_arg(pattern)} {self._escape_shell_path(path)} "
+                f"-e {self._escape_shell_arg(pattern)} -- {self._escape_shell_path(path)} "
                 f"2>/dev/null | head -50",
                 timeout=30,
             )
@@ -2478,7 +3169,7 @@ class ShellFileOperations(FileOperations):
         # Try mtime-sorted first (rg 13+); fall back to unsorted if not supported.
         cmd_sorted = (
             f"rg --files --sortr=modified -g {self._escape_shell_arg(glob_pattern)} "
-            f"{self._escape_shell_path(path)} 2>/dev/null "
+            f"-- {self._escape_shell_path(path)} 2>/dev/null "
             f"| head -n {fetch_limit}"
         )
         result = self._exec(cmd_sorted, timeout=60)
@@ -2489,7 +3180,7 @@ class ShellFileOperations(FileOperations):
             # --sortr may have failed on older rg; retry without it.
             cmd_plain = (
                 f"rg --files -g {self._escape_shell_arg(glob_pattern)} "
-                f"{self._escape_shell_path(path)} 2>/dev/null "
+                f"-- {self._escape_shell_path(path)} 2>/dev/null "
                 f"| head -n {fetch_limit}"
             )
             result = self._exec(cmd_plain, timeout=60)
@@ -2571,9 +3262,9 @@ class ShellFileOperations(FileOperations):
         elif output_mode == "count":
             cmd_parts.append("-c")  # Count per file
         
-        # Add pattern and path
-        cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_path(path))
+        # Add pattern and path (-e + -- prevents dash-prefixed patterns/paths
+        # from being parsed as rg flags).
+        cmd_parts.extend(["-e", self._escape_shell_arg(pattern), "--", self._escape_shell_path(path)])
         
         # Fetch extra rows so we can report the true total before slicing.
         # For context mode, rg emits separator lines ("--") between groups,
@@ -2594,7 +3285,7 @@ class ShellFileOperations(FileOperations):
         # diagnostic lines ("rg: <file>: <error>", "rg: regex parse error:")
         # are interleaved with match output. Split them out: diagnostics must
         # not be parsed as matches, and on a hard error they ARE the message.
-        diagnostics, payload = _split_tool_diagnostics(stdout)
+        diagnostics, payload = _split_tool_diagnostics(stdout, output_mode=output_mode)
 
         # rg exit codes: 0=matches found, 1=no matches, 2=error. rg returns 2
         # even on partial errors (e.g. one unreadable file in a tree that
@@ -2707,9 +3398,9 @@ class ShellFileOperations(FileOperations):
         elif output_mode == "count":
             cmd_parts.append("-c")
         
-        # Add pattern and path
-        cmd_parts.append(self._escape_shell_arg(pattern))
-        cmd_parts.append(self._escape_shell_path(path))
+        # Add pattern and path (-e + -- prevents dash-prefixed patterns/paths
+        # from being parsed as grep flags).
+        cmd_parts.extend(["-e", self._escape_shell_arg(pattern), "--", self._escape_shell_path(path)])
         
         # Fetch generously so we can compute total before slicing
         fetch_limit = limit + offset + (200 if context > 0 else 0)
@@ -2728,7 +3419,7 @@ class ShellFileOperations(FileOperations):
         # ("grep: <file>: <error>") are interleaved with matches. Split them
         # out so they're never parsed as matches and so a hard error has a
         # clean message.
-        diagnostics, payload = _split_tool_diagnostics(stdout)
+        diagnostics, payload = _split_tool_diagnostics(stdout, output_mode=output_mode)
 
         # grep exit codes: 0=matches found, 1=no matches, 2=error. grep
         # returns 2 on partial errors (e.g. an unreadable file) even when
@@ -2806,3 +3497,8 @@ class ShellFileOperations(FileOperations):
                 truncated=total > offset + limit or bool(limit_reason),
                 limit_reason=limit_reason,
             )
+
+
+# Reference to the unpatched ShellFileOperations._exec method so
+# _use_local_fast_path() can detect class-level monkeypatches in tests.
+_REAL_SHELL_FILE_OPS_EXEC = ShellFileOperations._exec

@@ -1076,25 +1076,47 @@ class SessionSearchMixin:
         caller that needs real user-turn targets.
 
         Bookkeeping timeline rows (``display_kind`` set — e.g. model_switch,
-        async_delegation_complete, auto_continue, hidden) are excluded. They
-        are durable ``role='user'`` rows for the API transcript, but no client
-        counts them as user turns (desktop demotes them to system / drops them;
-        the CLI already uses ``not m.get("display_kind")``). Including them here
-        made ``/undo`` soft-delete from a marker instead of the last real turn —
-        same class of index skew as the prompt.submit ordinal bug.
+        async_delegation_complete, auto_continue, hidden) are excluded, while
+        real slash-skill invocations (``display_kind = 'skill_invocation'``)
+        are included. Synthetic ``role='user'`` rows persisted without a
+        bookkeeping ``display_kind`` — notably compaction summaries
+        (``[CONTEXT COMPACTION — REFERENCE ONLY]`` / ``[CONTEXT SUMMARY]:``)
+        and background-process notifications (``[IMPORTANT: Background process ...``)
+        — are also excluded so ``/rewind`` and ``/undo`` only target genuine
+        user turns.
 
         By default only active messages are returned.
         """
         active_clause = "" if include_inactive else " AND active = 1"
-        # Match CLI/desktop: only real user turns, not timeline bookkeeping.
-        display_clause = " AND (display_kind IS NULL OR display_kind = '')"
+        # Match CLI/desktop: real user turns (including slash-skill invocations),
+        # never timeline bookkeeping, compaction summaries, or background-process
+        # notifications.
+        display_clause = (
+            " AND (display_kind IS NULL OR display_kind = '' "
+            "OR display_kind = 'skill_invocation')"
+        )
+        excluded_prefixes = (
+            "[CONTEXT COMPACTION — REFERENCE ONLY]",
+            "[CONTEXT COMPACTION -- REFERENCE ONLY]",
+            "[CONTEXT SUMMARY]:",
+            "[PRIOR CONTEXT — for reference only; not a new message]",
+            "[IMPORTANT: Background process ",
+        )
+        ws_chars = " \t\r\n"
+        trimmed_expr = "LTRIM(COALESCE(content, ''), ?)"
+        exclude_clauses: List[str] = []
+        params: List[Any] = [session_id]
+        for prefix in excluded_prefixes:
+            exclude_clauses.append(f" AND {trimmed_expr} NOT LIKE ? ESCAPE '\\'")
+            params.extend((ws_chars, f"{_escape_like(prefix)}%"))
+        params.append(int(limit))
         with self._read_ctx() as conn:
             cursor = conn.execute(
                 "SELECT id, timestamp, content FROM messages "
                 "WHERE session_id = ? AND role = 'user'"
-                f"{active_clause}{display_clause} "
+                f"{active_clause}{display_clause}{''.join(exclude_clauses)} "
                 "ORDER BY id DESC LIMIT ?",
-                (session_id, int(limit)),
+                params,
             )
             rows = cursor.fetchall()
 

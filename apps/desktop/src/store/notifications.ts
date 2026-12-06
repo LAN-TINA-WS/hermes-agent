@@ -129,6 +129,19 @@ const ERROR_SUMMARIES: { test: (msg: string) => boolean; summarize: (msg: string
   {
     test: msg => /microphone permission/i.test(msg),
     summarize: () => translateNow('notifications.errors.microphonePermission')
+  },
+  {
+    test: msg => /already compacted or archived|cannot rewind to compacted message/i.test(msg),
+    summarize: () => translateNow('notifications.errors.rewindCompactedOrArchived')
+  },
+  {
+    test: msg =>
+      /target (?:user )?message (?:is no longer in session history|is not a user turn in session history)/i.test(msg),
+    summarize: () => translateNow('notifications.errors.rewindTargetMissing')
+  },
+  {
+    test: msg => /truncation would erase the entire session transcript|confirm_empty_truncate/i.test(msg),
+    summarize: () => translateNow('notifications.errors.rewindEmptyTranscriptRefused')
   }
 ]
 

@@ -1,11 +1,11 @@
 'use client'
 
 import type { SyntaxHighlighterProps } from '@assistant-ui/react-streamdown'
-import { type ComponentProps, type FC, lazy, Suspense, useMemo } from 'react'
-import type ShikiHighlighter from 'react-shiki'
+import { type FC, lazy, Suspense, useMemo } from 'react'
 
 import { CodeCard, CodeCardBody } from '@/components/chat/code-card'
 import { ExpandableBlock } from '@/components/chat/expandable-block'
+import type { ShikiBlockProps } from '@/components/chat/shiki-block'
 import { CopyButton } from '@/components/ui/copy-button'
 import { useI18n } from '@/i18n'
 import { isLikelyProseCodeBlock } from '@/lib/markdown-code'
@@ -46,15 +46,15 @@ const MAX_HIGHLIGHT_LINES = 3_000
 const CHUNK_LINES = 200
 const EST_LINE_PX = 16
 
-// react-shiki (and through it the multi-MB shiki grammar/theme bundle) is the
-// heaviest dependency in the renderer. `shiki-block.tsx` is its only static
-// importer, so this lazy() is the single seam that keeps shiki out of the
-// entry chunk — it loads on the first highlighted code block, not at boot.
+// shiki-core (and through it shiki/core + JS regex engine) stays off the
+// cold-start path. `shiki-block.tsx` is its lazy React boundary, so this
+// lazy() keeps shiki out of the entry chunk — it loads on the first
+// highlighted code block, not at boot.
 const ShikiBlock = lazy(() => import('./shiki-block'))
 
 /** Drop-in ShikiHighlighter that suspends on first use and renders the code
  *  as plain preformatted text until the shiki chunk arrives. */
-export const LazyShiki: FC<ComponentProps<typeof ShikiHighlighter>> = props => (
+export const LazyShiki: FC<ShikiBlockProps> = props => (
   <Suspense fallback={<PlainCode code={String(props.children ?? '')} />}>
     <ShikiBlock {...props} />
   </Suspense>

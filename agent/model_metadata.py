@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, TYPE_CHECKING
@@ -3171,6 +3172,8 @@ def estimate_messages_tokens_rough(messages: List[Dict[str, Any]]) -> int:
 # hit the memo even though the outer dicts are fresh objects every turn.
 _MSG_TOKENS_CACHE: Dict[Any, Tuple[list, int]] = {}
 _MSG_TOKENS_CACHE_MAX = 4096
+_MSG_TOKENS_CACHE_LOCK = threading.Lock()
+_MSG_TOKENS_MAX_PIN_LEN = 4096
 
 
 def _msg_fingerprint(value: Any, pins: list) -> Any:
@@ -3178,6 +3181,16 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
         return value
     t = type(value)
     if t is str:
+        # Never pin multi-KB strings or inline data: URLs in the module-global
+        # cache — pinning raw base64 screenshots/media retains hundreds of MB
+        # permanently across long-lived gateway/desktop sessions. Fingerprint
+        # them by (length, blake2b) instead with zero strong reference kept.
+        if len(value) > _MSG_TOKENS_MAX_PIN_LEN or value.startswith("data:"):
+            digest = hashlib.blake2b(
+                value.encode("utf-8", errors="surrogatepass"),
+                digest_size=16,
+            ).digest()
+            return ("sh", len(value), digest)
         pins.append(value)
         return ("s", id(value))
     if t is int or t is float:
@@ -3195,29 +3208,35 @@ def _msg_fingerprint(value: Any, pins: list) -> Any:
 
 
 def _estimate_message_tokens_cached(msg: Any, image_cost: int) -> int:
+    # Fingerprint the wire shadow (which already strips inline base64 images
+    # and binary media) and cache text-only tokens, adding image tokens outside
+    # so (1) multi-MB media payloads are neither hashed nor pinned and
+    # (2) varying ``image_cost`` never returns a stale cached total.
+    shadow = _wire_message_shadow(msg) if isinstance(msg, dict) else msg
+    image_tokens = _count_image_tokens(msg, image_cost)
     try:
         pins: list = []
-        key = _msg_fingerprint(msg, pins)
+        key = _msg_fingerprint(shadow, pins)
         hash(key)
     except Exception:
         return (
-            _estimate_message_tokens_without_images(msg)
-            + _count_image_tokens(msg, image_cost)
+            (estimate_tokens_rough(str(shadow)) if isinstance(msg, dict) else _estimate_message_tokens_without_images(msg))
+            + image_tokens
         )
-    cached = _MSG_TOKENS_CACHE.get(key)
-    if cached is not None:
-        return cached[1]
-    tokens = (
-        _estimate_message_tokens_without_images(msg)
-        + _count_image_tokens(msg, image_cost)
+    with _MSG_TOKENS_CACHE_LOCK:
+        cached = _MSG_TOKENS_CACHE.get(key)
+        if cached is not None:
+            return cached[1] + image_tokens
+    text_tokens = (
+        estimate_tokens_rough(str(shadow))
+        if isinstance(msg, dict)
+        else _estimate_message_tokens_without_images(msg)
     )
-    _MSG_TOKENS_CACHE[key] = (pins, tokens)
-    while len(_MSG_TOKENS_CACHE) > _MSG_TOKENS_CACHE_MAX:
-        try:
+    with _MSG_TOKENS_CACHE_LOCK:
+        _MSG_TOKENS_CACHE[key] = (pins, text_tokens)
+        while len(_MSG_TOKENS_CACHE) > _MSG_TOKENS_CACHE_MAX:
             _MSG_TOKENS_CACHE.pop(next(iter(_MSG_TOKENS_CACHE)))
-        except (StopIteration, KeyError, RuntimeError):
-            break
-    return tokens
+    return text_tokens + image_tokens
 
 
 def _has_inline_media_payload(part: Dict[str, Any]) -> bool:

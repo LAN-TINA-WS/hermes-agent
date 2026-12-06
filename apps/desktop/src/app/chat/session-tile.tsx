@@ -301,12 +301,23 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
       return
     }
 
+    let cancelled = false
     resumingRef.current = true
 
     delegate
       .resumeTile(storedSessionId)
-      .then(id => patchSessionTile(storedSessionId, { error: undefined, runtimeId: id }))
+      .then(id => {
+        if (cancelled) {
+          return
+        }
+
+        patchSessionTile(storedSessionId, { error: undefined, runtimeId: id })
+      })
       .catch((err: unknown) => {
+        if (cancelled) {
+          return
+        }
+
         const message = err instanceof Error ? err.message : String(err)
 
         // A gone session (404 / "Session not found") is terminal — a stale or
@@ -319,8 +330,15 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
         }
       })
       .finally(() => {
-        resumingRef.current = false
+        if (!cancelled) {
+          resumingRef.current = false
+        }
       })
+
+    return () => {
+      cancelled = true
+      resumingRef.current = false
+    }
   }, [delegate, gatewayOpen, runtimeId, storedSessionId, tile?.error])
 
   // The gateway (re)opening invalidates any latched error — it likely came

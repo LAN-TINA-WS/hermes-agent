@@ -704,21 +704,46 @@ _hermes_config_resolved: str | None = None
 _hermes_config_resolved_loaded = False
 
 
+def _canonical_host_path(path_str: str) -> str:
+    """Resolve symlinks and apply platform case folding for host path comparison."""
+    expanded = _expand_tilde(path_str)
+    try:
+        return os.path.normcase(os.path.realpath(expanded))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.normpath(expanded))
+
+
 def _get_hermes_config_resolved() -> str | None:
-    """Return the resolved absolute path of the Hermes config file (cached)."""
-    global _hermes_config_resolved, _hermes_config_resolved_loaded
+    """Return the resolved absolute path of the active Hermes config file.
+
+    Computed dynamically against live ``get_config_path()`` so multi-profile
+    sessions (``get_hermes_home_override()`` / runtime ``HERMES_HOME`` changes)
+    always guard the active profile's ``config.yaml``. Keeps the legacy
+    ``_hermes_config_resolved_loaded`` flag only as an explicit test-override
+    hook.
+    """
     if _hermes_config_resolved_loaded:
         return _hermes_config_resolved
-    _hermes_config_resolved_loaded = True
     try:
         from hermes_cli.config import get_config_path
-        _hermes_config_resolved = str(get_config_path().resolve())
+        return str(get_config_path().resolve())
     except Exception:
         try:
-            _hermes_config_resolved = str(Path(_expand_tilde("~/.hermes/config.yaml")).resolve())
+            return str(Path(_expand_tilde("~/.hermes/config.yaml")).resolve())
         except Exception:
-            _hermes_config_resolved = None
-    return _hermes_config_resolved
+            return None
+
+
+def _paths_match_host(candidate: str, target: str) -> bool:
+    """Return True if *candidate* and *target* denote the same host path."""
+    if _canonical_host_path(candidate) == _canonical_host_path(target):
+        return True
+    try:
+        if os.path.exists(candidate) and os.path.exists(target):
+            return os.path.samefile(candidate, target)
+    except OSError:
+        pass
+    return False
 
 
 def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None:
@@ -733,16 +758,29 @@ def _check_sensitive_path(filepath: str, task_id: str = "default") -> str | None
         "Use the terminal tool with sudo if you need to modify system files."
     )
     for prefix in _SENSITIVE_PATH_PREFIXES:
-        if resolved.startswith(prefix) or normalized.startswith(prefix):
+        if (
+            resolved.startswith(prefix)
+            or normalized.startswith(prefix)
+            or resolved.replace("\\", "/").startswith(prefix)
+            or normalized.replace("\\", "/").startswith(prefix)
+        ):
             return _err
-    if resolved in _SENSITIVE_EXACT_PATHS or normalized in _SENSITIVE_EXACT_PATHS:
+    if (
+        resolved in _SENSITIVE_EXACT_PATHS
+        or normalized in _SENSITIVE_EXACT_PATHS
+        or resolved.replace("\\", "/") in _SENSITIVE_EXACT_PATHS
+        or normalized.replace("\\", "/") in _SENSITIVE_EXACT_PATHS
+    ):
         return _err
     # Prevent agents from modifying the Hermes config file directly.
     # approvals.mode and other security settings live here; a malicious or
     # prompt-injected agent could silently disable exec approval by writing to
     # this file.
     hermes_config = _get_hermes_config_resolved()
-    if hermes_config and (resolved == hermes_config or normalized == hermes_config):
+    if hermes_config and (
+        _paths_match_host(resolved, hermes_config)
+        or _paths_match_host(normalized, hermes_config)
+    ):
         return (
             f"Refusing to write to Hermes config file: {filepath}\n"
             "Agent cannot modify security-sensitive configuration. "
@@ -1475,7 +1513,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
 
         # ── Perform the read ──────────────────────────────────────────
         file_ops = _get_file_ops(task_id)
-        result = file_ops.read_file(path, offset, limit)
+        result = file_ops.read_file(resolved_str, offset, limit)
         result_dict = result.to_dict()
 
         # ── Populate negative-result cache on not-found ───────────────
@@ -2150,8 +2188,35 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
             return cached_search_nf
 
         file_ops = _get_file_ops(task_id)
+        search_target = resolved_search_path
+        # Preserve multi-path inputs ("dir1 dir2" or "dir1,dir2") when the
+        # joined path does not exist, resolving each part against the task cwd
+        # so multi-path search also respects task-specific working directories.
+        if (
+            not _uses_container_paths(task_id)
+            and any(ch in path for ch in (",", " ", "\t"))
+            and not os.path.exists(resolved_search_path)
+        ):
+            multi_parts = (
+                [c.strip() for c in path.split(",") if c.strip()]
+                if "," in path
+                else [p for p in path.split() if p.strip()]
+            )
+            if len(multi_parts) >= 2:
+                resolved_multi: list[str] = []
+                any_exists = False
+                for part in multi_parts:
+                    try:
+                        rp = str(_resolve_path_for_task(part, task_id))
+                    except (OSError, ValueError):
+                        rp = part
+                    if os.path.exists(rp):
+                        any_exists = True
+                    resolved_multi.append(rp)
+                if any_exists:
+                    search_target = ",".join(resolved_multi)
         result = file_ops.search(
-            pattern=pattern, path=path, target=target, file_glob=file_glob,
+            pattern=pattern, path=search_target, target=target, file_glob=file_glob,
             limit=limit, offset=offset, output_mode=output_mode, context=context
         )
         omitted = _filter_read_blocked_search_results(result, task_id)

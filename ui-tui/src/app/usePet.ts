@@ -1,13 +1,16 @@
 import { useStdout } from '@hermes/ink'
+import { useStore } from '@nanostores/react'
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import type { PetGrid } from '../components/petSprite.js'
+import { asRpcResult } from '../lib/rpc.js'
 
 import { useGateway } from './gatewayContext.js'
 import { $overlayState, getOverlayState } from './overlayStore.js'
 import { $petFlash } from './petFlashStore.js'
 import { $turnState } from './turnStore.js'
-import { $uiState } from './uiStore.js'
+import { $uiSessionId, $uiState, getUiState } from './uiStore.js'
+import { $configMtime } from './useConfigSync.js'
 
 export type PetState = 'idle' | 'wave' | 'run' | 'failed' | 'review' | 'jump' | 'waiting'
 
@@ -79,7 +82,11 @@ type CacheEntry =
   | { kind: 'kitty'; frameMs: number; frames: string[]; placeholder: string[]; color: string }
 
 const FRAME_MS = 160
+const MIN_FRAME_MS = 16
 const POLL_MS = 2500
+
+const sanitizeFrameMs = (raw?: number): number =>
+  typeof raw === 'number' && Number.isFinite(raw) && raw >= MIN_FRAME_MS ? raw : FRAME_MS
 
 // Only the standalone TUI owns a real terminal it can splat image escapes into;
 // when piped (or running under the dashboard PTY the gateway resolves to
@@ -107,9 +114,12 @@ export interface PetRender {
  * live. The frame cache is keyed by `slug:state` so a switch re-pulls cleanly.
  */
 export function usePet(): PetRender {
-  const { rpc } = useGateway()
+  const { gw } = useGateway()
   const { write } = useStdout()
+  const sid = useStore($uiSessionId)
+  const configMtime = useStore($configMtime)
   const [enabled, setEnabled] = useState(false)
+  const [pollPaused, setPollPaused] = useState(false)
   const [grid, setGrid] = useState<PetGrid | null>(null)
   const [kitty, setKitty] = useState<KittyView | null>(null)
 
@@ -119,8 +129,20 @@ export function usePet(): PetRender {
   const imageIdRef = useRef(0)
   const stateRef = useRef<PetState>('idle')
   const frameRef = useRef(0)
+  const mountedRef = useRef(true)
+  const inFlightRef = useRef(false)
+  const pendingStateRef = useRef<PetState | null>(null)
+  const prevPetPickerRef = useRef(getOverlayState().petPicker)
 
   const [petState, setPetState] = useState<PetState>('idle')
+
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   // Recompute the desired state on every turn/ui/flash change. A transient
   // flash (wave/jump/failed) wins until it expires; a timer re-runs at expiry.
@@ -190,29 +212,50 @@ export function usePet(): PetRender {
   }, [write])
 
   // Fetch + cache one (slug, state). `pet.cells` resolves the active pet from
-  // config, so its `slug`/`enabled` are the source of truth.
+  // config, so its `slug`/`enabled` are the source of truth. Calls `gw.request`
+  // quietly (never `rpc()`) and only while a live session (`ui.sid`) exists so
+  // a crashed/down gateway never spams transcript errors or bypasses the
+  // crash-recovery budget.
   const sync = useCallback(
     async (state: PetState) => {
-      try {
-        const res = (await rpc('pet.cells', { graphics: IS_TTY, state })) as PetCellsResult | null
+      if (!mountedRef.current || !getUiState().sid) {
+        return
+      }
 
-        if (!res) {
+      if (inFlightRef.current) {
+        pendingStateRef.current = state
+
+        return
+      }
+
+      inFlightRef.current = true
+
+      try {
+        const res = asRpcResult<PetCellsResult>(
+          await gw.request<PetCellsResult>('pet.cells', { graphics: IS_TTY, state })
+        )
+
+        if (!mountedRef.current || !getUiState().sid || !res) {
           return
         }
 
         if (!res.enabled) {
           releaseKitty()
           slugRef.current = ''
+          scaleRef.current = 0
           cache.current.clear()
+          pendingStateRef.current = null
           setGrid(null)
           setKitty(null)
           setEnabled(false)
+          setPollPaused(true)
 
           return
         }
 
         const slug = res.slug ?? ''
         const scale = res.scale ?? 0
+        const frameMs = sanitizeFrameMs(res.frameMs)
 
         // A switch OR a live `/pet scale` change invalidates the cached frames
         // (they're rendered at the old size), so the steady poll repaints at the
@@ -229,30 +272,76 @@ export function usePet(): PetRender {
           imageIdRef.current = res.imageId ?? 0
           cache.current.set(`${slug}:${state}`, {
             color: res.color ?? '#000001',
-            frameMs: res.frameMs ?? FRAME_MS,
+            frameMs,
             frames: res.frames as string[],
             kind: 'kitty',
             placeholder: res.placeholder
           })
         } else if (res.frames?.length) {
           cache.current.set(`${slug}:${state}`, {
-            frameMs: res.frameMs ?? FRAME_MS,
+            frameMs,
             frames: res.frames as PetGrid[],
             kind: 'cells'
           })
         }
 
+        setPollPaused(false)
         setEnabled(true)
       } catch {
-        // cosmetic — ignore RPC failures
+        // cosmetic — ignore RPC failures silently
+      } finally {
+        inFlightRef.current = false
+
+        const pending = pendingStateRef.current
+        pendingStateRef.current = null
+
+        if (
+          pending &&
+          pending !== state &&
+          mountedRef.current &&
+          getUiState().sid &&
+          !cache.current.has(`${slugRef.current}:${pending}`)
+        ) {
+          void sync(pending)
+        }
       }
     },
-    [rpc, releaseKitty]
+    [gw, releaseKitty]
+  )
+
+  // Re-probe once whenever a live session connects or config.yaml mtime bumps
+  // (e.g. user adopted/switched/enabled a pet externally or via `/pet`).
+  useEffect(() => {
+    if (!sid) {
+      return
+    }
+
+    void sync(stateRef.current)
+  }, [configMtime, sid, sync])
+
+  // Also re-probe immediately when the PetPicker overlay closes so a freshly
+  // adopted/disabled pet reflects without waiting for the 5s mtime poll.
+  useEffect(
+    () =>
+      $overlayState.listen(overlay => {
+        const wasOpen = prevPetPickerRef.current
+        prevPetPickerRef.current = overlay.petPicker
+
+        if (wasOpen && !overlay.petPicker && getUiState().sid) {
+          void sync(stateRef.current)
+        }
+      }),
+    [sync]
   )
 
   // Pull frames whenever the state changes (if not already cached for the
-  // active pet), plus a steady poll that catches adopt/switch/disable.
+  // active pet), plus a steady poll ONLY while a session is live and pet is
+  // not known-disabled.
   useEffect(() => {
+    if (!sid || pollPaused) {
+      return
+    }
+
     if (!cache.current.has(`${slugRef.current}:${petState}`)) {
       void sync(petState)
     }
@@ -260,20 +349,38 @@ export function usePet(): PetRender {
     const timer = setInterval(() => void sync(stateRef.current), POLL_MS)
 
     return () => clearInterval(timer)
-  }, [petState, sync])
+  }, [petState, pollPaused, sid, sync])
 
   useEffect(() => releaseKitty, [releaseKitty])
 
-  // Animation timer.
+  // Animation timer — self-scheduled timeout so each state honors its own
+  // `entry.frameMs` dynamically even as new frame sets load into the cache.
   useEffect(() => {
     if (!enabled) {
       return
     }
 
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stopped = false
+
+    const schedule = (delayMs: number) => {
+      if (stopped) {
+        return
+      }
+
+      timer = setTimeout(tick, sanitizeFrameMs(delayMs))
+    }
+
     const tick = () => {
+      if (stopped) {
+        return
+      }
+
       const entry = cache.current.get(`${slugRef.current}:${stateRef.current}`)
 
       if (!entry?.frames.length) {
+        schedule(FRAME_MS)
+
         return // keep the last frame painted while the new state loads
       }
 
@@ -295,18 +402,22 @@ export function usePet(): PetRender {
             ? prev
             : { color: entry.color, placeholder: entry.placeholder }
         )
+        schedule(entry.frameMs)
 
         return
       }
 
       setKitty(null)
       setGrid(entry.frames[idx] ?? null)
+      schedule(entry.frameMs)
     }
 
     tick()
-    const interval = setInterval(tick, FRAME_MS)
 
-    return () => clearInterval(interval)
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [enabled, petState, write])
 
   return { enabled, grid, kitty }

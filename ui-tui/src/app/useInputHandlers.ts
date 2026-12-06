@@ -2,6 +2,7 @@ import { forceRedraw, useInput } from '@hermes/ink'
 import { useStore } from '@nanostores/react'
 import { useEffect, useRef } from 'react'
 
+import { copySelectionToClipboard } from '../components/textInput.js'
 import { DASHBOARD_TUI_MODE } from '../config/env.js'
 import { DOUBLE_ESC_MS, TYPING_IDLE_MS } from '../config/timing.js'
 import { applyCompletion } from '../domain/slash.js'
@@ -103,6 +104,25 @@ export function applyVoiceRecordResponse(
   } else {
     voice.setProcessing(false)
   }
+}
+
+export function copyActiveInputSelection(
+  inputSel = getInputSelection(),
+  copy: (text: string) => Promise<boolean> = copySelectionToClipboard
+): boolean {
+  if (!inputSel || inputSel.end <= inputSel.start) {
+    return false
+  }
+
+  const text = inputSel.value.slice(inputSel.start, inputSel.end)
+
+  if (text) {
+    void copy(text)
+  }
+
+  inputSel.clear()
+
+  return true
 }
 
 export function dismissSensitivePrompt(
@@ -560,11 +580,7 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
         return copySelection()
       }
 
-      const inputSel = getInputSelection()
-
-      if (inputSel && inputSel.end > inputSel.start) {
-        inputSel.clear()
-
+      if (copyActiveInputSelection()) {
         return
       }
 

@@ -993,6 +993,11 @@ export function useTerminalSession({
     // picks the wrong row count, the shell boots at that size, then the real font
     // loads -> refit -> SIGWINCH -> the shell reprints its prompt lower, leaving
     // stale blank rows (and a stray selection) above it.
+    const isTerminalHostVisible = () =>
+      host.isConnected &&
+      !host.closest('[data-persistent-terminal][aria-hidden="true"]') &&
+      !host.closest('[data-pane-hidden]')
+
     const mount = () => {
       if (disposed || !host.isConnected) {
         return
@@ -1000,7 +1005,10 @@ export function useTerminalSession({
 
       term.open(host)
       mountedRef.current = true
-      term.focus()
+
+      if (initialActiveRef.current && isTerminalHostVisible()) {
+        term.focus()
+      }
 
       // WebGL renderer matches the dashboard ChatPage path; xterm's default DOM
       // renderer paints SGR via CSS classes that visibly mute against our skins.
@@ -1126,7 +1134,14 @@ export function useTerminalSession({
 
         webglRef.current?.clearTextureAtlas()
         term?.refresh(0, term.rows - 1)
-        term?.focus()
+
+        if (
+          host.isConnected &&
+          !host.closest('[data-persistent-terminal][aria-hidden="true"]') &&
+          !host.closest('[data-pane-hidden]')
+        ) {
+          term?.focus()
+        }
       }
     })
   }, [active, status])

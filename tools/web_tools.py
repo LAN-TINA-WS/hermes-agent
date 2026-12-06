@@ -41,6 +41,9 @@ import logging
 import os
 import re
 import asyncio
+import threading
+import time
+from pathlib import Path
 from typing import List, Dict, Any, Optional, TYPE_CHECKING
 import httpx  # noqa: F401 — kept at module top so tests can patch tools.web_tools.httpx
 # After the web-provider plugin migration (PR #25182), the Firecrawl SDK
@@ -477,6 +480,78 @@ def convert_base64_images_to_links(text: str) -> str:
     return out
 
 
+_WEB_CACHE_MAX_AGE_HOURS = 24.0
+_WEB_CACHE_MAX_TOTAL_BYTES = 100 * 1024 * 1024  # 100 MB cap for cache/web/
+_WEB_CACHE_CLEANUP_INTERVAL_SECONDS = 3600.0
+_last_web_cache_cleanup_by_dir: Dict[str, float] = {}
+_web_cache_cleanup_lock = threading.Lock()
+
+
+def _cleanup_web_cache(
+    cache_dir: Path,
+    *,
+    max_age_hours: float = _WEB_CACHE_MAX_AGE_HOURS,
+    max_total_bytes: int = _WEB_CACHE_MAX_TOTAL_BYTES,
+    throttle_seconds: float = _WEB_CACHE_CLEANUP_INTERVAL_SECONDS,
+) -> int:
+    """Prune expired and oversized entries in ``cache/web/`` (throttled per dir).
+
+    Mirrors ``tools.browser_tool._cleanup_old_screenshots`` so stored web extracts
+    and browser snapshots cannot grow unbounded on long-running gateway/daemon
+    installs. Removes entries older than ``max_age_hours`` first, then evicts
+    oldest remaining entries until total size is within ``max_total_bytes``.
+    Returns the number of deleted files.
+    """
+    key = str(cache_dir)
+    now = time.time()
+    with _web_cache_cleanup_lock:
+        if throttle_seconds > 0 and (
+            now - _last_web_cache_cleanup_by_dir.get(key, 0.0) < throttle_seconds
+        ):
+            return 0
+        _last_web_cache_cleanup_by_dir[key] = now
+
+    removed = 0
+    try:
+        if not cache_dir.exists():
+            return 0
+        cutoff = now - (max_age_hours * 3600.0)
+        survivors: List[tuple[float, int, Path]] = []
+        total_bytes = 0
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if st.st_mtime < cutoff:
+                    try:
+                        os.unlink(entry.path)
+                        removed += 1
+                    except OSError:
+                        pass
+                else:
+                    total_bytes += st.st_size
+                    survivors.append((st.st_mtime, st.st_size, Path(entry.path)))
+
+        if max_total_bytes >= 0 and total_bytes > max_total_bytes:
+            survivors.sort(key=lambda item: item[0])  # oldest first
+            for _mtime, size, path in survivors:
+                if total_bytes <= max_total_bytes:
+                    break
+                try:
+                    path.unlink()
+                    total_bytes -= size
+                    removed += 1
+                except OSError:
+                    pass
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Web cache cleanup error (non-critical): %s", exc)
+    return removed
+
+
 def _store_full_text(url: str, content: str) -> Optional[str]:
     """Write the full extracted page to cache/web and return its absolute path.
 
@@ -507,6 +582,7 @@ def _store_full_text(url: str, content: str) -> Optional[str]:
                 f"of {len(content):,}; re-extract a more specific URL for the rest ...]"
             )
         path.write_text(content, encoding="utf-8")
+        _cleanup_web_cache(cache_dir)
         return str(path)
     except Exception as exc:  # noqa: BLE001
         logger.debug("Failed to store full web_extract text for %s: %s", url, exc)
@@ -989,7 +1065,9 @@ async def web_extract_tool(
             if not raw_content:
                 continue
             clean = convert_base64_images_to_links(raw_content)
-            model_text, truncated = _truncate_with_footer(clean, url, effective_char_limit)
+            model_text, truncated = await asyncio.to_thread(
+                _truncate_with_footer, clean, url, effective_char_limit
+            )
             result["content"] = model_text
             if truncated:
                 debug_call_data["pages_truncated"] += 1

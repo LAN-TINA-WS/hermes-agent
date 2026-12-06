@@ -627,23 +627,41 @@ def has_usable_secret(value: Any, *, min_length: int = 4) -> bool:
     return True
 
 
+def _env_prefer_dotenv(name: str, default: str = "") -> str:
+    """Resolve an env var preferring ~/.hermes/.env and respecting secret_scope."""
+    try:
+        from hermes_cli.config import get_env_value_prefer_dotenv
+    except Exception:
+        return (os.getenv(name) or default).strip()
+    val = get_env_value_prefer_dotenv(name)
+    if val is None:
+        return default.strip()
+    return str(val).strip()
+
+
+def _resolve_copilot_credentials() -> tuple[str, str, Optional[str]]:
+    """Resolve Copilot API token, source, and optional exchanged base URL once."""
+    try:
+        from hermes_cli.copilot_auth import resolve_copilot_token, get_copilot_api_token
+        token, source = resolve_copilot_token()
+        if token:
+            api_token, base_url = get_copilot_api_token(token)
+            return api_token, source, (base_url or "").strip() or None
+    except ValueError as exc:
+        logger.warning("Copilot token validation failed: %s", exc)
+    except Exception as exc:
+        logger.debug("Copilot credential resolution failed: %s", exc)
+    return "", "", None
+
+
 def _resolve_api_key_provider_secret(
     provider_id: str, pconfig: ProviderConfig
 ) -> tuple[str, str]:
     """Resolve an API-key provider's token and indicate where it came from."""
     if provider_id == "copilot":
         # Use the dedicated copilot auth module for proper token validation
-        try:
-            from hermes_cli.copilot_auth import resolve_copilot_token, get_copilot_api_token
-            token, source = resolve_copilot_token()
-            if token:
-                api_token, _base_url = get_copilot_api_token(token)
-                return api_token, source
-        except ValueError as exc:
-            logger.warning("Copilot token validation failed: %s", exc)
-        except Exception:
-            pass
-        return "", ""
+        api_token, source, _base_url = _resolve_copilot_credentials()
+        return api_token, source
 
     from hermes_cli.config import get_env_value_prefer_dotenv
     for env_var in pconfig.api_key_env_vars:
@@ -781,6 +799,21 @@ def detect_zai_endpoint(api_key: str, timeout: float = 8.0) -> Optional[Dict[str
         pool.shutdown(wait=False)
 
 
+_ZAI_PROBE_FAILURE_TTL_SECONDS = 300.0
+_zai_probe_failure_cache: Dict[str, float] = {}
+_zai_probe_failure_lock = threading.Lock()
+_zai_probe_inflight_locks: Dict[str, threading.Lock] = {}
+
+
+def _get_zai_probe_lock(key_hash: str) -> threading.Lock:
+    with _zai_probe_failure_lock:
+        lock = _zai_probe_inflight_locks.get(key_hash)
+        if lock is None:
+            lock = threading.Lock()
+            _zai_probe_inflight_locks[key_hash] = lock
+        return lock
+
+
 def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> str:
     """Return the correct Z.AI base URL by probing endpoints.
 
@@ -800,46 +833,75 @@ def _resolve_zai_base_url(api_key: str, default_url: str, env_override: str) -> 
     if not api_key:
         return default_url
 
+    key_hash = hashlib.sha256(api_key.encode()).hexdigest()[:16]
+
     # Check provider-state cache for a previously-detected endpoint.
     auth_store = _load_auth_store()
     state = _load_provider_state(auth_store, "zai") or {}
     cached = state.get("detected_endpoint")
     if isinstance(cached, dict) and cached.get("base_url"):
-        key_hash = cached.get("key_hash", "")
-        if key_hash == hashlib.sha256(api_key.encode()).hexdigest()[:16]:
+        if cached.get("key_hash", "") == key_hash:
             logger.debug("Z.AI: using cached endpoint %s", cached["base_url"])
             return cached["base_url"]
 
-    # Probe — may take up to ~8s per endpoint.
-    detected = detect_zai_endpoint(api_key)
-    if detected and detected.get("base_url"):
-        # Persist the detection result keyed on the API key hash.
-        key_hash = hashlib.sha256(api_key.encode()).hexdigest()[:16]
-        detected_endpoint = {
-            "base_url": detected["base_url"],
-            "endpoint_id": detected.get("id", ""),
-            "model": detected.get("model", ""),
-            "label": detected.get("label", ""),
-            "key_hash": key_hash,
-        }
-        # Persist failure (disk full, permissions, lock timeout) must not
-        # break resolution — detection already succeeded; worst case the
-        # next start re-probes.
-        try:
-            with _auth_store_lock():
-                # Reload auth_store under lock to avoid overwriting concurrent changes
-                auth_store = _load_auth_store()
-                state_under_lock = _load_provider_state(auth_store, "zai") or {}
-                state_under_lock["detected_endpoint"] = detected_endpoint
-                # set_active=False: this runs from credential-pool env seeding
-                # (agent/credential_pool.py) for ANY user with a Z.AI key in env,
-                # and caching a probe result must not flip their active provider.
-                _store_provider_state(auth_store, "zai", state_under_lock, set_active=False)
-                _save_auth_store(auth_store)
-        except Exception as exc:
-            logger.warning("Z.AI: could not persist detected endpoint (%s); will re-probe next start", exc)
-        logger.info("Z.AI: auto-detected endpoint %s (%s)", detected["label"], detected["base_url"])
-        return detected["base_url"]
+    # Negative-failure TTL cache: avoid repeating a 4-thread × 4×8s probe storm
+    # on every resolution when Z.AI endpoints are unreachable or reject the key.
+    with _zai_probe_failure_lock:
+        failed_at = _zai_probe_failure_cache.get(key_hash)
+        if failed_at is not None and (time.monotonic() - failed_at) < _ZAI_PROBE_FAILURE_TTL_SECONDS:
+            logger.debug("Z.AI: skipping probe due to recent failure cooldown; using default %s", default_url)
+            return default_url
+
+    # Singleflight per key_hash so concurrent callers do not duplicate probes.
+    with _get_zai_probe_lock(key_hash):
+        # Re-check both positive disk cache and negative failure cache after acquiring lock.
+        auth_store = _load_auth_store()
+        state = _load_provider_state(auth_store, "zai") or {}
+        cached = state.get("detected_endpoint")
+        if isinstance(cached, dict) and cached.get("base_url"):
+            if cached.get("key_hash", "") == key_hash:
+                logger.debug("Z.AI: using cached endpoint %s", cached["base_url"])
+                return cached["base_url"]
+        with _zai_probe_failure_lock:
+            failed_at = _zai_probe_failure_cache.get(key_hash)
+            if failed_at is not None and (time.monotonic() - failed_at) < _ZAI_PROBE_FAILURE_TTL_SECONDS:
+                logger.debug("Z.AI: skipping probe due to recent failure cooldown; using default %s", default_url)
+                return default_url
+
+        # Probe — may take up to ~8s per endpoint.
+        detected = detect_zai_endpoint(api_key)
+        if detected and detected.get("base_url"):
+            with _zai_probe_failure_lock:
+                _zai_probe_failure_cache.pop(key_hash, None)
+            # Persist the detection result keyed on the API key hash.
+            detected_endpoint = {
+                "base_url": detected["base_url"],
+                "endpoint_id": detected.get("id", ""),
+                "model": detected.get("model", ""),
+                "label": detected.get("label", ""),
+                "key_hash": key_hash,
+            }
+            # Persist failure (disk full, permissions, lock timeout) must not
+            # break resolution — detection already succeeded; worst case the
+            # next start re-probes.
+            try:
+                with _auth_store_lock():
+                    # Reload auth_store under lock to avoid overwriting concurrent changes
+                    auth_store = _load_auth_store()
+                    state_under_lock = _load_provider_state(auth_store, "zai") or {}
+                    state_under_lock["detected_endpoint"] = detected_endpoint
+                    # set_active=False: this runs from credential-pool env seeding
+                    # (agent/credential_pool.py) for ANY user with a Z.AI key in env,
+                    # and caching a probe result must not flip their active provider.
+                    _store_provider_state(auth_store, "zai", state_under_lock, set_active=False)
+                    _save_auth_store(auth_store)
+            except Exception as exc:
+                logger.warning("Z.AI: could not persist detected endpoint (%s); will re-probe next start", exc)
+            logger.info("Z.AI: auto-detected endpoint %s (%s)", detected["label"], detected["base_url"])
+            return detected["base_url"]
+
+        with _zai_probe_failure_lock:
+            _zai_probe_failure_cache[key_hash] = time.monotonic()
 
     logger.debug("Z.AI: probe failed, falling back to default %s", default_url)
     return default_url
@@ -1146,19 +1208,52 @@ def _file_lock(
         return
 
     # On Windows, msvcrt.locking needs the file to have content and the
-    # file pointer at position 0. Ensure the lock file has at least 1 byte.
-    if msvcrt and (not lock_path.exists() or lock_path.stat().st_size == 0):
-        lock_path.write_text(" ", encoding="utf-8")
+    # file pointer at position 0. Never truncate with write_text() outside
+    # the retry loop: concurrent lock holders cause WinError 32 / PermissionError.
+    if msvcrt and not fcntl:
+        deadline = time.monotonic() + max(1.0, timeout_seconds)
+        fd: Optional[int] = None
+        while True:
+            try:
+                if fd is None:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+                if os.fstat(fd).st_size == 0:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    os.write(fd, b" ")
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                break
+            except (BlockingIOError, OSError, PermissionError):
+                if time.monotonic() >= deadline:
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    raise TimeoutError(timeout_message)
+                time.sleep(0.05)
 
-    with lock_path.open("r+" if msvcrt else "a+", encoding="utf-8") as lock_file:
+        holder.depth = 1
+        try:
+            yield
+        finally:
+            holder.depth = 0
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except (OSError, IOError):
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return
+
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
         deadline = time.monotonic() + max(1.0, timeout_seconds)
         while True:
             try:
-                if fcntl:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                else:
-                    lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except (BlockingIOError, OSError, PermissionError):
                 if time.monotonic() >= deadline:
@@ -1170,17 +1265,10 @@ def _file_lock(
             yield
         finally:
             holder.depth = 0
-            if fcntl:
-                try:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-                except (OSError, IOError):
-                    pass
-            elif msvcrt:
-                try:
-                    lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-                except (OSError, IOError):
-                    pass
+            try:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            except (OSError, IOError):
+                pass
 
 
 @contextmanager
@@ -1425,6 +1513,8 @@ def _save_provider_state_to_source(
     provider_id: str,
     state: Dict[str, Any],
     source_path: Optional[Path],
+    *,
+    set_active: bool = True,
 ) -> None:
     """Persist provider state back to the auth store it was read from."""
     active_path = _auth_file_path()
@@ -1435,7 +1525,7 @@ def _save_provider_state_to_source(
     except Exception:
         same_store = source_path == active_path
     if same_store:
-        _save_provider_state(auth_store, provider_id, state)
+        _store_provider_state(auth_store, provider_id, state, set_active=set_active)
         _save_auth_store(auth_store)
         return
 
@@ -1443,7 +1533,7 @@ def _save_provider_state_to_source(
         provider_id,
         state,
         source_path,
-        set_active=True,
+        set_active=set_active,
     )
 
 
@@ -4037,7 +4127,7 @@ def resolve_codex_runtime_credentials(
         pool_token = _pool_codex_access_token()
         if pool_token:
             base_url = (
-                os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+                _env_prefer_dotenv("HERMES_CODEX_BASE_URL").rstrip("/")
                 or DEFAULT_CODEX_BASE_URL
             )
             return {
@@ -4067,7 +4157,7 @@ def resolve_codex_runtime_credentials(
                 pool_token = _pool_codex_access_token()
                 if pool_token:
                     base_url = (
-                        os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+                        _env_prefer_dotenv("HERMES_CODEX_BASE_URL").rstrip("/")
                         or DEFAULT_CODEX_BASE_URL
                     )
                     return {
@@ -4128,7 +4218,7 @@ def resolve_codex_runtime_credentials(
                 access_token = str(tokens.get("access_token", "") or "").strip()
 
     base_url = (
-        os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+        _env_prefer_dotenv("HERMES_CODEX_BASE_URL").rstrip("/")
         or DEFAULT_CODEX_BASE_URL
     )
 
@@ -4181,7 +4271,7 @@ def _codex_usage_probe_url(base_url: Optional[str]) -> str:
     normalized = str(base_url or "").strip().rstrip("/")
     if not normalized:
         normalized = (
-            os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+            _env_prefer_dotenv("HERMES_CODEX_BASE_URL").rstrip("/")
             or DEFAULT_CODEX_BASE_URL
         )
     if normalized.endswith("/codex"):
@@ -4407,11 +4497,19 @@ def _pool_codex_access_token() -> str:
     Used as a fallback by ``resolve_codex_runtime_credentials`` when the
     singleton has no creds.  Reads ``credential_pool.openai-codex`` entries
     directly from auth.json and picks the first non-empty access_token,
-    preferring entries that are not currently in an exhaustion cooldown.
+    skipping dead, exhausted/cooled-down, and expired-JWT entries.
     Returns ``""`` when no usable entry is found (caller handles by raising
     the original AuthError).
     """
     try:
+        from agent.credential_pool import (
+            PooledCredential,
+            STATUS_DEAD,
+            STATUS_EXHAUSTED,
+            _exhausted_until,
+            _parse_absolute_timestamp,
+        )
+
         with _auth_store_lock():
             auth_store = _load_auth_store()
         pool = auth_store.get("credential_pool")
@@ -4421,15 +4519,32 @@ def _pool_codex_access_token() -> str:
         if not isinstance(entries, list):
             return ""
 
+        now = time.time()
+        sole_credential = len(entries) == 1
+
         def _entry_usable(entry: Dict[str, Any]) -> bool:
             if not isinstance(entry, dict):
                 return False
             token = entry.get("access_token")
             if not isinstance(token, str) or not token.strip():
                 return False
-            # Skip entries currently in an exhaustion cooldown window.
-            reset_at = entry.get("last_error_reset_at")
-            if isinstance(reset_at, (int, float)) and reset_at > time.time():
+            if entry.get("last_status") == STATUS_DEAD:
+                return False
+            # Respect explicit reset timestamps (epoch s, epoch ms, ISO-8601).
+            reset_at = _parse_absolute_timestamp(entry.get("last_error_reset_at"))
+            if reset_at is not None and reset_at > now:
+                return False
+            # Also respect exhausted entries whose cooldown derives from last_status_at.
+            if entry.get("last_status") == STATUS_EXHAUSTED:
+                try:
+                    pooled = PooledCredential.from_dict("openai-codex", entry)
+                    until = _exhausted_until(pooled, sole_credential=sole_credential)
+                except Exception:
+                    until = reset_at
+                if until is not None and until > now:
+                    return False
+            # Skip JWTs whose exp claim has already elapsed.
+            if _codex_access_token_is_expiring(token.strip(), 0):
                 return False
             return True
 
@@ -5076,8 +5191,8 @@ def resolve_xai_oauth_runtime_credentials(
                     raise
 
     base_url = _xai_validate_inference_base_url(
-        os.getenv("HERMES_XAI_BASE_URL", "").strip().rstrip("/")
-        or os.getenv("XAI_BASE_URL", "").strip().rstrip("/"),
+        _env_prefer_dotenv("HERMES_XAI_BASE_URL").rstrip("/")
+        or _env_prefer_dotenv("XAI_BASE_URL").rstrip("/"),
         fallback=DEFAULT_XAI_OAUTH_BASE_URL,
     )
     return {
@@ -5438,7 +5553,7 @@ def _write_shared_nous_state(state: Dict[str, Any]) -> None:
                     fh.write(json.dumps(shared, indent=2, sort_keys=True))
                     fh.flush()
                     os.fsync(fh.fileno())
-                os.replace(tmp, path)
+                atomic_replace(tmp, path)
             finally:
                 try:
                     if tmp.exists():
@@ -5630,6 +5745,7 @@ def _quarantine_nous_oauth_state(
         "at": datetime.now(timezone.utc).isoformat(),
     }
     _clear_shared_nous_state(reason)
+    _clear_resolve_token_cache()
     invalidate_nous_auth_status_cache()
 
 
@@ -5873,7 +5989,56 @@ def _agent_key_is_usable(state: Dict[str, Any], min_ttl_seconds: int) -> bool:
 # separate flows (force_fresh / refresh_nous_oauth_pure) and are unaffected.
 _RESOLVE_TOKEN_CACHE_LOCK = threading.Lock()
 _RESOLVE_TOKEN_CACHE: "tuple[float, str] | None" = None
+_RESOLVE_TOKEN_CACHE_KEY: "tuple[str, Optional[int], Optional[int]] | None" = None
+_RESOLVE_TOKEN_CACHE_ENTRIES: "Dict[tuple[str, Optional[int], Optional[int]], tuple[float, str]]" = {}
 _RESOLVE_TOKEN_CACHE_TTL_S = 5.0
+
+
+def _auth_file_cache_key_ns() -> Tuple[str, Optional[int], Optional[int]]:
+    """Return a profile-scoped nanosecond mtime cache key for auth.json.
+
+    Always includes the global-root auth.json mtime_ns when distinct from the
+    active profile store because ``_load_provider_state_with_source()`` falls
+    back to global auth.json whenever a provider (e.g. ``nous``) is absent from
+    the local profile's auth.json, even when local auth.json exists.
+    """
+    auth_file = _auth_file_path()
+    try:
+        auth_file_key = str(auth_file.resolve(strict=False))
+    except Exception:
+        auth_file_key = str(auth_file)
+    try:
+        local_mtime_ns: Optional[int] = auth_file.stat().st_mtime_ns
+    except OSError:
+        local_mtime_ns = None
+    global_mtime_ns: Optional[int] = None
+    try:
+        global_path = _global_auth_file_path()
+        if global_path is not None and not _same_path(global_path, auth_file):
+            global_mtime_ns = global_path.stat().st_mtime_ns
+    except OSError:
+        global_mtime_ns = None
+    return auth_file_key, local_mtime_ns, global_mtime_ns
+
+
+def _clear_resolve_token_cache() -> None:
+    """Clear the process-level resolve_nous_access_token memo."""
+    global _RESOLVE_TOKEN_CACHE, _RESOLVE_TOKEN_CACHE_KEY
+    with _RESOLVE_TOKEN_CACHE_LOCK:
+        _RESOLVE_TOKEN_CACHE = None
+        _RESOLVE_TOKEN_CACHE_KEY = None
+        _RESOLVE_TOKEN_CACHE_ENTRIES.clear()
+
+
+def _store_resolve_token_cache(access_token: str) -> None:
+    """Record a resolved Nous access token keyed by the active auth.json + mtime_ns."""
+    global _RESOLVE_TOKEN_CACHE, _RESOLVE_TOKEN_CACHE_KEY
+    cache_key = _auth_file_cache_key_ns()
+    entry = (time.monotonic(), access_token)
+    with _RESOLVE_TOKEN_CACHE_LOCK:
+        _RESOLVE_TOKEN_CACHE = entry
+        _RESOLVE_TOKEN_CACHE_KEY = cache_key
+        _RESOLVE_TOKEN_CACHE_ENTRIES[cache_key] = entry
 
 
 def resolve_nous_access_token(
@@ -5884,14 +6049,24 @@ def resolve_nous_access_token(
     refresh_skew_seconds: int = ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
 ) -> str:
     """Resolve a refresh-aware Nous Portal access token for managed tool gateways."""
-    global _RESOLVE_TOKEN_CACHE
+    global _RESOLVE_TOKEN_CACHE, _RESOLVE_TOKEN_CACHE_KEY
     # Memo: collapse the startup burst of managed-tool check_fns into one
-    # network refresh. Only cache a successful, non-forced resolution for a
-    # short window; force_fresh / error paths bypass and don't populate it.
+    # network refresh. Keyed by (resolved auth_path, mtime_ns) so profiles
+    # never share tokens and auth.json edits immediately invalidate it.
     if not insecure and ca_bundle is None:
+        cache_key = _auth_file_cache_key_ns()
         with _RESOLVE_TOKEN_CACHE_LOCK:
-            if _RESOLVE_TOKEN_CACHE is not None:
-                cached_at, cached_token = _RESOLVE_TOKEN_CACHE
+            if _RESOLVE_TOKEN_CACHE is None:
+                # Honor explicit external reset (e.g. monkeypatch / tests).
+                _RESOLVE_TOKEN_CACHE_KEY = None
+                _RESOLVE_TOKEN_CACHE_ENTRIES.clear()
+                cached_entry = None
+            elif cache_key == _RESOLVE_TOKEN_CACHE_KEY:
+                cached_entry = _RESOLVE_TOKEN_CACHE
+            else:
+                cached_entry = _RESOLVE_TOKEN_CACHE_ENTRIES.get(cache_key)
+            if cached_entry is not None:
+                cached_at, cached_token = cached_entry
                 if (time.monotonic() - cached_at) < _RESOLVE_TOKEN_CACHE_TTL_S:
                     return cached_token
     with _provider_state_transaction("nous") as (
@@ -5955,8 +6130,7 @@ def resolve_nous_access_token(
                 # refresh_skew_seconds (>= 120s) of life here, so a 5s memo
                 # can never serve an expired token.
                 if not insecure and ca_bundle is None:
-                    with _RESOLVE_TOKEN_CACHE_LOCK:
-                        _RESOLVE_TOKEN_CACHE = (time.monotonic(), access_token)
+                    _store_resolve_token_cache(access_token)
                 return access_token
 
             if not isinstance(refresh_token, str) or not refresh_token:
@@ -6016,8 +6190,7 @@ def resolve_nous_access_token(
             _write_shared_nous_state(state)
             resolved = state["access_token"]
             if not insecure and ca_bundle is None:
-                with _RESOLVE_TOKEN_CACHE_LOCK:
-                    _RESOLVE_TOKEN_CACHE = (time.monotonic(), resolved)
+                _store_resolve_token_cache(resolved)
             return resolved
 
 
@@ -6652,7 +6825,7 @@ def _auth_file_cache_key() -> Tuple[str, Optional[float]]:
 
 
 def invalidate_nous_auth_status_cache() -> None:
-    """Clear the get_nous_auth_status() process-level memo.
+    """Clear the get_nous_auth_status() and resolve_nous_access_token() memos.
 
     Call this from any code path that mutates Nous auth state without going
     through resolve_nous_runtime_credentials() (e.g. tests). Login/logout
@@ -6661,6 +6834,15 @@ def invalidate_nous_auth_status_cache() -> None:
     """
     global _nous_auth_status_cache
     _nous_auth_status_cache = None
+    _clear_resolve_token_cache()
+    models_mod = sys.modules.get("hermes_cli.models")
+    if models_mod is not None:
+        invalidate_fn = getattr(models_mod, "invalidate_nous_free_tier_cache", None)
+        if callable(invalidate_fn):
+            try:
+                invalidate_fn()
+            except Exception:
+                pass
 
 
 def get_nous_auth_status() -> Dict[str, Any]:
@@ -6999,7 +7181,7 @@ def get_api_key_provider_status(provider_id: str) -> Dict[str, Any]:
 
     env_url = ""
     if pconfig.base_url_env_var:
-        env_url = os.getenv(pconfig.base_url_env_var, "").strip()
+        env_url = _env_prefer_dotenv(pconfig.base_url_env_var)
 
     if provider_id in {"kimi-coding", "kimi-coding-cn"}:
         base_url = _resolve_kimi_base_url(api_key, pconfig.inference_base_url, env_url)
@@ -7034,13 +7216,13 @@ def get_external_process_provider_status(provider_id: str) -> Dict[str, Any]:
         return {"configured": False}
 
     command = (
-        os.getenv("HERMES_COPILOT_ACP_COMMAND", "").strip()
-        or os.getenv("COPILOT_CLI_PATH", "").strip()
+        _env_prefer_dotenv("HERMES_COPILOT_ACP_COMMAND")
+        or _env_prefer_dotenv("COPILOT_CLI_PATH")
         or "copilot"
     )
-    raw_args = os.getenv("HERMES_COPILOT_ACP_ARGS", "").strip()
+    raw_args = _env_prefer_dotenv("HERMES_COPILOT_ACP_ARGS")
     args = shlex.split(raw_args) if raw_args else ["--acp", "--stdio"]
-    base_url = os.getenv(pconfig.base_url_env_var, "").strip() if pconfig.base_url_env_var else ""
+    base_url = _env_prefer_dotenv(pconfig.base_url_env_var) if pconfig.base_url_env_var else ""
     if not base_url:
         base_url = pconfig.inference_base_url
 
@@ -7184,7 +7366,11 @@ def resolve_api_key_provider_credentials(provider_id: str) -> Dict[str, Any]:
 
     api_key = ""
     key_source = ""
-    api_key, key_source = _resolve_api_key_provider_secret(provider_id, pconfig)
+    copilot_exchanged_url: Optional[str] = None
+    if provider_id == "copilot":
+        api_key, key_source, copilot_exchanged_url = _resolve_copilot_credentials()
+    else:
+        api_key, key_source = _resolve_api_key_provider_secret(provider_id, pconfig)
 
     # No-auth LM Studio: substitute a placeholder so runtime / auxiliary_client
     # see the local server as configured. doctor still reports unconfigured
@@ -7195,32 +7381,23 @@ def resolve_api_key_provider_credentials(provider_id: str) -> Dict[str, Any]:
 
     env_url = ""
     if pconfig.base_url_env_var:
-        env_url = os.getenv(pconfig.base_url_env_var, "").strip()
+        env_url = _env_prefer_dotenv(pconfig.base_url_env_var)
 
     if provider_id in {"kimi-coding", "kimi-coding-cn"}:
         base_url = _resolve_kimi_base_url(api_key, pconfig.inference_base_url, env_url)
     elif provider_id == "zai":
         base_url = _resolve_zai_base_url(api_key, pconfig.inference_base_url, env_url)
     elif provider_id == "copilot":
-        # Resolve the Copilot API base URL from the token-exchange response
-        # (endpoints.api, with a proxy-ep fallback), which is authoritative
-        # for Enterprise / proxied accounts. Falls back to the registry
-        # default and is guarded non-empty below so chat inference never
-        # resolves an empty base URL (#50252).
-        base_url = env_url.rstrip("/") if env_url else pconfig.inference_base_url
-        try:
-            from hermes_cli.copilot_auth import (
-                resolve_copilot_token,
-                get_copilot_api_token,
-            )
-            raw_token, _ = resolve_copilot_token()
-            if raw_token:
-                _, resolved = get_copilot_api_token(raw_token)
-                resolved = (resolved or "").strip()
-                if resolved:
-                    base_url = resolved
-        except Exception as exc:
-            logger.debug("Copilot base URL resolution fell back to default: %s", exc)
+        # Explicit COPILOT_API_BASE_URL wins over the exchanged endpoint.
+        # Otherwise reuse the single token-exchange response (endpoints.api /
+        # proxy-ep) so Enterprise / proxied accounts resolve cleanly without
+        # exchanging twice, falling back to the registry default (#50252).
+        if env_url:
+            base_url = env_url.rstrip("/")
+        elif copilot_exchanged_url:
+            base_url = copilot_exchanged_url.rstrip("/")
+        else:
+            base_url = pconfig.inference_base_url
     elif env_url:
         base_url = env_url.rstrip("/")
     else:
@@ -7260,16 +7437,16 @@ def resolve_external_process_provider_credentials(provider_id: str) -> Dict[str,
             code="invalid_provider",
         )
 
-    base_url = os.getenv(pconfig.base_url_env_var, "").strip() if pconfig.base_url_env_var else ""
+    base_url = _env_prefer_dotenv(pconfig.base_url_env_var) if pconfig.base_url_env_var else ""
     if not base_url:
         base_url = pconfig.inference_base_url
 
     command = (
-        os.getenv("HERMES_COPILOT_ACP_COMMAND", "").strip()
-        or os.getenv("COPILOT_CLI_PATH", "").strip()
+        _env_prefer_dotenv("HERMES_COPILOT_ACP_COMMAND")
+        or _env_prefer_dotenv("COPILOT_CLI_PATH")
         or "copilot"
     )
-    raw_args = os.getenv("HERMES_COPILOT_ACP_ARGS", "").strip()
+    raw_args = _env_prefer_dotenv("HERMES_COPILOT_ACP_ARGS")
     args = shlex.split(raw_args) if raw_args else ["--acp", "--stdio"]
     resolved_command = shutil.which(command) if command else None
     if not resolved_command and not base_url.startswith("acp+tcp://"):
@@ -8079,8 +8256,8 @@ def _xai_oauth_device_code_login(
             code="xai_device_token_invalid",
         )
     base_url = _xai_validate_inference_base_url(
-        os.getenv("HERMES_XAI_BASE_URL", "").strip().rstrip("/")
-        or os.getenv("XAI_BASE_URL", "").strip().rstrip("/"),
+        _env_prefer_dotenv("HERMES_XAI_BASE_URL").rstrip("/")
+        or _env_prefer_dotenv("XAI_BASE_URL").rstrip("/"),
         fallback=DEFAULT_XAI_OAUTH_BASE_URL,
     )
     return {
@@ -8282,7 +8459,7 @@ def _codex_device_code_login() -> Dict[str, Any]:
 
     # Return tokens for the caller to persist (no longer writes to ~/.codex/)
     base_url = (
-        os.getenv("HERMES_CODEX_BASE_URL", "").strip().rstrip("/")
+        _env_prefer_dotenv("HERMES_CODEX_BASE_URL").rstrip("/")
         or DEFAULT_CODEX_BASE_URL
     )
 
@@ -8498,12 +8675,52 @@ def _minimax_poll_token(
     )
 
 
-def _minimax_save_auth_state(auth_state: Dict[str, Any]) -> None:
+def _minimax_save_auth_state(auth_state: Dict[str, Any], *, set_active: bool = True) -> None:
     """Persist MiniMax OAuth state to Hermes auth store (~/.hermes/auth.json)."""
     with _auth_store_lock():
         auth_store = _load_auth_store()
-        _save_provider_state(auth_store, "minimax-oauth", auth_state)
+        _store_provider_state(auth_store, "minimax-oauth", auth_state, set_active=set_active)
         _save_auth_store(auth_store)
+
+
+def _minimax_persist_state(
+    auth_store: Dict[str, Any],
+    auth_state: Dict[str, Any],
+    state_source_path: Optional[Path],
+    *,
+    set_active: bool,
+) -> None:
+    """Persist MiniMax OAuth state within an active provider-state transaction.
+
+    Honors unit tests that monkeypatch ``_minimax_save_auth_state`` while
+    routing production refresh/quarantine writes through
+    ``_save_provider_state_to_source(..., set_active=False)`` so global-root
+    write-through works and background refreshes never flip ``active_provider``.
+    """
+    save_fn = _minimax_save_auth_state
+    if (
+        getattr(save_fn, "__module__", "") != __name__
+        or getattr(save_fn, "__qualname__", "") != "_minimax_save_auth_state"
+    ):
+        save_fn(auth_state)
+        return
+    _save_provider_state_to_source(
+        auth_store,
+        "minimax-oauth",
+        auth_state,
+        state_source_path,
+        set_active=set_active,
+    )
+
+
+def _minimax_state_is_fresh(state: Optional[Dict[str, Any]], skew_seconds: float) -> bool:
+    if not isinstance(state, dict) or not state.get("access_token"):
+        return False
+    try:
+        expires_at = datetime.fromisoformat(str(state.get("expires_at") or "")).timestamp()
+    except Exception:
+        return False
+    return (expires_at - time.time()) > skew_seconds
 
 
 def _minimax_oauth_login(
@@ -8592,6 +8809,7 @@ def _minimax_oauth_login(
 def _refresh_minimax_oauth_state(
     state: Dict[str, Any], *, timeout_seconds: float = 15.0,
     force: bool = False,
+    skew_seconds: int = MINIMAX_OAUTH_REFRESH_SKEW_SECONDS,
 ) -> Dict[str, Any]:
     """Refresh MiniMax OAuth access token if close to expiry (or forced)."""
     if not state.get("refresh_token"):
@@ -8599,66 +8817,98 @@ def _refresh_minimax_oauth_state(
             "MiniMax OAuth state has no refresh_token; please re-login.",
             provider="minimax-oauth", code="no_refresh_token", relogin_required=True,
         )
-    try:
-        expires_at = datetime.fromisoformat(state.get("expires_at", "")).timestamp()
-    except Exception:
-        expires_at = 0.0
-    now = time.time()
-    if not force and (expires_at - now) > MINIMAX_OAUTH_REFRESH_SKEW_SECONDS:
+    if not force and _minimax_state_is_fresh(state, skew_seconds):
         return state
 
-    portal_base_url = state["portal_base_url"]
-    with httpx.Client(timeout=httpx.Timeout(timeout_seconds),
-                      follow_redirects=True) as client:
-        response = _minimax_post_form(
-            client,
-            f"{portal_base_url}/oauth/token",
-            data={
-                "grant_type": "refresh_token",
-                "client_id": state["client_id"],
-                "refresh_token": state["refresh_token"],
-            },
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
-            },
-        )
-        # The non-200 branch reads a STREAMED body, so it must run while
-        # the client is still open — iter_bytes() after the client context
-        # closes raises (StreamClosed).  The 200 path was already read by
-        # _minimax_post_form, so response.json() below is safe outside.
-        if response.status_code != 200:
-            body = _minimax_response_error_text(response)
-            body_lower = body.lower()
-            relogin = any(m in body_lower for m in
-                          ("invalid_grant", "refresh_token_reused", "invalid_refresh_token"))
+    # Serialize refreshes across threads/processes under the provider-state
+    # transaction lock and re-check disk state so two concurrent callers near
+    # MiniMax's 15m expiry do not replay a single-use refresh_token.
+    with _provider_state_transaction("minimax-oauth") as (
+        auth_store,
+        disk_state,
+        state_source_path,
+    ):
+        if isinstance(disk_state, dict):
+            if not force and _minimax_state_is_fresh(disk_state, skew_seconds):
+                return disk_state
+            if disk_state.get("refresh_token"):
+                current = dict(disk_state)
+            elif disk_state.get("last_auth_error"):
+                raise AuthError(
+                    "MiniMax OAuth state has no refresh_token; please re-login.",
+                    provider="minimax-oauth", code="no_refresh_token", relogin_required=True,
+                )
+            else:
+                current = dict(state)
+        else:
+            current = dict(state)
+
+        refresh_token = current.get("refresh_token")
+        if not refresh_token:
             raise AuthError(
-                f"MiniMax OAuth refresh failed: {body or response.reason_phrase}",
-                provider="minimax-oauth", code="refresh_failed",
-                relogin_required=relogin,
+                "MiniMax OAuth state has no refresh_token; please re-login.",
+                provider="minimax-oauth", code="no_refresh_token", relogin_required=True,
             )
-    payload = response.json()
-    if payload.get("status") != "success":
-        raise AuthError(
-            "MiniMax OAuth refresh did not return success.",
-            provider="minimax-oauth", code="refresh_failed",
-            relogin_required=True,
+
+        portal_base_url = current["portal_base_url"]
+        with httpx.Client(timeout=httpx.Timeout(timeout_seconds),
+                          follow_redirects=True) as client:
+            response = _minimax_post_form(
+                client,
+                f"{portal_base_url}/oauth/token",
+                data={
+                    "grant_type": "refresh_token",
+                    "client_id": current["client_id"],
+                    "refresh_token": refresh_token,
+                },
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+            )
+            # The non-200 branch reads a STREAMED body, so it must run while
+            # the client is still open — iter_bytes() after the client context
+            # closes raises (StreamClosed).  The 200 path was already read by
+            # _minimax_post_form, so response.json() below is safe outside.
+            if response.status_code != 200:
+                body = _minimax_response_error_text(response)
+                body_lower = body.lower()
+                relogin = any(m in body_lower for m in
+                              ("invalid_grant", "refresh_token_reused", "invalid_refresh_token"))
+                err = AuthError(
+                    f"MiniMax OAuth refresh failed: {body or response.reason_phrase}",
+                    provider="minimax-oauth", code="refresh_failed",
+                    relogin_required=relogin,
+                )
+                err._attempted_refresh_token = refresh_token  # type: ignore[attr-defined]
+                raise err
+        payload = response.json()
+        if payload.get("status") != "success":
+            err = AuthError(
+                "MiniMax OAuth refresh did not return success.",
+                provider="minimax-oauth", code="refresh_failed",
+                relogin_required=True,
+            )
+            err._attempted_refresh_token = refresh_token  # type: ignore[attr-defined]
+            raise err
+        now_dt = datetime.now(timezone.utc)
+        expires_at_unix = _minimax_resolve_token_expiry_unix(
+            int(payload["expired_in"]), now=now_dt,
         )
-    now_dt = datetime.now(timezone.utc)
-    expires_at_unix = _minimax_resolve_token_expiry_unix(
-        int(payload["expired_in"]), now=now_dt,
-    )
-    expires_in_s = max(0, int(expires_at_unix - now_dt.timestamp()))
-    new_state = dict(state)
-    new_state.update({
-        "access_token": payload["access_token"],
-        "refresh_token": payload.get("refresh_token", state["refresh_token"]),
-        "obtained_at": now_dt.isoformat(),
-        "expires_at": datetime.fromtimestamp(expires_at_unix, tz=timezone.utc).isoformat(),
-        "expires_in": expires_in_s,
-    })
-    _minimax_save_auth_state(new_state)
-    return new_state
+        expires_in_s = max(0, int(expires_at_unix - now_dt.timestamp()))
+        new_state = dict(current)
+        new_state.pop("last_auth_error", None)
+        new_state.update({
+            "access_token": payload["access_token"],
+            "refresh_token": payload.get("refresh_token", refresh_token),
+            "obtained_at": now_dt.isoformat(),
+            "expires_at": datetime.fromtimestamp(expires_at_unix, tz=timezone.utc).isoformat(),
+            "expires_in": expires_in_s,
+        })
+        _minimax_persist_state(
+            auth_store, new_state, state_source_path, set_active=False,
+        )
+        return new_state
 
 
 def _minimax_oauth_quarantine_on_terminal_refresh(state: Dict[str, Any], exc: AuthError) -> None:
@@ -8666,22 +8916,45 @@ def _minimax_oauth_quarantine_on_terminal_refresh(state: Dict[str, Any], exc: Au
 
     Shared by both the eager-resolve path and the lazy per-request token
     provider. Mirrors the Nous / xAI-OAuth / Codex-OAuth quarantine pattern
-    so subsequent calls fail fast without a network retry.
+    so subsequent calls fail fast without a network retry. Re-checks on-disk
+    state under lock so a stale loser never destroys freshly rotated tokens.
     """
-    if not (exc.relogin_required and state.get("refresh_token")):
+    rejected_rt = getattr(exc, "_attempted_refresh_token", None) or state.get("refresh_token")
+    if not (exc.relogin_required and rejected_rt):
         return
-    for _k in ("access_token", "refresh_token", "expires_at", "expires_in", "obtained_at"):
-        state.pop(_k, None)
-    state["last_auth_error"] = {
-        "provider": "minimax-oauth",
-        "code": exc.code or "refresh_failed",
-        "message": str(exc),
-        "reason": "runtime_refresh_failure",
-        "relogin_required": True,
-        "at": datetime.now(timezone.utc).isoformat(),
-    }
     try:
-        _minimax_save_auth_state(state)
+        with _provider_state_transaction("minimax-oauth") as (
+            auth_store,
+            disk_state,
+            state_source_path,
+        ):
+            if isinstance(disk_state, dict):
+                disk_rt = disk_state.get("refresh_token")
+                if disk_rt and disk_rt != rejected_rt:
+                    logger.debug(
+                        "MiniMax OAuth: skipping quarantine because on-disk refresh_token "
+                        "was already rotated by a concurrent refresh."
+                    )
+                    return
+                target = dict(disk_state)
+            else:
+                target = dict(state)
+            for _k in ("access_token", "refresh_token", "expires_at", "expires_in", "obtained_at"):
+                target.pop(_k, None)
+                state.pop(_k, None)
+            err_blob = {
+                "provider": "minimax-oauth",
+                "code": exc.code or "refresh_failed",
+                "message": str(exc),
+                "reason": "runtime_refresh_failure",
+                "relogin_required": True,
+                "at": datetime.now(timezone.utc).isoformat(),
+            }
+            target["last_auth_error"] = err_blob
+            state["last_auth_error"] = err_blob
+            _minimax_persist_state(
+                auth_store, target, state_source_path, set_active=False,
+            )
     except Exception as _save_exc:
         logger.debug("MiniMax OAuth: failed to persist quarantined state: %s", _save_exc)
 

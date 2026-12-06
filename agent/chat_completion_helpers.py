@@ -2727,6 +2727,73 @@ def cleanup_task_resources(agent, task_id: str) -> None:
             logger.warning("Failed to cleanup browser for task %s: %s", task_id, e)
 
 
+class _PostToolThinkExtractor:
+    """Extract only inline reasoning-tag text from suppressed post-tool content.
+
+    Reuses ``StreamingThinkScrubber``'s ASCII-only length-preserving tag tables
+    and partial-tag holdback so inline reasoning tags still reach
+    ``agent._fire_reasoning_delta(...)`` while plain prose and
+    ``<memory-context>`` blocks never bypass scrubbers or the single-writer
+    fence into raw ``stream_delta_callback``.
+    """
+
+    def __init__(self, *, in_block: bool = False) -> None:
+        from agent.think_scrubber import StreamingThinkScrubber
+
+        self._scrubber_cls = StreamingThinkScrubber
+        self._in_block = bool(in_block)
+        self._buf = ""
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ""
+        cls = self._scrubber_cls
+        buf = self._buf + text
+        self._buf = ""
+        out: list[str] = []
+
+        while buf:
+            if self._in_block:
+                close_idx, close_len = cls._find_first_tag(buf, cls._CLOSE_TAGS)
+                if close_idx == -1:
+                    held = cls._max_partial_suffix(buf, cls._CLOSE_TAGS)
+                    if held:
+                        emit = buf[:-held]
+                        self._buf = buf[-held:]
+                    else:
+                        emit = buf
+                        self._buf = ""
+                    if emit:
+                        out.append(emit)
+                    return "".join(out)
+                if close_idx > 0:
+                    out.append(buf[:close_idx])
+                buf = buf[close_idx + close_len:]
+                self._in_block = False
+            else:
+                open_idx, open_len = cls._find_first_tag(buf, cls._OPEN_TAGS)
+                if open_idx == -1:
+                    held = cls._max_partial_suffix(buf, cls._OPEN_TAGS)
+                    self._buf = buf[-held:] if held else ""
+                    return "".join(out)
+                buf = buf[open_idx + open_len:]
+                self._in_block = True
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        tail = self._buf
+        self._buf = ""
+        in_block = self._in_block
+        self._in_block = False
+        if not in_block or not tail:
+            return ""
+        cls = self._scrubber_cls
+        if cls._max_partial_suffix(tail, cls._CLOSE_TAGS) == len(tail):
+            return ""
+        return tail
+
+
 def _build_partial_stream_stub(
     role, full_content, full_reasoning, model_name, usage_obj, *,
     dropped_tool_names=None,
@@ -3313,6 +3380,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         reasoning_parts: list = []
         reasoning_details_acc: list = []
         refusal_parts: list = []
+        post_tool_think_extractor: Optional[_PostToolThinkExtractor] = None
         from agent.vertex_thinking import VertexThoughtSplitter, google_thought, is_vertex_route
         from agent.gemini_native_adapter import is_native_gemini_base_url
         vertex_splitter = VertexThoughtSplitter() if is_vertex_route(agent.provider, agent.base_url) and not is_native_gemini_base_url(agent.base_url) else None
@@ -3565,23 +3633,31 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     _fire_first_delta()
                     agent._fire_stream_delta(delta.content)
                     deltas_were_sent["yes"] = True
-                # Tool calls suppress regular content streaming (avoids
-                # displaying chatty "I'll use the tool..." text alongside
-                # tool calls).  But reasoning tags embedded in suppressed
-                # content should still reach the display — otherwise the
-                # reasoning box only appears as a post-response fallback,
-                # rendering it confusingly after the already-streamed
-                # response.  Route suppressed content through the stream
-                # delta callback so its tag extraction can fire the
-                # reasoning display.  Non-reasoning text is harmlessly
-                # suppressed by the CLI's _stream_delta when the stream
-                # box is already closed (tool boundary flush).
-                elif agent.stream_delta_callback:
-                    try:
-                        agent.stream_delta_callback(delta.content)
-                        agent._record_streamed_assistant_text(delta.content)
-                    except Exception:
-                        pass
+                else:
+                    # Tool calls suppress regular content streaming (avoids
+                    # displaying chatty "I'll use the tool..." text alongside
+                    # tool calls). Never invoke raw agent.stream_delta_callback
+                    # or _record_streamed_assistant_text here — doing so leaks
+                    # unscrubbed <think>/<memory-context> blocks to non-CLI
+                    # consumers (gateway, Web/Desktop, TTS) and bypasses the
+                    # single-writer fence. Instead, extract only inline
+                    # reasoning tag content via StreamingThinkScrubber's tag
+                    # matcher and forward it through agent._fire_reasoning_delta.
+                    if post_tool_think_extractor is None:
+                        _prior_think_scrubber = getattr(
+                            agent, "_stream_think_scrubber", None
+                        )
+                        post_tool_think_extractor = _PostToolThinkExtractor(
+                            in_block=bool(
+                                getattr(_prior_think_scrubber, "_in_block", False)
+                            )
+                        )
+                    _post_tool_reasoning = post_tool_think_extractor.feed(
+                        delta.content
+                    )
+                    if _post_tool_reasoning:
+                        _fire_first_delta()
+                        agent._fire_reasoning_delta(_post_tool_reasoning)
 
             # Accumulate tool call deltas — notify display on first name
             if delta and delta.tool_calls:
@@ -3741,10 +3817,16 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                 if not tool_calls_acc:
                     agent._fire_stream_delta(visible_tail)
 
+        if post_tool_think_extractor is not None:
+            _post_tool_reasoning_tail = post_tool_think_extractor.flush()
+            if _post_tool_reasoning_tail:
+                agent._fire_reasoning_delta(_post_tool_reasoning_tail)
+
         # Build mock response matching non-streaming shape
         full_content = "".join(content_parts) or None
         mock_tool_calls = None
         has_truncated_tool_args = False
+        _allow_structural_tool_arg_repair = finish_reason not in (None, "length")
         if tool_calls_acc:
             mock_tool_calls = []
             for idx in sorted(tool_calls_acc):
@@ -3755,20 +3837,27 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     try:
                         json.loads(arguments)
                     except json.JSONDecodeError:
-                        # Attempt repair before flagging as truncated.
-                        # Models like GLM-5.1 via Ollama produce trailing
-                        # commas, unclosed brackets, Python None, etc.
-                        # Without repair, these hit the truncation handler
-                        # and kill the session.  _repair_tool_call_arguments
-                        # returns "{}" for unrepairable args, which is far
-                        # better than a crashed session.
-                        repaired = _repair_tool_call_arguments(arguments, tool_name)
-                        if repaired != "{}":
-                            # Successfully repaired — use the fixed args
-                            arguments = repaired
-                        else:
-                            # Unrepairable — flag for truncation handling
+                        if not _allow_structural_tool_arg_repair:
+                            # Never close braces on truncated streams
+                            # (finish_reason is None or "length"): appending "}"
+                            # turns a truncated tool call (e.g. missing
+                            # "append":true or "workdir") into valid-looking
+                            # JSON that bypasses conversation_loop's truncation
+                            # refusal guard and executes a partial/destructive
+                            # action. Flag immediately as truncated instead.
                             has_truncated_tool_args = True
+                        else:
+                            # Attempt repair only when the model explicitly
+                            # finished the turn (e.g. "tool_calls" / "stop").
+                            # Models like GLM-5.1 via Ollama produce trailing
+                            # commas, unclosed brackets, Python None, etc.
+                            repaired = _repair_tool_call_arguments(arguments, tool_name)
+                            if repaired != "{}":
+                                # Successfully repaired — use the fixed args
+                                arguments = repaired
+                            else:
+                                # Unrepairable — flag for truncation handling
+                                has_truncated_tool_args = True
                 mock_tool_calls.append(SimpleNamespace(
                     id=tc["id"],
                     type=tc["type"],
@@ -3814,17 +3903,23 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         #      against.  Route it through the partial-stream-stub path
         #      instead so the loop reports an honest mid-tool-call stream
         #      drop and fails fast rather than escalating output budget.
-        _tool_args_dropped_no_finish = has_truncated_tool_args and finish_reason is None
-        if _tool_args_dropped_no_finish:
+        # Any stream that delivered tool calls but ended with NO finish_reason
+        # (whether arguments were cut off mid-JSON OR the stream dropped right
+        # after tool 1 of a multi-tool batch) is an incomplete mid-tool-call
+        # stream drop — NEVER stamp finish_reason="stop" and execute a partial
+        # batch. Route through _build_partial_stream_stub instead.
+        _tool_calls_dropped_no_finish = bool(tool_calls_acc) and finish_reason is None
+        if _tool_calls_dropped_no_finish:
             _dropped_names = [
                 (tool_calls_acc[idx]["function"]["name"] or "?")
                 for idx in sorted(tool_calls_acc)
             ]
             logger.warning(
-                "Stream ended with no finish_reason while a tool call's "
-                "arguments were still incomplete (tools=%s); treating as a "
-                "mid-tool-call stream drop, not an output-length truncation.",
+                "Stream ended with no finish_reason while tool call(s) were in "
+                "flight (tools=%s, truncated_args=%s); treating as a "
+                "mid-tool-call stream drop, not a completed turn.",
                 _dropped_names,
+                has_truncated_tool_args,
             )
             return _build_partial_stream_stub(
                 role, full_content,
@@ -3889,7 +3984,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             usage=usage_obj,
         )
 
-    def _call_anthropic(request_client):
+    def _call_anthropic(request_client, stream_attempt_id: int):
         """Stream an Anthropic Messages API response.
 
         Fires delta callbacks for real-time token delivery, but returns
@@ -3952,16 +4047,26 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
             _writer_token["value"] = claim_stream_writer(agent)
 
         def _accept_anthropic_event(_event: Any) -> bool:
+            try:
+                if getattr(_event, "type", None) == "content_block_start":
+                    _blk = getattr(_event, "content_block", None)
+                    if _blk and getattr(_blk, "type", None) == "tool_use":
+                        provider_tool_in_flight["yes"] = True
+            except Exception:
+                pass
+            if not _stream_attempt_is_active(stream_attempt_id):
+                return False
             token = _writer_token["value"]
-            if token is None or stream_writer_is_current(agent, token):
-                return True
-            logger.warning(
-                "Anthropic streaming attempt superseded by a newer stream; "
-                "stopping consumption to preserve the single-writer "
-                "invariant (model=%s).",
-                api_kwargs.get("model", "unknown"),
-            )
-            return False
+            if token is not None and not stream_writer_is_current(agent, token):
+                logger.warning(
+                    "Anthropic streaming attempt superseded by a newer stream; "
+                    "stopping consumption to preserve the single-writer "
+                    "invariant (model=%s).",
+                    api_kwargs.get("model", "unknown"),
+                )
+                return False
+            last_chunk_time["t"] = time.time()
+            return True
 
         stream = _set_managed_stream(
             relay_llm.stream(
@@ -4002,16 +4107,21 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                     pass
                 if agent._interrupt_requested:
                     break
+                if not _stream_attempt_is_active(stream_attempt_id):
+                    _discard_stale_stream_chunk(stream_attempt_id, event)
+                    continue
 
                 event_type = getattr(event, "type", None)
                 if event_type == "content_block_start":
                     block = getattr(event, "content_block", None)
                     if block and getattr(block, "type", None) == "tool_use":
                         has_tool_use = True
+                        provider_tool_in_flight["yes"] = True
                         tool_name = getattr(block, "name", None)
                         if tool_name:
                             _fire_first_delta()
                             agent._fire_tool_gen_started(tool_name)
+                            result["partial_tool_names"].append(tool_name)
                 elif event_type == "content_block_delta":
                     delta = getattr(event, "delta", None)
                     if delta:
@@ -4027,7 +4137,10 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                             if thinking_text:
                                 _fire_first_delta()
                                 agent._fire_reasoning_delta(thinking_text)
-            if not agent._interrupt_requested:
+            if (
+                not agent._interrupt_requested
+                and not _stream_attempt_was_cancelled(stream_attempt_id)
+            ):
                 raw_stream = _stream_context["stream"]
                 if raw_stream is not None:
                     try:
@@ -4049,6 +4162,12 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
 
         if agent._interrupt_requested:
             return None
+        if _stream_attempt_was_cancelled(stream_attempt_id):
+            import httpx as _httpx
+
+            raise _httpx.RemoteProtocolError(
+                f"stream attempt {stream_attempt_id} was superseded"
+            )
         if (
             base_final_message is not None
             and not getattr(base_final_message, "content", None)
@@ -4099,7 +4218,9 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                             ),
                             kind="anthropic_messages",
                         )
-                        result["response"] = _call_anthropic(request_client)
+                        result["response"] = _call_anthropic(
+                            request_client, stream_attempt_id
+                        )
                     else:
                         result["response"] = _call_chat_completions(stream_attempt_id)
                     return  # success
@@ -4228,6 +4349,7 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                         # attempt's chunks don't concat onto the dead
                         # stream's partial JSON.
                         result["partial_tool_names"] = []
+                        provider_tool_in_flight["yes"] = False
                         deltas_were_sent["yes"] = False
                         first_delta_fired["done"] = False
                         agent._emit_stream_drop(

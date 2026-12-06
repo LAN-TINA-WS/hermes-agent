@@ -39,7 +39,7 @@ from __future__ import annotations
 import copy
 import logging
 import re
-from typing import Any
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -87,34 +87,157 @@ def _rename_property_keys(props: dict, path: str) -> dict[str, str]:
     return renames
 
 
+def _collect_schema_defs(schema: Any, target: dict[str, Any]) -> None:
+    """Merge ``$defs`` / ``definitions`` from *schema* into *target*."""
+    if not isinstance(schema, dict):
+        return
+    for defs_key in ("$defs", "definitions"):
+        defs = schema.get(defs_key)
+        if isinstance(defs, dict):
+            for name, def_schema in defs.items():
+                if isinstance(def_schema, dict):
+                    target[name] = def_schema
+
+
+def _resolve_local_ref(
+    ref: str,
+    root_defs: dict[str, Any],
+) -> Optional[dict]:
+    """Resolve ``#/$defs/<name>`` or ``#/definitions/<name>`` against *root_defs*."""
+    if not isinstance(ref, str):
+        return None
+    for prefix in ("#/$defs/", "#/definitions/"):
+        if ref.startswith(prefix):
+            raw_name = ref[len(prefix):].replace("~1", "/").replace("~0", "~")
+            target = root_defs.get(raw_name)
+            return target if isinstance(target, dict) else None
+    return None
+
+
+def _collect_object_branches(
+    schema: Any,
+    root_defs: dict[str, Any],
+    seen_refs: frozenset[str] = frozenset(),
+) -> list[dict]:
+    """Expand ``$ref`` and ``allOf``/``anyOf``/``oneOf`` to concrete schema dicts."""
+    if not isinstance(schema, dict):
+        return []
+    local_defs = root_defs
+    if "$defs" in schema or "definitions" in schema:
+        local_defs = dict(root_defs)
+        _collect_schema_defs(schema, local_defs)
+
+    branches: list[dict] = []
+    ref = schema.get("$ref")
+    if isinstance(ref, str) and ref not in seen_refs:
+        resolved = _resolve_local_ref(ref, local_defs)
+        if resolved is not None:
+            branches.extend(
+                _collect_object_branches(resolved, local_defs, seen_refs | {ref})
+            )
+
+    branches.append(schema)
+
+    for comb in ("allOf", "anyOf", "oneOf"):
+        variants = schema.get(comb)
+        if isinstance(variants, list):
+            for variant in variants:
+                if isinstance(variant, dict):
+                    branches.extend(
+                        _collect_object_branches(variant, local_defs, seen_refs)
+                    )
+    return branches
+
+
+def _unrename_value(
+    schema: Any,
+    value: Any,
+    root_defs: dict[str, Any],
+    seen_refs: frozenset[str] = frozenset(),
+) -> Any:
+    """Recursively restore renamed property keys in *value* using *schema*."""
+    if not isinstance(schema, dict):
+        return value
+
+    local_defs = root_defs
+    if "$defs" in schema or "definitions" in schema:
+        local_defs = dict(root_defs)
+        _collect_schema_defs(schema, local_defs)
+
+    branches = _collect_object_branches(schema, local_defs, seen_refs)
+
+    if isinstance(value, list):
+        item_schemas = [
+            b["items"] for b in branches if isinstance(b.get("items"), dict)
+        ]
+        if not item_schemas:
+            return value
+        item_schema = (
+            item_schemas[0]
+            if len(item_schemas) == 1
+            else {"anyOf": item_schemas}
+        )
+        return [
+            _unrename_value(item_schema, item, local_defs, seen_refs)
+            for item in value
+        ]
+
+    if not isinstance(value, dict):
+        return value
+
+    # Build combined reverse-rename map and per-property subschemas across
+    # direct properties, resolved $ref targets, and union/allOf branches.
+    reverse: dict[str, str] = {}
+    prop_subschemas: dict[str, list[dict]] = {}
+    addl_schemas: list[dict] = []
+
+    for branch in branches:
+        props = branch.get("properties")
+        if isinstance(props, dict):
+            for orig_k, san_k in _rename_property_keys(props, "<unrename>").items():
+                reverse.setdefault(san_k, orig_k)
+            for prop_k, sub in props.items():
+                if isinstance(sub, dict):
+                    prop_subschemas.setdefault(prop_k, []).append(sub)
+        addl = branch.get("additionalProperties")
+        if isinstance(addl, dict):
+            addl_schemas.append(addl)
+
+    if not reverse and not prop_subschemas and not addl_schemas:
+        return value
+
+    out = {}
+    for key, item_val in value.items():
+        orig = reverse.get(key, key)
+        sub_list = prop_subschemas.get(orig)
+        if sub_list:
+            subschema = sub_list[0] if len(sub_list) == 1 else {"anyOf": sub_list}
+            item_val = _unrename_value(subschema, item_val, local_defs, seen_refs)
+        elif addl_schemas:
+            addl_schema = (
+                addl_schemas[0]
+                if len(addl_schemas) == 1
+                else {"anyOf": addl_schemas}
+            )
+            item_val = _unrename_value(addl_schema, item_val, local_defs, seen_refs)
+        out[orig] = item_val
+    return out
+
+
 def unrename_tool_args(params_schema: Any, args: Any) -> Any:
     """Map sanitized property keys in model-emitted args back to wire names.
 
     ``params_schema`` is the ORIGINAL (unsanitized) parameters schema from the
-    registry. Recurses into object-typed values and array items so nested
-    renamed keys are restored too. Unknown keys pass through untouched.
+    registry. Recurses into object-typed values, array items, ``$defs`` /
+    ``definitions`` / ``$ref`` targets, and ``anyOf`` / ``oneOf`` / ``allOf``
+    combinators so nested renamed keys are restored too. Unknown keys pass
+    through untouched.
     """
     if not isinstance(params_schema, dict) or not isinstance(args, dict):
         return args
-    props = params_schema.get("properties")
-    if not isinstance(props, dict):
-        return args
-    reverse = {v: k for k, v in _rename_property_keys(props, "<unrename>").items()}
-    out = {}
-    for key, value in args.items():
-        orig = reverse.get(key, key)
-        subschema = props.get(orig)
-        if isinstance(subschema, dict):
-            if isinstance(value, dict):
-                value = unrename_tool_args(subschema, value)
-            elif isinstance(value, list) and isinstance(subschema.get("items"), dict):
-                value = [
-                    unrename_tool_args(subschema["items"], item)
-                    if isinstance(item, dict) else item
-                    for item in value
-                ]
-        out[orig] = value
-    return out
+    root_defs: dict[str, Any] = {}
+    _collect_schema_defs(params_schema, root_defs)
+    return _unrename_value(params_schema, args, root_defs)
 
 
 def sanitize_tool_schemas(tools: list[dict]) -> list[dict]:
@@ -406,13 +529,14 @@ def _sanitize_node(node: Any, path: str) -> Any:
                 _sanitize_node(item, f"{path}.{key}[{i}]")
                 for i, item in enumerate(value)
             ]
-        elif key in {"required", "enum", "examples", "dependentRequired"}:
+        elif key in {"required", "enum", "examples", "dependentRequired", "default", "const"}:
             # Schema "sibling" keywords whose values are NOT schemas:
             #  - ``required``: list of property-name strings
             #  - ``enum``: list of literal values (any JSON type)
             #  - ``examples``: list of example values (any JSON type)
             #  - ``dependentRequired``: mapping of property names to lists of
             #    required property-name strings (JSON Schema 2020-12)
+            #  - ``default`` / ``const``: literal JSON values (including lists/dicts)
             # Recursing into these with _sanitize_node() would mis-interpret
             # literal strings like "path" as bare-string schemas and replace
             # them with {"type": "object"} dicts. Pass through unchanged

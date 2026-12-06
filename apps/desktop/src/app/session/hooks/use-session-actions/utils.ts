@@ -152,19 +152,39 @@ function preserveStructuralParts(message: ChatMessage, previous: ChatMessage): C
 // IGNORED:  fields that are intentionally not compared — display-only metadata
 //           or reference identity the runtime already guarantees.
 //   timestamp  — presentation-only (sort/age display), never affects transcript equality
-//   attachmentRefs — composer-side metadata; already reconciled in reconcileResumeMessages
-//   rowId — durable backend identity; stable for a given row, never changes what's painted
+//   attachmentRefs / replayRefs / submittedText / rewindExpectedText — composer/replay
+//                  metadata; reconciled in reconcileResumeMessages
 //
-// If your new field affects what the user sees in the transcript, add it to
-// COMPARED. If it's metadata that shouldn't trigger a re-render, add it to
-// IGNORED.
+// If your new field affects what the user sees in the transcript (or durable
+// row identity / rewindability), add it to COMPARED. If it's metadata that
+// shouldn't trigger a re-render, add it to IGNORED.
 const _chatMessageFieldsExhaustive: {
   [K in Exclude<keyof ChatMessage, (typeof COMPARED_FIELDS)[number] | (typeof IGNORED_FIELDS)[number]>]: never
 } = {}
 
-const COMPARED_FIELDS = ['id', 'role', 'pending', 'error', 'hidden', 'branchGroupId', 'interim', 'reactions'] as const
+const COMPARED_FIELDS = [
+  'id',
+  'role',
+  'pending',
+  'error',
+  'hidden',
+  'branchGroupId',
+  'interim',
+  'reactions',
+  'rowId',
+  'sessionId',
+  'compacted',
+  'rewindable'
+] as const
 
-const IGNORED_FIELDS = ['timestamp', 'attachmentRefs', 'parts', 'rowId'] as const
+const IGNORED_FIELDS = [
+  'timestamp',
+  'attachmentRefs',
+  'replayRefs',
+  'submittedText',
+  'rewindExpectedText',
+  'parts'
+] as const
 
 // Compile-time check: every ChatMessagePart discriminant must be handled by
 // chatPartsEquivalent. If @assistant-ui adds a new part type, this fails tsc.
@@ -292,6 +312,12 @@ export function chatMessagesEquivalent(a: ChatMessage, b: ChatMessage): boolean 
     // Interim gates the action footer, so flipping it must repaint (e.g. a
     // previewed final settling onto a sealed interim bubble restores the bar).
     (a.interim ?? false) !== (b.interim ?? false) ||
+    // Durable rowId and rewindability/lineage metadata govern rewind anchoring
+    // and Restore/Edit/Reload button gating, so changes must commit to view.
+    a.rowId !== b.rowId ||
+    a.sessionId !== b.sessionId ||
+    (a.compacted ?? false) !== (b.compacted ?? false) ||
+    (a.rewindable ?? true) !== (b.rewindable ?? true) ||
     !chatReactionsEquivalent(a.reactions, b.reactions)
   ) {
     return false
@@ -430,6 +456,14 @@ export function reconcileResumeMessages(nextMessages: ChatMessage[], previousMes
       previous.attachmentRefs?.length
     ) {
       preserved = { ...preserved, attachmentRefs: [...previous.attachmentRefs] }
+    }
+
+    if (sameText && message.role === 'user' && preserved.replayRefs === undefined && previous.replayRefs?.length) {
+      preserved = { ...preserved, replayRefs: [...previous.replayRefs] }
+    }
+
+    if (sameText && message.role === 'user' && preserved.submittedText === undefined && previous.submittedText) {
+      preserved = { ...preserved, submittedText: previous.submittedText }
     }
 
     // Reactions and the row id come from the same authoritative rows as the
@@ -856,11 +890,7 @@ export function appendLiveSessionProjection(
   // it, never duplicate the older user or pin the stale error after the newer
   // prompts — splice it right after its owning user (or drop if already there).
   const staleErrorOwnerIndex =
-    inflightError &&
-    !inflightStreaming &&
-    !queuedUser &&
-    inflightUserIndex >= 0 &&
-    latestUserIndex > inflightUserIndex
+    inflightError && !inflightStreaming && !queuedUser && inflightUserIndex >= 0 && latestUserIndex > inflightUserIndex
       ? inflightUserIndex
       : -1
 
@@ -904,11 +934,7 @@ export function appendLiveSessionProjection(
       ...(inflightErrorRowId !== undefined ? { rowId: inflightErrorRowId } : {})
     }
 
-    return [
-      ...messages.slice(0, staleErrorOwnerIndex + 1),
-      splicedError,
-      ...messages.slice(staleErrorOwnerIndex + 1)
-    ]
+    return [...messages.slice(0, staleErrorOwnerIndex + 1), splicedError, ...messages.slice(staleErrorOwnerIndex + 1)]
   }
 
   const missingInflightUsers: ChatMessage[] = []
@@ -933,7 +959,8 @@ export function appendLiveSessionProjection(
     missingInflightUsers.push({
       id: `user-inflight-correction-${index}-${sessionId}`,
       role: 'user',
-      parts: [textPart(correction)]
+      parts: [textPart(correction)],
+      rewindable: false
     })
   }
 
@@ -1113,7 +1140,8 @@ export function appendLiveSessionProjection(
     projected.push({
       id: `user-queued-${sessionId}`,
       role: 'user',
-      parts: [textPart(queuedUser)]
+      parts: [textPart(queuedUser)],
+      rewindable: false
     })
   }
 
@@ -1440,7 +1468,16 @@ export async function resolveSessionProfile(storedSessionId: null | string): Pro
 type SessionRuntimeStatePatch = Partial<
   Pick<
     ClientSessionState,
-    'branch' | 'cwd' | 'fast' | 'model' | 'personality' | 'provider' | 'reasoningEffort' | 'serviceTier' | 'usage' | 'yolo'
+    | 'branch'
+    | 'cwd'
+    | 'fast'
+    | 'model'
+    | 'personality'
+    | 'provider'
+    | 'reasoningEffort'
+    | 'serviceTier'
+    | 'usage'
+    | 'yolo'
   >
 >
 

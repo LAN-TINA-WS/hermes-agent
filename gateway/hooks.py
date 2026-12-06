@@ -38,7 +38,9 @@ and ``thread_id`` is non-empty.
 
 import asyncio
 import importlib.util
+import inspect
 import sys
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 import yaml
@@ -46,7 +48,47 @@ import yaml
 from hermes_cli.config import get_hermes_home
 
 
-HOOKS_DIR = get_hermes_home() / "hooks"
+_DEFAULT_HOOKS_DIR = get_hermes_home() / "hooks"
+HOOKS_DIR = _DEFAULT_HOOKS_DIR
+
+
+def get_hooks_dir() -> Path:
+    """Resolve the hooks directory dynamically from the active HERMES_HOME.
+
+    Honors explicit overrides/monkeypatches to module-level ``HOOKS_DIR``
+    while computing ``get_hermes_home() / "hooks"`` dynamically whenever
+    ``HOOKS_DIR`` remains at its import-time default.
+    """
+    if HOOKS_DIR is not _DEFAULT_HOOKS_DIR:
+        return Path(HOOKS_DIR)
+    return get_hermes_home() / "hooks"
+
+
+def _is_async_handler(fn: Callable) -> bool:
+    """Return True for coroutine functions and async callable objects."""
+    if inspect.iscoroutinefunction(fn):
+        return True
+    call = getattr(fn, "__call__", None)
+    return call is not None and inspect.iscoroutinefunction(call)
+
+
+async def _invoke_handler(
+    fn: Callable,
+    event_type: str,
+    context: Dict[str, Any],
+) -> Any:
+    """Invoke a hook handler without blocking the asyncio event loop.
+
+    Async handlers run directly on the loop; synchronous handlers are offloaded
+    to a worker thread via ``asyncio.to_thread(...)``. If a synchronous wrapper
+    returns an awaitable, it is awaited on the event loop.
+    """
+    if _is_async_handler(fn):
+        return await fn(event_type, context)
+    result = await asyncio.to_thread(fn, event_type, context)
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 class HookRegistry:
@@ -90,10 +132,11 @@ class HookRegistry:
         """
         self._register_builtin_hooks()
 
-        if not HOOKS_DIR.exists():
+        hooks_dir = get_hooks_dir()
+        if not hooks_dir.exists():
             return
 
-        for hook_dir in sorted(HOOKS_DIR.iterdir()):
+        for hook_dir in sorted(hooks_dir.iterdir()):
             if not hook_dir.is_dir():
                 continue
 
@@ -190,10 +233,7 @@ class HookRegistry:
 
         for fn in self._resolve_handlers(event_type):
             try:
-                result = fn(event_type, context)
-                # Support both sync and async handlers
-                if asyncio.iscoroutine(result):
-                    await result
+                await _invoke_handler(fn, event_type, context)
             except Exception as e:
                 print(f"[hooks] Error in handler for '{event_type}': {e}", flush=True)
 
@@ -217,9 +257,7 @@ class HookRegistry:
         results: List[Any] = []
         for fn in self._resolve_handlers(event_type):
             try:
-                result = fn(event_type, context)
-                if asyncio.iscoroutine(result):
-                    result = await result
+                result = await _invoke_handler(fn, event_type, context)
                 if result is not None:
                     results.append(result)
             except Exception as e:

@@ -172,6 +172,7 @@ def describe_profile(
     descriptions (``description_auto: true``) are always replaceable.
     """
     canon = profiles_mod.normalize_profile_name(profile_name)
+    profiles_mod.validate_profile_name(canon)
     if not profiles_mod.profile_exists(canon):
         # Special case: "default" exists as a virtual profile name
         # mapped to the default home dir. profile_exists() handles it.

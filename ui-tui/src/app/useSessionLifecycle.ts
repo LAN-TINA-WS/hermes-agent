@@ -167,7 +167,10 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
   )
 
   const cancelResumeScrollRef = useRef<null | (() => void)>(null)
-  const activateSeqRef = useRef(0)
+  // Shared monotonic sequence across startNewSession, activateLiveSession, and
+  // resumeById so a slower earlier session op can never overwrite or close a
+  // newer session switch.
+  const sessionOpSeqRef = useRef(0)
 
   const resetSession = useCallback(() => {
     cancelResumeScrollRef.current?.()
@@ -187,6 +190,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   useEffect(
     () => () => {
+      sessionOpSeqRef.current += 1
       cancelResumeScrollRef.current?.()
       cancelResumeScrollRef.current = null
     },
@@ -212,7 +216,12 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   const startNewSession = useCallback(
     async (msg?: string, title?: string, keepCurrent = false) => {
+      const seq = ++sessionOpSeqRef.current
       const setup = await rpc<SetupStatusResponse>('setup.status', {})
+
+      if (seq !== sessionOpSeqRef.current) {
+        return null
+      }
 
       if (setup?.provider_configured === false) {
         panel(SETUP_REQUIRED_TITLE, buildSetupRequiredSections())
@@ -225,9 +234,17 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
       if (!keepCurrent) {
         await closeSession(previousSid)
+
+        if (seq !== sessionOpSeqRef.current) {
+          return null
+        }
       }
 
       const r = await rpc<SessionCreateResponse>('session.create', { cols: colsRef.current })
+
+      if (seq !== sessionOpSeqRef.current) {
+        return null
+      }
 
       if (!r) {
         patchUiState({ status: 'ready' })
@@ -271,7 +288,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           title: requestedTitle
         })
           .then(result => {
-            if (!result || getUiState().sid !== r.session_id) {
+            if (!result || seq !== sessionOpSeqRef.current || getUiState().sid !== r.session_id) {
               return
             }
 
@@ -280,7 +297,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
             sys(`session title set: ${nextTitle}${suffix}`)
           })
           .catch((err: unknown) => {
-            if (getUiState().sid !== r.session_id) {
+            if (seq !== sessionOpSeqRef.current || getUiState().sid !== r.session_id) {
               return
             }
 
@@ -312,13 +329,13 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   const activateLiveSession = useCallback(
     (id: string) => {
-      const seq = ++activateSeqRef.current
+      const seq = ++sessionOpSeqRef.current
       patchOverlayState({ sessions: false })
       patchUiState({ status: 'switching session…' })
 
       gw.request<SessionActivateResponse>('session.activate', { session_id: id })
         .then(raw => {
-          if (seq !== activateSeqRef.current) {
+          if (seq !== sessionOpSeqRef.current) {
             return
           }
 
@@ -350,7 +367,7 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
           cancelResumeScrollRef.current = scheduleResumeScrollToBottom(scrollRef)
         })
         .catch((e: Error) => {
-          if (seq !== activateSeqRef.current) {
+          if (seq !== sessionOpSeqRef.current) {
             return
           }
 
@@ -363,10 +380,15 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
   const resumeById = useCallback(
     (id: string) => {
+      const seq = ++sessionOpSeqRef.current
       patchOverlayState({ sessions: false })
       patchUiState({ status: 'resuming…' })
 
       rpc<SetupStatusResponse>('setup.status', {}).then(setup => {
+        if (seq !== sessionOpSeqRef.current) {
+          return
+        }
+
         if (setup?.provider_configured === false) {
           panel(SETUP_REQUIRED_TITLE, buildSetupRequiredSections())
           patchUiState({ status: 'setup required' })
@@ -378,12 +400,16 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
 
         gw.request<SessionResumeResponse>('session.resume', { cols: colsRef.current, session_id: id })
           .then(raw => {
+            if (seq !== sessionOpSeqRef.current) {
+              return
+            }
+
             const r = asRpcResult<SessionResumeResponse>(raw)
 
             if (!r) {
               sys('error: invalid response: session.resume')
 
-              return patchUiState({ status: 'ready' })
+              return patchUiState({ status: getUiState().busy ? 'running…' : 'ready' })
             }
 
             const info = r.info ?? null
@@ -412,8 +438,12 @@ export function useSessionLifecycle(opts: UseSessionLifecycleOptions) {
             }
           })
           .catch((e: Error) => {
+            if (seq !== sessionOpSeqRef.current) {
+              return
+            }
+
             sys(`error: ${e.message}`)
-            patchUiState({ status: 'ready' })
+            patchUiState({ status: getUiState().busy ? 'running…' : 'ready' })
           })
       })
     },

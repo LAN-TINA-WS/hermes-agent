@@ -254,8 +254,10 @@ class TestSpawnEnvIsolation:
         client = cas.CodexAppServerClient(codex_bin="codex")
         client._closed = True
 
+        from pathlib import Path
+
         cmd = captured["cmd"]
-        assert cmd[:2] == ["codex", "app-server"]
+        assert Path(cmd[0]).stem.lower() == "codex" and cmd[1] == "app-server"
         assert 'sandbox_mode="workspace-write"' in cmd
         assert (
             'sandbox_workspace_write.writable_roots=["/users/alice/.hermes/kanban/boards/smoke"]'

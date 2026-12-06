@@ -177,8 +177,10 @@ def cmd_fallback_add(args) -> None:
 
     try:
         select_provider_and_model(args=args)
-    except SystemExit:
-        # Some provider flows exit on auth failure — restore state and re-raise.
+    except BaseException:
+        # Provider flows may exit on auth failure (SystemExit), the user may
+        # cancel with Ctrl+C (KeyboardInterrupt), or an unexpected error may
+        # occur after mutating config["model"] — restore state and re-raise.
         _restore_model_cfg(model_before)
         _restore_auth_active_provider(active_provider_before)
         raise

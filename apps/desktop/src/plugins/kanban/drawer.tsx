@@ -295,8 +295,8 @@ function CommentComposer({
   pending,
   running
 }: {
-  onRequeue?: (body: string) => void
-  onSubmit: (body: string) => void
+  onRequeue?: (body: string, onSuccess: () => void) => void
+  onSubmit: (body: string, onSuccess: () => void) => void
   pending: boolean
   running?: boolean
 }) {
@@ -307,8 +307,7 @@ function CommentComposer({
     const trimmed = body.trim()
 
     if (trimmed && !pending) {
-      onSubmit(trimmed)
-      setBody('')
+      onSubmit(trimmed, () => setBody(''))
     }
   }
 
@@ -316,8 +315,7 @@ function CommentComposer({
     const trimmed = body.trim()
 
     if (trimmed && !pending && onRequeue) {
-      onRequeue(trimmed)
-      setBody('')
+      onRequeue(trimmed, () => setBody(''))
     }
   }
 
@@ -486,11 +484,23 @@ function AttachmentsSection({
 function EstimateSection({ id }: { id: string }) {
   const k = useKanban()
   const [result, setResult] = useState<null | TaskEstimate>(null)
+  const targetIdRef = useRef(id)
+  targetIdRef.current = id
 
   const est = useMutation({
-    mutationFn: () => estimateTask(id),
-    onError: err => host.notify({ kind: 'error', message: errText(err) }),
-    onSuccess: r => {
+    mutationFn: (targetId: string) => estimateTask(targetId),
+    onError: (err, targetId) => {
+      if (targetIdRef.current !== targetId) {
+        return
+      }
+
+      host.notify({ kind: 'error', message: errText(err) })
+    },
+    onSuccess: (r, targetId) => {
+      if (targetIdRef.current !== targetId) {
+        return
+      }
+
       if (r.ok) {
         setResult(r)
       } else {
@@ -520,7 +530,7 @@ function EstimateSection({ id }: { id: string }) {
                 aria-label={k.reEstimate}
                 className="ml-auto"
                 disabled={est.isPending}
-                onClick={() => est.mutate()}
+                onClick={() => est.mutate(id)}
                 size="icon-xs"
                 variant="ghost"
               >
@@ -534,9 +544,18 @@ function EstimateSection({ id }: { id: string }) {
         </div>
       ) : (
         <div className="flex items-center gap-2">
-          <Button disabled={est.isPending} onClick={() => est.mutate()} size="xs" variant="outline">
-            <Codicon name={est.isPending ? 'loading' : 'dashboard'} size="0.75rem" spinning={est.isPending} />
-            {est.isPending ? k.estimating : k.estimateEffort}
+          <Button
+            disabled={est.isPending && est.variables === id}
+            onClick={() => est.mutate(id)}
+            size="xs"
+            variant="outline"
+          >
+            <Codicon
+              name={est.isPending && est.variables === id ? 'loading' : 'dashboard'}
+              size="0.75rem"
+              spinning={est.isPending && est.variables === id}
+            />
+            {est.isPending && est.variables === id ? k.estimating : k.estimateEffort}
           </Button>
           <Tip label={k.estimateTipLong}>
             <span className="text-[0.625rem] text-(--ui-text-quaternary)">{k.makesModelCall}</span>
@@ -616,27 +635,40 @@ export function TaskDrawer({
   }
 
   // Optimistic status change against the task cache; rolls back + toasts on a
-  // rejected transition (the backend enforces the workflow).
+  // rejected transition (the backend enforces the workflow). Captures target
+  // `id` and `slug` in `onMutate` so late rollbacks never corrupt a different
+  // task/board after switching tasks mid-request.
   const moveMut = useMutation({
-    mutationFn: (status: string) => patchTask(id!, { status }),
-    onMutate: async status => {
-      await qc.cancelQueries({ queryKey: taskKey(slug, id!) })
-      const previous = qc.getQueryData<KanbanTaskDetail>(taskKey(slug, id!))
+    mutationFn: ({ status, taskId }: { status: string; taskId: string }) => patchTask(taskId, { status }),
+    onMutate: async ({ status, taskId }) => {
+      const targetSlug = slug
+      const key = taskKey(targetSlug, taskId)
+      await qc.cancelQueries({ queryKey: key })
+      const previous = qc.getQueryData<KanbanTaskDetail>(key)
 
       if (previous) {
-        qc.setQueryData(taskKey(slug, id!), { ...previous, task: { ...previous.task, status } })
+        qc.setQueryData(key, { ...previous, task: { ...previous.task, status } })
       }
 
-      return { previous }
+      return { archived: false, id: taskId, previous, slug: targetSlug }
     },
-    onError: (err, _status, context) => {
+    onError: (err, _vars, context) => {
       if (context?.previous) {
-        qc.setQueryData(taskKey(slug, id!), context.previous)
+        qc.setQueryData(taskKey(context.slug, context.id), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
     },
-    onSettled: invalidate
+    onSettled: (_data, _err, _vars, context) => {
+      const targetSlug = context?.slug ?? slug
+      const targetId = context?.id ?? id
+
+      if (targetId) {
+        void qc.invalidateQueries({ queryKey: taskKey(targetSlug, targetId) })
+      }
+
+      void qc.invalidateQueries({ queryKey: ['kanban', 'board', targetSlug] })
+    }
   })
 
   const mutate = (fn: () => Promise<unknown>, onDone?: () => void) => () =>
@@ -649,23 +681,27 @@ export function TaskDrawer({
     )
 
   const commentMut = useMutation({
-    mutationFn: (body: string) => addComment(id!, body),
+    mutationFn: ({ body, taskId }: { body: string; taskId: string }) => addComment(taskId, body),
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
-    onSuccess: invalidate
+    onSuccess: (_data, vars) => {
+      void qc.invalidateQueries({ queryKey: taskKey(slug, vars.taskId) })
+      void qc.invalidateQueries({ queryKey: ['kanban', 'board', slug] })
+    }
   })
 
   // "Note & requeue" for a running task: post the note, then reclaim so the
   // dispatcher re-runs it with the note in the worker's context — the one-click
   // replacement for the block → comment → unblock dance.
   const requeueMut = useMutation({
-    mutationFn: async (body: string) => {
-      await addComment(id!, body)
-      await reclaimTask(id!)
+    mutationFn: async ({ body, taskId }: { body: string; taskId: string }) => {
+      await addComment(taskId, body)
+      await reclaimTask(taskId)
     },
     onError: err => host.notify({ kind: 'error', message: errText(err) }),
-    onSuccess: () => {
+    onSuccess: (_data, vars) => {
       host.notify({ kind: 'info', message: k.notePosted })
-      invalidate()
+      void qc.invalidateQueries({ queryKey: taskKey(slug, vars.taskId) })
+      void qc.invalidateQueries({ queryKey: ['kanban', 'board', slug] })
     }
   })
 
@@ -697,7 +733,7 @@ export function TaskDrawer({
       return
     }
 
-    moveMut.mutate(status)
+    moveMut.mutate({ status, taskId: task.id })
   }
 
   return (
@@ -831,7 +867,11 @@ export function TaskDrawer({
               </Section>
             )}
 
-            <DescriptionSection body={task.body} onSave={body => void mutate(() => patchTask(task.id, { body }))()} />
+            <DescriptionSection
+              body={task.body}
+              key={task.id}
+              onSave={body => void mutate(() => patchTask(task.id, { body }))()}
+            />
 
             <EstimateSection id={task.id} />
 
@@ -895,8 +935,9 @@ export function TaskDrawer({
                 </ul>
               )}
               <CommentComposer
-                onRequeue={body => requeueMut.mutate(body)}
-                onSubmit={body => commentMut.mutate(body)}
+                key={task.id}
+                onRequeue={(body, onSuccess) => requeueMut.mutate({ body, taskId: task.id }, { onSuccess })}
+                onSubmit={(body, onSuccess) => commentMut.mutate({ body, taskId: task.id }, { onSuccess })}
                 pending={commentMut.isPending || requeueMut.isPending}
                 running={running}
               />

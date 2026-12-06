@@ -29,7 +29,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, urljoin, urlparse
 from urllib.request import url2pathname
 
 logger = logging.getLogger(__name__)
@@ -114,6 +114,10 @@ BACKOFF_DELAY_SECONDS = 30
 SESSION_EXPIRED_ERRCODE = -14
 RATE_LIMIT_ERRCODE = -2  # iLink frequency limit — backoff and retry
 MESSAGE_DEDUP_TTL_SECONDS = 300
+CONTENT_DEDUP_TTL_SECONDS = 3.0  # short echo-only window so distinct replies aren't dropped for 5 min
+MAX_REMOTE_MEDIA_BYTES = 25 * 1024 * 1024  # 25 MiB streaming cap for remote media downloads
+MAX_REMOTE_MEDIA_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
 
 
 def _is_stale_session_ret(
@@ -135,7 +139,7 @@ MEDIA_VOICE = 4
 _LIVE_ADAPTERS: Dict[str, Any] = {}
 
 
-def _make_ssl_connector() -> Optional["aiohttp.TCPConnector"]:
+def _make_ssl_connector(*, force_close: bool = False) -> Optional["aiohttp.TCPConnector"]:
     """Return a TCPConnector with a certifi CA bundle, or None if certifi is unavailable.
 
     Tencent's iLink server (``ilinkai.weixin.qq.com``) is not verifiable against
@@ -144,26 +148,36 @@ def _make_ssl_connector() -> Optional["aiohttp.TCPConnector"]:
     verification. Otherwise fall back to aiohttp's default (which honors
     ``SSL_CERT_FILE`` env var via ``trust_env=True``).
 
-    Uses a tight ``keepalive_timeout=2`` (default aiohttp: 30s) so idle
-    connections drain promptly behind proxies like Cloudflare Warp that
-    leave peer-initiated FIN in ``CLOSE_WAIT`` (same class as #18451).
-    ``enable_cleanup_closed=True`` helps the connector clean up sockets
-    that the remote side has already closed.
+    When ``force_close=True`` (used for the 35s long-poll session), each request
+    uses a fresh socket so idle keep-alive sockets closed by proxies/peers do not
+    trigger spurious ``ServerDisconnectedError`` retries. Otherwise uses a tight
+    ``keepalive_timeout=2`` (default aiohttp: 30s) so idle connections drain
+    promptly behind proxies like Cloudflare Warp that leave peer-initiated FIN
+    in ``CLOSE_WAIT`` (same class as #18451). ``enable_cleanup_closed=True``
+    helps the connector clean up sockets that the remote side has already closed.
     """
+    if not AIOHTTP_AVAILABLE:
+        return None
+    ssl_ctx = None
     try:
         import ssl
         import certifi
+        ssl_ctx = ssl.create_default_context(cafile=certifi.where())
     except ImportError:
-        return None
-    if not AIOHTTP_AVAILABLE:
-        return None
-    ssl_ctx = ssl.create_default_context(cafile=certifi.where())
-    return aiohttp.TCPConnector(
-        ssl=ssl_ctx,
+        if not force_close:
+            return None
+    connector_kwargs: Dict[str, Any] = {
+        "enable_cleanup_closed": True,
+    }
+    if ssl_ctx is not None:
+        connector_kwargs["ssl"] = ssl_ctx
+    if force_close:
+        # aiohttp forbids setting keepalive_timeout alongside force_close=True.
+        connector_kwargs["force_close"] = True
+    else:
         # Tighter keepalive so idle CLOSE_WAIT drains promptly (#18451, #69089).
-        keepalive_timeout=2,
-        enable_cleanup_closed=True,
-    )
+        connector_kwargs["keepalive_timeout"] = 2
+    return aiohttp.TCPConnector(**connector_kwargs)
 
 ITEM_TEXT = 1
 ITEM_IMAGE = 2
@@ -332,6 +346,14 @@ class ContextTokenStore:
     def set(self, account_id: str, user_id: str, token: str) -> None:
         self._cache[self._key(account_id, user_id)] = token
         self._persist(account_id)
+
+    def evict(self, account_id: str, user_id: str) -> bool:
+        """Evict a peer's cached context_token from memory and persist to disk."""
+        removed = self._cache.pop(self._key(account_id, user_id), None)
+        if removed is not None:
+            self._persist(account_id)
+            return True
+        return False
 
     def _persist(self, account_id: str) -> None:
         prefix = f"{account_id}:"
@@ -1011,7 +1033,7 @@ def _message_type_from_media(media_types: List[str], text: str) -> MessageType:
         return MessageType.VOICE
     if media_types:
         return MessageType.DOCUMENT
-    if text.startswith("/"):
+    if text.lstrip().startswith("/"):
         return MessageType.COMMAND
     return MessageType.TEXT
 
@@ -1195,6 +1217,7 @@ class WeixinAdapter(BasePlatformAdapter):
         self._bg_tasks: set[asyncio.Task] = set()
         self._session_expired_degraded: bool = False
         self._dedup = MessageDeduplicator(ttl_seconds=MESSAGE_DEDUP_TTL_SECONDS)
+        self._content_dedup = MessageDeduplicator(ttl_seconds=CONTENT_DEDUP_TTL_SECONDS)
 
         self._account_id = str(extra.get("account_id") or _wx_secret("WEIXIN_ACCOUNT_ID", "")).strip()
         self._token = str(config.token or extra.get("token") or _wx_secret("WEIXIN_TOKEN", "")).strip()
@@ -1339,7 +1362,10 @@ class WeixinAdapter(BasePlatformAdapter):
 
         self._running = False
         await self._close_sessions_and_poll_task()
-        self._poll_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector())
+        self._poll_session = aiohttp.ClientSession(
+            trust_env=True,
+            connector=_make_ssl_connector(force_close=True),
+        )
         # Disable aiohttp's built-in ClientTimeout (total=None) to prevent
         # "Timeout context manager should be used inside a task" errors when
         # send() is invoked via asyncio.run_coroutine_threadsafe() from cron.
@@ -1414,6 +1440,12 @@ class WeixinAdapter(BasePlatformAdapter):
         sync_buf = _load_sync_buf(self._hermes_home, self._account_id)
         timeout_ms = LONG_POLL_TIMEOUT_MS
         consecutive_failures = 0
+        server_disconnected_retried = False
+        _server_disconnected_exc = (
+            (aiohttp.ServerDisconnectedError,)
+            if AIOHTTP_AVAILABLE and aiohttp is not None and hasattr(aiohttp, "ServerDisconnectedError")
+            else ()
+        )
 
         while self._running:
             try:
@@ -1424,6 +1456,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     sync_buf=sync_buf,
                     timeout_ms=timeout_ms,
                 )
+                server_disconnected_retried = False
                 suggested_timeout = response.get("longpolling_timeout_ms")
                 if isinstance(suggested_timeout, int) and suggested_timeout > 0:
                     timeout_ms = suggested_timeout
@@ -1476,7 +1509,23 @@ class WeixinAdapter(BasePlatformAdapter):
                     self._spawn_bg_task(self._process_message_safe(message))
             except asyncio.CancelledError:
                 break
+            except _server_disconnected_exc as exc:
+                if not server_disconnected_retried:
+                    server_disconnected_retried = True
+                    logger.debug(
+                        "[%s] poll server disconnected (%s); retrying immediately on fresh connection",
+                        self.name,
+                        exc,
+                    )
+                    continue
+                server_disconnected_retried = False
+                consecutive_failures += 1
+                logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
+                await asyncio.sleep(BACKOFF_DELAY_SECONDS if consecutive_failures >= MAX_CONSECUTIVE_FAILURES else RETRY_DELAY_SECONDS)
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    consecutive_failures = 0
             except Exception as exc:
+                server_disconnected_retried = False
                 consecutive_failures += 1
                 logger.error("[%s] poll error (%d/%d): %s", self.name, consecutive_failures, MAX_CONSECUTIVE_FAILURES, exc)
                 await asyncio.sleep(BACKOFF_DELAY_SECONDS if consecutive_failures >= MAX_CONSECUTIVE_FAILURES else RETRY_DELAY_SECONDS)
@@ -1501,12 +1550,17 @@ class WeixinAdapter(BasePlatformAdapter):
         if message_id and self._dedup.is_duplicate(message_id):
             return
 
-        # Secondary content-fingerprint dedup for text messages
+        # Secondary content-fingerprint dedup for text messages.
+        # Uses a dedicated short echo-only TTL (CONTENT_DEDUP_TTL_SECONDS)
+        # instead of the 5-minute message_id cache so rapid upstream echoes
+        # (#16182) or missing-id retries are dropped without swallowing
+        # legitimate repeated replies ("1", "ok", "/status") seconds/minutes
+        # later. Distinct slash commands with a message_id bypass content dedup.
         item_list = message.get("item_list") or []
         text = _extract_text(item_list)
-        if text:
+        if text and not (message_id and text.lstrip().startswith("/")):
             content_key = f"content:{sender_id}:{hashlib.md5(text.encode()).hexdigest()}"
-            if self._dedup.is_duplicate(content_key):
+            if self._content_dedup.is_duplicate(content_key):
                 logger.debug("[%s] Content-dedup: skipping duplicate message from %s", self.name, sender_id)
                 return
 
@@ -1556,7 +1610,7 @@ class WeixinAdapter(BasePlatformAdapter):
             timestamp=datetime.now(),
         )
         logger.info("[%s] inbound from=%s type=%s media=%d", self.name, _safe_id(sender_id), source.chat_type, len(media_paths))
-        if event.message_type == MessageType.TEXT:
+        if event.message_type == MessageType.TEXT and not event.is_command():
             self._enqueue_text_event(event)
         else:
             await self.handle_message(event)
@@ -1625,6 +1679,9 @@ class WeixinAdapter(BasePlatformAdapter):
         concatenates them and waits for a short quiet period before
         dispatching the combined message.
         """
+        if event.is_command():
+            self._spawn_bg_task(self.handle_message(event))
+            return
         key = self._text_batch_key(event)
         existing = self._pending_text_batches.get(key)
         chunk_len = len(event.text or "")
@@ -1828,6 +1885,14 @@ class WeixinAdapter(BasePlatformAdapter):
         self._rate_limit_events.clear()
         self._rate_limit_circuit_until = 0.0
 
+    def _get_context_token(self, chat_id: str) -> Optional[str]:
+        """Read the latest cached ``context_token`` for *chat_id*."""
+        return self._token_store.get(self._account_id, chat_id)
+
+    def _evict_context_token(self, chat_id: str) -> bool:
+        """Evict a stale ``context_token`` for *chat_id* from memory and disk."""
+        return self._token_store.evict(self._account_id, chat_id)
+
     async def _send_text_chunk(
         self,
         *,
@@ -1885,13 +1950,12 @@ class WeixinAdapter(BasePlatformAdapter):
                             or errcode == SESSION_EXPIRED_ERRCODE
                             or _is_stale_session_ret(ret, errcode, resp.get("errmsg"))
                         )
-                        # Session expired — strip token and retry once within the same attempt
+                        # Session expired — persist eviction and retry once without token
+                        if is_session_expired:
+                            self._evict_context_token(chat_id)
                         if is_session_expired and not retried_without_token and context_token:
                             retried_without_token = True
                             context_token = None
-                            self._token_store._cache.pop(
-                                self._token_store._key(self._account_id, chat_id), None
-                            )
                             logger.warning(
                                 "[%s] session expired for %s; retrying without context_token",
                                 self.name, _safe_id(chat_id),
@@ -1944,9 +2008,15 @@ class WeixinAdapter(BasePlatformAdapter):
                                 await asyncio.sleep(wait)
                                 continue
                             errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
-                            raise RuntimeError(
+                            err = RuntimeError(
                                 f"iLink sendmessage error: ret={ret} errcode={errcode} errmsg={errmsg}"
                             )
+                            if is_session_expired:
+                                # Already evicted and retried tokenless (or had no token);
+                                # abort cleanly instead of retrying -14 across attempts.
+                                last_error = err
+                                break
+                            raise err
                 self._reset_rate_limit_circuit()
                 return
             except Exception as exc:
@@ -1978,13 +2048,12 @@ class WeixinAdapter(BasePlatformAdapter):
     ) -> SendResult:
         if not self._send_session or not self._token:
             return SendResult(success=False, error="Not connected")
-        context_token = self._token_store.get(self._account_id, chat_id)
         last_message_id: Optional[str] = None
 
-        # Extract MEDIA: tags and bare local file paths before text delivery.
+        # Extract MEDIA: tags, markdown/HTML images, and bare local file paths before text delivery.
         media_files, cleaned_content = self.extract_media(content)
         media_files = self.filter_media_delivery_paths(media_files)
-        _, image_cleaned = self.extract_images(cleaned_content)
+        images, image_cleaned = self.extract_images(cleaned_content)
         local_files, final_content = self.extract_local_files(image_cleaned)
         local_files = self.filter_local_delivery_paths(local_files)
 
@@ -2019,6 +2088,26 @@ class WeixinAdapter(BasePlatformAdapter):
                     logger.warning("[%s] media delivery failed for %s: %s", self.name, media_path, exc)
                     media_errors.append(str(exc))
 
+            # Deliver extracted markdown / HTML image URLs.
+            for image_url, alt_text in images:
+                try:
+                    res = await self.send_image(
+                        chat_id=chat_id,
+                        image_url=image_url,
+                        caption=alt_text or "",
+                        reply_to=reply_to,
+                        metadata=metadata,
+                    )
+                    if res is not None and not res.success:
+                        err = res.error or f"image delivery failed for {image_url}"
+                        logger.warning("[%s] image delivery failed for %s: %s", self.name, image_url, err)
+                        media_errors.append(err)
+                    elif res is not None and getattr(res, "message_id", None):
+                        last_message_id = res.message_id
+                except Exception as exc:
+                    logger.warning("[%s] image delivery failed for %s: %s", self.name, image_url, exc)
+                    media_errors.append(str(exc))
+
             # Deliver bare local file paths.
             for file_path in local_files:
                 try:
@@ -2033,14 +2122,16 @@ class WeixinAdapter(BasePlatformAdapter):
                     logger.warning("[%s] local file delivery failed for %s: %s", self.name, file_path, exc)
                     media_errors.append(str(exc))
 
-            # Deliver text content.
+            # Deliver text content. Re-read context_token before each chunk so
+            # a -14 eviction on chunk 1 does not replay the stale token on 2..N.
             chunks = [c for c in self._split_text(self.format_message(final_content)) if c and c.strip()]
             for idx, chunk in enumerate(chunks):
                 client_id = f"hermes-weixin-{uuid.uuid4().hex}"
+                chunk_context_token = self._get_context_token(chat_id)
                 await self._send_text_chunk(
                     chat_id=chat_id,
                     chunk=chunk,
-                    context_token=context_token,
+                    context_token=chunk_context_token,
                     client_id=client_id,
                 )
                 last_message_id = client_id
@@ -2153,7 +2244,7 @@ class WeixinAdapter(BasePlatformAdapter):
         self,
         chat_id: str,
         image_url: str,
-        caption: str,
+        caption: Optional[str] = "",
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
@@ -2258,7 +2349,13 @@ class WeixinAdapter(BasePlatformAdapter):
             logger.error("[%s] send_voice failed to=%s: %s", self.name, _safe_id(chat_id), exc)
             return SendResult(success=False, error=str(exc))
 
-    async def _download_remote_media(self, url: str) -> str:
+    async def _download_remote_media(
+        self,
+        url: str,
+        *,
+        max_bytes: int = MAX_REMOTE_MEDIA_BYTES,
+        max_redirects: int = MAX_REMOTE_MEDIA_REDIRECTS,
+    ) -> str:
         from tools.url_safety import is_safe_url
 
         if not is_safe_url(url):
@@ -2267,12 +2364,75 @@ class WeixinAdapter(BasePlatformAdapter):
         assert self._send_session is not None
         # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
         # "Timeout context manager should be used inside a task" errors.
-        async def _do_fetch():
-            async with self._send_session.get(url) as response:
-                response.raise_for_status()
-                return await response.read()
-        data = await asyncio.wait_for(_do_fetch(), timeout=30)
-        suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
+        # Disable automatic redirects so every redirect hop is re-validated
+        # with is_safe_url(), and stream the response body under a strict byte
+        # cap rather than calling unbounded response.read().
+        async def _do_fetch() -> Tuple[bytes, str, str]:
+            current_url = url
+            for hop in range(max_redirects + 1):
+                async with self._send_session.get(current_url, allow_redirects=False) as response:
+                    if response.status in _REDIRECT_STATUSES:
+                        headers = getattr(response, "headers", None) or {}
+                        location = headers.get("Location") or headers.get("location")
+                        if not location:
+                            raise RuntimeError(
+                                f"Redirect HTTP {response.status} missing Location header for {current_url}"
+                            )
+                        if hop >= max_redirects:
+                            raise ValueError(
+                                f"Too many redirects (>{max_redirects}) downloading remote media"
+                            )
+                        next_url = urljoin(current_url, str(location))
+                        if not is_safe_url(next_url):
+                            raise ValueError(
+                                f"Blocked unsafe redirect URL (SSRF protection): {next_url}"
+                            )
+                        current_url = next_url
+                        continue
+
+                    response.raise_for_status()
+
+                    headers = getattr(response, "headers", None) or {}
+                    content_length_hdr = headers.get("Content-Length") or headers.get("content-length")
+                    if content_length_hdr is not None:
+                        try:
+                            declared_len = int(content_length_hdr)
+                        except (TypeError, ValueError):
+                            declared_len = None
+                        if declared_len is not None and declared_len > max_bytes:
+                            raise ValueError(
+                                f"Remote media exceeds maximum allowed size ({max_bytes} bytes)"
+                            )
+
+                    buf = bytearray()
+                    content_stream = getattr(response, "content", None)
+                    if content_stream is not None and hasattr(content_stream, "iter_chunked"):
+                        async for chunk in content_stream.iter_chunked(65536):
+                            if not chunk:
+                                continue
+                            if len(buf) + len(chunk) > max_bytes:
+                                raise ValueError(
+                                    f"Remote media exceeds maximum allowed size ({max_bytes} bytes)"
+                                )
+                            buf.extend(chunk)
+                        body_bytes = bytes(buf)
+                    else:
+                        body_bytes = await response.read()
+                        if len(body_bytes) > max_bytes:
+                            raise ValueError(
+                                f"Remote media exceeds maximum allowed size ({max_bytes} bytes)"
+                            )
+
+                    content_type = str(headers.get("Content-Type") or headers.get("content-type") or "")
+                    return body_bytes, current_url, content_type
+            raise ValueError(f"Too many redirects (>{max_redirects}) downloading remote media")
+
+        data, final_url, content_type = await asyncio.wait_for(_do_fetch(), timeout=30)
+        suffix = Path(urlparse(final_url).path).suffix or Path(urlparse(url).path).suffix
+        if not suffix and content_type:
+            mime_only = content_type.split(";", 1)[0].strip().lower()
+            suffix = mimetypes.guess_extension(mime_only) or ""
+        suffix = suffix or ".bin"
         with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as handle:
             handle.write(data)
             return handle.name
@@ -2366,9 +2526,7 @@ class WeixinAdapter(BasePlatformAdapter):
                         or cap_errcode == SESSION_EXPIRED_ERRCODE
                         or _is_stale_session_ret(cap_ret, cap_errcode, cap_errmsg)
                     ):
-                        self._token_store._cache.pop(
-                            self._token_store._key(self._account_id, chat_id), None
-                        )
+                        self._evict_context_token(chat_id)
                     raise RuntimeError(
                         f"iLink caption send error: ret={cap_ret} errcode={cap_errcode} errmsg={cap_errmsg}"
                     )
@@ -2406,9 +2564,7 @@ class WeixinAdapter(BasePlatformAdapter):
                     or errcode == SESSION_EXPIRED_ERRCODE
                     or _is_stale_session_ret(ret, errcode, errmsg)
                 ):
-                    self._token_store._cache.pop(
-                        self._token_store._key(self._account_id, chat_id), None
-                    )
+                    self._evict_context_token(chat_id)
                 raise RuntimeError(
                     f"iLink media send error: ret={ret} errcode={errcode} errmsg={errmsg}"
                 )

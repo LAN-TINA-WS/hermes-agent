@@ -5230,11 +5230,46 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 except (FileNotFoundError, subprocess.TimeoutExpired, ImportError):
                     pass
 
+            windows_restarted_pids: set[int] = set()
+            # --- Windows Scheduled Task / Startup-folder gateway service ---
+            if _m()._is_windows() and not (
+                _windows_gateway_resume
+                and _windows_gateway_resume.get("resume_needed")
+            ):
+                try:
+                    from hermes_cli import gateway_windows
+
+                    if gateway_windows.is_installed():
+                        try:
+                            gateway_windows._write_task_script()
+                        except Exception:
+                            pass
+                        gateway_windows.restart()
+                        restarted_services.append(gateway_windows.get_task_name())
+                        try:
+                            windows_restarted_pids.update(
+                                int(p) for p in gateway_windows._gateway_pids() if p
+                            )
+                        except Exception:
+                            pass
+                        try:
+                            from gateway.status import get_running_pid as _get_gw_pid
+
+                            _new_pid = _get_gw_pid()
+                            if _new_pid:
+                                windows_restarted_pids.add(int(_new_pid))
+                        except Exception:
+                            pass
+                except Exception as e:
+                    failed_or_stale_units.append("Hermes_Gateway")
+                    print(f"  ⚠ Windows gateway restart failed: {e}")
+
             # --- Manual (non-service) gateways ---
             # Kill any remaining gateway processes not managed by a service.
             # Exclude PIDs that belong to just-restarted services so we don't
-            # immediately kill the process that systemd/launchd just spawned.
-            service_pids = _get_service_pids()
+            # immediately kill the process that systemd/launchd/Windows just spawned.
+            service_pids = set(_get_service_pids()) | windows_restarted_pids
+            from gateway.status import terminate_pid as _terminate_pid
             manual_pids = find_gateway_pids(
                 exclude_pids=service_pids, all_profiles=True
             )
@@ -5268,8 +5303,8 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 )
                 if not drained:
                     try:
-                        os.kill(pid, _signal.SIGTERM)
-                    except (ProcessLookupError, PermissionError):
+                        _terminate_pid(pid)
+                    except (ProcessLookupError, PermissionError, OSError):
                         pass
                 # Wait for the old process to fully exit before the watcher
                 # spawns the new gateway.  Telegram holds the previous
@@ -5296,9 +5331,9 @@ def _cmd_update_impl(args, gateway_mode: bool):
                 if pid in profile_processes:
                     continue
                 try:
-                    os.kill(pid, _signal.SIGTERM)
+                    _terminate_pid(pid)
                     killed_pids.add(pid)
-                except (ProcessLookupError, PermissionError):
+                except (ProcessLookupError, PermissionError, OSError):
                     pass
 
             if restarted_services or killed_pids:
@@ -5352,7 +5387,7 @@ def _cmd_update_impl(args, gateway_mode: bool):
             # manager can relaunch with fresh code.
             try:
                 _time.sleep(3.0)
-                _service_pids_after = _get_service_pids()
+                _service_pids_after = set(_get_service_pids()) | windows_restarted_pids
                 _surviving = find_gateway_pids(
                     exclude_pids=_service_pids_after,
                     all_profiles=True,

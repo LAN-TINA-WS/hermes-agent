@@ -183,6 +183,9 @@ export interface Translations {
       openaiRejectedApiKey: string
       openaiRejectedApiKeyWithStatus: (status: string) => string
       openaiTtsNeedsKey: string
+      rewindCompactedOrArchived: string
+      rewindEmptyTranscriptRefused: string
+      rewindTargetMissing: string
     }
     voice: {
       configureSpeechToText: string

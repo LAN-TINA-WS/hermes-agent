@@ -8,7 +8,10 @@ import {
   appendReasoningPart,
   chatMessageText,
   collectUnspokenTurnSpeech,
+  isStandaloneSystemMarker,
+  isSyntheticNonCountableUserText,
   mergeFinalAssistantText,
+  parseSystemModelSwitch,
   preserveLocalAssistantErrors,
   reasoningPart,
   renderMediaTags,
@@ -1174,7 +1177,12 @@ describe('persisted turn_error / turn_interrupted & identical multi-turn error p
         timestamp: 101
       },
       { id: 3, role: 'tool', tool_call_id: 'tc-1', content: 'ok', timestamp: 102 },
-      { id: 4, role: 'user', content: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]', timestamp: 103 },
+      {
+        id: 4,
+        role: 'user',
+        content: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]',
+        timestamp: 103
+      },
       {
         id: 5,
         role: 'assistant',
@@ -1206,7 +1214,12 @@ describe('persisted turn_error / turn_interrupted & identical multi-turn error p
     expect(messages.map(m => ({ id: m.id, role: m.role, error: m.error, text: chatMessageText(m) }))).toEqual([
       { id: 'row-1-user', role: 'user', error: undefined, text: 'run tool' },
       { id: 'row-2-assistant', role: 'assistant', error: undefined, text: 'step 1' },
-      { id: 'row-4-user', role: 'user', error: undefined, text: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]' },
+      {
+        id: 'row-4-user',
+        role: 'user',
+        error: undefined,
+        text: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]'
+      },
       { id: 'row-5-assistant', role: 'assistant', error: 'HTTP 429: rate limit exceeded', text: '' },
       { id: 'row-6-user', role: 'user', error: undefined, text: '继续' },
       { id: 'row-7-assistant', role: 'assistant', error: 'HTTP 429: rate limit exceeded', text: '' },
@@ -1228,7 +1241,12 @@ describe('persisted turn_error / turn_interrupted & identical multi-turn error p
 
     // Scenario A: none persisted yet, except latest projected onto u-2
     const nextWithLatestProjected: ChatMessage[] = [
-      { id: 'row-10-user', rowId: 10, role: 'user', parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }] },
+      {
+        id: 'row-10-user',
+        rowId: 10,
+        role: 'user',
+        parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }]
+      },
       { id: 'row-11-user', rowId: 11, role: 'user', parts: [{ type: 'text', text: '继续' }] },
       { id: 'row-12-system', rowId: 12, role: 'system', parts: [{ type: 'text', text: 'model changed' }] },
       { id: 'row-13-user', rowId: 13, role: 'user', parts: [{ type: 'text', text: '继续' }] },
@@ -1249,7 +1267,12 @@ describe('persisted turn_error / turn_interrupted & identical multi-turn error p
 
     // Scenario B: u-1's error persisted as turn_error, u-2's error is local-only -> err-1 must NOT steal u-2
     const nextWithFirstPersisted: ChatMessage[] = [
-      { id: 'row-10-user', rowId: 10, role: 'user', parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }] },
+      {
+        id: 'row-10-user',
+        rowId: 10,
+        role: 'user',
+        parts: [{ type: 'text', text: '[IMPORTANT: Background process p1]' }]
+      },
       { id: 'row-11-user', rowId: 11, role: 'user', parts: [{ type: 'text', text: '继续' }] },
       { id: 'row-12-system', rowId: 12, role: 'system', parts: [{ type: 'text', text: 'model changed' }] },
       { id: 'row-12b-assistant', rowId: 120, role: 'assistant', parts: [], error: 'HTTP 429: rate limit exceeded' },
@@ -1267,5 +1290,145 @@ describe('persisted turn_error / turn_interrupted & identical multi-turn error p
       { id: 'row-13-user', error: undefined },
       { id: 'err-2', error: 'HTTP 429: rate limit exceeded' }
     ])
+  })
+})
+
+describe('toChatMessages lineage, synthetic user filtering, and attached-context expected text', () => {
+  it('marks ancestor-session, compacted, and server rewindable=false rows as rewindable: false', () => {
+    const messages = toChatMessages(
+      [
+        { id: 1, role: 'user', session_id: 'parent-session', content: 'old question', timestamp: 1 },
+        { id: 2, role: 'assistant', session_id: 'parent-session', content: 'old answer', timestamp: 2 },
+        { id: 3, role: 'user', session_id: 'tip-session', compacted: 1, content: 'compacted turn', timestamp: 3 },
+        { id: 4, role: 'user', session_id: 'tip-session', rewindable: false, content: 'server locked', timestamp: 4 },
+        { id: 5, role: 'user', session_id: 'tip-session', content: 'active question', timestamp: 5 },
+        { id: 6, role: 'assistant', session_id: 'tip-session', content: 'active answer', timestamp: 6 }
+      ],
+      'tip-session'
+    )
+
+    expect(
+      messages.map(m => ({ id: m.id, rewindable: m.rewindable, compacted: m.compacted, sessionId: m.sessionId }))
+    ).toEqual([
+      { id: 'row-1-user', rewindable: false, compacted: undefined, sessionId: 'parent-session' },
+      { id: 'row-2-assistant', rewindable: false, compacted: undefined, sessionId: 'parent-session' },
+      { id: 'row-3-user', rewindable: false, compacted: true, sessionId: 'tip-session' },
+      { id: 'row-4-user', rewindable: false, compacted: undefined, sessionId: 'tip-session' },
+      { id: 'row-5-user', rewindable: undefined, compacted: undefined, sessionId: 'tip-session' },
+      { id: 'row-6-assistant', rewindable: undefined, compacted: undefined, sessionId: 'tip-session' }
+    ])
+  })
+
+  it('filters synthetic REST user scaffolding while promoting merged model-switch+user rows (incl. trailing brackets) and keeping process notifications', () => {
+    expect(
+      parseSystemModelSwitch('[System: The active model for this chat has changed to gpt-5.]\n\nFix this [bug]')
+    ).toBeNull()
+    expect(isStandaloneSystemMarker('[System: A]\n\n[System: B]')).toBe(true)
+    expect(
+      isSyntheticNonCountableUserText('[IMPORTANT: Background process proc_1 completed normally (exit code 0)]')
+    ).toBe(true)
+
+    const messages = toChatMessages([
+      { id: 10, role: 'user', content: '[System: Active personality changed to concise.]', timestamp: 1 },
+      { id: 101, role: 'user', content: '[System: A]\n\n[System: B]', timestamp: 1 },
+      {
+        id: 11,
+        role: 'user',
+        content: '[CONTEXT COMPACTION — REFERENCE ONLY]\nSummary of prior turns',
+        timestamp: 2
+      },
+      {
+        id: 110,
+        role: 'user',
+        content: '[CONTEXT SUMMARY]: Summary from older compressor',
+        timestamp: 2
+      },
+      {
+        id: 111,
+        role: 'user',
+        content: '[PRIOR CONTEXT — for reference only; not a new message]\nContext details',
+        timestamp: 2
+      },
+      {
+        id: 112,
+        role: 'user',
+        content: 'Prior text\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\nSummary',
+        timestamp: 2
+      },
+      {
+        id: 12,
+        role: 'user',
+        content:
+          'Continue from the compressed conversation context above. This marker exists because no human user turn was available.',
+        timestamp: 3
+      },
+      {
+        id: 13,
+        role: 'user',
+        content: '[System note: Your previous turn was interrupted mid-run. Continue where you left off.]',
+        timestamp: 4
+      },
+      {
+        id: 14,
+        role: 'user',
+        display_kind: 'custom_synthetic_event',
+        content: 'synthetic notice',
+        timestamp: 5
+      },
+      {
+        id: 15,
+        role: 'user',
+        display_kind: 'model_switch',
+        content: '[System: The active model for this chat has changed to step-5.]\n\nreal merged question',
+        timestamp: 6
+      },
+      {
+        id: 151,
+        role: 'user',
+        content: '[System: The active model for this chat has changed to gpt-5.]\n\nFix this [bug]',
+        timestamp: 6
+      },
+      {
+        id: 16,
+        role: 'user',
+        display_kind: 'skill_invocation',
+        content: '/work fix it',
+        timestamp: 7
+      },
+      {
+        id: 17,
+        role: 'user',
+        content: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]',
+        timestamp: 8
+      }
+    ])
+
+    expect(messages.map(m => ({ id: m.id, role: m.role, text: chatMessageText(m) }))).toEqual([
+      { id: 'row-13-system', role: 'system', text: 'resumed interrupted turn' },
+      { id: 'row-14-system', role: 'system', text: 'synthetic notice' },
+      { id: 'row-15-user', role: 'user', text: 'real merged question' },
+      { id: 'row-151-user', role: 'user', text: 'Fix this [bug]' },
+      { id: 'row-16-user', role: 'user', text: '/work fix it' },
+      {
+        id: 'row-17-user',
+        role: 'user',
+        text: '[IMPORTANT: Background process proc_1 completed normally (exit code 0)]'
+      }
+    ])
+  })
+
+  it('records un-hoisted rewindExpectedText when attached-context display hoists missing @file refs', () => {
+    const [message] = toChatMessages([
+      {
+        id: 20,
+        role: 'user',
+        content:
+          'what is this file\n\n--- Attached Context ---\n\n📄 @file:tsconfig.tsbuildinfo (981 tokens)\n```json\n{}\n```',
+        timestamp: 1
+      }
+    ])
+
+    expect(chatMessageText(message)).toBe('@file:tsconfig.tsbuildinfo\n\nwhat is this file')
+    expect(message.rewindExpectedText).toBe('what is this file')
   })
 })

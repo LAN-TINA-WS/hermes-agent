@@ -11,7 +11,9 @@ import {
   isGitCheckoutAsync,
   isGitCheckoutSync,
   parseCommitCount,
+  parseDesktopUpdateBranch,
   pickGitUpdateRoot,
+  preflightStateDbAsync,
   resolveBehindCount,
   resolveUpdateTargetRef,
   type RunGitFn,
@@ -393,5 +395,69 @@ test('H-09: stale origin/<branch> yields to fresher FETCH_HEAD after scoped fetc
     assert.equal(result.targetSha, freshSha)
     assert.equal(result.commits?.length, 1)
     assert.equal(result.commits?.[0]?.summary, 'fresh hermesv20 commit')
+  })
+})
+
+test('evaluateGitUpdateCheck rejects flag-injecting branches and inserts -- before origin and branch', async () => {
+  const seenCalls: string[][] = []
+  const fakeRunGit: RunGitFn = async args => {
+    seenCalls.push(args)
+
+    return { code: 1, stdout: '', stderr: 'offline' }
+  }
+
+  await assert.rejects(
+    evaluateGitUpdateCheck({
+      updateRoot: '/fake',
+      branch: '--upload-pack=calc.exe',
+      runGitFn: fakeRunGit
+    }),
+    /must not start with "-"/i
+  )
+  assert.equal(seenCalls.length, 0)
+
+  await evaluateGitUpdateCheck({
+    updateRoot: '/fake',
+    branch: 'hermesv20',
+    runGitFn: fakeRunGit
+  })
+  assert.deepEqual(seenCalls[0], ['fetch', '--quiet', '--', 'origin', 'hermesv20'])
+
+  assert.equal(parseDesktopUpdateBranch('--upload-pack=calc.exe', 'hermesv20'), 'hermesv20')
+  assert.equal(parseDesktopUpdateBranch('release/v20', 'hermesv20'), 'release/v20')
+  assert.equal(parseDesktopUpdateBranch('   ', 'hermesv20'), 'hermesv20')
+})
+
+test('preflightStateDbAsync copies state.db with -wal/-shm companions and prunes old backups + companions', async () => {
+  await withTempDir(async tmp => {
+    const dbPath = path.join(tmp, 'state.db')
+    const header = Buffer.concat([Buffer.from('SQLite format 3\0'), Buffer.alloc(128, 0x41)])
+    fs.writeFileSync(dbPath, header)
+    fs.writeFileSync(`${dbPath}-wal`, Buffer.from('wal-payload'))
+    fs.writeFileSync(`${dbPath}-shm`, Buffer.from('shm-payload'))
+
+    // Seed 3 older emergency backups + companions to verify pruning keeps only 2 old + 1 new.
+    for (const stamp of ['2025-01-01T00-00-00-000Z', '2025-01-02T00-00-00-000Z', '2025-01-03T00-00-00-000Z']) {
+      const oldBak = path.join(tmp, `state.db.pre-update-emergency-${stamp}.bak`)
+      fs.writeFileSync(oldBak, header)
+      fs.writeFileSync(`${oldBak}-wal`, 'old-wal')
+      fs.writeFileSync(`${oldBak}-shm`, 'old-shm')
+    }
+
+    const logs: string[] = []
+    const res = await preflightStateDbAsync(tmp, msg => logs.push(msg))
+
+    assert.ok(res.backupPath)
+    assert.equal(res.walCopied, true)
+    assert.equal(res.shmCopied, true)
+    assert.equal(fs.existsSync(res.backupPath), true)
+    assert.equal(fs.readFileSync(`${res.backupPath}-wal`, 'utf8'), 'wal-payload')
+    assert.equal(fs.readFileSync(`${res.backupPath}-shm`, 'utf8'), 'shm-payload')
+
+    // Oldest backup (2025-01-01) and its -wal/-shm companions must be pruned.
+    const oldest = path.join(tmp, 'state.db.pre-update-emergency-2025-01-01T00-00-00-000Z.bak')
+    assert.equal(fs.existsSync(oldest), false)
+    assert.equal(fs.existsSync(`${oldest}-wal`), false)
+    assert.equal(fs.existsSync(`${oldest}-shm`), false)
   })
 })

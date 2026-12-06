@@ -1,8 +1,9 @@
-import { defineConfig } from 'vite'
-import react from '@vitejs/plugin-react'
-import tailwindcss from '@tailwindcss/vite'
-import path from 'path'
 import fs from 'fs'
+import path from 'path'
+
+import tailwindcss from '@tailwindcss/vite'
+import react from '@vitejs/plugin-react'
+import { defineConfig } from 'vite'
 
 // `hgui` symlinks a worktree's node_modules to the main checkout. Vite realpaths
 // those before enforcing server.fs.allow, so codicon/font assets resolve outside
@@ -46,6 +47,203 @@ const emojibaseDir =
 
 const EMOJIBASE_PATH = /^[a-z-]+\/(data|messages|shortcodes\/emojibase)\.json$/
 
+// `@tabler/icons-react@3.44.0` declares `"module": "./dist/esm/tabler-icons-react.mjs"`,
+// which does not exist in the published package, forcing bundlers onto the
+// un-tree-shakeable 3.5 MB CJS bundle (all 6,146 icons). Rewrite named imports
+// from `@tabler/icons-react` to per-icon ESM modules — loading the published
+// per-icon `.mjs` when present and falling back to extracting the single icon
+// definition from the CJS bundle otherwise.
+const tablerDir =
+  real(path.resolve(__dirname, 'node_modules/@tabler/icons-react')) ??
+  real(path.resolve(__dirname, '../../node_modules/@tabler/icons-react'))
+
+const TABLER_VIRTUAL_PREFIX = '\0hermes-tabler-icon:'
+const TABLER_IMPORT_RE = /import\s*\{([^}]+)\}\s*from\s*['"]@tabler\/icons-react['"]\s*;?/g
+
+const tablerIconsEsm = () => {
+  let cjsRaw: string | null | undefined
+  const cjsIconCache = new Map<string, { args: string; node: string } | null>()
+
+  const lookupCjsIcon = (iconName: string): { args: string; node: string } | null => {
+    if (cjsIconCache.has(iconName)) {
+      return cjsIconCache.get(iconName) ?? null
+    }
+
+    if (cjsRaw === undefined) {
+      const cjsPath = tablerDir ? path.join(tablerDir, 'dist', 'cjs', 'tabler-icons-react.cjs') : null
+      cjsRaw = cjsPath && fs.existsSync(cjsPath) ? fs.readFileSync(cjsPath, 'utf8') : null
+    }
+
+    if (!cjsRaw) {
+      cjsIconCache.set(iconName, null)
+
+      return null
+    }
+
+    const marker = `const ${iconName} = createReactComponent(`
+    const declPos = cjsRaw.indexOf(marker)
+
+    if (declPos === -1) {
+      cjsIconCache.set(iconName, null)
+
+      return null
+    }
+
+    const declEnd = cjsRaw.indexOf(');', declPos + marker.length)
+
+    if (declEnd === -1) {
+      cjsIconCache.set(iconName, null)
+
+      return null
+    }
+
+    const rawArgs = cjsRaw.slice(declPos + marker.length, declEnd)
+    const nodePos = cjsRaw.lastIndexOf('const __iconNode', declPos)
+
+    if (nodePos === -1) {
+      cjsIconCache.set(iconName, null)
+
+      return null
+    }
+
+    const eqPos = cjsRaw.indexOf(' = ', nodePos)
+    const nodeEnd = cjsRaw.indexOf(';', eqPos)
+
+    if (eqPos === -1 || nodeEnd === -1 || nodeEnd > declPos) {
+      cjsIconCache.set(iconName, null)
+
+      return null
+    }
+
+    const nodeVar = cjsRaw.slice(nodePos + 'const '.length, eqPos).trim()
+    const node = cjsRaw.slice(eqPos + 3, nodeEnd).trim()
+    const entry = { args: rawArgs.replace(nodeVar, '__iconNode'), node }
+    cjsIconCache.set(iconName, entry)
+
+    return entry
+  }
+
+  return {
+    name: 'hermes:tabler-icons-esm',
+    enforce: 'pre' as const,
+    resolveId(source: string) {
+      if (source.startsWith(TABLER_VIRTUAL_PREFIX)) {
+        return source
+      }
+
+      return null
+    },
+    load(id: string) {
+      if (!id.startsWith(TABLER_VIRTUAL_PREFIX) || !tablerDir) {
+        return null
+      }
+
+      const iconName = id.slice(TABLER_VIRTUAL_PREFIX.length)
+      const createComponentPath = path.join(tablerDir, 'dist', 'esm', 'createReactComponent.mjs').replace(/\\/g, '/')
+      const esmIconPath = path.join(tablerDir, 'dist', 'esm', 'icons', `${iconName}.mjs`)
+
+      if (fs.existsSync(esmIconPath)) {
+        const esmSource = fs.readFileSync(esmIconPath, 'utf8')
+
+        return esmSource.replace(
+          /from\s+['"]\.\.\/createReactComponent\.mjs['"]/,
+          `from ${JSON.stringify(createComponentPath)}`
+        )
+      }
+
+      const entry = lookupCjsIcon(iconName)
+
+      if (!entry) {
+        return null
+      }
+
+      return [
+        `import createReactComponent from ${JSON.stringify(createComponentPath)};`,
+        `const __iconNode = ${entry.node};`,
+        `export default /*#__PURE__*/ createReactComponent(${entry.args});`
+      ].join('\n')
+    },
+    transform: {
+      filter: {
+        code: '@tabler/icons-react',
+        id: /\.[cm]?[jt]sx?$/
+      },
+      handler(code: string, id: string) {
+        if (!tablerDir || id.includes('node_modules')) {
+          return null
+        }
+
+        let changed = false
+
+        const rewritten = code.replace(TABLER_IMPORT_RE, (full, body: string) => {
+          const specs = body
+            .split(',')
+            .map(part => part.trim())
+            .filter(Boolean)
+
+          const lines: string[] = []
+          const keptTypes: string[] = []
+
+          for (const spec of specs) {
+            if (spec.startsWith('type ')) {
+              keptTypes.push(spec)
+
+              continue
+            }
+
+            const match = /^([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?$/.exec(spec)
+
+            if (!match) {
+              return full
+            }
+
+            const [, imported, local = imported] = match
+
+            if (!imported.startsWith('Icon')) {
+              return full
+            }
+
+            lines.push(`import ${local} from ${JSON.stringify(TABLER_VIRTUAL_PREFIX + imported)};`)
+          }
+
+          if (lines.length === 0) {
+            return full
+          }
+
+          changed = true
+
+          if (keptTypes.length > 0) {
+            lines.unshift(`import { ${keptTypes.join(', ')} } from '@tabler/icons-react';`)
+          }
+
+          return lines.join('\n')
+        })
+
+        return changed ? { code: rewritten, map: null } : null
+      }
+    }
+  }
+}
+
+const assertBootPreloads = () => ({
+  name: 'hermes:assert-boot-preloads',
+  generateBundle(_options: unknown, bundle: Record<string, { type: string; source?: string | Uint8Array }>) {
+    const htmlAsset = bundle['index.html']
+
+    if (!htmlAsset || htmlAsset.type !== 'asset' || typeof htmlAsset.source !== 'string') {
+      return
+    }
+
+    const forbidden = [...htmlAsset.source.matchAll(/(?:href|src)="\.\/assets\/([^"]+)"/g)]
+      .map(match => match[1])
+      .filter(name => /^(mermaid|shiki|katex)-.+\.js$/i.test(name))
+
+    if (forbidden.length > 0) {
+      throw new Error(`Boot bundle regression: dist/index.html eagerly references lazy chunks: ${forbidden.join(', ')}`)
+    }
+  }
+})
+
 const emojibaseAssets = () => ({
   name: 'hermes:emojibase-assets',
   configureServer(server: {
@@ -53,9 +251,14 @@ const emojibaseAssets = () => ({
   }) {
     server.middlewares.use('/emojibase', (req, res, next) => {
       const rel = (req.url ?? '').split('?')[0].replace(/^\/+/, '')
-      if (!emojibaseDir || !EMOJIBASE_PATH.test(rel)) return next()
+
+      if (!emojibaseDir || !EMOJIBASE_PATH.test(rel)) {
+        return next()
+      }
       fs.readFile(path.join(emojibaseDir, rel), (err: unknown, buf: Buffer) => {
-        if (err) return next()
+        if (err) {
+          return next()
+        }
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
         res.end(buf)
@@ -63,7 +266,10 @@ const emojibaseAssets = () => ({
     })
   },
   generateBundle(this: { emitFile: (asset: { type: 'asset'; fileName: string; source: Uint8Array }) => void }) {
-    if (!emojibaseDir) return
+    if (!emojibaseDir) {
+      return
+    }
+
     for (const rel of ['en/data.json', 'en/messages.json', 'en/shortcodes/emojibase.json']) {
       this.emitFile({
         type: 'asset',
@@ -76,7 +282,7 @@ const emojibaseAssets = () => ({
 
 export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [react(), tailwindcss(), emojibaseAssets()],
+  plugins: [tablerIconsEsm(), react(), tailwindcss(), emojibaseAssets(), assertBootPreloads()],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by
     // `@tailwindcss/vite`, so the renderer needs no PostCSS plugins — and
@@ -110,8 +316,9 @@ export default defineConfig(({ command }) => ({
             // Shared foundations FIRST (first match wins): an unmatched
             // module shared by the entry and a heavy chunk gets merged INTO
             // the heavy chunk, and the entry then statically imports 19 MB of
-            // shiki just to reach react/hast utils — putting the heavy chunk
-            // right back on the boot path.
+            // shiki or 3 MB of mermaid just to reach react/preload-helper/hast
+            // utils — putting the heavy chunk right back on the boot path.
+            { name: 'vendor-preload', test: /vite[\\/]preload-helper|preload-helper/ },
             { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
             {
               name: 'vendor-md',
@@ -124,15 +331,16 @@ export default defineConfig(({ command }) => ({
               test: /node_modules[\\/](lodash-es|es-toolkit|uuid|dayjs|d3-array|d3-color|d3-force|d3-interpolate|d3-time[^\\/]*|dompurify|stylis)[\\/]/
             },
             // One chunk per heavyweight, lazy-only library family.
-            // @streamdown/code lives WITH shiki because it statically imports
-            // the full shiki bundle.
             {
               name: 'mermaid',
               test: /node_modules[\\/](mermaid|cytoscape|dagre|khroma|elkjs|d3|d3-[^\\/]+|@mermaid-js)[\\/]/
             },
+            // Keep `@shikijs/langs/*` out of the core shiki chunk so grammars
+            // stay individually lazy-loaded on first use instead of inflating
+            // the core chunk.
             {
               name: 'shiki',
-              test: /node_modules[\\/](shiki|@shikijs|react-shiki|@streamdown[\\/]code|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
+              test: /node_modules[\\/](shiki|@shikijs[\\/](?:core|engine-javascript|primitive|vscode-textmate|themes|types)|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
             },
             { name: 'katex', test: /node_modules[\\/]katex[\\/]/ }
           ]
@@ -143,6 +351,9 @@ export default defineConfig(({ command }) => ({
   resolve: {
     alias: {
       '@/debug/dev-only': debugEntry(command, process.env as Record<string, string>),
+      ...(process.env.VITEST
+        ? { '@/i18n/test-locales': path.resolve(__dirname, './src/i18n/test-locales.vitest.ts') }
+        : {}),
       '@': path.resolve(__dirname, './src'),
       '@hermes/plugin-sdk': path.resolve(__dirname, './src/sdk/index.ts'),
       '@hermes/shared/billing': path.resolve(__dirname, '../shared/src/billing-types.ts'),

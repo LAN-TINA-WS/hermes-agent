@@ -7,6 +7,7 @@ Add, remove, or reorder entries here — both `hermes setup` and
 
 from __future__ import annotations
 
+import contextvars
 import copy
 import json
 import logging
@@ -368,6 +369,8 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
         "kimi-k2-0905-preview",
     ],
     "stepfun": [
+        "step-5",
+        "step-3.7-flash",
         "step-3.5-flash",
         "step-3.5-flash-2603",
     ],
@@ -830,39 +833,91 @@ def union_with_portal_paid_recommendations(
 
 # ---------------------------------------------------------------------------
 # TTL cache for free-tier detection — avoids repeated API calls within a
-# session while still picking up upgrades quickly.
+# session while still picking up upgrades quickly. Keyed by
+# (resolved auth.json path, mtime_ns) so profiles never leak tier state.
 # ---------------------------------------------------------------------------
 _FREE_TIER_CACHE_TTL: int = 180  # seconds (3 minutes)
-_free_tier_cache: tuple[bool, float] | None = None  # (result, timestamp)
+_free_tier_cache_lock = threading.Lock()
+_free_tier_cache: tuple[bool, float] | None = None  # (result, timestamp) for active key
+_free_tier_cache_key: tuple[str, Optional[int], Optional[int]] | None = None
+_free_tier_cache_entries: dict[tuple[str, Optional[int], Optional[int]], tuple[bool, float]] = {}
+
+
+def _free_tier_auth_cache_key() -> tuple[str, Optional[int], Optional[int]]:
+    try:
+        from hermes_cli.auth import _auth_file_cache_key_ns
+        return _auth_file_cache_key_ns()
+    except Exception:
+        pass
+    try:
+        from hermes_constants import get_hermes_home
+        auth_file = get_hermes_home() / "auth.json"
+        try:
+            key = str(auth_file.resolve(strict=False))
+        except Exception:
+            key = str(auth_file)
+        try:
+            mtime_ns: Optional[int] = auth_file.stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        return (key, mtime_ns, None)
+    except Exception:
+        return ("", None, None)
+
+
+def invalidate_nous_free_tier_cache() -> None:
+    """Clear the process-level check_nous_free_tier() cache across all profiles."""
+    global _free_tier_cache, _free_tier_cache_key
+    with _free_tier_cache_lock:
+        _free_tier_cache = None
+        _free_tier_cache_key = None
+        _free_tier_cache_entries.clear()
 
 
 def check_nous_free_tier(*, force_fresh: bool = False) -> bool:
     """Check if the current Nous Portal user is on a free (unpaid) tier.
 
-    Results are cached for ``_FREE_TIER_CACHE_TTL`` seconds to avoid
-    hitting the Portal API on every call.  The cache is short-lived so
-    that an account upgrade is reflected within a few minutes.
+    Results are cached for ``_FREE_TIER_CACHE_TTL`` seconds per profile
+    ``(resolved_auth_path, mtime_ns)`` to avoid hitting the Portal API on
+    every call while isolating multi-profile backends and invalidating on
+    auth.json changes.
 
     Returns True only when entitlement is known to be free.  Unknown/error
     states return False so this compatibility wrapper does not block users.
     """
-    global _free_tier_cache
+    global _free_tier_cache, _free_tier_cache_key
     now = time.monotonic()
-    if not force_fresh and _free_tier_cache is not None:
-        cached_result, cached_at = _free_tier_cache
-        if now - cached_at < _FREE_TIER_CACHE_TTL:
-            return cached_result
+    cache_key = _free_tier_auth_cache_key()
+    if not force_fresh:
+        with _free_tier_cache_lock:
+            if _free_tier_cache is None:
+                _free_tier_cache_key = None
+                _free_tier_cache_entries.clear()
+                cached_entry = None
+            elif cache_key == _free_tier_cache_key:
+                cached_entry = _free_tier_cache
+            else:
+                cached_entry = _free_tier_cache_entries.get(cache_key)
+            if cached_entry is not None:
+                cached_result, cached_at = cached_entry
+                if now - cached_at < _FREE_TIER_CACHE_TTL:
+                    return cached_result
 
     try:
         from hermes_cli.nous_account import get_nous_portal_account_info
 
         account_info = get_nous_portal_account_info(force_fresh=force_fresh)
         result = account_info.is_free_tier
-        _free_tier_cache = (result, now)
-        return result
     except Exception:
-        _free_tier_cache = (False, now)
-        return False  # default to paid on error — don't block users
+        result = False  # default to paid on error — don't block users
+
+    post_key = _free_tier_auth_cache_key()
+    with _free_tier_cache_lock:
+        entry = (result, now)
+        _free_tier_cache = entry
+        _free_tier_cache_key = post_key
+        _free_tier_cache_entries[post_key] = entry
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -918,6 +973,9 @@ def _read_nous_recommended_disk(base: str) -> dict[str, Any] | None:
     return data if isinstance(data, dict) and data else None
 
 
+_nous_recommended_disk_lock = threading.Lock()
+
+
 def _write_nous_recommended_disk(base: str, data: dict[str, Any]) -> None:
     """Persist ``data`` as the last-known-good payload for ``base``.
 
@@ -928,20 +986,18 @@ def _write_nous_recommended_disk(base: str, data: dict[str, Any]) -> None:
         return
     path = _nous_recommended_disk_path()
     try:
-        try:
-            with open(path, encoding="utf-8") as fh:
-                blob = json.load(fh)
-            if not isinstance(blob, dict):
+        from utils import atomic_json_write
+        with _nous_recommended_disk_lock:
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    blob = json.load(fh)
+                if not isinstance(blob, dict):
+                    blob = {}
+            except (OSError, json.JSONDecodeError):
                 blob = {}
-        except (OSError, json.JSONDecodeError):
-            blob = {}
-        blob[base] = {"data": data, "ts": time.time()}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(blob, fh, indent=2)
-            fh.write("\n")
-        os.replace(tmp, path)
+            blob[base] = {"data": data, "ts": time.time()}
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_json_write(path, blob, indent=2)
     except OSError as exc:
         import logging
         logging.getLogger(__name__).debug(
@@ -2929,7 +2985,14 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
             if api_key and base_url:
                 live = fetch_api_models(api_key, base_url)
                 if live:
-                    return live
+                    chat_only = [
+                        m for m in live
+                        if not re.search(
+                            r"(^stepaudio-|^step-(?:tts|asr)-|-(?:tts|asr|realtime)$)",
+                            str(m).strip().lower(),
+                        )
+                    ]
+                    return chat_only or live
         except Exception:
             pass
     if normalized == "anthropic":
@@ -3166,42 +3229,59 @@ _PROVIDER_MODELS_STALE_SERVE_MAX = 7 * 24 * 3600  # 7d
 
 # Providers with a background SWR refresh currently in flight — dedupes
 # concurrent refreshes so repeated picker opens during one refresh don't
-# stack threads or duplicate network calls.
-_swr_refresh_inflight: set = set()
+# stack threads or duplicate network calls. Keyed by (cache_path, provider)
+# so profiles don't suppress each other's refreshes.
+_swr_refresh_inflight: set[tuple[str, str]] = set()
 _swr_refresh_lock = threading.Lock()
+_provider_models_cache_lock = threading.Lock()
+_empty_provider_models_lock = threading.Lock()
+
+
+def _update_provider_models_cache_entries(updates: dict[str, dict[str, Any]]) -> None:
+    """Atomically merge one or more provider entries into provider_models_cache.json."""
+    if not updates:
+        return
+    with _provider_models_cache_lock:
+        cache = _load_provider_models_cache()
+        cache.update(updates)
+        _save_provider_models_cache(cache)
 
 
 def _spawn_swr_refresh(provider: str) -> None:
     """Kick a background refresh of *provider*'s model-id cache entry.
 
-    Fire-and-forget daemon thread; at most one in flight per provider.
-    Failures are swallowed — the stale entry stays served until a later
-    refresh succeeds (same degradation the blocking path already had).
+    Fire-and-forget daemon thread; at most one in flight per (profile, provider).
+    Captures the caller's ``contextvars`` context so profile ``HERMES_HOME`` and
+    ``secret_scope`` propagate into the background thread instead of writing
+    into the default home.
     """
+    inflight_key = (str(_provider_models_cache_path()), provider)
     with _swr_refresh_lock:
-        if provider in _swr_refresh_inflight:
+        if inflight_key in _swr_refresh_inflight:
             return
-        _swr_refresh_inflight.add(provider)
+        _swr_refresh_inflight.add(inflight_key)
+
+    ctx = contextvars.copy_context()
 
     def _refresh() -> None:
         try:
             live = provider_model_ids(provider, force_refresh=True)
             if live:
-                cache = _load_provider_models_cache()
-                cache[provider] = {
-                    "fp": _credential_fingerprint(provider),
-                    "at": time.time(),
-                    "models": list(live),
-                }
-                _save_provider_models_cache(cache)
+                _update_provider_models_cache_entries({
+                    provider: {
+                        "fp": _credential_fingerprint(provider),
+                        "at": time.time(),
+                        "models": list(live),
+                    }
+                })
         except Exception:
             logger.debug("SWR refresh failed for %s", provider, exc_info=True)
         finally:
             with _swr_refresh_lock:
-                _swr_refresh_inflight.discard(provider)
+                _swr_refresh_inflight.discard(inflight_key)
 
     threading.Thread(
-        target=_refresh, daemon=True, name=f"model-cache-swr-{provider}"
+        target=ctx.run, args=(_refresh,), daemon=True, name=f"model-cache-swr-{provider}"
     ).start()
 
 
@@ -3210,7 +3290,55 @@ def _provider_models_cache_path() -> Path:
     return get_hermes_home() / "provider_models_cache.json"
 
 
-def _credential_fingerprint(provider: str) -> str:
+def _collect_shared_credential_mtimes() -> list[str]:
+    """Collect the shared auth/credential file mtime tokens once per batch pass."""
+    import os as _os
+
+    mtime_parts: list[str] = []
+    try:
+        from hermes_constants import get_hermes_home
+        for rel in ("auth.json", "credentials.json"):
+            p = get_hermes_home() / rel
+            try:
+                mtime_parts.append(f"{rel}@{p.stat().st_mtime_ns}")
+            except FileNotFoundError:
+                mtime_parts.append(f"{rel}@missing")
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+    for path in (
+        _os.path.expanduser("~/.codex/auth.json"),
+        _os.path.expanduser("~/.claude/.credentials.json"),
+        _os.path.expanduser("~/.config/github-copilot/hosts.json"),
+        _os.path.expanduser("~/.minimax/credentials.json"),
+    ):
+        try:
+            mt = _os.stat(path).st_mtime_ns
+            mtime_parts.append(f"{path}@{mt}")
+        except FileNotFoundError:
+            mtime_parts.append(f"{path}@missing")
+        except Exception:
+            pass
+    return mtime_parts
+
+
+def _fingerprint_env_value(name: str) -> str:
+    """Read an env var for cache fingerprinting preferring .env and secret_scope."""
+    try:
+        from hermes_cli.config import get_env_value_prefer_dotenv
+    except Exception:
+        return os.environ.get(name, "")
+    val = get_env_value_prefer_dotenv(name)
+    return str(val) if val is not None else ""
+
+
+def _credential_fingerprint(
+    provider: str,
+    *,
+    _shared_mtimes: Optional[list[str]] = None,
+) -> str:
     """Return a short hash representing the credentials that
     ``provider_model_ids(provider)`` would see right now.
 
@@ -3224,20 +3352,19 @@ def _credential_fingerprint(provider: str) -> str:
     after re-auth bust the cache.
     """
     import hashlib
-    import os as _os
 
     parts: list[str] = []
 
-    # Env vars from PROVIDER_REGISTRY for this slug
+    # Env vars from PROVIDER_REGISTRY for this slug (preferring .env + secret_scope)
     try:
         from hermes_cli.auth import PROVIDER_REGISTRY
         pcfg = PROVIDER_REGISTRY.get(provider)
         if pcfg is not None:
             for ev in getattr(pcfg, "api_key_env_vars", ()) or ():
-                parts.append(f"{ev}={_os.environ.get(ev, '')}")
+                parts.append(f"{ev}={_fingerprint_env_value(ev)}")
             bev = getattr(pcfg, "base_url_env_var", "") or ""
             if bev:
-                parts.append(f"{bev}={_os.environ.get(bev, '')}")
+                parts.append(f"{bev}={_fingerprint_env_value(bev)}")
     except Exception:
         pass
 
@@ -3253,33 +3380,7 @@ def _credential_fingerprint(provider: str) -> str:
             pass
 
     # OAuth / external-file mtimes that change on re-auth
-    try:
-        from hermes_constants import get_hermes_home
-        for rel in ("auth.json", "credentials.json"):
-            p = get_hermes_home() / rel
-            try:
-                parts.append(f"{rel}@{p.stat().st_mtime_ns}")
-            except FileNotFoundError:
-                parts.append(f"{rel}@missing")
-            except Exception:
-                pass
-    except Exception:
-        pass
-
-    # External well-known credential file locations
-    for path in (
-        _os.path.expanduser("~/.codex/auth.json"),
-        _os.path.expanduser("~/.claude/.credentials.json"),
-        _os.path.expanduser("~/.config/github-copilot/hosts.json"),
-        _os.path.expanduser("~/.minimax/credentials.json"),
-    ):
-        try:
-            mt = _os.stat(path).st_mtime_ns
-            parts.append(f"{path}@{mt}")
-        except FileNotFoundError:
-            parts.append(f"{path}@missing")
-        except Exception:
-            pass
+    parts.extend(_shared_mtimes if _shared_mtimes is not None else _collect_shared_credential_mtimes())
 
     blob = "|".join(parts).encode("utf-8", errors="replace")
     # blake2b for cache-key fingerprinting only — not for credential storage.
@@ -3316,7 +3417,7 @@ def _save_provider_models_cache(data: dict) -> None:
         pass
 
 
-_EMPTY_PROVIDER_MODELS_COOLDOWN: dict[tuple[str, str], float] = {}
+_EMPTY_PROVIDER_MODELS_COOLDOWN: dict[tuple[str, str, str], float] = {}
 _EMPTY_PROVIDER_MODELS_TTL = 120.0
 
 
@@ -3325,6 +3426,8 @@ def cached_provider_model_ids(
     *,
     force_refresh: bool = False,
     ttl_seconds: int = _PROVIDER_MODELS_CACHE_TTL,
+    _preloaded_cache: Optional[dict] = None,
+    _shared_mtimes: Optional[list[str]] = None,
 ) -> list[str]:
     """Disk-cached wrapper around :func:`provider_model_ids`.
 
@@ -3335,8 +3438,8 @@ def cached_provider_model_ids(
     if not normalized:
         return []
 
-    cache = _load_provider_models_cache()
-    fp = _credential_fingerprint(normalized)
+    cache = _preloaded_cache if _preloaded_cache is not None else _load_provider_models_cache()
+    fp = _credential_fingerprint(normalized, _shared_mtimes=_shared_mtimes)
     entry = cache.get(normalized)
     now = time.time()
 
@@ -3359,25 +3462,29 @@ def cached_provider_model_ids(
 
     # Short in-memory cooldown when a provider's live fetch recently failed or
     # returned empty (prevents hammering unreachable/401 endpoints on every open).
-    cooldown_key = (normalized, fp)
+    cooldown_key = (str(_provider_models_cache_path()), normalized, fp)
     if not force_refresh:
-        last_empty = _EMPTY_PROVIDER_MODELS_COOLDOWN.get(cooldown_key)
+        with _empty_provider_models_lock:
+            last_empty = _EMPTY_PROVIDER_MODELS_COOLDOWN.get(cooldown_key)
         if last_empty is not None and (now - last_empty) < _EMPTY_PROVIDER_MODELS_TTL:
             return []
 
     # Cache miss / stale / forced refresh — call the live path.
     live = provider_model_ids(normalized, force_refresh=force_refresh)
     if live:
-        _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(cooldown_key, None)
-        cache[normalized] = {
-            "fp": fp,
-            "at": now,
-            "models": list(live),
-        }
-        _save_provider_models_cache(cache)
+        with _empty_provider_models_lock:
+            _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(cooldown_key, None)
+        _update_provider_models_cache_entries({
+            normalized: {
+                "fp": fp,
+                "at": now,
+                "models": list(live),
+            }
+        })
         return list(live)
 
-    _EMPTY_PROVIDER_MODELS_COOLDOWN[cooldown_key] = now
+    with _empty_provider_models_lock:
+        _EMPTY_PROVIDER_MODELS_COOLDOWN[cooldown_key] = now
 
     # Live fetch returned nothing. If we have a stale entry with the
     # SAME fingerprint, prefer it over an empty result — stale data
@@ -3392,6 +3499,137 @@ def cached_provider_model_ids(
     return list(live or [])
 
 
+def prefetch_provider_model_ids(
+    providers: list[str],
+    *,
+    force_refresh: bool = False,
+    ttl_seconds: int = _PROVIDER_MODELS_CACHE_TTL,
+) -> dict[str, list[str]]:
+    """Resolve model catalogs for *providers* with one cache load and parallel cold fetches.
+
+    Loads ``provider_models_cache.json`` and stats shared credential files once
+    for the entire pass, serves fresh/SWR entries immediately, and executes all
+    cold/expired live fetches concurrently (with ``contextvars.copy_context()``
+    so profile ``HERMES_HOME`` and ``secret_scope`` propagate), merging all
+    updated entries back to disk in a single locked write.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    if not providers:
+        return {}
+
+    cache = _load_provider_models_cache()
+    shared_mtimes = _collect_shared_credential_mtimes()
+    cache_path_key = str(_provider_models_cache_path())
+    now = time.time()
+
+    results: dict[str, list[str]] = {}
+    # Deduplicate by normalized provider while mapping back to original keys.
+    norm_to_originals: dict[str, list[str]] = {}
+    cold_targets: list[tuple[str, str, Optional[dict]]] = []
+
+    for raw_provider in providers:
+        normalized = normalize_provider(raw_provider) or (raw_provider or "")
+        if not normalized:
+            results[raw_provider] = []
+            continue
+        if normalized in norm_to_originals:
+            norm_to_originals[normalized].append(raw_provider)
+            continue
+        norm_to_originals[normalized] = [raw_provider]
+
+        fp = _credential_fingerprint(normalized, _shared_mtimes=shared_mtimes)
+        entry = cache.get(normalized)
+
+        if (
+            not force_refresh
+            and isinstance(entry, dict)
+            and entry.get("fp") == fp
+            and isinstance(entry.get("models"), list)
+            and entry["models"]
+        ):
+            age = now - float(entry.get("at", 0))
+            if age < ttl_seconds:
+                results[normalized] = list(entry["models"])
+                continue
+            if age < _PROVIDER_MODELS_STALE_SERVE_MAX:
+                _spawn_swr_refresh(normalized)
+                results[normalized] = list(entry["models"])
+                continue
+
+        cooldown_key = (cache_path_key, normalized, fp)
+        if not force_refresh:
+            with _empty_provider_models_lock:
+                last_empty = _EMPTY_PROVIDER_MODELS_COOLDOWN.get(cooldown_key)
+            if last_empty is not None and (now - last_empty) < _EMPTY_PROVIDER_MODELS_TTL:
+                results[normalized] = []
+                continue
+
+        cold_targets.append((normalized, fp, entry if isinstance(entry, dict) else None))
+
+    if cold_targets:
+        updates: dict[str, dict[str, Any]] = {}
+
+        def _fetch_one(norm_slug: str) -> list[str]:
+            try:
+                return provider_model_ids(norm_slug, force_refresh=force_refresh) or []
+            except Exception:
+                logger.debug("Parallel provider_model_ids failed for %s", norm_slug, exc_info=True)
+                return []
+
+        if len(cold_targets) == 1:
+            norm_slug, fp, entry = cold_targets[0]
+            fetched_map = {norm_slug: _fetch_one(norm_slug)}
+        else:
+            fetched_map = {}
+            max_workers = min(8, len(cold_targets))
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                futures = {
+                    pool.submit(contextvars.copy_context().run, _fetch_one, norm_slug): norm_slug
+                    for norm_slug, _fp, _entry in cold_targets
+                }
+                for fut, norm_slug in futures.items():
+                    try:
+                        fetched_map[norm_slug] = fut.result()
+                    except Exception:
+                        fetched_map[norm_slug] = []
+
+        for norm_slug, fp, entry in cold_targets:
+            live = fetched_map.get(norm_slug) or []
+            cooldown_key = (cache_path_key, norm_slug, fp)
+            if live:
+                with _empty_provider_models_lock:
+                    _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(cooldown_key, None)
+                updates[norm_slug] = {
+                    "fp": fp,
+                    "at": now,
+                    "models": list(live),
+                }
+                results[norm_slug] = list(live)
+            else:
+                with _empty_provider_models_lock:
+                    _EMPTY_PROVIDER_MODELS_COOLDOWN[cooldown_key] = now
+                if (
+                    isinstance(entry, dict)
+                    and entry.get("fp") == fp
+                    and isinstance(entry.get("models"), list)
+                    and entry["models"]
+                ):
+                    results[norm_slug] = list(entry["models"])
+                else:
+                    results[norm_slug] = []
+
+        if updates:
+            _update_provider_models_cache_entries(updates)
+
+    out: dict[str, list[str]] = {}
+    for norm_slug, orig_list in norm_to_originals.items():
+        ids = results.get(norm_slug, [])
+        for orig in orig_list:
+            out[orig] = list(ids)
+    return out
+
+
 def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     """Drop a single provider's cache entry, or wipe the whole cache.
 
@@ -3400,19 +3638,27 @@ def clear_provider_models_cache(provider: Optional[str] = None) -> None:
     ``hermes model --refresh``.
     """
     try:
+        path = _provider_models_cache_path()
+        cache_path_key = str(path)
         if provider is None:
-            _EMPTY_PROVIDER_MODELS_COOLDOWN.clear()
-            path = _provider_models_cache_path()
-            if path.exists():
-                path.unlink()
+            with _empty_provider_models_lock:
+                _EMPTY_PROVIDER_MODELS_COOLDOWN.clear()
+            with _provider_models_cache_lock:
+                if path.exists():
+                    path.unlink()
             return
         normalized = normalize_provider(provider) or provider or ""
-        for key in [k for k in _EMPTY_PROVIDER_MODELS_COOLDOWN if k[0] == normalized]:
-            _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(key, None)
-        cache = _load_provider_models_cache()
-        if normalized in cache:
-            del cache[normalized]
-            _save_provider_models_cache(cache)
+        with _empty_provider_models_lock:
+            for key in [
+                k for k in _EMPTY_PROVIDER_MODELS_COOLDOWN
+                if k[0] == cache_path_key and k[1] == normalized
+            ]:
+                _EMPTY_PROVIDER_MODELS_COOLDOWN.pop(key, None)
+        with _provider_models_cache_lock:
+            cache = _load_provider_models_cache()
+            if normalized in cache:
+                del cache[normalized]
+                _save_provider_models_cache(cache)
     except Exception:
         pass
 
@@ -4816,9 +5062,9 @@ def fetch_ollama_cloud_models(
 
     # 2. Live API probe
     if not api_key:
-        api_key = os.getenv("OLLAMA_API_KEY", "")
+        api_key = _fingerprint_env_value("OLLAMA_API_KEY")
     if not base_url:
-        base_url = os.getenv("OLLAMA_BASE_URL", "") or "https://ollama.com/v1"
+        base_url = _fingerprint_env_value("OLLAMA_BASE_URL") or "https://ollama.com/v1"
 
     live_models: list[str] = []
     if api_key:

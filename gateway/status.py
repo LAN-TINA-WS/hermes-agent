@@ -16,6 +16,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import shlex
 import signal
 import subprocess
@@ -494,6 +495,166 @@ def _profile_name_for_home(profile_home: Path) -> Optional[str]:
     return None
 
 
+def _strip_outer_quotes(token: str) -> str:
+    """Strip one pair of matching surrounding single/double quotes from a token."""
+    cleaned = token.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ("'", '"'):
+        return cleaned[1:-1]
+    return cleaned
+
+
+def _normalize_profile_home_path(value: str) -> str:
+    """Normalize a HERMES_HOME path string for exact cross-platform comparison."""
+    cleaned = _strip_outer_quotes(value).replace("\\", "/")
+    if not cleaned:
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm == ".":
+        return ""
+    return norm.lower()
+
+
+def _tokenize_command_line(command: str) -> list[str]:
+    """Tokenize a command line quote-aware with ``shlex.split(..., posix=False)``.
+
+    Falls back to whitespace splitting on unbalanced quotes (which can appear in
+    environment dumps such as ``ps -A eww``). Re-stitches ``KEY="... ..."``
+    tokens split by ``posix=False`` when a matching closing quote follows so
+    Windows paths containing spaces remain intact.
+    """
+    if not command:
+        return []
+    try:
+        raw_tokens = shlex.split(command, posix=False)
+    except ValueError:
+        raw_tokens = command.split()
+
+    stitched: list[str] = []
+    i = 0
+    n = len(raw_tokens)
+    while i < n:
+        tok = raw_tokens[i]
+        eq_idx = tok.find("=")
+        if (
+            eq_idx > 0
+            and tok[0] not in ("'", '"')
+            and eq_idx + 1 < len(tok)
+            and tok[eq_idx + 1] in ("'", '"')
+        ):
+            quote = tok[eq_idx + 1]
+            if len(tok) == eq_idx + 2 or not tok.endswith(quote):
+                end = i + 1
+                while end < n and not raw_tokens[end].endswith(quote):
+                    end += 1
+                if end < n:
+                    stitched.append(" ".join(raw_tokens[i : end + 1]))
+                    i = end + 1
+                    continue
+        stitched.append(tok)
+        i += 1
+    return stitched
+
+
+def _parse_command_line_profile_selectors(command: str) -> tuple[list[str], list[str]]:
+    """Extract exact ``--profile``/``-p`` values and ``HERMES_HOME=`` paths.
+
+    Handles ``--profile X``, ``-p X``, ``--profile=X``, ``-p=X`` (exact flag
+    casing so Python's ``-P`` is never misread as ``-p``) and case-insensitive
+    ``HERMES_HOME=<path>`` assignments.
+    """
+    tokens = _tokenize_command_line(command)
+    profile_names: list[str] = []
+    hermes_homes: list[str] = []
+
+    i = 0
+    n = len(tokens)
+    while i < n:
+        tok = _strip_outer_quotes(tokens[i])
+        if tok in ("--profile", "-p"):
+            if i + 1 < n:
+                val = _strip_outer_quotes(tokens[i + 1]).strip().lower()
+                if val:
+                    profile_names.append(val)
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if tok.startswith("--profile="):
+            val = _strip_outer_quotes(tok[len("--profile="):]).strip().lower()
+            if val:
+                profile_names.append(val)
+            i += 1
+            continue
+
+        if tok.startswith("-p="):
+            val = _strip_outer_quotes(tok[len("-p="):]).strip().lower()
+            if val:
+                profile_names.append(val)
+            i += 1
+            continue
+
+        if tok.lower().startswith("hermes_home="):
+            val = _normalize_profile_home_path(tok[len("hermes_home="):])
+            if val:
+                hermes_homes.append(val)
+            i += 1
+            continue
+
+        i += 1
+
+    return profile_names, hermes_homes
+
+
+def _expected_profile_homes(profile_home: Path | str) -> set[str]:
+    """Return normalized spellings (raw and resolved) for ``profile_home``."""
+    homes: set[str] = set()
+    raw = _normalize_profile_home_path(str(profile_home))
+    if raw:
+        homes.add(raw)
+    try:
+        resolved = _normalize_profile_home_path(
+            str(Path(profile_home).expanduser().resolve(strict=False))
+        )
+        if resolved:
+            homes.add(resolved)
+    except Exception:
+        pass
+    return homes
+
+
+def _command_line_matches_profile(
+    command: str,
+    profile_name: Optional[str],
+    profile_home: Path | str,
+) -> bool:
+    """Return True when ``command`` belongs to ``(profile_name, profile_home)``.
+
+    Uses exact tokenized matching rather than bare substring checks so prefix
+    collisions (e.g. ``work`` vs ``work2``) cannot cross-match and ``--profile=X``
+    / ``-p=X`` forms are recognized consistently for both named and default
+    profiles.
+    """
+    explicit_profiles, explicit_homes = _parse_command_line_profile_selectors(command)
+    expected_homes = _expected_profile_homes(profile_home)
+
+    if profile_name and profile_name.lower() != "default":
+        target = profile_name.lower()
+        if explicit_profiles:
+            return explicit_profiles[0] == target
+        return any(home in expected_homes for home in explicit_homes)
+
+    # Default/root profile: accept bare commands (or explicit ``--profile default``)
+    # unless the command advertises another profile or a non-matching explicit
+    # HERMES_HOME=. HERMES_HOME is usually passed via the environment (not visible
+    # on the command line), so its mere absence is not disqualifying.
+    if any(p != "default" for p in explicit_profiles):
+        return False
+    if explicit_homes and not any(home in expected_homes for home in explicit_homes):
+        return False
+    return True
+
+
 def _command_line_belongs_to_profile(command: str, profile_home: Path) -> bool:
     """Return True when a gateway command line belongs to ``profile_home``.
 
@@ -507,31 +668,11 @@ def _command_line_belongs_to_profile(command: str, profile_home: Path) -> bool:
     explicit ``HERMES_HOME=<path>``) on its argv; the default/root gateway runs
     bare with no profile flag.
     """
-    # Normalize separators before the substring match: on Windows,
-    # str(Path) renders backslashes while a HERMES_HOME= value on the argv
-    # may carry forward slashes (Git Bash, JSON configs) — and vice versa.
-    command_lc = command.lower().replace("\\", "/")
-    profile_name = _profile_name_for_home(profile_home)
-    home_lc = str(profile_home).lower().replace("\\", "/")
-
-    if profile_name is not None and profile_name != "default":
-        profile_lc = profile_name.lower()
-        return (
-            f"--profile {profile_lc}" in command_lc
-            or f"-p {profile_lc}" in command_lc
-            or f"hermes_home={home_lc}" in command_lc
-        )
-
-    # Default/root profile: the gateway runs with no profile flag. Accept unless
-    # the command advertises *some other* profile (an explicit -p/--profile) or
-    # a non-matching explicit HERMES_HOME= on the argv. HERMES_HOME is usually
-    # passed via the environment (not visible on the command line), so its mere
-    # absence is not disqualifying — only a conflicting explicit value is.
-    if "--profile " in command_lc or " -p " in command_lc:
-        return False
-    if "hermes_home=" in command_lc and f"hermes_home={home_lc}" not in command_lc:
-        return False
-    return True
+    return _command_line_matches_profile(
+        command,
+        _profile_name_for_home(profile_home),
+        profile_home,
+    )
 
 
 def _record_matches_live_gateway_pid(

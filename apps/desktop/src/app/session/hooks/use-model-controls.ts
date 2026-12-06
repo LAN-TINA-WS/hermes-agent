@@ -179,10 +179,26 @@ export function useModelControls({ queryClient, requestGateway }: ModelControlsO
       const prevSource = getCurrentModelSource()
       const liveGatewayProfile = $activeGatewayProfile.get()
 
+      const prevRuntimeState = liveSessionId ? $sessionStates.get()[liveSessionId] : undefined
+      const prevRuntimeModel = prevRuntimeState?.model ?? prevModel
+      const prevRuntimeProvider = prevRuntimeState?.provider ?? prevProvider
+
       if (touchesPrimary) {
         setCurrentModel(selection.model)
         setCurrentProvider(selection.provider)
         markComposerSelectionManual()
+
+        // Also patch the active primary runtime's cached state so the next
+        // 33ms streaming flush (`syncRuntimeMetadataToView`) does not snap
+        // `$currentModel` / `$currentProvider` back to the pre-switch values
+        // while a mid-turn `deferred` switch is queued on the gateway.
+        if (liveSessionId) {
+          sessionTileDelegate()?.updateSession(liveSessionId, state => ({
+            ...state,
+            model: selection.model,
+            provider: selection.provider
+          }))
+        }
       } else if (liveSessionId) {
         // Optimistic tile paint — session.info will confirm; rollback on error.
         sessionTileDelegate()?.updateSession(liveSessionId, state => ({
@@ -237,6 +253,14 @@ export function useModelControls({ queryClient, requestGateway }: ModelControlsO
           setCurrentModel(prevModel)
           setCurrentProvider(prevProvider)
           setCurrentModelSource(prevSource)
+
+          if (liveSessionId) {
+            sessionTileDelegate()?.updateSession(liveSessionId, state => ({
+              ...state,
+              model: prevRuntimeModel,
+              provider: prevRuntimeProvider
+            }))
+          }
         } else if (liveSessionId) {
           sessionTileDelegate()?.updateSession(liveSessionId, state => ({
             ...state,

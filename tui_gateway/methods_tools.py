@@ -706,37 +706,59 @@ def _(rid, params: dict) -> dict:
             return _err(
                 rid, 4009, "session busy — /interrupt the current turn before /retry"
             )
-        history = session.get("history", [])
-        if not history:
-            return _err(rid, 4018, "no previous user message to retry")
-        # Walk backwards to the last *real* user turn. Timeline bookkeeping
-        # rows (display_kind set) are durable role=user but no client counts
-        # them as user turns — same predicate as CLI resume/count and the
-        # prompt.submit ordinal fix. Without this, /retry re-sends opaque
-        # markers (model_switch / async_delegation_complete / auto_continue)
-        # and truncates only the marker instead of the failed exchange.
-        last_user_idx = None
-        for i in range(len(history) - 1, -1, -1):
-            msg = history[i]
-            if msg.get("role") == "user" and not msg.get("display_kind"):
-                last_user_idx = i
-                break
-        if last_user_idx is None:
-            return _err(rid, 4018, "no previous user message to retry")
-        content = history[last_user_idx].get("content", "")
-        if isinstance(content, list):
-            content = " ".join(
-                p.get("text", "")
-                for p in content
-                if isinstance(p, dict) and p.get("type") == "text"
-            )
-        if not content:
-            return _err(rid, 4018, "last user message is empty")
-        # Truncate history: remove everything from the last user message onward
-        # (mirrors CLI retry_last() which strips the failed exchange)
         with session["history_lock"]:
-            session["history"] = history[:last_user_idx]
+            history = session.get("history", [])
+            if not history:
+                return _err(rid, 4018, "no previous user message to retry")
+            # Walk backwards to the last *real* user turn using the canonical
+            # predicate so skill invocations and merged model_switch+user turns
+            # are matched while compaction summaries and synthetic markers are
+            # skipped.
+            last_user_idx = None
+            for i in range(len(history) - 1, -1, -1):
+                if _is_countable_user_turn(history[i]):
+                    last_user_idx = i
+                    break
+            if last_user_idx is None:
+                return _err(rid, 4018, "no previous user message to retry")
+            target_msg = history[last_user_idx]
+            content = target_msg.get("content", "")
+            if isinstance(content, list):
+                content = " ".join(
+                    p.get("text", "")
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text"
+                )
+            if isinstance(content, str) and content.lstrip().startswith("[System:"):
+                content = _strip_leading_system_markers(content)
+            if not content or not str(content).strip():
+                return _err(rid, 4018, "last user message is empty")
+            truncated = list(history[:last_user_idx])
+            target_row_id = (
+                int(target_msg["_row_id"])
+                if isinstance(target_msg, dict) and target_msg.get("_row_id") is not None
+                else None
+            )
+            # Write-before-memory: persist truncation to DB before mutating
+            # in-memory history so memory and SQLite stay aligned.
+            try:
+                _persist_history_truncation(
+                    session, truncated, target_row_id=target_row_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    "command.dispatch(/retry): failed to persist history truncation "
+                    "for session_key=%s row_id=%s; leaving memory unchanged: %s",
+                    session.get("session_key"),
+                    target_row_id,
+                    exc,
+                    exc_info=True,
+                )
+                return _err(rid, 5008, f"failed to persist history truncation: {exc}")
+            session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
+            _clear_inflight_turn(session)
+            _reset_agent_state_after_rewind(session, truncated)
         return _ok(rid, {"type": "send", "message": content})
 
     if name == "steer":
@@ -881,7 +903,9 @@ def _(rid, params: dict) -> dict:
             # lands on a durable user;user pair would otherwise re-fire the
             # pre-request repair on every request from here on.
             try:
-                active = db.get_messages_as_conversation(session_key, repair_alternation=True)
+                active = db.get_messages_as_conversation(
+                    session_key, repair_alternation=True, include_row_ids=True
+                )
             except Exception:
                 active = []
         with session["history_lock"]:
@@ -1267,8 +1291,6 @@ def _(rid, params: dict) -> dict:
             result = mgr.restore(cwd, resolved, file_path=file_path or None)
             if result.get("success") and not file_path:
                 removed = 0
-                persisted_snapshot = None
-                target_row_id = None
                 with session["history_lock"]:
                     history = session.get("history", [])
                     # Truncate from the last *real* user turn.
@@ -1278,23 +1300,37 @@ def _(rid, params: dict) -> dict:
                             last_user_idx = i
                             break
                     if last_user_idx is not None:
-                        if isinstance(history[last_user_idx], dict) and history[last_user_idx].get("_row_id") is not None:
-                            target_row_id = int(history[last_user_idx]["_row_id"])
-                        removed = len(history) - last_user_idx
-                        del history[last_user_idx:]
-                    if removed:
-                        session["history_version"] = (
-                            int(session.get("history_version", 0)) + 1
+                        target_row_id = (
+                            int(history[last_user_idx]["_row_id"])
+                            if isinstance(history[last_user_idx], dict)
+                            and history[last_user_idx].get("_row_id") is not None
+                            else None
                         )
-                        persisted_snapshot = list(history)
-                        _reset_agent_state_after_rewind(session, persisted_snapshot)
-                if removed and persisted_snapshot is not None:
-                    try:
-                        _persist_history_truncation(
-                            session, persisted_snapshot, target_row_id=target_row_id
-                        )
-                    except Exception:
-                        logger.debug("rollback.restore DB sync failed", exc_info=True)
+                        truncated = list(history[:last_user_idx])
+                        # Write-before-memory: persist DB truncation before
+                        # mutating memory; log cleanly at warning on failure
+                        # and leave memory aligned with DB.
+                        try:
+                            _persist_history_truncation(
+                                session, truncated, target_row_id=target_row_id
+                            )
+                        except Exception as exc:
+                            logger.warning(
+                                "rollback.restore: failed to persist history truncation "
+                                "for session_key=%s row_id=%s; leaving memory unchanged: %s",
+                                session.get("session_key"),
+                                target_row_id,
+                                exc,
+                                exc_info=True,
+                            )
+                            result["history_sync_error"] = str(exc)
+                        else:
+                            removed = len(history) - last_user_idx
+                            del history[last_user_idx:]
+                            session["history_version"] = (
+                                int(session.get("history_version", 0)) + 1
+                            )
+                            _reset_agent_state_after_rewind(session, list(history))
                 result["history_removed"] = removed
             return result
 
@@ -1871,21 +1907,39 @@ def _(rid, params: dict) -> dict:
     except ImportError:
         return _err(rid, 5001, "shell.exec unavailable: approval safety module not importable")
     try:
+        from agent.redact import redact_sensitive_text
         from hermes_cli._subprocess_compat import windows_hide_flags
+        from tools.environments.local import build_subprocess_env
 
+        sanitized_env = build_subprocess_env()
         r = subprocess.run(
             cmd, shell=True, capture_output=True, text=True, timeout=30, cwd=os.getcwd(),
             # Force UTF-8 + lossy decode so non-UTF-8 child output can't crash
             # the gateway thread on locale-mismatched Windows (#53137).
             encoding="utf-8", errors="replace",
             stdin=subprocess.DEVNULL,
+            env=sanitized_env,
             creationflags=windows_hide_flags(),
+        )
+        raw_stdout = r.stdout or ""
+        raw_stderr = r.stderr or ""
+        # Redact a slightly wider tail before the final slice so secrets
+        # straddling the truncation boundary cannot survive unredacted.
+        stdout = (
+            redact_sensitive_text(raw_stdout[-8192:])[-4000:]
+            if raw_stdout
+            else ""
+        )
+        stderr = (
+            redact_sensitive_text(raw_stderr[-4096:])[-2000:]
+            if raw_stderr
+            else ""
         )
         return _ok(
             rid,
             {
-                "stdout": r.stdout[-4000:],
-                "stderr": r.stderr[-2000:],
+                "stdout": stdout,
+                "stderr": stderr,
                 "code": r.returncode,
             },
         )

@@ -62,6 +62,7 @@ export interface SessionCompressResponse {
     output?: string
   }
   info?: {
+    stored_session_id?: string
     title?: string
     usage?: Partial<UsageStats>
   }

@@ -173,7 +173,9 @@ function StaleAuxWarning({ applying, onReset, slots, taskLabel }: StaleAuxWarnin
     : m.otherProviders
 
   const providerSentinel = '\u0000PROVIDER\u0000'
-  const warningParts = allSameProvider ? m.staleAuxWarning(slots.length, names, providerSentinel).split(providerSentinel) : null
+  const warningParts = allSameProvider
+    ? m.staleAuxWarning(slots.length, names, providerSentinel).split(providerSentinel)
+    : null
 
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-md border border-(--ui-yellow)/40 bg-(--ui-yellow)/12 px-3 py-2 text-xs text-[color-mix(in_srgb,var(--ui-yellow)_82%,var(--ui-base))] dark:text-(--ui-yellow)">
@@ -447,7 +449,9 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
       if (pending && profileEpoch.current === pending.epoch) {
         pendingMoaSaveRef.current = null
-        void saveMoaModels(pending.next).catch(() => undefined)
+        void saveMoaModels(pending.next)
+          .then(() => void invalidateHermesConfig())
+          .catch(() => undefined)
       }
     },
     []
@@ -489,6 +493,8 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
       void saveMoaModels(next)
         .then(saved => {
+          void invalidateHermesConfig()
+
           if (profileEpoch.current === epoch && moaSaveGeneration.current === generation) {
             setMoa(saved)
           }
@@ -555,6 +561,7 @@ export function ModelSettings({ onMainModelChanged }: ModelSettingsProps) {
 
     try {
       const saved = await saveMoaModels(next)
+      void invalidateHermesConfig()
 
       if (profileEpoch.current !== epoch) {
         return

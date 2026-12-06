@@ -29,7 +29,7 @@
  * rather than retrying in place.
  */
 
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -378,7 +378,11 @@ function runSsh(args, { timeoutMs, spawnFn = spawn, stdin = 'ignore', stdinData,
     let child
 
     try {
-      child = spawnFn(binary, args, hiddenWindowsChildOptions({ stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'] }))
+      child = spawnFn(
+        binary,
+        args,
+        hiddenWindowsChildOptions({ stdio: [useStdinPipe ? 'pipe' : 'ignore', 'pipe', 'pipe'] })
+      )
     } catch (error) {
       reject(error)
 
@@ -438,9 +442,46 @@ function runSsh(args, { timeoutMs, spawnFn = spawn, stdin = 'ignore', stdinData,
   })
 }
 
-function stopTunnelChild(child, timeoutMs = 5_000) {
+function forceKillTunnelTreeWindows(pid: number): void {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return
+  }
+
+  try {
+    execFile('taskkill', ['/PID', String(pid), '/T', '/F'], hiddenWindowsChildOptions({ timeout: 5_000 }), () => {})
+  } catch {
+    // Best-effort Windows fallback when a wedged ssh.exe ignores child.kill().
+  }
+}
+
+function stopTunnelChild(
+  child,
+  timeoutMs = 5_000,
+  options: { platform?: NodeJS.Platform; forceKillTree?: (pid: number) => void } = {}
+) {
   if (!child || child.exitCode != null || child.signalCode != null) {
     return Promise.resolve()
+  }
+
+  const platform = options.platform ?? process.platform
+  const forceKillTree = options.forceKillTree ?? forceKillTunnelTreeWindows
+
+  const escalateKill = () => {
+    if (platform === 'win32') {
+      if (Number.isInteger(child.pid) && child.pid > 0) {
+        try {
+          forceKillTree(child.pid)
+        } catch {
+          // Best-effort tree cleanup.
+        }
+      }
+    } else {
+      try {
+        child.kill('SIGKILL')
+      } catch {
+        // Process may already be gone.
+      }
+    }
   }
 
   return new Promise<void>((resolve, reject) => {
@@ -460,15 +501,20 @@ function stopTunnelChild(child, timeoutMs = 5_000) {
 
     const onExit = () => finish()
     const onError = error => finish(error)
-    const timer = setTimeout(() => finish(new Error('SSH tunnel did not exit after termination.')), timeoutMs)
+    const timer = setTimeout(() => {
+      escalateKill()
+      finish(new Error('SSH tunnel did not exit after termination.'))
+    }, timeoutMs)
     child.once('exit', onExit)
     child.once('error', onError)
 
     try {
       if (!child.kill()) {
+        escalateKill()
         finish(new Error('SSH tunnel termination was refused.'))
       }
     } catch (error) {
+      escalateKill()
       finish(error)
     }
   })
@@ -487,6 +533,9 @@ class SshConnection {
   _connectTimeoutMs: number
   _execTimeoutMs: number
   _forwardTimeoutMs: number
+  _tunnelStopTimeoutMs: number
+  _forceKillTree: (pid: number) => void
+  _platform: NodeJS.Platform
   _opened: boolean
   _mux: boolean
   _tunnels: Map<string, any>
@@ -528,6 +577,9 @@ class SshConnection {
     this._connectTimeoutMs = opts.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     this._execTimeoutMs = opts.execTimeoutMs ?? DEFAULT_EXEC_TIMEOUT_MS
     this._forwardTimeoutMs = opts.forwardTimeoutMs ?? DEFAULT_FORWARD_TIMEOUT_MS
+    this._tunnelStopTimeoutMs = opts.tunnelStopTimeoutMs ?? 5_000
+    this._forceKillTree = typeof opts.forceKillTree === 'function' ? opts.forceKillTree : forceKillTunnelTreeWindows
+    this._platform = opts.platform ?? process.platform
     this._opened = false
   }
 
@@ -850,9 +902,17 @@ class SshConnection {
       const tunnel = this._tunnels.get(spec)
 
       if (tunnel) {
-        await stopTunnelChild(tunnel.child)
-        this._tunnels.delete(spec)
-        this._logLine(`cancelled forward 127.0.0.1:${localPort}`)
+        try {
+          await stopTunnelChild(tunnel.child, this._tunnelStopTimeoutMs, {
+            forceKillTree: this._forceKillTree,
+            platform: this._platform
+          })
+          this._logLine(`cancelled forward 127.0.0.1:${localPort}`)
+        } catch (error: any) {
+          this._logLine(`cancelForward tunnel stop failed (ignored): ${error?.message || error}`)
+        } finally {
+          this._tunnels.delete(spec)
+        }
       }
 
       return
@@ -876,12 +936,28 @@ class SshConnection {
     }
 
     if (!this._mux) {
-      for (const [spec, tunnel] of this._tunnels) {
-        await stopTunnelChild(tunnel.child)
-        this._tunnels.delete(spec)
+      const entries = [...this._tunnels.entries()]
+
+      try {
+        await Promise.allSettled(
+          entries.map(async ([spec, tunnel]) => {
+            try {
+              await stopTunnelChild(tunnel.child, this._tunnelStopTimeoutMs, {
+                forceKillTree: this._forceKillTree,
+                platform: this._platform
+              })
+            } catch (error: any) {
+              this._logLine(`close tunnel ${spec} failed (ignored): ${error?.message || error}`)
+            } finally {
+              this._tunnels.delete(spec)
+            }
+          })
+        )
+      } finally {
+        this._tunnels.clear()
+        this._opened = false
       }
 
-      this._opened = false
       this._logLine('connection closed (no-mux tunnels killed)')
 
       return

@@ -157,6 +157,8 @@ export function useVirtualHistory(
   const refs = useRef(new Map<string, (el: unknown) => void>())
   const measuredBottoms = useRef(new Map<string, number>())
   const unmountViewport = useRef<{ sticky: boolean; top: number } | null>(null)
+  const pendingHeightDeltas = useRef(new Map<string, number>())
+  const flushDeltasScheduled = useRef(false)
   const onHeightsChangeRef = useRef(onHeightsChange)
   // Bump whenever heightCache mutates so offsets rebuild on next read.
   // Ref (not state) — checked during render phase, zero extra commits.
@@ -192,12 +194,26 @@ export function useVirtualHistory(
 
   onHeightsChangeRef.current = onHeightsChange
 
+  const flushHeightDeltas = () => {
+    flushDeltasScheduled.current = false
+
+    if (pendingHeightDeltas.current.size === 0) {
+      return
+    }
+
+    const deltas = new Map(pendingHeightDeltas.current)
+    pendingHeightDeltas.current.clear()
+    onHeightsChangeRef.current?.(heights.current, deltas)
+  }
+
   if (generationRef.current !== generation) {
     generationRef.current = generation
     nodes.current.clear()
     refs.current.clear()
     measuredBottoms.current.clear()
     unmountViewport.current = null
+    pendingHeightDeltas.current.clear()
+    flushDeltasScheduled.current = false
     heights.current = new Map(initialHeights)
     initialHeightsRef.current = initialHeights
     prevRange.current = null
@@ -209,6 +225,7 @@ export function useVirtualHistory(
 
   if (initialHeightsRef.current !== initialHeights) {
     initialHeightsRef.current = initialHeights
+    pendingHeightDeltas.current.clear()
     heights.current = new Map(initialHeights)
     offsetVersion.current++
   }
@@ -533,7 +550,20 @@ export function useVirtualHistory(
 
             heights.current.set(key, h)
             offsetVersion.current++
-            onHeightsChangeRef.current?.(heights.current)
+            pendingHeightDeltas.current.set(key, h)
+
+            // Coalesce per-row unmount measurements into a single delta flush
+            // (normally flushed synchronously by useLayoutEffect in the same
+            // commit; the microtask fallback covers full-unmount / direct ref
+            // calls where no follow-up layout effect runs).
+            if (!flushDeltasScheduled.current) {
+              flushDeltasScheduled.current = true
+              queueMicrotask(() => {
+                if (refGeneration === generationRef.current) {
+                  flushHeightDeltas()
+                }
+              })
+            }
           }
 
           nodes.current.delete(key)
@@ -551,7 +581,7 @@ export function useVirtualHistory(
   useLayoutEffect(() => {
     unmountViewport.current = null
     const s = scrollRef.current
-    let dirty = false
+    const hadUnmountDeltas = pendingHeightDeltas.current.size > 0
     let heightDirty = false
     let anchorDelta = 0
 
@@ -622,7 +652,7 @@ export function useVirtualHistory(
           }
 
           heights.current.set(k, h)
-          dirty = true
+          pendingHeightDeltas.current.set(k, h)
           heightDirty = true
         }
       }
@@ -648,16 +678,18 @@ export function useVirtualHistory(
         next.vp !== metrics.current.vp
       ) {
         metrics.current = next
-        dirty = true
       }
     }
 
-    if (dirty) {
+    if (heightDirty) {
       offsetVersion.current++
-      onHeightsChangeRef.current?.(heights.current)
     }
 
-    if (heightDirty) {
+    if (pendingHeightDeltas.current.size > 0) {
+      flushHeightDeltas()
+    }
+
+    if (heightDirty || hadUnmountDeltas) {
       bumpMeasuredHeightVersion(n => n + 1)
     }
   }, [effEnd, effStart, items, liveTailActive, measuredHeightVersion, n, offsets, scrollRef, sticky, top, total, vp])
@@ -684,6 +716,6 @@ interface VirtualHistoryOptions {
   initialHeights?: ReadonlyMap<string, number>
   liveTailActive?: boolean
   maxMounted?: number
-  onHeightsChange?: (heights: ReadonlyMap<string, number>) => void
+  onHeightsChange?: (heights: ReadonlyMap<string, number>, changed?: ReadonlyMap<string, number>) => void
   overscan?: number
 }

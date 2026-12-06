@@ -26,6 +26,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
+import { PROCESS_NOTIFICATION_RE } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
 import { AudioLines, GitForkIcon, Loader2Icon, RefreshCwIcon, SmilePlusIcon, VolumeXIcon, XIcon } from '@/lib/icons'
 import { extractPreviewTargets } from '@/lib/preview-targets'
@@ -42,6 +43,7 @@ const EMPTY_PARTS: readonly unknown[] = []
 const EMPTY_PREVIEW_TARGETS: string[] = []
 
 interface MessageActionProps {
+  canReload?: boolean
   messageId: string
   /** Lazy accessor — reads the live message text at action time. Passing the
    *  text itself as a prop forces the whole footer to re-render on every
@@ -73,6 +75,62 @@ export const AssistantMessage: FC<{
   // tool-heavy turn doesn't grow a copy/refresh bar per paragraph (see
   // ChatMessage.interim).
   const isInterim = useAuiState(s => s.message.metadata?.custom?.interim === true)
+
+  const canReload = useAuiState(s => {
+    const custom = (s.message.metadata?.custom ?? {}) as { compacted?: boolean; rewindable?: boolean }
+
+    if (custom.rewindable === false || custom.compacted === true) {
+      return false
+    }
+
+    const messages = s.thread.messages
+    const idx = messages.findIndex(m => m.id === s.message.id)
+
+    if (idx < 0) {
+      return true
+    }
+
+    for (let i = idx - 1; i >= 0; i -= 1) {
+      const candidate = messages[i]
+
+      if (candidate.role === 'user') {
+        const userCustom = (candidate.metadata?.custom ?? {}) as {
+          compacted?: boolean
+          rewindable?: boolean
+          rowId?: unknown
+        }
+
+        if (
+          userCustom.rewindable === false ||
+          userCustom.compacted === true ||
+          candidate.id.startsWith('user-queued-') ||
+          candidate.id.startsWith('user-redirect-queued-') ||
+          candidate.id.startsWith('user-inflight-correction-') ||
+          PROCESS_NOTIFICATION_RE.test(messageContentText(candidate.content).trim())
+        ) {
+          return false
+        }
+
+        // Non-trailing unpersisted failed turn (no durable user rowId, errored
+        // assistant followed by later turns): cannot reload/rewind cleanly.
+        if (
+          typeof userCustom.rowId !== 'number' &&
+          s.message.status?.type === 'incomplete' &&
+          s.message.status.reason === 'error'
+        ) {
+          const hasLaterTurn = messages.slice(idx + 1).some(m => m.role !== 'system')
+
+          if (hasLaterTurn) {
+            return false
+          }
+        }
+
+        return true
+      }
+    }
+
+    return true
+  })
 
   // The thinking/stall indicator belongs to the TAIL of the thread, period. A
   // stale pending bubble mid-transcript (a turn that ended without its settle
@@ -162,7 +220,12 @@ export const AssistantMessage: FC<{
         </MessagePrimitive.Error>
       </div>
       {(hasVisibleText || hasError) && !isInterim && (
-        <AssistantFooter getMessageText={getMessageText} messageId={messageId} onBranchInNewChat={onBranchInNewChat} />
+        <AssistantFooter
+          canReload={canReload}
+          getMessageText={getMessageText}
+          messageId={messageId}
+          onBranchInNewChat={onBranchInNewChat}
+        />
       )}
       {/* Last thing in the turn — under the action bar, the way Cursor ends a
           turn on its summary rather than burying it above the controls. */}
@@ -171,7 +234,12 @@ export const AssistantMessage: FC<{
   )
 })
 
-const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText, onBranchInNewChat }) => {
+const AssistantActionBar: FC<MessageActionProps> = ({
+  canReload = true,
+  messageId,
+  getMessageText,
+  onBranchInNewChat
+}) => {
   const { t } = useI18n()
   const copy = t.assistant.thread
 
@@ -253,11 +321,13 @@ const AssistantActionBar: FC<MessageActionProps> = ({ messageId, getMessageText,
         )}
         <CopyButton appearance="icon" buttonSize="icon" label={copy.copy} text={getMessageText} />
         <ReadAloudButton getText={getMessageText} messageId={messageId} />
-        <ActionBarPrimitive.Reload asChild>
-          <TooltipIconButton onClick={() => triggerHaptic('submit')} tooltip={copy.refresh}>
-            <RefreshCwIcon className="size-3.5" />
-          </TooltipIconButton>
-        </ActionBarPrimitive.Reload>
+        {canReload && (
+          <ActionBarPrimitive.Reload asChild>
+            <TooltipIconButton onClick={() => triggerHaptic('submit')} tooltip={copy.refresh}>
+              <RefreshCwIcon className="size-3.5" />
+            </TooltipIconButton>
+          </ActionBarPrimitive.Reload>
+        )}
       </ActionBarPrimitive.Root>
       {!hasReactions && reactionControl}
     </div>

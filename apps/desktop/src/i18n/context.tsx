@@ -1,8 +1,9 @@
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
+import { invalidateHermesConfig, setHermesConfigCache } from '@/app/hooks/use-config-record'
 import { getHermesConfigRecord, type HermesConfigRecord, saveHermesConfig } from '@/hermes'
 
-import { TRANSLATIONS } from './catalog'
+import { getLoadedTranslations, isLocaleLoaded, loadLocaleTranslations } from './catalog'
 import { DEFAULT_LOCALE, isSupportedLocaleValue, localeConfigValue, normalizeLocale } from './languages'
 import { setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
@@ -24,12 +25,19 @@ const defaultConfigClient: I18nConfigClient = {
 
     return getHermesConfigRecord()
   },
-  saveConfig: config => {
+  saveConfig: async config => {
     if (typeof window === 'undefined' || !window.hermesDesktop?.api) {
-      return Promise.resolve({ ok: true })
+      return { ok: true }
     }
 
-    return saveHermesConfig(config)
+    const result = await saveHermesConfig(config)
+
+    if (result.ok) {
+      setHermesConfigCache(config)
+      void invalidateHermesConfig()
+    }
+
+    return result
   }
 }
 
@@ -68,7 +76,7 @@ function applyDocumentLocale(locale: Locale) {
   document.documentElement.dir = RTL_LOCALES.has(locale) ? 'rtl' : 'ltr'
 }
 
-function readCachedLocale(): Locale | null {
+export function readCachedLocale(): Locale | null {
   if (typeof window === 'undefined') {
     return null
   }
@@ -139,7 +147,7 @@ const I18nContext = createContext<I18nContextValue>({
   locale: DEFAULT_LOCALE,
   saveError: null,
   setLocale: async () => {},
-  t: TRANSLATIONS[DEFAULT_LOCALE]
+  t: getLoadedTranslations(DEFAULT_LOCALE)
 })
 
 export interface I18nProviderProps {
@@ -159,8 +167,32 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
   const [isSavingLocale, setIsSavingLocale] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<Error | null>(null)
   const [saveError, setSaveError] = useState<Error | null>(null)
+  const [bundleVersion, setBundleVersion] = useState(0)
   const localeRef = useRef(locale)
   const authoritativeRef = useRef(hasAuthoritativeLocale)
+  const localeSeqRef = useRef(0)
+
+  // Ensure the active locale's lazy bundle is loaded if we mounted before it
+  // arrived (e.g. direct `initialLocale` prop in production).
+  useEffect(() => {
+    if (isLocaleLoaded(locale)) {
+      return
+    }
+
+    let cancelled = false
+
+    void loadLocaleTranslations(locale)
+      .then(() => {
+        if (!cancelled) {
+          setBundleVersion(v => v + 1)
+        }
+      })
+      .catch(() => undefined)
+
+    return () => {
+      cancelled = true
+    }
+  }, [locale])
 
   // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -183,22 +215,26 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
     }
 
     let cancelled = false
+    const startSeq = localeSeqRef.current
 
     setIsLoadingConfig(true)
     setConfigLoadError(null)
 
     configClient
       .getConfig()
-      .then(config => {
-        if (!cancelled) {
-          const next = normalizeLocale(getConfigDisplayLanguage(config))
+      .then(async config => {
+        const next = normalizeLocale(getConfigDisplayLanguage(config))
+        await loadLocaleTranslations(next).catch(() => undefined)
+
+        if (!cancelled && localeSeqRef.current === startSeq) {
           writeCachedLocale(next)
           setLocaleState(next)
           setHasAuthoritativeLocale(true)
+          setBundleVersion(v => v + 1)
         }
       })
       .catch(error => {
-        if (!cancelled) {
+        if (!cancelled && localeSeqRef.current === startSeq) {
           setConfigLoadError(toError(error))
           setHasAuthoritativeLocale(false)
           setLocaleState(DEFAULT_LOCALE)
@@ -217,10 +253,22 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
 
   const setLocale = useCallback(
     async (next: Locale) => {
+      const seq = (localeSeqRef.current += 1)
       const previousLocale = localeRef.current
       const previousAuthoritative = authoritativeRef.current
 
       setSaveError(null)
+
+      if (!isLocaleLoaded(next)) {
+        await loadLocaleTranslations(next).catch(() => undefined)
+
+        if (seq !== localeSeqRef.current) {
+          return
+        }
+
+        setBundleVersion(v => v + 1)
+      }
+
       setLocaleState(next)
       setHasAuthoritativeLocale(true)
 
@@ -233,12 +281,26 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
 
       try {
         const latestConfig = await configClient.getConfig()
-        const result = await configClient.saveConfig(withConfigDisplayLanguage(latestConfig, next))
+
+        if (seq !== localeSeqRef.current) {
+          return
+        }
+
+        const updatedConfig = withConfigDisplayLanguage(latestConfig, next)
+        const result = await configClient.saveConfig(updatedConfig)
+
+        if (seq !== localeSeqRef.current) {
+          return
+        }
 
         if (!result.ok) {
           throw new Error('Failed to save language')
         }
       } catch (error) {
+        if (seq !== localeSeqRef.current) {
+          return
+        }
+
         const nextError = toError(error)
 
         setLocaleState(previousLocale)
@@ -254,7 +316,9 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
 
         throw nextError
       } finally {
-        setIsSavingLocale(false)
+        if (seq === localeSeqRef.current) {
+          setIsSavingLocale(false)
+        }
       }
     },
     [configClient]
@@ -268,9 +332,11 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
       locale,
       saveError,
       setLocale,
-      t: TRANSLATIONS[locale]
+      t: getLoadedTranslations(locale)
     }),
-    [configLoadError, isLoadingConfig, isSavingLocale, locale, saveError, setLocale]
+    // `bundleVersion` forces a fresh context value once a lazy locale bundle lands.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [bundleVersion, configLoadError, isLoadingConfig, isSavingLocale, locale, saveError, setLocale]
   )
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>

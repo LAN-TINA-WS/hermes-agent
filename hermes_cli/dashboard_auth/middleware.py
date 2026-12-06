@@ -17,7 +17,8 @@ binds.
 from __future__ import annotations
 
 import logging
-from typing import Awaitable, Callable
+import urllib.parse
+from typing import Awaitable, Callable, Optional, Tuple
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -320,28 +321,158 @@ def _verify_bearer(request: Request, *, access_token: str):
     return None
 
 
-async def gated_auth_middleware(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Engaged only when ``app.state.auth_required is True``.
+_SAFE_HTTP_METHODS: frozenset[str] = frozenset({"GET", "HEAD", "OPTIONS"})
 
-    No-op pass-through in loopback mode so the legacy auth_middleware can
-    handle those binds via ``_SESSION_TOKEN``.
+
+def _normalize_origin(raw: str) -> Optional[Tuple[str, str]]:
+    """Parse an Origin / Referer URL into canonical ``(scheme, host[:port])``.
+
+    Returns ``None`` for empty, ``"null"``, non-HTTP(S), or malformed values.
+    Default ports (80 for http, 443 for https) are stripped so equivalent
+    origins match reliably.
+    """
+    text = (raw or "").strip()
+    if not text or text.lower() == "null":
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(text)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    host_part = f"[{host}]" if ":" in host else host
+    netloc = f"{host_part}:{port}" if (port is not None and port != default_port) else host_part
+    return (scheme, netloc)
+
+
+def _expected_request_origins(request: Request) -> set[Tuple[str, str]]:
+    """Return canonical origins corresponding to this request's own target."""
+    from hermes_cli.dashboard_auth.prefix import resolve_public_url
+
+    origins: set[Tuple[str, str]] = set()
+    xfp = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    scheme = xfp if xfp in ("http", "https") else (request.url.scheme or "http").lower()
+
+    hosts: list[str] = []
+    xfh = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+    if xfh:
+        hosts.append(xfh)
+    host_hdr = (request.headers.get("host") or "").strip()
+    if host_hdr:
+        hosts.append(host_hdr)
+    if not hosts and request.url.netloc:
+        hosts.append(request.url.netloc)
+
+    for host in hosts:
+        norm = _normalize_origin(f"{scheme}://{host}")
+        if norm is not None:
+            origins.add(norm)
+
+    public_url = resolve_public_url()
+    if public_url:
+        norm = _normalize_origin(public_url)
+        if norm is not None:
+            origins.add(norm)
+    return origins
+
+
+def _check_cookie_csrf(request: Request) -> Optional[Response]:
+    """Validate Origin / Sec-Fetch-Site / Referer on cookie-authenticated
+    mutating requests.
+
+    SameSite=Lax alone does not stop CSRF from a sibling subdomain on the same
+    registrable domain (e.g. ``other.example.com`` -> ``agent.example.com``).
+    Checking ``Sec-Fetch-Site`` and ``Origin`` (falling back to ``Referer``
+    when neither is sent) blocks both cross-site and same-site sibling-origin
+    mutating requests while remaining transparent to same-origin browser calls
+    and non-browser clients that send neither header.
+    """
+    if (request.method or "GET").upper() in _SAFE_HTTP_METHODS:
+        return None
+
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site and sec_fetch_site != "same-origin":
+        _log.warning(
+            "dashboard-auth: rejected cookie-auth %s %s with Sec-Fetch-Site=%r",
+            request.method, request.url.path, sec_fetch_site,
+        )
+        return JSONResponse(
+            {
+                "error": "csrf_rejected",
+                "detail": "Cross-origin or cross-site state-changing request rejected",
+            },
+            status_code=403,
+        )
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        expected = _expected_request_origins(request)
+        norm_origin = _normalize_origin(origin)
+        if norm_origin is None or norm_origin not in expected:
+            _log.warning(
+                "dashboard-auth: rejected cookie-auth %s %s with Origin=%r (expected %r)",
+                request.method, request.url.path, origin, sorted(expected),
+            )
+            return JSONResponse(
+                {
+                    "error": "csrf_rejected",
+                    "detail": "Origin mismatch on state-changing request",
+                },
+                status_code=403,
+            )
+    elif not sec_fetch_site:
+        referer = (request.headers.get("referer") or "").strip()
+        if referer:
+            expected = _expected_request_origins(request)
+            norm_ref = _normalize_origin(referer)
+            if norm_ref is None or norm_ref not in expected:
+                _log.warning(
+                    "dashboard-auth: rejected cookie-auth %s %s with Referer=%r",
+                    request.method, request.url.path, referer,
+                )
+                return JSONResponse(
+                    {
+                        "error": "csrf_rejected",
+                        "detail": "Referer origin mismatch on state-changing request",
+                    },
+                    status_code=403,
+                )
+    return None
+
+
+def _evaluate_gated_auth(
+    request: Request,
+) -> Tuple[Optional[Response], Optional[Callable[[Response], None]]]:
+    """Evaluate the OAuth/cookie auth gate for an incoming HTTP request.
+
+    Returns ``(early_response, post_response_hook)``:
+      * ``(Response, None)`` — short-circuit with this response (401/403/503/302).
+      * ``(None, hook)`` — allow through to downstream app; if ``hook`` is not
+        None, call it with the response (or a cookie-carrier Response in pure
+        ASGI mode) to attach rotated/hint cookies.
     """
     if not getattr(request.app.state, "auth_required", False):
-        return await call_next(request)
+        return None, None
 
     # A request already authenticated by the token-auth seam (a service caller
     # on a registered token route) carries ``token_authenticated`` — it is NOT
     # a cookie session and must not be bounced to /login. Pass it through; the
     # seam already attached ``request.state.token_principal``.
     if getattr(request.state, "token_authenticated", False):
-        return await call_next(request)
+        return None, None
 
     path = request.url.path
     if _path_is_public(path):
-        return await call_next(request)
+        return None, None
 
     # RFC 8252 native-app bearer path (goal: no session cookies). The desktop
     # authenticates REST with ``Authorization: Bearer <access_token>`` — the
@@ -363,14 +494,14 @@ async def gated_auth_middleware(
             return JSONResponse(
                 {"detail": f"Auth provider {str(e)!r} unreachable"},
                 status_code=503,
-            )
+            ), None
         if bearer_session is not None:
             request.state.session = bearer_session
-            return await call_next(request)
+            return None, None
         # A bearer was presented but didn't verify (expired/invalid/unknown).
         # Return the structured 401 so the desktop knows to refresh or
         # re-login, rather than falling through to the cookie/login redirect.
-        return _unauth_response(request, reason="invalid_or_expired_session")
+        return _unauth_response(request, reason="invalid_or_expired_session"), None
 
     at, _rt = read_session_cookies(request)
     provider_hint = read_session_provider(request)
@@ -384,8 +515,14 @@ async def gated_auth_middleware(
         # prevents a ping-pong when the portal genuinely has no session.
         auto = _auto_sso_response(request)
         if auto is not None:
-            return auto
-        return _unauth_response(request, reason="no_cookie")
+            return auto, None
+        return _unauth_response(request, reason="no_cookie"), None
+
+    # Enforce Origin / Sec-Fetch-Site CSRF protection on cookie-authenticated
+    # state-changing requests BEFORE triggering any token refresh side effects.
+    csrf_rejection = _check_cookie_csrf(request)
+    if csrf_rejection is not None:
+        return csrf_rejection, None
 
     # Try every registered provider's verify_session in turn. Providers
     # MUST return None for tokens they don't recognise (not raise). This
@@ -403,21 +540,6 @@ async def gated_auth_middleware(
     # good refresh token — defeating the whole transparent-refresh feature.
     session = None
     if at:
-        # Try every registered provider's verify_session in turn. A provider
-        # that doesn't recognise the token returns None and we move on; the
-        # first provider that returns a Session wins.
-        #
-        # A provider may instead raise ProviderError (its IDP/JWKS is
-        # unreachable, so it can neither confirm nor deny the token). With
-        # multiple providers stacked, that MUST NOT abort the chain — the
-        # token may belong to a *different*, reachable provider. (Concretely:
-        # a self-hosted-OIDC session hits the `nous` provider first, which
-        # tries to reach Nous Portal's JWKS; if that's unreachable it raises,
-        # but the `self-hosted` provider can still verify the token.) So we
-        # remember the unreachable error and keep going. Only if NO provider
-        # verifies the token AND at least one was unreachable do we surface a
-        # 503 — distinguishing "transient IDP outage" (don't force re-login)
-        # from "token genuinely invalid" (fall through to refresh/relogin).
         unreachable_provider: str | None = None
         for provider in _ordered_session_providers(provider_hint):
             try:
@@ -439,13 +561,10 @@ async def gated_auth_middleware(
             if session is not None:
                 break
         if session is None and unreachable_provider is not None:
-            # No provider could verify the token and at least one couldn't be
-            # reached — treat as a transient outage rather than forcing a
-            # re-login through a (possibly also-unreachable) refresh.
             return JSONResponse(
                 {"detail": f"Auth provider {unreachable_provider!r} unreachable"},
                 status_code=503,
-            )
+            ), None
 
     if session is None:
         # Access token is expired/invalid. Before forcing re-login, try to
@@ -460,44 +579,38 @@ async def gated_auth_middleware(
                 provider_hint=provider_hint,
             )
         except ProviderError as e:
-            # At least one provider could not confirm or reject the RT, and no
-            # other provider refreshed it. Preserve the cookies and surface a
-            # transient outage instead of turning uncertainty into a logout.
             return JSONResponse(
                 {"detail": f"Auth provider {str(e)!r} unreachable"},
                 status_code=503,
-            )
+            ), None
         if refreshed is not None:
             new_session, refreshing_provider = refreshed
             request.state.session = new_session
-            response = await call_next(request)
-            # Persist the ROTATED tokens. Portal rotates the refresh token on
-            # every refresh and runs reuse-detection, so writing the new RT
-            # back is mandatory: a stale RT cookie would replay a rotated
-            # token on the next refresh and (outside Portal's grace) revoke
-            # the whole session. Bind cookie Secure/Path to the request shape.
-            from hermes_cli.dashboard_auth.cookies import (
-                detect_https,
-                set_session_cookies,
-            )
-            from hermes_cli.dashboard_auth.prefix import prefix_from_request
-
-            set_session_cookies(
-                response,
-                access_token=new_session.access_token,
-                refresh_token=new_session.refresh_token,
-                access_token_expires_in=_expires_in_seconds(new_session),
-                use_https=detect_https(request),
-                prefix=prefix_from_request(request),
-                provider=refreshing_provider,
-            )
             audit_log(
                 AuditEvent.REFRESH_SUCCESS,
                 provider=refreshing_provider,
                 user_id=new_session.user_id,
                 ip=_client_ip(request),
             )
-            return response
+
+            def _apply_refreshed_cookies(resp: Response) -> None:
+                from hermes_cli.dashboard_auth.cookies import (
+                    detect_https,
+                    set_session_cookies,
+                )
+                from hermes_cli.dashboard_auth.prefix import prefix_from_request
+
+                set_session_cookies(
+                    resp,
+                    access_token=new_session.access_token,
+                    refresh_token=new_session.refresh_token,
+                    access_token_expires_in=_expires_in_seconds(new_session),
+                    use_https=detect_https(request),
+                    prefix=prefix_from_request(request),
+                    provider=refreshing_provider,
+                )
+
+            return None, _apply_refreshed_cookies
 
         audit_log(
             AuditEvent.SESSION_VERIFY_FAILURE,
@@ -505,30 +618,89 @@ async def gated_auth_middleware(
             ip=_client_ip(request),
         )
         response = _unauth_response(request, reason="invalid_or_expired_session")
-        # Clear the dead cookies so the browser doesn't keep sending them.
-        # Refresh already failed (or there was no RT), so the only correct
-        # next step is full re-auth via /login. Importing locally avoids a
-        # cycle with cookies → middleware at module load. Pass the active
-        # prefix so the deletion's Path matches the set-Path (otherwise
-        # the browser ignores it).
         from hermes_cli.dashboard_auth.cookies import clear_session_cookies
         from hermes_cli.dashboard_auth.prefix import prefix_from_request
         clear_session_cookies(response, prefix=prefix_from_request(request))
-        return response
+        return response, None
 
     request.state.session = session
-    response = await call_next(request)
     if not provider_hint and session.provider:
-        from hermes_cli.dashboard_auth.cookies import detect_https
-        from hermes_cli.dashboard_auth.prefix import prefix_from_request
+        def _apply_provider_cookie(resp: Response) -> None:
+            from hermes_cli.dashboard_auth.cookies import detect_https
+            from hermes_cli.dashboard_auth.prefix import prefix_from_request
 
-        set_session_provider_cookie(
-            response,
-            provider=session.provider,
-            use_https=detect_https(request),
-            prefix=prefix_from_request(request),
-        )
+            set_session_provider_cookie(
+                resp,
+                provider=session.provider,
+                use_https=detect_https(request),
+                prefix=prefix_from_request(request),
+            )
+
+        return None, _apply_provider_cookie
+    return None, None
+
+
+async def gated_auth_middleware(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Engaged only when ``app.state.auth_required is True``.
+
+    No-op pass-through in loopback mode so the legacy auth_middleware can
+    handle those binds via ``_SESSION_TOKEN``.
+    """
+    early_response, post_hook = _evaluate_gated_auth(request)
+    if early_response is not None:
+        return early_response
+    response = await call_next(request)
+    if post_hook is not None:
+        post_hook(response)
     return response
+
+
+class GatedAuthMiddleware:
+    """Pure ASGI middleware for the dashboard OAuth/cookie auth gate.
+
+    Avoids Starlette ``BaseHTTPMiddleware`` task-group/stream overhead and
+    client-disconnect ``EndOfStream`` crashes while injecting rotated session
+    cookies directly into ``http.response.start`` headers.
+    """
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        early_response, post_hook = _evaluate_gated_auth(request)
+        if early_response is not None:
+            await early_response(scope, receive, send)
+            return
+        if post_hook is None:
+            await self.app(scope, receive, send)
+            return
+
+        carrier = Response()
+        post_hook(carrier)
+        extra_headers = [
+            (k, v)
+            for k, v in carrier.raw_headers
+            if k.lower() == b"set-cookie"
+        ]
+        if not extra_headers:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_with_cookies(message):
+            if message["type"] == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.extend(extra_headers)
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self.app(scope, receive, send_with_cookies)
 
 
 def _expires_in_seconds(session) -> int:

@@ -13,6 +13,7 @@ import {
   mergeFinalAssistantText,
   reasoningPart,
   renderMediaTags,
+  stampLiveUserRowId,
   upsertToolPart
 } from '@/lib/chat-messages'
 import {
@@ -203,8 +204,13 @@ export function useMessageStream({
   // can cancel it instead of letting parked callbacks pile up while hidden.
   const measureRafRef = useRef<number | null>(null)
   const nativeSubagentSessionsRef = useRef<Set<string>>(new Set())
-  // Turns that auto-compacted: skip post-turn hydrate so live scrollback survives.
+  // Turns currently in a compaction phase (drives the UI compacting badge).
   const compactedTurnRef = useRef<Set<string>>(new Set())
+  // Turns that experienced auto-compaction or stored_session_id rotation:
+  // force a post-turn REST lineage refresh (GET /api/sessions/{id}/messages
+  // with include_ancestors=True) so full scrollback survives while ancestor/
+  // compacted rows receive rewindable:false and active tip rows get fresh rowIds.
+  const compactionHydratePendingRef = useRef<Set<string>>(new Set())
   // Last session we applied a session.info cwd for — lets us tell an agent
   // relocating the SAME session (follow it) from a session switch (don't yank).
   const lastCwdInfoSessionRef = useRef<null | string>(null)
@@ -588,199 +594,212 @@ export function useMessageStream({
       responsePreviewed?: boolean,
       failure?: { error: string; errorRowId?: number; partial: boolean },
       reasoning?: string,
-      profile?: string
+      profile?: string,
+      userRowId?: number
     ) => {
       let shouldHydrate = false
 
       const completedState = updateSessionState(
         sessionId,
         state => {
-        // Late completion from an already-cancelled turn: cancelRun has
-        // already finalized the bubble (kept the partial text, dropped it if
-        // empty). Re-running the dedupe below would replace the partial with
-        // the just-cancelled full text, so we settle and bail instead.
-        if (state.interrupted) {
+          // Late completion from an already-cancelled turn: cancelRun has
+          // already finalized the bubble (kept the partial text, dropped it if
+          // empty). Re-running the dedupe below would replace the partial with
+          // the just-cancelled full text, so we settle and bail instead.
+          if (state.interrupted) {
+            return {
+              ...state,
+              awaitingResponse: false,
+              busy: false,
+              interrupted: false,
+              needsInput: false,
+              pendingBranchGroup: null,
+              streamId: null,
+              turnConfirmedByServer: false,
+              turnStartedAt: null
+            }
+          }
+
+          const streamId = state.streamId
+          const finalText = renderMediaTags(text).trim()
+          // Structured failure from the terminal frame wins over the legacy text
+          // heuristic ("Error: <provider detail>" texts don't match the regexes).
+          const completionError = failure?.error ?? completionErrorText(finalText)
+          // A partial failure's `text` is streamed output the user should keep,
+          // not the error string — settle it like a normal reply AND mark the
+          // bubble failed, instead of stripping the text.
+          const keepFailedPartialText = Boolean(failure?.partial && finalText)
+          const interimBoundaryPending = state.interimBoundaryPending
+
+          const mergeReasoning = (parts: ChatMessagePart[], sealed = false): ChatMessagePart[] => {
+            if (!reasoning?.trim()) {
+              return parts
+            }
+
+            const index = parts.findLastIndex(part => part.type === 'reasoning')
+            const existing = parts[index]
+
+            if (existing?.type === 'reasoning' && existing.text.trim() === reasoning.trim()) {
+              return parts
+            }
+
+            // Completion is a snapshot of the current reasoning, not another
+            // delta. Never replace reasoning already sealed at an interim boundary.
+            if (index >= 0 && !sealed) {
+              return parts.map((part, partIndex) => (partIndex === index ? { ...part, text: reasoning } : part))
+            }
+
+            return [...parts, reasoningPart(reasoning)]
+          }
+
+          const replaceTextPart = (parts: ChatMessagePart[]) => {
+            const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
+
+            return mergeFinalAssistantText(parts, visibleFinalText)
+          }
+
+          // Settling the final response onto a bubble makes it the turn's real
+          // reply — clear `interim` so it regains the action footer.
+          const errorRowPatch = failure?.errorRowId !== undefined ? { rowId: failure.errorRowId } : {}
+
+          const completeMessage = (message: ChatMessage): ChatMessage => {
+            const settled = { ...message, pending: false, interim: false }
+            const parts = mergeReasoning(message.parts, message.interim)
+
+            if (completionError && !keepFailedPartialText) {
+              return {
+                ...settled,
+                ...errorRowPatch,
+                error: completionError,
+                parts: parts.filter(part => part.type !== 'text')
+              }
+            }
+
+            return {
+              ...settled,
+              ...(completionError && settled.rowId === undefined ? errorRowPatch : {}),
+              parts: replaceTextPart(parts),
+              ...(completionError ? { error: completionError } : {})
+            }
+          }
+
+          const newAssistantFromCompletion = (): ChatMessage => ({
+            id: nextStreamMessageId('assistant'),
+            role: 'assistant',
+            parts: mergeFinalAssistantText(
+              mergeReasoning([]),
+              completionError && !keepFailedPartialText ? '' : finalText
+            ),
+            branchGroupId: state.pendingBranchGroup ?? undefined,
+            ...(completionError && { error: completionError, ...errorRowPatch })
+          })
+
+          const prev = state.messages
+          let nextMessages = prev
+          let completedAssistantIndex = -1
+
+          if (streamId && prev.some(m => m.id === streamId)) {
+            completedAssistantIndex = prev.findIndex(m => m.id === streamId)
+            nextMessages = prev.map(m => (m.id === streamId ? completeMessage(m) : m))
+          } else {
+            const lastVisibleUserIdx = prev.findLastIndex(message => message.role === 'user' && !message.hidden)
+
+            const currentTurnFallbackIdx = (() => {
+              for (let i = prev.length - 1; i > lastVisibleUserIdx; i -= 1) {
+                if (prev[i].role === 'assistant' && !prev[i].hidden) {
+                  return i
+                }
+              }
+
+              return -1
+            })()
+
+            if (currentTurnFallbackIdx >= 0) {
+              const index = currentTurnFallbackIdx
+              const existing = prev[index]
+              const existingText = chatMessageText(existing).trim()
+
+              // The last assistant row is a sealed interim (a tool-call turn or a
+              // verify-on-stop candidate — `message.interim` fires for BOTH, see
+              // tui_gateway `_load_interim_assistant_messages`). When the final
+              // completion is the SAME turn's reply, settle it onto that interim
+              // instead of appending a second bubble. Continuity, not exact
+              // equality: streaming can drop characters and the final may add a
+              // trailing delta, so treat prefix-either-way as the same message.
+              // (mergeFinalAssistantText, via completeMessage, does the real
+              // text merge — replaces the interim's text with the full final.)
+              const finalContinuesInterim = Boolean(
+                existing.interim &&
+                finalText &&
+                existingText &&
+                (finalText === existingText || finalText.startsWith(existingText) || existingText.startsWith(finalText))
+              )
+
+              if (existing.pending || (!interimBoundaryPending && finalText && existingText === finalText)) {
+                completedAssistantIndex = index
+                nextMessages = prev.map((message, messageIndex) =>
+                  messageIndex === index ? completeMessage(message) : message
+                )
+              } else if (interimBoundaryPending && (responsePreviewed || finalContinuesInterim)) {
+                // Settle the interim in place instead of creating a duplicate —
+                // the DB has one row, so the live UI must agree. Previously this
+                // was gated on `responsePreviewed` alone, so a NON-previewed
+                // tool-call turn whose final matched its sealed interim appended a
+                // second bubble (the "renders twice: partial first copy + clean
+                // final" bug, #63679). `finalContinuesInterim` closes that gap
+                // for ordinary tool-call turns while `responsePreviewed` still
+                // covers the verify-on-stop continuation-budget case even when the
+                // final text was rewritten and no longer shares a prefix.
+                completedAssistantIndex = index
+                nextMessages = prev.map((message, messageIndex) =>
+                  messageIndex === index ? completeMessage(message) : message
+                )
+              } else if (finalText || reasoning?.trim() || completionError) {
+                completedAssistantIndex = prev.length
+                nextMessages = [...prev, newAssistantFromCompletion()]
+              }
+            } else if (finalText || reasoning?.trim() || completionError) {
+              completedAssistantIndex = prev.length
+              nextMessages = [...prev, newAssistantFromCompletion()]
+            }
+          }
+
+          // Anchor user_row_id stamping at or before the completed assistant
+          // bubble so a queued redirect/follow-up bubble sitting after it can
+          // never steal the completed turn's durable rowId.
+          const stampAnchorIndex = completedAssistantIndex > 0 ? completedAssistantIndex - 1 : undefined
+          nextMessages = stampLiveUserRowId(nextMessages, userRowId, stampAnchorIndex)
+
+          const lastUserIdxAfter = nextMessages.findLastIndex(m => m.role === 'user' && !m.hidden)
+
+          const hasInlineError = nextMessages
+            .slice(lastUserIdxAfter + 1)
+            .some(m => m.role === 'assistant' && m.error && !m.hidden)
+
+          const lastVisible = [...nextMessages].reverse().find(m => !m.hidden)
+          const unresolvedUserTail = lastVisible?.role === 'user'
+          shouldHydrate =
+            !completionError &&
+            !hasInlineError &&
+            !unresolvedUserTail &&
+            (!state.sawAssistantPayload || (!finalText && !reasoning?.trim()))
+
           return {
             ...state,
+            messages: nextMessages,
+            streamId: null,
+            pendingBranchGroup: null,
             awaitingResponse: false,
             busy: false,
             interrupted: false,
             needsInput: false,
-            pendingBranchGroup: null,
-            streamId: null,
+            interimBoundaryPending: false,
             turnConfirmedByServer: false,
             turnStartedAt: null
           }
-        }
-
-        const streamId = state.streamId
-        const finalText = renderMediaTags(text).trim()
-        // Structured failure from the terminal frame wins over the legacy text
-        // heuristic ("Error: <provider detail>" texts don't match the regexes).
-        const completionError = failure?.error ?? completionErrorText(finalText)
-        // A partial failure's `text` is streamed output the user should keep,
-        // not the error string — settle it like a normal reply AND mark the
-        // bubble failed, instead of stripping the text.
-        const keepFailedPartialText = Boolean(failure?.partial && finalText)
-        const interimBoundaryPending = state.interimBoundaryPending
-
-        const mergeReasoning = (parts: ChatMessagePart[], sealed = false): ChatMessagePart[] => {
-          if (!reasoning?.trim()) {
-            return parts
-          }
-
-          const index = parts.findLastIndex(part => part.type === 'reasoning')
-          const existing = parts[index]
-
-          if (existing?.type === 'reasoning' && existing.text.trim() === reasoning.trim()) {
-            return parts
-          }
-
-          // Completion is a snapshot of the current reasoning, not another
-          // delta. Never replace reasoning already sealed at an interim boundary.
-          if (index >= 0 && !sealed) {
-            return parts.map((part, partIndex) => (partIndex === index ? { ...part, text: reasoning } : part))
-          }
-
-          return [...parts, reasoningPart(reasoning)]
-        }
-
-        const replaceTextPart = (parts: ChatMessagePart[]) => {
-          const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
-
-          return mergeFinalAssistantText(parts, visibleFinalText)
-        }
-
-        // Settling the final response onto a bubble makes it the turn's real
-        // reply — clear `interim` so it regains the action footer.
-        const errorRowPatch = failure?.errorRowId !== undefined ? { rowId: failure.errorRowId } : {}
-
-        const completeMessage = (message: ChatMessage): ChatMessage => {
-          const settled = { ...message, pending: false, interim: false }
-          const parts = mergeReasoning(message.parts, message.interim)
-
-          if (completionError && !keepFailedPartialText) {
-            return {
-              ...settled,
-              ...errorRowPatch,
-              error: completionError,
-              parts: parts.filter(part => part.type !== 'text')
-            }
-          }
-
-          return {
-            ...settled,
-            ...(completionError && settled.rowId === undefined ? errorRowPatch : {}),
-            parts: replaceTextPart(parts),
-            ...(completionError ? { error: completionError } : {})
-          }
-        }
-
-        const newAssistantFromCompletion = (): ChatMessage => ({
-          id: nextStreamMessageId('assistant'),
-          role: 'assistant',
-          parts: mergeFinalAssistantText(
-            mergeReasoning([]),
-            completionError && !keepFailedPartialText ? '' : finalText
-          ),
-          branchGroupId: state.pendingBranchGroup ?? undefined,
-          ...(completionError && { error: completionError, ...errorRowPatch })
-        })
-
-        const prev = state.messages
-        let nextMessages = prev
-
-        if (streamId && prev.some(m => m.id === streamId)) {
-          nextMessages = prev.map(m => (m.id === streamId ? completeMessage(m) : m))
-        } else {
-          const lastVisibleUserIdx = prev.findLastIndex(message => message.role === 'user' && !message.hidden)
-
-          const currentTurnFallbackIdx = (() => {
-            for (let i = prev.length - 1; i > lastVisibleUserIdx; i -= 1) {
-              if (prev[i].role === 'assistant' && !prev[i].hidden) {
-                return i
-              }
-            }
-
-            return -1
-          })()
-
-          if (currentTurnFallbackIdx >= 0) {
-            const index = currentTurnFallbackIdx
-            const existing = prev[index]
-            const existingText = chatMessageText(existing).trim()
-
-            // The last assistant row is a sealed interim (a tool-call turn or a
-            // verify-on-stop candidate — `message.interim` fires for BOTH, see
-            // tui_gateway `_load_interim_assistant_messages`). When the final
-            // completion is the SAME turn's reply, settle it onto that interim
-            // instead of appending a second bubble. Continuity, not exact
-            // equality: streaming can drop characters and the final may add a
-            // trailing delta, so treat prefix-either-way as the same message.
-            // (mergeFinalAssistantText, via completeMessage, does the real
-            // text merge — replaces the interim's text with the full final.)
-            const finalContinuesInterim = Boolean(
-              existing.interim &&
-              finalText &&
-              existingText &&
-              (finalText === existingText || finalText.startsWith(existingText) || existingText.startsWith(finalText))
-            )
-
-            if (existing.pending || (!interimBoundaryPending && finalText && existingText === finalText)) {
-              nextMessages = prev.map((message, messageIndex) =>
-                messageIndex === index ? completeMessage(message) : message
-              )
-            } else if (interimBoundaryPending && (responsePreviewed || finalContinuesInterim)) {
-              // Settle the interim in place instead of creating a duplicate —
-              // the DB has one row, so the live UI must agree. Previously this
-              // was gated on `responsePreviewed` alone, so a NON-previewed
-              // tool-call turn whose final matched its sealed interim appended a
-              // second bubble (the "renders twice: partial first copy + clean
-              // final" bug, #63679). `finalContinuesInterim` closes that gap
-              // for ordinary tool-call turns while `responsePreviewed` still
-              // covers the verify-on-stop continuation-budget case even when the
-              // final text was rewritten and no longer shares a prefix.
-              nextMessages = prev.map((message, messageIndex) =>
-                messageIndex === index ? completeMessage(message) : message
-              )
-            } else if (finalText || reasoning?.trim() || completionError) {
-              nextMessages = [...prev, newAssistantFromCompletion()]
-            }
-          } else if (finalText || reasoning?.trim() || completionError) {
-            nextMessages = [...prev, newAssistantFromCompletion()]
-          }
-        }
-
-        const lastUserIdxAfter = nextMessages.findLastIndex(m => m.role === 'user' && !m.hidden)
-
-        const hasInlineError = nextMessages
-          .slice(lastUserIdxAfter + 1)
-          .some(m => m.role === 'assistant' && m.error && !m.hidden)
-
-        const lastVisible = [...nextMessages].reverse().find(m => !m.hidden)
-        const unresolvedUserTail = lastVisible?.role === 'user'
-        shouldHydrate =
-          !completionError &&
-          !hasInlineError &&
-          !unresolvedUserTail &&
-          (!state.sawAssistantPayload || (!finalText && !reasoning?.trim()))
-
-        return {
-          ...state,
-          messages: nextMessages,
-          streamId: null,
-          pendingBranchGroup: null,
-          awaitingResponse: false,
-          busy: false,
-          interrupted: false,
-          needsInput: false,
-          interimBoundaryPending: false,
-          turnConfirmedByServer: false,
-          turnStartedAt: null
-        }
-      },
-      undefined,
-      profile
+        },
+        undefined,
+        profile
       )
 
       // Persistence / mid-turn disk-full failures land as a terminal frame with
@@ -796,8 +815,11 @@ export function useMessageStream({
 
       scheduleSessionsRefresh()
 
-      if (compactedTurnRef.current.delete(sessionId)) {
-        shouldHydrate = false
+      const compactedDuringTurn = compactionHydratePendingRef.current.delete(sessionId)
+      compactedTurnRef.current.delete(sessionId)
+
+      if (compactedDuringTurn) {
+        shouldHydrate = true
       }
 
       if (shouldHydrate) {
@@ -888,7 +910,9 @@ export function useMessageStream({
     appendReasoningDelta,
     activeSessionIdRef,
     compactedTurnRef,
+    compactionHydratePendingRef,
     evictSessionRuntime,
+    hydrateFromStoredSession,
     lastCwdInfoSessionRef,
     nativeSubagentSessionsRef,
     completeAssistantMessage,

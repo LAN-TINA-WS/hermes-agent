@@ -27,7 +27,11 @@ _IS_WINDOWS = platform.system() == "Windows"
 from pathlib import Path
 from typing import Dict, Optional, Any
 
-from hermes_cli._subprocess_compat import windows_detach_popen_kwargs
+from hermes_cli._subprocess_compat import (
+    resolve_node_command,
+    windows_detach_popen_kwargs,
+    windows_hide_flags,
+)
 from hermes_constants import (
     find_node_executable,
     get_hermes_dir,
@@ -371,7 +375,8 @@ def check_whatsapp_requirements() -> bool:
             [_node, "--version"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
-            timeout=5
+            timeout=5,
+            creationflags=windows_hide_flags(),
         )
         return result.returncode == 0
     except Exception:
@@ -512,7 +517,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
         
         This launches the Node.js bridge process and waits for it to be ready.
         """
-        if not check_whatsapp_requirements():
+        if not await asyncio.to_thread(check_whatsapp_requirements):
             logger.warning("[%s] Node.js not found. WhatsApp requires Node.js.", self.name)
             self._set_fatal_error(
                 "whatsapp_node_missing",
@@ -585,18 +590,24 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
                 print(f"[{self.name}] Installing WhatsApp bridge dependencies...")
                 # Resolve npm path so Windows uses npm.cmd from the
                 # Hermes-managed portable Node before falling back to PATH.
-                _npm_bin = find_node_executable("npm") or "npm"
+                _npm_bin = find_node_executable("npm") or resolve_node_command("npm", [])[0]
                 try:
                     # Read timeout from environment variable, default to 300 seconds (5 minutes)
-                    # to accommodate slower systems like Unraid NAS
+                    # to accommodate slower systems like Unraid NAS. Run off the asyncio event
+                    # loop so slow/cold installs never stall heartbeats or trigger the
+                    # shutdown watchdog.
                     npm_install_timeout = env_int("WHATSAPP_NPM_INSTALL_TIMEOUT", 300)
-                    install_result = subprocess.run(
+                    install_result = await asyncio.to_thread(
+                        subprocess.run,
                         [_npm_bin, "install", "--silent"],
                         cwd=str(bridge_dir),
                         capture_output=True,
-                        text=True, encoding='utf-8', errors='replace',
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
                         timeout=npm_install_timeout,
                         env=with_hermes_node_path(),
+                        creationflags=windows_hide_flags(),
                     )
                     if install_result.returncode != 0:
                         print(f"[{self.name}] npm install failed: {install_result.stderr}")
@@ -662,9 +673,9 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             except Exception:
                 pass  # Bridge not running, start a new one
             
-            # Kill any orphaned bridge from a previous gateway run
-            _kill_stale_bridge_by_pidfile(self._session_path)
-            _kill_port_process(self._bridge_port)
+            # Kill any orphaned bridge from a previous gateway run without blocking the event loop
+            await asyncio.to_thread(_kill_stale_bridge_by_pidfile, self._session_path)
+            await asyncio.to_thread(_kill_port_process, self._bridge_port)
             await asyncio.sleep(1)
             
             # Start the bridge process in its own process group.
@@ -768,6 +779,7 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             if not http_ready:
                 print(f"[{self.name}] Bridge HTTP server did not start in 15s")
                 print(f"[{self.name}] Check log: {self._bridge_log}")
+                await self._cleanup_failed_bridge()
                 self._close_bridge_log()
                 return False
             
@@ -817,9 +829,51 @@ class WhatsAppAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
             return False
         finally:
             if not self._running:
+                await self._cleanup_failed_bridge()
                 if lock_acquired:
                     self._release_platform_lock()
                 self._close_bridge_log()
+
+    async def _cleanup_failed_bridge(self) -> None:
+        """Terminate and reap a bridge subprocess spawned during a failed connect()."""
+        proc = self._bridge_process
+        if proc is None:
+            return
+        self._bridge_process = None
+        try:
+            if proc.poll() is None:
+                try:
+                    await asyncio.to_thread(_terminate_bridge_process, proc, force=False)
+                except (ProcessLookupError, PermissionError, OSError):
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                try:
+                    await asyncio.to_thread(proc.wait, 2)
+                except subprocess.TimeoutExpired:
+                    try:
+                        await asyncio.to_thread(_terminate_bridge_process, proc, force=True)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        await asyncio.to_thread(proc.wait, 2)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    await asyncio.to_thread(proc.wait, 1)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("[%s] Error cleaning up failed bridge process: %s", self.name, exc)
+        try:
+            (self._session_path / "bridge.pid").unlink(missing_ok=True)
+        except OSError:
+            pass
     
     def _close_bridge_log(self) -> None:
         """Close the bridge log file handle if open."""

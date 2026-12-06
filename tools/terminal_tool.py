@@ -3242,18 +3242,32 @@ def check_terminal_requirements() -> bool:
             return True
 
         elif env_type == "docker":
+            from hermes_cli._subprocess_compat import windows_hide_flags
             from tools.environments.docker import find_docker
             docker = find_docker()
             if not docker:
                 logger.error("Docker executable not found in PATH or common install locations")
                 return False
-            result = subprocess.run([docker, "version"], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+            result = subprocess.run(
+                [docker, "version"],
+                capture_output=True,
+                timeout=5,
+                stdin=subprocess.DEVNULL,
+                creationflags=windows_hide_flags(),
+            )
             return result.returncode == 0
 
         elif env_type == "singularity":
+            from hermes_cli._subprocess_compat import windows_hide_flags
             executable = shutil.which("apptainer") or shutil.which("singularity")
             if executable:
-                result = subprocess.run([executable, "--version"], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+                result = subprocess.run(
+                    [executable, "--version"],
+                    capture_output=True,
+                    timeout=5,
+                    stdin=subprocess.DEVNULL,
+                    creationflags=windows_hide_flags(),
+                )
                 return result.returncode == 0
             return False
 

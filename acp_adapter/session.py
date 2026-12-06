@@ -620,6 +620,7 @@ class SessionManager:
             if not isinstance(cfg, dict) or cfg.get("enabled", True) is not False
         ]
 
+        effective_model = model or default_model
         kwargs = {
             "platform": "acp",
             "enabled_toolsets": _expand_acp_enabled_toolsets(
@@ -629,21 +630,53 @@ class SessionManager:
             "quiet_mode": True,
             "session_id": session_id,
             "session_db": self._get_db(),
-            "model": model or default_model,
+            "model": effective_model,
         }
 
+        runtime: dict = {}
         try:
-            runtime = resolve_runtime_provider(requested=requested_provider or config_provider)
+            try:
+                runtime = resolve_runtime_provider(
+                    requested=requested_provider or config_provider,
+                    target_model=effective_model or None,
+                )
+            except TypeError as exc:
+                if "target_model" not in str(exc):
+                    raise
+                runtime = resolve_runtime_provider(
+                    requested=requested_provider or config_provider,
+                )
+            resolved_api_mode = api_mode or runtime.get("api_mode")
+            if not resolved_api_mode and runtime.get("bedrock_anthropic"):
+                resolved_api_mode = "anthropic_messages"
             kwargs.update(
                 {
                     "provider": runtime.get("provider"),
-                    "api_mode": api_mode or runtime.get("api_mode"),
+                    "requested_provider": (
+                        runtime.get("requested_provider")
+                        or requested_provider
+                        or config_provider
+                    ),
+                    "api_mode": resolved_api_mode,
                     "base_url": base_url or runtime.get("base_url"),
                     "api_key": runtime.get("api_key"),
                     "command": runtime.get("command"),
                     "args": list(runtime.get("args") or []),
+                    "credential_pool": runtime.get("credential_pool"),
                 }
             )
+            request_overrides: dict = {}
+            if isinstance(runtime.get("request_overrides"), dict):
+                request_overrides = dict(runtime["request_overrides"])
+            extra_headers = runtime.get("extra_headers")
+            if isinstance(extra_headers, dict) and extra_headers:
+                merged_extra_headers = dict(extra_headers)
+                existing_extra_headers = request_overrides.get("extra_headers")
+                if isinstance(existing_extra_headers, dict):
+                    merged_extra_headers.update(existing_extra_headers)
+                request_overrides["extra_headers"] = merged_extra_headers
+            if request_overrides:
+                kwargs["request_overrides"] = request_overrides
         except Exception:
             logger.debug("ACP session falling back to default provider resolution", exc_info=True)
 
@@ -673,6 +706,20 @@ class SessionManager:
             logger.debug("ACP: bounded MCP discovery wait failed", exc_info=True)
 
         agent = AIAgent(**kwargs)
+        if isinstance(runtime, dict):
+            if runtime.get("region"):
+                agent._bedrock_region = runtime["region"]
+            if isinstance(runtime.get("guardrail_config"), dict) and runtime["guardrail_config"]:
+                agent._bedrock_guardrail_config = dict(runtime["guardrail_config"])
+            if "bedrock_anthropic" in runtime:
+                agent._bedrock_anthropic = bool(runtime["bedrock_anthropic"])
+            if isinstance(runtime.get("extra_headers"), dict) and runtime["extra_headers"]:
+                agent._runtime_extra_headers = dict(runtime["extra_headers"])
+                client_kwargs = getattr(agent, "_client_kwargs", None)
+                if isinstance(client_kwargs, dict):
+                    hdrs = dict(client_kwargs.get("default_headers") or {})
+                    hdrs.update(runtime["extra_headers"])
+                    client_kwargs["default_headers"] = hdrs
         # Codex app-server sessions are spawned lazily on the first turn. Stamp
         # the ACP workspace onto the agent so the Codex runtime starts from the
         # editor/session cwd instead of the Hermes daemon's process cwd.

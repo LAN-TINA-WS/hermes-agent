@@ -56,7 +56,9 @@ import {
   applyBranchVisibility,
   applyReloadOptimistic,
   applyRewindOptimistic,
+  canFallbackToPlainResend,
   finalizeInterruptedMessages,
+  isStaleTargetError,
   planEdit,
   planReload,
   planRestore,
@@ -788,9 +790,25 @@ export function usePromptActions({
           updateSessionState(id, state => {
             const message = state.messages.find(candidate => candidate.id === messageId)
 
-            return message
-              ? { ...state, messages: [...state.messages.filter(candidate => candidate.id !== messageId), message] }
-              : state
+            if (!message) {
+              return state
+            }
+
+            // Tag queued redirect bubbles as non-rewindable while queued so an
+            // earlier turn's `message.complete { user_row_id }` never mis-stamps
+            // onto them (and they stay un-rewindable until their own turn starts).
+            const queuedMessage: ChatMessage = {
+              ...message,
+              id: message.id.startsWith('user-redirect-queued-')
+                ? message.id
+                : message.id.replace(/^user-/, 'user-redirect-queued-'),
+              rewindable: false
+            }
+
+            return {
+              ...state,
+              messages: [...state.messages.filter(candidate => candidate.id !== messageId), queuedMessage]
+            }
           })
 
         try {
@@ -861,18 +879,88 @@ export function usePromptActions({
     [activeSessionIdRef, appendSessionTextMessage, requestGateway, selectedStoredSessionIdRef, updateSessionState]
   )
 
+  const readSessionMessages = useCallback(
+    (sessionId: string): ChatMessage[] => $sessionStates.get()[sessionId]?.messages ?? $messages.get(),
+    []
+  )
+
+  const recoverStaleRuntimeForRewind = useCallback(
+    async (
+      previousSessionId: string,
+      targetStoredId: string | null,
+      optimisticState: ClientSessionState | undefined
+    ): Promise<string | null> => {
+      if (!targetStoredId || selectedStoredSessionIdRef.current !== targetStoredId) {
+        return null
+      }
+
+      const resumeProfile = await resolveSessionProfile(targetStoredId)
+
+      if (selectedStoredSessionIdRef.current !== targetStoredId) {
+        return null
+      }
+
+      const resumed = await requestGateway<{ session_id: string }>('session.resume', {
+        session_id: targetStoredId,
+        source: 'desktop',
+        omit_messages: true,
+        ...(resumeProfile ? { profile: resumeProfile } : {})
+      })
+
+      const recoveredId = resumed?.session_id
+
+      if (!recoveredId || selectedStoredSessionIdRef.current !== targetStoredId) {
+        return null
+      }
+
+      activeSessionIdRef.current = recoveredId
+      setActiveSessionId(recoveredId)
+
+      if (recoveredId !== previousSessionId) {
+        const snapshot = optimisticState ?? $sessionStates.get()[previousSessionId]
+
+        if (snapshot) {
+          discardQueuedDeltas?.(recoveredId)
+          bumpTurnGeneration(recoveredId)
+          updateSessionState(
+            recoveredId,
+            state => ({
+              ...snapshot,
+              storedSessionId: targetStoredId ?? snapshot.storedSessionId ?? state.storedSessionId
+            }),
+            targetStoredId
+          )
+        }
+
+        evictSessionRuntime?.(previousSessionId)
+      }
+
+      return recoveredId
+    },
+    [
+      activeSessionIdRef,
+      bumpTurnGeneration,
+      discardQueuedDeltas,
+      evictSessionRuntime,
+      requestGateway,
+      selectedStoredSessionIdRef,
+      updateSessionState
+    ]
+  )
+
   const reloadFromMessage = useCallback(
     async (parentId: string | null) => {
       // Ref, not the closure-captured prop — a truncating resubmit aimed at a
       // stale session deletes the wrong transcript.
       const sessionId = activeSessionIdRef.current
-      const lockKey = canonicalSubmitLockKey(selectedStoredSessionIdRef.current, sessionId)
+      const targetStoredId = selectedStoredSessionIdRef.current
+      const lockKey = canonicalSubmitLockKey(targetStoredId, sessionId)
 
       if (!sessionId || $busy.get() || _submitInFlight.has(lockKey)) {
         return
       }
 
-      const previousMessages = $messages.get()
+      const previousMessages = readSessionMessages(sessionId)
       const plan = planReload(previousMessages, parentId)
 
       if (!plan) {
@@ -881,22 +969,26 @@ export function usePromptActions({
 
       _submitInFlight.add(lockKey)
 
+      let effectiveSessionId = sessionId
       let previousState: ClientSessionState | undefined
+      let optimisticState: ClientSessionState | undefined
 
       discardQueuedDeltas?.(sessionId)
       bumpTurnGeneration(sessionId)
       clearNotifications()
       updateSessionState(sessionId, state => {
         previousState = state
+        const next = applyReloadOptimistic(state, plan)
+        optimisticState = next
 
-        return applyReloadOptimistic(state, plan)
+        return next
       })
 
-      try {
-        await requestGateway(
+      const sendReload = (sid: string) =>
+        requestGateway(
           'prompt.submit',
           {
-            session_id: sessionId,
+            session_id: sid,
             text: plan.text,
             ...truncateSubmitParams(plan.truncateOrdinal, {
               expectedText: plan.expectedText,
@@ -905,8 +997,28 @@ export function usePromptActions({
           },
           PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
         )
+
+      try {
+        await sendReload(effectiveSessionId)
       } catch (err) {
-        updateSessionState(sessionId, state => ({
+        let surfaced = err
+
+        if (isSessionNotFoundError(surfaced)) {
+          try {
+            const recoveredId = await recoverStaleRuntimeForRewind(effectiveSessionId, targetStoredId, optimisticState)
+
+            if (recoveredId) {
+              effectiveSessionId = recoveredId
+              await sendReload(recoveredId)
+
+              return
+            }
+          } catch (retryErr) {
+            surfaced = retryErr
+          }
+        }
+
+        updateSessionState(effectiveSessionId, state => ({
           ...state,
           busy: false,
           awaitingResponse: false,
@@ -915,7 +1027,7 @@ export function usePromptActions({
           pendingBranchGroup: previousState?.pendingBranchGroup ?? null,
           sawAssistantPayload: previousState?.sawAssistantPayload ?? false
         }))
-        notifyError(err, copy.regenerateFailed)
+        notifyError(surfaced, copy.regenerateFailed)
       } finally {
         _submitInFlight.delete(lockKey)
       }
@@ -925,6 +1037,8 @@ export function usePromptActions({
       bumpTurnGeneration,
       copy.regenerateFailed,
       discardQueuedDeltas,
+      readSessionMessages,
+      recoverStaleRuntimeForRewind,
       requestGateway,
       selectedStoredSessionIdRef,
       updateSessionState
@@ -961,13 +1075,14 @@ export function usePromptActions({
         throw new Error(translateNow('chatExtras.noActiveSessionRestore'))
       }
 
-      const lockKey = canonicalSubmitLockKey(selectedStoredSessionIdRef.current, sessionId)
+      const targetStoredId = selectedStoredSessionIdRef.current
+      const lockKey = canonicalSubmitLockKey(targetStoredId, sessionId)
 
       if (_submitInFlight.has(lockKey)) {
         return
       }
 
-      const messages = $messages.get()
+      const messages = readSessionMessages(sessionId)
       const plan = planRestore(messages, messageId, target)
 
       _submitInFlight.add(lockKey)
@@ -982,7 +1097,7 @@ export function usePromptActions({
       setSessionWaitStatus(sessionId, null)
       clearAllPrompts(sessionId)
       clearClarifyRequest(undefined, sessionId)
-      clearInFlightTurnJournal(selectedStoredSessionIdRef.current)
+      clearInFlightTurnJournal(targetStoredId)
       discardQueuedDeltas?.(sessionId)
       bumpTurnGeneration(sessionId)
 
@@ -991,35 +1106,83 @@ export function usePromptActions({
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
-      updateSessionState(sessionId, state => applyRewindOptimistic(state, plan.sourceIndex, undefined, wasBusy))
+      let effectiveSessionId = sessionId
+      let optimisticState: ClientSessionState | undefined
+
+      updateSessionState(sessionId, state => {
+        const next = applyRewindOptimistic(state, plan.sourceIndex, undefined, wasBusy)
+        optimisticState = next
+
+        return next
+      })
+
+      const canFallbackPlainResend = canFallbackToPlainResend(messages, plan)
+
+      const clearInterruptedLatch = (sid: string) => {
+        if (wasBusy) {
+          updateSessionState(sid, state => (state.interrupted ? { ...state, interrupted: false } : state))
+        }
+      }
 
       try {
-        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, wasBusy, {
+        await submitRewindPrompt(effectiveSessionId, plan.text, plan.truncateOrdinal, wasBusy, {
           expectedText: plan.expectedText,
           rowId: plan.rowId
         })
 
-        if (wasBusy) {
-          updateSessionState(sessionId, state => (state.interrupted ? { ...state, interrupted: false } : state))
-        }
+        clearInterruptedLatch(effectiveSessionId)
       } catch (err) {
+        let surfaced = err
+
+        if (isSessionNotFoundError(surfaced)) {
+          try {
+            const recoveredId = await recoverStaleRuntimeForRewind(effectiveSessionId, targetStoredId, optimisticState)
+
+            if (recoveredId) {
+              effectiveSessionId = recoveredId
+
+              await submitRewindPrompt(recoveredId, plan.text, plan.truncateOrdinal, false, {
+                expectedText: plan.expectedText,
+                rowId: plan.rowId
+              })
+
+              clearInterruptedLatch(recoveredId)
+
+              return
+            }
+          } catch (retryErr) {
+            surfaced = retryErr
+          }
+        }
+
+        if (canFallbackPlainResend && isStaleTargetError(surfaced)) {
+          try {
+            await submitRewindPrompt(effectiveSessionId, plan.text, undefined, false)
+            clearInterruptedLatch(effectiveSessionId)
+
+            return
+          } catch (retryErr) {
+            surfaced = retryErr
+          }
+        }
+
         // The rewind never landed (e.g. the gateway stayed busy past the retry
         // deadline or target mismatch). Roll the optimistic truncation back to
         // the full original history so the UI doesn't desync from what's persisted.
-        if (activeSessionIdRef.current === sessionId) {
+        if (activeSessionIdRef.current === effectiveSessionId) {
           setMutableRef(busyRef, false)
           setBusy(false)
           setAwaitingResponse(false)
         }
 
-        updateSessionState(sessionId, state => ({
+        updateSessionState(effectiveSessionId, state => ({
           ...state,
           busy: false,
           awaitingResponse: false,
           interrupted: false,
           messages
         }))
-        throw err
+        throw surfaced
       } finally {
         _submitInFlight.delete(lockKey)
       }
@@ -1029,6 +1192,8 @@ export function usePromptActions({
       bumpTurnGeneration,
       busyRef,
       discardQueuedDeltas,
+      readSessionMessages,
+      recoverStaleRuntimeForRewind,
       selectedStoredSessionIdRef,
       submitRewindPrompt,
       updateSessionState
@@ -1040,8 +1205,9 @@ export function usePromptActions({
       // Ref, not the closure-captured prop — an edit rewinds and resubmits, so
       // a stale target rewrites the wrong session's history.
       const sessionId = activeSessionIdRef.current
-      const lockKey = canonicalSubmitLockKey(selectedStoredSessionIdRef.current, sessionId)
-      const messages = $messages.get()
+      const targetStoredId = selectedStoredSessionIdRef.current
+      const lockKey = canonicalSubmitLockKey(targetStoredId, sessionId)
+      const messages = sessionId ? readSessionMessages(sessionId) : []
       const plan = sessionId ? planEdit(messages, edited) : null
 
       if (!sessionId || !plan || _submitInFlight.has(lockKey)) {
@@ -1060,7 +1226,7 @@ export function usePromptActions({
       setSessionWaitStatus(sessionId, null)
       clearAllPrompts(sessionId)
       clearClarifyRequest(undefined, sessionId)
-      clearInFlightTurnJournal(selectedStoredSessionIdRef.current)
+      clearInFlightTurnJournal(targetStoredId)
       discardQueuedDeltas?.(sessionId)
       bumpTurnGeneration(sessionId)
 
@@ -1069,39 +1235,60 @@ export function usePromptActions({
       setMutableRef(busyRef, true)
       setBusy(true)
       setAwaitingResponse(true)
-      updateSessionState(sessionId, state => applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage, wasBusy))
+      let effectiveSessionId = sessionId
+      let optimisticState: ClientSessionState | undefined
 
-      const isStaleTargetError = (err: unknown) =>
-        /no longer in session history|not in session history/i.test(err instanceof Error ? err.message : String(err))
+      updateSessionState(sessionId, state => {
+        const next = applyRewindOptimistic(state, plan.sourceIndex, plan.editedMessage, wasBusy)
+        optimisticState = next
 
-      // Only allow a non-truncating resend when editing an unpersisted trailing
-      // user prompt with no reply yet — never on an earlier or persisted turn
-      // (doing so after compaction would append to the end while UI looks cut).
-      const canFallbackPlainResend =
-        !plan.isFailedTurn &&
-        plan.rowId === undefined &&
-        messages.slice(plan.sourceIndex + 1).every(m => m.role === 'system')
+        return next
+      })
+
+      const canFallbackPlainResend = canFallbackToPlainResend(messages, plan)
+
+      const clearInterruptedLatch = (sid: string) => {
+        if (wasBusy) {
+          updateSessionState(sid, state => (state.interrupted ? { ...state, interrupted: false } : state))
+        }
+      }
 
       try {
-        await submitRewindPrompt(sessionId, plan.text, plan.truncateOrdinal, wasBusy, {
+        await submitRewindPrompt(effectiveSessionId, plan.text, plan.truncateOrdinal, wasBusy, {
           expectedText: plan.expectedText,
           rowId: plan.rowId
         })
 
-        if (wasBusy) {
-          updateSessionState(sessionId, state => (state.interrupted ? { ...state, interrupted: false } : state))
-        }
+        clearInterruptedLatch(effectiveSessionId)
       } catch (err) {
         let surfaced = err
 
-        if (canFallbackPlainResend && isStaleTargetError(err)) {
+        if (isSessionNotFoundError(surfaced)) {
+          try {
+            const recoveredId = await recoverStaleRuntimeForRewind(effectiveSessionId, targetStoredId, optimisticState)
+
+            if (recoveredId) {
+              effectiveSessionId = recoveredId
+
+              await submitRewindPrompt(recoveredId, plan.text, plan.truncateOrdinal, false, {
+                expectedText: plan.expectedText,
+                rowId: plan.rowId
+              })
+
+              clearInterruptedLatch(recoveredId)
+
+              return
+            }
+          } catch (retryErr) {
+            surfaced = retryErr
+          }
+        }
+
+        if (canFallbackPlainResend && isStaleTargetError(surfaced)) {
           try {
             // Already interrupted on the first attempt — submit as a plain resend.
-            await submitRewindPrompt(sessionId, plan.text, undefined, false)
-
-            if (wasBusy) {
-              updateSessionState(sessionId, state => (state.interrupted ? { ...state, interrupted: false } : state))
-            }
+            await submitRewindPrompt(effectiveSessionId, plan.text, undefined, false)
+            clearInterruptedLatch(effectiveSessionId)
 
             return
           } catch (retryErr) {
@@ -1112,13 +1299,13 @@ export function usePromptActions({
         // Roll the optimistic edit/truncation back to the original history so the
         // UI stays in sync with what's persisted instead of stranding a partial
         // timeline.
-        if (activeSessionIdRef.current === sessionId) {
+        if (activeSessionIdRef.current === effectiveSessionId) {
           setMutableRef(busyRef, false)
           setBusy(false)
           setAwaitingResponse(false)
         }
 
-        updateSessionState(sessionId, state => ({
+        updateSessionState(effectiveSessionId, state => ({
           ...state,
           busy: false,
           awaitingResponse: false,
@@ -1136,6 +1323,8 @@ export function usePromptActions({
       busyRef,
       copy.editFailed,
       discardQueuedDeltas,
+      readSessionMessages,
+      recoverStaleRuntimeForRewind,
       selectedStoredSessionIdRef,
       submitRewindPrompt,
       updateSessionState

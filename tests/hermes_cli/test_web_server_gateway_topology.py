@@ -131,10 +131,11 @@ class TestStatusEndpointTopology:
         # The per-gateway detail (host ports) is loopback-only recon.
         assert data["gateways"] == [{"profile": "default", "ports": {}}]
 
-    def test_profile_names_and_mode_public_when_auth_gated(self, monkeypatch):
-        # Profile NAMES + gateway_mode are low-sensitivity product surface: the
-        # Hermes Cloud Portal reads /api/status over the network (a gated bind)
-        # to render the profile list, so they must survive the auth gate.
+    def test_profile_names_withheld_and_mode_public_when_auth_gated(self, monkeypatch):
+        # Unauthenticated /api/status under auth_required=True must withhold
+        # ``profiles`` (no anonymous profile enumeration) alongside host-local
+        # recon (``gateways``, ``hermes_home``, ``gateway_pid``), while keeping
+        # low-sensitivity ``gateway_mode`` public for liveness probes.
         monkeypatch.setattr(
             web_server, "_collect_profile_gateway_topology",
             lambda: {
@@ -148,9 +149,9 @@ class TestStatusEndpointTopology:
             resp = self.client.get("/api/status")
             assert resp.status_code == 200
             data = resp.json()
-            assert data["profiles"] == ["default", "coder"]
+            assert "profiles" not in data
             assert data["gateway_mode"] == "multiplex"
-            # But the per-gateway detail (host ports = recon) stays gated,
+            # Per-gateway detail (host ports = recon) stays gated,
             # alongside hermes_home / gateway_pid.
             assert "gateways" not in data
             assert "hermes_home" not in data

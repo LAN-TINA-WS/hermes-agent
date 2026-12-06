@@ -4734,7 +4734,10 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
     expect(activeSessionIdRef.current).toBe('rt-B')
     // Must have attempted to resume stored-A (the snapshot), NEVER stored-B.
     expect(requestGateway).toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: 'stored-A' }))
-    expect(requestGateway).not.toHaveBeenCalledWith('session.resume', expect.objectContaining({ session_id: 'stored-B' }))
+    expect(requestGateway).not.toHaveBeenCalledWith(
+      'session.resume',
+      expect.objectContaining({ session_id: 'stored-B' })
+    )
 
     // Also test cancelRun does not clear B's busy state on failure after switch.
     const cancelPromise = cancelFn()
@@ -4799,7 +4802,14 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
             role: 'assistant',
             pending: true,
             parts: [
-              { type: 'tool-call', toolCallId: 'tc-1', toolName: 'terminal', args: {} as never, argsText: '{}', result: 'ok' },
+              {
+                type: 'tool-call',
+                toolCallId: 'tc-1',
+                toolName: 'terminal',
+                args: {} as never,
+                argsText: '{}',
+                result: 'ok'
+              },
               textPart('already ran step 1')
             ]
           }
@@ -4860,11 +4870,7 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
     try {
       let handle: HarnessHandle | null = null
       await actRender(
-        <Harness
-          onReady={h => (handle = h)}
-          refreshSessions={async () => undefined}
-          requestGateway={requestGateway}
-        />
+        <Harness onReady={h => (handle = h)} refreshSessions={async () => undefined} requestGateway={requestGateway} />
       )
 
       await handle!.cancelRun()
@@ -5024,5 +5030,254 @@ describe('usePromptActions Track 5 regressions (P0-3, P0-4, P1-1, P1-2, P1-3)', 
 
     expect(busyRef.current).toBe(true)
     expect($busy.get()).toBe(true)
+  })
+})
+
+describe('usePromptActions rewind parity & /compress rotation regressions', () => {
+  beforeEach(() => {
+    $busy.set(false)
+    $messages.set([])
+    clearAllSessionStates()
+    clearNotifications()
+  })
+
+  afterEach(() => {
+    cleanup()
+    $busy.set(false)
+    $messages.set([])
+    clearAllSessionStates()
+    clearNotifications()
+    vi.restoreAllMocks()
+  })
+
+  it('reads live $sessionStates messages over stale rAF-deferred $messages on restoreToMessage', async () => {
+    const requestGateway = vi.fn(async () => ({}) as never)
+    // Stale $messages lacks rowId; live $sessionStates already carries stamped rowId=77
+    $messages.set([{ id: 'user-live', role: 'user', parts: [textPart('check live state')] }])
+    publishSessionState(
+      RUNTIME_SESSION_ID,
+      createClientSessionState('stored-live', [
+        { id: 'user-live', rowId: 77, role: 'user', parts: [textPart('check live state')] },
+        { id: 'a-live', role: 'assistant', parts: [textPart('reply')] }
+      ])
+    )
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId="stored-live"
+      />
+    )
+
+    await handle!.restoreToMessage('user-live')
+
+    expect(requestGateway).toHaveBeenCalledWith(
+      'prompt.submit',
+      {
+        session_id: RUNTIME_SESSION_ID,
+        text: 'check live state',
+        truncate_before_user_ordinal: 0,
+        confirm_empty_truncate: true,
+        truncate_before_row_id: 77,
+        truncate_expected_text: 'check live state'
+      },
+      1_800_000
+    )
+  })
+
+  it('supports plain resend fallback and session-not-found auto-resume on primary restoreToMessage', async () => {
+    let calls = 0
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'prompt.submit') {
+        calls += 1
+
+        if (calls === 1) {
+          throw new Error('session not found')
+        }
+
+        if (calls === 2) {
+          throw new Error('target user message is no longer in session history')
+        }
+
+        return { status: 'streaming' } as never
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: 'rt-recovered-99' } as never
+      }
+
+      return {} as never
+    })
+
+    $messages.set([{ id: 'user-unpersisted', role: 'user', parts: [textPart('resubmit me')] }])
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={$messages.get()}
+        storedSessionId="stored-recover-99"
+      />
+    )
+
+    await handle!.restoreToMessage('user-unpersisted')
+
+    expect(requestGateway).toHaveBeenCalledWith('session.resume', {
+      session_id: 'stored-recover-99',
+      source: 'desktop',
+      omit_messages: true
+    })
+    expect(requestGateway).toHaveBeenLastCalledWith(
+      'prompt.submit',
+      {
+        session_id: 'rt-recovered-99',
+        text: 'resubmit me'
+      },
+      1_800_000
+    )
+    expect(handle!.activeSessionIdRef.current).toBe('rt-recovered-99')
+  })
+
+  it('/compress passes rotated result.info.stored_session_id to updateSessionState and toChatMessages', async () => {
+    const updatedCalls: Array<{ messages: unknown[]; storedSessionId: null | string | undefined }> = []
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.compress') {
+        return {
+          info: { stored_session_id: 'stored-child-rotated' },
+          messages: [
+            { id: 1, role: 'user', session_id: 'stored-parent-old', content: 'old ancestor', timestamp: 1 },
+            { id: 2, role: 'user', session_id: 'stored-child-rotated', content: 'active after compress', timestamp: 2 }
+          ],
+          summary: { headline: 'Compressed' }
+        } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onUpdateState={(_sid, storedId, state) => {
+          updatedCalls.push({
+            messages: (state.messages as unknown[]) ?? [],
+            storedSessionId: storedId
+          })
+        }}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId="stored-parent-old"
+      />
+    )
+
+    await handle!.submitText('/compress')
+
+    const compressWrite = updatedCalls.find(entry => entry.storedSessionId === 'stored-child-rotated')
+    expect(compressWrite).toBeDefined()
+    const msgs = compressWrite!.messages as Array<{ id: string; rewindable?: boolean }>
+    expect(msgs.find(m => m.id === 'row-1-user')?.rewindable).toBe(false)
+    expect(msgs.find(m => m.id === 'row-2-user')?.rewindable).toBeUndefined()
+  })
+
+  it('P0-3: live image-only submit stores replayRefs + submittedText so restoring never sends base64 data URLs', async () => {
+    const dataUrl = `data:image/png;base64,${'B'.repeat(128)}`
+    let latestMessages: unknown[] = []
+
+    const requestGateway = vi.fn(async (method: string, _params?: Record<string, unknown>) => {
+      if (method === 'image.attach') {
+        return { attached: true, path: '/workspace/cat.png' } as never
+      }
+
+      return { status: 'streaming' } as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => {
+          latestMessages = (state.messages as unknown[]) ?? []
+        }}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        storedSessionId="stored-img-live"
+      />
+    )
+
+    const imageAttachment: ComposerAttachment = {
+      id: 'image:/local/cat.png',
+      kind: 'image',
+      label: 'cat.png',
+      path: '/local/cat.png',
+      previewUrl: dataUrl
+    }
+
+    await handle!.submitText('', { attachments: [imageAttachment] })
+
+    const optimisticUser = latestMessages[0] as {
+      attachmentRefs?: string[]
+      id: string
+      replayRefs?: string[]
+      submittedText?: string
+    }
+
+    expect(optimisticUser.attachmentRefs).toEqual([dataUrl])
+    expect(optimisticUser.replayRefs).toEqual(['@image:/workspace/cat.png'])
+    expect(optimisticUser.submittedText).toBeTruthy()
+    expect(optimisticUser.submittedText).not.toContain('data:image/')
+
+    // Seed live session state as idle and restore the live image-only turn
+    $busy.set(false)
+    publishSessionState(RUNTIME_SESSION_ID, createClientSessionState('stored-img-live', latestMessages as never))
+    requestGateway.mockClear()
+
+    await handle!.restoreToMessage(optimisticUser.id)
+
+    const submitCall = requestGateway.mock.calls.find(([method]) => method === 'prompt.submit')
+    expect(submitCall).toBeDefined()
+    const params = submitCall![1] as Record<string, unknown>
+    expect(String(params.text)).toContain('@image:/workspace/cat.png')
+    expect(String(params.text)).not.toContain('data:image/')
+    expect(String(params.truncate_expected_text)).not.toContain('data:image/')
+    expect(params.truncate_expected_text).toBe(optimisticUser.submittedText)
+  })
+
+  it('tags queued session.redirect bubbles as user-redirect-queued-* and rewindable=false so Turn 1 user_row_id cannot mis-stamp onto them', async () => {
+    let latestMessages: Array<{ id: string; rewindable?: boolean; role: string }> = []
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.redirect') {
+        return { status: 'queued' } as never
+      }
+
+      return {} as never
+    })
+
+    let handle: HarnessHandle | null = null
+    await actRender(
+      <Harness
+        onReady={h => (handle = h)}
+        onSeedState={state => {
+          latestMessages = (state.messages as Array<{ id: string; rewindable?: boolean; role: string }>) ?? []
+        }}
+        refreshSessions={async () => undefined}
+        requestGateway={requestGateway}
+        seedMessages={[
+          { id: 'u-turn-1', role: 'user', parts: [textPart('turn 1')] },
+          { id: 'a-stream-1', role: 'assistant', pending: true, parts: [textPart('streaming')] }
+        ]}
+      />
+    )
+
+    const accepted = await handle!.redirectPrompt('queued follow-up')
+    expect(accepted).toBe(true)
+    const tail = latestMessages[latestMessages.length - 1]
+    expect(tail.id.startsWith('user-redirect-queued-')).toBe(true)
+    expect(tail.rewindable).toBe(false)
   })
 })

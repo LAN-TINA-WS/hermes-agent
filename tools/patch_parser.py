@@ -247,17 +247,15 @@ def _count_occurrences(text: str, pattern: str) -> int:
     return count
 
 
-def _validate_operations(
+def _validate_operations_with_cache(
     operations: List[PatchOperation],
     file_ops: Any,
-) -> List[str]:
-    """Validate all operations without writing any files.
+) -> Tuple[List[str], dict]:
+    """Validate all operations without writing any files, caching initial reads.
 
-    Returns a list of error strings; an empty list means all operations
-    are valid and the apply phase can proceed safely.
-
-    For UPDATE operations, hunks are simulated in order so that later
-    hunks validate against post-earlier-hunk content (matching apply order).
+    Returns ``(errors, initial_reads)`` where ``initial_reads`` maps each
+    read file path to its initial on-disk content so the apply phase can avoid
+    a redundant ``read_file_raw`` call on unmutated files.
     """
     # Deferred import: breaks the patch_parser ↔ fuzzy_match circular dependency
     from tools.fuzzy_match import fuzzy_find_and_replace
@@ -271,6 +269,7 @@ def _validate_operations(
     # MOVE reads consult this overlay before hitting disk.
     pending_content: dict = {}   # path -> content produced by an earlier op
     removed_paths: set = set()   # paths a MOVE/DELETE has taken away
+    initial_reads: dict = {}     # path -> initial on-disk content from first read
 
     def _read(path: str):
         """Read a path honoring the pending-move overlay."""
@@ -281,6 +280,7 @@ def _validate_operations(
         r = file_ops.read_file_raw(path)
         if r.error:
             return None, r.error
+        initial_reads.setdefault(path, r.content)
         return r.content, None
 
     for op in operations:
@@ -388,6 +388,15 @@ def _validate_operations(
     if not errors and real_change_count == 0:
         errors.append("Patch contains no changes (only context lines were provided)")
 
+    return errors, initial_reads
+
+
+def _validate_operations(
+    operations: List[PatchOperation],
+    file_ops: Any,
+) -> List[str]:
+    """Validate all operations without writing any files."""
+    errors, _initial_reads = _validate_operations_with_cache(operations, file_ops)
     return errors
 
 
@@ -413,7 +422,7 @@ def apply_v4a_operations(operations: List[PatchOperation],
     from tools.file_operations import PatchResult
 
     # ---- Phase 1: validate ----
-    validation_errors = _validate_operations(operations, file_ops)
+    validation_errors, initial_reads = _validate_operations_with_cache(operations, file_ops)
     if validation_errors:
         return PatchResult(
             success=False,
@@ -434,12 +443,14 @@ def apply_v4a_operations(operations: List[PatchOperation],
     lsp_blocks: List[str] = []
     errors = []
     lint_results = {}
+    mutated_paths: set = set()
 
     for op in operations:
         try:
             if op.operation == OperationType.ADD:
                 result = _apply_add(op, file_ops)
                 if result[0]:
+                    mutated_paths.add(op.file_path)
                     files_created.append(op.file_path)
                     all_diffs.append(result[1])
                     if result[2]:
@@ -450,8 +461,10 @@ def apply_v4a_operations(operations: List[PatchOperation],
                     errors.append(f"Failed to add {op.file_path}: {result[1]}")
 
             elif op.operation == OperationType.DELETE:
-                result = _apply_delete(op, file_ops)
+                cached = None if op.file_path in mutated_paths else initial_reads.get(op.file_path)
+                result = _apply_delete(op, file_ops, initial_content=cached)
                 if result[0]:
+                    mutated_paths.add(op.file_path)
                     files_deleted.append(op.file_path)
                     all_diffs.append(result[1])
                 else:
@@ -460,14 +473,19 @@ def apply_v4a_operations(operations: List[PatchOperation],
             elif op.operation == OperationType.MOVE:
                 result = _apply_move(op, file_ops)
                 if result[0]:
+                    mutated_paths.add(op.file_path)
+                    if op.new_path:
+                        mutated_paths.add(op.new_path)
                     files_modified.append(f"{op.file_path} -> {op.new_path}")
                     all_diffs.append(result[1])
                 else:
                     errors.append(f"Failed to move {op.file_path}: {result[1]}")
 
             elif op.operation == OperationType.UPDATE:
-                result = _apply_update(op, file_ops)
+                cached = None if op.file_path in mutated_paths else initial_reads.get(op.file_path)
+                result = _apply_update(op, file_ops, initial_content=cached)
                 if result[0]:
+                    mutated_paths.add(op.file_path)
                     files_modified.append(op.file_path)
                     all_diffs.append(result[1])
                     if result[2]:
@@ -567,19 +585,27 @@ def _apply_add(op: PatchOperation, file_ops: Any) -> Tuple[bool, str, Optional[s
     return True, diff, getattr(result, "lsp_diagnostics", None), getattr(result, "lint", None)
 
 
-def _apply_delete(op: PatchOperation, file_ops: Any) -> Tuple[bool, str]:
+def _apply_delete(
+    op: PatchOperation,
+    file_ops: Any,
+    initial_content: Optional[str] = None,
+) -> Tuple[bool, str]:
     """Apply a delete file operation."""
-    # Read before deleting so we can produce a real unified diff.
-    # Validation already confirmed existence; this guards against races.
-    read_result = file_ops.read_file_raw(op.file_path)
-    if read_result.error:
-        return False, f"Cannot delete {op.file_path}: file not found"
+    # Reuse validated content when available; otherwise read before deleting so
+    # direct callers still get a real unified diff.
+    if initial_content is not None:
+        old_content = initial_content
+    else:
+        read_result = file_ops.read_file_raw(op.file_path)
+        if read_result.error:
+            return False, f"Cannot delete {op.file_path}: file not found"
+        old_content = read_result.content
 
     result = file_ops.delete_file(op.file_path)
     if result.error:
         return False, result.error
 
-    removed_lines = read_result.content.splitlines(keepends=True)
+    removed_lines = old_content.splitlines(keepends=True)
     diff = ''.join(difflib.unified_diff(
         removed_lines, [],
         fromfile=f"a/{op.file_path}",
@@ -598,7 +624,11 @@ def _apply_move(op: PatchOperation, file_ops: Any) -> Tuple[bool, str]:
     return True, diff
 
 
-def _apply_update(op: PatchOperation, file_ops: Any) -> Tuple[bool, str, Optional[str], Optional[dict]]:
+def _apply_update(
+    op: PatchOperation,
+    file_ops: Any,
+    initial_content: Optional[str] = None,
+) -> Tuple[bool, str, Optional[str], Optional[dict]]:
     """Apply an update file operation.
 
     Returns ``(success, diff_or_error, lsp_diagnostics, lint_result)`` — see
@@ -607,13 +637,16 @@ def _apply_update(op: PatchOperation, file_ops: Any) -> Tuple[bool, str, Optiona
     # Deferred import: breaks the patch_parser ↔ fuzzy_match circular dependency
     from tools.fuzzy_match import fuzzy_find_and_replace
 
-    # Read current content — raw so no line-number prefixes or per-line truncation
-    read_result = file_ops.read_file_raw(op.file_path)
+    if initial_content is not None:
+        current_content = initial_content
+    else:
+        # Read current content — raw so no line-number prefixes or per-line truncation
+        read_result = file_ops.read_file_raw(op.file_path)
 
-    if read_result.error:
-        return False, f"Cannot read file: {read_result.error}", None, None
+        if read_result.error:
+            return False, f"Cannot read file: {read_result.error}", None, None
 
-    current_content = read_result.content
+        current_content = read_result.content
 
     # Apply each hunk
     new_content = current_content

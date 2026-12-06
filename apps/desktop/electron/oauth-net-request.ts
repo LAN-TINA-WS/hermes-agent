@@ -14,4 +14,23 @@ function setJsonRequestHeaders(request) {
   request.setHeader('Content-Type', 'application/json')
 }
 
-export { serializeJsonBody, setJsonRequestHeaders }
+function buildFetchJsonHeaders({
+  contentType,
+  token,
+  bearer,
+  bodyLength
+}: {
+  contentType: string
+  token?: string | null
+  bearer?: string | null
+  bodyLength?: number | null
+}): Record<string, string> {
+  return {
+    'Content-Type': contentType,
+    ...(token ? { 'X-Hermes-Session-Token': token } : {}),
+    ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+    ...(bodyLength !== undefined && bodyLength !== null ? { 'Content-Length': String(bodyLength) } : {})
+  }
+}
+
+export { buildFetchJsonHeaders, serializeJsonBody, setJsonRequestHeaders }

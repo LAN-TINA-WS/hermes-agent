@@ -269,11 +269,22 @@ def strip_anthropic_cache_control(
 
 
 def strip_anthropic_tool_cache_control(tools: List[Dict[str, Any]] | None) -> List[Dict[str, Any]]:
-    """Return copied tools without request-local Anthropic cache markers."""
-    cleaned = copy.deepcopy(tools or [])
-    for tool in cleaned:
-        if isinstance(tool, dict):
-            tool.pop("cache_control", None)
+    """Return tools without request-local Anthropic cache markers (top-level COW).
+
+    ``cache_control`` is strictly a top-level key on each tool definition dict,
+    so only dicts that actually carry ``cache_control`` are shallow-copied;
+    unmarked nested JSON tool schemas stay shared without ``copy.deepcopy``.
+    """
+    if not tools:
+        return []
+    cleaned: List[Dict[str, Any]] = []
+    for tool in tools:
+        if isinstance(tool, dict) and "cache_control" in tool:
+            copied = dict(tool)
+            copied.pop("cache_control", None)
+            cleaned.append(copied)
+        else:
+            cleaned.append(tool)
     return cleaned
 
 
@@ -447,6 +458,8 @@ def build_prompt_cache_plan(
             mark_suffix=False,
             fallback_to_whole=True,
         )
+    if isinstance(planned_tools[-1], dict):
+        planned_tools[-1] = dict(planned_tools[-1])
     planned_tools[-1]["cache_control"] = dict(marker)
     for endpoint in _completed_transaction_endpoint_indexes(
         messages,

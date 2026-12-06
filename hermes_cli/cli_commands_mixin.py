@@ -28,7 +28,6 @@ from rich.markup import escape as _escape
 from rich.panel import Panel
 
 from hermes_constants import display_hermes_home, is_termux as _is_termux_environment
-from agent.turn_context import extract_api_content_sidecar
 from hermes_cli.browser_connect import (
     DEFAULT_BROWSER_CDP_URL,
     discover_local_cdp_url,
@@ -1332,6 +1331,8 @@ class CLICommandsMixin:
         # transactions (see #23254) instead of one txn per row. Best-effort
         # like the old loop — a failed copy still yields a usable branch.
         try:
+            from agent.turn_context import extract_api_content_sidecar
+
             self._session_db.append_messages_batch(
                 new_session_id,
                 [

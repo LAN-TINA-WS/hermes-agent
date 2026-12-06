@@ -63,7 +63,8 @@ router = APIRouter()
 
 def _ws_upgrade_authorized(ws: "WebSocket") -> bool:
     """Authorize a WebSocket upgrade by delegating to the dashboard's canonical
-    WS auth gate (``hermes_cli.web_server._ws_auth_ok``).
+    WS guards (``hermes_cli.web_server._ws_request_is_allowed`` +
+    ``_ws_auth_ok``) and runtime plugin-enabled check.
 
     Delegating (rather than re-implementing a ``_SESSION_TOKEN``-only check)
     means this endpoint transparently accepts whatever the core gate accepts
@@ -74,10 +75,10 @@ def _ws_upgrade_authorized(ws: "WebSocket") -> bool:
         ``buildWsUrl`` mints one per connect)
       * server-internal: the process-lifetime ``?internal=`` credential
 
-    The previous bespoke check only understood ``_SESSION_TOKEN``, so the
-    kanban live-events WS was rejected on every OAuth-gated deployment even
-    though the rest of the dashboard worked. Routing through the shared gate
-    also means this can never drift from core auth again.
+    Enforcing ``_ws_request_is_allowed`` closes Host/Origin DNS-rebinding and
+    peer-IP bypasses (since HTTP middlewares do not run on WS upgrades), and
+    checking the plugin runtime gate rejects upgrades when ``kanban`` has been
+    disabled.
 
     Imported lazily so the plugin still loads in test contexts where the
     dashboard ``web_server`` module isn't importable (e.g. the bare-FastAPI
@@ -91,7 +92,23 @@ def _ws_upgrade_authorized(ws: "WebSocket") -> bool:
         # testable; in production the dashboard module always imports
         # cleanly because it's the caller.
         return True
-    return bool(_ws._ws_auth_ok(ws))
+    req_allowed = getattr(_ws, "_ws_request_is_allowed", None)
+    if callable(req_allowed) and not req_allowed(ws):
+        return False
+    if not _ws._ws_auth_ok(ws):
+        return False
+    is_enabled = getattr(_ws, "_is_plugin_api_enabled", None)
+    if callable(is_enabled):
+        if not is_enabled("kanban"):
+            return False
+    else:
+        try:
+            from hermes_cli.plugins_cmd import _get_disabled_set
+            if "kanban" in _get_disabled_set():
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def _resolve_board(board: Optional[str]) -> Optional[str]:
@@ -2515,6 +2532,28 @@ def switch_board(slug: str):
 # the simplest and most robust approach; it adds a fraction of a percent
 # of CPU and has no shared state to synchronize across workers.
 _EVENT_POLL_SECONDS = 0.3
+# Periodic heartbeat sent on idle connections so silently dropped TCP peers
+# still surface as disconnect errors instead of leaking a polling task.
+_EVENT_HEARTBEAT_SECONDS = 15.0
+
+
+def _validate_and_resolve_profile(profiles_mod: Any, profile_name: str) -> tuple[str, Path]:
+    """Normalize, strictly validate, and containment-check a profile path.
+
+    Raises ``ValueError`` for malformed, reserved, or path-escaping names so
+    callers can surface HTTP 400 before touching the filesystem.
+    """
+    canon = profiles_mod.normalize_profile_name(profile_name)
+    profiles_mod.validate_profile_name(canon)
+    if canon == "default":
+        from hermes_constants import get_hermes_home  # type: ignore
+        return canon, Path(get_hermes_home())
+    profiles_root = profiles_mod._get_profiles_root().resolve()
+    profile_dir = profiles_mod.get_profile_dir(canon)
+    resolved_dir = profile_dir.resolve()
+    if resolved_dir.parent != profiles_root:
+        raise ValueError(f"Invalid profile path for {profile_name!r}")
+    return canon, profile_dir
 
 
 # ---------------------------------------------------------------------------
@@ -2570,13 +2609,10 @@ def update_profile_description(profile_name: str, payload: DescribeBody):
     """
     try:
         from hermes_cli import profiles as profiles_mod
-        canon = profiles_mod.normalize_profile_name(profile_name)
-        if canon == "default":
-            from hermes_constants import get_hermes_home  # type: ignore
-            from pathlib import Path as _Path
-            profile_dir = _Path(get_hermes_home())
-        else:
-            profile_dir = profiles_mod.get_profile_dir(canon)
+        try:
+            canon, profile_dir = _validate_and_resolve_profile(profiles_mod, profile_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not profile_dir.is_dir():
             raise HTTPException(status_code=404, detail=f"profile '{profile_name}' not found")
         text = (payload.description or "").strip()
@@ -2605,11 +2641,18 @@ def auto_describe_profile(profile_name: str, payload: DescribeAutoBody):
     config and retry without a page reload.
     """
     try:
+        from hermes_cli import profiles as profiles_mod
+        try:
+            canon, _profile_dir = _validate_and_resolve_profile(profiles_mod, profile_name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         from hermes_cli import profile_describer  # noqa: WPS433 (intentional)
         outcome = profile_describer.describe_profile(
-            profile_name,
+            canon,
             overwrite=bool(payload.overwrite),
         )
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"describer crashed: {exc}")
     return {
@@ -2752,13 +2795,17 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
         name = (payload.orchestrator_profile or "").strip()
         if name and profiles_mod is not None:
             try:
-                if not profiles_mod.profile_exists(name):
+                canon, profile_dir = _validate_and_resolve_profile(profiles_mod, name)
+                if canon != "default" and not profile_dir.is_dir():
                     raise HTTPException(
                         status_code=400,
                         detail=f"profile '{name}' does not exist",
                     )
+                name = canon
             except HTTPException:
                 raise
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception:
                 pass  # fail open if the lookup itself errors
         kanban_section["orchestrator_profile"] = name
@@ -2767,13 +2814,17 @@ def set_orchestration_settings(payload: OrchestrationSettingsBody):
         name = (payload.default_assignee or "").strip()
         if name and profiles_mod is not None:
             try:
-                if not profiles_mod.profile_exists(name):
+                canon, profile_dir = _validate_and_resolve_profile(profiles_mod, name)
+                if canon != "default" and not profile_dir.is_dir():
                     raise HTTPException(
                         status_code=400,
                         detail=f"profile '{name}' does not exist",
                     )
+                name = canon
             except HTTPException:
                 raise
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
             except Exception:
                 pass
         kanban_section["default_assignee"] = name
@@ -2849,12 +2900,56 @@ async def stream_events(ws: WebSocket):
             finally:
                 conn.close()
 
-        while True:
-            cursor, events = await asyncio.to_thread(_fetch_new, cursor)
-            if events:
-                await ws.send_json({"events": events, "cursor": cursor})
-            await asyncio.sleep(_EVENT_POLL_SECONDS)
-    except WebSocketDisconnect:
+        async def _watch_disconnect() -> None:
+            """Await client frames so ASGI surfaces WebSocketDisconnect even
+            when the board is idle and the server sends no event frames."""
+            try:
+                while True:
+                    msg = await ws.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        return
+            except WebSocketDisconnect:
+                return
+            except RuntimeError:
+                return
+
+        recv_task = asyncio.create_task(_watch_disconnect())
+        last_sent = time.monotonic()
+        try:
+            while not recv_task.done():
+                cursor, events = await asyncio.to_thread(_fetch_new, cursor)
+                if recv_task.done():
+                    break
+                if events:
+                    await ws.send_json({"events": events, "cursor": cursor})
+                    last_sent = time.monotonic()
+                elif time.monotonic() - last_sent >= _EVENT_HEARTBEAT_SECONDS:
+                    await ws.send_json({"type": "heartbeat", "cursor": cursor})
+                    last_sent = time.monotonic()
+
+                sleep_task = asyncio.create_task(asyncio.sleep(_EVENT_POLL_SECONDS))
+                try:
+                    done, _ = await asyncio.wait(
+                        {recv_task, sleep_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not sleep_task.done():
+                        sleep_task.cancel()
+                        try:
+                            await sleep_task
+                        except asyncio.CancelledError:
+                            pass
+                if recv_task in done:
+                    break
+        finally:
+            if not recv_task.done():
+                recv_task.cancel()
+                try:
+                    await recv_task
+                except (asyncio.CancelledError, WebSocketDisconnect, Exception):
+                    pass
+    except (WebSocketDisconnect, RuntimeError):
         return
     except asyncio.CancelledError:
         # Normal shutdown path: dashboard process exit (Ctrl-C) cancels the

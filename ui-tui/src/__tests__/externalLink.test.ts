@@ -58,9 +58,14 @@ describe('external link helpers', () => {
     expect(isTitleFetchable('http://169.254.169.254/latest/meta-data')).toBe(false)
     expect(isTitleFetchable('http://[fd00::1]/')).toBe(false)
     expect(isTitleFetchable('http://[fe80::1]/')).toBe(false)
+    expect(isTitleFetchable('http://[::ffff:127.0.0.1]/')).toBe(false)
+    expect(isTitleFetchable('http://[::ffff:169.254.169.254]/latest/meta-data')).toBe(false)
+    expect(isTitleFetchable('http://[::ffff:10.0.0.1]/')).toBe(false)
+    expect(isTitleFetchable('http://evil.localhost/status')).toBe(false)
     expect(isTitleFetchable('http://printer.local/status')).toBe(false)
     expect(isTitleFetchable('http://intranet/status')).toBe(false)
     expect(isTitleFetchable('https://8.8.8.8/status')).toBe(true)
+    expect(isTitleFetchable('https://[::ffff:8.8.8.8]/status')).toBe(true)
   })
 
   it('deduplicates in-flight title fetches and caches results', async () => {
@@ -145,5 +150,77 @@ describe('external link helpers', () => {
     await expect(fetchLinkTitle('mailto:hello@example.com')).resolves.toBe('')
     await expect(fetchLinkTitle('file:///tmp/demo.html')).resolves.toBe('')
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('blocks SSRF redirects to loopback, link-local metadata, and private hosts per hop (B-08)', async () => {
+    const fetchMock = vi.fn().mockResolvedValueOnce(
+      new Response(null, {
+        headers: { location: 'http://127.0.0.1:8080/internal' },
+        status: 302
+      })
+    )
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchLinkTitle('https://public.example/redirect-loopback')).resolves.toBe('')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ redirect: 'manual' })
+
+    const metadataFetch = vi.fn().mockResolvedValueOnce(
+      new Response(null, {
+        headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        status: 301
+      })
+    )
+
+    vi.stubGlobal('fetch', metadataFetch)
+    await expect(fetchLinkTitle('https://public.example/redirect-metadata')).resolves.toBe('')
+    expect(metadataFetch).toHaveBeenCalledTimes(1)
+
+    for (const [slug, target] of [
+      ['redirect-ipv6-mapped-loopback', 'http://[::ffff:127.0.0.1]:8080/internal'],
+      ['redirect-ipv6-mapped-metadata', 'http://[::ffff:169.254.169.254]/latest/meta-data/'],
+      ['redirect-subdomain-localhost', 'http://evil.localhost/secret']
+    ] as const) {
+      const mappedFetch = vi.fn().mockResolvedValueOnce(
+        new Response(null, {
+          headers: { location: target },
+          status: 302
+        })
+      )
+
+      vi.stubGlobal('fetch', mappedFetch)
+      await expect(fetchLinkTitle(`https://public.example/${slug}`)).resolves.toBe('')
+      expect(mappedFetch).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('follows valid public redirects including relative Location headers and caps redirect hops (B-08)', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response(null, { headers: { location: '/final-page' }, status: 302 }))
+      .mockResolvedValueOnce(
+        new Response('<html><head><title>Final Public Page</title></head></html>', {
+          headers: { 'content-type': 'text/html' },
+          status: 200
+        })
+      )
+
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(fetchLinkTitle('https://public.example/start')).resolves.toBe('Final Public Page')
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(fetchMock.mock.calls[1]?.[0]).toBe('https://public.example/final-page')
+
+    // Redirect loop must terminate cleanly.
+    const loopFetch = vi
+      .fn()
+      .mockImplementation(() =>
+        Promise.resolve(new Response(null, { headers: { location: 'https://public.example/loop' }, status: 302 }))
+      )
+
+    vi.stubGlobal('fetch', loopFetch)
+    await expect(fetchLinkTitle('https://public.example/loop')).resolves.toBe('')
+    expect(loopFetch).toHaveBeenCalledTimes(6)
   })
 })

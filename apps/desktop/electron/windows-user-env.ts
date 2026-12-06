@@ -10,7 +10,7 @@
 // gap silently sends the backend to the default %LOCALAPPDATA%\hermes. Reading
 // the live registry value closes the gap. See #45471.
 
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 
 // Parse the output of `reg query HKCU\Environment /v <name>`, which looks like:
 //
@@ -54,14 +54,41 @@ function expandWindowsEnvRefs(value, env = process.env) {
 }
 
 const SAFE_REG_VALUE_NAME_RE = /^[A-Za-z0-9_.-]+$/
+const REG_QUERY_TIMEOUT_MS = 1500
+
+function hasNonAsciiBytes(buf: Buffer): boolean {
+  for (let i = 0; i < buf.length; i += 1) {
+    if (buf[i] >= 0x80) {
+      return true
+    }
+  }
+
+  return false
+}
+
+function decodeRegOutputNeedsUtf8Fallback(output: Buffer | string): { text: string; needsFallback: boolean } {
+  if (Buffer.isBuffer(output)) {
+    if (hasNonAsciiBytes(output)) {
+      return { needsFallback: true, text: output.toString('utf8') }
+    }
+
+    return { needsFallback: false, text: output.toString('utf8') }
+  }
+
+  const text = String(output ?? '')
+
+  return { needsFallback: text.includes('\uFFFD'), text }
+}
 
 // Read a User-scoped env var from HKCU\Environment. Windows-only: returns null
 // off-Windows (without spawning), on any spawn error, when `reg` exits non-zero
 // (the value doesn't exist), or when the value is empty.
 //
-// Switches the console codepage to UTF-8 (`chcp 65001 >nul`) before invoking
-// `reg query` so non-ASCII/Chinese paths on CP936/OEM Windows systems are not
-// corrupted into replacement characters when decoded as UTF-8.
+// Fast path: invoke `reg.exe` directly (1 process instead of spawning
+// `cmd.exe` + `chcp.com` + `reg.exe` on every Explorer launch when HERMES_HOME
+// is unset or ASCII). Only if `reg.exe` returns non-ASCII OEM bytes (e.g. a
+// Chinese path on a CP936 Windows system) do we re-query with `chcp 65001` so
+// non-ASCII paths are decoded losslessly without slowing down every startup.
 function readWindowsUserEnvVar(
   name,
   {
@@ -71,37 +98,43 @@ function readWindowsUserEnvVar(
   }: {
     platform?: NodeJS.Platform
     env?: NodeJS.ProcessEnv
-    exec?: typeof execFileSync | ((file?: string, args?: any, options?: any) => string)
+    exec?: typeof execFileSync | ((file?: string, args?: any, options?: any) => Buffer | string)
   } = {}
 ) {
   if (platform !== 'win32' || !name) {
     return null
   }
 
-  let stdout
+  let rawOutput: Buffer | string
 
   try {
-    if (SAFE_REG_VALUE_NAME_RE.test(String(name))) {
-      const comSpec = env.ComSpec || process.env.ComSpec || 'cmd.exe'
-
-      stdout = exec(comSpec, ['/d', '/s', '/c', `chcp 65001 >nul && reg query HKCU\\Environment /v ${name}`], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 5000
-      })
-    } else {
-      stdout = exec('reg', ['query', 'HKCU\\Environment', '/v', name], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 5000
-      })
-    }
+    rawOutput = exec('reg.exe', ['query', 'HKCU\\Environment', '/v', name], {
+      windowsHide: true,
+      timeout: REG_QUERY_TIMEOUT_MS
+    })
   } catch {
     // `reg` missing, or value absent (reg exits 1) — caller falls back.
     return null
   }
 
-  const raw = parseRegQueryValue(stdout, name)
+  let { needsFallback, text } = decodeRegOutputNeedsUtf8Fallback(rawOutput)
+
+  if (needsFallback && SAFE_REG_VALUE_NAME_RE.test(String(name))) {
+    try {
+      const comSpec = env.ComSpec || process.env.ComSpec || 'cmd.exe'
+      const utf8Out = exec(comSpec, ['/d', '/s', '/c', `chcp 65001 >nul && reg query HKCU\\Environment /v ${name}`], {
+        encoding: 'utf8',
+        windowsHide: true,
+        timeout: REG_QUERY_TIMEOUT_MS
+      })
+
+      text = Buffer.isBuffer(utf8Out) ? utf8Out.toString('utf8') : String(utf8Out ?? '')
+    } catch {
+      // Keep the direct reg.exe decoded output if UTF-8 re-query fails.
+    }
+  }
+
+  const raw = parseRegQueryValue(text, name)
 
   if (raw == null) {
     return null
@@ -112,4 +145,78 @@ function readWindowsUserEnvVar(
   return expanded || null
 }
 
-export { expandWindowsEnvRefs, parseRegQueryValue, readWindowsUserEnvVar }
+function execFilePromise(file: string, args: string[], options: any): Promise<Buffer | string> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, options, (err, stdout) => {
+      if (err) {
+        reject(err)
+
+        return
+      }
+
+      resolve(stdout as Buffer | string)
+    })
+  })
+}
+
+async function readWindowsUserEnvVarAsync(
+  name: string,
+  {
+    platform = process.platform,
+    env = process.env,
+    execAsync = execFilePromise
+  }: {
+    platform?: NodeJS.Platform
+    env?: NodeJS.ProcessEnv
+    execAsync?: (file: string, args: string[], options?: any) => Promise<Buffer | string>
+  } = {}
+): Promise<string | null> {
+  if (platform !== 'win32' || !name) {
+    return null
+  }
+
+  let rawOutput: Buffer | string
+
+  try {
+    rawOutput = await execAsync('reg.exe', ['query', 'HKCU\\Environment', '/v', name], {
+      encoding: 'buffer',
+      windowsHide: true,
+      timeout: REG_QUERY_TIMEOUT_MS
+    })
+  } catch {
+    return null
+  }
+
+  let { needsFallback, text } = decodeRegOutputNeedsUtf8Fallback(rawOutput)
+
+  if (needsFallback && SAFE_REG_VALUE_NAME_RE.test(String(name))) {
+    try {
+      const comSpec = env.ComSpec || process.env.ComSpec || 'cmd.exe'
+      const utf8Out = await execAsync(
+        comSpec,
+        ['/d', '/s', '/c', `chcp 65001 >nul && reg query HKCU\\Environment /v ${name}`],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          timeout: REG_QUERY_TIMEOUT_MS
+        }
+      )
+
+      text = Buffer.isBuffer(utf8Out) ? utf8Out.toString('utf8') : String(utf8Out ?? '')
+    } catch {
+      // Keep direct output if UTF-8 re-query fails.
+    }
+  }
+
+  const raw = parseRegQueryValue(text, name)
+
+  if (raw == null) {
+    return null
+  }
+
+  const expanded = expandWindowsEnvRefs(raw, env).trim()
+
+  return expanded || null
+}
+
+export { expandWindowsEnvRefs, parseRegQueryValue, readWindowsUserEnvVar, readWindowsUserEnvVarAsync }

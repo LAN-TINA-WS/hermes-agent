@@ -3886,7 +3886,19 @@ class MCPServerTask:
 
 _servers: Dict[str, MCPServerTask] = {}
 _server_connecting: set[str] = set()
+_server_connect_events: Dict[str, threading.Event] = {}
 _server_connect_errors: Dict[str, str] = {}
+
+
+def _finish_server_connecting(server_name: str) -> None:
+    """Clear ``server_name`` from ``_server_connecting`` and wake any waiters.
+
+    Caller MUST hold ``_lock``.
+    """
+    _server_connecting.discard(server_name)
+    evt = _server_connect_events.pop(server_name, None)
+    if evt is not None:
+        evt.set()
 # Lazy MCP startup (#56832): servers whose tools were registered from the
 # on-disk schema cache without spawning/connecting. Keyed by server name;
 # entries are popped once a real connection is established on first use.
@@ -5314,24 +5326,41 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
     """Connect a lazily-registered MCP server on demand (sync, blocks caller).
 
     Composes with the existing connect machinery: respects the per-server
-    connect cooldown (#50394), the ``_server_connecting`` dedup set, and
-    routes through ``_discover_and_register_server`` so parked/recycle/
-    cooldown bookkeeping stays in one place. Returns True when a live
-    session is available afterwards.
+    connect cooldown (#50394), waits on a per-server ``threading.Event`` when
+    another caller already initiated the connection, and routes through
+    ``_discover_and_register_server`` so parked/recycle/cooldown bookkeeping
+    stays in one place. Returns True when a live session is available afterwards.
     """
+    wait_event: Optional[threading.Event] = None
+    wait_timeout: float = float(_DEFAULT_CONNECT_TIMEOUT) + 30.0
     with _lock:
         server = _servers.get(server_name)
         if server is not None and server.session is not None:
             return True
         config = _lazy_server_configs.get(server_name)
-        if not config:
-            return False
-        if _connect_cooldown_active(server_name):
-            return False
         if server_name in _server_connecting:
-            return False
-        _server_connecting.add(server_name)
-        _server_connect_errors.pop(server_name, None)
+            wait_event = _server_connect_events.get(server_name)
+            if wait_event is None:
+                wait_event = threading.Event()
+                _server_connect_events[server_name] = wait_event
+            if isinstance(config, dict):
+                wait_timeout = float(
+                    config.get("connect_timeout", _DEFAULT_CONNECT_TIMEOUT)
+                ) + 30.0
+        else:
+            if not config:
+                return False
+            if _connect_cooldown_active(server_name):
+                return False
+            _server_connecting.add(server_name)
+            _server_connect_events[server_name] = threading.Event()
+            _server_connect_errors.pop(server_name, None)
+
+    if wait_event is not None:
+        wait_event.wait(timeout=wait_timeout)
+        with _lock:
+            server = _servers.get(server_name)
+            return server is not None and server.session is not None
 
     logger.info("MCP server '%s': lazy start on first use", server_name)
     _ensure_mcp_loop()
@@ -5345,7 +5374,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
     except BaseException as exc:
         message = _format_connect_error(exc)
         with _lock:
-            _server_connecting.discard(server_name)
+            _finish_server_connecting(server_name)
             _server_connect_errors[server_name] = message
             _record_connect_failure(server_name)
         logger.warning(
@@ -5354,7 +5383,7 @@ def _ensure_lazy_server_connected(server_name: str) -> bool:
         return False
 
     with _lock:
-        _server_connecting.discard(server_name)
+        _finish_server_connecting(server_name)
         _clear_connect_failure(server_name)
         _lazy_server_configs.pop(server_name, None)
         stale_fingerprint = _lazy_server_fingerprints.pop(server_name, None)
@@ -5391,8 +5420,11 @@ def _get_connected_server_for_call(server_name: str) -> Optional[MCPServerTask]:
     """
     with _lock:
         server = _servers.get(server_name)
-        is_lazy = server_name in _lazy_server_configs
-    if is_lazy and (server is None or server.session is None):
+        is_lazy_or_connecting = (
+            server_name in _lazy_server_configs
+            or server_name in _server_connecting
+        )
+    if is_lazy_or_connecting and (server is None or server.session is None):
         _ensure_lazy_server_connected(server_name)
         with _lock:
             server = _servers.get(server_name)
@@ -6780,9 +6812,9 @@ async def _discover_and_register_server(name: str, config: dict) -> List[str]:
         _connect_server_claim.reset(claim_token)
 
     with _lock:
-        _server_connecting.discard(name)
         _server_connect_errors.pop(name, None)
         _servers[name] = server
+        _finish_server_connecting(name)
 
     registered_names = _register_server_tools(name, server, config)
     server._registered_tool_names = list(registered_names)
@@ -6891,7 +6923,7 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
             if not entry:
                 continue
             with _lock:
-                _server_connecting.discard(name)
+                _finish_server_connecting(name)
             try:
                 names = _register_from_cache_sync(name, cfg, entry)
             except Exception as exc:
@@ -6934,7 +6966,7 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
                 command = new_servers.get(name, {}).get("command")
                 message = _format_connect_error(result)
                 with _lock:
-                    _server_connecting.discard(name)
+                    _finish_server_connecting(name)
                     _server_connect_errors[name] = message
                     # Arm the per-server backoff so the next discovery pass
                     # doesn't immediately re-spawn this failing server
@@ -6949,7 +6981,7 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
                 )
             else:
                 with _lock:
-                    _server_connecting.discard(name)
+                    _finish_server_connecting(name)
                     _server_connect_errors.pop(name, None)
                     _clear_connect_failure(name)
 
@@ -6980,8 +7012,8 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
                     len(stale),
                     ", ".join(stale),
                 )
-                _server_connecting.difference_update(stale)
                 for _sn in stale:
+                    _finish_server_connecting(_sn)
                     _server_connect_errors.setdefault(
                         _sn,
                         f"Connection attempt {'timed out' if isinstance(_e, TimeoutError) else 'interrupted'} during discovery",
@@ -7495,6 +7527,9 @@ def _clear_mcp_shutdown_state(servers_snapshot: List["MCPServerTask"]) -> None:
     with _lock:
         _servers.clear()
         _server_connecting.clear()
+        for _evt in _server_connect_events.values():
+            _evt.set()
+        _server_connect_events.clear()
         _server_connect_errors.clear()
         _server_connect_retry_after.clear()
         _server_connect_failures.clear()

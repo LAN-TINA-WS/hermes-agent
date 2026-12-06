@@ -562,6 +562,14 @@ export interface SessionMessage {
    */
   display_metadata?: string | TimelineDisplayMetadata
   role: 'assistant' | 'system' | 'tool' | 'user'
+  /** Owning stored session id (present on REST `include_ancestors` rows and
+   *  WS `_history_to_messages` rows). Used to identify ancestor-session rows
+   *  that cannot be rewound from the active tip session. */
+  session_id?: string
+  /** True / 1 when this persisted row has been archived by context compaction. */
+  compacted?: boolean | number
+  /** Explicit server rewindability hint (`false` for ancestor/compacted rows). */
+  rewindable?: boolean
   /**
    * Durable `messages.id` from the backend. The renderer's own message ids are
    * ephemeral (derived from timestamp+index, and a different shape for live vs

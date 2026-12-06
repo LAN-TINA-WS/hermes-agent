@@ -2160,6 +2160,7 @@ def list_authenticated_providers(
         _MODELS_DEV_PREFERRED, _filter_deprecated_curated,
         _merge_with_models_dev, cached_provider_model_ids,
         clear_provider_models_cache, get_curated_nous_model_ids,
+        prefetch_provider_model_ids,
     )
 
     # Explicit refresh: drop every provider's cached model-id list so the
@@ -2198,67 +2199,6 @@ def list_authenticated_providers(
     def _norm_url(url: str) -> str:
         return str(url or "").strip().rstrip("/").lower()
 
-    def _record_builtin_endpoint(slug: str) -> None:
-        """Record the effective base URL for a built-in provider row.
-
-        Prefers the live env-override (e.g. DASHSCOPE_BASE_URL) over the
-        static inference_base_url so the dedup matches what a user typing
-        that URL into custom_providers would actually hit."""
-        try:
-            from hermes_cli.auth import PROVIDER_REGISTRY as _reg
-        except Exception:
-            return
-        pcfg = _reg.get(slug)
-        if not pcfg:
-            return
-        url = ""
-        if getattr(pcfg, "base_url_env_var", ""):
-            url = os.environ.get(pcfg.base_url_env_var, "") or ""
-        if not url:
-            url = getattr(pcfg, "inference_base_url", "") or ""
-        normed = _norm_url(url)
-        if normed:
-            _builtin_endpoints.add(normed)
-
-    def _has_fast_aws_sdk_signal() -> bool:
-        """Return True when explicit AWS auth config is present.
-
-        This intentionally avoids botocore's full credential chain. Provider
-        picker/model-switch discovery can run for non-Bedrock providers, and
-        botocore may otherwise probe EC2 IMDS (169.254.169.254) on local
-        machines before returning no credentials.
-        """
-        if os.environ.get("AWS_BEARER_TOKEN_BEDROCK", "").strip():
-            return True
-        if (
-            os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
-            and os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
-        ):
-            return True
-        return any(
-            os.environ.get(name, "").strip()
-            for name in (
-                "AWS_PROFILE",
-                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-                "AWS_WEB_IDENTITY_TOKEN_FILE",
-            )
-        )
-
-    def _has_aws_sdk_creds_for_listing(slug: str) -> bool:
-        """Credential check for AWS SDK providers in non-runtime discovery."""
-        slug_norm = str(slug or "").strip().lower()
-        current_norm = str(current_provider or "").strip().lower()
-        if _has_fast_aws_sdk_signal():
-            return True
-        if slug_norm != current_norm:
-            return False
-        try:
-            from agent.bedrock_adapter import has_aws_credentials
-            return bool(has_aws_credentials())
-        except Exception:
-            return False
-
     # Memoize auth store, .env keys, and credential pool reads ONCE for this
     # invocation so scanning ~45 providers across Sections 1, 2, and 2b does
     # not call _load_auth_store() ~70x or load_pool() / _load_config_impl()
@@ -2295,6 +2235,7 @@ def list_authenticated_providers(
     except Exception:
         _home_dir = None
 
+    _memo_dotenv_values: dict[str, str] = {}
     _memo_dotenv_nonempty: set[str] = set()
     if _home_dir is not None:
         try:
@@ -2309,10 +2250,119 @@ def list_authenticated_providers(
                     _k, _, _v = _line.partition("=")
                     _k = _k.strip()
                     _v = _v.strip().strip("\"'")
-                    if _k and _v:
-                        _memo_dotenv_nonempty.add(_k)
+                    if _k:
+                        _memo_dotenv_values[_k] = _v
+                        if _v:
+                            _memo_dotenv_nonempty.add(_k)
         except Exception:
             pass
+
+    try:
+        from agent.secret_scope import (
+            _is_global_env as _ms_is_global_env,
+            current_secret_scope as _ms_current_secret_scope,
+            get_secret as _ms_get_secret,
+            is_multiplex_active as _ms_is_multiplex_active,
+        )
+    except Exception:
+        _ms_is_global_env = None
+        _ms_current_secret_scope = None
+        _ms_get_secret = None
+        _ms_is_multiplex_active = None
+
+    def _ms_env_get(key: str) -> str:
+        """Resolve an env var consulting secret_scope (authoritative when
+        multiplexing is active) and the active profile's .env."""
+        if not key:
+            return ""
+        is_global = bool(_ms_is_global_env(key)) if _ms_is_global_env is not None else False
+        if _ms_is_multiplex_active is not None and _ms_is_multiplex_active():
+            if not is_global:
+                scope = _ms_current_secret_scope() if _ms_current_secret_scope is not None else None
+                if scope is None:
+                    if _ms_get_secret is not None:
+                        val = _ms_get_secret(key)
+                        return str(val) if val is not None else ""
+                    return ""
+                val = scope.get(key)
+                return str(val) if val is not None else ""
+            if key in _memo_dotenv_values:
+                return _memo_dotenv_values[key]
+            if _ms_get_secret is not None:
+                val = _ms_get_secret(key)
+                return str(val) if val is not None else ""
+            return os.environ.get(key, "") or ""
+
+        if _ms_current_secret_scope is not None and not is_global:
+            scope = _ms_current_secret_scope()
+            if scope is not None and key in scope:
+                val = scope.get(key)
+                return str(val) if val is not None else ""
+
+        if key in _memo_dotenv_values:
+            return _memo_dotenv_values[key]
+        return os.environ.get(key, "") or ""
+
+    def _record_builtin_endpoint(slug: str) -> None:
+        """Record the effective base URL for a built-in provider row.
+
+        Prefers the live env-override (e.g. DASHSCOPE_BASE_URL) over the
+        static inference_base_url so the dedup matches what a user typing
+        that URL into custom_providers would actually hit."""
+        try:
+            from hermes_cli.auth import PROVIDER_REGISTRY as _reg
+        except Exception:
+            return
+        pcfg = _reg.get(slug)
+        if not pcfg:
+            return
+        url = ""
+        if getattr(pcfg, "base_url_env_var", ""):
+            url = _ms_env_get(pcfg.base_url_env_var)
+        if not url:
+            url = getattr(pcfg, "inference_base_url", "") or ""
+        normed = _norm_url(url)
+        if normed:
+            _builtin_endpoints.add(normed)
+
+    def _has_fast_aws_sdk_signal() -> bool:
+        """Return True when explicit AWS auth config is present.
+
+        This intentionally avoids botocore's full credential chain. Provider
+        picker/model-switch discovery can run for non-Bedrock providers, and
+        botocore may otherwise probe EC2 IMDS (169.254.169.254) on local
+        machines before returning no credentials.
+        """
+        if _ms_env_get("AWS_BEARER_TOKEN_BEDROCK").strip():
+            return True
+        if (
+            _ms_env_get("AWS_ACCESS_KEY_ID").strip()
+            and _ms_env_get("AWS_SECRET_ACCESS_KEY").strip()
+        ):
+            return True
+        return any(
+            _ms_env_get(name).strip()
+            for name in (
+                "AWS_PROFILE",
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+                "AWS_WEB_IDENTITY_TOKEN_FILE",
+            )
+        )
+
+    def _has_aws_sdk_creds_for_listing(slug: str) -> bool:
+        """Credential check for AWS SDK providers in non-runtime discovery."""
+        slug_norm = str(slug or "").strip().lower()
+        current_norm = str(current_provider or "").strip().lower()
+        if _has_fast_aws_sdk_signal():
+            return True
+        if slug_norm != current_norm:
+            return False
+        try:
+            from agent.bedrock_adapter import has_aws_credentials
+            return bool(has_aws_credentials())
+        except Exception:
+            return False
 
     # Providers that can seed credentials from external files / CLIs inside
     # agent.credential_pool._seed_from_singletons even when absent from auth.json.
@@ -2335,11 +2385,11 @@ def list_authenticated_providers(
         if norm in _memo_all_pool_keys or norm in _EXTERNAL_SINGLETON_POOL_PROVIDERS:
             return True
         if norm == "openrouter":
-            return bool(os.environ.get("OPENROUTER_API_KEY") or "OPENROUTER_API_KEY" in _memo_dotenv_nonempty)
+            return bool(_ms_env_get("OPENROUTER_API_KEY"))
         pmeta = PROVIDER_REGISTRY.get(norm)
         if pmeta and getattr(pmeta, "api_key_env_vars", None):
             for ev in pmeta.api_key_env_vars:
-                if os.environ.get(ev) or ev in _memo_dotenv_nonempty:
+                if _ms_env_get(ev):
                     return True
         return False
 
@@ -2386,39 +2436,34 @@ def list_authenticated_providers(
 
     data = fetch_models_dev()
 
-    # Build curated model lists keyed by hermes provider ID
+    # Build curated model lists keyed by hermes provider ID.
+    # Remote catalogs for Nous Portal and Ollama Cloud are fetched LAZILY only
+    # when those providers are actually authenticated (avoids 16s cold/offline
+    # stalls on every /model picker open for users who do not use them).
     curated: dict[str, list[str]] = dict(_PROVIDER_MODELS)
     curated["openrouter"] = [mid for mid, _ in OPENROUTER_MODELS]
-    # "nous" pulls from the remote model-catalog manifest published at
-    # https://hermes-agent.nousresearch.com/docs/api/model-catalog.json so
-    # newly added Portal models surface in the /model picker without
-    # requiring a Hermes release. Falls back to the in-repo
-    # _PROVIDER_MODELS["nous"] snapshot when the manifest is unreachable.
-    curated["nous"] = get_curated_nous_model_ids()
-    # Ollama Cloud uses dynamic discovery (no static curated list)
-    if "ollama-cloud" not in curated:
-        from hermes_cli.models import fetch_ollama_cloud_models
-        curated["ollama-cloud"] = fetch_ollama_cloud_models()
     # LM Studio has no static catalog — probe its native /api/v1/models
     # endpoint live so the picker reflects whatever the user has loaded.
     # Base URL precedence: LM_BASE_URL env var > active config's base_url
     # (when current provider is lmstudio) > 127.0.0.1 default.
     # On auth rejection or unreachable server, fall back to the caller-supplied
     # current model so the picker still shows something when offline / mis-keyed.
+    _lm_api_key = _ms_env_get("LM_API_KEY")
+    _lm_base_env = _ms_env_get("LM_BASE_URL")
     if "lmstudio" not in curated and (
-        os.environ.get("LM_API_KEY") or os.environ.get("LM_BASE_URL") or current_provider.strip().lower() == "lmstudio"
+        _lm_api_key or _lm_base_env or current_provider.strip().lower() == "lmstudio"
     ):
         from hermes_cli.models import fetch_lmstudio_models
         from hermes_cli.auth import AuthError
         is_current_lmstudio = current_provider.strip().lower() == "lmstudio"
         lm_base = (
-            os.environ.get("LM_BASE_URL")
+            _lm_base_env
             or (current_base_url if is_current_lmstudio and current_base_url else None)
             or "http://127.0.0.1:1234/v1"
         )
         try:
             live = fetch_lmstudio_models(
-                api_key=os.environ.get("LM_API_KEY", ""),
+                api_key=_lm_api_key,
                 base_url=lm_base,
                 timeout=1.5, # Smaller timeout for picker
             )
@@ -2428,9 +2473,27 @@ def list_authenticated_providers(
             live = [current_model]
         curated["lmstudio"] = live
 
+    # Helper to determine if user_providers suppresses live discovery for a built-in.
+    def _builtin_suppresses_discovery(slug_a: str, slug_b: str = "") -> bool:
+        if not isinstance(user_providers, dict):
+            return False
+        configured = user_providers.get(slug_a) or (user_providers.get(slug_b) if slug_b else None)
+        if isinstance(configured, dict) and configured.get("discover_models") is False:
+            return bool(_declared_model_ids(configured.get("models")))
+        return False
+
+    # Collect authenticated built-in candidates across Sections 1, 2, and 2b
+    # first so we can load provider_models_cache.json ONCE and execute any
+    # cold/expired live fetches in parallel instead of serially.
+    _sec1_candidates: list[tuple[str, str, Any]] = []
+    _sec2_candidates: list[tuple[str, str, Any]] = []
+    _sec2b_candidates: list[tuple[Any, Any]] = []
+    _fetch_slugs: list[str] = []
+
     # --- 1. Check Hermes-mapped providers ---
     from hermes_cli.models import _AGGREGATOR_PROVIDERS as _AGG_PROVIDERS
     from hermes_cli.providers import ALIASES as _PROVIDER_ALIAS_TABLE
+    from hermes_cli.auth import is_runtime_provider_routable
     for hermes_id, mdev_id in PROVIDER_TO_MODELS_DEV.items():
         # Skip vendor names that are merely aliases routing through an
         # aggregator (e.g. bare "openai" → "openrouter"). These are NOT
@@ -2489,7 +2552,6 @@ def list_authenticated_providers(
         # models.dev catalogs include providers Hermes may not route yet.
         # Gate on runtime capability rather than registry membership: special
         # providers and plugin aliases can be routable without a registry row.
-        from hermes_cli.auth import is_runtime_provider_routable
         if not is_runtime_provider_routable(hermes_id):
             continue
         if pconfig and pconfig.api_key_env_vars:
@@ -2499,8 +2561,8 @@ def list_authenticated_providers(
             if not isinstance(env_vars, list):
                 continue
 
-        # Check if any env var is set
-        has_creds = any(os.environ.get(ev) for ev in env_vars)
+        # Check if any env var is set (active profile .env + secret_scope aware)
+        has_creds = any(_ms_env_get(ev) for ev in env_vars)
         if not has_creds:
             try:
                 raw_pool_present = bool(_memo_pool_map.get(hermes_id))
@@ -2513,57 +2575,10 @@ def list_authenticated_providers(
         if not has_creds:
             continue
 
-        # Unified pathway: route through cached_provider_model_ids() so the
-        # /model picker sees the SAME list `hermes model` would build, with
-        # disk caching to keep the picker open snappy. Falls back to the
-        # curated static list when the live fetcher returns nothing.
-        model_ids = cached_provider_model_ids(hermes_id)
-        if not model_ids:
-            model_ids = curated.get(hermes_id, [])
-            if hermes_id in _MODELS_DEV_PREFERRED:
-                model_ids = _merge_with_models_dev(hermes_id, model_ids)
-            else:
-                model_ids = _filter_deprecated_curated(hermes_id, model_ids)
-        is_row_current = (
-            slug == current_provider
-            or hermes_id == current_provider
-            or mdev_id == current_provider
-        )
-        # A providers.<built-in>.models block extends the provider's discovered
-        # catalog. Section 3 cannot emit it later because this built-in row owns
-        # the slug, so merge non-stale declarations here before max_models.
-        configured_models: list[str] = []
-        if isinstance(user_providers, dict):
-            configured = user_providers.get(hermes_id)
-            if isinstance(configured, dict):
-                configured_models = _builtin_configured_model_ids(
-                    hermes_id,
-                    configured,
-                    model_ids,
-                    current_model=current_model,
-                    is_current_provider=is_row_current or not current_provider,
-                )
-        model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
-        total = len(model_ids)
-        if hermes_id in _UNCAPPED_PICKER_PROVIDERS:
-            top = model_ids  # Aggregator: show full catalog regardless of max_models
-        else:
-            top = model_ids[:max_models] if max_models is not None else model_ids
-
-        pinfo = _mdev_pinfo(mdev_id)
-        display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
-
-        results.append({
-            "slug": slug,
-            "name": display_name,
-            "is_current": is_row_current,
-            "is_user_defined": False,
-            "models": top,
-            "total_models": total,
-            "source": "built-in",
-        })
         seen_slugs.add(slug.lower())
-        _record_builtin_endpoint(slug)
+        _sec1_candidates.append((hermes_id, mdev_id, pconfig))
+        if not _builtin_suppresses_discovery(hermes_id):
+            _fetch_slugs.append(hermes_id)
 
     # --- 2. Check Hermes-only providers (nous, openai-codex, copilot, opencode-go) ---
     from hermes_cli.providers import HERMES_OVERLAYS
@@ -2600,13 +2615,13 @@ def list_authenticated_providers(
             except Exception as exc:
                 logger.debug("Vertex credential check failed: %s", exc)
         elif overlay.extra_env_vars:
-            has_creds = any(os.environ.get(ev) for ev in overlay.extra_env_vars)
+            has_creds = any(_ms_env_get(ev) for ev in overlay.extra_env_vars)
         # Also check api_key_env_vars from PROVIDER_REGISTRY for api_key auth_type
         if not has_creds and overlay.auth_type == "api_key":
             for _key in (pid, hermes_slug):
                 pcfg = _auth_registry.get(_key)
                 if pcfg and pcfg.api_key_env_vars:
-                    if any(os.environ.get(ev) for ev in pcfg.api_key_env_vars):
+                    if any(_ms_env_get(ev) for ev in pcfg.api_key_env_vars):
                         has_creds = True
                         break
         # Check auth store and credential pool for non-env-var credentials.
@@ -2659,7 +2674,148 @@ def list_authenticated_providers(
         if not has_creds:
             continue
 
-        if hermes_slug in {"openai-codex", "copilot", "copilot-acp"}:
+        seen_slugs.add(pid.lower())
+        seen_slugs.add(hermes_slug.lower())
+        _sec2_candidates.append((pid, hermes_slug, overlay))
+        if hermes_slug != "nous" and not _builtin_suppresses_discovery(hermes_slug, pid):
+            _fetch_slugs.append(hermes_slug)
+
+    # --- 2b. Cross-check canonical provider list ---
+    # Catches providers that are in CANONICAL_PROVIDERS but weren't found
+    # in PROVIDER_TO_MODELS_DEV or HERMES_OVERLAYS (keeps /model in sync
+    # with `hermes model`).
+    try:
+        from hermes_cli.models import CANONICAL_PROVIDERS as _canon_provs
+    except ImportError:
+        _canon_provs = []
+
+    for _cp in _canon_provs:
+        if _cp.slug.lower() in seen_slugs:
+            continue
+        if _cp.slug.lower() in _excluded:
+            continue
+
+        # Check credentials via PROVIDER_REGISTRY (auth.py)
+        _cp_config = _auth_registry.get(_cp.slug)
+        _cp_has_creds = False
+        if _cp_config and _cp_config.api_key_env_vars:
+            _cp_has_creds = any(_ms_env_get(ev) for ev in _cp_config.api_key_env_vars)
+        # Also check auth store and credential pool
+        if not _cp_has_creds:
+            if _cp.slug in _memo_auth_providers:
+                _cp_has_creds = True
+        if not _cp_has_creds:
+            try:
+                if _memoized_pool_is_usable(_cp.slug):
+                    _cp_has_creds = True
+            except Exception:
+                pass
+
+        # Special case: aws_sdk auth (bedrock) — no API key env vars,
+        # credentials come from the boto3 credential chain (env vars,
+        # ~/.aws/credentials, instance roles, etc.)
+        if not _cp_has_creds and _cp_config and getattr(_cp_config, "auth_type", "") == "aws_sdk":
+            _cp_has_creds = _has_aws_sdk_creds_for_listing(_cp.slug)
+
+        if not _cp_has_creds:
+            continue
+
+        seen_slugs.add(_cp.slug.lower())
+        _sec2b_candidates.append((_cp, _cp_config))
+        _fetch_slugs.append(_cp.slug)
+
+    # Load provider_models_cache.json ONCE and execute cold/expired provider
+    # fetches concurrently. If cached_provider_model_ids was monkeypatched by
+    # tests, fall back to calling it directly per provider.
+    _cache_fn_patched = getattr(cached_provider_model_ids, "__module__", "") != "hermes_cli.models"
+    _prefetched_models: dict[str, list[str]] = (
+        {}
+        if (_cache_fn_patched or not _fetch_slugs)
+        else prefetch_provider_model_ids(_fetch_slugs)
+    )
+
+    def _get_cached_models(provider_slug: str) -> list[str]:
+        if _cache_fn_patched:
+            return cached_provider_model_ids(provider_slug)
+        if provider_slug in _prefetched_models:
+            return list(_prefetched_models[provider_slug])
+        return cached_provider_model_ids(provider_slug)
+
+    # Emit Section 1 rows
+    for hermes_id, mdev_id, pconfig in _sec1_candidates:
+        slug = hermes_id
+        # Unified pathway: route through cached_provider_model_ids() so the
+        # /model picker sees the SAME list `hermes model` would build, with
+        # disk caching to keep the picker open snappy. Falls back to the
+        # curated static list when the live fetcher returns nothing.
+        model_ids = (
+            []
+            if _builtin_suppresses_discovery(hermes_id)
+            else _get_cached_models(hermes_id)
+        )
+        if not model_ids and not _builtin_suppresses_discovery(hermes_id):
+            if hermes_id == "ollama-cloud" and "ollama-cloud" not in curated:
+                from hermes_cli.models import fetch_ollama_cloud_models
+                curated["ollama-cloud"] = fetch_ollama_cloud_models()
+            model_ids = curated.get(hermes_id, [])
+            if hermes_id in _MODELS_DEV_PREFERRED:
+                model_ids = _merge_with_models_dev(hermes_id, model_ids)
+            else:
+                model_ids = _filter_deprecated_curated(hermes_id, model_ids)
+        is_row_current = (
+            slug == current_provider
+            or hermes_id == current_provider
+            or mdev_id == current_provider
+        )
+        # A providers.<built-in>.models block extends the provider's discovered
+        # catalog. Section 3 cannot emit it later because this built-in row owns
+        # the slug, so merge non-stale declarations here before max_models.
+        configured_models: list[str] = []
+        suppress_discovered = False
+        if isinstance(user_providers, dict):
+            configured = user_providers.get(hermes_id)
+            if isinstance(configured, dict):
+                if configured.get("discover_models") is False:
+                    configured_models = _declared_model_ids(configured.get("models"))
+                    suppress_discovered = bool(configured_models)
+                else:
+                    configured_models = _builtin_configured_model_ids(
+                        hermes_id,
+                        configured,
+                        model_ids,
+                        current_model=current_model,
+                        is_current_provider=is_row_current or not current_provider,
+                    )
+        if suppress_discovered:
+            model_ids = list(dict.fromkeys(configured_models))
+        else:
+            model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
+        total = len(model_ids)
+        if hermes_id in _UNCAPPED_PICKER_PROVIDERS:
+            top = model_ids  # Aggregator: show full catalog regardless of max_models
+        else:
+            top = model_ids[:max_models] if max_models is not None else model_ids
+
+        pinfo = _mdev_pinfo(mdev_id)
+        display_name = pconfig.name if pconfig and pconfig.name else (pinfo.name if pinfo else mdev_id)
+
+        results.append({
+            "slug": slug,
+            "name": display_name,
+            "is_current": is_row_current,
+            "is_user_defined": False,
+            "models": top,
+            "total_models": total,
+            "source": "built-in",
+        })
+        _record_builtin_endpoint(slug)
+
+    # Emit Section 2 rows
+    for pid, hermes_slug, overlay in _sec2_candidates:
+        _sec2_suppressed = _builtin_suppresses_discovery(hermes_slug, pid)
+        if _sec2_suppressed:
+            model_ids = []
+        elif hermes_slug in {"openai-codex", "copilot", "copilot-acp"}:
             # Use live OAuth-backed discovery so the gateway /model picker
             # matches what the user's authenticated Codex/Copilot backend
             # actually serves — including ChatGPT-Pro-only Codex slugs
@@ -2667,12 +2823,12 @@ def list_authenticated_providers(
             # catalog. ``cached_provider_model_ids()`` falls back to the
             # curated list when the live endpoint is unreachable, so this
             # is safe for unauthenticated and offline cases too.
-            model_ids = cached_provider_model_ids(hermes_slug)
+            model_ids = _get_cached_models(hermes_slug)
         # For aws_sdk providers (bedrock), use live discovery so the list
         # reflects the active region (eu.*, ap.*) not the static us.* list.
         elif overlay.auth_type == "aws_sdk":
             try:
-                _ids = cached_provider_model_ids(hermes_slug)
+                _ids = _get_cached_models(hermes_slug)
                 model_ids = _ids if _ids else (curated.get(hermes_slug, []) or curated.get(pid, []))
             except Exception:
                 model_ids = curated.get(hermes_slug, []) or curated.get(pid, [])
@@ -2682,12 +2838,9 @@ def list_authenticated_providers(
             # `hermes model` picker deliberately shows ONLY the curated agentic
             # list — augmented with the Portal's free/paid recommendations so
             # newly-launched models surface without a CLI release — in curated
-            # order. Mirror that exactly (see _model_flow_nous in main.py) so
-            # the GUI picker matches the CLI. Was: falling through to
-            # cached_provider_model_ids, which dumped the full alphabetical
-            # catalog; then: curated-only, which dropped the 4 Portal
-            # recommendations (e.g. stepfun/step-3.7-flash:free).
-            model_ids = curated.get("nous", [])
+            # order. Fetch the remote catalog lazily ONLY when Nous is actually
+            # authenticated so unauthenticated users never block on it.
+            model_ids = get_curated_nous_model_ids()
             try:
                 from hermes_cli.models import (
                     get_pricing_for_provider as _nous_pricing,
@@ -2717,8 +2870,11 @@ def list_authenticated_providers(
             # Unified pathway — see Section 1 rationale. Fall back to the
             # curated dict (with models.dev merge for preferred providers)
             # when the live fetcher comes up empty.
-            model_ids = cached_provider_model_ids(hermes_slug)
+            model_ids = _get_cached_models(hermes_slug)
             if not model_ids:
+                if hermes_slug == "ollama-cloud" and "ollama-cloud" not in curated:
+                    from hermes_cli.models import fetch_ollama_cloud_models
+                    curated["ollama-cloud"] = fetch_ollama_cloud_models()
                 model_ids = curated.get(hermes_slug, []) or curated.get(pid, [])
                 if hermes_slug in _MODELS_DEV_PREFERRED:
                     model_ids = _merge_with_models_dev(hermes_slug, model_ids)
@@ -2726,17 +2882,24 @@ def list_authenticated_providers(
                     model_ids = _filter_deprecated_curated(hermes_slug, model_ids)
         is_row_current = hermes_slug == current_provider or pid == current_provider
         configured_models: list[str] = []
+        suppress_discovered = False
         if isinstance(user_providers, dict):
             configured = user_providers.get(hermes_slug) or user_providers.get(pid)
             if isinstance(configured, dict):
-                configured_models = _builtin_configured_model_ids(
-                    hermes_slug,
-                    configured,
-                    model_ids,
-                    current_model=current_model,
-                    is_current_provider=is_row_current or not current_provider,
-                )
-        if configured_models:
+                if configured.get("discover_models") is False:
+                    configured_models = _declared_model_ids(configured.get("models"))
+                    suppress_discovered = bool(configured_models)
+                else:
+                    configured_models = _builtin_configured_model_ids(
+                        hermes_slug,
+                        configured,
+                        model_ids,
+                        current_model=current_model,
+                        is_current_provider=is_row_current or not current_provider,
+                    )
+        if suppress_discovered:
+            model_ids = list(dict.fromkeys(configured_models))
+        elif configured_models:
             model_ids = list(dict.fromkeys([*configured_models, *model_ids]))
         total = len(model_ids)
         if hermes_slug in _UNCAPPED_PICKER_PROVIDERS:
@@ -2753,62 +2916,25 @@ def list_authenticated_providers(
             "total_models": total,
             "source": "hermes",
         })
-        seen_slugs.add(pid.lower())
-        seen_slugs.add(hermes_slug.lower())
         _record_builtin_endpoint(hermes_slug)
 
-    # --- 2b. Cross-check canonical provider list ---
-    # Catches providers that are in CANONICAL_PROVIDERS but weren't found
-    # in PROVIDER_TO_MODELS_DEV or HERMES_OVERLAYS (keeps /model in sync
-    # with `hermes model`).
-    try:
-        from hermes_cli.models import CANONICAL_PROVIDERS as _canon_provs
-    except ImportError:
-        _canon_provs = []
-
-    for _cp in _canon_provs:
-        if _cp.slug.lower() in seen_slugs:
-            continue
-        if _cp.slug.lower() in _excluded:
-            continue
-
-        # Check credentials via PROVIDER_REGISTRY (auth.py)
-        _cp_config = _auth_registry.get(_cp.slug)
-        _cp_has_creds = False
-        if _cp_config and _cp_config.api_key_env_vars:
-            _cp_has_creds = any(os.environ.get(ev) for ev in _cp_config.api_key_env_vars)
-        # Also check auth store and credential pool
-        if not _cp_has_creds:
-            if _cp.slug in _memo_auth_providers:
-                _cp_has_creds = True
-        if not _cp_has_creds:
-            try:
-                if _memoized_pool_is_usable(_cp.slug):
-                    _cp_has_creds = True
-            except Exception:
-                pass
-
-        # Special case: aws_sdk auth (bedrock) — no API key env vars,
-        # credentials come from the boto3 credential chain (env vars,
-        # ~/.aws/credentials, instance roles, etc.)
-        if not _cp_has_creds and _cp_config and getattr(_cp_config, "auth_type", "") == "aws_sdk":
-            _cp_has_creds = _has_aws_sdk_creds_for_listing(_cp.slug)
-
-        if not _cp_has_creds:
-            continue
-
+    # Emit Section 2b rows
+    for _cp, _cp_config in _sec2b_candidates:
         # For bedrock, use live discovery so the list reflects the active
         # region (eu.*, us.*, ap.*) instead of the hardcoded us.* static list.
         if _cp_config and getattr(_cp_config, "auth_type", "") == "aws_sdk":
             try:
-                _ids = cached_provider_model_ids(_cp.slug)
+                _ids = _get_cached_models(_cp.slug)
                 _cp_model_ids = _ids if _ids else curated.get(_cp.slug, [])
             except Exception:
                 _cp_model_ids = curated.get(_cp.slug, [])
         else:
             # Unified pathway — same as sections 1 and 2.
-            _cp_model_ids = cached_provider_model_ids(_cp.slug)
+            _cp_model_ids = _get_cached_models(_cp.slug)
             if not _cp_model_ids:
+                if _cp.slug == "ollama-cloud" and "ollama-cloud" not in curated:
+                    from hermes_cli.models import fetch_ollama_cloud_models
+                    curated["ollama-cloud"] = fetch_ollama_cloud_models()
                 _cp_model_ids = curated.get(_cp.slug, [])
         _cp_total = len(_cp_model_ids)
         _cp_top = _cp_model_ids[:max_models] if max_models is not None else _cp_model_ids
@@ -2822,7 +2948,6 @@ def list_authenticated_providers(
             "total_models": _cp_total,
             "source": "canonical",
         })
-        seen_slugs.add(_cp.slug.lower())
         _record_builtin_endpoint(_cp.slug)
 
     # --- 3. User-defined endpoints from config ---
@@ -2990,7 +3115,7 @@ def list_authenticated_providers(
             api_key = str(ep_cfg.get("api_key", "") or "").strip()
             if not api_key:
                 key_env = str(ep_cfg.get("key_env", "") or "").strip()
-                api_key = os.environ.get(key_env, "").strip() if key_env else ""
+                api_key = _ms_env_get(key_env).strip() if key_env else ""
             discover = ep_cfg.get("discover_models", True)
             if isinstance(discover, str):
                 discover = discover.lower() not in {"false", "no", "0"}
@@ -3150,7 +3275,7 @@ def list_authenticated_providers(
             inline_api_key = (entry.get("api_key") or "").strip()
             key_env = (entry.get("key_env") or "").strip()
             api_key = inline_api_key or (
-                os.environ.get(key_env, "").strip() if key_env else ""
+                _ms_env_get(key_env).strip() if key_env else ""
             )
             api_mode = str(
                 entry.get("api_mode")
@@ -3457,8 +3582,6 @@ def list_picker_providers(
     The typed ``/model <name>`` path is unaffected -- only the interactive
     picker payload is narrowed.
     """
-    from hermes_cli.models import fetch_openrouter_models
-
     providers = list_authenticated_providers(
         current_provider=current_provider,
         current_base_url=current_base_url,
@@ -3475,15 +3598,15 @@ def list_picker_providers(
     filtered: List[dict] = []
     for p in providers:
         slug = str(p.get("slug", "")).lower()
-        if slug == "openrouter":
-            try:
-                live = fetch_openrouter_models()
-                live_ids = [mid for mid, _ in live]
-            except Exception:
-                live_ids = list(p.get("models", []))
-            p = dict(p)
-            p["models"] = live_ids[:max_models] if max_models is not None else live_ids
-            p["total_models"] = len(live_ids)
+        # list_authenticated_providers() already resolved OpenRouter via
+        # cached_provider_model_ids("openrouter") -> fetch_openrouter_models()
+        # while honoring discover_models: false and configured_models; do not
+        # re-fetch OpenRouter a second time here.
+        if slug == "openrouter" and max_models is not None:
+            models_list = list(p.get("models", []))
+            if len(models_list) > max_models:
+                p = dict(p)
+                p["models"] = models_list[:max_models]
 
         has_models = bool(p.get("models"))
         is_custom_endpoint = bool(p.get("is_user_defined")) and bool(p.get("api_url"))

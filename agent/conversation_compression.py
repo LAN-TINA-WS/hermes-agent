@@ -3235,6 +3235,8 @@ def compress_context(
                     # See #38763.
                     from agent.context_compressor import (
                         PROACTIVE_PRUNE_REARM_MODEL_CONFIG_KEY,
+                        _stamp_compacted_row_ids,
+                        _supports_row_ids_out,
                     )
 
                     _archive_kwargs: Dict[str, Any] = {
@@ -3244,11 +3246,16 @@ def compress_context(
                     }
                     if _lock_holder is not None:
                         _archive_kwargs["compression_lock_holder"] = _lock_holder
-                    agent._session_db.archive_and_compact(
+                    _inserted_row_ids: List[int] = []
+                    _archive_fn = agent._session_db.archive_and_compact
+                    if _supports_row_ids_out(_archive_fn):
+                        _archive_kwargs["row_ids_out"] = _inserted_row_ids
+                    _archive_fn(
                         agent.session_id,
                         compressed,
                         **_archive_kwargs,
                     )
+                    _stamp_compacted_row_ids(compressed, _inserted_row_ids)
                     split_status = "in_place_committed"
                     # Reset the flush identity set so the next turn's appends are
                     # diffed against the COMPACTED transcript: the compacted dicts
@@ -3311,20 +3318,31 @@ def compress_context(
                         f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_"
                         f"{uuid.uuid4().hex[:6]}"
                     )
-                    agent._session_db.publish_compression_child(
-                        parent_session_id=old_session_id,
-                        child_session_id=new_session_id,
-                        source=agent.platform
-                        or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
-                        model=agent.model,
-                        model_config=agent._session_init_model_config,
-                        system_prompt=new_system_prompt,
-                        messages=compressed,
-                        cwd=getattr(agent, "working_directory", None),
-                        profile_name=_profile_for_child,
-                        compression_lock_holder=_lock_holder,
-                        require_compression_lease=_lock_holder is not None,
+                    from agent.context_compressor import (
+                        _stamp_compacted_row_ids,
+                        _supports_row_ids_out,
                     )
+
+                    _inserted_row_ids: List[int] = []
+                    _publish_fn = agent._session_db.publish_compression_child
+                    _publish_kwargs: Dict[str, Any] = {
+                        "parent_session_id": old_session_id,
+                        "child_session_id": new_session_id,
+                        "source": agent.platform
+                        or os.environ.get("HERMES_SESSION_SOURCE", "cli"),
+                        "model": agent.model,
+                        "model_config": agent._session_init_model_config,
+                        "system_prompt": new_system_prompt,
+                        "messages": compressed,
+                        "cwd": getattr(agent, "working_directory", None),
+                        "profile_name": _profile_for_child,
+                        "compression_lock_holder": _lock_holder,
+                        "require_compression_lease": _lock_holder is not None,
+                    }
+                    if _supports_row_ids_out(_publish_fn):
+                        _publish_kwargs["row_ids_out"] = _inserted_row_ids
+                    _publish_fn(**_publish_kwargs)
+                    _stamp_compacted_row_ids(compressed, _inserted_row_ids)
                     agent.session_id = new_session_id
                     try:
                         from gateway.session_context import set_current_session_id

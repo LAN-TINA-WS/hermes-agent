@@ -27,7 +27,10 @@ Design notes
 
 from __future__ import annotations
 
+import csv
 import ctypes
+import io
+import json
 import locale
 import os
 import re
@@ -37,6 +40,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 from xml.sax.saxutils import escape
 
 from hermes_cli._subprocess_compat import (
@@ -48,12 +52,68 @@ from hermes_cli._subprocess_compat import (
 # Short timeouts: schtasks occasionally wedges and we don't want to hang forever.
 _SCHTASKS_TIMEOUT_S = 15
 _SCHTASKS_NO_OUTPUT_TIMEOUT_S = 30
-# Patterns in schtasks stderr that mean "fall back to the Startup folder".
-_FALLBACK_PATTERNS = re.compile(
-    r"(access is denied|acceso denegado|přístup byl odepřen|schtasks timed out|schtasks produced no output)",
+
+# Win32 error codes used to derive OS-localized error strings at runtime via
+# ctypes.FormatError() instead of hardcoding English-only text.
+_WIN32_ERROR_FILE_NOT_FOUND = 2
+_WIN32_ERROR_PATH_NOT_FOUND = 3
+_WIN32_ERROR_ACCESS_DENIED = 5
+
+# MSFT_ScheduledTask.State CIM enum values (invariant across Windows locales).
+_SCHEDULED_TASK_STATE_NAMES: dict[int, str] = {
+    0: "Unknown",
+    1: "Disabled",
+    2: "Queued",
+    3: "Ready",
+    4: "Running",
+}
+_SCHEDULED_TASK_STATE_RUNNING = 4
+
+# Positional columns in `schtasks /Query /V /FO CSV` (invariant across locales;
+# only header names and localized status text vary).
+_SCHTASKS_CSV_COL_TASKNAME = 1
+_SCHTASKS_CSV_COL_STATUS = 3
+_SCHTASKS_CSV_COL_LAST_RUN_TIME = 5
+_SCHTASKS_CSV_COL_LAST_RESULT = 6
+
+# Patterns in schtasks stderr/detail that mean "fall back to the Startup folder".
+# Supplemented at runtime by Win32 FormatError(ERROR_ACCESS_DENIED) and exit codes.
+_ACCESS_DENIED_PATTERN = re.compile(
+    r"("
+    r"access is denied|acceso denegado|přístup byl odepřen|"
+    r"拒绝访问|存取被拒|アクセスが拒否|액세스가 거부|"
+    r"zugriff verweigert|accès refusé|отказано в доступе|"
+    r"acesso negado|accesso negato|odmowa dostępu|toegang geweigerd|"
+    r"permission denied|permissiondenied|unauthorizedaccess|"
+    r"e_accessdenied|error_access_denied|0x80070005"
+    r")",
     re.IGNORECASE,
 )
-_ACCESS_DENIED_PATTERN = re.compile(r"(access is denied|acceso denegado)", re.IGNORECASE)
+_FALLBACK_PATTERNS = re.compile(
+    r"(schtasks timed out|schtasks produced no output|schtasks\.exe not found|"
+    r"\(code 124\)|\(code 5\))",
+    re.IGNORECASE,
+)
+_NOT_FOUND_PATTERN = re.compile(
+    r"("
+    r"cannot find|objectnotfound|0x80070002|"
+    r"找不到指定的文件|找不到指定的路径|找不到|"
+    r"見つかりません|찾을 수 없|"
+    r"kann die angegebene datei nicht finden|fichier spécifié|"
+    r"no puede encontrar|не удается найти"
+    r")",
+    re.IGNORECASE,
+)
+_NOT_RUNNING_PATTERN = re.compile(
+    r"("
+    r"not (currently )?running|"
+    r"没有运行|未运行|未在运行|"
+    r"実行されていません|실행되고 있지 않|"
+    r"nicht ausgeführt|pas en cours d'exécution|"
+    r"no se está ejecutando|не выполняется"
+    r")",
+    re.IGNORECASE,
+)
 
 _TASK_NAME_DEFAULT = "Hermes_Gateway"
 _TASK_DESCRIPTION = "Hermes Agent Gateway - Messaging Platform Integration"
@@ -180,12 +240,225 @@ def _exec_schtasks(args: list[str]) -> tuple[int, str, str]:
         return (1, "", f"schtasks invocation failed: {e}")
 
 
+def _win32_error_phrase(error_code: int) -> str:
+    """Return the OS-localized Win32 error string without trailing punctuation."""
+    if sys.platform != "win32":
+        return ""
+    try:
+        msg = ctypes.FormatError(error_code)
+    except Exception:
+        return ""
+    return msg.strip().rstrip(".。!！:：").strip()
+
+
+def _matches_win32_error(detail: str, error_code: int) -> bool:
+    if not detail:
+        return False
+    phrase = _win32_error_phrase(error_code)
+    return bool(phrase) and phrase.lower() in detail.lower()
+
+
+def _is_access_denied(detail: str, code: int | None = None) -> bool:
+    if code == _WIN32_ERROR_ACCESS_DENIED:
+        return True
+    text = detail or ""
+    if _matches_win32_error(text, _WIN32_ERROR_ACCESS_DENIED):
+        return True
+    return bool(_ACCESS_DENIED_PATTERN.search(text))
+
+
+def _is_not_found_detail(detail: str) -> bool:
+    text = detail or ""
+    if _matches_win32_error(text, _WIN32_ERROR_FILE_NOT_FOUND) or _matches_win32_error(
+        text, _WIN32_ERROR_PATH_NOT_FOUND
+    ):
+        return True
+    return bool(_NOT_FOUND_PATTERN.search(text))
+
+
+def _is_not_running_detail(detail: str) -> bool:
+    return bool(_NOT_RUNNING_PATTERN.search(detail or ""))
+
+
 def _should_fall_back(code: int, detail: str) -> bool:
-    return code == 124 or bool(_FALLBACK_PATTERNS.search(detail or ""))
+    return (
+        code in (124, _WIN32_ERROR_ACCESS_DENIED)
+        or _is_access_denied(detail, code)
+        or bool(_FALLBACK_PATTERNS.search(detail or ""))
+    )
 
 
-def _is_access_denied(detail: str) -> bool:
-    return bool(_ACCESS_DENIED_PATTERN.search(detail or ""))
+def _split_task_path_and_name(task_name: str) -> tuple[str, str]:
+    """Split a Scheduled Task identifier into ``(task_path, leaf_name)``."""
+    cleaned = (task_name or "").strip().replace("/", "\\")
+    if "\\" not in cleaned:
+        return ("\\", cleaned)
+    stripped = cleaned.lstrip("\\")
+    if "\\" not in stripped:
+        return ("\\", stripped)
+    folder, leaf = stripped.rsplit("\\", 1)
+    return (f"\\{folder}\\", leaf)
+
+
+def _query_scheduled_task_powershell(task_name: str) -> dict[str, Any] | None:
+    """Query Scheduled Task state/info via locale-independent PowerShell CIM.
+
+    Returns a dict:
+    - When found: ``{"found": True, "state_code": int, "state": str,
+      "last_run_time": str, "last_task_result": int | None}``
+    - When missing / error: ``{"found": False, "category": str, "error_id": str}``
+    - When PowerShell is unavailable or fails to produce valid JSON: ``None``.
+    """
+    _assert_windows()
+    powershell = shutil.which("powershell") or shutil.which("pwsh")
+    if powershell is None:
+        return None
+
+    task_path, leaf_name = _split_task_path_and_name(task_name)
+    if not leaf_name:
+        return None
+
+    ps_script = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "$ErrorActionPreference = 'Stop'; "
+        "try { "
+        "  $t = Get-ScheduledTask -TaskPath $env:HERMES_TASK_PATH -TaskName $env:HERMES_TASK_NAME | Select-Object -First 1; "
+        "  $i = Get-ScheduledTaskInfo -InputObject $t; "
+        "  $lrt = ''; "
+        "  if ($i.LastRunTime -and $i.LastRunTime.Year -ge 2000) { "
+        "    $lrt = $i.LastRunTime.ToString('yyyy-MM-dd HH:mm:ss') "
+        "  }; "
+        "  [PSCustomObject]@{ "
+        "    found = $true; "
+        "    state_code = [int]$t.State; "
+        "    state = $t.State.ToString(); "
+        "    last_run_time = $lrt; "
+        "    last_task_result = $i.LastTaskResult "
+        "  } | ConvertTo-Json -Compress "
+        "} catch { "
+        "  $cat = ''; "
+        "  if ($_.CategoryInfo) { $cat = $_.CategoryInfo.Category.ToString() }; "
+        "  [PSCustomObject]@{ "
+        "    found = $false; "
+        "    category = $cat; "
+        "    error_id = [string]$_.FullyQualifiedErrorId "
+        "  } | ConvertTo-Json -Compress "
+        "}"
+    )
+    env = {
+        **os.environ,
+        "HERMES_TASK_PATH": task_path,
+        "HERMES_TASK_NAME": leaf_name,
+    }
+    try:
+        proc = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=_SCHTASKS_TIMEOUT_S,
+            env=env,
+            creationflags=windows_hide_flags(),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+    raw = (proc.stdout or "").strip()
+    if proc.returncode != 0 or not raw:
+        return None
+    # Guard against any stray leading/trailing non-JSON lines.
+    for line in reversed(raw.splitlines()):
+        candidate = line.strip()
+        if candidate.startswith("{") and candidate.endswith("}"):
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict) and "found" in parsed:
+                return parsed
+    return None
+
+
+def _probe_delete_failure_reason(task_name: str) -> str:
+    """Classify why ``schtasks /Delete`` failed without English-only parsing.
+
+    Returns one of ``"not_found"``, ``"access_denied"``, ``"exists"``, or
+    ``"unknown"``.
+    """
+    ps_info = _query_scheduled_task_powershell(task_name)
+    if ps_info is not None:
+        if ps_info.get("found"):
+            return "exists"
+        category = str(ps_info.get("category") or "").strip().lower()
+        if category == "objectnotfound":
+            return "not_found"
+        if category in ("permissiondenied", "securityerror"):
+            return "access_denied"
+
+    q_code, q_out, q_err = _exec_schtasks(["/Query", "/TN", task_name])
+    if q_code == 0:
+        return "exists"
+    q_detail = (q_err or q_out or "").strip()
+    if _is_access_denied(q_detail, q_code):
+        return "access_denied"
+    if q_code == 124:
+        return "unknown"
+    return "not_found"
+
+
+def _is_scheduled_task_running(task_name: str) -> bool | None:
+    """Return True if the task is Running, False if not running/missing, else None."""
+    ps_info = _query_scheduled_task_powershell(task_name)
+    if ps_info is None:
+        return None
+    if not ps_info.get("found"):
+        category = str(ps_info.get("category") or "").strip().lower()
+        return False if category == "objectnotfound" else None
+    state_code = ps_info.get("state_code")
+    if isinstance(state_code, int):
+        return state_code == _SCHEDULED_TASK_STATE_RUNNING
+    state_text = str(ps_info.get("state") or "").strip().lower()
+    if state_text:
+        return state_text == "running"
+    return None
+
+
+def _parse_schtasks_csv_status(csv_text: str) -> dict[str, str]:
+    """Parse ``schtasks /Query /V /FO CSV`` positionally (locale-independent)."""
+    rows = [
+        row
+        for row in csv.reader(io.StringIO(csv_text or ""))
+        if row and any(cell.strip() for cell in row)
+    ]
+    if not rows:
+        return {}
+    # If a header row was included (e.g. without /NH), skip it: data rows carry
+    # a TaskName starting with "\" in column 1.
+    data_row = rows[0]
+    if (
+        len(rows) >= 2
+        and len(rows[0]) > _SCHTASKS_CSV_COL_TASKNAME
+        and len(rows[1]) > _SCHTASKS_CSV_COL_TASKNAME
+        and not rows[0][_SCHTASKS_CSV_COL_TASKNAME].strip().startswith("\\")
+        and rows[1][_SCHTASKS_CSV_COL_TASKNAME].strip().startswith("\\")
+    ):
+        data_row = rows[1]
+
+    info: dict[str, str] = {}
+    if len(data_row) > _SCHTASKS_CSV_COL_STATUS:
+        val = data_row[_SCHTASKS_CSV_COL_STATUS].strip()
+        if val:
+            info["status"] = val
+    if len(data_row) > _SCHTASKS_CSV_COL_LAST_RUN_TIME:
+        val = data_row[_SCHTASKS_CSV_COL_LAST_RUN_TIME].strip()
+        if val:
+            info["last run time"] = val
+    if len(data_row) > _SCHTASKS_CSV_COL_LAST_RESULT:
+        val = data_row[_SCHTASKS_CSV_COL_LAST_RESULT].strip()
+        if val:
+            info["last run result"] = val
+    return info
 
 
 def _is_running_as_admin() -> bool:
@@ -718,11 +991,20 @@ def _install_scheduled_task(task_name: str, script_path: Path) -> tuple[bool, st
     """
     delete_code, delete_out, delete_err = _exec_schtasks(["/Delete", "/F", "/TN", task_name])
     delete_detail = (delete_err or delete_out or "").strip()
-    if delete_code != 0 and delete_detail and "cannot find" not in delete_detail.lower():
-        if _is_access_denied(delete_detail):
+    delete_not_found = False
+    if delete_code != 0:
+        if _is_access_denied(delete_detail, delete_code):
             return (False, f"schtasks /Delete failed (code {delete_code}): {delete_detail}")
-        # Non-fatal: /Create /F below may still replace it. Keep the detail in
-        # the final error if creation also fails.
+        reason = _probe_delete_failure_reason(task_name)
+        if reason == "access_denied":
+            return (
+                False,
+                f"schtasks /Delete failed (code {delete_code}): PermissionDenied ({delete_detail})",
+            )
+        if reason == "not_found" or (reason == "unknown" and _is_not_found_detail(delete_detail)):
+            delete_not_found = True
+        # Non-fatal when task still exists: /Create /F below may still replace
+        # it. Keep the detail in the final error if creation also fails.
     user = _resolve_task_user()
     # The Scheduled Task launches the console-less .vbs (issue #45599 fix A), not
     # the .cmd. Immediate manual starts use _spawn_detached().
@@ -745,7 +1027,7 @@ def _install_scheduled_task(task_name: str, script_path: Path) -> tuple[bool, st
             xml_path.unlink(missing_ok=True)
         except OSError:
             pass
-    if delete_detail and "cannot find" not in delete_detail.lower():
+    if delete_code != 0 and delete_detail and not delete_not_found:
         last_err = f"{last_err.strip()} (delete detail: {delete_detail})"
     return (False, f"schtasks /Create failed (code {last_code}): {last_err.strip()}")
 
@@ -1513,12 +1795,12 @@ def uninstall() -> None:
 
     scheduled_task_removed = False
     if is_task_registered():
-        code, _out, err = _exec_schtasks(["/Delete", "/F", "/TN", task_name])
-        detail = err.strip()
+        code, out, err = _exec_schtasks(["/Delete", "/F", "/TN", task_name])
+        detail = (err or out or "").strip()
         if code == 0:
             scheduled_task_removed = True
             print(f"✓ Removed Scheduled Task {task_name!r}")
-        elif _is_access_denied(detail) and not _is_running_as_admin():
+        elif _is_access_denied(detail, code) and not _is_running_as_admin():
             from hermes_cli.setup import prompt_yes_no
 
             print(f"↻ Scheduled Task uninstall needs administrator approval ({detail or 'access denied'})")
@@ -1569,25 +1851,39 @@ def is_installed() -> bool:
 
 
 def query_task_status() -> dict[str, str]:
-    """Parse ``schtasks /Query /V /FO LIST`` and pull the interesting keys."""
-    code, out, err = _exec_schtasks(["/Query", "/TN", get_task_name(), "/V", "/FO", "LIST"])
-    if code != 0:
+    """Query Scheduled Task status in a locale-independent way.
+
+    Prefers PowerShell ``Get-ScheduledTask`` + ``Get-ScheduledTaskInfo``
+    (invariant CIM state enum and numeric result), falling back to positional
+    CSV parsing of ``schtasks /Query /V /FO CSV /NH`` so localized Windows
+    installs (e.g. zh-CN, ja-JP, de-DE) still report task status cleanly.
+    """
+    task_name = get_task_name()
+    ps_info = _query_scheduled_task_powershell(task_name)
+    if ps_info is not None:
+        if not ps_info.get("found"):
+            return {}
+        info: dict[str, str] = {}
+        state_code = ps_info.get("state_code")
+        status_name = (
+            _SCHEDULED_TASK_STATE_NAMES.get(state_code)
+            if isinstance(state_code, int)
+            else None
+        ) or str(ps_info.get("state") or "").strip()
+        if status_name:
+            info["status"] = status_name
+        last_run_time = str(ps_info.get("last_run_time") or "").strip()
+        if last_run_time:
+            info["last run time"] = last_run_time
+        last_result = ps_info.get("last_task_result")
+        if last_result is not None and str(last_result).strip() != "":
+            info["last run result"] = str(last_result).strip()
+        return info
+
+    code, out, _err = _exec_schtasks(["/Query", "/TN", task_name, "/V", "/FO", "CSV", "/NH"])
+    if code != 0 or not out:
         return {}
-    info: dict[str, str] = {}
-    for raw in out.splitlines():
-        line = raw.strip()
-        if not line or ":" not in line:
-            continue
-        key, _, value = line.partition(":")
-        key = key.strip().lower()
-        value = value.strip()
-        # Some Windows locales emit "Last Result" instead of "Last Run Result".
-        if key in {"status", "last run time", "last run result", "last result"}:
-            if key == "last result":
-                info.setdefault("last run result", value)
-            else:
-                info[key] = value
-    return info
+    return _parse_schtasks_csv_status(out)
 
 
 def _gateway_pids() -> list[int]:
@@ -1936,12 +2232,19 @@ def stop() -> None:
 
     stopped_any = drained
     if is_task_registered():
-        code, _out, err = _exec_schtasks(["/End", "/TN", get_task_name()])
+        task_name = get_task_name()
+        code, _out, err = _exec_schtasks(["/End", "/TN", task_name])
         # schtasks returns nonzero when the task isn't currently running — don't treat that as an error.
         if code == 0:
             stopped_any = True
-        elif "not running" not in (err or "").lower():
-            print(f"⚠ schtasks /End returned code {code}: {err.strip()}")
+        else:
+            running = _is_scheduled_task_running(task_name)
+            if running is False:
+                pass
+            elif running is None and _is_not_running_detail(err or ""):
+                pass
+            else:
+                print(f"⚠ schtasks /End returned code {code}: {(err or '').strip()}")
 
     # Phase 3: hard-kill any still-known gateway processes. Avoid the generic
     # process sweep here: Windows direct-spawn starts are profile-scoped, and a

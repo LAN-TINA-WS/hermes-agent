@@ -324,11 +324,12 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
   const suffix = pluginPathSuffix('pluginSocket', path)
 
   let socket: null | WebSocket = null
+  let reconnectTimer: null | number = null
   let disposed = false
   let attempt = 0
 
   const connect = async () => {
-    const connection = await window.hermesDesktop.getConnection().catch(() => null)
+    const connection = await window.hermesDesktop.getConnection(_apiProfile).catch(() => null)
 
     // No bridge / OAuth cookie auth (WS tickets are single-use, core-managed):
     // stay on the polling fallback rather than half-working.
@@ -341,6 +342,12 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
     socket = new WebSocket(
       `${base}/api/plugins/${pluginId}${suffix}${join}token=${encodeURIComponent(connection.token)}`
     )
+
+    socket.onopen = () => {
+      // Reset backoff as soon as the handshake succeeds so quiet/idle sockets
+      // do not accumulate 30s reconnect delays after transient drops.
+      attempt = 0
+    }
 
     socket.onmessage = event => {
       attempt = 0
@@ -356,11 +363,24 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
       socket = null
 
       if (!disposed) {
+        if (reconnectTimer !== null) {
+          window.clearTimeout(reconnectTimer)
+        }
+
         // Full-jitter exponential backoff: same rationale as the gateway
         // socket reconnect loops — an immediate-retry loop across many
         // desktop clients floods the gateway with connection attempts
         // during a restart.
-        window.setTimeout(() => void connect(), reconnectBackoffDelayMs(attempt, { baseDelayMs: 500, capMs: 30_000 }))
+        reconnectTimer = window.setTimeout(
+          () => {
+            reconnectTimer = null
+
+            if (!disposed) {
+              void connect()
+            }
+          },
+          reconnectBackoffDelayMs(attempt, { baseDelayMs: 500, capMs: 30_000 })
+        )
         attempt += 1
       }
     }
@@ -370,7 +390,14 @@ export function pluginSocket(pluginId: string, path: string, onMessage: (data: u
 
   return () => {
     disposed = true
+
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+
     socket?.close()
+    socket = null
   }
 }
 

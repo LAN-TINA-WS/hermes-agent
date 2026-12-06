@@ -61,29 +61,34 @@ const itemHeightForColumns = (item: Item | undefined, columns: number) =>
 
 function Harness({
   columns = 80,
+  estimateHeight,
   expose,
   height = 10,
   generation = 0,
   initialHeights,
   items,
-  maxMounted = 16
+  maxMounted = 16,
+  onHeightsChange
 }: {
   columns?: number
+  estimateHeight?: (index: number, key: string) => number
   expose: React.MutableRefObject<Exposed | null>
   height?: number
   generation?: number
   initialHeights?: ReadonlyMap<string, number>
   items: readonly Item[]
   maxMounted?: number
+  onHeightsChange?: (heights: ReadonlyMap<string, number>, changed?: ReadonlyMap<string, number>) => void
 }) {
   const scrollRef = useRef<ScrollBoxHandle | null>(null)
 
   const virtualHistory = useVirtualHistory(scrollRef, items, columns, {
     coldStartCount: 16,
-    estimateHeight: index => itemHeightForColumns(items[index], columns),
+    estimateHeight: estimateHeight ?? (index => itemHeightForColumns(items[index], columns)),
     generation,
     initialHeights,
     maxMounted,
+    onHeightsChange,
     overscan: 2
   })
 
@@ -644,6 +649,156 @@ describe('useVirtualHistory offset cache reuse', () => {
 
       expect(scroll.getPendingDelta()).toBe(0)
       expect(viewportIsMounted(afterShrink, expose.current!.virtualHistory, scroll)).toBe(true)
+    } finally {
+      instance.unmount()
+      instance.cleanup()
+    }
+  })
+
+  it('does not rebuild offsets or fire onHeightsChange on scroll ticks when no row height changed (B-02)', async () => {
+    const items = Array.from({ length: 80 }, (_, index) => ({ height: 2, key: `row-${index}` }))
+    const initialHeights = new Map(items.map(item => [item.key, item.height]))
+    const onHeightsChange = vi.fn()
+    const estimateHeight = vi.fn((index: number) => items[index]?.height ?? 2)
+    const expose = { current: null as Exposed | null }
+    const streams = makeStreams()
+
+    const instance = renderSync(
+      React.createElement(Harness, { estimateHeight, expose, initialHeights, items, onHeightsChange }),
+      {
+        patchConsole: false,
+        stderr: streams.stderr as NodeJS.WriteStream,
+        stdin: streams.stdin as NodeJS.ReadStream,
+        stdout: streams.stdout as NodeJS.WriteStream
+      }
+    )
+
+    try {
+      await delay(30)
+      onHeightsChange.mockClear()
+      const offsetsBefore = expose.current!.virtualHistory.offsets
+      const scroll = expose.current!.scroll!
+
+      // Scroll across multiple QUANTUM bins with unchanged heights.
+      scroll.scrollTo(40)
+      await delay(30)
+      scroll.scrollTo(10)
+      await delay(30)
+
+      expect(onHeightsChange).not.toHaveBeenCalled()
+      expect(expose.current!.virtualHistory.offsets).toBe(offsetsBefore)
+      expect(estimateHeight).not.toHaveBeenCalled()
+    } finally {
+      instance.unmount()
+      instance.cleanup()
+    }
+  })
+
+  it('coalesces multiple unmount height changes into one incremental delta callback (B-02)', async () => {
+    const items = Array.from({ length: 40 }, (_, index) => ({ height: 2, key: `row-${index}` }))
+    const initialHeights = new Map(items.map(item => [item.key, item.height]))
+    const onHeightsChange = vi.fn()
+    const expose = { current: null as Exposed | null }
+    const streams = makeStreams()
+
+    const instance = renderSync(React.createElement(Harness, { expose, initialHeights, items, onHeightsChange }), {
+      patchConsole: false,
+      stderr: streams.stderr as NodeJS.WriteStream,
+      stdin: streams.stdin as NodeJS.ReadStream,
+      stdout: streams.stdout as NodeJS.WriteStream
+    })
+
+    try {
+      await delay(30)
+      onHeightsChange.mockClear()
+
+      // Simulate 3 rows reporting updated computed heights at unmount in one batch.
+      for (const [key, nextH] of [
+        ['row-1', 5],
+        ['row-2', 6],
+        ['row-3', 7]
+      ] as const) {
+        const ref = expose.current!.virtualHistory.measureRef(key)
+        ref({ yogaNode: { getComputedHeight: () => nextH } })
+        ref(null)
+      }
+
+      await Promise.resolve()
+
+      expect(onHeightsChange).toHaveBeenCalledTimes(1)
+      const [, changed] = onHeightsChange.mock.calls[0]!
+      expect(changed).toBeInstanceOf(Map)
+      expect([...(changed as ReadonlyMap<string, number>).entries()]).toEqual([
+        ['row-1', 5],
+        ['row-2', 6],
+        ['row-3', 7]
+      ])
+    } finally {
+      instance.unmount()
+      instance.cleanup()
+    }
+  })
+
+  it('resets flushDeltasScheduled across a generation switch so later unmount deltas still flush (B-02)', async () => {
+    const gen0Items = Array.from({ length: 20 }, (_, index) => ({ height: 2, key: `g0-${index}` }))
+    const gen1Items = Array.from({ length: 20 }, (_, index) => ({ height: 2, key: `g1-${index}` }))
+    const gen0Heights = new Map(gen0Items.map(item => [item.key, item.height]))
+    const gen1Heights = new Map(gen1Items.map(item => [item.key, item.height]))
+    const onHeightsChange = vi.fn()
+    const expose = { current: null as Exposed | null }
+    const streams = makeStreams()
+
+    const instance = renderSync(
+      React.createElement(Harness, {
+        expose,
+        generation: 0,
+        initialHeights: gen0Heights,
+        items: gen0Items,
+        onHeightsChange
+      }),
+      {
+        patchConsole: false,
+        stderr: streams.stderr as NodeJS.WriteStream,
+        stdin: streams.stdin as NodeJS.ReadStream,
+        stdout: streams.stdout as NodeJS.WriteStream
+      }
+    )
+
+    try {
+      await delay(30)
+      onHeightsChange.mockClear()
+
+      // Queue an unmount delta microtask in generation 0...
+      const g0Ref = expose.current!.virtualHistory.measureRef('g0-1')
+      g0Ref({ yogaNode: { getComputedHeight: () => 5 } })
+      g0Ref(null)
+
+      // ...then immediately switch to generation 1 BEFORE that microtask runs.
+      instance.rerender(
+        React.createElement(Harness, {
+          expose,
+          generation: 1,
+          initialHeights: gen1Heights,
+          items: gen1Items,
+          onHeightsChange
+        })
+      )
+
+      // Let the stale generation-0 microtask drain (must be skipped, and must not wedge gen 1).
+      await Promise.resolve()
+      await delay(30)
+      onHeightsChange.mockClear()
+
+      // Now trigger an unmount delta in generation 1; microtask fallback must still flush it.
+      const g1Ref = expose.current!.virtualHistory.measureRef('g1-2')
+      g1Ref({ yogaNode: { getComputedHeight: () => 9 } })
+      g1Ref(null)
+
+      await Promise.resolve()
+
+      expect(onHeightsChange).toHaveBeenCalledTimes(1)
+      const [, changed] = onHeightsChange.mock.calls[0]!
+      expect([...(changed as ReadonlyMap<string, number>).entries()]).toEqual([['g1-2', 9]])
     } finally {
       instance.unmount()
       instance.cleanup()

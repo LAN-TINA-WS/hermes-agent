@@ -27,6 +27,7 @@ from hermes_cli.auth import (
     DEFAULT_XAI_OAUTH_BASE_URL,
     PROVIDER_REGISTRY,
     _agent_key_is_usable,
+    _normalize_lmstudio_runtime_base_url,
     _nous_inference_env_override,
     format_auth_error,
     resolve_provider,
@@ -42,6 +43,7 @@ from hermes_cli.auth import (
 )
 from hermes_cli.config import (
     get_compatible_custom_providers,
+    get_env_value_prefer_dotenv,
     load_config,
     normalize_extra_headers,
 )
@@ -1602,27 +1604,43 @@ def _resolve_explicit_runtime(
     if pconfig and pconfig.auth_type == "api_key":
         env_url = ""
         if pconfig.base_url_env_var:
-            env_url = _getenv(pconfig.base_url_env_var, "").strip().rstrip("/")
+            _raw_env_url = get_env_value_prefer_dotenv(pconfig.base_url_env_var)
+            env_url = str(_raw_env_url or "").strip().rstrip("/")
 
-        base_url = explicit_base_url
-        if not base_url:
-            if provider in {"kimi-coding", "kimi-coding-cn"}:
-                creds = resolve_api_key_provider_credentials(provider)
-                base_url = creds.get("base_url", "").rstrip("/")
-            else:
-                base_url = env_url or pconfig.inference_base_url
-
-        if provider == "actual":
-            base_url = normalize_actual_base_url(base_url)
-
+        creds: Optional[Dict[str, Any]] = None
         api_key = explicit_api_key
         if not api_key:
             creds = resolve_api_key_provider_credentials(provider)
             api_key = creds.get("api_key", "")
-            if not base_url:
+
+        base_url = explicit_base_url
+        if not base_url:
+            if provider in {"kimi-coding", "kimi-coding-cn"}:
+                if creds is None:
+                    creds = resolve_api_key_provider_credentials(provider)
                 base_url = creds.get("base_url", "").rstrip("/")
-                if provider == "actual":
-                    base_url = normalize_actual_base_url(base_url)
+            elif provider in {"copilot", "zai", "lmstudio"}:
+                if env_url:
+                    base_url = env_url
+                else:
+                    if creds is None:
+                        creds = resolve_api_key_provider_credentials(provider)
+                    base_url = (
+                        creds.get("base_url", "").rstrip("/")
+                        or pconfig.inference_base_url
+                    )
+            else:
+                base_url = (
+                    env_url
+                    or (creds.get("base_url", "").rstrip("/") if creds else "")
+                    or pconfig.inference_base_url
+                )
+
+        if provider == "lmstudio":
+            base_url = _normalize_lmstudio_runtime_base_url(base_url)
+
+        if provider == "actual":
+            base_url = normalize_actual_base_url(base_url)
 
         api_mode = "chat_completions"
         if provider == "copilot":

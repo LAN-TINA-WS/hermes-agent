@@ -375,17 +375,32 @@ def validate_alias_name(name: str) -> None:
 def get_profile_dir(name: str) -> Path:
     """Resolve a profile name to its HERMES_HOME directory."""
     canon = normalize_profile_name(name)
+    validate_profile_name(canon)
     if canon == "default":
         return _get_default_hermes_home()
-    return _get_profiles_root() / canon
+    profiles_root = _get_profiles_root()
+    profile_dir = profiles_root / canon
+    if profile_dir.resolve().parent != profiles_root.resolve():
+        raise ValueError(
+            f"Profile path escapes profiles root: {profile_dir}"
+        )
+    return profile_dir
 
 
 def profile_exists(name: str) -> bool:
     """Check whether a profile directory exists."""
-    canon = normalize_profile_name(name)
+    try:
+        canon = normalize_profile_name(name)
+        validate_profile_name(canon)
+    except ValueError:
+        return False
     if canon == "default":
         return True
-    return get_profile_dir(canon).is_dir()
+    try:
+        profile_dir = get_profile_dir(canon)
+    except (ValueError, OSError):
+        return False
+    return profile_dir.is_dir()
 
 
 # ---------------------------------------------------------------------------
@@ -495,11 +510,18 @@ def remove_wrapper_script(name: str) -> bool:
         return False
     is_windows = sys.platform == "win32"
 
-    # Check both the extensionless path (POSIX) and .bat (Windows)
+    # Check the extensionless path (POSIX) and .bat / .cmd (Windows)
     candidates = [wrapper_dir / canon]
     if is_windows:
-        candidates.insert(0, wrapper_dir / f"{canon}.bat")
+        candidates = [
+            wrapper_dir / f"{canon}.bat",
+            wrapper_dir / f"{canon}.cmd",
+            wrapper_dir / canon,
+        ]
+    else:
+        candidates.extend([wrapper_dir / f"{canon}.bat", wrapper_dir / f"{canon}.cmd"])
 
+    removed = False
     for wrapper_path in candidates:
         if wrapper_path.exists():
             try:
@@ -507,10 +529,51 @@ def remove_wrapper_script(name: str) -> bool:
                 content = wrapper_path.read_text(encoding="utf-8")
                 if "hermes -p" in content:
                     wrapper_path.unlink()
-                    return True
+                    removed = True
             except Exception:
                 pass
-    return False
+    return removed
+
+
+def _find_wrapper_paths_for_profile(canon: str) -> List[Path]:
+    """Return all Hermes wrapper scripts in ``_get_wrapper_dir()`` targeting *canon*.
+
+    Covers direct profile-named wrappers (``<canon>``, ``<canon>.bat``,
+    ``<canon>.cmd``) as well as custom alias wrappers whose body invokes
+    ``hermes -p <canon>``.
+    """
+    wrapper_dir = _get_wrapper_dir()
+    if not wrapper_dir.is_dir():
+        return []
+    prefix = "hermes -p "
+    found: List[Path] = []
+    seen: set[Path] = set()
+
+    for entry in sorted(wrapper_dir.iterdir()):
+        if not entry.is_file():
+            continue
+        if entry.suffix.lower() not in {"", ".bat", ".cmd"}:
+            continue
+        try:
+            with open(entry, "r", encoding="utf-8", errors="strict") as f:
+                content = f.read(_WRAPPER_READ_LIMIT)
+        except (OSError, UnicodeDecodeError):
+            continue
+        idx = content.find(prefix)
+        if idx == -1:
+            continue
+        rest = content[idx + len(prefix):]
+        target = rest.split(None, 1)[0].strip() if rest.strip() else ""
+        if not target:
+            continue
+        try:
+            target_canon = normalize_profile_name(target)
+        except ValueError:
+            continue
+        if target_canon == canon and entry not in seen:
+            seen.add(entry)
+            found.append(entry)
+    return found
 
 
 def _migrate_profile_config_if_outdated(profile_dir: Path) -> None:
@@ -1520,11 +1583,10 @@ def delete_profile(name: str, yes: bool = False) -> Path:
         "All config, API keys, memories, sessions, skills, cron jobs",
     ]
 
-    # Check for service
-    wrapper_path = _get_wrapper_dir() / canon
-    has_wrapper = wrapper_path.exists()
-    if has_wrapper:
-        items.append(f"Command alias ({wrapper_path})")
+    # Check for wrappers (default name, .bat/.cmd on Windows, and custom aliases)
+    wrapper_paths = _find_wrapper_paths_for_profile(canon)
+    for wp in wrapper_paths:
+        items.append(f"Command alias ({wp})")
 
     print("\nThis will permanently delete:")
     for item in items:
@@ -1562,10 +1624,23 @@ def delete_profile(name: str, yes: bool = False) -> Path:
     # guard — resurrected the deleted tree.
     _stop_profile_backends(canon, profile_dir)
 
-    # 3. Remove wrapper script
-    if has_wrapper:
-        if remove_wrapper_script(canon):
-            print(f"✓ Removed {wrapper_path}")
+    # 3. Remove wrapper script(s) (including .bat/.cmd and custom aliases)
+    removed_aliases: set[str] = set()
+    for wp in wrapper_paths:
+        alias_name = wp.stem if wp.suffix.lower() in {".bat", ".cmd"} else wp.name
+        if alias_name not in removed_aliases:
+            removed_aliases.add(alias_name)
+            if remove_wrapper_script(alias_name):
+                print(f"✓ Removed {wp}")
+                continue
+        if wp.exists():
+            try:
+                content = wp.read_text(encoding="utf-8")
+                if "hermes -p" in content:
+                    wp.unlink()
+                    print(f"✓ Removed {wp}")
+            except Exception:
+                pass
 
     # 4. Remove profile directory
     remove_error: Exception | None = None
@@ -1717,12 +1792,15 @@ def _maybe_unregister_gateway_service(profile_name: str) -> None:
 
 
 def _cleanup_gateway_service(name: str, profile_dir: Path) -> None:
-    """Disable and remove systemd/launchd service for a profile."""
+    """Disable and remove systemd/launchd/Windows Scheduled Task service for a profile."""
     import platform as _platform
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
 
     # Derive service name for this profile
-    # Temporarily set HERMES_HOME so _profile_suffix resolves correctly
+    # Temporarily set HERMES_HOME (and contextvar override) so profile suffix
+    # resolves to *profile_dir* even inside multiplexed dashboard threads.
     old_home = os.environ.get("HERMES_HOME")
+    home_token = set_hermes_home_override(str(profile_dir))
     try:
         os.environ["HERMES_HOME"] = str(profile_dir)
         from hermes_cli.gateway import get_service_name, get_launchd_plist_path
@@ -1755,9 +1833,17 @@ def _cleanup_gateway_service(name: str, profile_dir: Path) -> None:
                 )
                 plist_path.unlink(missing_ok=True)
                 print("✓ Launchd service removed")
+
+        elif _platform.system() == "Windows":
+            from hermes_cli import gateway_windows
+
+            if gateway_windows.is_installed():
+                gateway_windows.uninstall()
+                print("✓ Windows gateway service removed")
     except Exception as e:
         print(f"⚠ Service cleanup: {e}")
     finally:
+        reset_hermes_home_override(home_token)
         if old_home is not None:
             os.environ["HERMES_HOME"] = old_home
         elif "HERMES_HOME" in os.environ:
@@ -1878,6 +1964,39 @@ def get_active_profile_name() -> str:
 # Export / Import
 # ---------------------------------------------------------------------------
 
+# Sensitive credential files and directory trees excluded from profile exports.
+# Mirrors web_server._SENSITIVE_MANAGED_FILE_BASENAMES / _SENSITIVE_MANAGED_DIR_NAMES
+# (excluding ``config.yaml``, which profile export intentionally preserves).
+_EXPORT_SENSITIVE_FILE_BASENAMES: frozenset[str] = frozenset({
+    "auth.json",
+    "auth.lock",
+    "credentials",
+    ".anthropic_oauth.json",
+    "google_token.json",
+    "google_oauth_pending.json",
+    "google_oauth.json",
+    "webhook_subscriptions.json",
+    "bws_cache.json",
+    "bws_cache.enc.json",
+    ".git-credentials",
+})
+_EXPORT_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({
+    "mcp-tokens",
+    "pairing",
+})
+
+
+def _is_sensitive_export_entry(name: str) -> bool:
+    """Return True if *name* is a credential file or directory that must never be exported."""
+    lowered = name.lower()
+    if lowered == ".env" or lowered.startswith(".env.") or lowered == ".envrc":
+        return True
+    return (
+        lowered in _EXPORT_SENSITIVE_FILE_BASENAMES
+        or lowered in _EXPORT_SENSITIVE_DIR_NAMES
+    )
+
+
 def _default_export_ignore(root_dir: Path):
     """Return an *ignore* callable for :func:`shutil.copytree`.
 
@@ -1890,7 +2009,7 @@ def _default_export_ignore(root_dir: Path):
       first and proved unable to anticipate every non-Hermes file the
       user may have lying alongside HERMES_HOME (#58394).
     * **Universal exclusions at any depth** — ``__pycache__``, sockets,
-      temp files; plus npm lockfiles, which may appear at the root.
+      temp files, sensitive credential files/dirs; plus npm lockfiles.
 
     All other profile artifacts are copied through untouched.
     """
@@ -1899,7 +2018,11 @@ def _default_export_ignore(root_dir: Path):
         ignored: set = set()
         for entry in contents:
             # Universal exclusions (any depth)
-            if entry == "__pycache__" or entry.endswith((".sock", ".tmp")):
+            if (
+                entry == "__pycache__"
+                or entry.endswith((".sock", ".tmp"))
+                or _is_sensitive_export_entry(entry)
+            ):
                 ignored.add(entry)
             # npm lockfiles can appear at root
             elif entry in {"package.json", "package-lock.json"}:
@@ -1913,6 +2036,17 @@ def _default_export_ignore(root_dir: Path):
         return ignored
 
     return _ignore
+
+
+def _named_export_ignore(_directory: str, contents: list) -> set:
+    """Exclude all credential files/dirs and transient artifacts from named profile exports."""
+    return {
+        entry
+        for entry in contents
+        if _is_sensitive_export_entry(entry)
+        or entry == "__pycache__"
+        or entry.endswith((".sock", ".tmp"))
+    }
 
 
 def _make_profile_archive(base: str, root_dir: str, base_dir: str) -> str:
@@ -1975,15 +2109,14 @@ def export_profile(name: str, output_path: str, extra_files: Optional[Dict[str, 
             result = _make_profile_archive(base, tmpdir, "default")
             return Path(result)
 
-    # Named profiles — stage a filtered copy to exclude credentials
+    # Named profiles — stage a filtered copy to exclude all credential files & dirs
     with tempfile.TemporaryDirectory() as tmpdir:
         staged = Path(tmpdir) / canon
-        _CREDENTIAL_FILES = {"auth.json", ".env"}
         shutil.copytree(
             profile_dir,
             staged,
             symlinks=True,
-            ignore=lambda d, contents: _CREDENTIAL_FILES & set(contents),
+            ignore=_named_export_ignore,
         )
         _stage_extras(staged)
         result = _make_profile_archive(base, tmpdir, canon)

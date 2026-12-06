@@ -626,12 +626,18 @@ class ChatCompletionsTransport(ProviderTransport):
             extra_body.update(additions)
 
         # Request overrides last (service_tier, provider routing, etc.) — merge
-        # extra_body dicts rather than replacing them (mirrors _build_kwargs_from_profile).
+        # extra_body / extra_headers dicts rather than replacing them (mirrors _build_kwargs_from_profile).
         overrides = params.get("request_overrides")
         if overrides:
             for k, v in overrides.items():
                 if k == "extra_body" and isinstance(v, dict):
                     extra_body.update(v)
+                elif k == "extra_headers" and isinstance(v, dict):
+                    existing_headers = api_kwargs.get("extra_headers")
+                    if isinstance(existing_headers, dict):
+                        api_kwargs["extra_headers"] = {**existing_headers, **v}
+                    else:
+                        api_kwargs["extra_headers"] = dict(v)
                 else:
                     api_kwargs[k] = v
 
@@ -789,6 +795,12 @@ class ChatCompletionsTransport(ProviderTransport):
             for k, v in overrides.items():
                 if k == "extra_body" and isinstance(v, dict):
                     extra_body.update(v)
+                elif k == "extra_headers" and isinstance(v, dict):
+                    existing_headers = api_kwargs.get("extra_headers")
+                    if isinstance(existing_headers, dict):
+                        api_kwargs["extra_headers"] = {**existing_headers, **v}
+                    else:
+                        api_kwargs["extra_headers"] = dict(v)
                 else:
                     api_kwargs[k] = v
 

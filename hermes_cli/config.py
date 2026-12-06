@@ -27,9 +27,10 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Any, Optional, List, Tuple, Set
+from typing import Dict, Any, Optional, List, Tuple, Set, Union
 
 from hermes_cli.route_identity import normalize_route_base_url
 from hermes_cli.secret_prompt import masked_secret_prompt
@@ -258,6 +259,287 @@ _RAW_CONFIG_CACHE: Dict[str, Tuple[int, int, Dict[str, Any]]] = {}
 # calls read_raw_config. Also covers mutation of the module-level cache
 # dicts above.
 _CONFIG_LOCK = threading.RLock()
+_ENV_LOCK = threading.RLock()
+_FILE_LOCK_STATE = threading.local()
+
+_CONFIG_LOCK_TIMEOUT_SECONDS = 10.0
+
+
+def invalidate_config_cache(path: Optional[Union[str, Path]] = None) -> None:
+    """Clear cached config entries for *path* (or all paths when *path* is None).
+
+    Clears BOTH ``_RAW_CONFIG_CACHE`` and ``_LOAD_CONFIG_CACHE`` under
+    ``_CONFIG_LOCK`` so immediate post-write reads cannot observe stale data on
+    coarse-mtime filesystems (e.g. Windows NTFS ~15.6ms tick on same-size
+    writes).
+    """
+    with _CONFIG_LOCK:
+        if path is None:
+            _RAW_CONFIG_CACHE.clear()
+            _LOAD_CONFIG_CACHE.clear()
+            return
+        key = str(path)
+        _RAW_CONFIG_CACHE.pop(key, None)
+        _LOAD_CONFIG_CACHE.pop(key, None)
+        try:
+            resolved = str(Path(path).resolve(strict=False))
+            if resolved != key:
+                _RAW_CONFIG_CACHE.pop(resolved, None)
+                _LOAD_CONFIG_CACHE.pop(resolved, None)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _file_lock(
+    target_path: Path,
+    *,
+    timeout_seconds: float = _CONFIG_LOCK_TIMEOUT_SECONDS,
+):
+    """Lightweight cross-process advisory file lock (stdlib-only, Windows + POSIX).
+
+    Uses ``os.open(..., os.O_CREAT | os.O_RDWR)`` (never truncates) with
+    ``msvcrt.locking`` on Windows and ``fcntl.flock`` on POSIX. Reentrant per
+    thread per lock path to avoid self-deadlocks across nested helpers.
+    """
+    import errno as _errno
+
+    lock_path = target_path.parent / f".{target_path.name.lstrip('.')}.lock"
+    try:
+        norm_key = str(lock_path.resolve(strict=False))
+    except OSError:
+        norm_key = str(lock_path)
+    if os.name == "nt":
+        norm_key = norm_key.lower()
+
+    depths = getattr(_FILE_LOCK_STATE, "depths", None)
+    if depths is None:
+        depths = {}
+        _FILE_LOCK_STATE.depths = depths
+
+    if depths.get(norm_key, 0) > 0:
+        depths[norm_key] += 1
+        try:
+            yield
+        finally:
+            depths[norm_key] -= 1
+            if depths[norm_key] <= 0:
+                depths.pop(norm_key, None)
+        return
+
+    if os.name == "nt":
+        import msvcrt as _msvcrt
+        _fcntl = None
+    else:
+        _msvcrt = None
+        try:
+            import fcntl as _fcntl
+        except ImportError:
+            _fcntl = None
+
+    if _msvcrt is None and _fcntl is None:
+        depths[norm_key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(norm_key, None)
+        return
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.1, timeout_seconds)
+    fd: Optional[int] = None
+    locked = False
+    sleep_s = 0.01
+
+    def _is_retryable(exc: OSError) -> bool:
+        if isinstance(exc, (BlockingIOError, PermissionError)):
+            return True
+        if exc.errno in (_errno.EACCES, _errno.EAGAIN, _errno.EBUSY):
+            return True
+        if getattr(exc, "winerror", None) in (5, 32, 33):
+            return True
+        return False
+
+    try:
+        while True:
+            if fd is None:
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                except OSError as exc:
+                    if not _is_retryable(exc) or time.monotonic() >= deadline:
+                        if time.monotonic() >= deadline and _is_retryable(exc):
+                            raise TimeoutError(
+                                f"Timed out waiting for lock on {target_path}"
+                            ) from exc
+                        raise
+                    time.sleep(sleep_s)
+                    sleep_s = min(sleep_s * 1.5, 0.05)
+                    continue
+            try:
+                if _msvcrt is not None:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                else:
+                    _fcntl.flock(fd, _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError as exc:
+                if not _is_retryable(exc):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(
+                        f"Timed out waiting for lock on {target_path}"
+                    ) from exc
+                time.sleep(sleep_s)
+                sleep_s = min(sleep_s * 1.5, 0.05)
+
+        depths[norm_key] = 1
+        try:
+            yield
+        finally:
+            depths.pop(norm_key, None)
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    if _msvcrt is not None:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+                    elif _fcntl is not None:
+                        _fcntl.flock(fd, _fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+@contextmanager
+def config_write_lock(
+    config_path: Optional[Path] = None,
+    *,
+    timeout_seconds: float = _CONFIG_LOCK_TIMEOUT_SECONDS,
+):
+    """Serialize in-process and cross-process writes to ``config.yaml``."""
+    path = config_path if config_path is not None else get_config_path()
+    with _CONFIG_LOCK:
+        with _file_lock(path, timeout_seconds=timeout_seconds):
+            yield
+
+
+@contextmanager
+def _env_write_lock(
+    env_path: Optional[Path] = None,
+    *,
+    timeout_seconds: float = _CONFIG_LOCK_TIMEOUT_SECONDS,
+):
+    """Serialize in-process and cross-process writes to ``.env``."""
+    path = env_path if env_path is not None else get_env_path()
+    with _ENV_LOCK:
+        with _file_lock(path, timeout_seconds=timeout_seconds):
+            yield
+
+
+def _load_roundtrip_config(config_path: Path) -> Tuple[Any, Any]:
+    """Load ``config_path`` preserving YAML comments when ``ruamel.yaml`` is available.
+
+    Returns ``(data, yaml_rt)`` where ``yaml_rt`` is a configured
+    ``ruamel.yaml.YAML`` instance (or ``None`` when falling back to PyYAML).
+    """
+    try:
+        from ruamel.yaml import YAML
+        from ruamel.yaml.comments import CommentedMap
+
+        yaml_rt = YAML(typ="rt")
+        yaml_rt.preserve_quotes = True
+        yaml_rt.allow_unicode = True
+        yaml_rt.default_flow_style = False
+        yaml_rt.indent(mapping=2, sequence=4, offset=2)
+
+        if config_path.exists():
+            with open(config_path, encoding="utf-8") as f:
+                loaded = yaml_rt.load(f)
+            if loaded is None:
+                data: Any = CommentedMap()
+            elif isinstance(loaded, dict):
+                data = loaded
+            else:
+                data = CommentedMap()
+        else:
+            data = CommentedMap()
+        return data, yaml_rt
+    except ImportError:
+        if config_path.exists():
+            with open(config_path, encoding="utf-8") as f:
+                loaded = fast_safe_load(f) or {}
+            return (loaded if isinstance(loaded, dict) else {}), None
+        return {}, None
+
+
+def _ruamel_safe_scalar(value: Any) -> Any:
+    """Quote strings that PyYAML (YAML 1.1) would parse as non-strings.
+
+    ``ruamel.yaml`` defaults to YAML 1.2 where ``on``/``off``/``yes``/``no``
+    emit unquoted, causing PyYAML's YAML 1.1 ``safe_load`` to read them back as
+    booleans. Wrapping values that don't roundtrip as the same ``str`` keeps
+    output 100% PyYAML-compatible without emitting a ``%YAML 1.1`` directive.
+    """
+    if isinstance(value, str) and value:
+        try:
+            parsed = fast_safe_load(value)
+        except Exception:
+            parsed = value
+        if not isinstance(parsed, str) or parsed != value:
+            from ruamel.yaml.scalarstring import SingleQuotedScalarString
+
+            return SingleQuotedScalarString(value)
+    return value
+
+
+def _write_roundtrip_config(config_path: Path, data: Any, yaml_rt: Any) -> None:
+    """Atomically write *data* back to *config_path*, preserving comments & metadata."""
+    from utils import (
+        _preserve_file_mode,
+        _preserve_file_owner,
+        _restore_file_mode,
+        _restore_file_owner,
+        atomic_replace,
+        atomic_yaml_write,
+    )
+
+    if yaml_rt is None:
+        atomic_yaml_write(config_path, data, sort_keys=False)
+        invalidate_config_cache(config_path)
+        return
+
+    config_path = Path(config_path)
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    original_mode = _preserve_file_mode(config_path)
+    original_owner = _preserve_file_owner(config_path)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=str(config_path.parent),
+        prefix=f".{config_path.stem}_",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if original_mode is not None and hasattr(os, "fchmod"):
+                os.fchmod(f.fileno(), original_mode)
+            yaml_rt.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        real_path = atomic_replace(tmp_path, config_path)
+        real_path_obj = Path(real_path)
+        _restore_file_owner(real_path_obj, original_owner)
+        _restore_file_mode(real_path_obj, original_mode)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+    invalidate_config_cache(config_path)
 # Env var names written to .env that aren't in OPTIONAL_ENV_VARS
 # (managed by setup/provider flows directly).
 _EXTRA_ENV_KEYS = frozenset({
@@ -3113,8 +3395,10 @@ def atomic_config_write(config_path: Path, data: Any, **kwargs: Any) -> None:
     """
     from utils import atomic_yaml_write
 
-    require_readable_config_before_write(config_path)
-    atomic_yaml_write(config_path, data, **kwargs)
+    with config_write_lock(config_path):
+        require_readable_config_before_write(config_path)
+        atomic_yaml_write(config_path, data, **kwargs)
+        invalidate_config_cache(config_path)
 
 
 def load_config() -> Dict[str, Any]:
@@ -3552,75 +3836,79 @@ def save_config(
 
         ensure_hermes_home()
         config_path = get_config_path()
-        require_readable_config_before_write(config_path)
-        # Compute explicit user paths BEFORE any normalisation --------
-        # _normalize_max_turns_config may inject agent.max_turns from
-        # DEFAULT_CONFIG; using the raw dict preserves which paths the
-        # user actually set so _strip_default_values can keep them.
-        _raw_for_paths = read_raw_config()
-        explicit_raw_paths: Optional[Set[Tuple[str, ...]]] = (
-            _explicit_config_paths(_raw_for_paths) if _raw_for_paths else None
-        )
-        if merge_existing and _raw_for_paths:
-            config = _merge_partial_save(_raw_for_paths, config)
-        # ----------------------------------------------------------------
+        with config_write_lock(config_path):
+            require_readable_config_before_write(config_path)
+            # Invalidate before reading raw paths under the cross-process lock so
+            # we observe any same-tick/same-size write made by another process.
+            invalidate_config_cache(config_path)
+            # Compute explicit user paths BEFORE any normalisation --------
+            # _normalize_max_turns_config may inject agent.max_turns from
+            # DEFAULT_CONFIG; using the raw dict preserves which paths the
+            # user actually set so _strip_default_values can keep them.
+            _raw_for_paths = read_raw_config()
+            explicit_raw_paths: Optional[Set[Tuple[str, ...]]] = (
+                _explicit_config_paths(_raw_for_paths) if _raw_for_paths else None
+            )
+            if merge_existing and _raw_for_paths:
+                config = _merge_partial_save(_raw_for_paths, config)
+            # ----------------------------------------------------------------
 
-        current_normalized = _normalize_root_model_keys(_normalize_max_turns_config(config))
-        normalized = current_normalized
-        raw_existing = (
-            _normalize_root_model_keys(_normalize_max_turns_config(_raw_for_paths))
-            if _raw_for_paths
-            else {}
-        )
-        if raw_existing:
-            normalized = _preserve_env_ref_templates(
+            current_normalized = _normalize_root_model_keys(_normalize_max_turns_config(config))
+            normalized = current_normalized
+            raw_existing = (
+                _normalize_root_model_keys(_normalize_max_turns_config(_raw_for_paths))
+                if _raw_for_paths
+                else {}
+            )
+            if raw_existing:
+                normalized = _preserve_env_ref_templates(
+                    normalized,
+                    raw_existing,
+                    _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)),
+                )
+
+            # Strip schema-default values so the user's custom settings are not
+            # silently reset on every save.  Keys the user explicitly set (paths
+            # from the raw pre-normalisation config) are always preserved.
+            effective_preserve_keys: Set[Tuple[str, ...]] = {("_config_version",)}
+            if explicit_raw_paths:
+                effective_preserve_keys.update(explicit_raw_paths)
+            if preserve_keys:
+                effective_preserve_keys.update(preserve_keys)
+
+            if strip_defaults and effective_preserve_keys:
+                # _preserve_env_ref_templates may return Any; cast for type-checker.
+                from typing import cast as _cast
+                normalized = _cast(Dict[str, Any], normalized)
+                normalized = _strip_default_values(
+                    normalized,  # type: ignore[arg-type]
+                    DEFAULT_CONFIG,
+                    preserve_keys=effective_preserve_keys,
+                )
+
+            # Build optional commented-out sections for features that are off by
+            # default or only relevant when explicitly configured.
+            parts = []
+            sec = normalized.get("security", {})
+            if not sec or sec.get("redact_secrets") is None:
+                parts.append(_SECURITY_COMMENT)
+            fb = normalized.get("fallback_model", {})
+            fb_is_valid = False
+            if isinstance(fb, list):
+                fb_is_valid = any(isinstance(e, dict) and e.get("provider") and e.get("model") for e in fb)
+            elif isinstance(fb, dict):
+                fb_is_valid = bool(fb.get("provider") and fb.get("model"))
+            if not fb_is_valid:
+                parts.append(_FALLBACK_COMMENT)
+
+            atomic_yaml_write(
+                config_path,
                 normalized,
-                raw_existing,
-                _LAST_EXPANDED_CONFIG_BY_PATH.get(str(config_path)),
+                extra_content="".join(parts) if parts else None,
             )
-
-        # Strip schema-default values so the user's custom settings are not
-        # silently reset on every save.  Keys the user explicitly set (paths
-        # from the raw pre-normalisation config) are always preserved.
-        effective_preserve_keys: Set[Tuple[str, ...]] = {("_config_version",)}
-        if explicit_raw_paths:
-            effective_preserve_keys.update(explicit_raw_paths)
-        if preserve_keys:
-            effective_preserve_keys.update(preserve_keys)
-
-        if strip_defaults and effective_preserve_keys:
-            # _preserve_env_ref_templates may return Any; cast for type-checker.
-            from typing import cast as _cast
-            normalized = _cast(Dict[str, Any], normalized)
-            normalized = _strip_default_values(
-                normalized,  # type: ignore[arg-type]
-                DEFAULT_CONFIG,
-                preserve_keys=effective_preserve_keys,
-            )
-
-        # Build optional commented-out sections for features that are off by
-        # default or only relevant when explicitly configured.
-        parts = []
-        sec = normalized.get("security", {})
-        if not sec or sec.get("redact_secrets") is None:
-            parts.append(_SECURITY_COMMENT)
-        fb = normalized.get("fallback_model", {})
-        fb_is_valid = False
-        if isinstance(fb, list):
-            fb_is_valid = any(isinstance(e, dict) and e.get("provider") and e.get("model") for e in fb)
-        elif isinstance(fb, dict):
-            fb_is_valid = bool(fb.get("provider") and fb.get("model"))
-        if not fb_is_valid:
-            parts.append(_FALLBACK_COMMENT)
-
-        atomic_yaml_write(
-            config_path,
-            normalized,
-            extra_content="".join(parts) if parts else None,
-        )
-        _secure_file(config_path)
-        _RAW_CONFIG_CACHE.pop(str(config_path), None)
-        _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
+            _secure_file(config_path)
+            invalidate_config_cache(config_path)
+            _LAST_EXPANDED_CONFIG_BY_PATH[str(config_path)] = copy.deepcopy(current_normalized)
 
 
 def _parse_env_value(raw_value: str) -> str:
@@ -3760,36 +4048,39 @@ def sanitize_env_file() -> int:
     read_kw = {"encoding": "utf-8-sig", "errors": "replace"}
     write_kw = {"encoding": "utf-8"}
 
-    with open(env_path, **read_kw) as f:
-        original_lines = f.readlines()
+    with _env_write_lock(env_path):
+        if not env_path.exists():
+            return 0
+        with open(env_path, **read_kw) as f:
+            original_lines = f.readlines()
 
-    sanitized = _sanitize_env_lines(original_lines)
+        sanitized = _sanitize_env_lines(original_lines)
 
-    if sanitized == original_lines:
-        return 0
+        if sanitized == original_lines:
+            return 0
 
-    # Count lines whose normalized representation differs.
-    fixes = abs(len(sanitized) - len(original_lines))
-    if fixes == 0:
-        fixes = sum(1 for a, b in zip(original_lines, sanitized) if a != b)
-        fixes += abs(len(sanitized) - len(original_lines))
+        # Count lines whose normalized representation differs.
+        fixes = abs(len(sanitized) - len(original_lines))
+        if fixes == 0:
+            fixes = sum(1 for a, b in zip(original_lines, sanitized) if a != b)
+            fixes += abs(len(sanitized) - len(original_lines))
 
-    fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix=".tmp", prefix=".env_")
-    try:
-        with os.fdopen(fd, "w", **write_kw) as f:
-            f.writelines(sanitized)
-            f.flush()
-            os.fsync(f.fileno())
-        atomic_replace(tmp_path, env_path)
-    except BaseException:
+        fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix=".tmp", prefix=".env_")
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
-    _secure_file(env_path)
-    invalidate_env_cache()
-    return fixes
+            with os.fdopen(fd, "w", **write_kw) as f:
+                f.writelines(sanitized)
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp_path, env_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        _secure_file(env_path)
+        invalidate_env_cache()
+        return fixes
 
 
 def _check_non_ascii_credential(key: str, value: str) -> str:
@@ -3867,6 +4158,26 @@ def _env_line_defines_key(line: str, key: str) -> bool:
     return stripped.startswith(f"{key}=")
 
 
+def _is_credential_env_key(key: str) -> bool:
+    """Return True when *key* names an ASCII-only credential env var.
+
+    Shares ``_CREDENTIAL_SUFFIXES`` and ``_NON_ASCII_CREDENTIAL_EXEMPT_KEYS``
+    with ``hermes_cli.env_loader`` so non-credential settings (paths like
+    ``VERTEX_CREDENTIALS_PATH``, ``TERMINAL_SANDBOX_DIR``, ``TERMINAL_SSH_KEY``,
+    channel names, etc.) keep non-ASCII characters intact across both writes
+    and reloads.
+    """
+    from hermes_cli.env_loader import (
+        _CREDENTIAL_SUFFIXES,
+        _NON_ASCII_CREDENTIAL_EXEMPT_KEYS as _exempt_keys,
+    )
+
+    upper = key.upper()
+    if upper in _exempt_keys:
+        return False
+    return any(upper.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES)
+
+
 def save_env_value(key: str, value: str):
     """Save or update a value in ~/.hermes/.env."""
     if is_managed():
@@ -3889,8 +4200,10 @@ def save_env_value(key: str, value: str):
         raise ValueError(f"Invalid environment variable name: {key!r}")
     _reject_denylisted_env_var(key)
     value = value.replace("\n", "").replace("\r", "")
-    # API keys / tokens must be ASCII — strip non-ASCII with a warning.
-    value = _check_non_ascii_credential(key, value)
+    # API keys / tokens must be ASCII — strip non-ASCII with a warning,
+    # while preserving non-ASCII paths/names in non-credential env vars.
+    if _is_credential_env_key(key):
+        value = _check_non_ascii_credential(key, value)
     ensure_hermes_home()
     env_path = get_env_path()
 
@@ -3899,66 +4212,67 @@ def save_env_value(key: str, value: str):
     read_kw = {"encoding": "utf-8-sig", "errors": "replace"}
     write_kw = {"encoding": "utf-8"}
 
-    lines = []
-    if env_path.exists():
-        with open(env_path, **read_kw) as f:
-            lines = f.readlines()
-        # Normalize safe line formatting without interpreting values as syntax.
-        lines = _sanitize_env_lines(lines)
-
     serialized_value = _quote_env_value(value)
 
-    # Find and update or append. Match both ``KEY=`` and the bash-compatible
-    # ``export KEY=`` form — load_env() parses export lines (#6659), so a
-    # user-added ``export GITHUB_TOKEN=...`` shows as set in every UI. If the
-    # writer didn't match it, a save would append a SECOND line and a later
-    # delete of that line would silently resurrect the old exported value
-    # (#40041: "token detected but cannot be replaced through the UI").
-    found = False
-    for i, line in enumerate(lines):
-        if _env_line_defines_key(line, key):
-            lines[i] = f"{key}={serialized_value}\n"
-            found = True
-            break
+    with _env_write_lock(env_path):
+        lines = []
+        if env_path.exists():
+            with open(env_path, **read_kw) as f:
+                lines = f.readlines()
+            # Normalize safe line formatting without interpreting values as syntax.
+            lines = _sanitize_env_lines(lines)
 
-    if not found:
-        # Ensure there's a newline at the end of the file before appending
-        if lines and not lines[-1].endswith("\n"):
-            lines[-1] += "\n"
-        lines.append(f"{key}={serialized_value}\n")
-    
-    fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix='.tmp', prefix='.env_')
-    # Preserve original permissions so Docker volume mounts aren't clobbered.
-    original_mode = None
-    if env_path.exists():
-        try:
-            original_mode = stat.S_IMODE(env_path.stat().st_mode)
-        except OSError:
-            pass
-    try:
-        with os.fdopen(fd, 'w', **write_kw) as f:
-            f.writelines(lines)
-            f.flush()
-            os.fsync(f.fileno())
-        atomic_replace(tmp_path, env_path)
-        # Preserve the original file mode (e.g. 0640 for Docker volume mounts)
-        # instead of letting _secure_file unconditionally tighten to 0600.
-        if original_mode is not None:
+        # Find and update or append. Match both ``KEY=`` and the bash-compatible
+        # ``export KEY=`` form — load_env() parses export lines (#6659), so a
+        # user-added ``export GITHUB_TOKEN=...`` shows as set in every UI. If the
+        # writer didn't match it, a save would append a SECOND line and a later
+        # delete of that line would silently resurrect the old exported value
+        # (#40041: "token detected but cannot be replaced through the UI").
+        found = False
+        for i, line in enumerate(lines):
+            if _env_line_defines_key(line, key):
+                lines[i] = f"{key}={serialized_value}\n"
+                found = True
+                break
+
+        if not found:
+            # Ensure there's a newline at the end of the file before appending
+            if lines and not lines[-1].endswith("\n"):
+                lines[-1] += "\n"
+            lines.append(f"{key}={serialized_value}\n")
+
+        fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix='.tmp', prefix='.env_')
+        # Preserve original permissions so Docker volume mounts aren't clobbered.
+        original_mode = None
+        if env_path.exists():
             try:
-                os.chmod(env_path, original_mode)
+                original_mode = stat.S_IMODE(env_path.stat().st_mode)
             except OSError:
                 pass
-        else:
-            _secure_file(env_path)
-    except BaseException:
         try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            with os.fdopen(fd, 'w', **write_kw) as f:
+                f.writelines(lines)
+                f.flush()
+                os.fsync(f.fileno())
+            atomic_replace(tmp_path, env_path)
+            # Preserve the original file mode (e.g. 0640 for Docker volume mounts)
+            # instead of letting _secure_file unconditionally tighten to 0600.
+            if original_mode is not None:
+                try:
+                    os.chmod(env_path, original_mode)
+                except OSError:
+                    pass
+            else:
+                _secure_file(env_path)
+        except BaseException:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
-    os.environ[key] = value
-    invalidate_env_cache()
+        os.environ[key] = value
+        invalidate_env_cache()
 
 
 def custom_endpoint_key_env(identity: str) -> str:
@@ -4005,52 +4319,59 @@ def remove_env_value(key: str) -> bool:
     env_path = get_env_path()
     if not env_path.exists():
         os.environ.pop(key, None)
+        invalidate_env_cache()
         return False
 
     read_kw = {"encoding": "utf-8-sig", "errors": "replace"}
     write_kw = {"encoding": "utf-8"}
 
-    with open(env_path, **read_kw) as f:
-        lines = f.readlines()
-    lines = _sanitize_env_lines(lines)
+    with _env_write_lock(env_path):
+        if not env_path.exists():
+            os.environ.pop(key, None)
+            invalidate_env_cache()
+            return False
 
-    new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
-    found = len(new_lines) < len(lines)
+        with open(env_path, **read_kw) as f:
+            lines = f.readlines()
+        lines = _sanitize_env_lines(lines)
 
-    if found:
-        fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix='.tmp', prefix='.env_')
-        # Preserve original permissions so Docker volume mounts aren't clobbered.
-        original_mode = None
-        try:
-            original_mode = stat.S_IMODE(env_path.stat().st_mode)
-        except OSError:
-            pass
-        try:
-            with os.fdopen(fd, 'w', **write_kw) as f:
-                f.writelines(new_lines)
-                f.flush()
-                os.fsync(f.fileno())
-            atomic_replace(tmp_path, env_path)
-            # Preserve the original file mode (e.g. 0640 for Docker volume
-            # mounts) instead of letting _secure_file unconditionally tighten
-            # to 0600. Mirrors save_env_value().
-            if original_mode is not None:
-                try:
-                    os.chmod(env_path, original_mode)
-                except OSError:
-                    pass
-            else:
-                _secure_file(env_path)
-        except BaseException:
+        new_lines = [line for line in lines if not _env_line_defines_key(line, key)]
+        found = len(new_lines) < len(lines)
+
+        if found:
+            fd, tmp_path = tempfile.mkstemp(dir=str(env_path.parent), suffix='.tmp', prefix='.env_')
+            # Preserve original permissions so Docker volume mounts aren't clobbered.
+            original_mode = None
             try:
-                os.unlink(tmp_path)
+                original_mode = stat.S_IMODE(env_path.stat().st_mode)
             except OSError:
                 pass
-            raise
+            try:
+                with os.fdopen(fd, 'w', **write_kw) as f:
+                    f.writelines(new_lines)
+                    f.flush()
+                    os.fsync(f.fileno())
+                atomic_replace(tmp_path, env_path)
+                # Preserve the original file mode (e.g. 0640 for Docker volume
+                # mounts) instead of letting _secure_file unconditionally tighten
+                # to 0600. Mirrors save_env_value().
+                if original_mode is not None:
+                    try:
+                        os.chmod(env_path, original_mode)
+                    except OSError:
+                        pass
+                else:
+                    _secure_file(env_path)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
-    os.environ.pop(key, None)
-    invalidate_env_cache()
-    return found
+        os.environ.pop(key, None)
+        invalidate_env_cache()
+        return found
 
 
 def save_anthropic_oauth_token(value: str, save_fn=None):
@@ -4090,25 +4411,55 @@ def save_env_value_secure(key: str, value: str) -> Dict[str, Any]:
 
 
 def reload_env() -> int:
-    """Re-read ~/.hermes/.env into os.environ. Returns count of vars updated.
+    """Re-read ~/.hermes/.env, external secret sources, and config bridge into os.environ.
 
-    Adds/updates vars that changed and removes vars that were deleted from
-    the .env file (but only vars known to Hermes — OPTIONAL_ENV_VARS and
-    _EXTRA_ENV_KEYS — to avoid clobbering unrelated environment).
+    Non-destructive: invalidates in-process config and env caches, resets
+    external secret-source state, and delegates to
+    :func:`hermes_cli.env_loader.load_hermes_dotenv` so:
+
+    * updated/added ``.env`` entries (and explicit empty ``KEY=`` assignments)
+      take effect immediately,
+    * shell-exported and vault-injected credentials absent from ``.env`` are
+      preserved (never bulk-deleted from ``os.environ``),
+    * external secret sources (Bitwarden / 1Password) and managed-scope
+      overrides are re-applied cleanly, and
+    * ``config.yaml``'s explicit ``terminal.*`` bridge stays authoritative over
+      any stale ``TERMINAL_ENV`` left in ``.env``.
+
+    Returns the count of ``os.environ`` keys whose values changed.
     """
-    env_vars = load_env()
-    known_keys = set(OPTIONAL_ENV_VARS.keys()) | _EXTRA_ENV_KEYS
-    count = 0
-    for key, value in env_vars.items():
-        if os.environ.get(key) != value:
-            os.environ[key] = value
-            count += 1
-    # Remove known Hermes vars that are no longer in .env
-    for key in known_keys:
-        if key not in env_vars and key in os.environ:
-            del os.environ[key]
-            count += 1
-    return count
+    before = dict(os.environ)
+
+    invalidate_config_cache()
+    invalidate_env_cache()
+
+    env_path = get_env_path()
+    try:
+        from hermes_cli.env_loader import (
+            load_hermes_dotenv,
+            reset_secret_source_cache,
+        )
+
+        reset_secret_source_cache()
+        if env_path.name == ".env":
+            load_hermes_dotenv(hermes_home=env_path.parent)
+        else:
+            for key, value in load_env().items():
+                if os.environ.get(key) != value:
+                    os.environ[key] = value
+            apply_terminal_config_to_env(env=None)
+    except Exception:
+        for key, value in load_env().items():
+            if os.environ.get(key) != value:
+                os.environ[key] = value
+        try:
+            apply_terminal_config_to_env(env=None)
+        except Exception:
+            pass
+
+    after = dict(os.environ)
+    all_keys = set(before) | set(after)
+    return sum(1 for k in all_keys if before.get(k) != after.get(k))
 
 
 def get_env_value(key: str) -> Optional[str]:
@@ -4157,22 +4508,51 @@ def get_env_value_prefer_dotenv(key: str) -> Optional[str]:
     a key in ``.env`` mid-session leaves callers serving the stale shell
     value and produces persistent 401s.
 
-    The ``os.environ`` fallback routes through ``secret_scope.get_secret`` so
-    that, under an active profile scope (multiplexed gateway turn), this read
-    is scope-checked rather than leaking another profile's raw ``os.environ``
-    value — matching the credential-pool seeding path's behaviour.
+    An explicit empty assignment (``KEY=``) in ``.env`` is treated as an
+    intentional clear and returns ``None`` rather than resurrecting a stale
+    ``os.environ`` value (e.g. ``save_anthropic_oauth_token()`` writes
+    ``ANTHROPIC_API_KEY=`` to deactivate that slot).
+
+    Under profile multiplexing (``agent.secret_scope.is_multiplex_active()``),
+    the active profile's secret scope is authoritative — an absent key returns
+    ``None`` and an unscoped non-global read raises ``UnscopedSecretError``
+    rather than leaking another profile's ``.env`` or ``os.environ``.
     """
-    env_vars = load_env()
-    val = env_vars.get(key)
-    if val:
-        return val
     try:
         from agent.secret_scope import (
             UnscopedSecretError,
+            _is_global_env,
+            current_secret_scope,
             get_secret as _get_secret,
+            is_multiplex_active,
         )
     except Exception:
+        env_vars = load_env()
+        if key in env_vars:
+            return env_vars[key] or None
         return os.environ.get(key)
+
+    if is_multiplex_active():
+        if not _is_global_env(key):
+            scope = current_secret_scope()
+            if scope is None:
+                # Raise UnscopedSecretError with the canonical policy message.
+                _get_secret(key)
+            if key in scope:  # type: ignore[operator]
+                return scope[key] or None  # type: ignore[index]
+            return None
+        env_vars = load_env()
+        if key in env_vars:
+            return env_vars[key] or None
+        return _get_secret(key)
+
+    scope = current_secret_scope()
+    if scope is not None and not _is_global_env(key) and key in scope:
+        return scope[key] or None
+
+    env_vars = load_env()
+    if key in env_vars:
+        return env_vars[key] or None
 
     try:
         return _get_secret(key)
@@ -4204,21 +4584,68 @@ def redact_key(key: str) -> str:
 _SECRET_CONFIG_KEYS = frozenset({
     "api_key",
     "apikey",
+    "api-key",
+    "x-api-key",
+    "x_api_key",
+    "x-goog-api-key",
     "key",
     "token",
     "access_token",
     "refresh_token",
     "id_token",
+    "x-auth-token",
+    "x_auth_token",
+    "x-access-token",
     "secret",
     "client_secret",
+    "x-api-secret",
+    "x-secret-key",
     "password",
     "passwd",
     "auth",
     "authorization",
+    "proxy-authorization",
     "private_key",
     "bearer",
     "jwt",
+    "cookie",
+    "set-cookie",
 })
+
+_HEADER_MAP_CONFIG_KEYS = frozenset({"extra_headers", "headers"})
+_SENSITIVE_HEADER_SUBSTRINGS = (
+    "auth",
+    "key",
+    "token",
+    "secret",
+    "pass",
+    "cookie",
+    "cred",
+    "bearer",
+    "jwt",
+    "session",
+)
+
+
+_URL_USERINFO_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/@\s]+:)([^@\s]+)(@)"
+)
+_URL_SECRET_QUERY_RE = re.compile(
+    r"([?&](?:api_?key|access_token|refresh_token|id_token|token|secret|"
+    r"client_secret|password|auth|jwt|key|signature|x-amz-signature)=)([^&#\s'\"]+)",
+    re.IGNORECASE,
+)
+
+
+def _redact_url_secrets(text: str) -> str:
+    """Mask passwords in URL userinfo and credential query-string parameters."""
+    if "://" not in text:
+        return text
+    if "@" in text:
+        text = _URL_USERINFO_RE.sub(r"\1***\3", text)
+    if "?" in text and "=" in text:
+        text = _URL_SECRET_QUERY_RE.sub(r"\1***", text)
+    return text
 
 
 def redact_config_value(value: Any, _depth: int = 0) -> Any:
@@ -4226,11 +4653,15 @@ def redact_config_value(value: Any, _depth: int = 0) -> Any:
 
     Recursively walks dicts/lists and replaces the value of any key in
     ``_SECRET_CONFIG_KEYS`` (case-insensitive) with a masked form via
-    :func:`agent.redact.mask_secret`. Non-secret keys and scalar values pass
-    through unchanged. Use this before ``print``-ing any config sub-tree that
-    might carry a custom-provider ``api_key`` — ``print`` bypasses the logging
-    redactor, and opaque tokens (e.g. Cloudflare ``cfut_...``) don't match the
-    vendor-prefix regexes either, so structural key-name masking is required.
+    :func:`agent.redact.mask_secret`. Inside ``extra_headers``/``headers``
+    mappings, any credential-like header name (e.g. ``X-Custom-Auth``,
+    ``CF-Access-Client-Secret``) is also masked, and URL userinfo passwords /
+    credential query parameters are scrubbed. Non-secret keys and scalar
+    values pass through unchanged. Use this before ``print``-ing any config
+    sub-tree that might carry a custom-provider ``api_key`` — ``print``
+    bypasses the logging redactor, and opaque tokens (e.g. Cloudflare
+    ``cfut_...``) don't match the vendor-prefix regexes either, so structural
+    key-name masking is required.
     """
     from agent.redact import mask_secret
 
@@ -4240,13 +4671,32 @@ def redact_config_value(value: Any, _depth: int = 0) -> Any:
     if isinstance(value, dict):
         out = {}
         for k, v in value.items():
-            if isinstance(k, str) and k.lower() in _SECRET_CONFIG_KEYS and isinstance(v, str) and v:
+            k_lower = k.lower() if isinstance(k, str) else ""
+            if k_lower in _SECRET_CONFIG_KEYS and isinstance(v, str) and v:
                 out[k] = mask_secret(v)
+            elif k_lower in _HEADER_MAP_CONFIG_KEYS and isinstance(v, dict):
+                redacted_headers = {}
+                for hk, hv in v.items():
+                    hk_lower = hk.lower() if isinstance(hk, str) else ""
+                    if (
+                        isinstance(hv, str)
+                        and hv
+                        and (
+                            hk_lower in _SECRET_CONFIG_KEYS
+                            or any(sub in hk_lower for sub in _SENSITIVE_HEADER_SUBSTRINGS)
+                        )
+                    ):
+                        redacted_headers[hk] = mask_secret(hv)
+                    else:
+                        redacted_headers[hk] = redact_config_value(hv, _depth + 1)
+                out[k] = redacted_headers
             else:
                 out[k] = redact_config_value(v, _depth + 1)
         return out
     if isinstance(value, list):
         return [redact_config_value(v, _depth + 1) for v in value]
+    if isinstance(value, str):
+        return _redact_url_secrets(value)
     return value
 
 
@@ -4878,29 +5328,11 @@ def set_config_value(key: str, value: str, force: bool = False):
     is_known, suggestion = _validate_config_key(key)
 
     # Otherwise it goes to config.yaml
-    # Read the raw user config (not merged with defaults) to avoid
-    # dumping all default values back to the file
+    # Read the raw user config (not merged with defaults) via ruamel.yaml
+    # roundtrip under _CONFIG_LOCK + cross-process lock so single-key edits
+    # preserve user YAML comments and cannot race with concurrent writers.
+    ensure_hermes_home()
     config_path = get_config_path()
-    require_readable_config_before_write(config_path)
-    user_config = {}
-    if config_path.exists():
-        try:
-            with open(config_path, encoding="utf-8") as f:
-                user_config = fast_safe_load(f) or {}
-        except Exception as exc:
-            print(
-                f"✗ Cannot parse {config_path}: {exc}\n"
-                f"  The file contains a YAML syntax error. Fix the error\n"
-                f"  in your config file first, then retry.\n"
-                f"  (hermes config edit will open it in your editor.)",
-                file=sys.stderr,
-            )
-            sys.exit(1)
-    
-    # Handle nested keys (e.g., "tts.provider") including numeric list
-    # indices (e.g., "custom_providers.0.api_key").  Delegates to
-    # _set_nested which preserves list-typed nodes; before #17876 the
-    # inline navigation here silently overwrote lists with dicts.
 
     # Preserve values for string-typed settings.  In particular, enum members
     # such as approvals.mode="off" must not become YAML booleans.  Unknown keys
@@ -4917,87 +5349,111 @@ def set_config_value(key: str, value: str, force: bool = False):
             coerced_value = float(value)
 
     value = coerced_value
-    # Normalize a scalar ``model`` key before writing sub-keys so that
-    # ``hermes config set model.provider openai`` doesn't silently
-    # destroy the model id when ``model`` is a bare string shorthand
-    # (e.g. ``model: gpt-4o``).  Without this _set_nested replaces the
-    # scalar with an empty dict, dropping the model id permanently.
-    _model_key = key.strip().lower()
-    if _model_key.startswith("model."):
-        _model_val = user_config.get("model")
-        if isinstance(_model_val, str) and _model_val:
-            user_config["model"] = {"default": _model_val}
-    # Guard against #74995: a single-segment key that names an existing
-    # mapping would silently overwrite the entire section with a scalar
-    # (e.g. ``hermes config set model gpt-5.6-sol`` when model already
-    # contains default/provider/context_length).  Bare ``model`` is a
-    # documented shorthand — redirect to ``model.default`` and preserve
-    # siblings.  All other mapping sections are rejected unless --force.
-    if "." not in key:
-        _existing = user_config.get(key)
-        if isinstance(_existing, dict):
-            if key == "model":
-                if force:
-                    # --force: allow destructive section overwrite.
-                    print(
-                        f"⚠ Replacing entire 'model' section with a scalar "
-                        f"(discarding {len(_existing)} existing sub-key(s))"
-                    )
-                else:
-                    # Redirect bare-model shorthand to model.default while
-                    # keeping every sibling mapping key intact.
-                    key = "model.default"
-                    print(
-                        f"✓ Redirecting bare 'model' to 'model.default' "
-                        f"(preserving {len(_existing)} existing model sub-key(s))"
-                    )
-                    # value was already coerced above; proceed to _set_nested
-            elif not force:
-                _sub = [k for k in _existing if isinstance(k, str)]
-                print(
-                    f"✗ Cannot set '{key}' to a scalar — '{key}' is a "
-                    f"configuration section with {len(_sub)} sub-key(s).",
-                    file=sys.stderr,
-                )
-                if _sub:
-                    _sub_list = ", ".join(_sub[:8])
-                    print(f"  Sub-keys: {_sub_list}", file=sys.stderr)
-                    if len(_sub) > 8:
+
+    with config_write_lock(config_path):
+        require_readable_config_before_write(config_path)
+        try:
+            user_config, yaml_rt = _load_roundtrip_config(config_path)
+        except Exception as exc:
+            print(
+                f"✗ Cannot parse {config_path}: {exc}\n"
+                f"  The file contains a YAML syntax error. Fix the error\n"
+                f"  in your config file first, then retry.\n"
+                f"  (hermes config edit will open it in your editor.)",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        # Normalize the api_base → base_url alias at set-time too (issue #8919),
+        # so a fresh `hermes config set model.api_base ...` lands on the
+        # canonical key the runtime resolver actually reads without discarding
+        # YAML comments.
+        _alias_norm = key.strip().lower()
+        _redirected_api_base = _alias_norm in ("model.api_base", "api_base")
+        if _redirected_api_base:
+            key = "model.base_url"
+
+        # Normalize a scalar ``model`` key before writing sub-keys so that
+        # ``hermes config set model.provider openai`` doesn't silently
+        # destroy the model id when ``model`` is a bare string shorthand
+        # (e.g. ``model: gpt-4o``).  Without this _set_nested replaces the
+        # scalar with an empty dict, dropping the model id permanently.
+        _model_key = key.strip().lower()
+        if _model_key.startswith("model."):
+            _model_val = user_config.get("model")
+            if isinstance(_model_val, str) and _model_val:
+                user_config["model"] = {"default": _model_val}
+        # Guard against #74995: a single-segment key that names an existing
+        # mapping would silently overwrite the entire section with a scalar
+        # (e.g. ``hermes config set model gpt-5.6-sol`` when model already
+        # contains default/provider/context_length).  Bare ``model`` is a
+        # documented shorthand — redirect to ``model.default`` and preserve
+        # siblings.  All other mapping sections are rejected unless --force.
+        if "." not in key:
+            _existing = user_config.get(key)
+            if isinstance(_existing, dict):
+                if key == "model":
+                    if force:
+                        # --force: allow destructive section overwrite.
                         print(
-                            f"  ... and {len(_sub) - 8} more",
-                            file=sys.stderr,
+                            f"⚠ Replacing entire 'model' section with a scalar "
+                            f"(discarding {len(_existing)} existing sub-key(s))"
                         )
-                print(
-                    "  Use a dotted path to set a specific leaf key:",
-                    file=sys.stderr,
-                )
-                print(
-                    f"    hermes config set {key}.<sub-key> <value>",
-                    file=sys.stderr,
-                )
-                print(
-                    "  Or use --force to replace the entire section:",
-                    file=sys.stderr,
-                )
-                print(
-                    f"    hermes config set --force {key} {value!r}",
-                    file=sys.stderr,
-                )
-                sys.exit(1)
-    _set_nested(user_config, key, value)
-    # Normalize the api_base → base_url alias at set-time too (issue #8919),
-    # so a fresh `hermes config set model.api_base ...` lands on the canonical
-    # key the runtime resolver actually reads, instead of being silently
-    # ignored. Mirrors the load-time migration in _normalize_root_model_keys.
-    _alias_norm = key.strip().lower()
-    if _alias_norm in ("model.api_base", "api_base"):
-        user_config = _normalize_root_model_keys(user_config)
-        key = "model.base_url"
-        print("  (note: 'api_base' is an alias — saved as model.base_url)")
-    # Write only user config back (not the full merged defaults)
-    ensure_hermes_home()
-    from utils import atomic_yaml_write
-    atomic_yaml_write(config_path, user_config, sort_keys=False)
+                    else:
+                        # Redirect bare-model shorthand to model.default while
+                        # keeping every sibling mapping key intact.
+                        key = "model.default"
+                        print(
+                            f"✓ Redirecting bare 'model' to 'model.default' "
+                            f"(preserving {len(_existing)} existing model sub-key(s))"
+                        )
+                        # value was already coerced above; proceed to _set_nested
+                elif not force:
+                    _sub = [k for k in _existing if isinstance(k, str)]
+                    print(
+                        f"✗ Cannot set '{key}' to a scalar — '{key}' is a "
+                        f"configuration section with {len(_sub)} sub-key(s).",
+                        file=sys.stderr,
+                    )
+                    if _sub:
+                        _sub_list = ", ".join(_sub[:8])
+                        print(f"  Sub-keys: {_sub_list}", file=sys.stderr)
+                        if len(_sub) > 8:
+                            print(
+                                f"  ... and {len(_sub) - 8} more",
+                                file=sys.stderr,
+                            )
+                    print(
+                        "  Use a dotted path to set a specific leaf key:",
+                        file=sys.stderr,
+                    )
+                    print(
+                        f"    hermes config set {key}.<sub-key> <value>",
+                        file=sys.stderr,
+                    )
+                    print(
+                        "  Or use --force to replace the entire section:",
+                        file=sys.stderr,
+                    )
+                    print(
+                        f"    hermes config set --force {key} {value!r}",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+
+        # Handle nested keys (e.g., "tts.provider") including numeric list
+        # indices (e.g., "custom_providers.0.api_key").
+        stored_value = _ruamel_safe_scalar(value) if yaml_rt is not None else value
+        _set_nested(user_config, key, stored_value)
+        if _redirected_api_base:
+            user_config.pop("api_base", None)
+            _m = user_config.get("model")
+            if isinstance(_m, dict):
+                _m.pop("api_base", None)
+            print("  (note: 'api_base' is an alias — saved as model.base_url)")
+
+        # Write only user config back (preserving comments & invalidating caches)
+        _write_roundtrip_config(config_path, user_config, yaml_rt)
     
     # Keep .env in sync for keys that terminal_tool reads directly from env vars.
     # config.yaml is authoritative, but terminal_tool only reads TERMINAL_ENV etc.
@@ -5095,13 +5551,12 @@ def unset_config_value(key: str):
         print(f"✓ Unset {key} from {get_env_path()}")
         return
 
+    ensure_hermes_home()
     config_path = get_config_path()
-    require_readable_config_before_write(config_path)
-    user_config = {}
-    if config_path.exists():
+    with config_write_lock(config_path):
+        require_readable_config_before_write(config_path)
         try:
-            with open(config_path, encoding="utf-8") as f:
-                user_config = fast_safe_load(f) or {}
+            user_config, yaml_rt = _load_roundtrip_config(config_path)
         except Exception as exc:
             print(
                 f"✗ Cannot parse {config_path}: {exc}\n"
@@ -5112,20 +5567,21 @@ def unset_config_value(key: str):
             )
             sys.exit(1)
 
-    removed = _unset_nested(user_config, key)
+        yaml_removed = _unset_nested(user_config, key)
+        if yaml_removed:
+            _write_roundtrip_config(config_path, user_config, yaml_rt)
 
     # Keep .env in sync for keys that terminal_tool reads directly from env vars.
+    # Performed outside config_write_lock so config.yaml and .env locks never nest.
+    env_removed = False
     env_var = terminal_config_env_var_for_key(key)
     if env_var and key != "terminal.cwd":
-        removed = remove_env_value(env_var) or removed
+        env_removed = remove_env_value(env_var)
 
-    if not removed:
+    if not (yaml_removed or env_removed):
         print(f"Config key not set: {key}", file=sys.stderr)
         sys.exit(1)
 
-    ensure_hermes_home()
-    from utils import atomic_yaml_write
-    atomic_yaml_write(config_path, user_config, sort_keys=False)
     print(f"✓ Unset {key} from {config_path}")
 
 

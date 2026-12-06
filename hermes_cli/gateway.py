@@ -360,41 +360,23 @@ def _scan_gateway_pids(
     # unrelated processes like ``python -m tui_gateway``. Lazy import mirrors the
     # circular-import avoidance used elsewhere in this module.
     from gateway.status import (
+        _command_line_matches_profile,
         looks_like_gateway_command_line,
         looks_like_gateway_runtime_command_line,
     )
-    current_home = str(get_hermes_home().resolve())
-    # Forward slashes on both sides of the HERMES_HOME= match — see
-    # gateway.status._command_line_belongs_to_profile, which this mirrors.
-    current_home_lc = current_home.lower().replace("\\", "/")
+    current_home_path = Path(get_hermes_home())
+    current_home = str(current_home_path.resolve())
     current_profile_arg = _profile_arg(current_home)
     current_profile_name = (
         current_profile_arg.split()[-1] if current_profile_arg else ""
     )
-    current_profile_name_lc = current_profile_name.lower()
 
     def _matches_current_profile(command: str) -> bool:
-        command_lc = command.lower().replace("\\", "/")
-        if current_profile_name:
-            return (
-                f"--profile {current_profile_name_lc}" in command_lc
-                or f"-p {current_profile_name_lc}" in command_lc
-                or f"hermes_home={current_home_lc}" in command_lc
-            )
-
-        # Default-profile case: no profile flag in argv. Accept as long as
-        # the command doesn't advertise *some other* profile. HERMES_HOME
-        # may be passed via env (not visible in wmic/CIM command line) so
-        # its absence is NOT disqualifying — only a non-matching explicit
-        # HERMES_HOME= in argv is.
-        if "--profile " in command_lc or " -p " in command_lc:
-            return False
-        if (
-            "hermes_home=" in command_lc
-            and f"hermes_home={current_home_lc}" not in command_lc
-        ):
-            return False
-        return True
+        return _command_line_matches_profile(
+            command,
+            current_profile_name or None,
+            current_home_path,
+        )
 
     def _matches_gateway_runtime(command: str) -> bool:
         if looks_like_gateway_command_line(command):
@@ -403,81 +385,130 @@ def _scan_gateway_pids(
 
     try:
         if is_windows():
-            # Prefer wmic when present (fast, stable output format).  On
-            # modern Windows 11 / Win 10 late builds, wmic has been
-            # removed as part of the WMIC deprecation — fall back to
-            # PowerShell's Get-CimInstance.  Any OSError here (FileNotFoundError
-            # on missing wmic) trips the fallback.
-            # Hide the console window: this scan runs inside the windowless
-            # pythonw.exe gateway/desktop backend, so a bare wmic/powershell
-            # spawn would flash a conhost window on every watchdog probe.
-            from hermes_cli._subprocess_compat import windows_hide_flags
+            # Prefer psutil.process_iter(["pid", "cmdline"]) on Windows: zero
+            # subprocess spawns (~20ms vs ~1,200ms for PowerShell CIM when wmic
+            # is absent on Windows 11 24H2) and psutil is already a core
+            # dependency used by _filter_venv_launcher_stubs below. Keep
+            # wmic / PowerShell CIM solely as an ImportError fallback.
+            used_psutil = False
+            try:
+                import psutil  # type: ignore
 
-            _no_window = {"creationflags": windows_hide_flags()}
-            wmic_path = shutil.which("wmic")
-            result = None
-            if wmic_path is not None:
-                try:
-                    result = subprocess.run(
-                        [
-                            wmic_path,
-                            "process",
-                            "get",
-                            "ProcessId,CommandLine",
-                            "/FORMAT:LIST",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="ignore",
-                        timeout=10,
-                        **_no_window,
+                used_psutil = True
+                my_pid = os.getpid()
+                _psutil_skip = tuple(
+                    exc
+                    for exc in (
+                        getattr(psutil, "NoSuchProcess", None),
+                        getattr(psutil, "AccessDenied", None),
+                        getattr(psutil, "ZombieProcess", None),
                     )
-                except (OSError, subprocess.TimeoutExpired):
-                    result = None
-            if result is None or result.returncode != 0 or not (result.stdout or ""):
-                # Fallback: PowerShell Get-CimInstance, emit LIST-style output
-                # so the downstream parser below doesn't need to branch.
-                powershell = shutil.which("powershell") or shutil.which("pwsh")
-                if powershell is None:
-                    return []
-                ps_cmd = (
-                    "Get-CimInstance Win32_Process | "
-                    "ForEach-Object { "
-                    "  'CommandLine=' + ($_.CommandLine -replace \"`r`n\",' ' -replace \"`n\",' '); "
-                    "  'ProcessId=' + $_.ProcessId; "
-                    "  '' "
-                    "}"
+                    if isinstance(exc, type) and issubclass(exc, BaseException)
                 )
-                try:
-                    result = subprocess.run(
-                        [powershell, "-NoProfile", "-Command", ps_cmd],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="ignore",
-                        timeout=15,
-                        **_no_window,
-                    )
-                except (OSError, subprocess.TimeoutExpired):
-                    return []
-            if result.returncode != 0 or result.stdout is None:
-                return []
-            current_cmd = ""
-            for line in result.stdout.split("\n"):
-                line = line.strip()
-                if line.startswith("CommandLine="):
-                    current_cmd = line[len("CommandLine=") :]
-                elif line.startswith("ProcessId="):
-                    pid_str = line[len("ProcessId=") :]
-                    if _matches_gateway_runtime(current_cmd) and (
-                        all_profiles or _matches_current_profile(current_cmd)
+                for proc in psutil.process_iter(["pid", "cmdline"]):
+                    try:
+                        info = getattr(proc, "info", None)
+                        if isinstance(info, dict):
+                            pid = info.get("pid")
+                            if pid is None or pid <= 0 or pid == my_pid or pid in exclude_pids:
+                                continue
+                            cmdline_parts = info.get("cmdline")
+                        else:
+                            pid = getattr(proc, "pid", None)
+                            if pid is None or pid <= 0 or pid == my_pid or pid in exclude_pids:
+                                continue
+                            cmdline_parts = proc.cmdline()
+                    except _psutil_skip:
+                        continue
+                    if not cmdline_parts:
+                        continue
+                    if isinstance(cmdline_parts, str):
+                        command = cmdline_parts
+                    else:
+                        command = subprocess.list2cmdline(
+                            [str(part) for part in cmdline_parts]
+                        )
+                    if _matches_gateway_runtime(command) and (
+                        all_profiles or _matches_current_profile(command)
                     ):
                         try:
-                            _append_unique_pid(pids, int(pid_str), exclude_pids)
-                        except ValueError:
+                            _append_unique_pid(pids, int(pid), exclude_pids)
+                        except (TypeError, ValueError):
                             pass
-                    current_cmd = ""
+            except ImportError:
+                used_psutil = False
+
+            if not used_psutil:
+                # ImportError fallback: prefer wmic when present, else
+                # PowerShell Get-CimInstance. Hide the console window so the
+                # windowless gateway/desktop backend never flashes conhost.
+                from hermes_cli._subprocess_compat import windows_hide_flags
+
+                _no_window = {"creationflags": windows_hide_flags()}
+                wmic_path = shutil.which("wmic")
+                result = None
+                if wmic_path is not None:
+                    try:
+                        result = subprocess.run(
+                            [
+                                wmic_path,
+                                "process",
+                                "get",
+                                "ProcessId,CommandLine",
+                                "/FORMAT:LIST",
+                            ],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="ignore",
+                            timeout=10,
+                            **_no_window,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        result = None
+                if result is None or result.returncode != 0 or not (result.stdout or ""):
+                    # Fallback: PowerShell Get-CimInstance, emit LIST-style output
+                    # so the downstream parser below doesn't need to branch.
+                    powershell = shutil.which("powershell") or shutil.which("pwsh")
+                    if powershell is None:
+                        return []
+                    ps_cmd = (
+                        "Get-CimInstance Win32_Process | "
+                        "ForEach-Object { "
+                        "  'CommandLine=' + ($_.CommandLine -replace \"`r`n\",' ' -replace \"`n\",' '); "
+                        "  'ProcessId=' + $_.ProcessId; "
+                        "  '' "
+                        "}"
+                    )
+                    try:
+                        result = subprocess.run(
+                            [powershell, "-NoProfile", "-Command", ps_cmd],
+                            capture_output=True,
+                            text=True,
+                            encoding="utf-8",
+                            errors="ignore",
+                            timeout=15,
+                            **_no_window,
+                        )
+                    except (OSError, subprocess.TimeoutExpired):
+                        return []
+                if result.returncode != 0 or result.stdout is None:
+                    return []
+                current_cmd = ""
+                for line in result.stdout.split("\n"):
+                    line = line.strip()
+                    if line.startswith("CommandLine="):
+                        current_cmd = line[len("CommandLine=") :]
+                    elif line.startswith("ProcessId="):
+                        pid_str = line[len("ProcessId=") :]
+                        if _matches_gateway_runtime(current_cmd) and (
+                            all_profiles or _matches_current_profile(current_cmd)
+                        ):
+                            try:
+                                _append_unique_pid(pids, int(pid_str), exclude_pids)
+                            except ValueError:
+                                pass
+                        current_cmd = ""
         else:
             # Try /proc first (works in Docker without procps installed),
             # fall back to ps -A eww.

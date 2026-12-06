@@ -298,6 +298,7 @@ from cron.jobs import (
     heartbeat_run_claim,
     release_run_claims,
     rollback_dispatches,
+    use_cron_store,
 )
 from cron.executions import create_execution, finish_execution, mark_execution_running
 
@@ -342,6 +343,10 @@ def _is_cron_silence_response(text: str) -> bool:
 _parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _parallel_pool_max_workers: Optional[int] = None
 _running_job_ids: set = set()
+# Profile home captured when a job enters _running_job_ids so shutdown
+# interruption marking routes mark_job_run() to the right secondary profile's
+# jobs.json under multiplex_profiles.
+_running_job_profiles: dict[str, Optional[Path]] = {}
 _running_lock = threading.Lock()
 
 # Job IDs the gateway shutdown path force-killed the tool subprocess of
@@ -373,7 +378,37 @@ def get_running_job_ids() -> "frozenset[str]":
         return frozenset(_running_job_ids)
 
 
-def try_claim_running_job(job_id: str) -> bool:
+def _current_running_profile_home() -> Optional[Path]:
+    """Resolve the active cron profile home for a newly-claimed running job.
+
+    Returns the active ``use_cron_store()`` profile home when set, or
+    ``_get_hermes_home()`` when ``cron.jobs`` is using standard home-based
+    store resolution. Returns ``None`` when ``cron.jobs`` module constants
+    (``CRON_DIR``/``JOBS_FILE``/``OUTPUT_DIR``) were monkeypatched without
+    ``use_cron_store()`` so shutdown marking still targets those constants.
+    """
+    try:
+        import cron.jobs as _cj
+
+        override = _cj._cron_store_override.get()
+        if override is not None:
+            return override.cron_dir.parent
+        live_constants = _cj._CronStorePaths(
+            _cj.CRON_DIR, _cj.JOBS_FILE, _cj.OUTPUT_DIR
+        )
+        if live_constants != _cj._IMPORT_STORE:
+            return None
+    except Exception:
+        pass
+    try:
+        return _get_hermes_home()
+    except Exception:
+        return None
+
+
+def try_claim_running_job(
+    job_id: str, profile_home: Optional[Path] = None
+) -> bool:
     """Atomically register ``job_id`` as executing in this process.
 
     Shared across ``tick()``, external ``CronScheduler.fire_due()``, and manual
@@ -382,10 +417,17 @@ def try_claim_running_job(job_id: str) -> bool:
     """
     if not job_id:
         return False
+    resolved_home = (
+        Path(profile_home) if profile_home is not None else _current_running_profile_home()
+    )
     with _running_lock:
         if job_id in _running_job_ids:
             return False
         _running_job_ids.add(job_id)
+        if resolved_home is not None:
+            _running_job_profiles[job_id] = resolved_home
+        else:
+            _running_job_profiles.pop(job_id, None)
         return True
 
 
@@ -395,6 +437,7 @@ def release_running_job(job_id: str) -> None:
         return
     with _running_lock:
         _running_job_ids.discard(job_id)
+        _running_job_profiles.pop(job_id, None)
 
 
 def mark_running_jobs_interrupted(reason: str) -> list:
@@ -422,12 +465,22 @@ def mark_running_jobs_interrupted(reason: str) -> list:
     Returns the list of job IDs marked, for the caller to log.
     """
     with _running_lock:
-        job_ids = list(_running_job_ids)
-        _interrupted_job_ids.update(job_ids)
+        job_entries = [
+            (job_id, _running_job_profiles.get(job_id))
+            for job_id in _running_job_ids
+        ]
+        for stale_id in list(_running_job_profiles.keys()):
+            if stale_id not in _running_job_ids:
+                _running_job_profiles.pop(stale_id, None)
+        _interrupted_job_ids.update(job_id for job_id, _ in job_entries)
     marked = []
-    for job_id in job_ids:
+    for job_id, profile_home in job_entries:
         try:
-            mark_job_run(job_id, False, reason)
+            if profile_home is not None:
+                with use_cron_store(profile_home):
+                    mark_job_run(job_id, False, reason)
+            else:
+                mark_job_run(job_id, False, reason)
             marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
@@ -1470,20 +1523,24 @@ def _send_media_via_adapter(
     loop,
     job: dict,
     platform=None,
-) -> None:
+) -> list[str]:
     """Send extracted MEDIA files as native platform attachments via a live adapter.
 
     Routes each file to the appropriate adapter method (send_voice, send_image_file,
     send_video, send_document) based on file extension — mirroring the routing logic
     in ``BasePlatformAdapter._process_message_background``.
+
+    Returns a list of error strings for attachments that failed to send (empty list
+    when all eligible attachments succeeded).
     """
     from pathlib import Path
 
     from gateway.platforms.base import BasePlatformAdapter, should_send_media_as_audio
 
     media_files = BasePlatformAdapter.filter_media_delivery_paths(media_files)
+    errors: list[str] = []
 
-    for media_path, _is_voice in media_files:
+    for idx, (media_path, _is_voice) in enumerate(media_files):
         try:
             ext = Path(media_path).suffix.lower()
             route_platform = platform if platform is not None else getattr(adapter, "platform", None)
@@ -1499,23 +1556,35 @@ def _send_media_via_adapter(
             from agent.async_utils import safe_schedule_threadsafe
             future = safe_schedule_threadsafe(coro, loop)
             if future is None:
-                logger.warning(
-                    "Job '%s': cannot send media %s, gateway loop unavailable",
-                    job.get("id", "?"), media_path,
-                )
-                return
+                for rem_path, _ in media_files[idx:]:
+                    msg = f"cannot send media {rem_path}: gateway loop unavailable"
+                    logger.warning("Job '%s': %s", job.get("id", "?"), msg)
+                    errors.append(msg)
+                return errors
             try:
                 result = future.result(timeout=30)
             except TimeoutError:
                 future.cancel()
                 raise
-            if result and not getattr(result, "success", True):
-                logger.warning(
-                    "Job '%s': media send failed for %s: %s",
-                    job.get("id", "?"), media_path, getattr(result, "error", "unknown"),
-                )
+            if isinstance(result, dict):
+                send_ok = bool(result.get("success", True))
+                send_err = result.get("error") or "unknown"
+            elif result is None:
+                send_ok = False
+                send_err = "no response from adapter"
+            else:
+                send_ok = bool(getattr(result, "success", True))
+                send_err = getattr(result, "error", None) or "unknown"
+            if not send_ok:
+                msg = f"media send failed for {media_path}: {send_err}"
+                logger.warning("Job '%s': %s", job.get("id", "?"), msg)
+                errors.append(msg)
         except Exception as e:
-            logger.warning("Job '%s': failed to send media %s: %s", job.get("id", "?"), media_path, e)
+            msg = f"failed to send media {media_path}: {e}"
+            logger.warning("Job '%s': %s", job.get("id", "?"), msg)
+            errors.append(msg)
+
+    return errors
 
 
 def _confirm_adapter_delivery(send_result) -> bool:
@@ -2116,7 +2185,7 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                                 routed_media_metadata["user_id"] = logical_home.user_id
                             if logical_home.scope_id:
                                 routed_media_metadata["scope_id"] = logical_home.scope_id
-                    _send_media_via_adapter(
+                    media_errors = _send_media_via_adapter(
                         runtime_adapter,
                         chat_id,
                         media_files,
@@ -2124,7 +2193,29 @@ def _deliver_result(job: dict, content: str, adapters=None, loop=None) -> Option
                         loop,
                         job,
                         platform=platform,
-                    )
+                    ) or []
+                    if media_errors:
+                        if any(_is_rate_limit_cooldown_error(e) for e in media_errors):
+                            skip_standalone_fallback = True
+                        if not text_to_send:
+                            # Media-only delivery: when all eligible attachments
+                            # fail, do not falsely report adapter_ok=True /
+                            # "delivered" — let standalone fallback run when
+                            # appropriate. For partial media failures, record
+                            # errors without duplicating already-sent files.
+                            from gateway.platforms.base import BasePlatformAdapter as _BPA
+
+                            eligible_count = len(_BPA.filter_media_delivery_paths(media_files))
+                            if len(media_errors) >= eligible_count:
+                                target_errors.extend(media_errors)
+                                adapter_ok = False
+                            else:
+                                delivery_errors.extend(media_errors)
+                        else:
+                            # Text was already delivered via live adapter; record
+                            # attachment failures in delivery_errors without
+                            # triggering a duplicate standalone text send.
+                            delivery_errors.extend(media_errors)
                 elif timed_out and media_files:
                     msg = (
                         f"{len(media_files)} media attachment(s) not delivered to "
@@ -4490,11 +4581,17 @@ def tick(
                 )
                 _aborted_dispatch_ids.append(job_id)
                 return None
+            profile_home = _current_running_profile_home()
             with _running_lock:
                 if job_id in _running_job_ids:
                     logger.info("Job '%s' already running — skipping", job.get("name", job_id))
+                    _aborted_dispatch_ids.append(job_id)
                     return None
                 _running_job_ids.add(job_id)
+                if profile_home is not None:
+                    _running_job_profiles[job_id] = profile_home
+                else:
+                    _running_job_profiles.pop(job_id, None)
 
             execution = None
             try:
@@ -4510,11 +4607,13 @@ def tick(
                     finally:
                         with _running_lock:
                             _running_job_ids.discard(j["id"])
+                            _running_job_profiles.pop(j["id"], None)
 
                 return pool.submit(_run_and_release)
             except BaseException as submit_err:
                 with _running_lock:
                     _running_job_ids.discard(job_id)
+                    _running_job_profiles.pop(job_id, None)
                 if execution is not None:
                     try:
                         finish_execution(

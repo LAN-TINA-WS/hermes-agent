@@ -13,9 +13,36 @@ import { parseSessionRefValue, sessionRefCacheKey, sessionRefFallbackLabel } fro
 import { $sessions, sessionMatchesStoredId } from '@/store/session'
 import type { SessionInfo } from '@/types/hermes'
 
+const TITLE_CACHE_MAX = 500
 const titleCache = new Map<string, string>()
 const titleInflight = new Map<string, Promise<string>>()
 const titleSubs = new Map<string, Set<(value: string) => void>>()
+
+function getCachedSessionTitle(key: string): string | undefined {
+  if (!titleCache.has(key)) {
+    return undefined
+  }
+
+  const value = titleCache.get(key)!
+  titleCache.delete(key)
+  titleCache.set(key, value)
+
+  return value
+}
+
+function setCachedSessionTitle(key: string, value: string): void {
+  if (titleCache.has(key)) {
+    titleCache.delete(key)
+  } else if (titleCache.size >= TITLE_CACHE_MAX) {
+    const oldest = titleCache.keys().next().value
+
+    if (oldest !== undefined) {
+      titleCache.delete(oldest)
+    }
+  }
+
+  titleCache.set(key, value)
+}
 
 /** Deliberately not `sessionTitle()` from chat-runtime: its "Untitled session"
  *  fallback is a worse chip label than the short id, so an untitled row
@@ -63,7 +90,7 @@ export function fetchSessionLinkTitle(value: string): Promise<string> {
     return Promise.resolve('')
   }
 
-  const cached = titleCache.get(key)
+  const cached = getCachedSessionTitle(key)
 
   if (cached !== undefined) {
     return Promise.resolve(cached)
@@ -78,7 +105,7 @@ export function fetchSessionLinkTitle(value: string): Promise<string> {
   const local = lookupLocalSessionTitle(value)
 
   if (local) {
-    titleCache.set(key, local)
+    setCachedSessionTitle(key, local)
 
     return Promise.resolve(local)
   }
@@ -88,7 +115,7 @@ export function fetchSessionLinkTitle(value: string): Promise<string> {
   const promise = requestSessionRow(sessionId, profile)
     .then(row => (row ? sessionRowTitle(row) : ''))
     .then(title => {
-      titleCache.set(key, title)
+      setCachedSessionTitle(key, title)
       titleInflight.delete(key)
       titleSubs.get(key)?.forEach(notify => notify(title))
 

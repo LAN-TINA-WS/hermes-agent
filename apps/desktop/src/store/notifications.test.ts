@@ -1,9 +1,16 @@
-import { beforeEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test } from 'vitest'
+
+import { setRuntimeI18nLocale } from '@/i18n'
 
 import { $notifications, clearNotifications, isDiskFullErrorMessage, notifyError } from './notifications'
 
 beforeEach(() => {
   clearNotifications()
+  setRuntimeI18nLocale('en')
+})
+
+afterEach(() => {
+  setRuntimeI18nLocale('en')
 })
 
 function lastMessage(): string {
@@ -54,4 +61,35 @@ test('session storage write failure is treated as disk-full class', () => {
   )
 
   expect(lastMessage()).toMatch(/Disk full/i)
+})
+
+test('4018 and 4028 rewind errors map to localized English and Chinese summaries', () => {
+  notifyError(
+    new Error('target user message was already compacted or archived and cannot be rewound'),
+    'Restore failed'
+  )
+  expect(lastMessage()).toMatch(/compacted or archived/i)
+
+  notifyError(new Error('target user message is no longer in session history'), 'Restore failed')
+  expect(lastMessage()).toMatch(/no longer in the active session history/i)
+
+  notifyError(
+    new Error('truncation would erase the entire session transcript; resubmit with confirm_empty_truncate=true'),
+    'Restore failed'
+  )
+  expect(lastMessage()).toMatch(/prevent erasing the entire session transcript/i)
+
+  setRuntimeI18nLocale('zh')
+
+  notifyError(new Error('target user message was already compacted or archived and cannot be rewound'), '恢复失败')
+  expect(lastMessage()).toBe('这条早期消息已被压缩或归档，无法回退到此位置。')
+
+  notifyError(new Error('target user message is no longer in session history'), '恢复失败')
+  expect(lastMessage()).toBe('目标消息已不在当前会话历史中，请刷新或重新打开会话后再试。')
+
+  notifyError(
+    new Error('truncation would erase the entire session transcript; resubmit with confirm_empty_truncate=true'),
+    '恢复失败'
+  )
+  expect(lastMessage()).toBe('为防止清空整个会话记录，本次回退已被拦截。请先刷新会话后再试。')
 })

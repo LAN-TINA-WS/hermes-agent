@@ -51,10 +51,16 @@ function resolvePortAnnounceTimeoutMs(env = process.env) {
  * on every terminal path — resolve, reject, or timeout — so repeated
  * backend spawns don't leak listener slots on the child.
  */
-function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs()) {
+function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs(), signal?: AbortSignal) {
   return new Promise((resolve, reject) => {
     let buf = ''
     let done = false
+
+    if (signal?.aborted) {
+      reject(new Error('Hermes backend port announcement aborted'))
+
+      return
+    }
 
     function cleanup() {
       if (done) {
@@ -66,6 +72,12 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs())
       child.stdout.off('data', onData)
       child.off('exit', onExit)
       child.off('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    function onAbort() {
+      cleanup()
+      reject(new Error('Hermes backend port announcement aborted'))
     }
 
     function onData(chunk) {
@@ -104,6 +116,7 @@ function waitForDashboardPort(child, timeoutMs = resolvePortAnnounceTimeoutMs())
     child.stdout.on('data', onData)
     child.on('exit', onExit)
     child.on('error', onError)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
@@ -122,10 +135,16 @@ function readDashboardReadyFile(readyFile: fs.PathOrFileDescriptor) {
   }
 }
 
-function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnnounceTimeoutMs()) {
+function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnnounceTimeoutMs(), signal?: AbortSignal) {
   return new Promise((resolve, reject) => {
     let done = false
     let interval = null
+
+    if (signal?.aborted) {
+      reject(new Error('Hermes backend port announcement aborted'))
+
+      return
+    }
 
     function cleanup() {
       if (done) {
@@ -141,6 +160,12 @@ function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnno
 
       child.off('exit', onExit)
       child.off('error', onError)
+      signal?.removeEventListener('abort', onAbort)
+    }
+
+    function onAbort() {
+      cleanup()
+      reject(new Error('Hermes backend port announcement aborted'))
     }
 
     function check() {
@@ -169,6 +194,7 @@ function waitForDashboardReadyFile(readyFile, child, timeoutMs = resolvePortAnno
 
     child.on('exit', onExit)
     child.on('error', onError)
+    signal?.addEventListener('abort', onAbort, { once: true })
     interval = setInterval(check, 50)
 
     if (typeof interval.unref === 'function') {
@@ -184,15 +210,16 @@ function waitForDashboardPortAnnouncement(
   options: {
     readyFile?: fs.PathOrFileDescriptor
     timeoutMs?: number
+    signal?: AbortSignal
   } = {}
 ) {
   const timeoutMs = options.timeoutMs ?? resolvePortAnnounceTimeoutMs()
 
   if (options.readyFile) {
-    return waitForDashboardReadyFile(options.readyFile, child, timeoutMs)
+    return waitForDashboardReadyFile(options.readyFile, child, timeoutMs, options.signal)
   }
 
-  return waitForDashboardPort(child, timeoutMs)
+  return waitForDashboardPort(child, timeoutMs, options.signal)
 }
 
 export {

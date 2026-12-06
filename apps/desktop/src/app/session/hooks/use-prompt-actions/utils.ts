@@ -1,7 +1,7 @@
 import type { AppendMessage } from '@assistant-ui/react'
 
 import { translateNow, type Translations } from '@/i18n'
-import type { ChatMessage } from '@/lib/chat-messages'
+import { type ChatMessage, chatMessageText, isSyntheticNonCountableUserText } from '@/lib/chat-messages'
 import { type CommandsCatalogLike, filterDesktopCommandsCatalog } from '@/lib/desktop-slash-commands'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import type { ComposerAttachment } from '@/store/composer'
@@ -395,17 +395,76 @@ export function appendText(message: AppendMessage): string {
     .trim()
 }
 
+/** True when the first visible non-system message following `messages[userIndex]`
+ *  is an errored assistant message (handles intermediate `system` notices). */
+export function isFailedTurnAt(messages: readonly ChatMessage[], userIndex: number): boolean {
+  for (let index = userIndex + 1; index < messages.length; index += 1) {
+    const candidate = messages[index]
+
+    if (candidate.hidden || candidate.role === 'system') {
+      continue
+    }
+
+    return candidate.role === 'assistant' && Boolean(candidate.error)
+  }
+
+  return false
+}
+
+/** Mirror backend `_is_countable_user_turn`: count only active-tip, rewindable
+ *  human user turns so ancestor/compacted rows, queued/inflight-correction
+ *  bubbles, unpersisted failed turns, and synthetic scaffolding never shift
+ *  rewind ordinals. */
+export function isCountableUserMessage(messages: readonly ChatMessage[], index: number): boolean {
+  const message = messages[index]
+
+  if (!message || message.role !== 'user' || message.hidden) {
+    return false
+  }
+
+  if (message.rewindable === false || message.compacted) {
+    return false
+  }
+
+  if (
+    message.id.startsWith('user-queued-') ||
+    message.id.startsWith('user-redirect-queued-') ||
+    message.id.startsWith('user-inflight-correction-')
+  ) {
+    return false
+  }
+
+  if (message.rowId === undefined && isFailedTurnAt(messages, index)) {
+    return false
+  }
+
+  const text = chatMessageText(message).trim()
+
+  if (text && isSyntheticNonCountableUserText(text)) {
+    return false
+  }
+
+  return true
+}
+
 export function visibleUserOrdinal(messages: readonly ChatMessage[], end: number): number {
-  return messages.slice(0, end).filter(m => m.role === 'user' && !m.hidden).length
+  const limit = Math.min(end, messages.length)
+  let ordinal = 0
+
+  for (let index = 0; index < limit; index += 1) {
+    if (isCountableUserMessage(messages, index)) {
+      ordinal += 1
+    }
+  }
+
+  return ordinal
 }
 
 export function visibleUserIndexAtOrdinal(messages: readonly ChatMessage[], targetOrdinal: number): number {
   let ordinal = 0
 
   for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index]
-
-    if (message.role !== 'user' || message.hidden) {
+    if (!isCountableUserMessage(messages, index)) {
       continue
     }
 

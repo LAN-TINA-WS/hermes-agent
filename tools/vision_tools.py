@@ -457,34 +457,44 @@ async def _download_image(image_url: str, destination: Path, max_retries: int = 
                 follow_redirects=True,
                 event_hooks={"response": [_ssrf_redirect_guard]},
             ) as client:
-                response = await client.get(
+                async with client.stream(
+                    "GET",
                     image_url,
                     headers={
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         "Accept": "image/*,*/*;q=0.8",
                     },
-                )
-                response.raise_for_status()
+                ) as response:
+                    response.raise_for_status()
 
-                # Reject overly large images early via Content-Length header.
-                cl = response.headers.get("content-length")
-                if cl and int(cl) > _VISION_MAX_DOWNLOAD_BYTES:
-                    raise ValueError(
-                        f"Image too large ({int(cl)} bytes, max {_VISION_MAX_DOWNLOAD_BYTES})"
-                    )
+                    # Reject overly large images early via Content-Length header.
+                    cl = response.headers.get("content-length")
+                    if cl:
+                        try:
+                            cl_int = int(cl)
+                        except ValueError:
+                            cl_int = 0
+                        if cl_int > _VISION_MAX_DOWNLOAD_BYTES:
+                            raise ValueError(
+                                f"Image too large ({cl_int} bytes, max {_VISION_MAX_DOWNLOAD_BYTES})"
+                            )
 
-                final_url = str(response.url)
-                blocked = check_website_access(final_url)
-                if blocked:
-                    raise PermissionError(blocked["message"])
-                
-                # Save the image content (double-check actual size)
-                body = response.content
-                if len(body) > _VISION_MAX_DOWNLOAD_BYTES:
-                    raise ValueError(
-                        f"Image too large ({len(body)} bytes, max {_VISION_MAX_DOWNLOAD_BYTES})"
-                    )
-                destination.write_bytes(body)
+                    final_url = str(response.url)
+                    blocked = check_website_access(final_url)
+                    if blocked:
+                        raise PermissionError(blocked["message"])
+
+                    # Stream body chunks and abort immediately if size exceeds limit.
+                    buf = bytearray()
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > _VISION_MAX_DOWNLOAD_BYTES:
+                            raise ValueError(
+                                f"Image too large ({total} bytes, max {_VISION_MAX_DOWNLOAD_BYTES})"
+                            )
+                        buf.extend(chunk)
+                    await asyncio.to_thread(destination.write_bytes, bytes(buf))
             
             return destination
         except Exception as e:
@@ -1706,45 +1716,55 @@ async def _download_video(video_url: str, destination: Path, max_retries: int = 
                 follow_redirects=True,
                 event_hooks={"response": [_ssrf_redirect_guard]},
             ) as client:
-                response = await client.get(
+                async with client.stream(
+                    "GET",
                     video_url,
                     headers={
                         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
                         "Accept": "video/*,*/*;q=0.8",
                     },
-                )
-                response.raise_for_status()
+                ) as response:
+                    response.raise_for_status()
 
-                cl = response.headers.get("content-length")
-                if cl and int(cl) > _MAX_VIDEO_BASE64_BYTES:
-                    raise ValueError(
-                        f"Video too large ({int(cl)} bytes, max {_MAX_VIDEO_BASE64_BYTES})"
-                    )
+                    cl = response.headers.get("content-length")
+                    if cl:
+                        try:
+                            cl_int = int(cl)
+                        except ValueError:
+                            cl_int = 0
+                        if cl_int > _MAX_VIDEO_BASE64_BYTES:
+                            raise ValueError(
+                                f"Video too large ({cl_int} bytes, max {_MAX_VIDEO_BASE64_BYTES})"
+                            )
 
-                final_url = str(response.url)
-                blocked = check_website_access(final_url)
-                if blocked:
-                    raise PermissionError(blocked["message"])
+                    final_url = str(response.url)
+                    blocked = check_website_access(final_url)
+                    if blocked:
+                        raise PermissionError(blocked["message"])
 
-                body = response.content
-                if len(body) > _MAX_VIDEO_BASE64_BYTES:
-                    raise ValueError(
-                        f"Video too large ({len(body)} bytes, max {_MAX_VIDEO_BASE64_BYTES})"
-                    )
-                destination.write_bytes(body)
+                    buf = bytearray()
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > _MAX_VIDEO_BASE64_BYTES:
+                            raise ValueError(
+                                f"Video too large ({total} bytes, max {_MAX_VIDEO_BASE64_BYTES})"
+                            )
+                        buf.extend(chunk)
+                    await asyncio.to_thread(destination.write_bytes, bytes(buf))
 
             return destination
         except Exception as e:
             last_error = e
-            if attempt < max_retries - 1:
-                wait_time = 2 ** (attempt + 1)
-                logger.warning("Video download failed (attempt %s/%s): %s", attempt + 1, max_retries, str(e)[:50])
-                await asyncio.sleep(wait_time)
-            else:
+            if not _is_retryable_download_error(e) or attempt >= max_retries - 1:
                 logger.error(
-                    "Video download failed after %s attempts: %s",
-                    max_retries, str(e)[:100], exc_info=True,
+                    "Video download failed after %s attempt(s): %s",
+                    attempt + 1, str(e)[:100], exc_info=True,
                 )
+                raise
+            wait_time = 2 ** (attempt + 1)
+            logger.warning("Video download failed (attempt %s/%s): %s", attempt + 1, max_retries, str(e)[:50])
+            await asyncio.sleep(wait_time)
 
     if last_error is None:
         raise RuntimeError(
@@ -1853,7 +1873,9 @@ async def video_analyze_tool(
                 f"Compress or trim the video and retry."
             )
 
-        video_data_url = _video_to_base64_data_url(temp_video_path, mime_type=detected_mime)
+        video_data_url = await _run_encode_on_cpu_executor(
+            _video_to_base64_data_url, temp_video_path, mime_type=detected_mime
+        )
         data_size_mb = len(video_data_url) / (1024 * 1024)
 
         if len(video_data_url) > _MAX_VIDEO_BASE64_BYTES:

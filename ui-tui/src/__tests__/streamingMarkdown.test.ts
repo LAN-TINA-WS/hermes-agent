@@ -5,7 +5,7 @@ import React from 'react'
 import { describe, expect, it } from 'vitest'
 
 import { Md } from '../components/markdown.js'
-import { advanceScan, createScanState, findStableBoundary } from '../components/streamingMarkdown.js'
+import { advanceScan, canReuseScanState, createScanState, findStableBoundary } from '../components/streamingMarkdown.js'
 import { stripAnsi } from '../lib/text.js'
 import { DEFAULT_THEME } from '../theme.js'
 
@@ -262,6 +262,45 @@ describe('advanceScan (incremental scanner)', () => {
     advanceScan('Title\n====\n\nbody\n\n', state)
 
     expect(state.blocks).toEqual(['Title\n====\n\n', 'body\n\n'])
+  })
+
+  it('tracks fence char, length, and empty info string so nested fences do not prematurely close (B-08)', () => {
+    const state = createScanState()
+    const md = [
+      '````markdown\n',
+      '```ts\n',
+      'const a = 1\n\n',
+      '```\n\n',
+      '~~~~\n\n',
+      '````ts\n\n',
+      '````\n\n',
+      'after\n\n'
+    ].join('')
+
+    advanceScan(md, state)
+
+    expect(state.codeOpen).toBe(false)
+    expect(state.codeFence).toBeNull()
+    expect(state.blocks).toEqual(['````markdown\n```ts\nconst a = 1\n\n```\n\n~~~~\n\n````ts\n\n````\n\n', 'after\n\n'])
+  })
+
+  it('validates prefix reuse in O(1) and resets on shorter or front-trimmed text (B-08)', () => {
+    const state = createScanState()
+    const prefix = 'first paragraph with plenty of characters to exceed the sixty four char sample window\n\n'
+
+    advanceScan(prefix + 'tail', state)
+    expect(state.scannedLen).toBe(prefix.length)
+
+    // Normal append-only extension reuses state.
+    expect(canReuseScanState(prefix + 'tail and more text', state)).toBe(true)
+
+    // Shorter text (turn reuse) invalidates state.
+    expect(canReuseScanState('short', state)).toBe(false)
+
+    // Front-trimmed text (same or greater length, head changed) invalidates state.
+    const trimmed = prefix.slice(10) + 'extra padding to keep total length above scannedLen'
+    expect(trimmed.length).toBeGreaterThanOrEqual(state.scannedLen)
+    expect(canReuseScanState(trimmed, state)).toBe(false)
   })
 })
 

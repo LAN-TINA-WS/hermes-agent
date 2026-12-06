@@ -2830,6 +2830,11 @@ def _store_full_snapshot(snapshot_text: str) -> Optional[str]:
         digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:10]
         path = cache_dir / f"browser-snapshot-{digest}.txt"
         path.write_text(content, encoding="utf-8")
+        try:
+            from tools.web_tools import _cleanup_web_cache
+            _cleanup_web_cache(cache_dir)
+        except Exception:
+            pass
         return str(path)
     except Exception as exc:  # noqa: BLE001
         logger.debug("Failed to store full browser snapshot: %s", exc)
@@ -4872,6 +4877,7 @@ def _maybe_autoinstall_chromium() -> bool:
             text=True, encoding='utf-8', errors='replace',
             timeout=600,
             env=_build_browser_env(),
+            creationflags=windows_hide_flags(),
         )
     except (OSError, subprocess.SubprocessError) as e:
         logger.warning("browser: Chromium auto-install failed to start: %s", e)

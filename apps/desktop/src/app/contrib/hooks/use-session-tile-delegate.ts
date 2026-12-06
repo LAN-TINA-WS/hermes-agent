@@ -124,7 +124,8 @@ export function useSessionTileDelegate({
           }
         }
 
-        const hydratedBase = toChatMessages(effectiveMessages)
+        const tipSessionId = prefetch?.session_id || resumed?.session_key || resumed?.resumed || storedSessionId
+        const hydratedBase = toChatMessages(effectiveMessages, tipSessionId)
 
         const hydratedMessages =
           resumed?.inflight || resumed?.queued ? appendLiveSessionProjection(hydratedBase, resumed) : hydratedBase
@@ -151,7 +152,8 @@ export function useSessionTileDelegate({
       submitToSession: async (runtimeId, text) => {
         await requestGateway('prompt.submit', { session_id: runtimeId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
       },
-      updateSession: (runtimeId, updater) => updateSessionState(runtimeId, updater)
+      updateSession: (runtimeId, updater, storedSessionId, profile) =>
+        updateSessionState(runtimeId, updater, storedSessionId, profile)
     })
   }, [
     archiveSession,

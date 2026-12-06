@@ -41,6 +41,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,39 +75,144 @@ def get_lifecycle_sentinel_path(home: Optional[Path] = None) -> Path:
     return base.joinpath(*_LIFECYCLE_RELATIVE)
 
 
+def _sample_memory_windows_ctypes() -> Dict[str, Any]:
+    """Win32 ctypes fallback for ``sample_memory()`` (<0.1ms, no psutil needed)."""
+    sample: Dict[str, Any] = {}
+    if sys.platform != "win32":
+        return sample
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", wintypes.DWORD),
+                ("dwMemoryLoad", wintypes.DWORD),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+            _fields_ = [
+                ("cb", wintypes.DWORD),
+                ("PageFaultCount", wintypes.DWORD),
+                ("PeakWorkingSetSize", ctypes.c_size_t),
+                ("WorkingSetSize", ctypes.c_size_t),
+                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                ("PagefileUsage", ctypes.c_size_t),
+                ("PeakPagefileUsage", ctypes.c_size_t),
+            ]
+
+        kernel32 = ctypes.windll.kernel32
+        mem_status = _MEMORYSTATUSEX()
+        mem_status.dwLength = ctypes.sizeof(mem_status)
+        if kernel32.GlobalMemoryStatusEx(ctypes.byref(mem_status)):
+            sample["mem_total_kib"] = int(mem_status.ullTotalPhys // 1024)
+            sample["mem_available_kib"] = int(mem_status.ullAvailPhys // 1024)
+            # Commit usage beyond physical RAM approximates pagefile pressure
+            # without paying psutil.swap_memory()'s ~225ms perf-counter stall.
+            phys_used = max(0, mem_status.ullTotalPhys - mem_status.ullAvailPhys)
+            commit_used = max(0, mem_status.ullTotalPageFile - mem_status.ullAvailPageFile)
+            sample["swap_used_kib"] = int(max(0, commit_used - phys_used) // 1024)
+
+        get_curr = kernel32.GetCurrentProcess
+        get_curr.restype = wintypes.HANDLE
+        get_mem = getattr(kernel32, "K32GetProcessMemoryInfo", None)
+        if get_mem is None:
+            get_mem = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_mem.argtypes = (wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD)
+        get_mem.restype = wintypes.BOOL
+        pmc = _PROCESS_MEMORY_COUNTERS()
+        pmc.cb = ctypes.sizeof(pmc)
+        if get_mem(get_curr(), ctypes.byref(pmc), pmc.cb):
+            sample["rss_kib"] = int(pmc.WorkingSetSize // 1024)
+    except Exception:
+        pass
+    return sample
+
+
+def _sample_memory_psutil() -> Dict[str, Any]:
+    """Cross-platform psutil memory snapshot (<1ms; skips slow Win32 swap_memory)."""
+    sample: Dict[str, Any] = {}
+    try:
+        import psutil
+    except ImportError:
+        return sample
+    try:
+        proc = psutil.Process(os.getpid())
+        sample["rss_kib"] = int(proc.memory_info().rss // 1024)
+    except Exception:
+        pass
+    try:
+        vm = psutil.virtual_memory()
+        sample["mem_total_kib"] = int(vm.total // 1024)
+        sample["mem_available_kib"] = int(vm.available // 1024)
+    except Exception:
+        pass
+    if sys.platform != "win32":
+        try:
+            sm = psutil.swap_memory()
+            sample["swap_used_kib"] = int(sm.used // 1024)
+        except Exception:
+            pass
+    return sample
+
+
 def sample_memory() -> Dict[str, Any]:
     """Cheap memory snapshot: own RSS + system availability + swap.
 
-    Pure ``/proc`` reads, Linux-only (returns ``{}`` elsewhere), never
-    raises.  Values in KiB to match the kernel's units.
+    Uses pure ``/proc`` reads on Linux, and ``psutil`` + Win32
+    ``GlobalMemoryStatusEx`` / ``K32GetProcessMemoryInfo`` on Windows (with
+    ``psutil`` fallback on other non-Linux platforms). Never raises.
+    Values are in KiB to match Linux ``/proc`` units.
     """
     sample: Dict[str, Any] = {}
-    try:
-        with open("/proc/self/status", encoding="utf-8") as fh:
-            for line in fh:
-                if line.startswith("VmRSS:"):
-                    sample["rss_kib"] = int(line.split()[1])
-                    break
-    except (OSError, ValueError, IndexError):
-        pass
-    try:
-        meminfo: Dict[str, int] = {}
-        wanted = {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}
-        with open("/proc/meminfo", encoding="utf-8") as fh:
-            for line in fh:
-                key = line.split(":", 1)[0]
-                if key in wanted:
-                    meminfo[key] = int(line.split()[1])
-                    if len(meminfo) == len(wanted):
+    if sys.platform == "linux":
+        try:
+            with open("/proc/self/status", encoding="utf-8") as fh:
+                for line in fh:
+                    if line.startswith("VmRSS:"):
+                        sample["rss_kib"] = int(line.split()[1])
                         break
-        if "MemTotal" in meminfo:
-            sample["mem_total_kib"] = meminfo["MemTotal"]
-        if "MemAvailable" in meminfo:
-            sample["mem_available_kib"] = meminfo["MemAvailable"]
-        if "SwapTotal" in meminfo and "SwapFree" in meminfo:
-            sample["swap_used_kib"] = meminfo["SwapTotal"] - meminfo["SwapFree"]
-    except (OSError, ValueError, IndexError):
-        pass
+        except (OSError, ValueError, IndexError):
+            pass
+        try:
+            meminfo: Dict[str, int] = {}
+            wanted = {"MemTotal", "MemAvailable", "SwapTotal", "SwapFree"}
+            with open("/proc/meminfo", encoding="utf-8") as fh:
+                for line in fh:
+                    key = line.split(":", 1)[0]
+                    if key in wanted:
+                        meminfo[key] = int(line.split()[1])
+                        if len(meminfo) == len(wanted):
+                            break
+            if "MemTotal" in meminfo:
+                sample["mem_total_kib"] = meminfo["MemTotal"]
+            if "MemAvailable" in meminfo:
+                sample["mem_available_kib"] = meminfo["MemAvailable"]
+            if "SwapTotal" in meminfo and "SwapFree" in meminfo:
+                sample["swap_used_kib"] = meminfo["SwapTotal"] - meminfo["SwapFree"]
+        except (OSError, ValueError, IndexError):
+            pass
+        return sample
+
+    sample.update(_sample_memory_psutil())
+    if sys.platform == "win32" and (
+        "rss_kib" not in sample
+        or "mem_total_kib" not in sample
+        or "mem_available_kib" not in sample
+        or "swap_used_kib" not in sample
+    ):
+        for key, val in _sample_memory_windows_ctypes().items():
+            sample.setdefault(key, val)
     return sample
 
 

@@ -430,7 +430,9 @@ def _(rid, params: dict) -> dict:
                 # history becomes the resumed session record's working conversation),
                 # so heal a durable ``user;user`` violation once here instead of
                 # re-firing the pre-request repair on every subsequent turn.
-                history = db.get_messages_as_conversation(target, repair_alternation=True)
+                history = db.get_messages_as_conversation(
+                    target, repair_alternation=True, include_row_ids=True
+                )
             except Exception as e:
                 if lease is not None:
                     lease.release()
@@ -466,7 +468,15 @@ def _(rid, params: dict) -> dict:
             except Exception:
                 logger.debug("child-watch display projection read failed", exc_info=True)
                 display_history = history
-            messages = [] if omit_messages else _history_to_messages(display_history)
+            if omit_messages:
+                messages = []
+            else:
+                annotated_display = _annotate_history_lineage(
+                    display_history, db, target
+                )
+                messages = _history_to_messages(
+                    annotated_display, session_key=target
+                )
             return _ok(
                 rid,
                 {
@@ -558,7 +568,15 @@ def _(rid, params: dict) -> dict:
             _schedule_session_cap_enforcement()  # trim detached idle sessions over the cap
             auto_continue = _maybe_schedule_auto_continue(sid, record, target)
 
-            messages = [] if omit_messages else _history_to_messages(display_history)
+            if omit_messages:
+                messages = []
+            else:
+                annotated_display = _annotate_history_lineage(
+                    display_history, db, target, ancestor_prefix_len=len(prefix)
+                )
+                messages = _history_to_messages(
+                    annotated_display, session_key=target
+                )
             payload = {
                 "session_id": sid,
                 "resumed": target,
@@ -621,7 +639,18 @@ def _(rid, params: dict) -> dict:
                 [] if omit_messages else db.get_ancestor_display_prefix(target)
             )
             history = sanitize_replay_history(raw_history)
-            messages = [] if omit_messages else _history_to_messages(display_history)
+            if omit_messages:
+                messages = []
+            else:
+                annotated_display = _annotate_history_lineage(
+                    display_history,
+                    db,
+                    target,
+                    ancestor_prefix_len=len(display_history_prefix),
+                )
+                messages = _history_to_messages(
+                    annotated_display, session_key=target
+                )
             tokens = _set_session_context(target)
             try:
                 # Pass the profile's db so the agent persists turns to the right
@@ -934,21 +963,6 @@ def _(rid, params: dict) -> dict:
     target = params.get("session_id", "")
     if not target:
         return _err(rid, 4006, "session_id required")
-    # Block deletion of any session currently bound to a live TUI session
-    # in this process.  The picker hides the active session anyway, but a
-    # racing caller could still target it.  Snapshot via ``list(...)``
-    # because ``_sessions`` is mutated by concurrent RPCs on the thread
-    # pool — iterating the dict directly can raise ``RuntimeError:
-    # dictionary changed size during iteration``.  If even the snapshot
-    # raises, fail closed (refuse the delete) rather than fail open.
-    try:
-        with _sessions_lock:
-            snapshot = list(_sessions.values())
-    except Exception as e:
-        return _err(rid, 5036, f"could not enumerate active sessions: {e}")
-    active = {s.get("session_key") for s in snapshot if s.get("session_key")}
-    if target in active:
-        return _err(rid, 4023, "cannot delete an active session")
     profile = (params.get("profile") or "").strip() or None
     profile_home = _profile_home(profile)
     with _profile_db(params) as db:
@@ -958,13 +972,62 @@ def _(rid, params: dict) -> dict:
             sessions_dir = Path(profile_home) / "sessions"
         else:
             sessions_dir = get_hermes_home() / "sessions"
-        try:
-            deleted = db.delete_session(target, sessions_dir=sessions_dir)
-        except Exception as e:
-            return _err(rid, 5036, f"delete failed: {e}")
+
+        # Resolve unique prefixes / canonical IDs and collect full compression
+        # lineage BEFORE checking live sessions so prefix or ancestor IDs
+        # cannot bypass the active-session guard.
+        effective_target = target
+        resolve_fn = getattr(db, "resolve_session_id", None)
+        if callable(resolve_fn):
+            try:
+                resolved = resolve_fn(target)
+                if resolved:
+                    effective_target = str(resolved)
+            except Exception:
+                pass
+        target_lineage = _collect_session_lineage_ids(db, effective_target)
+        target_lineage.add(str(target))
+
+        # Canonical lock order (_session_resume_lock -> _sessions_lock),
+        # matching web_routers/sessions.py: hold _session_resume_lock across
+        # both the active-session check and db.delete_session() so a concurrent
+        # session.resume cannot attach to the session being deleted.
+        with _session_resume_lock:
+            try:
+                with _sessions_lock:
+                    snapshot = list(_sessions.values())
+            except Exception as e:
+                return _err(rid, 5036, f"could not enumerate active sessions: {e}")
+
+            active_seeds: set[str] = set()
+            for sess in snapshot:
+                if not isinstance(sess, dict) or sess.get("_finalized"):
+                    continue
+                skey = sess.get("session_key")
+                if skey:
+                    active_seeds.add(str(skey))
+                agent = sess.get("agent")
+                asid = getattr(agent, "session_id", None) if agent is not None else None
+                if asid:
+                    active_seeds.add(str(asid))
+
+            if active_seeds:
+                active_ids = set(active_seeds)
+                for seed in list(active_seeds):
+                    active_ids.update(_collect_session_lineage_ids(db, seed))
+                # Refresh target lineage under _session_resume_lock in case a
+                # compression rotation landed right before we acquired it.
+                target_lineage.update(_collect_session_lineage_ids(db, effective_target))
+                if target_lineage & active_ids:
+                    return _err(rid, 4023, "cannot delete an active session")
+
+            try:
+                deleted = db.delete_session(effective_target, sessions_dir=sessions_dir)
+            except Exception as e:
+                return _err(rid, 5036, f"delete failed: {e}")
         if not deleted:
             return _err(rid, 4007, "session not found")
-        return _ok(rid, {"deleted": target})
+        return _ok(rid, {"deleted": effective_target})
 
 
 @method("session.title")
@@ -2392,14 +2455,21 @@ def _(rid, params: dict) -> dict:
     session, err = _sess_nowait(params, rid)
     if err:
         return err
-    history = list(session.get("display_history_prefix") or []) + list(
-        session.get("history") or []
-    )
-    if _session_lookup_key(session):
+    prefix = list(session.get("display_history_prefix") or [])
+    history = prefix + list(session.get("history") or [])
+    session_key = _session_lookup_key(session)
+    if session_key:
         with _session_db(session) as db:
             if db is not None:
                 history = _live_visible_history(session, db, history)
-    messages = _history_to_messages(history)
+            history = _annotate_history_lineage(
+                history, db, session_key, ancestor_prefix_len=len(prefix)
+            )
+    elif prefix:
+        history = _annotate_history_lineage(
+            history, None, session_key, ancestor_prefix_len=len(prefix)
+        )
+    messages = _history_to_messages(history, session_key=session_key)
     return _ok(
         rid,
         {
@@ -2424,10 +2494,7 @@ def _(rid, params: dict) -> dict:
             rid, 4009, "session busy — /interrupt the current turn before /undo"
         )
     removed = 0
-    persisted_snapshot = None
-    target_row_id = None
     with session["history_lock"]:
-        _clear_inflight_turn(session)
         history = session.get("history", [])
         # Truncate from the last *real* user turn (canonical predicate).
         last_user_idx = None
@@ -2436,20 +2503,36 @@ def _(rid, params: dict) -> dict:
                 last_user_idx = i
                 break
         if last_user_idx is not None:
-            if isinstance(history[last_user_idx], dict) and history[last_user_idx].get("_row_id") is not None:
-                target_row_id = int(history[last_user_idx]["_row_id"])
+            target_row_id = (
+                int(history[last_user_idx]["_row_id"])
+                if isinstance(history[last_user_idx], dict)
+                and history[last_user_idx].get("_row_id") is not None
+                else None
+            )
+            truncated = list(history[:last_user_idx])
+            # Write-before-memory: persist truncation in SQLite before mutating
+            # in-memory history so memory and DB never diverge on DB error.
+            try:
+                _persist_history_truncation(
+                    session, truncated, target_row_id=target_row_id
+                )
+            except Exception as exc:
+                logger.warning(
+                    "session.undo: failed to persist history truncation for "
+                    "session_key=%s row_id=%s; leaving memory unchanged: %s",
+                    session.get("session_key"),
+                    target_row_id,
+                    exc,
+                    exc_info=True,
+                )
+                return _err(rid, 5008, f"failed to persist history truncation: {exc}")
             removed = len(history) - last_user_idx
             del history[last_user_idx:]
             session["history_version"] = int(session.get("history_version", 0)) + 1
-            persisted_snapshot = list(history)
-            _reset_agent_state_after_rewind(session, persisted_snapshot)
-    if removed > 0 and persisted_snapshot is not None:
-        try:
-            _persist_history_truncation(
-                session, persisted_snapshot, target_row_id=target_row_id
-            )
-        except Exception:
-            logger.debug("session.undo DB sync failed", exc_info=True)
+            _clear_inflight_turn(session)
+            _reset_agent_state_after_rewind(session, list(history))
+        else:
+            _clear_inflight_turn(session)
     return _ok(rid, {"removed": removed})
 
 

@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -107,8 +108,30 @@ def _normalize_enabled(value: Any) -> bool:
 # Pending store (file-backed)
 # ---------------------------------------------------------------------------
 
+_PENDING_ID_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
 def _pending_dir(subsystem: str) -> Path:
     return get_hermes_home() / "pending" / subsystem
+
+
+def _resolve_pending_path(subsystem: str, pending_id: str) -> Optional[Path]:
+    """Validate *subsystem* and *pending_id* and return the confined JSON path."""
+    if (
+        not isinstance(subsystem, str)
+        or not isinstance(pending_id, str)
+        or not _PENDING_ID_RE.fullmatch(subsystem)
+        or not _PENDING_ID_RE.fullmatch(pending_id)
+    ):
+        return None
+    try:
+        base = _pending_dir(subsystem).resolve()
+        candidate = (base / f"{pending_id}.json").resolve()
+    except (OSError, ValueError):
+        return None
+    if candidate.parent != base:
+        return None
+    return candidate
 
 
 def stage_write(subsystem: str, payload: Dict[str, Any],
@@ -168,8 +191,8 @@ def list_pending(subsystem: str) -> List[Dict[str, Any]]:
 
 def get_pending(subsystem: str, pending_id: str) -> Optional[Dict[str, Any]]:
     """Return a single pending record by id, or None."""
-    path = _pending_dir(subsystem) / f"{pending_id}.json"
-    if not path.exists():
+    path = _resolve_pending_path(subsystem, pending_id)
+    if path is None or not path.exists():
         return None
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -179,7 +202,9 @@ def get_pending(subsystem: str, pending_id: str) -> Optional[Dict[str, Any]]:
 
 def discard_pending(subsystem: str, pending_id: str) -> bool:
     """Delete a pending record. Returns True if it existed."""
-    path = _pending_dir(subsystem) / f"{pending_id}.json"
+    path = _resolve_pending_path(subsystem, pending_id)
+    if path is None:
+        return False
     try:
         if path.exists():
             path.unlink()
@@ -459,6 +484,9 @@ def skill_pending_diff(record: Dict[str, Any]) -> str:
             elif action in {"patch", "write_file"}:
                 rel = payload.get("file_path") or "SKILL.md"
                 p = base / rel
+                from tools.path_security import validate_within_dir
+                if validate_within_dir(p, base) is not None:
+                    return f"(blocked: invalid skill file path {rel!r})"
                 target_label = rel
             else:
                 p = base / "SKILL.md"

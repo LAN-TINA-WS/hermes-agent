@@ -189,62 +189,269 @@ def _(rid, params: dict) -> dict:
             session_key = str(session.get("session_key") or "")
             cut_idx: int | None = None
             resolved_row_id: int | None = None
+            db_rewound = False
+            db_reloaded_truncated: list[dict] | None = None
+
+            def _reject_rewind(code: int, message: str, reason: str) -> dict:
+                logger.warning(
+                    "prompt.submit: rewind rejected (%d) sid=%s session_key=%s "
+                    "truncate_row_id=%s truncate_ordinal=%s reason=%s",
+                    code,
+                    sid,
+                    session_key,
+                    truncate_row_id,
+                    ordinal,
+                    reason,
+                )
+                return _err(rid, code, message)
 
             # 1) Prefer durable SQLite row_id anchoring over positional ordinal.
             if truncate_row_id is not None:
+                exact_cut_idx: int | None = None
+                merged_cut_idx: int | None = None
                 for idx, msg in enumerate(history):
-                    if isinstance(msg, dict) and msg.get("_row_id") == truncate_row_id:
-                        if msg.get("role") != "user":
-                            return _err(
-                                rid,
+                    if not isinstance(msg, dict):
+                        continue
+                    if msg.get("_row_id") == truncate_row_id:
+                        if not _is_countable_user_turn(msg):
+                            return _reject_rewind(
                                 4018,
                                 "target message is not a user turn in session history",
+                                "target_not_countable_user_turn",
                             )
-                        cut_idx = idx
-                        resolved_row_id = truncate_row_id
+                        exact_cut_idx = idx
                         break
-                if cut_idx is None:
-                    # Check whether this row_id exists in SQLite as compacted/
-                    # archived or belongs to an ancestor session: fail closed
-                    # rather than slicing an unrelated turn in the compacted tip.
+                    merged_ids = msg.get("_merged_row_ids")
+                    if merged_ids and truncate_row_id in merged_ids:
+                        if not _is_countable_user_turn(msg):
+                            return _reject_rewind(
+                                4018,
+                                "target message is not a user turn in session history",
+                                "target_not_countable_user_turn",
+                            )
+                        merged_cut_idx = idx
+                        break
+
+                if exact_cut_idx is not None:
+                    # Defense-in-depth: refuse a stale pre-compaction, foreign,
+                    # or synthetic bookkeeping/summary row_id even if it sits on
+                    # an in-memory dict.
                     archived_or_foreign = False
+                    db_target_not_countable = False
                     try:
                         with _session_db(session) as probe_db:
                             if probe_db is not None and hasattr(probe_db, "_read_ctx"):
                                 with probe_db._read_ctx() as conn:
                                     row = conn.execute(
-                                        "SELECT session_id, active, compacted "
-                                        "FROM messages WHERE id = ?",
+                                        "SELECT id, session_id, role, content, display_kind, "
+                                        "active, compacted FROM messages WHERE id = ?",
                                         (truncate_row_id,),
                                     ).fetchone()
-                                if row is not None and (
-                                    row["session_id"] != session_key
-                                    or not row["active"]
-                                    or row["compacted"]
-                                ):
-                                    archived_or_foreign = True
+                                if row is not None:
+                                    if (
+                                        row["session_id"] != session_key
+                                        or not row["active"]
+                                        or row["compacted"]
+                                    ):
+                                        archived_or_foreign = True
+                                    else:
+                                        decode_content = getattr(probe_db, "_decode_content", None)
+                                        row_content = row["content"]
+                                        if callable(decode_content):
+                                            try:
+                                                row_content = decode_content(row_content)
+                                            except Exception:
+                                                pass
+                                        if not _is_countable_user_turn(
+                                            {
+                                                "role": row["role"],
+                                                "content": row_content,
+                                                "display_kind": row["display_kind"],
+                                            }
+                                        ):
+                                            db_target_not_countable = True
                     except Exception:
                         logger.debug("row_id archive probe failed", exc_info=True)
                     if archived_or_foreign:
-                        return _err(
-                            rid,
+                        return _reject_rewind(
                             4018,
                             "target user message was already compacted or archived and cannot be rewound",
+                            "compacted_or_archived_or_foreign",
                         )
-                    if any(
-                        isinstance(m, dict) and m.get("_row_id") is not None
-                        for m in history
-                    ):
-                        return _err(
-                            rid,
+                    if db_target_not_countable:
+                        return _reject_rewind(
                             4018,
-                            "target user message is no longer in session history",
+                            "target message is not a user turn in session history",
+                            "db_target_not_countable_user_turn",
                         )
+                    cut_idx = exact_cut_idx
+                    resolved_row_id = truncate_row_id
+                else:
+                    # Target row_id is not the leading _row_id of any in-memory
+                    # message (e.g. swallowed into a merged user dict such as
+                    # model_switch+user1+user2, or history reloaded without row
+                    # IDs). Probe SQLite authoritatively so active merged/split
+                    # user turns rewind cleanly instead of false-4018ing, while
+                    # compacted/archived/foreign/synthetic rows still fail closed.
+                    db_probe_hit = False
+                    try:
+                        with _session_db(session) as probe_db:
+                            if probe_db is not None and hasattr(probe_db, "_read_ctx"):
+                                with probe_db._read_ctx() as conn:
+                                    row = conn.execute(
+                                        "SELECT id, session_id, role, content, display_kind, "
+                                        "active, compacted FROM messages WHERE id = ?",
+                                        (truncate_row_id,),
+                                    ).fetchone()
+                                if row is not None:
+                                    db_probe_hit = True
+                                    if (
+                                        row["session_id"] != session_key
+                                        or not row["active"]
+                                        or row["compacted"]
+                                    ):
+                                        return _reject_rewind(
+                                            4018,
+                                            "target user message was already compacted or archived and cannot be rewound",
+                                            "compacted_or_archived_or_foreign",
+                                        )
+                                    decode_content = getattr(probe_db, "_decode_content", None)
+                                    row_content = row["content"]
+                                    if callable(decode_content):
+                                        try:
+                                            row_content = decode_content(row_content)
+                                        except Exception:
+                                            pass
+                                    if not _is_countable_user_turn(
+                                        {
+                                            "role": row["role"],
+                                            "content": row_content,
+                                            "display_kind": row["display_kind"],
+                                        }
+                                    ):
+                                        return _reject_rewind(
+                                            4018,
+                                            "target message is not a user turn in session history",
+                                            "db_target_not_countable_user_turn",
+                                        )
+                                    # Verify confirm_empty_truncate BEFORE mutating
+                                    # SQLite if rewinding to this row would erase
+                                    # the entire meaningful transcript (leaving only
+                                    # empty/bookkeeping/hidden markers, with no
+                                    # surviving user turn, compaction summary, or
+                                    # model assistant reply).
+                                    with probe_db._read_ctx() as conn:
+                                        prior_rows = conn.execute(
+                                            "SELECT role, content, display_kind "
+                                            "FROM messages "
+                                            "WHERE session_id = ? AND active = 1 AND id < ? "
+                                            "ORDER BY id ASC",
+                                            (session_key, truncate_row_id),
+                                        ).fetchall()
+                                    has_surviving_transcript = False
+                                    for prior_row in prior_rows:
+                                        prior_content = prior_row["content"]
+                                        if callable(decode_content):
+                                            try:
+                                                prior_content = decode_content(prior_content)
+                                            except Exception:
+                                                pass
+                                        prior_dict = {
+                                            "role": prior_row["role"],
+                                            "content": prior_content,
+                                            "display_kind": prior_row["display_kind"],
+                                        }
+                                        if (
+                                            _is_countable_user_turn(prior_dict)
+                                            or _is_compaction_summary_row(
+                                                prior_dict,
+                                                _coerce_message_text(prior_content),
+                                            )
+                                            or (
+                                                prior_row["role"] == "assistant"
+                                                and (prior_row["display_kind"] or "")
+                                                not in NON_MODEL_DISPLAY_KINDS
+                                            )
+                                        ):
+                                            has_surviving_transcript = True
+                                            break
+                                    if (
+                                        not has_surviving_transcript
+                                        and not is_truthy_value(
+                                            params.get("confirm_empty_truncate")
+                                        )
+                                    ):
+                                        return _reject_rewind(
+                                            4028,
+                                            "truncation would erase the entire session transcript; "
+                                            "resubmit with confirm_empty_truncate=true if this is intended",
+                                            "confirm_empty_truncate_required_db",
+                                        )
+                                    if hasattr(probe_db, "rewind_to_message") and hasattr(
+                                        probe_db, "get_messages_as_conversation"
+                                    ):
+                                        try:
+                                            probe_db.rewind_to_message(
+                                                session_key, truncate_row_id
+                                            )
+                                            raw_reloaded = probe_db.get_messages_as_conversation(
+                                                session_key,
+                                                repair_alternation=True,
+                                                include_row_ids=True,
+                                            )
+                                            db_reloaded_truncated = sanitize_replay_history(
+                                                raw_reloaded
+                                            )
+                                            db_rewound = True
+                                            resolved_row_id = truncate_row_id
+                                        except Exception as exc:
+                                            logger.error(
+                                                "prompt.submit: DB-authoritative rewind failed "
+                                                "for session %s (session_key=%s, ordinal=%s, "
+                                                "row_id=%s): %s",
+                                                sid,
+                                                session_key,
+                                                ordinal,
+                                                truncate_row_id,
+                                                exc,
+                                                exc_info=True,
+                                            )
+                                            return _err(
+                                                rid,
+                                                5008,
+                                                f"failed to persist history truncation: {exc}",
+                                            )
+                    except Exception:
+                        logger.debug("row_id archive probe failed", exc_info=True)
+
+                    if not db_rewound:
+                        if merged_cut_idx is not None:
+                            # Pure in-memory fallback (no SQLite row / stub DB):
+                            # slice at the merged dict carrying this row_id.
+                            cut_idx = merged_cut_idx
+                            resolved_row_id = truncate_row_id
+                        elif any(
+                            isinstance(m, dict)
+                            and (
+                                m.get("_row_id") is not None
+                                or bool(m.get("_merged_row_ids"))
+                            )
+                            for m in history
+                        ):
+                            return _reject_rewind(
+                                4018,
+                                "target user message is no longer in session history",
+                                "row_id_not_found_in_history",
+                            )
 
             # 2) Resolve via canonical countable user turns + expected-text guard.
-            if cut_idx is None:
+            if cut_idx is None and not db_rewound:
                 if ordinal is None or ordinal < 0:
-                    return _err(rid, 4018, "target user message is no longer in session history")
+                    return _reject_rewind(
+                        4018,
+                        "target user message is no longer in session history",
+                        "invalid_ordinal",
+                    )
                 user_indices = [
                     i for i, m in enumerate(history)
                     if _is_countable_user_turn(m)
@@ -273,15 +480,17 @@ def _(rid, params: dict) -> dict:
                         if len(text_matches) == 1:
                             cut_idx = text_matches[0]
                         else:
-                            return _err(
-                                rid,
+                            return _reject_rewind(
                                 4018,
                                 "target user message is no longer in session history",
+                                f"expected_text_mismatch(matches={len(text_matches)},user_count={len(user_indices)})",
                             )
                 else:
                     if candidate_idx is None:
-                        return _err(
-                            rid, 4018, "target user message is no longer in session history"
+                        return _reject_rewind(
+                            4018,
+                            "target user message is no longer in session history",
+                            f"ordinal_out_of_range(user_count={len(user_indices)})",
                         )
                     cut_idx = candidate_idx
                 if (
@@ -291,66 +500,63 @@ def _(rid, params: dict) -> dict:
                 ):
                     resolved_row_id = int(history[cut_idx]["_row_id"])
 
-            truncated = history[:cut_idx]
-            # Stale clients can attach truncate_before_user_ordinal=0 to an
-            # ordinary submit. That resolves to history[:0] == [] and would
-            # clear every durable row — silent total transcript loss. Refuse
-            # the empty-truncation edge unless the client explicitly opts in
-            # (legitimate restore/regenerate of the first user turn).
-            if (
-                not truncated
-                and history
-                and not is_truthy_value(params.get("confirm_empty_truncate"))
-            ):
-                logger.warning(
-                    "prompt.submit: REFUSED empty truncation of session %s "
-                    "(%d messages would be wiped; ordinal=%s, row_id=%s).",
-                    sid,
-                    len(history),
-                    ordinal,
-                    resolved_row_id,
-                )
-                return _err(
-                    rid,
-                    4028,
-                    "truncation would erase the entire session transcript; "
-                    "resubmit with confirm_empty_truncate=true if this is intended",
-                )
+            if db_rewound:
+                truncated = list(db_reloaded_truncated or [])
+            else:
+                truncated = history[:cut_idx]
+                # Stale clients can attach truncate_before_user_ordinal=0 to an
+                # ordinary submit. That resolves to history[:0] == [] and would
+                # clear every durable row — silent total transcript loss. Refuse
+                # the empty-truncation edge unless the client explicitly opts in
+                # (legitimate restore/regenerate of the first user turn).
+                if (
+                    not truncated
+                    and history
+                    and not is_truthy_value(params.get("confirm_empty_truncate"))
+                ):
+                    return _reject_rewind(
+                        4028,
+                        "truncation would erase the entire session transcript; "
+                        "resubmit with confirm_empty_truncate=true if this is intended",
+                        "confirm_empty_truncate_required",
+                    )
             # Info for routine rewind/edit cuts; warning only when the client
             # explicitly opts into wiping the whole transcript.
             log_fn = logger.warning if not truncated else logger.info
             log_fn(
                 "prompt.submit: truncating session %s history %d -> %d messages "
-                "(ordinal=%s, row_id=%s)",
+                "(ordinal=%s, row_id=%s, db_authoritative=%s)",
                 sid,
                 len(history),
                 len(truncated),
                 ordinal,
                 resolved_row_id,
+                db_rewound,
             )
-            # Write-before-memory (mirrors gateway hygiene / manual /compress):
-            # persist the truncated transcript first into the owning profile's
-            # state.db so memory and DB stay aligned; fail closed on DB error.
-            try:
-                _persist_history_truncation(
-                    session, truncated, target_row_id=resolved_row_id
-                )
-            except Exception as exc:
-                logger.error(
-                    "prompt.submit: persist history truncation failed for session %s "
-                    "(ordinal=%s, row_id=%s); refusing turn so memory and DB stay "
-                    "aligned: %s",
-                    sid,
-                    ordinal,
-                    resolved_row_id,
-                    exc,
-                    exc_info=True,
-                )
-                return _err(
-                    rid,
-                    5008,
-                    f"failed to persist history truncation: {exc}",
-                )
+            if not db_rewound:
+                # Write-before-memory (mirrors gateway hygiene / manual /compress):
+                # persist the truncated transcript first into the owning profile's
+                # state.db so memory and DB stay aligned; fail closed on DB error.
+                try:
+                    _persist_history_truncation(
+                        session, truncated, target_row_id=resolved_row_id
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "prompt.submit: persist history truncation failed for session %s "
+                        "(ordinal=%s, row_id=%s); refusing turn so memory and DB stay "
+                        "aligned: %s",
+                        sid,
+                        ordinal,
+                        resolved_row_id,
+                        exc,
+                        exc_info=True,
+                    )
+                    return _err(
+                        rid,
+                        5008,
+                        f"failed to persist history truncation: {exc}",
+                    )
             session["history"] = truncated
             session["history_version"] = int(session.get("history_version", 0)) + 1
             _reset_agent_state_after_rewind(session, truncated)

@@ -252,11 +252,24 @@ class SubagentLifecycleService:
             self._capability(subagent_id, parent_session_id, created),
         )
         record = _Record(handle, SubagentState.PENDING, created, agent=child)
+        ctx = contextvars.copy_context()
         with _REGISTRY.lock:
+            if request.correlation_id and correlation_key in _REGISTRY.correlations:
+                raise SubagentLifecycleError(
+                    "Duplicate correlation_id for this parent session."
+                )
             _REGISTRY.records[subagent_id] = record
             if request.correlation_id:
                 _REGISTRY.correlations[correlation_key] = subagent_id
-        record.future = _EXECUTOR.submit(self._run, record, request.goal, parent)
+            try:
+                record.future = _EXECUTOR.submit(
+                    ctx.run, self._run, record, request.goal, parent
+                )
+            except Exception:
+                _REGISTRY.records.pop(subagent_id, None)
+                if request.correlation_id:
+                    _REGISTRY.correlations.pop(correlation_key, None)
+                raise
         return handle
 
     def status(self, handle: SubagentHandle) -> SubagentStatus:
@@ -276,7 +289,8 @@ class SubagentLifecycleService:
             return SubagentTerminalState(
                 handle, SubagentState.UNKNOWN, True, diagnostic="UNKNOWN_HANDLE"
             )
-        future = record.future
+        with _REGISTRY.lock:
+            future = record.future
         if future is not None:
             try:
                 future.result(timeout=timeout_seconds)

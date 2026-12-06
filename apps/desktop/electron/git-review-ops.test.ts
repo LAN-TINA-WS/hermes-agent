@@ -7,6 +7,7 @@ import path from 'node:path'
 import { afterEach, test, vi } from 'vitest'
 
 import {
+  fileDiffVsHead,
   gitFor,
   repoStatus,
   resolveRenamePath,
@@ -17,6 +18,7 @@ import {
   reviewList,
   reviewPush,
   reviewRevert,
+  reviewRevParse,
   reviewStage,
   reviewUnstage
 } from './git-review-ops'
@@ -119,21 +121,17 @@ test('reviewList reports an untracked directory without recursively listing its 
   )
 })
 
-test(
-  'reviewList caps the file payload returned to the renderer',
-  async () => {
-    const dir = makeRepo()
+test('reviewList caps the file payload returned to the renderer', async () => {
+  const dir = makeRepo()
 
-    for (let i = 0; i < REVIEW_FILE_CAP + 10; i++) {
-      fs.writeFileSync(path.join(dir, `untracked-${String(i).padStart(4, '0')}.txt`), 'generated\n')
-    }
+  for (let i = 0; i < REVIEW_FILE_CAP + 10; i++) {
+    fs.writeFileSync(path.join(dir, `untracked-${String(i).padStart(4, '0')}.txt`), 'generated\n')
+  }
 
-    const result = await reviewList(dir, 'uncommitted', null, 'git')
+  const result = await reviewList(dir, 'uncommitted', null, 'git')
 
-    assert.equal(result.files.length, REVIEW_FILE_CAP)
-  },
-  20_000
-)
+  assert.equal(result.files.length, REVIEW_FILE_CAP)
+}, 20_000)
 
 test('reviewList and reviewDiff reject flag-injecting baseRef values', async () => {
   const dir = makeRepo()
@@ -222,7 +220,10 @@ test('reviewCommit does not stage unrelated unstaged files when only a rename is
 
   const status = await repoStatus(dir, 'git')
   assert.equal(status?.untracked, 1)
-  assert.equal(status?.files.some(f => f.path === 'untracked-extra.txt'), true)
+  assert.equal(
+    status?.files.some(f => f.path === 'untracked-extra.txt'),
+    true
+  )
 })
 
 test('reviewPush rejects detached HEAD explicitly and reviewDiff caps output past 2MB', async () => {
@@ -237,4 +238,60 @@ test('reviewPush rejects detached HEAD explicitly and reviewDiff caps output pas
   const diff = await reviewDiff(dir, 'tracked.txt', 'uncommitted', null, false, 'git')
   assert.ok(diff.length <= REVIEW_DIFF_MAX_CHARS + 200)
   assert.match(diff, /diff truncated/i)
+})
+
+test('reviewDiff and fileDiffVsHead block arbitrary/UNC/ADS/sensitive paths while allowing normal untracked files', async () => {
+  const dir = makeRepo()
+  const outsideFile = path.join(os.tmpdir(), `hermes-outside-${Date.now()}.txt`)
+  fs.writeFileSync(outsideFile, 'TOP_SECRET_OUTSIDE\n', 'utf8')
+  fs.writeFileSync(path.join(dir, '.env'), 'API_KEY=super-secret\n', 'utf8')
+  fs.writeFileSync(path.join(dir, 'id_rsa'), 'PRIVATE KEY\n', 'utf8')
+  fs.writeFileSync(path.join(dir, 'notes.txt'), 'safe untracked line\n', 'utf8')
+
+  try {
+    // Absolute path outside repo must be blocked (never passed to git diff --no-index).
+    await assert.rejects(reviewDiff(dir, outsideFile, 'uncommitted', null, false, 'git'), /blocked/i)
+    await assert.rejects(fileDiffVsHead(dir, outsideFile, 'git'), /blocked/i)
+
+    // Path traversal, UNC, and NTFS ADS must be blocked.
+    await assert.rejects(reviewDiff(dir, '../outside.txt', 'uncommitted', null, false, 'git'), /blocked/i)
+    await assert.rejects(reviewDiff(dir, '\\\\attacker\\share\\secret.txt', 'uncommitted', null, false, 'git'), /UNC/i)
+    await assert.rejects(reviewDiff(dir, 'tracked.txt::$DATA', 'uncommitted', null, false, 'git'), /alternate data/i)
+
+    // Untracked sensitive files inside repo must be blocked.
+    await assert.rejects(reviewDiff(dir, '.env', 'uncommitted', null, false, 'git'), /sensitive/i)
+    await assert.rejects(fileDiffVsHead(dir, '.env', 'git'), /sensitive/i)
+    await assert.rejects(reviewDiff(dir, 'id_rsa', 'uncommitted', null, false, 'git'), /sensitive/i)
+
+    // Normal untracked file inside repo still produces a synthetic all-add diff.
+    const okDiff = await reviewDiff(dir, 'notes.txt', 'uncommitted', null, false, 'git')
+    assert.match(okDiff, /\+safe untracked line/)
+    const okHeadDiff = await fileDiffVsHead(dir, 'notes.txt', 'git')
+    assert.match(okHeadDiff, /\+safe untracked line/)
+  } finally {
+    fs.rmSync(outsideFile, { force: true })
+  }
+})
+
+test('mutating git review ops enforce allowedRoots and hermesHome guards, and reviewRevParse validates ref', async () => {
+  const dir = makeRepo()
+  const allowedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-allowed-root-'))
+  tempDirs.push(allowedDir)
+
+  // Outside allowedRoots -> rejected for all mutating review ops.
+  const outOfScopeGuard = { allowedRoots: [allowedDir], hermesHome: null, userData: null }
+  await assert.rejects(reviewStage(dir, null, 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+  await assert.rejects(reviewUnstage(dir, null, 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+  await assert.rejects(reviewRevert(dir, null, 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+  await assert.rejects(reviewCommit(dir, 'msg', false, 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+  await assert.rejects(reviewPush(dir, 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+
+  // Inside HERMES_HOME (e.g. ACTIVE_HERMES_ROOT) -> rejected even if allowedRoots contains it.
+  const hermesHomeGuard = { allowedRoots: [dir], hermesHome: dir, userData: null }
+  await assert.rejects(reviewRevert(dir, null, 'git', hermesHomeGuard), /HERMES_HOME/i)
+
+  // reviewRevParse rejects flag-injecting refs while resolving valid HEAD.
+  await assert.rejects(reviewRevParse(dir, '--show-toplevel', 'git'), /must not start with "-"/i)
+  const headSha = await reviewRevParse(dir, 'HEAD', 'git')
+  assert.match(String(headSha), /^[0-9a-f]{40}$/)
 })

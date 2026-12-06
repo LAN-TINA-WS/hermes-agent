@@ -5139,15 +5139,36 @@ class BasePlatformAdapter(ABC):
                 return result
 
         # Non-network / post-retry formatting failure: try plain text as fallback
+        # without destructively truncating long responses (re-chunk instead).
         logger.warning("[%s] Send failed: %s — trying plain-text fallback", self.name, error_str)
-        fallback_result = await self.send(
-            chat_id=chat_id,
-            content=f"(Response formatting failed, plain text:)\n\n{content[:3500]}",
-            reply_to=reply_to,
-            metadata=metadata,
+        fallback_content = f"(Response formatting failed, plain text:)\n\n{content}"
+        fallback_metadata = (
+            {**metadata, "plain_text": True}
+            if isinstance(metadata, dict)
+            else ({"plain_text": True} if metadata is None else metadata)
         )
-        if not fallback_result.success:
-            logger.error("[%s] Fallback send also failed: %s", self.name, fallback_result.error)
+        fallback_max_len = min(
+            int(getattr(self, "MAX_MESSAGE_LENGTH", 4096) or 4096),
+            3500,
+        )
+        len_fn = getattr(self, "message_len_fn", None)
+        fallback_chunks = self.truncate_message(
+            fallback_content, fallback_max_len, len_fn=len_fn,
+        )
+        fallback_result = result
+        for idx, chunk in enumerate(fallback_chunks):
+            fallback_result = await self.send(
+                chat_id=chat_id,
+                content=chunk,
+                reply_to=reply_to if idx == 0 else None,
+                metadata=fallback_metadata,
+            )
+            if not fallback_result.success:
+                logger.error(
+                    "[%s] Fallback send also failed (chunk %d/%d): %s",
+                    self.name, idx + 1, len(fallback_chunks), fallback_result.error,
+                )
+                return fallback_result
         return fallback_result
 
     @staticmethod
@@ -5494,6 +5515,20 @@ class BasePlatformAdapter(ABC):
             return
         self._start_session_processing(pending_event, session_key)
 
+    def _session_command_locks(self) -> dict[str, asyncio.Lock]:
+        locks = getattr(self, "_active_command_locks", None)
+        if locks is None:
+            locks = {}
+            self._active_command_locks = locks
+        return locks
+
+    def _session_command_waiters(self) -> dict[str, int]:
+        waiters = getattr(self, "_active_command_waiters", None)
+        if waiters is None:
+            waiters = {}
+            self._active_command_waiters = waiters
+        return waiters
+
     async def _dispatch_active_session_command(
         self,
         event: MessageEvent,
@@ -5503,14 +5538,17 @@ class BasePlatformAdapter(ABC):
         """Dispatch a reset-like bypass command while preserving guard ordering.
 
         /stop, /new, and /reset must:
-          1. Keep the session guard installed while the runner processes the
+          1. Serialize overlapping command guards on the same ``session_key``
+             so concurrent commands cannot clobber each other's guard.
+          2. Keep the session guard installed while the runner processes the
              command (so a racing follow-up message stays queued, not
              dispatched as a second parallel run).
-          2. Cancel the old in-flight adapter task only AFTER the runner has
+          3. Cancel the old in-flight adapter task only AFTER the runner has
              finished handling the command (so the runner sees consistent
              state and its response is sent in order).
-          3. Release the command-scoped guard and drain the latest queued
-             follow-up exactly once, after 1 and 2 complete.
+          4. Always release ``command_guard`` in ``finally`` (surviving
+             ``asyncio.CancelledError``), and drain the latest queued
+             follow-up only on normal completion.
         """
         logger.debug(
             "[%s] Command '/%s' bypassing active-session guard for %s",
@@ -5519,57 +5557,99 @@ class BasePlatformAdapter(ABC):
             session_key,
         )
 
-        current_guard = self._active_sessions.get(session_key)
-        command_guard = asyncio.Event()
-        self._active_sessions[session_key] = command_guard
-        thread_meta = _thread_metadata_for_source(event.source, _reply_anchor_for_event(event))
+        locks = self._session_command_locks()
+        waiters = self._session_command_waiters()
+        cmd_lock = locks.get(session_key)
+        if cmd_lock is None:
+            cmd_lock = asyncio.Lock()
+            locks[session_key] = cmd_lock
+        waiters[session_key] = waiters.get(session_key, 0) + 1
 
         try:
-            response = await self._message_handler(event)
-            _text, _eph_ttl = self._unwrap_ephemeral(response)
-            # Send the response BEFORE cancelling the old task so the send
-            # cannot be affected by task-cancellation side effects (race
-            # condition fix — issue #18912).  Previously the send happened
-            # after cancel_session_processing, which could silently drop the
-            # "/new" confirmation when an agent was actively running.
-            if _text:
-                logger.info(
-                    "[%s] Sending command '/%s' response (%d chars) to %s",
-                    self.name,
-                    cmd,
-                    len(_text),
-                    event.source.chat_id,
+            async with cmd_lock:
+                current_guard = self._active_sessions.get(session_key)
+                command_guard = asyncio.Event()
+                self._active_sessions[session_key] = command_guard
+                thread_meta = _thread_metadata_for_source(
+                    event.source, _reply_anchor_for_event(event)
                 )
-                _r = await self._send_with_retry(
-                    chat_id=event.source.chat_id,
-                    content=_text,
-                    reply_to=_reply_anchor_for_event(event),
-                    metadata=_mark_notify_metadata(thread_meta),
-                )
-                if _eph_ttl > 0 and _r.success and _r.message_id:
-                    self._schedule_ephemeral_delete(
-                        chat_id=event.source.chat_id,
-                        message_id=_r.message_id,
-                        ttl_seconds=_eph_ttl,
-                    )
-            # Old adapter task (if any) is cancelled AFTER the response has
-            # been sent — keeps ordering deterministic and avoids the race.
-            await self.cancel_session_processing(
-                session_key,
-                release_guard=False,
-                discard_pending=False,
-            )
-        except Exception:
-            # On failure, restore the original guard if one still exists so
-            # we don't leave the session in a half-reset state.
-            if self._active_sessions.get(session_key) is command_guard:
-                if session_key in self._session_tasks and current_guard is not None:
-                    self._active_sessions[session_key] = current_guard
-                else:
-                    self._release_session_guard(session_key, guard=command_guard)
-            raise
 
-        await self._drain_pending_after_session_command(session_key, command_guard)
+                completed = False
+                restore_on_exception = False
+                try:
+                    response = await self._message_handler(event)
+                    _text, _eph_ttl = self._unwrap_ephemeral(response)
+                    # Send the response BEFORE cancelling the old task so the send
+                    # cannot be affected by task-cancellation side effects (race
+                    # condition fix — issue #18912).  Previously the send happened
+                    # after cancel_session_processing, which could silently drop the
+                    # "/new" confirmation when an agent was actively running.
+                    if _text:
+                        logger.info(
+                            "[%s] Sending command '/%s' response (%d chars) to %s",
+                            self.name,
+                            cmd,
+                            len(_text),
+                            event.source.chat_id,
+                        )
+                        _r = await self._send_with_retry(
+                            chat_id=event.source.chat_id,
+                            content=_text,
+                            reply_to=_reply_anchor_for_event(event),
+                            metadata=_mark_notify_metadata(thread_meta),
+                        )
+                        if _eph_ttl > 0 and _r.success and _r.message_id:
+                            self._schedule_ephemeral_delete(
+                                chat_id=event.source.chat_id,
+                                message_id=_r.message_id,
+                                ttl_seconds=_eph_ttl,
+                            )
+                    # Old adapter task (if any) is cancelled AFTER the response has
+                    # been sent — keeps ordering deterministic and avoids the race.
+                    await self.cancel_session_processing(
+                        session_key,
+                        release_guard=False,
+                        discard_pending=False,
+                    )
+                    completed = True
+                except Exception:
+                    restore_on_exception = True
+                    raise
+                finally:
+                    if completed:
+                        if waiters.get(session_key, 0) > 1:
+                            # Another session command is already queued right
+                            # behind us; hand off the session without draining
+                            # regular pending text ahead of that command.
+                            self._release_session_guard(session_key, guard=command_guard)
+                        else:
+                            try:
+                                await self._drain_pending_after_session_command(
+                                    session_key, command_guard
+                                )
+                            finally:
+                                self._release_session_guard(session_key, guard=command_guard)
+                    else:
+                        # On failure or CancelledError, never leave command_guard
+                        # stranded in _active_sessions with no owner task.
+                        if self._active_sessions.get(session_key) is command_guard:
+                            if (
+                                restore_on_exception
+                                and session_key in self._session_tasks
+                                and not self._session_task_is_stale(session_key)
+                                and current_guard is not None
+                            ):
+                                self._active_sessions[session_key] = current_guard
+                            else:
+                                self._release_session_guard(session_key, guard=command_guard)
+        finally:
+            remaining_waiters = waiters.get(session_key, 1) - 1
+            if remaining_waiters <= 0:
+                waiters.pop(session_key, None)
+                if locks.get(session_key) is cmd_lock and not cmd_lock.locked():
+                    locks.pop(session_key, None)
+            else:
+                waiters[session_key] = remaining_waiters
 
     async def handle_message(self, event: MessageEvent) -> None:
         """
@@ -6638,7 +6718,22 @@ class BasePlatformAdapter(ABC):
             # Flush pending messages to disk before clearing (#72680).
             try:
                 from gateway.shutdown_flush import flush_pending_to_file
-                flush_pending_to_file(self._pending_messages, reason="adapter_shutdown")
+                _session_store = getattr(self, "_session_store", None)
+                if _session_store is None:
+                    _runner = (
+                        getattr(self, "gateway_runner", None)
+                        or getattr(self, "_gateway_runner", None)
+                    )
+                    _session_store = (
+                        getattr(_runner, "session_store", None)
+                        if _runner is not None
+                        else None
+                    )
+                flush_pending_to_file(
+                    self._pending_messages,
+                    reason="adapter_shutdown",
+                    session_store=_session_store,
+                )
             except Exception:
                 pass
             self._pending_messages.clear()
@@ -6796,7 +6891,7 @@ class BasePlatformAdapter(ABC):
         if _len(content) <= max_length:
             return [content]
 
-        INDICATOR_RESERVE = 10   # room for " (XX/XX)"
+        INDICATOR_RESERVE = 12   # room for " (XXX/XXX)" and MarkdownV2 " \(XXX/XXX\)"
         FENCE_CLOSE = "\n```"
 
         chunks: List[str] = []
@@ -6819,8 +6914,14 @@ class BasePlatformAdapter(ABC):
                 # is 0/1) can't make headroom 0 and stall the loop below.
                 headroom = max(1, max_length // 2)
 
-            # Everything remaining fits in one final chunk
-            if _len(prefix) + _len(remaining) <= max_length - INDICATOR_RESERVE:
+            # Everything remaining fits in one final chunk — reserve FENCE_CLOSE
+            # when continuing an open code block so appending "\n```" + indicator
+            # never pushes the final chunk past max_length.
+            _final_fence_reserve = _len(FENCE_CLOSE) if carry_lang is not None else 0
+            if (
+                _len(prefix) + _len(remaining)
+                <= max_length - INDICATOR_RESERVE - _final_fence_reserve
+            ):
                 final_chunk = prefix + remaining
                 # Check fence balance: if carry_lang was set, the chunk
                 # starts with an opening fence.  Walk the remaining text
@@ -6859,24 +6960,7 @@ class BasePlatformAdapter(ABC):
             split_at = region.rfind("\n")
             if split_at < _cp_limit // 2:
                 split_at = region.rfind(" ")
-            if split_at < 1:
-                # Consume at least one codepoint. Without the max(1, …) floor,
-                # a zero _cp_limit — reachable when max_length is 0/1, or under
-                # utf16_len when the next char is a surrogate pair wider than
-                # the whole budget — leaves split_at at 0, so ``remaining``
-                # never shrinks and the while-loop spins forever appending
-                # empty chunks (an unbounded hang / OOM).
-                #
-                # Length contract for a degenerate budget: a codepoint is the
-                # smallest indivisible unit, so when the budget is smaller than
-                # one codepoint (e.g. max_length=1 with a 2-unit surrogate pair
-                # under utf16_len) the emitted chunk WILL exceed max_length by
-                # that one codepoint. That is intentional — emitting the
-                # codepoint whole preserves the content, whereas the only
-                # alternatives are dropping it (data loss) or looping forever.
-                # Real callers never hit this: platform caps are hundreds/
-                # thousands, and the relay path normalizes a 0/negative
-                # descriptor bound to 4096 (see gateway/relay/descriptor.py).
+            if split_at < _cp_limit // 2:
                 split_at = max(1, _cp_limit)
 
             # Avoid splitting inside an inline code span (`...`).
@@ -6901,8 +6985,6 @@ class BasePlatformAdapter(ABC):
                         split_at = safe_split
 
             chunk_body = remaining[:split_at]
-            remaining = remaining[split_at:].lstrip()
-
             full_chunk = prefix + chunk_body
 
             # Walk only the chunk_body (not the prefix we prepended) to
@@ -6921,10 +7003,14 @@ class BasePlatformAdapter(ABC):
                         lang = tag.split()[0] if tag else ""
 
             if in_code:
+                # Preserve leading spaces/tabs inside code blocks (Python/YAML
+                # indentation); only strip line breaks at the split boundary.
+                remaining = remaining[split_at:].lstrip("\r\n")
                 # Close the orphaned fence so the chunk is valid on its own
                 full_chunk += FENCE_CLOSE
                 carry_lang = lang
             else:
+                remaining = remaining[split_at:].lstrip()
                 carry_lang = None
 
             chunks.append(full_chunk)

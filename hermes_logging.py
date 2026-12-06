@@ -35,38 +35,199 @@ import os
 import queue
 import sys
 import threading
-from logging.handlers import QueueHandler, QueueListener
+import time
+from logging.handlers import (
+    QueueHandler,
+    QueueListener,
+    RotatingFileHandler as _StdlibRotatingFileHandler,
+)
 from pathlib import Path
 from typing import Optional, Sequence
 
-# On Windows, stdlib ``RotatingFileHandler`` calls ``os.rename()`` in
-# ``doRollover()`` and fails with ``PermissionError [WinError 32]`` whenever
-# another process holds an append-mode handle on ``agent.log`` — which is
-# essentially always in Hermes (TUI, gateway, ``hy_memory`` server, MCP
-# servers, and on-demand CLI commands all log from separate processes),
-# pinning ``agent.log`` at the 5 MiB threshold and spamming stderr with
-# a traceback on every emit. ``concurrent-log-handler`` wraps the rename in a
-# cross-process file lock (via ``portalocker``: pywin32 on Windows) so only
-# one process rotates at a time and the others wait their turn.
+# On Windows, stdlib ``RotatingFileHandler`` keeps an open append handle on
+# ``agent.log`` and calls ``os.rename()`` in ``doRollover()``, failing with
+# ``PermissionError [WinError 32]`` whenever another Hermes process (TUI,
+# gateway, MCP servers, CLI commands) holds the same log file open.
 #
-# This swap is Windows-ONLY and deliberately so:
-#   * The bug (WinError 32 on rename-while-open) is specific to Windows file
-#     locking semantics — POSIX renames an open file fine, so stdlib already
-#     works correctly on Linux/macOS.
-#   * On POSIX, managed-mode (NixOS) relies on the exact ``_open()`` /
-#     ``doRollover()`` lifecycle of stdlib ``RotatingFileHandler`` (the
-#     ``_ManagedRotatingFileHandler`` subclass chmods 0660 after each). CLH
-#     opens lazily and rotates differently, which breaks the group-writable
-#     guarantee and the eager file-creation those paths depend on.
-# Aliasing keeps every existing ``RotatingFileHandler`` reference in this
-# module (class declaration, ``isinstance`` checks, docstring) working
-# unchanged. See #44873.
+# Previously we imported ``concurrent_log_handler.ConcurrentRotatingFileHandler``
+# on Windows, which unconditionally imports ``portalocker`` -> ``portalocker.redis``
+# -> ``redis`` + ``redis.asyncio`` (~165-185ms cold-start bloat on EVERY Windows
+# CLI command even though Redis is never used).
+#
+# Instead, on Windows we use a lightweight stdlib-only ``msvcrt``-locked
+# ``_WindowsConcurrentRotatingFileHandler``:
+#   * Serializes rollover + write across processes via ``msvcrt.locking`` on a
+#     sidecar ``.__<name>.lock`` file (zero third-party imports).
+#   * Opens the log stream inside the lock and closes it before releasing, so
+#     no process holds a persistent handle across emits — eliminating WinError 32
+#     on rollover and allowing external log rotation/truncation cleanly.
+#   * Raises the same ``Cannot acquire lock after N attempts`` RuntimeError on
+#     lock timeout so ``_ManagedRotatingFileHandler.handleError()`` suppresses
+#     transient contention identically.
+#
+# This swap is Windows-ONLY: POSIX renames open files safely and managed-mode
+# (NixOS) relies on stdlib ``RotatingFileHandler``'s eager ``_open()`` lifecycle.
 if sys.platform == "win32":
-    from concurrent_log_handler import (  # noqa: E402
-        ConcurrentRotatingFileHandler as RotatingFileHandler,
-    )
+    import msvcrt as _msvcrt  # noqa: E402
+
+    class _WindowsConcurrentRotatingFileHandler(_StdlibRotatingFileHandler):
+        """Lightweight cross-process safe RotatingFileHandler for Windows using msvcrt."""
+
+        def __init__(
+            self,
+            filename,
+            mode: str = "a",
+            maxBytes: int = 0,
+            backupCount: int = 0,
+            encoding: Optional[str] = None,
+            delay: bool = False,
+            errors: Optional[str] = None,
+            maxLockAttempts: int = 20,
+        ) -> None:
+            # Always defer opening so no persistent handle blocks rename/rollover
+            # from other processes.
+            super().__init__(
+                filename,
+                mode=mode,
+                maxBytes=maxBytes,
+                backupCount=backupCount,
+                encoding=encoding,
+                delay=True,
+                errors=errors,
+            )
+            self._max_lock_attempts = max(1, int(maxLockAttempts))
+            self._thread_lock = threading.RLock()
+            dirname, basename = os.path.split(self.baseFilename)
+            self._lock_filename = os.path.join(dirname, f".__{basename}.lock")
+
+        def _acquire_lock_fd(self) -> int:
+            lock_dir = os.path.dirname(self._lock_filename)
+            if lock_dir:
+                os.makedirs(lock_dir, exist_ok=True)
+            fd = os.open(self._lock_filename, os.O_CREAT | os.O_RDWR)
+            try:
+                if os.fstat(fd).st_size == 0:
+                    try:
+                        os.write(fd, b" ")
+                    except OSError:
+                        pass
+                for attempt in range(self._max_lock_attempts):
+                    try:
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        _msvcrt.locking(fd, _msvcrt.LK_NBLCK, 1)
+                        return fd
+                    except OSError:
+                        if attempt + 1 < self._max_lock_attempts:
+                            time.sleep(0.005)
+                raise RuntimeError(
+                    f"Cannot acquire lock after {self._max_lock_attempts} attempts"
+                )
+            except BaseException:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+
+        @staticmethod
+        def _release_lock_fd(fd: int) -> None:
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        @staticmethod
+        def _replace_with_retry(src: str, dst: str) -> None:
+            for attempt in range(5):
+                try:
+                    os.replace(src, dst)
+                    return
+                except PermissionError:
+                    if attempt == 4:
+                        raise
+                    time.sleep(0.01)
+
+        def doRollover(self) -> None:
+            if self.stream is not None:
+                try:
+                    self.stream.close()
+                except Exception:
+                    pass
+                self.stream = None  # type: ignore[assignment]
+            if self.backupCount > 0:
+                for i in range(self.backupCount - 1, 0, -1):
+                    sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
+                    dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
+                    if os.path.exists(sfn):
+                        self._replace_with_retry(sfn, dfn)
+                dfn = self.rotation_filename(f"{self.baseFilename}.1")
+                if os.path.exists(self.baseFilename):
+                    self._replace_with_retry(self.baseFilename, dfn)
+
+        def emit(self, record: logging.LogRecord) -> None:
+            try:
+                msg = self.format(record)
+                payload = msg + self.terminator
+                with self._thread_lock:
+                    lock_fd = self._acquire_lock_fd()
+                    try:
+                        if self.maxBytes > 0 and os.path.exists(self.baseFilename):
+                            try:
+                                cur_size = os.path.getsize(self.baseFilename)
+                            except OSError:
+                                cur_size = 0
+                            enc = self.encoding or "utf-8"
+                            add_bytes = len(payload.encode(enc, errors="replace"))
+                            if cur_size + add_bytes >= self.maxBytes:
+                                try:
+                                    self.doRollover()
+                                except Exception:
+                                    # Best-effort rollover — still write the record
+                                    pass
+                        self.stream = self._open()
+                        try:
+                            self.stream.write(payload)
+                            self.stream.flush()
+                        finally:
+                            try:
+                                self.stream.close()
+                            except Exception:
+                                pass
+                            self.stream = None  # type: ignore[assignment]
+                    finally:
+                        self._release_lock_fd(lock_fd)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except Exception:
+                self.handleError(record)
+
+        def flush(self) -> None:
+            with self._thread_lock:
+                if self.stream is not None:
+                    try:
+                        self.stream.flush()
+                    except Exception:
+                        pass
+
+        def close(self) -> None:
+            with self._thread_lock:
+                if self.stream is not None:
+                    try:
+                        self.stream.close()
+                    except Exception:
+                        pass
+                    self.stream = None  # type: ignore[assignment]
+                super().close()
+
+    RotatingFileHandler = _WindowsConcurrentRotatingFileHandler
 else:
-    from logging.handlers import RotatingFileHandler  # noqa: E402
+    RotatingFileHandler = _StdlibRotatingFileHandler
 
 
 from hermes_constants import get_config_path, get_hermes_home
@@ -512,9 +673,13 @@ class _ManagedRotatingFileHandler(RotatingFileHandler):
                 pass
 
     def emit(self, record: logging.LogRecord) -> None:
-        # Cheap-ish stat-per-record check; the kernel caches inode metadata
-        # so the syscall is sub-microsecond on a hot file.
-        if self.stream is not None or os.path.exists(self.baseFilename):
+        # Cheap-ish stat-per-record check on POSIX; on Windows,
+        # _WindowsConcurrentRotatingFileHandler opens/closes the stream inside
+        # its cross-process msvcrt lock on every emit, so external rotation is
+        # already handled without opening an unlocked handle here.
+        if sys.platform != "win32" and (
+            self.stream is not None or os.path.exists(self.baseFilename)
+        ):
             self._reopen_if_externally_rotated()
         super().emit(record)
 

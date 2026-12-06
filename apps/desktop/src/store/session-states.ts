@@ -46,6 +46,70 @@ import { isSecondaryWindow } from './windows'
 
 export const $sessionStates = atom<Record<string, ClientSessionState>>({})
 
+// Lightweight status projection split out from `$sessionStates` so high-rate
+// (~30fps) streaming `messages[]` updates never trigger full-map rescans across
+// `$workingSessionIds`, `$attentionSessionIds`, `$liveSessionProfiles`, and
+// `$backgroundRunningSessionIds`.
+export interface SessionRuntimeStatus {
+  busy: boolean
+  needsInput: boolean
+  profile?: string
+  storedSessionId: string | null
+}
+
+export const $sessionStatuses = atom<Record<string, SessionRuntimeStatus>>({})
+
+function syncSessionStatusEntry(runtimeId: string, state: ClientSessionState) {
+  const current = $sessionStatuses.get()
+  const prev = current[runtimeId]
+
+  if (
+    prev &&
+    prev.busy === state.busy &&
+    prev.needsInput === state.needsInput &&
+    prev.profile === state.profile &&
+    prev.storedSessionId === state.storedSessionId
+  ) {
+    return
+  }
+
+  $sessionStatuses.set({
+    ...current,
+    [runtimeId]: {
+      busy: state.busy,
+      needsInput: state.needsInput,
+      profile: state.profile,
+      storedSessionId: state.storedSessionId
+    }
+  })
+}
+
+function dropSessionStatusEntry(runtimeId: string) {
+  const current = $sessionStatuses.get()
+
+  if (!(runtimeId in current)) {
+    return
+  }
+
+  const { [runtimeId]: _dropped, ...rest } = current
+  $sessionStatuses.set(rest)
+}
+
+// Keep `$sessionStatuses` consistent if a test resets `$sessionStates.set({})`
+// directly instead of calling `clearAllSessionStates()`. Non-empty publishes
+// exit on the very first key in O(1) without touching `$sessionStatuses`.
+$sessionStates.listen(states => {
+  for (const _key in states) {
+    return
+  }
+
+  for (const _key in $sessionStatuses.get()) {
+    $sessionStatuses.set({})
+
+    return
+  }
+})
+
 // Stored session ids whose authoritative state is still busy, but whose
 // runtime has produced no state publish for the watchdog window. Silence is
 // not completion: long tool calls can legitimately stay quiet, so this is a
@@ -216,6 +280,7 @@ export function publishSessionState(runtimeId: string, state: ClientSessionState
   }
 
   $sessionStates.set({ ...current, [runtimeId]: state })
+  syncSessionStatusEntry(runtimeId, state)
   handleTransition(prev, state, runtimeId)
 }
 
@@ -230,11 +295,14 @@ export function dropSessionState(runtimeId: string) {
   setSessionStalled(current[runtimeId]?.storedSessionId, false)
 
   if (!(runtimeId in current)) {
+    dropSessionStatusEntry(runtimeId)
+
     return
   }
 
   const { [runtimeId]: _dropped, ...rest } = current
   $sessionStates.set(rest)
+  dropSessionStatusEntry(runtimeId)
 }
 
 /** Drop every cached session state — used on soft gateway-mode apply so the
@@ -251,49 +319,92 @@ export function clearAllSessionStates() {
   sessionWatchdogArmedAt.clear()
   settledExpiry.clear()
   $stalledSessionIds.set([])
+  $sessionStatuses.set({})
   $sessionStates.set({})
 }
 
-// Derived per-session status sets — pure projections of `$sessionStates` (which
-// holds `busy`/`needsInput` per runtime), keeping the data flow one-directional:
-// gateway event → cache → $sessionStates → computed views.
-//
-// Perf: `$sessionStates` is republished on EVERY message delta (tens/sec during
-// a turn), but these sets only change on busy/needsInput edges. `stableArray`
-// keeps the prior reference when membership is unchanged so `computed` skips the
-// emit — otherwise the whole sidebar + every row re-renders per token.
-const storedIds = (states: Record<string, ClientSessionState>, pred: (s: ClientSessionState) => boolean) =>
-  Object.values(states)
+/** Settle every busy / awaiting / needsInput runtime in `$sessionStates` (and
+ *  the wiring cache when a delegate is mounted) — used on unexpected backend
+ *  process exit so spinners and submit locks never get permanently stranded. */
+export function settleAllBusySessionStates() {
+  const states = $sessionStates.get()
+  const delegate = $sessionTileDelegate.get()
+
+  for (const [runtimeId, state] of Object.entries(states)) {
+    if (
+      !state.busy &&
+      !state.awaitingResponse &&
+      !state.needsInput &&
+      state.streamId === null &&
+      state.turnStartedAt === null
+    ) {
+      continue
+    }
+
+    const settle = (current: ClientSessionState): ClientSessionState => {
+      if (
+        !current.busy &&
+        !current.awaitingResponse &&
+        !current.needsInput &&
+        current.streamId === null &&
+        current.turnStartedAt === null
+      ) {
+        return current
+      }
+
+      return {
+        ...current,
+        awaitingResponse: false,
+        busy: false,
+        needsInput: false,
+        streamId: null,
+        turnStartedAt: null
+      }
+    }
+
+    if (delegate) {
+      delegate.updateSession(runtimeId, settle, state.storedSessionId, state.profile)
+    } else {
+      publishSessionState(runtimeId, settle(state))
+    }
+  }
+}
+
+// Derived per-session status sets — pure projections of `$sessionStatuses`
+// (which updates only when `busy`/`needsInput`/`profile`/`storedSessionId`
+// changes, NOT on 30fps `messages[]` streaming flushes).
+const storedIds = (statuses: Record<string, SessionRuntimeStatus>, pred: (s: SessionRuntimeStatus) => boolean) =>
+  Object.values(statuses)
     .filter(s => pred(s) && s.storedSessionId)
     .map(s => s.storedSessionId!)
 
 let workingIds: readonly string[] = []
 export const $workingSessionIds = computed(
-  $sessionStates,
-  states =>
+  $sessionStatuses,
+  statuses =>
     (workingIds = stableArray(
       workingIds,
-      storedIds(states, s => s.busy)
+      storedIds(statuses, s => s.busy)
     ))
 )
 
 let attentionIds: readonly string[] = []
 export const $attentionSessionIds = computed(
-  $sessionStates,
-  states =>
+  $sessionStatuses,
+  statuses =>
     (attentionIds = stableArray(
       attentionIds,
-      storedIds(states, s => s.needsInput)
+      storedIds(statuses, s => s.needsInput)
     ))
 )
 
 let liveSessionProfiles: readonly string[] = []
-export const $liveSessionProfiles = computed($sessionStates, states => {
+export const $liveSessionProfiles = computed($sessionStatuses, statuses => {
   const profiles = new Set<string>()
 
-  for (const state of Object.values(states)) {
-    if ((state.busy || state.needsInput) && state.profile) {
-      profiles.add(normalizeProfileKey(state.profile))
+  for (const status of Object.values(statuses)) {
+    if ((status.busy || status.needsInput) && status.profile) {
+      profiles.add(normalizeProfileKey(status.profile))
     }
   }
 
@@ -506,7 +617,12 @@ export interface SessionTileDelegate {
   submitToSession(runtimeId: string, text: string): Promise<void>
   /** THE session-state write path — routes through the wiring cache so the
    *  cache, the primary view (when active), and every tile mirror agree. */
-  updateSession(runtimeId: string, updater: (state: ClientSessionState) => ClientSessionState): ClientSessionState
+  updateSession(
+    runtimeId: string,
+    updater: (state: ClientSessionState) => ClientSessionState,
+    storedSessionId?: string | null,
+    profile?: string | null
+  ): ClientSessionState
 }
 
 export const $sessionTileDelegate = atom<SessionTileDelegate | null>(null)

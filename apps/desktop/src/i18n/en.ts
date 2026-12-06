@@ -157,7 +157,12 @@ export const en: Translations = {
       microphonePermission: 'Microphone permission was denied.',
       openaiRejectedApiKey: 'OpenAI rejected the API key.',
       openaiRejectedApiKeyWithStatus: status => `OpenAI rejected the API key (${status} invalid_api_key).`,
-      openaiTtsNeedsKey: 'OpenAI TTS needs VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY.'
+      openaiTtsNeedsKey: 'OpenAI TTS needs VOICE_TOOLS_OPENAI_KEY or OPENAI_API_KEY.',
+      rewindCompactedOrArchived: 'This earlier message was already compacted or archived and cannot be rewound.',
+      rewindEmptyTranscriptRefused:
+        'Rewind was blocked to prevent erasing the entire session transcript. Try refreshing the session first.',
+      rewindTargetMissing:
+        'This message is no longer in the active session history. Refresh or reopen the session and try again.'
     },
     voice: {
       configureSpeechToText: 'Configure speech-to-text to use voice mode.',
@@ -750,7 +755,8 @@ export const en: Translations = {
       fontSizeAria: 'Custom font size',
       reset: 'Reset',
       titlebarAlignTitle: 'Topbar title position',
-      titlebarAlignDesc: 'Position the active session & workspace pill in the top bar (or click its quick toggle icon).',
+      titlebarAlignDesc:
+        'Position the active session & workspace pill in the top bar (or click its quick toggle icon).',
       titlebarAlignOptions: {
         left: 'Left',
         center: 'Center',
@@ -809,7 +815,8 @@ export const en: Translations = {
       confirmButton: 'Yes, uninstall',
       cancel: 'Cancel',
       title: 'Uninstall Hermes',
-      description: 'Choose how much to remove. The app closes to finish the job; reopen the installer any time to come back.',
+      description:
+        'Choose how much to remove. The app closes to finish the job; reopen the installer any time to come back.',
       couldNotStart: 'Uninstall could not start.',
       modes: {
         gui: {
@@ -819,7 +826,8 @@ export const en: Translations = {
         },
         lite: {
           title: 'Uninstall GUI + agent, keep my data',
-          description: 'Remove the app and the Hermes agent, but keep config, chats, and secrets for a future reinstall.',
+          description:
+            'Remove the app and the Hermes agent, but keep config, chats, and secrets for a future reinstall.',
           consequence: 'the Chat GUI and the Hermes agent (config, chats, and secrets are kept)'
         },
         full: {
@@ -1121,7 +1129,8 @@ export const en: Translations = {
       },
       noCard: {
         title: 'No payment method on file',
-        description: 'Buying top-up credits and auto-refill stay disabled until a card is on file. Add one on the portal.',
+        description:
+          'Buying top-up credits and auto-refill stay disabled until a card is on file. Add one on the portal.',
         addCard: 'Add card ↗'
       },
       plan: {
@@ -1238,7 +1247,8 @@ export const en: Translations = {
         untrackedBody: 'The billing service accepted the request but did not return a charge id.',
         stillProcessingTitle: 'Still processing after 5 minutes',
         stillProcessingBody: 'Charge may still settle. Check the portal before retrying.',
-        bankVerificationRequired: 'Your bank requires verification (3DS). Complete it on the portal to finish this purchase.',
+        bankVerificationRequired:
+          'Your bank requires verification (3DS). Complete it on the portal to finish this purchase.',
         cardExpired: 'Your card has expired. Update it on the portal.',
         cardDeclined: 'Your card was declined. Try another card on the portal.',
         didNotGoThrough: reason => `The charge didn't go through (${reason || 'processing_error'}).`
@@ -1425,8 +1435,7 @@ export const en: Translations = {
       owwModelCustomOption: 'Custom .onnx model path…',
       owwCustomPathPlaceholder: 'Absolute path to custom .onnx model',
       phraseTitle: 'Wake phrase',
-      phraseDescSherpa:
-        'Type any Chinese or English phrase (no training needed), e.g. "hey star cat" or "你好星猫".',
+      phraseDescSherpa: 'Type any Chinese or English phrase (no training needed), e.g. "hey star cat" or "你好星猫".',
       phraseDescLabel: 'Display label shown in the tooltip and status.',
       phrasePlaceholder: 'e.g. hey hermes or 你好星猫',
       sherpaLangTitle: 'Sherpa language model',
@@ -2511,7 +2520,10 @@ export const en: Translations = {
         placeholder: 'http://127.0.0.1:1234'
       },
       BLUEBUBBLES_PASSWORD: { label: 'Server password', help: 'BlueBubbles server API password.' },
-      BLUEBUBBLES_ALLOWED_USERS: { label: 'Allowed iMessage users', help: 'Comma-separated phone numbers or Apple IDs.' },
+      BLUEBUBBLES_ALLOWED_USERS: {
+        label: 'Allowed iMessage users',
+        help: 'Comma-separated phone numbers or Apple IDs.'
+      },
       MATTERMOST_ALLOWED_CHANNELS: {
         label: 'Allowed channel IDs',
         help: 'Comma-separated channel whitelist. If set, the bot only responds in these channels.'
@@ -2559,8 +2571,16 @@ export const en: Translations = {
       },
       EMAIL_ADDRESS: { label: 'Email address', help: 'Email address to send and receive from.' },
       EMAIL_PASSWORD: { label: 'Email password', help: 'Email account password or app password.' },
-      EMAIL_IMAP_HOST: { label: 'IMAP host', help: 'IMAP server host (e.g. imap.gmail.com).', placeholder: 'imap.gmail.com' },
-      EMAIL_SMTP_HOST: { label: 'SMTP host', help: 'SMTP server host (e.g. smtp.gmail.com).', placeholder: 'smtp.gmail.com' },
+      EMAIL_IMAP_HOST: {
+        label: 'IMAP host',
+        help: 'IMAP server host (e.g. imap.gmail.com).',
+        placeholder: 'imap.gmail.com'
+      },
+      EMAIL_SMTP_HOST: {
+        label: 'SMTP host',
+        help: 'SMTP server host (e.g. smtp.gmail.com).',
+        placeholder: 'smtp.gmail.com'
+      },
       EMAIL_SMTP_PORT: { label: 'SMTP port', help: 'SMTP port (default 587).', placeholder: '587' },
       EMAIL_ALLOWED_USERS: {
         label: 'Allowed email addresses',
@@ -2570,7 +2590,10 @@ export const en: Translations = {
       TWILIO_ACCOUNT_SID: { label: 'Twilio Account SID', help: 'Twilio Account SID from the Twilio console.' },
       TWILIO_AUTH_TOKEN: { label: 'Twilio Auth Token', help: 'Twilio Auth Token from the Twilio console.' },
       TWILIO_PHONE_NUMBER: { label: 'Twilio phone number', help: 'SMS-capable Twilio phone number (E.164 format).' },
-      SMS_ALLOWED_USERS: { label: 'Allowed phone numbers', help: 'Comma-separated phone numbers allowed to talk to the bot.' },
+      SMS_ALLOWED_USERS: {
+        label: 'Allowed phone numbers',
+        help: 'Comma-separated phone numbers allowed to talk to the bot.'
+      },
       SMS_HOME_CHANNEL: { label: 'Home number', help: 'Default phone number for cron / notification delivery.' },
       DINGTALK_CLIENT_ID: { label: 'DingTalk Client ID (App key)', help: 'DingTalk app key (Client ID).' },
       DINGTALK_CLIENT_SECRET: { label: 'DingTalk Client Secret', help: 'DingTalk app secret (Client Secret).' },
@@ -2582,14 +2605,24 @@ export const en: Translations = {
         label: 'Allowed DingTalk users',
         help: 'Comma-separated staff/sender IDs allowed to talk to the bot (* = any).'
       },
-      DINGTALK_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default conversation ID for cron / notification delivery.' },
+      DINGTALK_HOME_CHANNEL: {
+        label: 'Home channel ID',
+        help: 'Default conversation ID for cron / notification delivery.'
+      },
       DINGTALK_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the DingTalk home channel.' },
       FEISHU_APP_ID: { label: 'Feishu App ID', help: 'Feishu / Lark app ID.' },
       FEISHU_APP_SECRET: { label: 'Feishu App Secret', help: 'Feishu / Lark app secret.' },
       FEISHU_ENCRYPT_KEY: { label: 'Encrypt key', help: 'Feishu / Lark event encryption key.' },
       FEISHU_VERIFICATION_TOKEN: { label: 'Verification token', help: 'Feishu / Lark event verification token.' },
-      FEISHU_DOMAIN: { label: 'Domain (feishu / lark)', help: "'feishu' (China) or 'lark' (International).", placeholder: 'feishu' },
-      FEISHU_ALLOWED_USERS: { label: 'Allowed Feishu users', help: 'Comma-separated Feishu user IDs allowed to talk to the bot.' },
+      FEISHU_DOMAIN: {
+        label: 'Domain (feishu / lark)',
+        help: "'feishu' (China) or 'lark' (International).",
+        placeholder: 'feishu'
+      },
+      FEISHU_ALLOWED_USERS: {
+        label: 'Allowed Feishu users',
+        help: 'Comma-separated Feishu user IDs allowed to talk to the bot.'
+      },
       FEISHU_ALLOW_ALL_USERS: {
         label: 'Allow all Feishu users',
         help: 'Development only. When true, any Feishu user can trigger the bot.'
@@ -2599,13 +2632,19 @@ export const en: Translations = {
       WECOM_BOT_ID: { label: 'WeCom Bot ID', help: 'WeCom group bot key or Smart Robot bot ID.' },
       WECOM_SECRET: { label: 'WeCom Secret', help: 'WeCom bot secret.' },
       WECOM_WEBSOCKET_URL: { label: 'WeCom WebSocket URL', help: 'WeCom Smart Robot WebSocket URL.' },
-      WECOM_ALLOWED_USERS: { label: 'Allowed WeCom users', help: 'Comma-separated WeCom user IDs allowed to talk to the bot.' },
+      WECOM_ALLOWED_USERS: {
+        label: 'Allowed WeCom users',
+        help: 'Comma-separated WeCom user IDs allowed to talk to the bot.'
+      },
       WECOM_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat ID for cron / notification delivery.' },
       WECOM_CALLBACK_CORP_ID: { label: 'WeCom Corp ID', help: 'WeCom self-built app corp ID.' },
       WECOM_CALLBACK_CORP_SECRET: { label: 'WeCom Corp Secret', help: 'WeCom self-built app corp secret.' },
       WECOM_CALLBACK_AGENT_ID: { label: 'WeCom Agent ID', help: 'WeCom self-built app agent ID.' },
       WECOM_CALLBACK_TOKEN: { label: 'WeCom Token', help: 'WeCom callback verification token.' },
-      WECOM_CALLBACK_ENCODING_AES_KEY: { label: 'WeCom AES Key', help: 'WeCom callback EncodingAESKey for message crypto.' },
+      WECOM_CALLBACK_ENCODING_AES_KEY: {
+        label: 'WeCom AES Key',
+        help: 'WeCom callback EncodingAESKey for message crypto.'
+      },
       WEIXIN_ACCOUNT_ID: {
         label: 'iLink Bot account ID',
         help: 'Obtained through QR login in `hermes gateway setup`.'
@@ -2618,9 +2657,16 @@ export const en: Translations = {
       },
       API_SERVER_ENABLED: { label: 'Enable API server', help: 'Expose Hermes as an OpenAI-compatible HTTP API.' },
       API_SERVER_KEY: { label: 'API auth key', help: 'Bearer key required to call the local API server.' },
-      API_SERVER_HOST: { label: 'Bind host', help: 'Host interface for the API server (default 127.0.0.1).', placeholder: '127.0.0.1' },
+      API_SERVER_HOST: {
+        label: 'Bind host',
+        help: 'Host interface for the API server (default 127.0.0.1).',
+        placeholder: '127.0.0.1'
+      },
       API_SERVER_PORT: { label: 'Listen port', help: 'Port for the API server.' },
-      API_SERVER_MODEL_NAME: { label: 'Advertised model name', help: 'Model identifier exposed by the OpenAI-compatible API.' },
+      API_SERVER_MODEL_NAME: {
+        label: 'Advertised model name',
+        help: 'Model identifier exposed by the OpenAI-compatible API.'
+      },
       WEBHOOK_ENABLED: { label: 'Enable webhook receiver', help: 'Start the HTTP webhook receiver.' },
       WEBHOOK_PORT: { label: 'Webhook port', help: 'Port for incoming webhook requests.' },
       WEBHOOK_SECRET: { label: 'Webhook secret', help: 'Secret used to verify incoming webhook signatures.' },
@@ -2628,7 +2674,10 @@ export const en: Translations = {
         label: 'Service account JSON path',
         help: 'Path to Service Account JSON key (or inline JSON). Leave empty for ADC on Cloud Run / GCE.'
       },
-      GOOGLE_CHAT_HTTP_EVENTS_URL: { label: 'HTTP events callback URL', help: 'Authenticated HTTP endpoint for Chat message events.' },
+      GOOGLE_CHAT_HTTP_EVENTS_URL: {
+        label: 'HTTP events callback URL',
+        help: 'Authenticated HTTP endpoint for Chat message events.'
+      },
       GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE: {
         label: 'HTTP events token audience',
         help: 'Expected audience for Google-signed HTTP event bearer tokens.'
@@ -2638,83 +2687,174 @@ export const en: Translations = {
         help: 'Expected Google service account email for HTTP event bearer tokens.'
       },
       GOOGLE_CHAT_PROJECT_ID: { label: 'GCP project ID', help: 'GCP project ID for optional Pub/Sub inbound mode.' },
-      GOOGLE_CHAT_SUBSCRIPTION_NAME: { label: 'Pub/Sub subscription name', help: 'Optional Pub/Sub subscription path for pull-mode inbound events.' },
-      GOOGLE_CHAT_ALLOWED_USERS: { label: 'Allowed user emails', help: 'Comma-separated user emails allowed to interact with the bot.' },
-      GOOGLE_CHAT_HOME_CHANNEL: { label: 'Home space ID', help: 'Default space for cron / notification delivery (e.g. spaces/AAAA...).' },
+      GOOGLE_CHAT_SUBSCRIPTION_NAME: {
+        label: 'Pub/Sub subscription name',
+        help: 'Optional Pub/Sub subscription path for pull-mode inbound events.'
+      },
+      GOOGLE_CHAT_ALLOWED_USERS: {
+        label: 'Allowed user emails',
+        help: 'Comma-separated user emails allowed to interact with the bot.'
+      },
+      GOOGLE_CHAT_HOME_CHANNEL: {
+        label: 'Home space ID',
+        help: 'Default space for cron / notification delivery (e.g. spaces/AAAA...).'
+      },
       TEAMS_CLIENT_ID: { label: 'Teams / Azure AD client ID', help: 'Azure AD Bot Framework application client ID.' },
       TEAMS_CLIENT_SECRET: { label: 'Teams / Azure AD client secret', help: 'Azure AD application client secret.' },
       TEAMS_TENANT_ID: { label: 'Teams / Azure AD tenant ID', help: 'Azure AD tenant ID hosting the bot application.' },
       TEAMS_HOST: { label: 'Webhook host', help: 'Webhook bind host (default: all interfaces).' },
       TEAMS_PORT: { label: 'Webhook port', help: 'Webhook listen port (default: 3978).', placeholder: '3978' },
-      TEAMS_ALLOWED_USERS: { label: 'Allowed Teams users', help: 'Comma-separated Teams user IDs / UPNs allowed to talk to the bot.' },
+      TEAMS_ALLOWED_USERS: {
+        label: 'Allowed Teams users',
+        help: 'Comma-separated Teams user IDs / UPNs allowed to talk to the bot.'
+      },
       TEAMS_ALLOW_ALL_USERS: {
         label: 'Allow all Teams users',
         help: 'Development only. When true, any Teams user can trigger the bot.'
       },
-      TEAMS_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default chat/channel ID for cron / notification delivery.' },
+      TEAMS_HOME_CHANNEL: {
+        label: 'Home channel ID',
+        help: 'Default chat/channel ID for cron / notification delivery.'
+      },
       TEAMS_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Display name for the Teams home channel.' },
-      IRC_SERVER: { label: 'IRC server', help: 'IRC server hostname (e.g. irc.libera.chat).', placeholder: 'irc.libera.chat' },
-      IRC_CHANNEL: { label: 'IRC channel', help: 'Channel to join (e.g. #hermes — comma-separate for multiple).', placeholder: '#hermes' },
-      IRC_NICKNAME: { label: 'Bot nickname', help: 'Bot nickname on IRC (default: hermes-bot).', placeholder: 'hermes-bot' },
+      IRC_SERVER: {
+        label: 'IRC server',
+        help: 'IRC server hostname (e.g. irc.libera.chat).',
+        placeholder: 'irc.libera.chat'
+      },
+      IRC_CHANNEL: {
+        label: 'IRC channel',
+        help: 'Channel to join (e.g. #hermes — comma-separate for multiple).',
+        placeholder: '#hermes'
+      },
+      IRC_NICKNAME: {
+        label: 'Bot nickname',
+        help: 'Bot nickname on IRC (default: hermes-bot).',
+        placeholder: 'hermes-bot'
+      },
       IRC_PORT: { label: 'IRC port', help: 'Server port (default: 6697 with TLS, 6667 without).', placeholder: '6697' },
       IRC_USE_TLS: { label: 'Use TLS', help: 'Enable TLS for the IRC connection (default: true on port 6697).' },
       IRC_SERVER_PASSWORD: { label: 'Server password (optional)', help: 'Server password for the IRC PASS command.' },
-      IRC_NICKSERV_PASSWORD: { label: 'NickServ password (optional)', help: 'NickServ password for automatic IDENTIFY on connect.' },
+      IRC_NICKSERV_PASSWORD: {
+        label: 'NickServ password (optional)',
+        help: 'NickServ password for automatic IDENTIFY on connect.'
+      },
       IRC_ALLOWED_USERS: { label: 'Allowed IRC nicks', help: 'Comma-separated IRC nicks allowed to talk to the bot.' },
-      IRC_ALLOW_ALL_USERS: { label: 'Allow all channel users', help: 'Development only. Allow anyone in the channel to talk to the bot.' },
-      IRC_HOME_CHANNEL: { label: 'Home channel', help: 'Channel for cron / notification delivery (defaults to IRC_CHANNEL).' },
-      LINE_CHANNEL_ACCESS_TOKEN: { label: 'LINE channel access token', help: 'Long-lived channel access token from LINE Developers Console.' },
-      LINE_CHANNEL_SECRET: { label: 'LINE channel secret', help: 'Channel secret used for HMAC-SHA256 webhook signature verification.' },
+      IRC_ALLOW_ALL_USERS: {
+        label: 'Allow all channel users',
+        help: 'Development only. Allow anyone in the channel to talk to the bot.'
+      },
+      IRC_HOME_CHANNEL: {
+        label: 'Home channel',
+        help: 'Channel for cron / notification delivery (defaults to IRC_CHANNEL).'
+      },
+      LINE_CHANNEL_ACCESS_TOKEN: {
+        label: 'LINE channel access token',
+        help: 'Long-lived channel access token from LINE Developers Console.'
+      },
+      LINE_CHANNEL_SECRET: {
+        label: 'LINE channel secret',
+        help: 'Channel secret used for HMAC-SHA256 webhook signature verification.'
+      },
       LINE_HOST: { label: 'Webhook host', help: 'Webhook bind host.' },
       LINE_PORT: { label: 'Webhook port', help: 'Webhook listen port (default: 8646).', placeholder: '8646' },
       LINE_PUBLIC_URL: { label: 'Public HTTPS base URL', help: 'Public HTTPS URL for serving media to LINE.' },
-      LINE_ALLOWED_USERS: { label: 'Allowed LINE user IDs', help: 'Comma-separated user IDs allowed to DM the bot (U-prefixed).' },
+      LINE_ALLOWED_USERS: {
+        label: 'Allowed LINE user IDs',
+        help: 'Comma-separated user IDs allowed to DM the bot (U-prefixed).'
+      },
       LINE_ALLOWED_GROUPS: { label: 'Allowed LINE group IDs', help: 'Comma-separated group IDs (C-prefixed).' },
       LINE_ALLOWED_ROOMS: { label: 'Allowed LINE room IDs', help: 'Comma-separated room IDs (R-prefixed).' },
       LINE_ALLOW_ALL_USERS: { label: 'Allow all LINE users', help: 'Development only — disables allowlist.' },
-      LINE_HOME_CHANNEL: { label: 'Home channel ID', help: 'Default user/group/room ID for cron / notification delivery.' },
+      LINE_HOME_CHANNEL: {
+        label: 'Home channel ID',
+        help: 'Default user/group/room ID for cron / notification delivery.'
+      },
       LINE_SLOW_RESPONSE_THRESHOLD: {
         label: 'Slow response threshold (seconds)',
         help: 'Seconds before the slow-LLM postback button fires (default: 45).'
       },
-      NTFY_SERVER_URL: { label: 'ntfy server URL', help: 'ntfy server URL (default: https://ntfy.sh).', placeholder: 'https://ntfy.sh' },
+      NTFY_SERVER_URL: {
+        label: 'ntfy server URL',
+        help: 'ntfy server URL (default: https://ntfy.sh).',
+        placeholder: 'https://ntfy.sh'
+      },
       NTFY_TOPIC: { label: 'Subscribe topic', help: 'Topic name to subscribe to (e.g. hermes-in).' },
-      NTFY_PUBLISH_TOPIC: { label: 'Publish topic (optional)', help: 'Topic to publish replies to (defaults to NTFY_TOPIC).' },
+      NTFY_PUBLISH_TOPIC: {
+        label: 'Publish topic (optional)',
+        help: 'Topic to publish replies to (defaults to NTFY_TOPIC).'
+      },
       NTFY_TOKEN: { label: 'Auth token (optional)', help: "Bearer token or 'user:pass' for Basic auth." },
       NTFY_ALLOWED_USERS: { label: 'Allowed topics', help: 'Comma-separated topic names allowed.' },
       NTFY_ALLOW_ALL_USERS: { label: 'Allow all topics', help: 'Development only — disables allowlist.' },
       NTFY_HOME_CHANNEL: { label: 'Home topic', help: 'Default topic for cron / notification delivery.' },
       NTFY_HOME_CHANNEL_NAME: { label: 'Home topic name', help: 'Human label for the home channel.' },
       NTFY_MARKDOWN: { label: 'Enable markdown', help: 'Send replies with X-Markdown: true header.' },
-      PHOTON_PROJECT_ID: { label: 'Photon Spectrum project ID', help: 'Spectrum project ID set by `hermes photon setup`.' },
-      PHOTON_PROJECT_SECRET: { label: 'Photon project secret', help: 'Project secret paired with the Spectrum project ID.' },
-      PHOTON_ALLOWED_USERS: { label: 'Allowed phone numbers', help: 'Comma-separated E.164 phone numbers allowed to talk to the bot.' },
+      PHOTON_PROJECT_ID: {
+        label: 'Photon Spectrum project ID',
+        help: 'Spectrum project ID set by `hermes photon setup`.'
+      },
+      PHOTON_PROJECT_SECRET: {
+        label: 'Photon project secret',
+        help: 'Project secret paired with the Spectrum project ID.'
+      },
+      PHOTON_ALLOWED_USERS: {
+        label: 'Allowed phone numbers',
+        help: 'Comma-separated E.164 phone numbers allowed to talk to the bot.'
+      },
       PHOTON_ALLOW_ALL_USERS: { label: 'Allow all senders', help: 'Development only — disables allowlist.' },
       PHOTON_HOME_CHANNEL: { label: 'Home Photon target', help: 'Spectrum space ID, DM GUID, or E.164 phone number.' },
       PHOTON_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Human label for the home channel.' },
-      RAFT_PROFILE: { label: 'Raft agent profile', help: 'Raft agent profile slug — auto-enables the adapter when set.' },
+      RAFT_PROFILE: {
+        label: 'Raft agent profile',
+        help: 'Raft agent profile slug — auto-enables the adapter when set.'
+      },
       SIMPLEX_WS_URL: {
         label: 'SimpleX daemon WebSocket URL',
         help: 'WebSocket URL of the simplex-chat daemon (e.g. ws://127.0.0.1:5225).',
         placeholder: 'ws://127.0.0.1:5225'
       },
-      SIMPLEX_ALLOWED_USERS: { label: 'Allowed contact IDs', help: 'Comma-separated SimpleX contact IDs allowed to talk to the bot.' },
+      SIMPLEX_ALLOWED_USERS: {
+        label: 'Allowed contact IDs',
+        help: 'Comma-separated SimpleX contact IDs allowed to talk to the bot.'
+      },
       SIMPLEX_ALLOW_ALL_USERS: { label: 'Allow all contacts', help: 'Development only — disables allowlist.' },
-      SIMPLEX_AUTO_ACCEPT: { label: 'Auto-accept contacts', help: 'Auto-accept incoming contact requests (default: true).' },
+      SIMPLEX_AUTO_ACCEPT: {
+        label: 'Auto-accept contacts',
+        help: 'Auto-accept incoming contact requests (default: true).'
+      },
       SIMPLEX_GROUP_ALLOWED: { label: 'Allowed group IDs', help: "Comma-separated group IDs (or '*' for any)." },
-      SIMPLEX_HOME_CHANNEL: { label: 'Home contact / group ID', help: 'Default contact/group ID for cron / notification delivery.' },
+      SIMPLEX_HOME_CHANNEL: {
+        label: 'Home contact / group ID',
+        help: 'Default contact/group ID for cron / notification delivery.'
+      },
       SIMPLEX_HOME_CHANNEL_NAME: { label: 'Home channel name', help: 'Human label for the home channel.' },
-      A2A_PEER_TOKENS: { label: 'A2A per-peer tokens', help: "Comma-separated per-peer bearer tokens ('alice:tok1,bob:tok2')." },
-      A2A_BEARER_TOKEN: { label: 'A2A shared bearer token', help: 'Shared bearer token for inbound A2A calls (empty = localhost only).' },
+      A2A_PEER_TOKENS: {
+        label: 'A2A per-peer tokens',
+        help: "Comma-separated per-peer bearer tokens ('alice:tok1,bob:tok2')."
+      },
+      A2A_BEARER_TOKEN: {
+        label: 'A2A shared bearer token',
+        help: 'Shared bearer token for inbound A2A calls (empty = localhost only).'
+      },
       A2A_HOST: { label: 'A2A bind host', help: 'Inbound bind host (default 127.0.0.1).' },
       A2A_PORT: { label: 'A2A port', help: 'Inbound A2A server port (default 9900).', placeholder: '9900' },
       A2A_AGENT_NAME: { label: 'A2A agent name', help: "Name advertised on this agent's Agent Card." },
-      A2A_ALLOW_ALL_USERS: { label: 'Allow all A2A peers', help: 'Development only. Allow any authenticated A2A peer.' },
+      A2A_ALLOW_ALL_USERS: {
+        label: 'Allow all A2A peers',
+        help: 'Development only. Allow any authenticated A2A peer.'
+      },
       A2A_HOME_CHANNEL: { label: 'A2A home channel', help: 'Task/context ID used as the cron delivery target.' },
       BUZZ_RELAY_URL: { label: 'Buzz relay URL', help: 'Base URL of the Buzz community relay.' },
-      BUZZ_PRIVATE_KEY: { label: 'Nostr private key', help: "Nostr private key (nsec or hex) for the agent's Buzz identity." },
+      BUZZ_PRIVATE_KEY: {
+        label: 'Nostr private key',
+        help: "Nostr private key (nsec or hex) for the agent's Buzz identity."
+      },
       BUZZ_ALLOWED_USERS: { label: 'Allowed Buzz users', help: 'Comma-separated npubs or hex pubkeys.' },
-      BUZZ_ALLOW_ALL_USERS: { label: 'Allow all community members', help: 'Allow any community member to talk to the agent.' },
+      BUZZ_ALLOW_ALL_USERS: {
+        label: 'Allow all community members',
+        help: 'Allow any community member to talk to the agent.'
+      },
       BUZZ_HOME_CHANNEL: { label: 'Home channel UUID', help: 'Channel UUID for cron / notification delivery.' }
     },
     platformIntro: {
@@ -2726,10 +2866,12 @@ export const en: Translations = {
         'Create a Slack app, enable Socket Mode, install it to your workspace, then copy the bot token and app-level token.',
       mattermost:
         'On your Mattermost server, create a bot account or personal access token, then paste the server URL and token here.',
-      matrix: 'Sign in to your homeserver with the bot account, then copy the access token, user ID, and homeserver URL.',
+      matrix:
+        'Sign in to your homeserver with the bot account, then copy the access token, user ID, and homeserver URL.',
       signal:
         'Run a signal-cli REST bridge somewhere reachable, then point Hermes at the URL and the registered phone number.',
-      whatsapp: 'Start the WhatsApp bridge that ships with Hermes, scan the QR code on first run, then enable the platform.',
+      whatsapp:
+        'Start the WhatsApp bridge that ships with Hermes, scan the QR code on first run, then enable the platform.',
       bluebubbles:
         'Run BlueBubbles Server on a Mac with iMessage, expose its API, then point Hermes at the URL with the server password.',
       homeassistant:
@@ -3440,7 +3582,8 @@ export const en: Translations = {
       '/subgoal': 'Add or manage extra criteria on the active goal',
       '/status': 'Show current session status',
       '/egress': 'Show Docker egress proxy status',
-      '/context': 'Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput',
+      '/context':
+        'Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput',
       '/whoami': 'Show your slash command access (admin / user)',
       '/profile': 'Switch the active Hermes profile',
       '/resume': 'Resume a saved session',
@@ -5210,7 +5353,8 @@ export const en: Translations = {
     listAndJoiner: ' and ',
     toolGatewayEnabledTitle: 'Tool Gateway enabled',
     toolGatewayEnabledMessage: list => `${list} now run through your Nous subscription — no separate API keys needed.`,
-    cannotResolveProviderWithDetail: detail => `Connected, but Hermes still cannot resolve a usable provider. ${detail}`,
+    cannotResolveProviderWithDetail: detail =>
+      `Connected, but Hermes still cannot resolve a usable provider. ${detail}`,
     cannotResolveProvider: 'Connected, but Hermes still cannot resolve a usable provider.',
     runtimeNotReadyTitle: 'Runtime not ready',
     runtimeNotReadyMessage:

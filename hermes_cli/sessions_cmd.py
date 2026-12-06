@@ -534,89 +534,104 @@ def cmd_sessions(args, sessions_parser=None):
                             f.write(jsonl)
                         print(f"Exported 1 session trace to {args.output}")
                 else:
+                    from hermes_cli.session_export_md import (
+                        sanitize_session_id_for_filename,
+                    )
+
                     out_dir = (
                         Path(args.output).expanduser()
                         if args.output and args.output != "-"
                         else get_hermes_home() / "session-exports"
                     )
                     out_dir.mkdir(parents=True, exist_ok=True)
+                    resolved_out_dir = out_dir.resolve()
                     exported = 0
                     for sid in ids:
                         jsonl = _render_trace(sid)
                         if not jsonl:
                             continue
-                        (out_dir / f"{sid}.trace.jsonl").write_text(
-                            jsonl, encoding="utf-8"
-                        )
+                        safe_sid = sanitize_session_id_for_filename(sid)
+                        target_path = out_dir / f"{safe_sid}.trace.jsonl"
+                        try:
+                            target_path.resolve().relative_to(resolved_out_dir)
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"Refusing to write trace export outside output directory: {target_path}"
+                            ) from exc
+                        target_path.write_text(jsonl, encoding="utf-8")
                         exported += 1
                     print(f"Exported {exported} session trace(s) to {out_dir}")
             except TraceRedactionError:
                 print("Redaction failed; refusing to export unredacted trace content.")
-            db.close()
+            finally:
+                db.close()
             return
 
         if args.format == "jsonl":
-            if not args.output:
-                print("JSONL export requires an output path (use - for stdout).")
-                return
-            if args.session_id:
-                resolved_session_id = db.resolve_session_id(args.session_id)
-                if not resolved_session_id:
-                    print(f"Session '{args.session_id}' not found.")
+            try:
+                if not args.output:
+                    print("JSONL export requires an output path (use - for stdout).")
                     return
-                data = _redact(db.export_session(resolved_session_id))
-                if not data:
-                    print(f"Session '{args.session_id}' not found.")
-                    return
-                line = _json.dumps(data, ensure_ascii=False) + "\n"
-                if args.output == "-":
-
-                    sys.stdout.write(line)
-                else:
-                    with open(args.output, "w", encoding="utf-8") as f:
-                        f.write(line)
-                    print(f"Exported 1 session to {args.output}")
-            else:
-                if filters:
-                    candidates = db.list_prune_candidates(**filters)
-                    if args.dry_run:
-                        print(
-                            f"Would export {len(candidates)} session(s) "
-                            f"({describe_filters(filters)})."
-                        )
-                        for row in candidates[:100]:
-                            print(f"  {row.get('id')}  {row.get('source', '')}")
-                        if len(candidates) > 100:
-                            print(f"  ... {len(candidates) - 100} more")
+                if args.session_id:
+                    resolved_session_id = db.resolve_session_id(args.session_id)
+                    if not resolved_session_id:
+                        print(f"Session '{args.session_id}' not found.")
                         return
-                    sessions = [
-                        s
-                        for s in (
-                            db.export_session(row["id"]) for row in candidates
-                        )
-                        if s
-                    ]
-                    order_fn = getattr(db, "_order_sessions_parent_first", None)
-                    if callable(order_fn):
-                        sessions = order_fn(sessions)
-                else:
-                    if args.dry_run:
-                        print("--dry-run requires at least one filter.")
+                    data = _redact(db.export_session(resolved_session_id))
+                    if not data:
+                        print(f"Session '{args.session_id}' not found.")
                         return
-                    sessions = db.export_all(source=None)
-                if args.output == "-":
+                    line = _json.dumps(data, ensure_ascii=False) + "\n"
+                    if args.output == "-":
 
-                    for s in sessions:
-                        sys.stdout.write(
-                            _json.dumps(_redact(s), ensure_ascii=False) + "\n"
-                        )
+                        sys.stdout.write(line)
+                    else:
+                        with open(args.output, "w", encoding="utf-8") as f:
+                            f.write(line)
+                        print(f"Exported 1 session to {args.output}")
                 else:
-                    with open(args.output, "w", encoding="utf-8") as f:
+                    if filters:
+                        candidates = db.list_prune_candidates(**filters)
+                        if args.dry_run:
+                            print(
+                                f"Would export {len(candidates)} session(s) "
+                                f"({describe_filters(filters)})."
+                            )
+                            for row in candidates[:100]:
+                                print(f"  {row.get('id')}  {row.get('source', '')}")
+                            if len(candidates) > 100:
+                                print(f"  ... {len(candidates) - 100} more")
+                            return
+                        sessions = [
+                            s
+                            for s in (
+                                db.export_session(row["id"]) for row in candidates
+                            )
+                            if s
+                        ]
+                        order_fn = getattr(db, "_order_sessions_parent_first", None)
+                        if callable(order_fn):
+                            sessions = order_fn(sessions)
+                    else:
+                        if args.dry_run:
+                            print("--dry-run requires at least one filter.")
+                            return
+                        sessions = db.export_all(source=None)
+                    if args.output == "-":
+
                         for s in sessions:
-                            f.write(
+                            sys.stdout.write(
                                 _json.dumps(_redact(s), ensure_ascii=False) + "\n"
                             )
-                    print(f"Exported {len(sessions)} sessions to {args.output}")
+                    else:
+                        with open(args.output, "w", encoding="utf-8") as f:
+                            for s in sessions:
+                                f.write(
+                                    _json.dumps(_redact(s), ensure_ascii=False) + "\n"
+                                )
+                        print(f"Exported {len(sessions)} sessions to {args.output}")
+            finally:
+                db.close()
             return
 
         # Markdown / QMD export

@@ -14,10 +14,12 @@ import { test } from 'vitest'
 
 import {
   canImportHermesCli,
+  clearProbeCache,
   DEFAULT_PROBE_TIMEOUT_MS,
   hermesRuntimeImportProbe,
   isTransientProbeError,
   PROBE_TIMEOUT_MS,
+  probeHermesCliImportAsync,
   resolveProbeTimeoutMs,
   shouldTrustHermesOverride,
   verifyHermesCli
@@ -161,5 +163,51 @@ test('verifyHermesCli handles Windows .cmd shim paths containing spaces when she
     assert.equal(verifyHermesCli(cmdPath, { shell: true }), true)
   } finally {
     fs.rmSync(spacedDir, { force: true, recursive: true })
+  }
+})
+
+test('probeHermesCliImportAsync caches passing probes by (pythonPath, mtimeMs) and never caches failures', async () => {
+  clearProbeCache()
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-probe-cache-'))
+  const fakePy = path.join(tmpDir, 'python.exe')
+  fs.writeFileSync(fakePy, 'v1', 'utf8')
+
+  try {
+    let calls = 0
+    const passingExec = async () => {
+      calls += 1
+    }
+
+    const first = await probeHermesCliImportAsync(fakePy, { env: { PYTHONPATH: '/repo' }, execAsync: passingExec })
+    const second = await probeHermesCliImportAsync(fakePy, { env: { PYTHONPATH: '/repo' }, execAsync: passingExec })
+
+    assert.equal(first.ok, true)
+    assert.equal(second.ok, true)
+    assert.equal(calls, 1, 'second probe with unchanged mtimeMs should hit cache')
+
+    // Bump mtimeMs -> cache invalidates and re-runs probe.
+    const nextTime = new Date(Date.now() + 5000)
+    fs.utimesSync(fakePy, nextTime, nextTime)
+
+    const third = await probeHermesCliImportAsync(fakePy, { env: { PYTHONPATH: '/repo' }, execAsync: passingExec })
+    assert.equal(third.ok, true)
+    assert.equal(calls, 2, 'changed mtimeMs must invalidate cached probe')
+
+    // Failures are never cached.
+    clearProbeCache()
+    let failCalls = 0
+    const failingExec = async () => {
+      failCalls += 1
+      throw Object.assign(new Error('import failed'), { code: 1 })
+    }
+
+    const f1 = await probeHermesCliImportAsync(fakePy, { env: { PYTHONPATH: '/repo' }, execAsync: failingExec })
+    const f2 = await probeHermesCliImportAsync(fakePy, { env: { PYTHONPATH: '/repo' }, execAsync: failingExec })
+    assert.equal(f1.ok, false)
+    assert.equal(f2.ok, false)
+    assert.equal(failCalls, 2)
+  } finally {
+    clearProbeCache()
+    fs.rmSync(tmpDir, { force: true, recursive: true })
   }
 })

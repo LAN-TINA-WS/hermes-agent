@@ -1,4 +1,5 @@
 import type { MouseTrackingMode } from '@hermes/ink'
+import { atom } from 'nanostores'
 import { useEffect, useRef } from 'react'
 
 import { resolveDetailsMode, resolveSections } from '../domain/details.js'
@@ -116,6 +117,9 @@ export const normalizeMouseTracking = (display: {
 }
 
 const MTIME_POLL_MS = 5000
+
+/** Last observed config.yaml mtime; subscribers (e.g. usePet) can re-probe on config edits. */
+export const $configMtime = atom(0)
 
 const quietRpc = async <T extends Record<string, any> = Record<string, any>>(
   gw: GatewayClient,
@@ -239,9 +243,15 @@ const _pasteCollapseCharsFromConfig = (cfg: ConfigFullResponse | null): number =
 export async function hydrateFullConfig(
   gw: GatewayClient,
   setBell: (v: boolean) => void,
-  setVoiceRecordKey?: (v: ParsedVoiceRecordKey) => void
+  setVoiceRecordKey?: (v: ParsedVoiceRecordKey) => void,
+  isCancelled?: () => boolean
 ): Promise<ConfigFullResponse | null> {
   const cfg = await quietRpc<ConfigFullResponse>(gw, 'config.get', { key: 'full' })
+
+  if (isCancelled?.()) {
+    return null
+  }
+
   applyDisplay(cfg, setBell, setVoiceRecordKey)
 
   return cfg
@@ -297,41 +307,83 @@ export function useConfigSync({
 }: UseConfigSyncOptions) {
   const mtimeRef = useRef(0)
   const mcpRevRef = useRef<McpRevState>({ accepted: '', inFlight: false })
+  const voiceInitRef = useRef(false)
+
+  // Keep startup cheap: voice.toggle status probes optional audio/STT deps and
+  // can run long enough to delay prompt.submit on the single stdio RPC pipe.
+  // Environment flags are enough to initialize the UI bit ONCE on mount — never
+  // reset on sid changes so a user's `/voice on` survives /new, /resume, and
+  // live-session switches.
+  useEffect(() => {
+    if (voiceInitRef.current) {
+      return
+    }
+
+    voiceInitRef.current = true
+    setVoiceEnabled(process.env.HERMES_VOICE === '1')
+  }, [setVoiceEnabled])
 
   useEffect(() => {
     if (!sid) {
       return
     }
 
-    // Keep startup cheap: voice.toggle status probes optional audio/STT deps and
-    // can run long enough to delay prompt.submit on the single stdio RPC pipe.
-    // Environment flags are enough to initialize the UI bit; the heavier status
-    // check still runs when the user opens /voice.
-    setVoiceEnabled(process.env.HERMES_VOICE === '1')
-    quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime' }).then(r => {
-      mtimeRef.current = Number(r?.mtime ?? 0)
+    let cancelled = false
+
+    void quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime' }).then(r => {
+      if (cancelled || !r) {
+        return
+      }
+
+      const next = Number(r.mtime ?? 0)
+      mtimeRef.current = next
+
+      if (next) {
+        $configMtime.set(next)
+      }
+
       // Seed the MCP revision baseline too: after a normal boot mtime is
       // already non-zero, so the poller's baseline branch never runs, and an
       // unset baseline would make the FIRST cosmetic write (mtime bump, same
       // mcp_rev) look like an MCP change and fire a needless reload.mcp.
-      mcpRevRef.current.accepted = String(r?.mcp_rev ?? '')
+      mcpRevRef.current.accepted = String(r.mcp_rev ?? '')
     })
-    void hydrateFullConfig(gw, setBellOnComplete, setVoiceRecordKey)
-  }, [gw, setBellOnComplete, setVoiceEnabled, setVoiceRecordKey, sid])
+    void hydrateFullConfig(gw, setBellOnComplete, setVoiceRecordKey, () => cancelled)
+
+    return () => {
+      cancelled = true
+    }
+  }, [gw, setBellOnComplete, setVoiceRecordKey, sid])
 
   useEffect(() => {
     if (!sid) {
       return
     }
 
-    const id = setInterval(() => {
-      quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime' }).then(r => {
+    let cancelled = false
+    let inFlight = false
+
+    const poll = async () => {
+      if (cancelled || inFlight) {
+        return
+      }
+
+      inFlight = true
+
+      try {
+        const r = await quietRpc<ConfigMtimeResponse>(gw, 'config.get', { key: 'mtime' })
+
+        if (cancelled) {
+          return
+        }
+
         const next = Number(r?.mtime ?? 0)
         const nextMcpRev = String(r?.mcp_rev ?? '')
 
         if (!mtimeRef.current) {
           if (next) {
             mtimeRef.current = next
+            $configMtime.set(next)
             mcpRevRef.current.accepted = nextMcpRev
           }
 
@@ -345,9 +397,11 @@ export function useConfigSync({
         // (not just mtime changes) so a failed reload retries until the
         // server confirms the revision was loaded.
         if (nextMcpRev) {
-          void syncMcpReload(gw, sid, nextMcpRev, mcpRevRef.current, () =>
-            turnController.pushActivity('MCP reloaded after config change')
-          )
+          void syncMcpReload(gw, sid, nextMcpRev, mcpRevRef.current, () => {
+            if (!cancelled) {
+              turnController.pushActivity('MCP reloaded after config change')
+            }
+          })
         }
 
         if (!next || next === mtimeRef.current) {
@@ -355,20 +409,28 @@ export function useConfigSync({
         }
 
         mtimeRef.current = next
+        $configMtime.set(next)
 
         // Older gateways don't send mcp_rev — fall back to
         // reload-on-any-change there (no ack tracking possible).
         if (!nextMcpRev) {
-          quietRpc<ReloadMcpResponse>(gw, 'reload.mcp', { session_id: sid, confirm: true }).then(
-            r => r && turnController.pushActivity('MCP reloaded after config change')
+          void quietRpc<ReloadMcpResponse>(gw, 'reload.mcp', { session_id: sid, confirm: true }).then(
+            res => !cancelled && res && turnController.pushActivity('MCP reloaded after config change')
           )
         }
 
-        void hydrateFullConfig(gw, setBellOnComplete, setVoiceRecordKey)
-      })
-    }, MTIME_POLL_MS)
+        await hydrateFullConfig(gw, setBellOnComplete, setVoiceRecordKey, () => cancelled)
+      } finally {
+        inFlight = false
+      }
+    }
 
-    return () => clearInterval(id)
+    const id = setInterval(() => void poll(), MTIME_POLL_MS)
+
+    return () => {
+      cancelled = true
+      clearInterval(id)
+    }
   }, [gw, setBellOnComplete, setVoiceRecordKey, sid])
 }
 

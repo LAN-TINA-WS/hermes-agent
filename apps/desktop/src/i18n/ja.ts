@@ -140,7 +140,13 @@ export const ja = defineLocale({
       microphonePermission: 'マイクのアクセス許可が拒否されました。',
       openaiRejectedApiKey: 'OpenAI が API キーを拒否しました。',
       openaiRejectedApiKeyWithStatus: status => `OpenAI が API キーを拒否しました (${status} invalid_api_key)。`,
-      openaiTtsNeedsKey: 'OpenAI TTS には VOICE_TOOLS_OPENAI_KEY または OPENAI_API_KEY が必要です。'
+      openaiTtsNeedsKey: 'OpenAI TTS には VOICE_TOOLS_OPENAI_KEY または OPENAI_API_KEY が必要です。',
+      rewindCompactedOrArchived:
+        'この以前のメッセージはすでに圧縮またはアーカイブされているため、ここまで巻き戻せません。',
+      rewindEmptyTranscriptRefused:
+        'セッション履歴全体が消去されるのを防ぐため、巻き戻しがブロックされました。先にセッションを再読み込みしてください。',
+      rewindTargetMissing:
+        '対象のメッセージは現在のセッション履歴に存在しません。セッションを再読み込みしてもう一度お試しください。'
     },
     voice: {
       configureSpeechToText: '音声モードを使用するには音声認識を設定してください。',

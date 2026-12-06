@@ -29,6 +29,7 @@ import json
 import logging
 import re
 import inspect
+import string
 import threading
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from typing import Any, Callable, Dict, List, Optional
@@ -179,6 +180,9 @@ def sanitize_context(text: str) -> str:
     return text
 
 
+_ASCII_LOWER_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
 class StreamingContextScrubber:
     """Stateful scrubber for streaming text that may contain split memory-context spans.
 
@@ -233,7 +237,7 @@ class StreamingContextScrubber:
 
         while buf:
             if self._in_span:
-                idx = buf.lower().find(self._CLOSE_TAG)
+                idx = self._ascii_lower(buf).find(self._CLOSE_TAG)
                 if idx == -1:
                     # Hold back a potential partial close tag; drop the rest
                     held = self._max_partial_suffix(buf, self._CLOSE_TAG)
@@ -271,23 +275,34 @@ class StreamingContextScrubber:
         discarded (safer: leaking partial memory context is worse than a
         truncated answer).  Otherwise the held-back partial-tag tail is
         emitted verbatim (it turned out not to be a real tag).
+
+        Always resets ``_at_block_boundary = True`` because end-of-stream means
+        the next ``feed()`` begins a fresh response where byte 0 is a boundary.
         """
         if self._in_span:
             self._buf = ""
             self._in_span = False
+            self._at_block_boundary = True
             return ""
         tail = self._buf
         self._buf = ""
+        self._at_block_boundary = True
         return tail
+
+    @staticmethod
+    def _ascii_lower(text: str) -> str:
+        """Lowercase ASCII A-Z only, strictly preserving string length."""
+        return text.translate(_ASCII_LOWER_TABLE)
 
     @staticmethod
     def _max_partial_suffix(buf: str, tag: str) -> int:
         """Return the length of the longest buf-suffix that is a tag-prefix.
 
-        Case-insensitive.  Returns 0 if no suffix could start the tag.
+        Case-insensitive (ASCII-only, length-preserving). Returns 0 if no
+        suffix could start the tag.
         """
-        tag_lower = tag.lower()
-        buf_lower = buf.lower()
+        tag_lower = tag.translate(_ASCII_LOWER_TABLE)
+        buf_lower = buf.translate(_ASCII_LOWER_TABLE)
         max_check = min(len(buf_lower), len(tag_lower) - 1)
         for i in range(max_check, 0, -1):
             if tag_lower.startswith(buf_lower[-i:]):
@@ -296,7 +311,7 @@ class StreamingContextScrubber:
 
     def _find_boundary_open_tag(self, buf: str) -> int:
         """Find an opening fence only when it starts a block-like span."""
-        buf_lower = buf.lower()
+        buf_lower = self._ascii_lower(buf)
         search_start = 0
         while True:
             idx = buf_lower.find(self._OPEN_TAG, search_start)
@@ -308,7 +323,7 @@ class StreamingContextScrubber:
 
     def _max_pending_open_suffix(self, buf: str) -> int:
         """Hold a complete boundary tag until the following char confirms it."""
-        if not buf.lower().endswith(self._OPEN_TAG):
+        if not self._ascii_lower(buf).endswith(self._OPEN_TAG):
             return 0
         idx = len(buf) - len(self._OPEN_TAG)
         if not self._is_block_boundary(buf, idx):

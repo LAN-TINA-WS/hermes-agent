@@ -35,6 +35,7 @@ const INV = `${ESC}[7m`
 const INV_OFF = `${ESC}[27m`
 const FWD_DEL_RE = new RegExp(`${ESC}\\[3(?:[~$^]|;)`)
 const PRINTABLE = /^[ -~\u00a0-\uffff]+$/
+const PASTE_FALLBACK_TEXT = /^[\t\n -~\u00a0-\uffff]+$/
 const BRACKET_PASTE = new RegExp(`${ESC}?\\[20[01]~`, 'g')
 const FRAME_BATCH_MS = 16
 const MULTI_CLICK_MS = 500
@@ -140,20 +141,46 @@ export function applyPrintableInsert(
   text: string,
   range?: { end: number; start: number } | null
 ): null | TextInsertResult {
-  if (!PRINTABLE.test(text)) {
+  // Reject bare single Tab keystrokes (Tab drives completion/global handling),
+  // while normalizing embedded tabs in multi-char pastes/bursts to two spaces
+  // so pasted single-line TSV/indented chunks aren't silently dropped.
+  if (text === '\t') {
+    return null
+  }
+
+  const normalized = text.includes('\t') ? text.replace(/\t/g, '  ') : text
+
+  if (!PRINTABLE.test(normalized)) {
     return null
   }
 
   if (range) {
     return {
-      cursor: range.start + text.length,
-      value: value.slice(0, range.start) + text + value.slice(range.end)
+      cursor: range.start + normalized.length,
+      value: value.slice(0, range.start) + normalized + value.slice(range.end)
     }
   }
 
   return {
-    cursor: cursor + text.length,
-    value: value.slice(0, cursor) + text + value.slice(cursor)
+    cursor: cursor + normalized.length,
+    value: value.slice(0, cursor) + normalized + value.slice(cursor)
+  }
+}
+
+export function applyAsyncPasteFallback(value: string, cursor: number, fallbackText: string): null | TextInsertResult {
+  if (!fallbackText) {
+    return null
+  }
+
+  const normalized = fallbackText.replace(/\r\n/g, '\n').replace(/\r/g, '\n')
+
+  if (!PASTE_FALLBACK_TEXT.test(normalized)) {
+    return null
+  }
+
+  return {
+    cursor: cursor + normalized.length,
+    value: value.slice(0, cursor) + normalized + value.slice(cursor)
   }
 }
 
@@ -636,6 +663,7 @@ export function TextInput({
   const selRef = useRef<null | { end: number; start: number }>(null)
   const vRef = useRef(value)
   const self = useRef(false)
+  const mountedRef = useRef(true)
   const keyBurstTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const editVersionRef = useRef(0)
   const parentChangeTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -781,8 +809,12 @@ export function TextInput({
     return () => setInputSelection(null)
   }, [cur, focus, selected])
 
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true
+
+    return () => {
+      mountedRef.current = false
+
       if (keyBurstTimer.current) {
         clearTimeout(keyBurstTimer.current)
       }
@@ -794,9 +826,8 @@ export function TextInput({
       if (localRenderTimer.current) {
         clearTimeout(localRenderTimer.current)
       }
-    },
-    []
-  )
+    }
+  }, [])
 
   const flushParentChange = () => {
     if (parentChangeTimer.current) {
@@ -921,14 +952,20 @@ export function TextInput({
 
       void h
         .then(result => {
+          if (!mountedRef.current) {
+            return
+          }
+
           if (result && editVersionRef.current === startVersion) {
             commit(result.value, result.cursor)
-          } else if (result && fallbackText && PRINTABLE.test(fallbackText)) {
+          } else if (result && fallbackText) {
             // User typed while async paste was in-flight — fall back to raw text insert
-            // so the pasted content is not silently lost.
-            const cur = curRef.current
-            const v = vRef.current
-            commit(v.slice(0, cur) + fallbackText + v.slice(cur), cur + fallbackText.length)
+            // (including multiline / tabbed pastes) so pasted content is not silently lost.
+            const inserted = applyAsyncPasteFallback(vRef.current, curRef.current, fallbackText)
+
+            if (inserted) {
+              commit(inserted.value, inserted.cursor)
+            }
           }
         })
         .catch(() => {})
@@ -1112,7 +1149,7 @@ export function TextInput({
         eventRaw === '\x1bv' ||
         eventRaw === '\x1bV' ||
         eventRaw === '\x16' ||
-        (isMac && isActionMod(k) && inp.toLowerCase() === 'v')
+        (isActionMod(k) && inp.toLowerCase() === 'v')
       ) {
         flushKeyBurst()
 
@@ -1120,13 +1157,13 @@ export function TextInput({
           return void emitPaste({ cursor: curRef.current, hotkey: true, text: '', value: vRef.current })
         }
 
-        if (isMac) {
-          void readClipboardText().then(text => {
-            if (text) {
+        void readClipboardText()
+          .then(text => {
+            if (mountedRef.current && text) {
               pastePlainText(text)
             }
           })
-        }
+          .catch(() => {})
 
         return
       }

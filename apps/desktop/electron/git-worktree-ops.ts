@@ -8,6 +8,7 @@ import path from 'node:path'
 
 import { assertSafeGitBranchRef } from './git-ref-validation'
 import { resolveRequestedPathForIpc } from './hardening'
+import { assertSafeMutatingGitRepoPath, type GitMutationGuardOptions } from './ipc-security'
 
 function runGit(gitBin, args, cwd): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -291,12 +292,14 @@ async function addExistingBranchWorktree(gitBin, root, name) {
   return { path: dir, branch, repoRoot: root }
 }
 
-async function addWorktree(repoPath, options, gitBin) {
+async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOptions) {
   const resolved = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree add' })
+  await assertSafeMutatingGitRepoPath(resolved, { ...(guard ?? {}), purpose: 'Worktree add' })
   // A new project's folder may not be a git repo yet — init it (with a root
   // commit) so the worktree has something to branch from.
   await ensureGitRepo(gitBin, resolved)
   const root = await mainRoot(gitBin, resolved)
+  await assertSafeMutatingGitRepoPath(root, { ...(guard ?? {}), purpose: 'Worktree add' })
   const opts = options || {}
 
   if (opts.existingBranch) {
@@ -360,17 +363,20 @@ async function addWorktree(repoPath, options, gitBin) {
   return { path: dir, branch, repoRoot: root }
 }
 
-async function removeWorktree(repoPath, worktreePath, options, gitBin) {
+async function removeWorktree(repoPath, worktreePath, options, gitBin, guard?: GitMutationGuardOptions) {
   const resolvedRepo = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree remove (repo)' })
   const resolvedTree = resolveRequestedPathForIpc(worktreePath, { purpose: 'Worktree remove (tree)' })
+  await assertSafeMutatingGitRepoPath(resolvedRepo, { ...(guard ?? {}), purpose: 'Worktree remove (repo)' })
+  await assertSafeMutatingGitRepoPath(resolvedTree, { ...(guard ?? {}), purpose: 'Worktree remove (tree)' })
   const root = await mainRoot(gitBin, resolvedRepo)
+  await assertSafeMutatingGitRepoPath(root, { ...(guard ?? {}), purpose: 'Worktree remove (repo)' })
   const args = ['worktree', 'remove']
 
   if (options && options.force) {
     args.push('--force')
   }
 
-  args.push(resolvedTree)
+  args.push('--', resolvedTree)
   await runGit(gitBin, args, root)
 
   return { removed: resolvedTree }
@@ -448,8 +454,9 @@ async function listBranches(repoPath, gitBin) {
   }
 }
 
-async function switchBranch(repoPath, branch, gitBin) {
+async function switchBranch(repoPath, branch, gitBin, guard?: GitMutationGuardOptions) {
   const resolved = resolveRequestedPathForIpc(repoPath, { purpose: 'Branch switch' })
+  await assertSafeMutatingGitRepoPath(resolved, { ...(guard ?? {}), purpose: 'Branch switch' })
   const target = sanitizeBranch(branch)
 
   if (!target) {

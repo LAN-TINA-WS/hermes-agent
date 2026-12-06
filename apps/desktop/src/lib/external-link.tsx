@@ -6,9 +6,36 @@ import { ArrowUpRight } from '@/lib/icons'
 import { resolveBrandIcon } from './brand-icon'
 import { cn } from './utils'
 
+const TITLE_CACHE_MAX = 500
 const titleCache = new Map<string, string>()
 const titleInflight = new Map<string, Promise<string>>()
 const titleSubs = new Map<string, Set<(value: string) => void>>()
+
+function getCachedTitle(key: string): string | undefined {
+  if (!titleCache.has(key)) {
+    return undefined
+  }
+
+  const value = titleCache.get(key)!
+  titleCache.delete(key)
+  titleCache.set(key, value)
+
+  return value
+}
+
+function setCachedTitle(key: string, value: string): void {
+  if (titleCache.has(key)) {
+    titleCache.delete(key)
+  } else if (titleCache.size >= TITLE_CACHE_MAX) {
+    const oldest = titleCache.keys().next().value
+
+    if (oldest !== undefined) {
+      titleCache.delete(oldest)
+    }
+  }
+
+  titleCache.set(key, value)
+}
 
 const URL_RE =
   /(?:https?:\/\/|www\.)[^\s<>"'`]+[^\s<>"'`.,;:!?)]|[a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?:\/[^\s<>"'`.,;:!?)]*)?/gi
@@ -130,8 +157,10 @@ export function fetchLinkTitle(url: string): Promise<string> {
     return Promise.resolve('')
   }
 
-  if (titleCache.has(key)) {
-    return Promise.resolve(titleCache.get(key) ?? '')
+  const cached = getCachedTitle(key)
+
+  if (cached !== undefined) {
+    return Promise.resolve(cached)
   }
 
   const pending = titleInflight.get(key)
@@ -143,7 +172,7 @@ export function fetchLinkTitle(url: string): Promise<string> {
   const bridge = typeof window === 'undefined' ? undefined : window.hermesDesktop?.fetchLinkTitle
 
   if (!bridge) {
-    titleCache.set(key, '')
+    setCachedTitle(key, '')
 
     return Promise.resolve('')
   }
@@ -153,7 +182,7 @@ export function fetchLinkTitle(url: string): Promise<string> {
     .then(clean => (clean && !ERROR_TITLE_RE.test(clean) ? clean : ''))
     .catch(() => '')
     .then(safe => {
-      titleCache.set(key, safe)
+      setCachedTitle(key, safe)
       titleInflight.delete(key)
       titleSubs.get(key)?.forEach(sub => sub(safe))
 

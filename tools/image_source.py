@@ -105,7 +105,7 @@ async def resolve_image_source(
         data, mime = _resolve_data_url(s)
         return _finalize(data, mime, "data", s, permitted)
     if s.startswith(("http://", "https://")):
-        reason = _http_block_reason(s)
+        reason = await _async_http_block_reason(s)
         if reason:
             raise SourceUnsafe(reason, src=s)
         return _finalize(await _download_to_bytes(s), "", "http", s, permitted)
@@ -119,7 +119,11 @@ async def resolve_image_source(
 
     # Everything else is a filesystem path — including bare relative names
     # like "pic.png" (accepted on main; a path-shape gate here regressed them).
-    candidate = s[len("file://"):] if s.lower().startswith("file://") else s
+    if s.lower().startswith("file://"):
+        from tools.vision_tools import _parse_local_file_uri
+        candidate = _parse_local_file_uri(s)
+    else:
+        candidate = s
     p = Path(os.path.expanduser(candidate))
     # Confinement decision (see module docstring). Under a non-local backend
     # a path is host-readable ONLY if it lands in a media cache (after
@@ -144,6 +148,16 @@ async def resolve_image_source(
                 raise_if_read_blocked(str(host_target))
             except ValueError as exc:
                 raise SourceUnsafe(str(exc), src=s, origin="file")
+        try:
+            st = await asyncio.to_thread(host_target.stat)
+        except OSError as exc:
+            raise SourceNotFound(f"media file not found: '{p}' ({exc})", src=s, origin="file")
+        if st.st_size > _MAX_INGEST_BYTES:
+            raise SourceTooLarge(
+                f"media file exceeds size limit ({st.st_size} bytes > {_MAX_INGEST_BYTES})",
+                src=s,
+                origin="file",
+            )
         data = await asyncio.to_thread(host_target.read_bytes)
         return _finalize(data, "", "file", s, permitted)
     if _is_local_terminal_backend():
@@ -169,6 +183,19 @@ def _resolve_data_url(s: str) -> tuple[bytes, str]:
     except Exception as exc:
         raise NotAnImage(f"invalid base64 in data: URL: {exc}", src=s[:64])
     return data, declared  # real mime verified in _finalize via magic bytes
+
+
+async def _async_http_block_reason(url: str) -> Optional[str]:
+    """Async variant of :func:`_http_block_reason` using ``async_is_safe_url``."""
+    from tools.url_safety import async_is_safe_url
+    from tools.website_policy import check_website_access
+
+    if not await async_is_safe_url(url):
+        return "blocked: unsafe or private URL"
+    blocked = check_website_access(url)
+    if blocked:
+        return blocked.get("message") or "blocked by website policy"
+    return None
 
 
 def _http_block_reason(url: str) -> Optional[str]:

@@ -32,9 +32,31 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from utils import atomic_json_write
 
-import requests
-
 logger = logging.getLogger(__name__)
+
+
+def _get_requests():
+    """Lazily import ``requests`` only when a network fetch is actually needed.
+
+    Deferring the import keeps pure disk-cache hits and ``import
+    hermes_cli.model_switch`` from paying ~240ms to load ``requests`` +
+    ``urllib3`` + ``charset_normalizer``. Checks ``globals()`` first so tests
+    patching ``agent.models_dev.requests`` (via ``@patch`` / ``monkeypatch``)
+    work seamlessly.
+    """
+    mod = globals().get("requests")
+    if mod is None:
+        import importlib
+
+        mod = importlib.import_module("requests")
+        globals()["requests"] = mod
+    return mod
+
+
+def __getattr__(name: str) -> Any:
+    if name == "requests":
+        return _get_requests()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 MODELS_DEV_URL = "https://models.dev/api.json"
 _MODELS_DEV_CACHE_TTL = 3600  # 1 hour in-memory
@@ -286,7 +308,7 @@ def _fetch_models_dev_from_network() -> Dict[str, Any]:
     # fails fast on unreachable hosts; 10 s read still tolerates a slow
     # registry response (matches the OpenRouter fetch convention in
     # agent/model_metadata.py).
-    response = requests.get(MODELS_DEV_URL, timeout=(5, 10))
+    response = _get_requests().get(MODELS_DEV_URL, timeout=(5, 10))
     response.raise_for_status()
     data = response.json()
     if not isinstance(data, dict) or not data:

@@ -20,7 +20,7 @@ import time  # noqa: F401
 from pathlib import Path  # noqa: F401
 from typing import Any, Dict, List, Optional, Tuple  # noqa: F401
 
-from fastapi import APIRouter, HTTPException, Query  # noqa: F401
+from fastapi import APIRouter, HTTPException, Query, Request  # noqa: F401
 
 from hermes_cli.web_deps import late
 from hermes_cli.web_models import (
@@ -54,6 +54,7 @@ _invalidate_topology_cache = late("_invalidate_topology_cache")
 _open_ro_session_db_path = late("_open_ro_session_db_path")
 _profile_setup_command = late("_profile_setup_command")
 _profile_to_dict = late("_profile_to_dict")
+_resolve_archive_path = late("_resolve_archive_path")
 _resolve_profile_dir = late("_resolve_profile_dir")
 _spawn_hermes_action = late("_spawn_hermes_action")
 _strip_session_list_rows = late("_strip_session_list_rows")
@@ -358,118 +359,121 @@ async def list_profiles_endpoint():
 
 @router.post("/api/profiles")
 async def create_profile_endpoint(body: ProfileCreate):
-    from hermes_cli import profiles as profiles_mod
-    explicit_source = (body.clone_from or "").strip()
-    if explicit_source:
-        # Duplicating a specific profile: clone its config/skills/SOUL (or full
-        # state when clone_all) from the named source rather than "default".
-        clone = True
-        clone_from = explicit_source
-        clone_config = not body.clone_all
-    elif body.clone_all:
-        # Preserve the dashboard's historical clone-all behavior: a full-copy
-        # request with no explicit dropdown source copies from default.
-        clone = True
-        clone_from = "default"
-        clone_config = False
-    else:
-        clone = body.clone_from_default
-        clone_from = "default" if clone else None
-        clone_config = clone
-    try:
-        path = profiles_mod.create_profile(
-            name=body.name,
-            clone_from=clone_from,
-            clone_all=body.clone_all,
-            clone_config=clone_config,
-            no_skills=body.no_skills,
-            description=body.description,
-        )
-        # Match the CLI's profile-create flow: fresh named profiles get the
-        # bundled skills installed. When cloning from default, create_profile()
-        # has already copied the source profile's skills, including any
-        # user-installed skills. When no_skills=True, create_profile() wrote
-        # the opt-out marker and seed_profile_skills() will no-op.
-        if not clone:
-            profiles_mod.seed_profile_skills(path, quiet=True)
-
-        # Match the CLI's profile-create flow: named profiles should get a
-        # wrapper in ~/.local/bin when the alias is safe to create.
-        collision = profiles_mod.check_alias_collision(body.name)
-        if not collision:
-            profiles_mod.create_wrapper_script(body.name)
-    except (ValueError, FileExistsError, FileNotFoundError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("POST /api/profiles failed")
-        raise HTTPException(status_code=500, detail=str(e))
-
-    # Optional explicit model assignment for the new profile. Best-effort:
-    # the profile already exists, so a model-write hiccup must not 500 the
-    # whole create — the user can set the model later from the Models page
-    # or `<profile> setup`.
-    provider = (body.provider or "").strip()
-    model = (body.model or "").strip()
-    model_set = False
-    if provider and model:
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        explicit_source = (body.clone_from or "").strip()
+        if explicit_source:
+            # Duplicating a specific profile: clone its config/skills/SOUL (or full
+            # state when clone_all) from the named source rather than "default".
+            clone = True
+            clone_from = explicit_source
+            clone_config = not body.clone_all
+        elif body.clone_all:
+            # Preserve the dashboard's historical clone-all behavior: a full-copy
+            # request with no explicit dropdown source copies from default.
+            clone = True
+            clone_from = "default"
+            clone_config = False
+        else:
+            clone = body.clone_from_default
+            clone_from = "default" if clone else None
+            clone_config = clone
         try:
-            _write_profile_model(path, provider, model)
-            model_set = True
-        except Exception:
-            _log.exception("Setting model for new profile %s failed", body.name)
-
-    # Optional MCP servers. Best-effort, same rationale as model assignment.
-    mcp_written = 0
-    if body.mcp_servers:
-        try:
-            mcp_written = _write_profile_mcp_servers(path, body.mcp_servers)
-        except Exception:
-            _log.exception("Writing MCP servers for new profile %s failed", body.name)
-
-    # Optional "keep" skill selection — replace semantics. When the builder
-    # sends an explicit keep list, disable every seeded skill not in it.
-    # Best-effort. Skipped when keep_skills is empty (legacy: keep the bundle).
-    skills_disabled = 0
-    if body.keep_skills:
-        try:
-            skills_disabled = _disable_unselected_skills(path, body.keep_skills)
-        except Exception:
-            _log.exception("Applying skill selection for new profile %s failed", body.name)
-
-    # Optional skills-hub installs. Spawned async, scoped to the new profile
-    # via `-p <name>` (a fresh subprocess re-binds skills_hub.SKILLS_DIR to the
-    # profile's HERMES_HOME at import). Returns PIDs for the UI to poll.
-    hub_installs: List[Dict[str, Any]] = []
-    for identifier in body.hub_skills:
-        ident = (identifier or "").strip()
-        if not ident:
-            continue
-        try:
-            proc = _spawn_hermes_action(
-                ["-p", body.name, "skills", "install", ident, "--yes"],
-                _hub_action_name("install", ident),
+            path = profiles_mod.create_profile(
+                name=body.name,
+                clone_from=clone_from,
+                clone_all=body.clone_all,
+                clone_config=clone_config,
+                no_skills=body.no_skills,
+                description=body.description,
             )
-            hub_installs.append({"identifier": ident, "pid": proc.pid})
-        except Exception:
-            _log.exception(
-                "Spawning hub-skill install %s for new profile %s failed",
-                ident,
-                body.name,
-            )
-            hub_installs.append({"identifier": ident, "pid": None})
+            # Match the CLI's profile-create flow: fresh named profiles get the
+            # bundled skills installed. When cloning from default, create_profile()
+            # has already copied the source profile's skills, including any
+            # user-installed skills. When no_skills=True, create_profile() wrote
+            # the opt-out marker and seed_profile_skills() will no-op.
+            if not clone:
+                profiles_mod.seed_profile_skills(path, quiet=True)
 
-    _invalidate_topology_cache()
-    _invalidate_model_options_cache_safe()
+            # Match the CLI's profile-create flow: named profiles should get a
+            # wrapper in ~/.local/bin when the alias is safe to create.
+            collision = profiles_mod.check_alias_collision(body.name)
+            if not collision:
+                profiles_mod.create_wrapper_script(body.name)
+        except (ValueError, FileExistsError, FileNotFoundError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("POST /api/profiles failed")
+            raise HTTPException(status_code=500, detail=str(e))
 
-    return {
-        "ok": True,
-        "name": body.name,
-        "path": str(path),
-        "model_set": model_set,
-        "mcp_written": mcp_written,
-        "skills_disabled": skills_disabled,
-        "hub_installs": hub_installs,
-    }
+        # Optional explicit model assignment for the new profile. Best-effort:
+        # the profile already exists, so a model-write hiccup must not 500 the
+        # whole create — the user can set the model later from the Models page
+        # or `<profile> setup`.
+        provider = (body.provider or "").strip()
+        model = (body.model or "").strip()
+        model_set = False
+        if provider and model:
+            try:
+                _write_profile_model(path, provider, model)
+                model_set = True
+            except Exception:
+                _log.exception("Setting model for new profile %s failed", body.name)
+
+        # Optional MCP servers. Best-effort, same rationale as model assignment.
+        mcp_written = 0
+        if body.mcp_servers:
+            try:
+                mcp_written = _write_profile_mcp_servers(path, body.mcp_servers)
+            except Exception:
+                _log.exception("Writing MCP servers for new profile %s failed", body.name)
+
+        # Optional "keep" skill selection — replace semantics. When the builder
+        # sends an explicit keep list, disable every seeded skill not in it.
+        # Best-effort. Skipped when keep_skills is empty (legacy: keep the bundle).
+        skills_disabled = 0
+        if body.keep_skills:
+            try:
+                skills_disabled = _disable_unselected_skills(path, body.keep_skills)
+            except Exception:
+                _log.exception("Applying skill selection for new profile %s failed", body.name)
+
+        # Optional skills-hub installs. Spawned async, scoped to the new profile
+        # via `-p <name>` (a fresh subprocess re-binds skills_hub.SKILLS_DIR to the
+        # profile's HERMES_HOME at import). Returns PIDs for the UI to poll.
+        hub_installs: List[Dict[str, Any]] = []
+        for identifier in body.hub_skills:
+            ident = (identifier or "").strip()
+            if not ident:
+                continue
+            try:
+                proc = _spawn_hermes_action(
+                    ["-p", body.name, "skills", "install", ident, "--yes"],
+                    _hub_action_name("install", ident),
+                )
+                hub_installs.append({"identifier": ident, "pid": proc.pid})
+            except Exception:
+                _log.exception(
+                    "Spawning hub-skill install %s for new profile %s failed",
+                    ident,
+                    body.name,
+                )
+                hub_installs.append({"identifier": ident, "pid": None})
+
+        _invalidate_topology_cache()
+        _invalidate_model_options_cache_safe()
+
+        return {
+            "ok": True,
+            "name": body.name,
+            "path": str(path),
+            "model_set": model_set,
+            "mcp_written": mcp_written,
+            "skills_disabled": skills_disabled,
+            "hub_installs": hub_installs,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @router.get("/api/profiles/active")
@@ -481,16 +485,19 @@ async def get_active_profile_endpoint():
     the profile new CLI invocations pick up. ``current`` is the profile
     the running dashboard/gateway is scoped to (derived from HERMES_HOME).
     """
-    from hermes_cli import profiles as profiles_mod
-    try:
-        active = profiles_mod.get_active_profile() or "default"
-    except Exception:
-        active = "default"
-    try:
-        current = profiles_mod.get_active_profile_name() or "default"
-    except Exception:
-        current = "default"
-    return {"active": active, "current": current}
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        try:
+            active = profiles_mod.get_active_profile() or "default"
+        except Exception:
+            active = "default"
+        try:
+            current = profiles_mod.get_active_profile_name() or "default"
+        except Exception:
+            current = "default"
+        return {"active": active, "current": current}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/profiles/active")
@@ -500,99 +507,108 @@ async def set_active_profile_endpoint(body: ProfileActiveUpdate):
     Note: this does not retarget the already-running dashboard process —
     it changes which profile subsequent CLI commands and gateways use.
     """
-    from hermes_cli import profiles as profiles_mod
-    try:
-        profiles_mod.set_active_profile(body.name)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("POST /api/profiles/active failed")
-        raise HTTPException(status_code=500, detail=str(e))
-    return {"ok": True, "active": profiles_mod.normalize_profile_name(body.name)}
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        try:
+            profiles_mod.set_active_profile(body.name)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("POST /api/profiles/active failed")
+            raise HTTPException(status_code=500, detail=str(e))
+        return {"ok": True, "active": profiles_mod.normalize_profile_name(body.name)}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.get("/api/profiles/{name}/setup-command")
 async def get_profile_setup_command(name: str):
-    return {"command": _profile_setup_command(name)}
+    return {"command": await asyncio.to_thread(_profile_setup_command, name)}
 
 
 @router.post("/api/profiles/{name}/open-terminal")
 async def open_profile_terminal_endpoint(name: str):
-    try:
-        command = _profile_setup_command(name)
+    def _run():
+        try:
+            command = _profile_setup_command(name)
 
-        if sys.platform.startswith("win"):
-            subprocess.Popen(["cmd.exe", "/c", "start", "", command])
-        elif sys.platform == "darwin":
-            escaped = command.replace("\\", "\\\\").replace('"', '\\"')
-            applescript = (
-                'tell application "Terminal"\n'
-                "activate\n"
-                f'do script "{escaped}"\n'
-                "end tell"
-            )
-            subprocess.Popen(["osascript", "-e", applescript])
-        else:
-            terminal_commands = [
-                ("x-terminal-emulator", ["x-terminal-emulator", "-e", "sh", "-lc", command]),
-                ("gnome-terminal", ["gnome-terminal", "--", "sh", "-lc", command]),
-                ("konsole", ["konsole", "-e", "sh", "-lc", command]),
-                ("xfce4-terminal", ["xfce4-terminal", "-e", f"sh -lc '{command}'"]),
-                ("mate-terminal", ["mate-terminal", "-e", f"sh -lc '{command}'"]),
-                ("lxterminal", ["lxterminal", "-e", f"sh -lc '{command}'"]),
-                ("tilix", ["tilix", "-e", "sh", "-lc", command]),
-                ("alacritty", ["alacritty", "-e", "sh", "-lc", command]),
-                ("kitty", ["kitty", "sh", "-lc", command]),
-                ("xterm", ["xterm", "-e", "sh", "-lc", command]),
-            ]
-            for executable, popen_args in terminal_commands:
-                if subprocess.call(
-                    ["which", executable],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                ) == 0:
-                    subprocess.Popen(popen_args)
-                    break
-            else:
-                raise HTTPException(
-                    status_code=400,
-                    detail="No supported terminal emulator found",
+            if sys.platform.startswith("win"):
+                subprocess.Popen(["cmd.exe", "/c", "start", "", command])
+            elif sys.platform == "darwin":
+                escaped = command.replace("\\", "\\\\").replace('"', '\\"')
+                applescript = (
+                    'tell application "Terminal"\n'
+                    "activate\n"
+                    f'do script "{escaped}"\n'
+                    "end tell"
                 )
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except HTTPException:
-        raise
-    except Exception as e:
-        _log.exception("POST /api/profiles/%s/open-terminal failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    return {"ok": True, "command": command}
+                subprocess.Popen(["osascript", "-e", applescript])
+            else:
+                terminal_commands = [
+                    ("x-terminal-emulator", ["x-terminal-emulator", "-e", "sh", "-lc", command]),
+                    ("gnome-terminal", ["gnome-terminal", "--", "sh", "-lc", command]),
+                    ("konsole", ["konsole", "-e", "sh", "-lc", command]),
+                    ("xfce4-terminal", ["xfce4-terminal", "-e", f"sh -lc '{command}'"]),
+                    ("mate-terminal", ["mate-terminal", "-e", f"sh -lc '{command}'"]),
+                    ("lxterminal", ["lxterminal", "-e", f"sh -lc '{command}'"]),
+                    ("tilix", ["tilix", "-e", "sh", "-lc", command]),
+                    ("alacritty", ["alacritty", "-e", "sh", "-lc", command]),
+                    ("kitty", ["kitty", "sh", "-lc", command]),
+                    ("xterm", ["xterm", "-e", "sh", "-lc", command]),
+                ]
+                for executable, popen_args in terminal_commands:
+                    if subprocess.call(
+                        ["which", executable],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    ) == 0:
+                        subprocess.Popen(popen_args)
+                        break
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="No supported terminal emulator found",
+                    )
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except HTTPException:
+            raise
+        except Exception as e:
+            _log.exception("POST /api/profiles/%s/open-terminal failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        return {"ok": True, "command": command}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.patch("/api/profiles/{name}")
 async def rename_profile_endpoint(name: str, body: ProfileRename):
-    from hermes_cli import profiles as profiles_mod
-    try:
+    def _run():
+        from hermes_cli import profiles as profiles_mod
         try:
-            profile_home = _resolve_profile_dir(name)
-        except HTTPException:
-            profile_home = None
-        if profile_home is not None:
-            _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
-        path = profiles_mod.rename_profile(name, body.new_name)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except (ValueError, FileExistsError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("PATCH /api/profiles/%s failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    _invalidate_topology_cache()
-    _invalidate_model_options_cache_safe()
-    return {"ok": True, "name": body.new_name, "path": str(path)}
+            try:
+                profile_home = _resolve_profile_dir(name)
+            except HTTPException:
+                profile_home = None
+            if profile_home is not None:
+                _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
+            path = profiles_mod.rename_profile(name, body.new_name)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except (ValueError, FileExistsError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("PATCH /api/profiles/%s failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        _invalidate_topology_cache()
+        _invalidate_model_options_cache_safe()
+        return {"ok": True, "name": body.new_name, "path": str(path)}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.delete("/api/profiles/{name}")
@@ -600,65 +616,74 @@ async def delete_profile_endpoint(name: str):
     """Delete a profile. The dashboard collects the user's confirmation in
     its own dialog before this request, so we always pass ``yes=True`` to
     skip the CLI's interactive prompt."""
-    from hermes_cli import profiles as profiles_mod
-    try:
+    def _run():
+        from hermes_cli import profiles as profiles_mod
         try:
-            profile_home = _resolve_profile_dir(name)
-        except HTTPException:
-            profile_home = None
-        if profile_home is not None:
-            _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
-        path = profiles_mod.delete_profile(name, yes=True)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("DELETE /api/profiles/%s failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    _invalidate_topology_cache()
-    _invalidate_model_options_cache_safe()
-    return {"ok": True, "path": str(path)}
+            try:
+                profile_home = _resolve_profile_dir(name)
+            except HTTPException:
+                profile_home = None
+            if profile_home is not None:
+                _invalidate_ro_session_db_cache(profile_home / "state.db", wait_timeout=2.0)
+            path = profiles_mod.delete_profile(name, yes=True)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("DELETE /api/profiles/%s failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        _invalidate_topology_cache()
+        _invalidate_model_options_cache_safe()
+        return {"ok": True, "path": str(path)}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.get("/api/profiles/{name}/soul")
 async def get_profile_soul(name: str):
-    soul_path = _resolve_profile_dir(name) / "SOUL.md"
-    if soul_path.exists():
-        try:
-            return {"content": soul_path.read_text(encoding="utf-8"), "exists": True}
-        except OSError as e:
-            raise HTTPException(status_code=500, detail=f"Could not read SOUL.md: {e}")
-    return {"content": "", "exists": False}
+    def _run():
+        soul_path = _resolve_profile_dir(name) / "SOUL.md"
+        if soul_path.exists():
+            try:
+                return {"content": soul_path.read_text(encoding="utf-8"), "exists": True}
+            except OSError as e:
+                raise HTTPException(status_code=500, detail=f"Could not read SOUL.md: {e}")
+        return {"content": "", "exists": False}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.put("/api/profiles/{name}/soul")
 async def update_profile_soul(name: str, body: ProfileSoulUpdate):
-    soul_path = _resolve_profile_dir(name) / "SOUL.md"
-    try:
-        from utils import atomic_write_text
+    def _run():
+        soul_path = _resolve_profile_dir(name) / "SOUL.md"
+        try:
+            from utils import atomic_write_text
 
-        # PUT replaces the whole persona document from the dashboard editor.
-        # A bare write_text() truncates SOUL.md before the new body lands, and
-        # the paired GET above reports an unreadable file as
-        # ``{"content": "", "exists": False}`` -- so an interrupted save shows
-        # up as "your persona was never set" and the editor's next Save
-        # persists that empty document over it.
-        #
-        # preserve_mode carries an existing file's permission bits and owner
-        # across the replace. create_mode=0o644 covers the first save: named
-        # profiles seed SOUL.md at the umask default (hermes_cli.profiles
-        # chmods only .env to 0600), and SOUL.md is not a secret. (The default
-        # profile's runtime seeder does run it through _secure_file, but that
-        # seeder fires on every load_config, so the file already exists there
-        # and preserve_mode keeps whatever mode it set.)
-        atomic_write_text(
-            soul_path, body.content, preserve_mode=True, create_mode=0o644
-        )
-    except OSError as e:
-        _log.exception("PUT /api/profiles/%s/soul failed", name)
-        raise HTTPException(status_code=500, detail=f"Could not write SOUL.md: {e}")
-    return {"ok": True}
+            # PUT replaces the whole persona document from the dashboard editor.
+            # A bare write_text() truncates SOUL.md before the new body lands, and
+            # the paired GET above reports an unreadable file as
+            # ``{"content": "", "exists": False}`` -- so an interrupted save shows
+            # up as "your persona was never set" and the editor's next Save
+            # persists that empty document over it.
+            #
+            # preserve_mode carries an existing file's permission bits and owner
+            # across the replace. create_mode=0o644 covers the first save: named
+            # profiles seed SOUL.md at the umask default (hermes_cli.profiles
+            # chmods only .env to 0600), and SOUL.md is not a secret. (The default
+            # profile's runtime seeder does run it through _secure_file, but that
+            # seeder fires on every load_config, so the file already exists there
+            # and preserve_mode keeps whatever mode it set.)
+            atomic_write_text(
+                soul_path, body.content, preserve_mode=True, create_mode=0o644
+            )
+        except OSError as e:
+            _log.exception("PUT /api/profiles/%s/soul failed", name)
+            raise HTTPException(status_code=500, detail=f"Could not write SOUL.md: {e}")
+        return {"ok": True}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.put("/api/profiles/{name}/description")
@@ -669,19 +694,22 @@ async def update_profile_description_endpoint(name: str, body: ProfileDescriptio
     user-authored description (``description_auto: false``) so the
     auto-describer won't overwrite it on a sweep.
     """
-    from hermes_cli import profiles as profiles_mod
-    profile_dir = _resolve_profile_dir(name)
-    text = (body.description or "").strip()
-    try:
-        profiles_mod.write_profile_meta(
-            profile_dir,
-            description=text,
-            description_auto=False,
-        )
-    except Exception as e:
-        _log.exception("PUT /api/profiles/%s/description failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    return {"ok": True, "description": text, "description_auto": False}
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        profile_dir = _resolve_profile_dir(name)
+        text = (body.description or "").strip()
+        try:
+            profiles_mod.write_profile_meta(
+                profile_dir,
+                description=text,
+                description_auto=False,
+            )
+        except Exception as e:
+            _log.exception("PUT /api/profiles/%s/description failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        return {"ok": True, "description": text, "description_auto": False}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.put("/api/profiles/{name}/model")
@@ -691,19 +719,23 @@ async def update_profile_model_endpoint(name: str, body: ProfileModelUpdate):
     active profile. Mirrors ``POST /api/model/set`` (main scope) but scoped
     to the named profile via the HERMES_HOME override.
     """
-    profile_dir = _resolve_profile_dir(name)
     provider = (body.provider or "").strip()
     model = (body.model or "").strip()
     if not provider or not model:
         raise HTTPException(status_code=400, detail="provider and model are required")
-    try:
-        _write_profile_model(profile_dir, provider, model)
-    except Exception as e:
-        _log.exception("PUT /api/profiles/%s/model failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    _invalidate_model_options_cache_safe()
-    _invalidate_gateway_config_cache_safe()
-    return {"ok": True, "provider": provider, "model": model}
+
+    def _run():
+        profile_dir = _resolve_profile_dir(name)
+        try:
+            _write_profile_model(profile_dir, provider, model)
+        except Exception as e:
+            _log.exception("PUT /api/profiles/%s/model failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        _invalidate_model_options_cache_safe()
+        _invalidate_gateway_config_cache_safe()
+        return {"ok": True, "provider": provider, "model": model}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/profiles/{name}/describe-auto")
@@ -716,22 +748,25 @@ async def describe_profile_auto_endpoint(name: str, body: ProfileDescribeAuto):
     ``ok: false`` with a reason rather than an HTTP error so the UI can
     surface it inline and let the operator fix config and retry.
     """
-    _resolve_profile_dir(name)
-    try:
-        from hermes_cli import profile_describer
-        outcome = profile_describer.describe_profile(name, overwrite=bool(body.overwrite))
-    except Exception as e:
-        _log.exception("POST /api/profiles/%s/describe-auto failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    return {
-        "ok": bool(outcome.ok),
-        "reason": outcome.reason,
-        "description": outcome.description,
-        # Only a successful generation is an auto-authored description. A failed
-        # sweep leaves any existing description untouched, so don't claim it's
-        # auto-generated.
-        "description_auto": bool(outcome.ok),
-    }
+    def _run():
+        _resolve_profile_dir(name)
+        try:
+            from hermes_cli import profile_describer
+            outcome = profile_describer.describe_profile(name, overwrite=bool(body.overwrite))
+        except Exception as e:
+            _log.exception("POST /api/profiles/%s/describe-auto failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        return {
+            "ok": bool(outcome.ok),
+            "reason": outcome.reason,
+            "description": outcome.description,
+            # Only a successful generation is an auto-authored description. A failed
+            # sweep leaves any existing description untouched, so don't claim it's
+            # auto-generated.
+            "description_auto": bool(outcome.ok),
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 # ── Export / Import ──────────────────────────────────────────────────────────
@@ -742,98 +777,125 @@ async def describe_profile_auto_endpoint(name: str, body: ProfileDescribeAuto):
 
 
 @router.post("/api/profiles/{name}/export")
-async def export_profile_endpoint(name: str, body: ProfileExport):
-    from hermes_cli import profiles as profiles_mod
-
-    output = (body.output or "").strip()
-    if not output:
+async def export_profile_endpoint(name: str, body: ProfileExport, request: Request = None):
+    def _run():
+        from hermes_cli import profiles as profiles_mod
         from hermes_constants import get_hermes_home
-        staging = get_hermes_home() / "profile-exports"
-        try:
-            staging.mkdir(parents=True, exist_ok=True)
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f"Could not create export directory: {exc}")
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        output = str(staging / f"{profiles_mod.normalize_profile_name(name)}-{stamp}.tar.gz")
 
-    loop = asyncio.get_running_loop()
-    try:
-        result = await loop.run_in_executor(
-            None,
-            lambda: profiles_mod.export_profile(name, output, extra_files=body.extra_files or None),
-        )
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("POST /api/profiles/%s/export failed", name)
-        raise HTTPException(status_code=500, detail=str(e))
-    return {"ok": True, "archive": str(result)}
+        staging = get_hermes_home() / "profile-exports"
+        raw_output = (body.output or "").strip()
+        if raw_output:
+            resolved_out = _resolve_archive_path(
+                raw_output,
+                request,
+                staging_dir=staging,
+                for_write=True,
+                allow_unrestricted_desktop=True,
+            )
+            try:
+                resolved_out.parent.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Could not create export directory: {exc}")
+            output = str(resolved_out)
+        else:
+            try:
+                staging.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail=f"Could not create export directory: {exc}")
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            output = str(staging / f"{profiles_mod.normalize_profile_name(name)}-{stamp}.tar.gz")
+
+        try:
+            result = profiles_mod.export_profile(name, output, extra_files=body.extra_files or None)
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("POST /api/profiles/%s/export failed", name)
+            raise HTTPException(status_code=500, detail=str(e))
+        return {"ok": True, "archive": str(result)}
+
+    return await asyncio.to_thread(_run)
 
 
 @router.post("/api/profiles/import")
-async def import_profile_endpoint(body: ProfileImport):
-    from hermes_cli import profiles as profiles_mod
-
+async def import_profile_endpoint(body: ProfileImport, request: Request = None):
     archive = (body.archive or "").strip()
     if not archive:
         raise HTTPException(status_code=400, detail="archive path is required")
 
-    loop = asyncio.get_running_loop()
-    try:
-        profile_dir = await loop.run_in_executor(
-            None,
-            lambda: profiles_mod.import_profile(archive, name=(body.name or "").strip() or None),
+    def _run():
+        from hermes_cli import profiles as profiles_mod
+        from hermes_constants import get_hermes_home
+
+        staging = get_hermes_home() / "profile-exports"
+        resolved_archive = _resolve_archive_path(
+            archive,
+            request,
+            staging_dir=staging,
+            for_write=False,
+            allow_unrestricted_desktop=True,
         )
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    except (ValueError, FileExistsError) as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        _log.exception("POST /api/profiles/import failed")
-        raise HTTPException(status_code=500, detail=str(e))
 
-    imported = profile_dir.name
-    # Match the CLI import flow: create the wrapper alias when it's safe.
-    try:
-        if not profiles_mod.check_alias_collision(imported):
-            profiles_mod.create_wrapper_script(imported)
-    except Exception:
-        _log.exception("Creating wrapper for imported profile %s failed", imported)
-
-    # Surface the bundled desktop appearance overlay (if the archive carried
-    # one) so the desktop can apply theme/interface prefs without re-reading
-    # the file over another round-trip.
-    desktop_overlay = None
-    overlay_path = profile_dir / "desktop.json"
-    if overlay_path.is_file():
         try:
-            import json as _json
-            desktop_overlay = _json.loads(overlay_path.read_text(encoding="utf-8"))
+            profile_dir = profiles_mod.import_profile(
+                str(resolved_archive),
+                name=(body.name or "").strip() or None,
+            )
+        except FileNotFoundError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+        except (ValueError, FileExistsError) as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception as e:
+            _log.exception("POST /api/profiles/import failed")
+            raise HTTPException(status_code=500, detail=str(e))
+
+        imported = profile_dir.name
+        # Match the CLI import flow: create the wrapper alias when it's safe.
+        try:
+            if not profiles_mod.check_alias_collision(imported):
+                profiles_mod.create_wrapper_script(imported)
         except Exception:
-            _log.exception("Reading desktop.json from imported profile %s failed", imported)
+            _log.exception("Creating wrapper for imported profile %s failed", imported)
 
-    _invalidate_topology_cache()
-    _invalidate_model_options_cache_safe()
+        # Surface the bundled desktop appearance overlay (if the archive carried
+        # one) so the desktop can apply theme/interface prefs without re-reading
+        # the file over another round-trip.
+        desktop_overlay = None
+        overlay_path = profile_dir / "desktop.json"
+        if overlay_path.is_file():
+            try:
+                import json as _json
+                desktop_overlay = _json.loads(overlay_path.read_text(encoding="utf-8"))
+            except Exception:
+                _log.exception("Reading desktop.json from imported profile %s failed", imported)
 
-    return {
-        "ok": True,
-        "name": imported,
-        "path": str(profile_dir),
-        "desktop": desktop_overlay,
-    }
+        _invalidate_topology_cache()
+        _invalidate_model_options_cache_safe()
+
+        return {
+            "ok": True,
+            "name": imported,
+            "path": str(profile_dir),
+            "desktop": desktop_overlay,
+        }
+
+    return await asyncio.to_thread(_run)
 
 
 @router.get("/api/profiles/{name}/desktop-overlay")
 async def get_profile_desktop_overlay(name: str):
     """The desktop appearance/interface overlay bundled with an imported
     profile (``desktop.json`` at the profile root), or ``exists: false``."""
-    overlay_path = _resolve_profile_dir(name) / "desktop.json"
-    if not overlay_path.is_file():
-        return {"exists": False, "desktop": None}
-    try:
-        import json as _json
-        return {"exists": True, "desktop": _json.loads(overlay_path.read_text(encoding="utf-8"))}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Could not read desktop.json: {e}")
+    def _run():
+        overlay_path = _resolve_profile_dir(name) / "desktop.json"
+        if not overlay_path.is_file():
+            return {"exists": False, "desktop": None}
+        try:
+            import json as _json
+            return {"exists": True, "desktop": _json.loads(overlay_path.read_text(encoding="utf-8"))}
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=f"Could not read desktop.json: {e}")
+
+    return await asyncio.to_thread(_run)

@@ -10,6 +10,8 @@ const TITLE_CACHE_LIMIT = 500
 const TITLE_MAX_LENGTH = 240
 const TITLE_BYTE_BUDGET = 96 * 1024
 const TITLE_TIMEOUT_MS = 5000
+const TITLE_MAX_REDIRECTS = 5
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
 
 const TITLE_USER_AGENT =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 14_6_0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36'
@@ -20,7 +22,7 @@ const TITLE_ERROR_RE =
 const DOMAIN_RE = /^(?:www\.)?[a-z0-9](?:[a-z0-9-]*\.)+[a-z]{2,}(?::\d+)?(?:[/?#][^\s]*)?$/i
 const SKIP_PROTO_RE = /^(?:file|data|mailto|javascript|blob|chrome|about|hermes):/i
 const LOCAL_HOSTNAME_RE = /^(?:localhost|localhost\.localdomain)$/i
-const LOCAL_HOST_SUFFIXES = ['.corp', '.home', '.internal', '.lan', '.local', '.localdomain']
+const LOCAL_HOST_SUFFIXES = ['.corp', '.home', '.internal', '.lan', '.local', '.localdomain', '.localhost']
 const STATUS_PERMALINK_HOST_RE = /^(?:mobile\.)?(?:x|twitter)\.com$/i
 const STATUS_PERMALINK_PATH_RE = /^\/[^/]+\/status\/\d+\/?$/i
 
@@ -176,28 +178,88 @@ function isPrivateIpv4(value: string): boolean {
   )
 }
 
+function parseIpv6Groups(value: string): null | number[] {
+  let raw = value.toLowerCase()
+  const lastColon = raw.lastIndexOf(':')
+
+  // Convert trailing dotted-quad IPv4 (e.g. `::ffff:127.0.0.1`) to two 16-bit hex groups.
+  if (lastColon >= 0 && raw.slice(lastColon + 1).includes('.')) {
+    const octets = parseIpv4Octets(raw.slice(lastColon + 1))
+
+    if (!octets) {
+      return null
+    }
+
+    const hi = ((octets[0] << 8) | octets[1]).toString(16)
+    const lo = ((octets[2] << 8) | octets[3]).toString(16)
+
+    raw = `${raw.slice(0, lastColon + 1)}${hi}:${lo}`
+  }
+
+  const parts = raw.split('::')
+
+  if (parts.length > 2) {
+    return null
+  }
+
+  const head = parts[0] ? parts[0].split(':') : []
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(':') : []
+  const missing = 8 - (head.length + tail.length)
+
+  if ((parts.length === 1 && missing !== 0) || (parts.length === 2 && missing < 1)) {
+    return null
+  }
+
+  const tokens = [...head, ...Array<string>(Math.max(0, missing)).fill('0'), ...tail]
+
+  if (tokens.length !== 8) {
+    return null
+  }
+
+  const groups: number[] = []
+
+  for (const token of tokens) {
+    if (!/^[0-9a-f]{1,4}$/.test(token)) {
+      return null
+    }
+
+    groups.push(parseInt(token, 16))
+  }
+
+  return groups
+}
+
 function isPrivateIpv6(value: string): boolean {
-  const normalized = value.toLowerCase()
+  const groups = parseIpv6Groups(value)
 
-  if (normalized === '::' || normalized === '::1') {
+  if (!groups) {
     return true
   }
 
-  if (normalized.startsWith('fc') || normalized.startsWith('fd')) {
+  const [g0, g1, g2, g3, g4, g5, g6, g7] = groups as [number, number, number, number, number, number, number, number]
+
+  // Unspecified (::) and loopback (::1)
+  if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && (g7 === 0 || g7 === 1)) {
     return true
   }
 
-  if (
-    normalized.startsWith('fe8') ||
-    normalized.startsWith('fe9') ||
-    normalized.startsWith('fea') ||
-    normalized.startsWith('feb')
-  ) {
+  // Unique local (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
+  if ((g0 & 0xfe00) === 0xfc00 || (g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xff00) === 0xff00) {
     return true
   }
 
-  if (normalized.startsWith('::ffff:')) {
-    return isPrivateIpv4(normalized.slice('::ffff:'.length))
+  // IPv4-mapped (::ffff:0:0/96, including WHATWG-normalized hex like `::ffff:7f00:1`),
+  // IPv4-translated (::ffff:0:0:0/96), NAT64 well-known prefix (64:ff9b::/96),
+  // and deprecated IPv4-compatible (::/96).
+  const isEmbeddedIpv4 =
+    (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && (g5 === 0xffff || g5 === 0)) ||
+    (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) ||
+    (g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+
+  if (isEmbeddedIpv4) {
+    const embedded = `${(g6 >> 8) & 0xff}.${g6 & 0xff}.${(g7 >> 8) & 0xff}.${g7 & 0xff}`
+
+    return isPrivateIpv4(embedded)
   }
 
   return false
@@ -335,31 +397,72 @@ function usableTitle(value: string): string {
 async function fetchHtmlTitle(normalizedUrl: string): Promise<string> {
   const controller = new AbortController()
   const timeout = setTimeout(() => controller.abort(), TITLE_TIMEOUT_MS)
+  const headers = {
+    Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+    'Accept-Language': 'en-US,en;q=0.7',
+    'User-Agent': TITLE_USER_AGENT
+  }
 
   try {
-    const response = await fetch(normalizedUrl, {
-      headers: {
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
-        'Accept-Language': 'en-US,en;q=0.7',
-        'User-Agent': TITLE_USER_AGENT
-      },
-      redirect: 'follow',
-      signal: controller.signal
-    })
+    let currentUrl = normalizedUrl
 
-    if (!response.ok) {
-      return ''
+    for (let hop = 0; hop <= TITLE_MAX_REDIRECTS; hop++) {
+      if (!isTitleFetchable(currentUrl)) {
+        return ''
+      }
+
+      const response = await fetch(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal: controller.signal
+      })
+
+      if (REDIRECT_STATUSES.has(response.status)) {
+        void response.body?.cancel().catch(() => {})
+
+        if (hop === TITLE_MAX_REDIRECTS) {
+          return ''
+        }
+
+        const location = response.headers.get('location')
+
+        if (!location) {
+          return ''
+        }
+
+        let nextUrl: string
+
+        try {
+          nextUrl = new URL(location, currentUrl).href
+        } catch {
+          return ''
+        }
+
+        if (!isTitleFetchable(nextUrl)) {
+          return ''
+        }
+
+        currentUrl = nextUrl
+
+        continue
+      }
+
+      if (!response.ok) {
+        return ''
+      }
+
+      const contentType = response.headers.get('content-type')
+
+      if (contentType && !/(?:html|xml|text\/html)/i.test(contentType)) {
+        return ''
+      }
+
+      const html = await readResponseSnippet(response)
+
+      return parseHtmlTitle(html).slice(0, TITLE_MAX_LENGTH)
     }
 
-    const contentType = response.headers.get('content-type')
-
-    if (contentType && !/(?:html|xml|text\/html)/i.test(contentType)) {
-      return ''
-    }
-
-    const html = await readResponseSnippet(response)
-
-    return parseHtmlTitle(html).slice(0, TITLE_MAX_LENGTH)
+    return ''
   } catch {
     return ''
   } finally {

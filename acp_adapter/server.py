@@ -1895,15 +1895,11 @@ class HermesACPAgent(acp.Agent):
             # Signal to tools.approval that we have an interactive callback
             # and the non-interactive auto-approve path must not fire. Uses a
             # contextvar (not os.environ) so concurrent executor workers don't
-            # race on the flag (GHSA-96vc-wcxf-jjff).
+            # race on the flag (GHSA-96vc-wcxf-jjff). Session identity
+            # (HERMES_SESSION_ID / HERMES_SESSION_KEY / cwd) is already scoped
+            # per-turn via set_session_vars() above without mutating
+            # process-global os.environ across concurrent executor threads.
             interactive_token = set_hermes_interactive_context(True)
-            # Propagate the originating ACP session id to tools that want to
-            # tag side-effects with it (e.g. ``kanban_create`` stamps it on
-            # the new task so clients can render a per-session board). Save
-            # and restore around the agent call so a re-used executor thread
-            # never leaks one session's id into the next session's tools.
-            previous_session_id = os.environ.get("HERMES_SESSION_ID")
-            os.environ["HERMES_SESSION_ID"] = session_id
             try:
                 result = agent.run_conversation(
                     user_message=user_content,
@@ -1919,11 +1915,6 @@ class HermesACPAgent(acp.Agent):
                 # Restore the interactive contextvar for this context.
                 if interactive_token is not None:
                     reset_hermes_interactive_context(interactive_token)
-                # Restore HERMES_SESSION_ID symmetrically.
-                if previous_session_id is None:
-                    os.environ.pop("HERMES_SESSION_ID", None)
-                else:
-                    os.environ["HERMES_SESSION_ID"] = previous_session_id
                 if approval_cb:
                     try:
                         from tools import terminal_tool as _terminal_tool
@@ -2449,16 +2440,14 @@ class HermesACPAgent(acp.Agent):
                 current_provider or "openrouter",
             )
             state.model = resolved_model
-            provider_changed = bool(current_provider and requested_provider != current_provider)
-            current_base_url = None if provider_changed else getattr(state.agent, "base_url", None)
-            current_api_mode = None if provider_changed else getattr(state.agent, "api_mode", None)
+            # Do not pin the previous agent's base_url/api_mode on same-provider
+            # switches: providers like opencode-zen/go, bedrock, copilot,
+            # azure-foundry, and nous derive api_mode/base_url per target model.
             state.agent = self.session_manager._make_agent(
                 session_id=session_id,
                 cwd=state.cwd,
                 model=resolved_model,
                 requested_provider=requested_provider,
-                base_url=current_base_url,
-                api_mode=current_api_mode,
             )
             self.session_manager.save_session(session_id)
             logger.info(

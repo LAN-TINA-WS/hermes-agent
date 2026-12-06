@@ -183,6 +183,107 @@ def _escape_invalid_chars_in_json_strings(raw: str) -> str:
     return "".join(out)
 
 
+def _strip_trailing_commas_outside_strings(text: str) -> str:
+    """Remove trailing commas immediately before ``}`` or ``]`` outside JSON strings."""
+    out: list[str] = []
+    in_string = False
+    escape = False
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            j = i + 1
+            while j < n and text[j] in " \t\r\n":
+                j += 1
+            if j < n and text[j] in "}]":
+                i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _scan_json_delimiters(text: str) -> tuple[list[str], int, int, bool]:
+    """Scan JSON delimiters outside quoted strings.
+
+    Returns ``(unclosed_closers, excess_curly, excess_bracket, in_string)`` where
+    ``unclosed_closers`` is a stack of expected closing characters (``}`` / ``]``)
+    in opening order (reverse for LIFO closing).
+    """
+    stack: list[str] = []
+    excess_curly = 0
+    excess_bracket = 0
+    in_string = False
+    escape = False
+    for ch in text:
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append("}")
+        elif ch == "[":
+            stack.append("]")
+        elif ch == "}":
+            if stack and stack[-1] == "}":
+                stack.pop()
+            else:
+                excess_curly += 1
+        elif ch == "]":
+            if stack and stack[-1] == "]":
+                stack.pop()
+            else:
+                excess_bracket += 1
+    return stack, excess_curly, excess_bracket, in_string
+
+
+def _repair_tool_call_arguments_structural(raw_stripped: str) -> str:
+    """Apply string-aware trailing-comma stripping and LIFO delimiter balancing."""
+    # 1. Strip trailing commas before } or ] (outside string literals)
+    fixed = _strip_trailing_commas_outside_strings(raw_stripped)
+    # 2. Close unclosed structures in LIFO order (tracking only outside strings)
+    unclosed, _, _, in_string = _scan_json_delimiters(fixed)
+    if not in_string and unclosed:
+        fixed += "".join(reversed(unclosed))
+        fixed = _strip_trailing_commas_outside_strings(fixed)
+    # 3. Remove excess closing braces/brackets (bounded to 50 iterations)
+    for _ in range(50):
+        try:
+            json.loads(fixed)
+            break
+        except json.JSONDecodeError:
+            _, excess_curly, excess_bracket, _ = _scan_json_delimiters(fixed)
+            if fixed.endswith("}") and excess_curly > 0:
+                fixed = fixed[:-1]
+            elif fixed.endswith("]") and excess_bracket > 0:
+                fixed = fixed[:-1]
+            else:
+                break
+    return fixed
+
+
 def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     """Attempt to repair malformed tool_call argument JSON.
 
@@ -221,29 +322,9 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     except (json.JSONDecodeError, TypeError, ValueError):
         pass
 
-    # Attempt common JSON repairs
-    fixed = raw_stripped
-    # 1. Strip trailing commas before } or ]
-    fixed = re.sub(r',\s*([}\]])', r'\1', fixed)
-    # 2. Close unclosed structures
-    open_curly = fixed.count('{') - fixed.count('}')
-    open_bracket = fixed.count('[') - fixed.count(']')
-    if open_curly > 0:
-        fixed += '}' * open_curly
-    if open_bracket > 0:
-        fixed += ']' * open_bracket
-    # 3. Remove excess closing braces/brackets (bounded to 50 iterations)
-    for _ in range(50):
-        try:
-            json.loads(fixed)
-            break
-        except json.JSONDecodeError:
-            if fixed.endswith('}') and fixed.count('}') > fixed.count('{'):
-                fixed = fixed[:-1]
-            elif fixed.endswith(']') and fixed.count(']') > fixed.count('['):
-                fixed = fixed[:-1]
-            else:
-                break
+    # Attempt common JSON repairs (string-aware LIFO delimiter balancing)
+    fixed = _repair_tool_call_arguments_structural(raw_stripped)
+
 
     try:
         json.loads(fixed)
@@ -654,6 +735,64 @@ _REASONING_ECHO_RULES: tuple = (
      ("api.xiaomimimo.com", "xiaomimimo.com")),
 )
 
+# Strict OpenAI-compatible providers/hosts that reject ``reasoning_content``
+# with HTTP 400/422 ("Extra inputs are not permitted") even when hosting
+# DeepSeek-distilled or DeepSeek-named models (e.g. Groq's
+# ``deepseek-r1-distill-llama-70b``, Cerebras, SambaNova, Mistral, etc.).
+# Model-substring matching for ``deepseek`` must not override these strict
+# endpoints; direct DeepSeek provider / ``api.deepseek.com`` / OpenRouter /
+# self-hosted endpoints continue to match.
+_STRICT_OPENAI_COMPAT_PROVIDERS: frozenset[str] = frozenset({
+    "groq",
+    "cerebras",
+    "sambanova",
+    "mistral",
+    "openai",
+    "anthropic",
+    "together",
+    "fireworks",
+    "perplexity",
+    "xai",
+    "xai-oauth",
+    "copilot",
+    "github-copilot",
+    "openai-codex",
+    "bedrock",
+    "vertex",
+    "gemini",
+    "google",
+    "azure",
+    "cohere",
+})
+
+_STRICT_OPENAI_COMPAT_HOSTS: tuple[str, ...] = (
+    "api.groq.com",
+    "api.cerebras.ai",
+    "api.sambanova.ai",
+    "api.mistral.ai",
+    "api.openai.com",
+    "api.anthropic.com",
+    "api.together.xyz",
+    "api.fireworks.ai",
+    "api.perplexity.ai",
+    "api.x.ai",
+    "api.githubcopilot.com",
+    "generativelanguage.googleapis.com",
+)
+
+
+def _is_strict_openai_compat_target(provider_lower: str, base_url: Any) -> bool:
+    """True when the endpoint is a known strict OpenAI-compat host."""
+    from utils import base_url_host_matches
+
+    if provider_lower in _STRICT_OPENAI_COMPAT_PROVIDERS:
+        return True
+    if base_url and any(
+        base_url_host_matches(base_url, host) for host in _STRICT_OPENAI_COMPAT_HOSTS
+    ):
+        return True
+    return False
+
 
 def _family_rule(family: str) -> tuple:
     for rule in _REASONING_ECHO_RULES:
@@ -678,9 +817,17 @@ def matches_reasoning_echo_family(
     model_lower = (model or "").lower()
     if provider in raw_providers or provider_lower in lowered_providers:
         return True
-    if any(sub in model_lower for sub in model_subs):
+    if any(base_url_host_matches(base_url, host) for host in hosts):
         return True
-    return any(base_url_host_matches(base_url, host) for host in hosts)
+    if any(sub in model_lower for sub in model_subs):
+        # Strict OpenAI-compat hosts (Groq, Cerebras, SambaNova, Mistral, ...)
+        # re-host DeepSeek-distilled models without accepting reasoning_content.
+        if family == "deepseek" and _is_strict_openai_compat_target(
+            provider_lower, base_url
+        ):
+            return False
+        return True
+    return False
 
 
 def reasoning_echo_family(provider: Any, model: Any, base_url: Any) -> "str | None":

@@ -13,13 +13,14 @@ import logging
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait as _futures_wait
+from concurrent.futures import wait as _futures_wait
 from types import SimpleNamespace
 from typing import Any
 
 from agent.auxiliary_client import call_llm
 from agent.message_content import flatten_message_text
 from agent.transports import get_transport
+from tools.daemon_pool import DaemonThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
@@ -833,7 +834,9 @@ def _run_references_parallel(
 
     total = len(reference_models)
     completed = 0
-    executor = ThreadPoolExecutor(max_workers=workers)
+    executor = DaemonThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="hermes-moa-ref"
+    )
     interrupted = False
     # Per-fan-out context-length cache shared by every reference worker, so
     # duplicate (provider, model) slots resolve their window once per turn
@@ -1853,6 +1856,9 @@ class MoAChatCompletions:
         if prepared_request is not None:
             if not isinstance(prepared_request, dict):
                 raise TypeError("_moa_prepared_request must be a dict")
+            if self._interrupt_requested():
+                logger.info("MoA: interrupted before aggregator call — aborting")
+                raise InterruptedError("MoA interrupted before aggregator call")
             return self._call_prepared_aggregator(prepared_request, api_kwargs)
 
         from hermes_cli.config import get_config_path, load_config
@@ -2041,6 +2047,8 @@ class MoAChatCompletions:
         _refs_from_cache = _cache_key == self._ref_cache_key and bool(self._ref_cache_outputs)
 
         if _refs_from_cache:
+            if self._interrupt_requested():
+                raise InterruptedError("MoA interrupted before aggregator call")
             reference_outputs = list(self._ref_cache_outputs)
             # References already ran (and were accounted) earlier this turn;
             # this create() is a repeat tool-iteration reusing the cached
@@ -2055,6 +2063,8 @@ class MoAChatCompletions:
             # not a new MoA turn.
             self._pending_trace = None
         else:
+            if self._interrupt_requested():
+                raise InterruptedError("MoA interrupted before reference fan-out")
             # Per-reference progress callback: emits ``moa.progress`` so
             # listeners can render ``MOA: N/M refs done`` in the status bar as
             # each reference completes. The callback is bound to self so it
@@ -2141,6 +2151,12 @@ class MoAChatCompletions:
                 "aggregator_slot": aggregator,
                 "aggregator_temperature": aggregator_temperature,
             }
+
+            if self._interrupt_requested() or (interrupted_any and self._agent is not None):
+                logger.info(
+                    "MoA: interrupted during reference fan-out — aborting before aggregator call"
+                )
+                raise InterruptedError("MoA interrupted during reference fan-out")
 
             # Surface each reference model's answer to the display BEFORE the
             # aggregator acts — once per turn (only on the iteration that
@@ -2246,7 +2262,17 @@ class MoAChatCompletions:
         }
         if api_kwargs.pop("_moa_prepare_only", False):
             return prepared_request
+        if self._interrupt_requested():
+            logger.info("MoA: interrupted before aggregator call — aborting")
+            raise InterruptedError("MoA interrupted before aggregator call")
         return self._call_prepared_aggregator(prepared_request, api_kwargs)
+
+    def _interrupt_requested(self) -> bool:
+        """True when the owning AIAgent has a pending user interrupt (/stop)."""
+        return bool(
+            self._agent is not None
+            and getattr(self._agent, "_interrupt_requested", False)
+        )
 
 
 class MoAClient:

@@ -1,7 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { PassThrough } from 'node:stream'
+
+import { renderSync } from '@hermes/ink'
+import React from 'react'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { $uiState, resetUiState } from '../app/uiStore.js'
 import {
+  $configMtime,
   applyDisplay,
   hydrateFullConfig,
   type McpRevState,
@@ -9,7 +14,8 @@ import {
   normalizeIndicatorStyle,
   normalizeMouseTracking,
   normalizeStatusBar,
-  syncMcpReload
+  syncMcpReload,
+  useConfigSync
 } from '../app/useConfigSync.js'
 
 describe('applyDisplay', () => {
@@ -541,5 +547,116 @@ describe('hydrateFullConfig', () => {
     // display flags (round-2 / round-8 invariant).
     await expect(hydrateFullConfig(gw, setBell)).resolves.toBeTruthy()
     expect(setBell).toHaveBeenCalledWith(true)
+  })
+})
+
+describe('useConfigSync lifecycle & poll guards (B-06)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers()
+    resetUiState()
+    $configMtime.set(0)
+  })
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  function SyncHarness(p: Parameters<typeof useConfigSync>[0]) {
+    useConfigSync(p)
+
+    return null
+  }
+
+  const mountSync = (props: Parameters<typeof useConfigSync>[0]) => {
+    const stdout = Object.assign(new PassThrough(), { columns: 80, isTTY: false, rows: 20 })
+    const stdin = Object.assign(new PassThrough(), { isTTY: false })
+    const stderr = Object.assign(new PassThrough(), { isTTY: false })
+
+    return renderSync(React.createElement(SyncHarness, props), {
+      patchConsole: false,
+      stderr: stderr as NodeJS.WriteStream,
+      stdin: stdin as NodeJS.ReadStream,
+      stdout: stdout as NodeJS.WriteStream
+    })
+  }
+
+  it('initializes voiceEnabled once on mount and never resets it on sid change', async () => {
+    const setBellOnComplete = vi.fn()
+    const setVoiceEnabled = vi.fn()
+    const gw = {
+      request: vi.fn((_m: string, params?: Record<string, unknown>) =>
+        Promise.resolve(params?.key === 'mtime' ? { mtime: 100, mcp_rev: 'r1' } : { config: { display: {} } })
+      )
+    } as any
+
+    const instance = mountSync({ gw, setBellOnComplete, setVoiceEnabled, sid: 's1' })
+
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(setVoiceEnabled).toHaveBeenCalledTimes(1)
+
+      setVoiceEnabled.mockClear()
+      instance.rerender(React.createElement(SyncHarness, { gw, setBellOnComplete, setVoiceEnabled, sid: 's2' }))
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(setVoiceEnabled).not.toHaveBeenCalled()
+    } finally {
+      instance.unmount()
+      instance.cleanup()
+    }
+  })
+
+  it('prevents overlapping mtime polls while in-flight and ignores late responses after unmount', async () => {
+    let mtimeCalls = 0
+    let resolveSlowMtime: ((v: unknown) => void) | null = null
+    const setBellOnComplete = vi.fn()
+    const setVoiceEnabled = vi.fn()
+
+    const gw = {
+      request: vi.fn((method: string, params?: Record<string, unknown>) => {
+        if (method === 'config.get' && params?.key === 'mtime') {
+          mtimeCalls += 1
+
+          if (mtimeCalls === 1) {
+            return Promise.resolve({ mtime: 100, mcp_rev: 'r1' })
+          }
+
+          return new Promise(res => {
+            resolveSlowMtime = res
+          })
+        }
+
+        return Promise.resolve({ config: { display: { bell_on_complete: true } } })
+      })
+    } as any
+
+    const instance = mountSync({ gw, setBellOnComplete, setVoiceEnabled, sid: 's1' })
+
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(mtimeCalls).toBe(1)
+      expect($configMtime.get()).toBe(100)
+      setBellOnComplete.mockClear()
+
+      // First 5s poll starts slow request; second 5s tick must NOT stack another.
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(mtimeCalls).toBe(2)
+
+      await vi.advanceTimersByTimeAsync(5000)
+      expect(mtimeCalls).toBe(2)
+
+      // Unmount before the slow poll resolves — late response must be ignored.
+      instance.unmount()
+      instance.cleanup()
+
+      resolveSlowMtime?.({ mtime: 200, mcp_rev: 'r1' })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect($configMtime.get()).toBe(100)
+      expect(setBellOnComplete).not.toHaveBeenCalled()
+    } finally {
+      instance.cleanup()
+    }
   })
 })

@@ -139,6 +139,61 @@ export async function startPromptLiveSession({
   return sid
 }
 
+export function createActiveSessionPoller(
+  gw: Pick<GatewayClient, 'request'>,
+  getState = getUiState,
+  patchState = patchUiState
+) {
+  let stopped = false
+  let inFlight = false
+
+  const refresh = () => {
+    if (stopped || inFlight) {
+      return false
+    }
+
+    inFlight = true
+    gw.request<SessionActiveListResponse>('session.active_list', { current_session_id: getState().sid })
+      .then(raw => {
+        const result = asRpcResult<SessionActiveListResponse>(raw)
+
+        if (!stopped && result?.sessions) {
+          const liveSessionCount = result.sessions.length
+
+          // Surface the current session's (auto-)title for the terminal
+          // titlebar. The active_list poll already carries it, so no extra
+          // round-trip is needed.
+          const currentSid = getState().sid
+
+          const sessionTitle = result.sessions.find(s => s.current || s.id === currentSid)?.title?.trim() ?? ''
+
+          // Only patch when something actually changed. patchUiState always
+          // produces a new state object, which notifies every $uiState
+          // subscriber; patching unconditionally on each 1.5s poll re-renders
+          // the whole TUI and causes idle flicker.
+          const prev = getState()
+
+          if (prev.liveSessionCount !== liveSessionCount || prev.sessionTitle !== sessionTitle) {
+            patchState({ liveSessionCount, sessionTitle })
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        inFlight = false
+      })
+
+    return true
+  }
+
+  return {
+    refresh,
+    stop: () => {
+      stopped = true
+    }
+  }
+}
+
 export function useMainApp(gw: GatewayClient) {
   const { exit } = useApp()
   const { stdout } = useStdout()
@@ -411,7 +466,17 @@ export function useMainApp(gw: GatewayClient) {
   )
 
   const syncHeightCache = useCallback(
-    (heights: ReadonlyMap<string, number>) => {
+    (heights: ReadonlyMap<string, number>, changed?: ReadonlyMap<string, number>) => {
+      if (changed) {
+        for (const [key, h] of changed) {
+          if (h > 0) {
+            activeHeightCache.set(key, h)
+          }
+        }
+
+        return
+      }
+
       for (const row of virtualRows) {
         const h = heights.get(row.key)
 
@@ -570,47 +635,20 @@ export function useMainApp(gw: GatewayClient) {
 
   useEffect(() => {
     if (!ui.sid) {
-      patchUiState({ liveSessionCount: 0 })
+      if (getUiState().liveSessionCount !== 0) {
+        patchUiState({ liveSessionCount: 0 })
+      }
 
       return
     }
 
-    let stopped = false
+    const poller = createActiveSessionPoller(gw)
 
-    const refresh = () => {
-      gw.request<SessionActiveListResponse>('session.active_list', { current_session_id: getUiState().sid })
-        .then(raw => {
-          const result = asRpcResult<SessionActiveListResponse>(raw)
-
-          if (!stopped && result?.sessions) {
-            const liveSessionCount = result.sessions.length
-
-            // Surface the current session's (auto-)title for the terminal
-            // titlebar. The active_list poll already carries it, so no extra
-            // round-trip is needed.
-            const currentSid = getUiState().sid
-
-            const sessionTitle = result.sessions.find(s => s.current || s.id === currentSid)?.title?.trim() ?? ''
-
-            // Only patch when something actually changed. patchUiState always
-            // produces a new state object, which notifies every $uiState
-            // subscriber; patching unconditionally on each 1.5s poll re-renders
-            // the whole TUI and causes idle flicker.
-            const prev = getUiState()
-
-            if (prev.liveSessionCount !== liveSessionCount || prev.sessionTitle !== sessionTitle) {
-              patchUiState({ liveSessionCount, sessionTitle })
-            }
-          }
-        })
-        .catch(() => {})
-    }
-
-    refresh()
-    const timer = setInterval(refresh, 1500)
+    poller.refresh()
+    const timer = setInterval(poller.refresh, 1500)
 
     return () => {
-      stopped = true
+      poller.stop()
       clearInterval(timer)
     }
   }, [gw, ui.sid])

@@ -51,6 +51,48 @@ _activity_callback_local = threading.local()
 # path for both bounded and unbounded modes.
 _UNBOUNDED_CAPTURE_CHARS = 2**63 - 1
 
+_WIN_ERROR_INVALID_FUNCTION = 1
+_WIN_ERROR_INVALID_HANDLE = 6
+_WIN_KERNEL32 = None
+
+
+def _windows_peek_named_pipe(handle: int) -> tuple[bool, int, int]:
+    """Non-blocking check for available bytes on a Win32 pipe handle.
+
+    Returns ``(ok, bytes_available, last_error)``. Mirrors
+    ``tools.process_registry._windows_peek_named_pipe`` without introducing
+    a circular import.
+    """
+    global _WIN_KERNEL32
+    import ctypes
+    from ctypes import wintypes
+
+    if _WIN_KERNEL32 is None:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.PeekNamedPipe.argtypes = [
+            wintypes.HANDLE,
+            wintypes.LPVOID,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.PeekNamedPipe.restype = wintypes.BOOL
+        _WIN_KERNEL32 = k32
+
+    avail = wintypes.DWORD(0)
+    ctypes.set_last_error(0)
+    ok = _WIN_KERNEL32.PeekNamedPipe(
+        wintypes.HANDLE(handle),
+        None,
+        0,
+        None,
+        ctypes.byref(avail),
+        None,
+    )
+    err = 0 if ok else int(ctypes.get_last_error())
+    return bool(ok), int(avail.value), err
+
 
 class _BoundedOutputCollector:
     """Retain a bounded 40/60 head-tail window of streamed text.
@@ -999,6 +1041,8 @@ class BaseEnvironment(ABC):
                 except Exception:
                     pass
 
+        stop_event = threading.Event()
+
         def _drain():
             # Resolve a real OS file descriptor up front.  Real subprocesses and
             # the SDK ``_ThreadedProcessHandle`` (os.pipe-backed) both return an
@@ -1017,16 +1061,62 @@ class BaseEnvironment(ABC):
             if not isinstance(fd, int) or fd < 0:
                 _drain_iterable(stream)
                 return
-            # select.select does NOT work on pipe fds on Windows (only sockets).
-            # Use blocking os.read in a daemon thread instead — safe because
-            # EOF arrives promptly when bash exits.
+            # select.select does NOT work on pipe fds on Windows (only sockets),
+            # and a blocking os.read(fd, ...) holds UCRT's per-fd _lock_fhandle:
+            # if a background grandchild inherits the write end of stdout, the
+            # main thread calling proc.stdout.close() would deadlock forever.
+            # Poll non-blockingly via PeekNamedPipe before reading only the
+            # already-available byte count.
             if os.name == "nt":
+                import msvcrt
+
+                pipe_handle = None
                 try:
-                    while True:
-                        chunk = os.read(fd, 4096)
-                        if not chunk:
-                            break
-                        output.append(decoder.decode(chunk))
+                    candidate_handle = msvcrt.get_osfhandle(fd)
+                    ok, _avail, err = _windows_peek_named_pipe(candidate_handle)
+                    if ok or err not in (
+                        _WIN_ERROR_INVALID_FUNCTION,
+                        _WIN_ERROR_INVALID_HANDLE,
+                    ):
+                        pipe_handle = candidate_handle
+                except (OSError, ValueError):
+                    pipe_handle = None
+
+                try:
+                    if pipe_handle is not None:
+                        idle_after_exit = 0
+                        poll_sleep = 0.005
+                        while True:
+                            ok, avail, _err = _windows_peek_named_pipe(pipe_handle)
+                            if ok and avail > 0:
+                                chunk = os.read(fd, min(4096, avail))
+                                if not chunk:
+                                    break
+                                output.append(decoder.decode(chunk))
+                                idle_after_exit = 0
+                                poll_sleep = 0.005
+                                continue
+                            if not ok:
+                                # ERROR_BROKEN_PIPE (109) / ERROR_PIPE_NOT_CONNECTED (233)
+                                # after all buffered bytes have been drained.
+                                break
+                            if stop_event.is_set():
+                                break
+                            if proc.poll() is not None:
+                                idle_after_exit += 1
+                                if idle_after_exit >= 3:
+                                    break
+                                stop_event.wait(0.1)
+                            else:
+                                idle_after_exit = 0
+                                stop_event.wait(poll_sleep)
+                                poll_sleep = min(poll_sleep * 1.5, 0.05)
+                    else:
+                        while not stop_event.is_set():
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            output.append(decoder.decode(chunk))
                 except (ValueError, OSError):
                     pass
                 finally:
@@ -1053,6 +1143,8 @@ class BaseEnvironment(ABC):
                             break  # true EOF — all writers closed
                         output.append(decoder.decode(chunk))
                         idle_after_exit = 0
+                    elif stop_event.is_set():
+                        break
                     elif proc.poll() is not None:
                         # bash is gone and the pipe was idle for ~100ms.  Give
                         # it two more cycles to catch any buffered tail, then
@@ -1111,7 +1203,13 @@ class BaseEnvironment(ABC):
                             _tid, _pid, _iter_count, time.monotonic() - _activity_state["start"],
                         )
                     self._kill_process(proc)
+                    stop_event.set()
                     drain_thread.join(timeout=2)
+                    if not drain_thread.is_alive() and proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
                     return self._finalize_wait_result(
                         output,
                         output.render(suffix="\n[Command interrupted]"),
@@ -1125,7 +1223,13 @@ class BaseEnvironment(ABC):
                             _tid, _pid, _iter_count, timeout,
                         )
                     self._kill_process(proc)
+                    stop_event.set()
                     drain_thread.join(timeout=2)
+                    if not drain_thread.is_alive() and proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except Exception:
+                            pass
                     timeout_msg = f"\n[Command timed out after {timeout}s]"
                     return self._finalize_wait_result(
                         output,
@@ -1183,7 +1287,13 @@ class BaseEnvironment(ABC):
                 )
             try:
                 self._kill_process(proc)
+                stop_event.set()
                 drain_thread.join(timeout=2)
+                if not drain_thread.is_alive() and proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except Exception:
+                        pass
             except Exception:
                 pass  # cleanup is best-effort
             raise
@@ -1192,11 +1302,18 @@ class BaseEnvironment(ABC):
         # check).  A short join is enough; a long one would be a bug since
         # it means the non-blocking loop itself stopped cooperating.
         drain_thread.join(timeout=2)
+        if drain_thread.is_alive():
+            stop_event.set()
+            drain_thread.join(timeout=1)
 
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
+        # Never call proc.stdout.close() while drain_thread is still alive:
+        # on Windows UCRT, closing an fd held by a blocked os.read() deadlocks
+        # on UCRT's per-fd _lock_fhandle.
+        if not drain_thread.is_alive() and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
 
         if _DEBUG_INTERRUPT:
             logger.info(

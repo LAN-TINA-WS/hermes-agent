@@ -1,5 +1,6 @@
 import { atom } from 'nanostores'
 
+import { invalidateHermesConfig, setHermesConfigCache } from '@/app/hooks/use-config-record'
 import { getHermesConfigRecord, saveHermesConfig } from '@/hermes'
 
 // "Read replies aloud" — mirrors the canonical `voice.auto_tts` config key (also
@@ -65,8 +66,11 @@ export async function setAutoSpeakReplies(enabled: boolean): Promise<void> {
   try {
     const record = await getHermesConfigRecord()
     const voice = record.voice && typeof record.voice === 'object' ? (record.voice as Record<string, unknown>) : {}
+    const updated = { ...record, voice: { ...voice, auto_tts: enabled } }
 
-    await saveHermesConfig({ ...record, voice: { ...voice, auto_tts: enabled } })
+    await saveHermesConfig(updated)
+    setHermesConfigCache(updated)
+    void invalidateHermesConfig()
   } catch (error) {
     $autoSpeakReplies.set(previous)
     throw error

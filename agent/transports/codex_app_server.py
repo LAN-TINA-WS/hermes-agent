@@ -19,7 +19,9 @@ from __future__ import annotations
 import json
 import os
 import queue
+import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -30,6 +32,12 @@ from tools.environments.local import hermes_subprocess_env
 # Default minimum codex version we test against. The PR sets this from the
 # `codex --version` parsed at install time; bumping is a one-line change here.
 MIN_CODEX_VERSION = (0, 125, 0)
+
+
+def _resolve_codex_bin(codex_bin: str) -> str:
+    """Resolve ``codex`` via ``shutil.which`` so Windows ``.cmd``/``.bat`` shims work."""
+    resolved = shutil.which(codex_bin)
+    return resolved if resolved else codex_bin
 
 
 @dataclass
@@ -117,13 +125,14 @@ class CodexAppServerClient:
                     "-c",
                     'sandbox_mode="workspace-write"',
                     "-c",
-                    f'sandbox_workspace_write.writable_roots=["{kanban_root}"]',
+                    f"sandbox_workspace_write.writable_roots=[{json.dumps(kanban_root)}]",
                     "-c",
                     "sandbox_workspace_write.network_access=false",
                 ]
             )
 
-        cmd = [codex_bin, "app-server"] + app_server_args
+        resolved_bin = _resolve_codex_bin(codex_bin)
+        cmd = [resolved_bin, "app-server"] + app_server_args
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")
 
@@ -148,6 +157,7 @@ class CodexAppServerClient:
         self._stderr_lines: list[str] = []
         self._stderr_lock = threading.Lock()
         self._closed = False
+        self._stdout_closed = False
         self._initialized = False
 
         self._reader = threading.Thread(target=self._read_stdout, daemon=True)
@@ -182,25 +192,105 @@ class CodexAppServerClient:
         self._initialized = True
         return result
 
+    def _fail_all_pending(self, message: str) -> None:
+        """Wake all blocked ``request()`` waiters with a transport-closed error."""
+        eof_err = {
+            "error": {
+                "code": -32000,
+                "message": message,
+            }
+        }
+        with self._pending_lock:
+            self._stdout_closed = True
+            pending_items = list(self._pending.values())
+            self._pending.clear()
+        for pending in pending_items:
+            try:
+                pending.queue.put_nowait(eof_err)
+            except queue.Full:  # pragma: no cover - defensive
+                pass
+
     def close(self, timeout: float = 3.0) -> None:
-        """Close stdin and wait for the subprocess to exit, escalating to kill."""
+        """Close stdio pipes and terminate the subprocess tree, escalating to kill."""
         if self._closed:
             return
         self._closed = True
+        self._fail_all_pending("codex app-server client closed")
         try:
-            if self._proc.stdin and not self._proc.stdin.closed:
+            if self._proc.stdin and not getattr(self._proc.stdin, "closed", False):
                 self._proc.stdin.close()
         except Exception:
             pass
         try:
-            self._proc.terminate()
-            self._proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                self._proc.kill()
-                self._proc.wait(timeout=1.0)
-            except Exception:
-                pass
+            if sys.platform == "win32":
+                # Give the child a brief window to exit cleanly on stdin EOF.
+                try:
+                    self._proc.wait(timeout=min(timeout, 0.5))
+                except subprocess.TimeoutExpired:
+                    pass
+                if self._proc.poll() is None:
+                    # On Windows, codex is often a .cmd -> cmd.exe -> node.exe
+                    # process tree. Terminate the whole tree BEFORE proc.kill()
+                    # so grandchild processes don't stay orphaned holding pipes.
+                    pid = getattr(self._proc, "pid", None)
+                    if pid:
+                        try:
+                            from hermes_cli._subprocess_compat import windows_hide_flags
+
+                            subprocess.run(
+                                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                                stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL,
+                                timeout=5,
+                                creationflags=windows_hide_flags(),
+                                check=False,
+                            )
+                        except Exception:
+                            pass
+                    if self._proc.poll() is None:
+                        try:
+                            self._proc.kill()
+                        except Exception:
+                            pass
+                    try:
+                        self._proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+            else:
+                try:
+                    self._proc.terminate()
+                    self._proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    try:
+                        self._proc.kill()
+                        self._proc.wait(timeout=1.0)
+                    except Exception:
+                        pass
+        finally:
+            # Join reader threads briefly before closing stdout/stderr pipes.
+            # On Windows UCRT, calling stream.close() while a reader thread is
+            # still blocked inside readline()/os.read() deadlocks on UCRT's
+            # per-fd _lock_fhandle (e.g. when a grandchild still holds the pipe
+            # open after the parent exits). Only close each stream if its reader
+            # thread is no longer alive.
+            cur_thread = threading.current_thread()
+            for stream, reader in (
+                (getattr(self._proc, "stdout", None), getattr(self, "_reader", None)),
+                (getattr(self._proc, "stderr", None), getattr(self, "_stderr_reader", None)),
+            ):
+                if reader is not None and reader is not cur_thread and reader.is_alive():
+                    try:
+                        reader.join(timeout=0.5)
+                    except Exception:
+                        pass
+                if reader is not None and reader.is_alive():
+                    continue
+                try:
+                    if stream and not getattr(stream, "closed", False):
+                        stream.close()
+                except Exception:
+                    pass
 
     def __enter__(self) -> "CodexAppServerClient":
         return self
@@ -221,8 +311,18 @@ class CodexAppServerClient:
         rid = self._take_id()
         q: queue.Queue = queue.Queue(maxsize=1)
         with self._pending_lock:
+            if self._stdout_closed:
+                raise CodexAppServerError(
+                    code=-32000,
+                    message="codex app-server stdout closed unexpectedly (EOF)",
+                )
             self._pending[rid] = _Pending(queue=q, method=method)
-        self._send({"id": rid, "method": method, "params": params or {}})
+        try:
+            self._send({"id": rid, "method": method, "params": params or {}})
+        except Exception:
+            with self._pending_lock:
+                self._pending.pop(rid, None)
+            raise
         try:
             msg = q.get(timeout=timeout)
         except queue.Empty:
@@ -335,6 +435,10 @@ class CodexAppServerClient:
         except Exception as exc:
             with self._stderr_lock:
                 self._stderr_lines.append(f"<stdout reader error> {exc}")
+        finally:
+            self._fail_all_pending(
+                "codex app-server closed stdout unexpectedly (EOF)"
+            )
 
     def _dispatch(self, msg: dict) -> None:
         # Reply (has id + result/error, no method)
@@ -391,8 +495,9 @@ def check_codex_binary(
 
     Returns (ok, message). Used by setup wizard and runtime startup."""
     try:
+        resolved_bin = _resolve_codex_bin(codex_bin)
         proc = subprocess.run(
-            [codex_bin, "--version"],
+            [resolved_bin, "--version"],
             capture_output=True,
             text=True, encoding='utf-8', errors='replace',
             timeout=10,

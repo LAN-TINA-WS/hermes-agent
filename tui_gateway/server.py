@@ -9,11 +9,13 @@ import json
 import logging
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, Optional
@@ -149,6 +151,7 @@ _pending_prompt_payloads: dict[str, tuple[str, dict]] = {}
 _answers: dict[str, str] = {}
 _db = None
 _db_error: str | None = None
+_db_lock = threading.Lock()
 _stdout_lock = threading.Lock()
 _cfg_lock = threading.Lock()
 _sessions_lock = threading.RLock()  # reentrant: _close_session_by_id may run under callers that already hold it
@@ -171,14 +174,53 @@ _cfg_cache_by_path: dict[
     ],
 ] = {}
 _SETUP_CACHE_TTL_S: float = 5.0
+_SETUP_CACHE_MAX_ENTRIES: int = 64
 _setup_cache_lock = threading.Lock()
-_setup_cache: dict[tuple, tuple[float, dict]] = {}
+_setup_cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 
 
 def _invalidate_setup_cache() -> None:
     """Clear the 5s TTL cache for setup.status / setup.runtime_check."""
     with _setup_cache_lock:
         _setup_cache.clear()
+
+
+def _setup_cache_get(cache_key: tuple, now: float | None = None) -> dict | None:
+    """Return a fresh cached payload for ``cache_key`` (updating LRU order)."""
+    ts = time.monotonic() if now is None else now
+    with _setup_cache_lock:
+        cached = _setup_cache.get(cache_key)
+        if cached is None:
+            return None
+        if (ts - cached[0]) >= _SETUP_CACHE_TTL_S:
+            _setup_cache.pop(cache_key, None)
+            return None
+        if isinstance(_setup_cache, OrderedDict):
+            _setup_cache.move_to_end(cache_key)
+        return dict(cached[1])
+
+
+def _setup_cache_put(
+    cache_key: tuple, payload: dict, now: float | None = None
+) -> None:
+    """Insert ``payload`` into the bounded LRU ``_setup_cache``."""
+    ts = time.monotonic() if now is None else now
+    with _setup_cache_lock:
+        expired = [
+            k
+            for k, (cached_ts, _) in _setup_cache.items()
+            if (ts - cached_ts) >= _SETUP_CACHE_TTL_S
+        ]
+        for k in expired:
+            _setup_cache.pop(k, None)
+        _setup_cache[cache_key] = (ts, dict(payload))
+        if isinstance(_setup_cache, OrderedDict):
+            _setup_cache.move_to_end(cache_key)
+        while len(_setup_cache) > _SETUP_CACHE_MAX_ENTRIES:
+            if isinstance(_setup_cache, OrderedDict):
+                _setup_cache.popitem(last=False)
+            else:
+                _setup_cache.pop(next(iter(_setup_cache)), None)
 
 
 def _setup_file_sig(path: Path) -> tuple[int, int]:
@@ -1512,12 +1554,19 @@ def _schedule_session_cap_enforcement() -> None:
 
 def _start_idle_reaper() -> None:
     def _loop():
+        paste_pruned = False
         while True:
             time.sleep(_REAPER_SCAN_S)
             try:
                 _reap_idle_sessions()
             except Exception:
                 pass
+            if not paste_pruned:
+                paste_pruned = True
+                try:
+                    _prune_stale_pastes()
+                except Exception:
+                    pass
 
     threading.Thread(target=_loop, daemon=True).start()
 
@@ -1532,18 +1581,20 @@ _start_idle_reaper()
 def _get_db():
     global _db, _db_error
     if _db is None:
-        from hermes_state import SessionDB
+        with _db_lock:
+            if _db is None:
+                from hermes_state import SessionDB
 
-        try:
-            _db = SessionDB()
-            _db_error = None
-        except Exception as exc:
-            _db_error = str(exc)
-            logger.warning(
-                "TUI session store unavailable — continuing without state.db features: %s",
-                exc,
-            )
-            return None
+                try:
+                    _db = SessionDB()
+                    _db_error = None
+                except Exception as exc:
+                    _db_error = str(exc)
+                    logger.warning(
+                        "TUI session store unavailable — continuing without state.db features: %s",
+                        exc,
+                    )
+                    return None
     return _db
 
 
@@ -1589,7 +1640,75 @@ def _profile_db(params: dict | None = None):
     finally:
         if owns and db is not None:
             with contextlib.suppress(Exception):
-                db.close()
+                try:
+                    db.close(checkpoint_mode="PASSIVE")
+                except TypeError:
+                    db.close()
+
+
+def _collect_session_lineage_ids(db: Any, session_id: str) -> set[str]:
+    """Collect ``session_id`` plus its full compression-chain lineage IDs.
+
+    Tolerates minimal test double DB objects that do not implement lineage
+    lookup helpers by falling back cleanly to ``{session_id}``.
+    """
+    sid = str(session_id or "")
+    if not sid:
+        return set()
+    ids: set[str] = {sid}
+    if db is None:
+        return ids
+
+    frontier: list[str] = [sid]
+    tip_fn = getattr(db, "get_compression_tip", None)
+    if callable(tip_fn):
+        try:
+            tip = tip_fn(sid)
+            if tip and str(tip) not in ids:
+                ids.add(str(tip))
+                frontier.append(str(tip))
+        except Exception:
+            pass
+
+    resume_fn = getattr(db, "resolve_resume_session_id", None)
+    if callable(resume_fn):
+        try:
+            resumed = resume_fn(sid)
+            if resumed and str(resumed) not in ids:
+                ids.add(str(resumed))
+                frontier.append(str(resumed))
+        except Exception:
+            pass
+
+    lineage_fn = getattr(db, "_compression_lineage_root_to_tip", None)
+    if callable(lineage_fn):
+        for seed in list(frontier):
+            try:
+                for node in lineage_fn(seed) or ():
+                    if node:
+                        ids.add(str(node))
+            except Exception:
+                pass
+
+    get_session_fn = getattr(db, "get_session", None)
+    if callable(get_session_fn):
+        for seed in list(ids):
+            cur: str | None = seed
+            for _ in range(64):
+                if not cur:
+                    break
+                try:
+                    row = get_session_fn(cur)
+                except Exception:
+                    break
+                if not isinstance(row, dict):
+                    break
+                parent = row.get("parent_session_id")
+                if not parent or str(parent) in ids:
+                    break
+                ids.add(str(parent))
+                cur = str(parent)
+    return ids
 
 
 def _response_profile_name(profile: str | None = None) -> str:
@@ -8061,18 +8180,59 @@ def _is_text_only_busy_payload(content: Any) -> bool:
     return False
 
 
+def _strip_leading_system_markers(text: str) -> str:
+    """Strip leading standalone ``[System: ...]`` marker blocks separated by newlines.
+
+    Returns the remaining user-authored text, or ``""`` if *text* consists
+    exclusively of standalone ``[System: ...]`` marker block(s). Merged turns
+    produced by ``repair_message_sequence`` (e.g.
+    ``"[System: The active model ...]\\n\\n<real user text>"``) retain the real
+    user text after the marker so they are neither hidden nor dropped from
+    countable user turns.
+    """
+    remaining = (text or "").strip()
+    if not remaining.startswith("[System:"):
+        return remaining
+    while remaining.startswith("[System:"):
+        close_idx = remaining.find("]")
+        if close_idx == -1:
+            return ""
+        after_close = remaining[close_idx + 1 :]
+        if not after_close.strip():
+            return ""
+        if after_close[0] in ("\n", "\r"):
+            remaining = after_close.lstrip()
+            continue
+        if remaining.endswith("]") and "\n" not in remaining:
+            return ""
+        # Handle a multi-line marker (e.g. personality prompt containing "[...]")
+        # merged with a real user turn separated by a blank line.
+        m = re.search(r"\]\s*\r?\n\s*\r?\n", remaining)
+        if m is not None:
+            remaining = remaining[m.end() :].lstrip()
+            continue
+        if remaining.endswith("]"):
+            return ""
+        return after_close.strip()
+    return remaining
+
+
 def _is_display_hidden_marker(role: str | None, text: str) -> bool:
     """Gateway bookkeeping notices (model-switch, personality) are persisted as
     role=user ``[System: …]`` rows so strict providers accept them mid-history.
     They are model-facing runtime metadata, not user turns, and must never
     render as a user bubble in ANY client transcript (desktop, TUI, CLI, web).
 
-    Filtering here — the single display projection every surface reads — hides
-    them everywhere while the raw marker stays in ``session["history"]`` for the
-    model. It also removes the stored marker from the payload the desktop
-    reconciles against, so it can no longer shift user-message ordinals and
-    duplicate the optimistic prompt (#67603)."""
-    return role == "user" and text.lstrip().startswith("[System:")
+    Matches ONLY standalone ``[System: ...]`` marker messages (mirroring
+    ``_is_model_switch_marker``), NEVER merged ``[System: ...]\\n\\n<user text>``
+    turns that carry real user content.
+    """
+    if role != "user":
+        return False
+    stripped = (text or "").lstrip()
+    if not stripped.startswith("[System:"):
+        return False
+    return _strip_leading_system_markers(stripped) == ""
 
 
 def _skill_scaffold_projection(content_text: str) -> str:
@@ -8157,22 +8317,69 @@ _COMPRESSION_CONTINUATION_CONTENTS = frozenset(
 )
 
 
+_COMPACTION_SUMMARY_PREFIXES = (
+    "[CONTEXT COMPACTION — REFERENCE ONLY]",
+    "[CONTEXT COMPACTION -- REFERENCE ONLY]",
+    "[CONTEXT SUMMARY]:",
+    "[PRIOR CONTEXT — for reference only; not a new message]",
+)
+_COMPACTION_SUMMARY_MERGED_DELIMITER = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]"
+_BACKGROUND_PROCESS_NOTIFICATION_PREFIX = "[IMPORTANT: Background process "
+
+
+def _is_compaction_summary_row(m: Any, content_text: str) -> bool:
+    """Return True if *m* is a context-compaction summary message.
+
+    In-memory summaries carry ``_compressed_summary=True``; after a SQLite
+    reload that underscore-prefixed flag is lost, so we also recognize the
+    stable compaction summary prefixes/delimiters.
+    """
+    if isinstance(m, dict) and m.get("_compressed_summary"):
+        return True
+    stripped = (content_text or "").lstrip()
+    if not stripped:
+        return False
+    if any(stripped.startswith(prefix) for prefix in _COMPACTION_SUMMARY_PREFIXES):
+        return True
+    if _COMPACTION_SUMMARY_MERGED_DELIMITER in stripped:
+        return True
+    return False
+
+
+def _is_merged_model_switch_with_user_turn(m: dict, content_text: str) -> bool:
+    """True when a model_switch-tagged user dict absorbed a real user turn."""
+    if m.get("display_kind") != "model_switch":
+        return False
+    if m.get("_has_real_user_turn"):
+        return True
+    stripped = (content_text or "").lstrip()
+    if stripped.startswith("[System:"):
+        return bool(_strip_leading_system_markers(stripped))
+    return False
+
+
 def _is_countable_user_turn(m: Any) -> bool:
     """Return True iff *m* is a real human-visible user turn for rewind indexing.
 
     Mirrors ``_history_to_messages`` + desktop ``chat-messages.ts`` so that
     model-facing synthetic ``role="user"`` rows (personality pivots, compaction
-    summaries, continuation markers, todo snapshots, timeline bookkeeping
-    events, bare ``model_switch:`` lines) can never shift user-turn ordinals.
+    summaries — both in-memory and reloaded from SQLite, continuation markers,
+    todo snapshots, timeline bookkeeping events, bare ``model_switch:`` lines)
+    can never shift user-turn ordinals, while merged ``model_switch + user``
+    turns carrying real user content still count.
     """
     if not isinstance(m, dict) or m.get("role") != "user":
         return False
+    content_text = _coerce_message_text(m.get("content"))
     display_kind = m.get("display_kind")
     if display_kind and display_kind != "skill_invocation":
+        if not (
+            m.get("_has_real_user_turn")
+            or _is_merged_model_switch_with_user_turn(m, content_text)
+        ):
+            return False
+    if _is_compaction_summary_row(m, content_text) or m.get("_todo_snapshot_synthetic"):
         return False
-    if m.get("_compressed_summary") or m.get("_todo_snapshot_synthetic"):
-        return False
-    content_text = _coerce_message_text(m.get("content"))
     if _is_display_hidden_marker("user", content_text):
         return False
     if _legacy_display_kind("user", content_text) is not None:
@@ -8181,6 +8388,8 @@ def _is_countable_user_turn(m: Any) -> bool:
     if not stripped:
         return False
     if stripped.startswith("model_switch:"):
+        return False
+    if stripped.startswith(_BACKGROUND_PROCESS_NOTIFICATION_PREFIX):
         return False
     if stripped in _COMPRESSION_CONTINUATION_CONTENTS:
         return False
@@ -8191,11 +8400,24 @@ def _normalize_rewind_text(text: str) -> str:
     return " ".join((text or "").strip().split())
 
 
+def _is_image_placeholder_line(line: str) -> bool:
+    stripped = line.strip()
+    return (
+        stripped.startswith("@image:")
+        or stripped == "[screenshot]"
+        or stripped.startswith("data:image/")
+    )
+
+
+def _has_image_placeholder_line(text: str) -> bool:
+    return any(_is_image_placeholder_line(line) for line in (text or "").splitlines())
+
+
 def _strip_image_directive_lines(text: str) -> str:
     lines = [
         line
         for line in (text or "").splitlines()
-        if not line.lstrip().startswith("@image:")
+        if not _is_image_placeholder_line(line)
     ]
     return "\n".join(lines).strip()
 
@@ -8207,19 +8429,38 @@ def _message_matches_expected_rewind_text(m: dict, expected_text: str) -> bool:
         return True
     expected_stripped = _normalize_rewind_text(_strip_image_directive_lines(expected_text))
     raw_text = _coerce_message_text(m.get("content"))
+    raw_stripped = _normalize_rewind_text(_strip_image_directive_lines(raw_text))
+    unmarked_text = (
+        _strip_leading_system_markers(raw_text)
+        if raw_text.lstrip().startswith("[System:")
+        else raw_text
+    )
     candidates = {
         _normalize_rewind_text(raw_text),
-        _normalize_rewind_text(_strip_image_directive_lines(raw_text)),
+        raw_stripped,
+        _normalize_rewind_text(unmarked_text),
+        _normalize_rewind_text(_strip_image_directive_lines(unmarked_text)),
     }
-    projected = _skill_scaffold_projection(raw_text)
+    projected = _skill_scaffold_projection(unmarked_text) or _skill_scaffold_projection(raw_text)
     if projected:
         candidates.add(_normalize_rewind_text(projected))
     candidates.discard("")
     if expected_norm in candidates or (expected_stripped and expected_stripped in candidates):
         return True
+    # Pure image-only turns (e.g. "@image:<path>" vs persisted "[screenshot]"
+    # or multimodal image_url part): match when both sides are image-only.
+    if (
+        not expected_stripped
+        and not raw_stripped
+        and _has_image_placeholder_line(expected_text)
+        and _has_image_placeholder_line(raw_text)
+    ):
+        return True
     # Alternation-repaired turns can join two consecutive user messages with
     # blank lines; allow exact line/paragraph containment as a safe fallback.
     if expected_norm and any(expected_norm in c for c in candidates):
+        return True
+    if expected_stripped and any(expected_stripped in c for c in candidates):
         return True
     return False
 
@@ -8248,14 +8489,26 @@ def _persist_history_truncation(
             try:
                 db.rewind_to_message(session_key, int(target_row_id))
                 return
-            except ValueError:
-                # Target row wasn't flushed to DB yet; fall back to active-only
-                # replacement below so memory and DB stay aligned.
+            except ValueError as exc:
+                # Only fall back to replace_messages when the target row simply
+                # wasn't flushed to DB yet ("not found"). Re-raise on compacted,
+                # inactive, or wrong-role rejections so write-before-memory fails
+                # closed instead of overwriting active post-compaction history.
+                if "not found" not in str(exc).lower():
+                    raise
                 logger.debug(
                     "rewind_to_message(%s, %s) missed; falling back to replace_messages",
                     session_key,
                     target_row_id,
                 )
+        # If the session has never been persisted to the ``sessions`` table yet,
+        # there are no durable ``messages`` rows to truncate (and calling
+        # ``replace_messages`` with a non-empty list would trip the SQLite
+        # FOREIGN KEY constraint). Skip cleanly for unpersisted sessions while
+        # still letting lightweight test stubs without ``get_session`` run.
+        get_session_fn = getattr(db, "get_session", None)
+        if callable(get_session_fn) and get_session_fn(session_key) is None:
+            return
         replace_fn = getattr(db, "replace_messages", None)
         if replace_fn is None:
             return
@@ -8275,6 +8528,7 @@ def _persist_history_truncation(
             for msg, rid_val in zip(truncated, new_row_ids):
                 if isinstance(msg, dict):
                     msg["_row_id"] = rid_val
+                    msg.pop("_merged_row_ids", None)
 
 
 def _reset_agent_state_after_rewind(session: dict, truncated: list[dict]) -> None:
@@ -8294,7 +8548,8 @@ def _reset_agent_state_after_rewind(session: dict, truncated: list[dict]) -> Non
         surviving_summaries = [
             m
             for m in truncated
-            if isinstance(m, dict) and m.get("_compressed_summary")
+            if isinstance(m, dict)
+            and _is_compaction_summary_row(m, _coerce_message_text(m.get("content")))
         ]
         try:
             if surviving_summaries:
@@ -8358,11 +8613,108 @@ def _reset_agent_state_after_rewind(session: dict, truncated: list[dict]) -> Non
             pass
 
 
-def _history_to_messages(history: list[dict]) -> list[dict]:
+def _annotate_history_lineage(
+    history: list[dict],
+    db: Any,
+    tip_session_id: str | None,
+    *,
+    ancestor_prefix_len: int = 0,
+) -> list[dict]:
+    """Attach non-mutating ``_session_id`` / ``_compacted`` / ``_is_ancestor``
+    metadata onto history dicts using SQLite lineage rows (or prefix fallback).
+
+    Returns *history* unchanged when neither DB row metadata nor an ancestor
+    prefix is available, keeping lightweight synthetic/test inputs untouched.
+    """
+    if not history:
+        return history
+    tip_key = str(tip_session_id or "").strip()
+    row_meta: dict[int, tuple[str, bool]] = {}
+    queried_db = False
+    has_row_ids = any(
+        isinstance(m, dict) and m.get("_row_id") is not None for m in history
+    )
+    if (
+        has_row_ids
+        and db is not None
+        and tip_key
+        and hasattr(db, "_read_ctx")
+    ):
+        try:
+            lineage_fn = getattr(db, "_session_lineage_root_to_tip", None)
+            session_ids = (
+                list(lineage_fn(tip_key)) if callable(lineage_fn) else [tip_key]
+            )
+            session_ids = [s for s in session_ids if s] or [tip_key]
+            placeholders = ",".join("?" for _ in session_ids)
+            with db._read_ctx() as conn:
+                rows = conn.execute(
+                    f"SELECT id, session_id, compacted FROM messages "
+                    f"WHERE session_id IN ({placeholders}) AND active = 1",
+                    tuple(session_ids),
+                ).fetchall()
+            for r in rows:
+                row_meta[int(r["id"])] = (str(r["session_id"]), bool(r["compacted"]))
+            queried_db = True
+        except Exception:
+            logger.debug("history lineage metadata lookup failed", exc_info=True)
+
+    if not queried_db and ancestor_prefix_len <= 0:
+        return history
+
+    annotated: list[dict] = []
+    for idx, m in enumerate(history):
+        if not isinstance(m, dict):
+            annotated.append(m)
+            continue
+        item = dict(m)
+        rid_val = item.get("_row_id")
+        if queried_db and rid_val is not None and int(rid_val) in row_meta:
+            row_sid, row_compacted = row_meta[int(rid_val)]
+            item.setdefault("_session_id", row_sid)
+            item.setdefault("_compacted", row_compacted)
+            if tip_key and row_sid != tip_key:
+                item["_is_ancestor"] = True
+        elif idx < ancestor_prefix_len:
+            item["_is_ancestor"] = True
+        annotated.append(item)
+    return annotated
+
+
+def _history_to_messages(
+    history: list[dict],
+    *,
+    session_key: str | None = None,
+    non_rewindable_prefix_len: int = 0,
+    ancestor_row_ids: set[int] | frozenset[int] | None = None,
+    include_rewind_metadata: bool = False,
+) -> list[dict]:
     messages = []
     tool_call_args = {}
+    tip_key = str(session_key or "").strip() or None
+    emit_rewind_meta = bool(
+        include_rewind_metadata
+        or non_rewindable_prefix_len > 0
+        or ancestor_row_ids
+        or any(
+            isinstance(m, dict)
+            and any(
+                k in m
+                for k in (
+                    "_row_id",
+                    "session_id",
+                    "_session_id",
+                    "compacted",
+                    "_compacted",
+                    "_is_ancestor",
+                    "_rewindable",
+                )
+            )
+            for m in history
+        )
+    )
 
-    for m in history:
+    for idx, m in enumerate(history):
         if not isinstance(m, dict):
             continue
         role = m.get("role")
@@ -8373,11 +8725,31 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         # sniff below only catches the "[System:" convention; honor the
         # declared field too, or scaffolding reaches every surface that reads
         # this projection.
-        if m.get("display_kind") == "hidden":
+        if m.get("display_kind") == "hidden" and not m.get("_has_real_user_turn"):
             continue
         content_text = _coerce_message_text(m.get("content"))
         if _is_display_hidden_marker(role, content_text):
             continue
+        # Compaction handoff summaries, continuation sentinels, and synthetic
+        # todo snapshots are model-facing scaffolding — never masquerade as
+        # normal rewindable user turns.
+        if role == "user" and (
+            _is_compaction_summary_row(m, content_text)
+            or m.get("_todo_snapshot_synthetic")
+            or content_text.strip() in _COMPRESSION_CONTINUATION_CONTENTS
+        ):
+            continue
+
+        row_sid = m.get("session_id") or m.get("_session_id")
+        is_compacted = bool(m.get("compacted") or m.get("_compacted"))
+        is_ancestor = bool(
+            m.get("_is_ancestor")
+            or idx < non_rewindable_prefix_len
+            or (ancestor_row_ids is not None and m.get("_row_id") in ancestor_row_ids)
+            or (tip_key and row_sid and str(row_sid) != tip_key)
+        )
+        effective_sid = str(row_sid) if row_sid else (None if is_ancestor else tip_key)
+
         reasoning_keys = (
             "reasoning",
             "reasoning_content",
@@ -8415,6 +8787,11 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
                 tool_msg["row_id"] = m["_row_id"]
             if m.get("timestamp") is not None:
                 tool_msg["timestamp"] = m["timestamp"]
+            if emit_rewind_meta:
+                if effective_sid:
+                    tool_msg["session_id"] = effective_sid
+                tool_msg["compacted"] = is_compacted
+                tool_msg["rewindable"] = False
             messages.append(tool_msg)
             continue
         # An assistant turn may carry only reasoning/thinking content with no
@@ -8430,7 +8807,23 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
             and m.get("display_kind") not in NON_MODEL_DISPLAY_KINDS
         ):
             continue
-        msg = {"role": role, "text": content_text}
+
+        merged_marker_user = role == "user" and (
+            _is_merged_model_switch_with_user_turn(m, content_text)
+            or (
+                content_text.lstrip().startswith("[System:")
+                and not _is_display_hidden_marker("user", content_text)
+            )
+        )
+        display_text = (
+            _strip_leading_system_markers(content_text)
+            if merged_marker_user
+            else content_text
+        )
+        if merged_marker_user and not display_text:
+            continue
+
+        msg = {"role": role, "text": display_text}
         if m.get("timestamp") is not None:
             msg["timestamp"] = m["timestamp"]
         # Durable row identity, stamped by _rows_to_conversation. The renderer's
@@ -8441,7 +8834,7 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         if m.get("_row_id") is not None:
             msg["row_id"] = m["_row_id"]
         if role == "user":
-            invocation = _skill_scaffold_projection(content_text)
+            invocation = _skill_scaffold_projection(display_text)
             if invocation:
                 # Show the invocation, never the expanded skill body. The raw
                 # payload stays server-side: a rewind/regenerate re-sends the
@@ -8455,11 +8848,29 @@ def _history_to_messages(history: list[dict]) -> list[dict]:
         # Forward display-only timeline metadata so the TUI can render
         # model switches and delegation completions as events instead of
         # opaque user messages, and hide compaction handoffs entirely.
-        display_kind = m.get("display_kind") or _legacy_display_kind(role, content_text)
-        if display_kind:
+        raw_display_kind = m.get("display_kind")
+        if merged_marker_user and raw_display_kind in ("model_switch", "hidden"):
+            raw_display_kind = None
+        display_kind = raw_display_kind or _legacy_display_kind(role, display_text)
+        if display_kind and "display_kind" not in msg:
             msg["display_kind"] = display_kind
-        if m.get("display_metadata"):
+        if m.get("display_metadata") and not merged_marker_user:
             msg["display_metadata"] = m["display_metadata"]
+
+        if emit_rewind_meta:
+            if effective_sid:
+                msg["session_id"] = effective_sid
+            msg["compacted"] = is_compacted
+            if m.get("_rewindable") is False or is_ancestor or is_compacted:
+                msg["rewindable"] = False
+            elif role == "user":
+                msg["rewindable"] = bool(_is_countable_user_turn(m))
+            elif role == "assistant":
+                msg["rewindable"] = bool(
+                    (msg.get("display_kind") or "") not in NON_MODEL_DISPLAY_KINDS
+                )
+            else:
+                msg["rewindable"] = False
         messages.append(msg)
 
     return messages
@@ -9173,7 +9584,107 @@ def _inflight_snapshot(session: dict) -> dict | None:
     return snapshot
 
 
-def _emit_terminal_turn_error(sid: str, session: dict, error: Any) -> None:
+def _resolve_turn_persisted_row_ids(
+    result_messages: Any,
+    agent: Any,
+    session: dict,
+    *,
+    pre_turn_row_ids: set[int],
+    pre_turn_max_row_id: int,
+    display_kind: str | None = None,
+) -> tuple[int | None, int | None]:
+    """Resolve persisted SQLite ``(user_row_id, assistant_row_id)`` for the
+    turn that just completed so ``message.complete`` stamps durable row IDs
+    onto live optimistic bubbles immediately.
+    """
+    user_row_id: int | None = None
+    assistant_row_id: int | None = None
+
+    def _is_fresh_row_id(val: Any) -> bool:
+        if not isinstance(val, int) or isinstance(val, bool) or val <= 0:
+            return False
+        if val in pre_turn_row_ids:
+            return False
+        if pre_turn_max_row_id > 0 and val <= pre_turn_max_row_id:
+            return False
+        return True
+
+    if isinstance(result_messages, list):
+        for msg in reversed(result_messages):
+            if not isinstance(msg, dict):
+                continue
+            role = msg.get("role")
+            if user_row_id is None and role == "user":
+                matches_kind = (
+                    (display_kind and msg.get("display_kind") == display_kind)
+                    or _is_countable_user_turn(msg)
+                )
+                if matches_kind:
+                    merged_ids = msg.get("_merged_row_ids")
+                    if isinstance(merged_ids, (list, tuple)):
+                        for cand in reversed(merged_ids):
+                            if _is_fresh_row_id(cand):
+                                user_row_id = int(cand)
+                                break
+                    if user_row_id is None and _is_fresh_row_id(msg.get("_row_id")):
+                        user_row_id = int(msg["_row_id"])
+            if assistant_row_id is None and role == "assistant":
+                if (msg.get("display_kind") or "") not in NON_MODEL_DISPLAY_KINDS:
+                    if _is_fresh_row_id(msg.get("_row_id")):
+                        assistant_row_id = int(msg["_row_id"])
+            if user_row_id is not None and assistant_row_id is not None:
+                break
+
+    if user_row_id is None:
+        db = getattr(agent, "_session_db", None) if agent is not None else None
+        current_key = (
+            (getattr(agent, "session_id", None) if agent is not None else None)
+            or session.get("session_key")
+        )
+        if db is not None and current_key and hasattr(db, "_read_ctx"):
+            try:
+                with db._read_ctx() as conn:
+                    rows = conn.execute(
+                        "SELECT id, role, content, display_kind FROM messages "
+                        "WHERE session_id = ? AND active = 1 AND role = 'user' AND id > ? "
+                        "ORDER BY id DESC LIMIT 8",
+                        (current_key, pre_turn_max_row_id),
+                    ).fetchall()
+                decode_content = getattr(db, "_decode_content", None)
+                for row in rows:
+                    cand_id = int(row["id"])
+                    if not _is_fresh_row_id(cand_id):
+                        continue
+                    content_val = row["content"]
+                    if callable(decode_content):
+                        try:
+                            content_val = decode_content(content_val)
+                        except Exception:
+                            pass
+                    cand_dict = {
+                        "role": row["role"],
+                        "content": content_val,
+                        "display_kind": row["display_kind"],
+                    }
+                    if (
+                        (display_kind and row["display_kind"] == display_kind)
+                        or _is_countable_user_turn(cand_dict)
+                    ):
+                        user_row_id = cand_id
+                        break
+            except Exception:
+                logger.debug("live user_row_id DB lookup failed", exc_info=True)
+
+    return user_row_id, assistant_row_id
+
+
+def _emit_terminal_turn_error(
+    sid: str,
+    session: dict,
+    error: Any,
+    *,
+    user_row_id: int | None = None,
+) -> None:
     """Close a failed turn with a terminal ``message.complete`` frame.
 
     Emits the same ``status: "error"`` frame shape the returned-error path in
@@ -9206,6 +9717,8 @@ def _emit_terminal_turn_error(sid: str, session: dict, error: Any) -> None:
         "error": message,
         "recoverable": True,
     }
+    if user_row_id is not None:
+        payload["user_row_id"] = user_row_id
     if error_row_id is not None:
         payload["error_row_id"] = error_row_id
     if partial:
@@ -9730,12 +10243,12 @@ def _live_session_payload(
             session["transport"] = transport
         if touch:
             session["last_active"] = time.time()
-        in_memory_history = list(session.get("display_history_prefix") or []) + list(
-            session.get("history") or []
-        )
+        prefix = list(session.get("display_history_prefix") or [])
+        in_memory_history = prefix + list(session.get("history") or [])
         inflight = _inflight_snapshot(session)
         queued = _queued_prompt_snapshot(session)
         running = bool(session.get("running"))
+    session_key = _session_lookup_key(session, fallback=sid)
     # Prefer the persisted display lineage (candidate-inclusive) so this payload
     # matches the eager session.resume + REST transcript; the DB has its own
     # lock, so read it outside the session history lock.
@@ -9745,8 +10258,13 @@ def _live_session_payload(
     else:
         with _session_db(session) as db:
             history = _live_visible_history(session, db, in_memory_history)
-        messages = _history_to_messages(history)
-    session_key = _session_lookup_key(session, fallback=sid)
+            annotated = _annotate_history_lineage(
+                history,
+                db,
+                session_key,
+                ancestor_prefix_len=len(prefix),
+            )
+        messages = _history_to_messages(annotated, session_key=session_key)
     pending_prompts = _pending_prompts_snapshot(sid, session_key)
     payload = {
         "info": _fallback_session_info(session),
@@ -11364,6 +11882,9 @@ def _run_prompt_submit(
         tts_queue = None  # streaming-TTS feed for this turn (voice mode)
         thinking_started = False  # ambient thinking sound armed for this turn
         turn_executed = False  # set True once agent.run_conversation returns
+        pre_turn_row_ids: set[int] = set()
+        pre_turn_max_row_id = 0
+        pre_turn_snapshot_ready = False
         one_turn_restore = session.pop("one_turn_model_restore", None)
         # True once a failed turn's snapshot was retained for resume replay —
         # tells the finally below to skip the normal inflight clear.
@@ -11427,6 +11948,32 @@ def _run_prompt_submit(
             with session["history_lock"]:
                 history = list(session["history"])
                 history_version = int(session.get("history_version", 0))
+            for _hm in history:
+                if isinstance(_hm, dict):
+                    _hrid = _hm.get("_row_id")
+                    if isinstance(_hrid, int) and not isinstance(_hrid, bool):
+                        pre_turn_row_ids.add(_hrid)
+                        if _hrid > pre_turn_max_row_id:
+                            pre_turn_max_row_id = _hrid
+                    for _mrid in (_hm.get("_merged_row_ids") or ()):
+                        if isinstance(_mrid, int) and not isinstance(_mrid, bool):
+                            pre_turn_row_ids.add(_mrid)
+                            if _mrid > pre_turn_max_row_id:
+                                pre_turn_max_row_id = _mrid
+            _pre_turn_db = getattr(agent, "_session_db", None)
+            _pre_turn_key = getattr(agent, "session_id", None) or session.get("session_key")
+            if _pre_turn_db is not None and _pre_turn_key and hasattr(_pre_turn_db, "_read_ctx"):
+                try:
+                    with _pre_turn_db._read_ctx() as _conn:
+                        _mrow = _conn.execute(
+                            "SELECT MAX(id) FROM messages WHERE session_id = ? AND active = 1",
+                            (_pre_turn_key,),
+                        ).fetchone()
+                        if _mrow and _mrow[0] is not None:
+                            pre_turn_max_row_id = max(pre_turn_max_row_id, int(_mrow[0]))
+                except Exception:
+                    pass
+            pre_turn_snapshot_ready = True
             cwd = _session_cwd(session)
             _register_session_cwd(session)
             cols = session.get("cols", 80)
@@ -11935,6 +12482,18 @@ def _run_prompt_submit(
                 payload["recoverable"] = True
                 if _error_row_id is not None:
                     payload["error_row_id"] = _error_row_id
+            _turn_user_row_id, _turn_assistant_row_id = _resolve_turn_persisted_row_ids(
+                _res_msgs,
+                agent,
+                session,
+                pre_turn_row_ids=pre_turn_row_ids,
+                pre_turn_max_row_id=pre_turn_max_row_id,
+                display_kind=display_kind,
+            )
+            if _turn_user_row_id is not None:
+                payload["user_row_id"] = _turn_user_row_id
+            if _turn_assistant_row_id is not None:
+                payload["assistant_row_id"] = _turn_assistant_row_id
             _retire_turn_marker(session, marker_key)
             _emit("message.complete", sid, payload)
 
@@ -12101,7 +12660,19 @@ def _run_prompt_submit(
                 # Close the turn with the same terminal error frame shape as
                 # the returned-error path (uniform client handling), retaining
                 # the failed turn for resume replay.
-                _emit_terminal_turn_error(sid, session, e)
+                _exc_user_row_id: int | None = None
+                if pre_turn_snapshot_ready:
+                    _exc_user_row_id, _ = _resolve_turn_persisted_row_ids(
+                        None,
+                        agent,
+                        session,
+                        pre_turn_row_ids=pre_turn_row_ids,
+                        pre_turn_max_row_id=pre_turn_max_row_id,
+                        display_kind=display_kind,
+                    )
+                _emit_terminal_turn_error(
+                    sid, session, e, user_row_id=_exc_user_row_id
+                )
                 turn_error_retained = True
             except Exception as emit_exc:
                 print(
@@ -14350,6 +14921,57 @@ def _resolve_name(name: str) -> str:
 # ── Methods: paste ────────────────────────────────────────────────────
 
 _paste_counter = 0
+_paste_lock = threading.Lock()
+_PASTE_MAX_AGE_S: float = 7 * 24 * 3600
+_PASTE_MAX_FILES: int = 500
+
+
+def _prune_stale_pastes(
+    paste_dir: Path | None = None,
+    *,
+    max_age_s: float = _PASTE_MAX_AGE_S,
+    max_files: int = _PASTE_MAX_FILES,
+    now: float | None = None,
+) -> int:
+    """Remove expired (>7 days) and excess (>500) ``paste_*.txt`` files."""
+    target_dir = paste_dir if paste_dir is not None else (_hermes_home / "pastes")
+    if not target_dir.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else now) - max_age_s
+    survivors: list[tuple[float, Path]] = []
+    removed = 0
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not (name.startswith("paste_") and name.endswith(".txt")):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    mtime = entry.stat(follow_symlinks=False).st_mtime
+                except OSError:
+                    continue
+                path = Path(entry.path)
+                if mtime < cutoff:
+                    try:
+                        path.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+                else:
+                    survivors.append((mtime, path))
+    except OSError:
+        return removed
+    if max_files >= 0 and len(survivors) > max_files:
+        survivors.sort(key=lambda item: (item[0], item[1].name))
+        for _, path in survivors[: len(survivors) - max_files]:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed
 
 
 # ── Methods: complete ─────────────────────────────────────────────────

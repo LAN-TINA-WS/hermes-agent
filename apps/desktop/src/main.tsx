@@ -26,7 +26,7 @@ import App from './app'
 import { ErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
-import { I18nProvider } from './i18n'
+import { I18nProvider, loadLocaleTranslations, readCachedLocale } from './i18n'
 import { installClipboardShim } from './lib/clipboard'
 import { queryClient } from './lib/query-client'
 import { ThemeProvider } from './themes/context'
@@ -50,37 +50,51 @@ if (winParam === 'overlay') {
 } else if (winParam === 'wake') {
   void import('./app/wake-indicator/wake-indicator-root').then(({ mountWakeIndicator }) => mountWakeIndicator())
 } else {
-  createRoot(document.getElementById('root')!).render(
-    <StrictMode>
-      <ErrorBoundary label="root">
-        <QueryClientProvider client={queryClient}>
-          <I18nProvider>
-            <ThemeProvider>
-              <HapticsProvider>
-                {/* ONE tooltip provider for the whole app. Every `Tip` used to
-                    carry its own, and with ~107 call sites those subtrees
-                    dominated unrelated interactions (52,784 TooltipProvider
-                    renders in a single sash drag). Radix's provider holds only
-                    refs and stable callbacks, so hoisting is what it's for. */}
-                <RootTooltipProvider>
-                  {/* useTransitions={false}: react-router v7's HashRouter wraps every
-                    route state update in React.startTransition() by default. In
-                    React 19's concurrent renderer, transitions are non-urgent — React
-                    can yield mid-render and resume later. When the app is under load
-                    (streaming token deltas, gateway events, store updates), those
-                    higher-priority updates keep interrupting the transition, starving
-                    the route change commit. The session sidebar highlight + main pane
-                    both freeze for seconds despite the main thread being free.
-                    Disabling transitions makes navigate() commit at default priority. */}
-                  <HashRouter useTransitions={false}>
-                    <App />
-                  </HashRouter>
-                </RootTooltipProvider>
-              </HapticsProvider>
-            </ThemeProvider>
-          </I18nProvider>
-        </QueryClientProvider>
-      </ErrorBoundary>
-    </StrictMode>
-  )
+  const mountMain = () => {
+    createRoot(document.getElementById('root')!).render(
+      <StrictMode>
+        <ErrorBoundary label="root">
+          <QueryClientProvider client={queryClient}>
+            <I18nProvider>
+              <ThemeProvider>
+                <HapticsProvider>
+                  {/* ONE tooltip provider for the whole app. Every `Tip` used to
+                      carry its own, and with ~107 call sites those subtrees
+                      dominated unrelated interactions (52,784 TooltipProvider
+                      renders in a single sash drag). Radix's provider holds only
+                      refs and stable callbacks, so hoisting is what it's for. */}
+                  <RootTooltipProvider>
+                    {/* useTransitions={false}: react-router v7's HashRouter wraps every
+                      route state update in React.startTransition() by default. In
+                      React 19's concurrent renderer, transitions are non-urgent — React
+                      can yield mid-render and resume later. When the app is under load
+                      (streaming token deltas, gateway events, store updates), those
+                      higher-priority updates keep interrupting the transition, starving
+                      the route change commit. The session sidebar highlight + main pane
+                      both freeze for seconds despite the main thread being free.
+                      Disabling transitions makes navigate() commit at default priority. */}
+                    <HashRouter useTransitions={false}>
+                      <App />
+                    </HashRouter>
+                  </RootTooltipProvider>
+                </HapticsProvider>
+              </ThemeProvider>
+            </I18nProvider>
+          </QueryClientProvider>
+        </ErrorBoundary>
+      </StrictMode>
+    )
+  }
+
+  // Preload only the cached non-English locale (if any) before first paint so
+  // non-English users see zero English flash while non-active locales stay lazy.
+  const cachedLocale = readCachedLocale()
+
+  if (cachedLocale && cachedLocale !== 'en') {
+    void loadLocaleTranslations(cachedLocale)
+      .catch(() => undefined)
+      .finally(mountMain)
+  } else {
+    mountMain()
+  }
 }

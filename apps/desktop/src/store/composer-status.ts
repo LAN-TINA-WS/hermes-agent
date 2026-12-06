@@ -8,7 +8,7 @@ import { $gateway, getGatewayForProfile } from './gateway'
 import { $goalsBySession, type GoalStatus } from './goals'
 import { dispatchNativeNotification } from './native-notifications'
 import { notifyError } from './notifications'
-import { $sessionStates } from './session-states'
+import { $sessionStates, $sessionStatuses } from './session-states'
 import { $subagentsBySession, type SubagentProgress } from './subagents'
 import { $todosBySession } from './todos'
 
@@ -52,12 +52,12 @@ export const $backgroundStatusBySession = atom<Record<string, ComposerStatusItem
 // but the background-running set rarely moves. `stableArray` keeps the prior
 // reference when unchanged so rows reading this don't re-render per token.
 let backgroundRunningIds: readonly string[] = []
-export const $backgroundRunningSessionIds = computed([$backgroundStatusBySession, $sessionStates], (bg, states) => {
+export const $backgroundRunningSessionIds = computed([$backgroundStatusBySession, $sessionStatuses], (bg, statuses) => {
   const ids = new Set<string>()
 
   for (const [runtimeId, items] of Object.entries(bg)) {
     if (items.some(i => i.state === 'running')) {
-      const storedId = states[runtimeId]?.storedSessionId
+      const storedId = statuses[runtimeId]?.storedSessionId
 
       if (storedId) {
         ids.add(storedId)

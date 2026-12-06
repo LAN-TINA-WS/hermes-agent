@@ -252,8 +252,15 @@ class QQAdapter(BasePlatformAdapter):
         self._listen_task: Optional[asyncio.Task] = None
         self._heartbeat_task: Optional[asyncio.Task] = None
         self._heartbeat_interval: float = 30.0  # seconds, updated by Hello
+        self._server_heartbeat_interval: float = 41.25  # raw Hello interval (seconds)
+        self._heartbeat_ack_received: bool = True
+        self._last_heartbeat_sent_at: float = 0.0
+        self._last_heartbeat_ack_at: float = 0.0
+        self._heartbeat_wake_event: asyncio.Event = asyncio.Event()
+        self._expected_reconnect_close: bool = False
         self._session_id: Optional[str] = None
         self._last_seq: Optional[int] = None
+        self._msg_seq_counters: Dict[str, int] = {}
         self._chat_type_map: Dict[str, str] = {}  # chat_id → "c2c"|"group"|"guild"|"dm"
 
         # Request/response correlation
@@ -456,6 +463,13 @@ class QQAdapter(BasePlatformAdapter):
             )
             return self._access_token
 
+    async def _invalidate_token(self, stale_token: Optional[str] = None) -> None:
+        """Clear cached access token if it has not already been rotated."""
+        async with self._token_lock:
+            if stale_token is None or self._access_token == stale_token:
+                self._access_token = None
+                self._token_expires_at = 0.0
+
     async def _get_gateway_url(self) -> str:
         """Fetch the WebSocket gateway URL from the REST API."""
         token = await self._ensure_token()
@@ -482,6 +496,21 @@ class QQAdapter(BasePlatformAdapter):
     # WebSocket lifecycle
     # ------------------------------------------------------------------
 
+    def _wake_heartbeat_loop(self) -> None:
+        """Wake ``_heartbeat_loop`` so updated interval/ACK state applies immediately."""
+        event = getattr(self, "_heartbeat_wake_event", None)
+        if event is not None:
+            event.set()
+
+    def _ws_receive_timeout(self) -> float:
+        """Return a bounded WS receive timeout derived from the heartbeat interval."""
+        hb_interval = self._heartbeat_interval if self._heartbeat_interval > 0 else 30.0
+        server_interval = max(
+            getattr(self, "_server_heartbeat_interval", 41.25),
+            hb_interval / 0.8,
+        )
+        return max(server_interval * 2.5, 0.05)
+
     async def _open_ws(self, gateway_url: str) -> None:
         """Open a WebSocket connection to the QQ Bot gateway."""
         # Only clean up WebSocket resources — keep _http_client alive for REST API calls.
@@ -491,6 +520,11 @@ class QQAdapter(BasePlatformAdapter):
         if self._session and not self._session.closed:
             await self._session.close()
         self._session = None
+
+        self._heartbeat_ack_received = True
+        self._last_heartbeat_sent_at = 0.0
+        self._last_heartbeat_ack_at = 0.0
+        self._expected_reconnect_close = False
 
         # Honor WSL proxy env for QQ WebSocket. Hermes upgrades overwrite this
         # local patch, so QQ can regress to direct-connect timeouts after update.
@@ -509,9 +543,46 @@ class QQAdapter(BasePlatformAdapter):
                 "User-Agent": build_user_agent(),
             },
             timeout=CONNECT_TIMEOUT_SECONDS,
+            receive_timeout=self._ws_receive_timeout(),
             proxy=ws_proxy,
         )
+        self._wake_heartbeat_loop()
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
+
+    async def _reconnect_with_backoff(
+        self,
+        backoff_idx: int,
+        *,
+        error_suffix: str = "",
+    ) -> Optional[int]:
+        """Retry ``_reconnect()`` in a bounded loop until connected or exhausted.
+
+        Keeping failed reconnect retries inside this loop ensures
+        ``_listen_loop`` never re-enters ``_read_events()`` on a still-closed
+        ``self._ws`` (eliminating duplicate ``WebSocket closed`` warnings and
+        double-counted backoff steps).
+
+        Returns ``0`` on a successful reconnect, or ``None`` if stopped or
+        ``MAX_RECONNECT_ATTEMPTS`` was exhausted (fatal error already recorded).
+        """
+        while self._running:
+            if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+                msg = f"QQBot max reconnect attempts reached{error_suffix}"
+                logger.error("[%s] %s", self._log_tag, msg)
+                self._set_fatal_error(
+                    "qq_reconnect_exhausted",
+                    msg,
+                    retryable=True,
+                )
+                self._mark_disconnected()
+                await self._notify_fatal_error()
+                return None
+
+            if await self._reconnect(backoff_idx):
+                return 0
+            backoff_idx += 1
+
+        return None
 
     async def _listen_loop(self) -> None:
         """Read WebSocket events and reconnect on errors.
@@ -540,38 +611,49 @@ class QQAdapter(BasePlatformAdapter):
                     return
 
                 code = exc.code
-                logger.warning(
-                    "[%s] WebSocket closed: code=%s reason=%s",
-                    self._log_tag,
-                    code,
-                    exc.reason,
-                )
+                expected_reconnect = self._expected_reconnect_close
+                self._expected_reconnect_close = False
 
-                # Quick disconnect detection (permission issues, misconfiguration)
-                duration = time.monotonic() - connect_time
-                if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
-                    quick_disconnect_count += 1
+                if expected_reconnect:
                     logger.info(
-                        "[%s] Quick disconnect (%.1fs), count: %d",
+                        "[%s] WebSocket closed after server reconnect request (op 7): code=%s reason=%s",
                         self._log_tag,
-                        duration,
-                        quick_disconnect_count,
+                        code,
+                        exc.reason,
                     )
-                    if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
-                        logger.error(
-                            "[%s] Too many quick disconnects. "
-                            "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
-                            self._log_tag,
-                        )
-                        self._set_fatal_error(
-                            "qq_quick_disconnect",
-                            "Too many quick disconnects — check bot permissions",
-                            retryable=True,
-                        )
-                        await self._notify_fatal_error()
-                        return
                 else:
-                    quick_disconnect_count = 0
+                    logger.warning(
+                        "[%s] WebSocket closed: code=%s reason=%s",
+                        self._log_tag,
+                        code,
+                        exc.reason,
+                    )
+
+                    # Quick disconnect detection (permission issues, misconfiguration)
+                    duration = time.monotonic() - connect_time
+                    if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
+                        quick_disconnect_count += 1
+                        logger.info(
+                            "[%s] Quick disconnect (%.1fs), count: %d",
+                            self._log_tag,
+                            duration,
+                            quick_disconnect_count,
+                        )
+                        if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
+                            logger.error(
+                                "[%s] Too many quick disconnects. "
+                                "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
+                                self._log_tag,
+                            )
+                            self._set_fatal_error(
+                                "qq_quick_disconnect",
+                                "Too many quick disconnects — check bot permissions",
+                                retryable=True,
+                            )
+                            await self._notify_fatal_error()
+                            return
+                    else:
+                        quick_disconnect_count = 0
 
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection closed")
@@ -626,11 +708,14 @@ class QQAdapter(BasePlatformAdapter):
                         await self._notify_fatal_error()
                         return
                     await asyncio.sleep(RATE_LIMIT_DELAY)
-                    if await self._reconnect(backoff_idx):
-                        backoff_idx = 0
-                        quick_disconnect_count = 0
-                    else:
-                        backoff_idx += 1
+                    next_backoff = await self._reconnect_with_backoff(
+                        backoff_idx,
+                        error_suffix=" after rate limit (4008)",
+                    )
+                    if next_backoff is None:
+                        return
+                    backoff_idx = next_backoff
+                    quick_disconnect_count = 0
                     continue
 
                 # Token invalid → clear cached token so _ensure_token() refreshes
@@ -671,45 +756,39 @@ class QQAdapter(BasePlatformAdapter):
                     self._session_id = None
                     self._last_seq = None
 
-                if await self._reconnect(backoff_idx):
-                    backoff_idx = 0
-                    quick_disconnect_count = 0
-                else:
-                    backoff_idx += 1
-                    if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                        logger.error("[%s] Max reconnect attempts reached (QQCloseError)", self._log_tag)
-                        self._set_fatal_error(
-                            "qq_reconnect_exhausted",
-                            "QQBot max reconnect attempts reached (QQCloseError)",
-                            retryable=True,
-                        )
-                        self._mark_disconnected()
-                        await self._notify_fatal_error()
-                        return
+                next_backoff = await self._reconnect_with_backoff(
+                    backoff_idx,
+                    error_suffix=" (QQCloseError)",
+                )
+                if next_backoff is None:
+                    return
+                backoff_idx = next_backoff
+                quick_disconnect_count = 0
 
             except Exception as exc:
                 if not self._running:
                     return
-                logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
+                expected_reconnect = self._expected_reconnect_close
+                self._expected_reconnect_close = False
+                if expected_reconnect:
+                    logger.info(
+                        "[%s] WebSocket closed after server reconnect request (op 7): %s",
+                        self._log_tag,
+                        exc,
+                    )
+                else:
+                    logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
                 self._mark_transport_disconnected()
                 self._fail_pending("Connection interrupted")
 
-                if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                    logger.error("[%s] Max reconnect attempts reached", self._log_tag)
-                    self._set_fatal_error(
-                        "qq_reconnect_exhausted",
-                        f"QQBot max reconnect attempts reached: {exc}",
-                        retryable=True,
-                    )
-                    self._mark_disconnected()
-                    await self._notify_fatal_error()
+                next_backoff = await self._reconnect_with_backoff(
+                    backoff_idx,
+                    error_suffix=f": {exc}",
+                )
+                if next_backoff is None:
                     return
-
-                if await self._reconnect(backoff_idx):
-                    backoff_idx = 0
-                    quick_disconnect_count = 0
-                else:
-                    backoff_idx += 1
+                backoff_idx = next_backoff
+                quick_disconnect_count = 0
 
     async def _reconnect(self, backoff_idx: int) -> bool:
         """Attempt to reconnect the WebSocket. Returns True on success."""
@@ -723,6 +802,8 @@ class QQAdapter(BasePlatformAdapter):
         await asyncio.sleep(delay)
 
         self._heartbeat_interval = 30.0  # reset until Hello
+        self._server_heartbeat_interval = 41.25
+        self._heartbeat_ack_received = True
         try:
             await self._ensure_token()
             gateway_url = await self._get_gateway_url()
@@ -746,7 +827,24 @@ class QQAdapter(BasePlatformAdapter):
             raise RuntimeError("WebSocket closed")
 
         while self._running and self._ws and not self._ws.closed:
-            msg = await self._ws.receive()
+            receive_timeout = self._ws_receive_timeout()
+            try:
+                msg = await self._ws.receive(timeout=receive_timeout)
+            except asyncio.TimeoutError as exc:
+                logger.warning(
+                    "[%s] WebSocket receive timed out after %.1fs; closing stale connection",
+                    self._log_tag,
+                    receive_timeout,
+                )
+                ws = self._ws
+                if ws and not ws.closed:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"WebSocket receive timed out after {receive_timeout:.1f}s"
+                ) from exc
             if msg.type == aiohttp.WSMsgType.TEXT:
                 payload = self._parse_json(msg.data)
                 if payload:
@@ -760,21 +858,79 @@ class QQAdapter(BasePlatformAdapter):
                 raise RuntimeError("WebSocket closed")
 
     async def _heartbeat_loop(self) -> None:
-        """Send periodic heartbeats (QQ Gateway expects op 1 heartbeat with latest seq).
+        """Send periodic heartbeats and detect dead sockets via op 11 ACK watchdog.
 
         The interval is set from the Hello (op 10) event's heartbeat_interval.
         QQ's default is ~41s; we send at 80% of the interval to stay safe.
+        If the previous heartbeat received no op 11 Heartbeat ACK before the
+        next tick, or if sending the heartbeat fails, we actively close
+        ``self._ws`` so ``_listen_loop`` tears down the half-open socket and
+        reconnects.
         """
         try:
             while self._running:
-                await asyncio.sleep(self._heartbeat_interval)
-                if not self._ws or self._ws.closed:
-                    continue
+                wake_event = self._heartbeat_wake_event
                 try:
+                    await asyncio.wait_for(
+                        wake_event.wait(),
+                        timeout=self._heartbeat_interval,
+                    )
+                    wake_event.clear()
+                    # Woken by Hello or reconnect — restart timer with fresh state.
+                    continue
+                except asyncio.TimeoutError:
+                    pass
+
+                if not self._running:
+                    return
+                ws = self._ws
+                if not ws or ws.closed:
+                    continue
+
+                if not self._heartbeat_ack_received:
+                    elapsed = (
+                        time.monotonic() - self._last_heartbeat_sent_at
+                        if self._last_heartbeat_sent_at > 0
+                        else self._heartbeat_interval
+                    )
+                    logger.warning(
+                        "[%s] Heartbeat ACK missed (%.1fs since last heartbeat); closing stale WebSocket",
+                        self._log_tag,
+                        elapsed,
+                    )
+                    self._heartbeat_ack_received = True
+                    try:
+                        if not ws.closed:
+                            await ws.close()
+                    except Exception as close_exc:
+                        logger.debug(
+                            "[%s] Failed closing stale WebSocket after missed ACK: %s",
+                            self._log_tag,
+                            close_exc,
+                        )
+                    continue
+
+                try:
+                    self._heartbeat_ack_received = False
+                    self._last_heartbeat_sent_at = time.monotonic()
                     # d should be the latest sequence number received, or null
-                    await self._ws.send_json({"op": 1, "d": self._last_seq})
+                    await ws.send_json({"op": 1, "d": self._last_seq})
                 except Exception as exc:
-                    logger.debug("[%s] Heartbeat failed: %s", self._log_tag, exc)
+                    logger.warning(
+                        "[%s] Heartbeat send failed (%s); closing WebSocket to trigger reconnect",
+                        self._log_tag,
+                        exc,
+                    )
+                    self._heartbeat_ack_received = True
+                    try:
+                        if not ws.closed:
+                            await ws.close()
+                    except Exception as close_exc:
+                        logger.debug(
+                            "[%s] Failed closing WebSocket after heartbeat error: %s",
+                            self._log_tag,
+                            close_exc,
+                        )
         except asyncio.CancelledError:
             pass
 
@@ -874,8 +1030,20 @@ class QQAdapter(BasePlatformAdapter):
         if op == 10:
             d_data = d if isinstance(d, dict) else {}
             interval_ms = d_data.get("heartbeat_interval", 30000)
+            try:
+                interval_sec = float(interval_ms) / 1000.0
+            except (TypeError, ValueError):
+                interval_sec = 30.0
+            if interval_sec <= 0:
+                interval_sec = 30.0
+            self._server_heartbeat_interval = interval_sec
             # Send heartbeats at 80% of the server interval to stay safe
-            self._heartbeat_interval = interval_ms / 1000.0 * 0.8
+            self._heartbeat_interval = interval_sec * 0.8
+            self._heartbeat_ack_received = True
+            self._last_heartbeat_sent_at = 0.0
+            self._last_heartbeat_ack_at = time.monotonic()
+            self._expected_reconnect_close = False
+            self._wake_heartbeat_loop()
             logger.debug(
                 "[%s] Hello received, heartbeat_interval=%dms (sending every %.1fs)",
                 self._log_tag,
@@ -912,13 +1080,17 @@ class QQAdapter(BasePlatformAdapter):
 
         # op 11 = Heartbeat ACK
         if op == 11:
+            self._heartbeat_ack_received = True
+            self._last_heartbeat_ack_at = time.monotonic()
             return
 
         # op 7 = Server Reconnect — server asks client to reconnect (e.g.
-        # load-balancing, maintenance).  Close the WS so _read_events raises
-        # and the outer loop triggers a reconnect with Resume.
+        # load-balancing, maintenance).  Mark the close as expected so
+        # _listen_loop logs at INFO and skips quick_disconnect_count, then
+        # close the WS so _read_events raises and triggers Resume reconnect.
         if op == 7:
             logger.info("[%s] Server requested reconnect (op 7)", self._log_tag)
+            self._expected_reconnect_close = True
             if self._ws and not self._ws.closed:
                 self._create_task(self._ws.close())
             return
@@ -961,12 +1133,18 @@ class QQAdapter(BasePlatformAdapter):
             return None
         return payload if isinstance(payload, dict) else None
 
-    @staticmethod
-    def _next_msg_seq(msg_id: str) -> int:
-        """Generate a message sequence number in 0..65535 range."""
-        time_part = int(time.time()) % 100000000
-        rand = int(uuid.uuid4().hex[:4], 16)
-        return (time_part ^ rand) % 65536
+    def _next_msg_seq(self, msg_id: str) -> int:
+        """Generate a unique, monotonically incrementing msg_seq for *msg_id* (1..65535)."""
+        key = str(msg_id or "default")
+        counters = getattr(self, "_msg_seq_counters", None)
+        if counters is None:
+            counters = self._msg_seq_counters = {}
+        if len(counters) > 1000 and key not in counters:
+            for old_key in list(counters.keys())[:500]:
+                counters.pop(old_key, None)
+        next_seq = (counters.get(key, 0) % 65535) + 1
+        counters[key] = next_seq
+        return next_seq
 
     # ------------------------------------------------------------------
     # Inbound message handling
@@ -1828,7 +2006,7 @@ class QQAdapter(BasePlatformAdapter):
             resp = await self._http_client.get(
                 url,
                 timeout=30.0,
-                headers=self._qq_media_headers(),
+                headers=await self._qq_media_headers(),
             )
             resp.raise_for_status()
             data = resp.content
@@ -1880,15 +2058,25 @@ class QQAdapter(BasePlatformAdapter):
             return True
         return False
 
-    def _qq_media_headers(self) -> Dict[str, str]:
+    async def _qq_media_headers(self) -> Dict[str, str]:
         """Return Authorization headers for QQ multimedia CDN downloads.
 
-        QQ's multimedia URLs (multimedia.nt.qq.com.cn) require the bot's
+        QQ's multimedia URLs (multimedia.nt.qq.com.cn) require a valid bot
         access token in an Authorization header, otherwise the download
-        returns a non-200 status.
+        returns HTTP 401 after the 2-hour token expires.
         """
-        if self._access_token:
-            return {"Authorization": f"QQBot {self._access_token}"}
+        token = self._access_token
+        try:
+            if self._http_client is not None:
+                token = await self._ensure_token()
+        except Exception as exc:
+            logger.debug(
+                "[%s] Token refresh for media headers failed; using cached token if any: %s",
+                self._log_tag,
+                exc,
+            )
+        if token:
+            return {"Authorization": f"QQBot {token}"}
         return {}
 
     async def _stt_voice_attachment(
@@ -1937,7 +2125,7 @@ class QQAdapter(BasePlatformAdapter):
                 logger.warning("[%s] STT: no HTTP client", self._log_tag)
                 return None
 
-            download_headers = self._qq_media_headers()
+            download_headers = await self._qq_media_headers()
             logger.debug(
                 "[%s] STT: downloading voice from %s (pre_wav=%s, headers=%s)",
                 self._log_tag,
@@ -2040,28 +2228,45 @@ class QQAdapter(BasePlatformAdapter):
             audio_data[:20],
         )
 
+        # If the payload is already a valid WAV file, write it directly and
+        # skip conversion so we never run ffmpeg in-place or self-delete.
+        if ext == ".wav" and audio_data[:4] == b"RIFF" and len(audio_data) > 44:
+            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+                tmp_wav.write(audio_data)
+                return tmp_wav.name
+
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_src:
             tmp_src.write(audio_data)
             src_path = tmp_src.name
 
-        wav_path = src_path.rsplit(".", 1)[0] + ".wav"
+        # Always allocate a distinct temp output path so os.unlink(src_path)
+        # can never self-delete wav_path even when input has a .wav suffix.
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+            wav_path = tmp_wav.name
 
-        # Try pilk first (handles SILK and many other formats)
-        result = await self._convert_silk_to_wav(src_path, wav_path)
-
-        # If pilk failed, try ffmpeg
-        if not result:
-            result = await self._convert_ffmpeg_to_wav(src_path, wav_path)
-
-        # If ffmpeg also failed, try writing raw PCM as WAV (last resort)
-        if not result:
-            result = await self._convert_raw_to_wav(audio_data, wav_path)
-
-        # Cleanup source file
+        result: Optional[str] = None
         try:
-            os.unlink(src_path)
-        except OSError:
-            pass
+            # Try pilk first (handles SILK and many other formats)
+            result = await self._convert_silk_to_wav(src_path, wav_path)
+
+            # If pilk failed, try ffmpeg
+            if not result:
+                result = await self._convert_ffmpeg_to_wav(src_path, wav_path)
+
+            # If ffmpeg also failed, try writing raw PCM as WAV (last resort)
+            if not result:
+                result = await self._convert_raw_to_wav(audio_data, wav_path)
+        finally:
+            # Cleanup source file (always distinct from wav_path)
+            try:
+                os.unlink(src_path)
+            except OSError:
+                pass
+            if not result:
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
 
         return result
 
@@ -2119,28 +2324,31 @@ class QQAdapter(BasePlatformAdapter):
         except Exception as exc:
             logger.debug("[%s] pilk direct conversion failed: %s", self._log_tag, exc)
 
-        # Try renaming to .silk and converting (pilk checks the extension)
-        silk_path = src_path.rsplit(".", 1)[0] + ".silk"
-        try:
+        # Try renaming to a distinct .silk copy and converting (pilk checks the extension)
+        if not src_path.lower().endswith(".silk"):
             import shutil
+            import tempfile
 
-            shutil.copy2(src_path, silk_path)
-            pilk.silk_to_wav(silk_path, wav_path, rate=16000)
-            if Path(wav_path).exists() and Path(wav_path).stat().st_size > 44:
-                logger.debug(
-                    "[%s] pilk converted %s (as .silk) to wav (%d bytes)",
-                    self._log_tag,
-                    Path(src_path).name,
-                    Path(wav_path).stat().st_size,
-                )
-                return wav_path
-        except Exception as exc:
-            logger.debug("[%s] pilk .silk conversion failed: %s", self._log_tag, exc)
-        finally:
+            with tempfile.NamedTemporaryFile(suffix=".silk", delete=False) as tmp_silk:
+                silk_path = tmp_silk.name
             try:
-                os.unlink(silk_path)
-            except OSError:
-                pass
+                shutil.copy2(src_path, silk_path)
+                pilk.silk_to_wav(silk_path, wav_path, rate=16000)
+                if Path(wav_path).exists() and Path(wav_path).stat().st_size > 44:
+                    logger.debug(
+                        "[%s] pilk converted %s (as .silk) to wav (%d bytes)",
+                        self._log_tag,
+                        Path(src_path).name,
+                        Path(wav_path).stat().st_size,
+                    )
+                    return wav_path
+            except Exception as exc:
+                logger.debug("[%s] pilk .silk conversion failed: %s", self._log_tag, exc)
+            finally:
+                try:
+                    os.unlink(silk_path)
+                except OSError:
+                    pass
 
         return None
 
@@ -2165,7 +2373,18 @@ class QQAdapter(BasePlatformAdapter):
 
     async def _convert_ffmpeg_to_wav(self, src_path: str, wav_path: str) -> Optional[str]:
         """Convert audio file to WAV using ffmpeg."""
+        from hermes_cli._subprocess_compat import windows_hide_flags
+
+        proc = None
         try:
+            subproc_kwargs: Dict[str, Any] = {
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            hide_flags = windows_hide_flags()
+            if hide_flags:
+                subproc_kwargs["creationflags"] = hide_flags
+
             proc = await asyncio.create_subprocess_exec(
                 "ffmpeg",
                 "-y",
@@ -2176,20 +2395,42 @@ class QQAdapter(BasePlatformAdapter):
                 "-ac",
                 "1",
                 wav_path,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                **subproc_kwargs,
             )
-            await asyncio.wait_for(proc.wait(), timeout=30)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
             if proc.returncode != 0:
-                stderr = await proc.stderr.read() if proc.stderr else b""
+                stderr_bytes = stderr or b""
                 logger.warning(
                     "[%s] ffmpeg failed for %s: %s",
                     self._log_tag,
                     Path(src_path).name,
-                    stderr[:200].decode(errors="replace"),
+                    stderr_bytes[:200].decode(errors="replace"),
                 )
                 return None
-        except (asyncio.TimeoutError, FileNotFoundError) as exc:
+        except asyncio.TimeoutError as exc:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            logger.warning("[%s] ffmpeg conversion timed out: %s", self._log_tag, exc)
+            return None
+        except asyncio.CancelledError:
+            if proc is not None and proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+            raise
+        except FileNotFoundError as exc:
             logger.warning("[%s] ffmpeg conversion error: %s", self._log_tag, exc)
             return None
 
@@ -2339,11 +2580,21 @@ class QQAdapter(BasePlatformAdapter):
         }:
             ext = self._guess_ext_from_data(audio_data)
 
+        # Already a valid WAV file — cache directly without spawning ffmpeg or
+        # risking src_path == wav_path self-deletion.
+        if ext == ".wav" and audio_data[:4] == b"RIFF" and len(audio_data) > 44:
+            return cache_document_from_bytes(audio_data, "qq_voice.wav")
+
         with tempfile.NamedTemporaryFile(suffix=ext, delete=False) as tmp_src:
             tmp_src.write(audio_data)
             src_path = tmp_src.name
 
-        wav_path = src_path.rsplit(".", 1)[0] + ".wav"
+        # Always allocate a distinct temp output path so os.unlink(src_path)
+        # never deletes wav_path before it is read.
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp_wav:
+            wav_path = tmp_wav.name
+
+        converted = False
         try:
             is_silk = ext == ".silk" or self._looks_like_silk(audio_data)
             if is_silk:
@@ -2359,6 +2610,7 @@ class QQAdapter(BasePlatformAdapter):
                     ext,
                 )
                 return cache_document_from_bytes(audio_data, f"qq_voice{ext}")
+            converted = True
         except Exception:
             return cache_document_from_bytes(audio_data, f"qq_voice{ext}")
         finally:
@@ -2366,15 +2618,24 @@ class QQAdapter(BasePlatformAdapter):
                 os.unlink(src_path)
             except OSError:
                 pass
+            if not converted:
+                try:
+                    os.unlink(wav_path)
+                except OSError:
+                    pass
 
         # Verify output and cache
         try:
             wav_data = Path(wav_path).read_bytes()
-            os.unlink(wav_path)
             return cache_document_from_bytes(wav_data, "qq_voice.wav")
         except Exception as exc:
             logger.debug("[%s] Failed to read converted wav: %s", self._log_tag, exc)
             return None
+        finally:
+            try:
+                os.unlink(wav_path)
+            except OSError:
+                pass
 
     # ------------------------------------------------------------------
     # Outbound messaging — REST API
@@ -2387,34 +2648,91 @@ class QQAdapter(BasePlatformAdapter):
             body: Optional[Dict[str, Any]] = None,
             timeout: float = DEFAULT_API_TIMEOUT,
     ) -> Dict[str, Any]:
-        """Make an authenticated REST API request to QQ Bot API."""
+        """Make an authenticated REST API request to QQ Bot API.
+
+        Safely handles non-JSON responses (e.g. 502/504 HTML gateway pages)
+        and automatically invalidates, refreshes, and retries once on HTTP 401.
+        """
         if not self._http_client:
             raise RuntimeError("HTTP client not initialized — not connected?")
 
-        token = await self._ensure_token()
-        headers = {
-            "Authorization": f"QQBot {token}",
-            "Content-Type": "application/json",
-            "User-Agent": build_user_agent(),
-        }
+        for attempt in range(2):
+            token = await self._ensure_token()
+            headers = {
+                "Authorization": f"QQBot {token}",
+                "Content-Type": "application/json",
+                "User-Agent": build_user_agent(),
+            }
 
-        try:
-            resp = await self._http_client.request(
-                method,
-                f"{API_BASE}{path}",
-                headers=headers,
-                json=body,
-                timeout=timeout,
+            try:
+                resp = await self._http_client.request(
+                    method,
+                    f"{API_BASE}{path}",
+                    headers=headers,
+                    json=body,
+                    timeout=timeout,
+                )
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
+
+            if resp.status_code == 401 and attempt == 0:
+                logger.info(
+                    "[%s] QQ Bot API returned 401 for %s; refreshing token and retrying once",
+                    self._log_tag,
+                    path,
+                )
+                await self._invalidate_token(token)
+                continue
+
+            resp_headers = getattr(resp, "headers", None) or {}
+            content_type = str(
+                resp_headers.get("content-type", "")
+                or resp_headers.get("Content-Type", "")
+            ).lower()
+            raw_text = getattr(resp, "text", "")
+            if not isinstance(raw_text, str):
+                raw_text = ""
+
+            data: Any = None
+            json_err: Optional[Exception] = None
+            should_parse_json = (
+                "json" in content_type
+                or not content_type
+                or raw_text.lstrip().startswith(("{", "["))
             )
-            data = resp.json()
+            if should_parse_json and (raw_text.strip() or not content_type):
+                try:
+                    data = resp.json()
+                except Exception as exc:
+                    json_err = exc
+
             if resp.status_code >= 400:
+                if isinstance(data, dict):
+                    detail = data.get("message", data)
+                elif data is not None:
+                    detail = data
+                else:
+                    detail = raw_text[:200].strip() or f"HTTP {resp.status_code}"
                 raise RuntimeError(
-                    f"QQ Bot API error [{resp.status_code}] {path}: "
-                    f"{data.get('message', data)}"
+                    f"QQ Bot API error [{resp.status_code}] {path}: {detail}"
+                )
+
+            if resp.status_code == 204 or not raw_text.strip():
+                return data if isinstance(data, dict) else {}
+
+            if json_err is not None or not isinstance(data, dict):
+                if data is not None and not isinstance(data, dict):
+                    raise RuntimeError(
+                        f"QQ Bot API unexpected non-object JSON [{resp.status_code}] {path}: "
+                        f"{str(data)[:200]}"
+                    )
+                raise RuntimeError(
+                    f"QQ Bot API non-JSON response [{resp.status_code}] {path} "
+                    f"(content-type={content_type or 'unknown'}): {raw_text[:200]}"
                 )
             return data
-        except httpx.TimeoutException as exc:
-            raise RuntimeError(f"QQ Bot API timeout [{path}]: {exc}") from exc
+
+        raise RuntimeError(f"QQ Bot API error [401] {path}: Unauthorized")
 
     async def _upload_media(
             self,
@@ -2515,11 +2833,15 @@ class QQAdapter(BasePlatformAdapter):
 
         last_result = SendResult(success=False, error="No chunks")
         for chunk in chunks:
-            last_result = await self._send_chunk(chat_id, chunk, reply_to)
+            # Retain reply_to (msg_id) across chunks 2..N with a unique,
+            # monotonically incrementing msg_seq so QQ treats every chunk as a
+            # passive reply instead of a quota-limited proactive push.
+            chunk_msg_seq = self._next_msg_seq(reply_to or chat_id)
+            last_result = await self._send_chunk(
+                chat_id, chunk, reply_to, msg_seq=chunk_msg_seq
+            )
             if not last_result.success:
                 return last_result
-            # Only reply_to the first chunk
-            reply_to = None
         return last_result
 
     async def _send_chunk(
@@ -2527,6 +2849,8 @@ class QQAdapter(BasePlatformAdapter):
             chat_id: str,
             content: str,
             reply_to: Optional[str] = None,
+            *,
+            msg_seq: Optional[int] = None,
     ) -> SendResult:
         """Send a single chunk with retry + exponential backoff."""
         last_exc: Optional[Exception] = None
@@ -2535,9 +2859,13 @@ class QQAdapter(BasePlatformAdapter):
         for attempt in range(3):
             try:
                 if chat_type == "c2c":
-                    return await self._send_c2c_text(chat_id, content, reply_to)
+                    return await self._send_c2c_text(
+                        chat_id, content, reply_to, msg_seq=msg_seq
+                    )
                 elif chat_type == "group":
-                    return await self._send_group_text(chat_id, content, reply_to)
+                    return await self._send_group_text(
+                        chat_id, content, reply_to, msg_seq=msg_seq
+                    )
                 elif chat_type == "guild":
                     return await self._send_guild_text(chat_id, content, reply_to)
                 else:
@@ -2578,13 +2906,14 @@ class QQAdapter(BasePlatformAdapter):
             content: str,
             reply_to: Optional[str] = None,
             keyboard: Optional[InlineKeyboard] = None,
+            *,
+            msg_seq: Optional[int] = None,
     ) -> SendResult:
         """Send text to a C2C user via REST API.
 
         :param keyboard: Optional inline keyboard attached to the message.
         """
-        self._next_msg_seq(reply_to or openid)
-        body = self._build_text_body(content, reply_to)
+        body = self._build_text_body(content, reply_to, msg_seq=msg_seq)
         if reply_to:
             body["msg_id"] = reply_to
         if keyboard is not None:
@@ -2600,13 +2929,14 @@ class QQAdapter(BasePlatformAdapter):
             content: str,
             reply_to: Optional[str] = None,
             keyboard: Optional[InlineKeyboard] = None,
+            *,
+            msg_seq: Optional[int] = None,
     ) -> SendResult:
         """Send text to a group via REST API.
 
         :param keyboard: Optional inline keyboard attached to the message.
         """
-        self._next_msg_seq(reply_to or group_openid)
-        body = self._build_text_body(content, reply_to)
+        body = self._build_text_body(content, reply_to, msg_seq=msg_seq)
         if reply_to:
             body["msg_id"] = reply_to
         if keyboard is not None:
@@ -2791,22 +3121,28 @@ class QQAdapter(BasePlatformAdapter):
         )
 
     def _build_text_body(
-            self, content: str, reply_to: Optional[str] = None
+            self,
+            content: str,
+            reply_to: Optional[str] = None,
+            *,
+            msg_seq: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Build the message body for C2C/group text sending."""
-        msg_seq = self._next_msg_seq(reply_to or "default")
+        resolved_msg_seq = (
+            msg_seq if msg_seq is not None else self._next_msg_seq(reply_to or "default")
+        )
 
         if self._markdown_support:
             body: Dict[str, Any] = {
                 "markdown": {"content": content[: self.MAX_MESSAGE_LENGTH]},
                 "msg_type": MSG_TYPE_MARKDOWN,
-                "msg_seq": msg_seq,
+                "msg_seq": resolved_msg_seq,
             }
         else:
             body = {
                 "content": content[: self.MAX_MESSAGE_LENGTH],
                 "msg_type": MSG_TYPE_TEXT,
-                "msg_seq": msg_seq,
+                "msg_seq": resolved_msg_seq,
             }
 
         if reply_to:
@@ -2978,7 +3314,7 @@ class QQAdapter(BasePlatformAdapter):
                 )
 
             # Send media message
-            msg_seq = self._next_msg_seq(chat_id)
+            msg_seq = self._next_msg_seq(reply_to or chat_id)
             body: Dict[str, Any] = {
                 "msg_type": MSG_TYPE_MEDIA,
                 "media": {"file_info": file_info},

@@ -35,34 +35,89 @@ import type { Theme } from '../theme.js'
 
 import { Md } from './markdown.js'
 
+const GUARD_SAMPLE_LEN = 64
+const FENCE_RE = /^(`{3,}|~{3,})(.*)$/
+
 export interface StreamScanState {
   /** Settled top-level block strings, in order. Append-only. */
   blocks: string[]
+  /** Open fenced code block descriptor (char + opening length), or null. */
+  codeFence: { char: '`' | '~'; len: number } | null
   /** Inside an unclosed ``` / ~~~ fence at the scan position. */
   codeOpen: boolean
+  /** Leading <=64 chars of the scanned prefix (O(1) turn-reuse / front-trim guard). */
+  headSample: string
   /** Non-null inside an unclosed display-math block at the scan position. */
   mathOpener: '$$' | '\\[' | null
-  /** Prefix whose complete lines have been scanned (kept as text so the reset
-   *  guard can confirm the scanned region — and thus fence state — still holds). */
-  scanned: string
+  /** Number of characters whose complete lines have been scanned. */
+  scannedLen: number
   /** Length of the committed prefix (blocks.join('').length). */
   settledLen: number
+  /** Trailing <=64 chars of the scanned prefix (O(1) prefix-extension guard). */
+  tailSample: string
 }
 
 export const createScanState = (): StreamScanState => ({
   blocks: [],
+  codeFence: null,
   codeOpen: false,
+  headSample: '',
   mathOpener: null,
-  scanned: '',
-  settledLen: 0
+  scannedLen: 0,
+  settledLen: 0,
+  tailSample: ''
 })
 
-// Fold one complete line into the fence/math state: ``` / ~~~ toggle the code
-// fence; `$$` / `\[` open display math unless the line also closes it; closers
-// count only against a pending opener; math inside an open code fence is inert.
+/** O(1) guard checking whether `text` still extends `state`'s scanned prefix. */
+export const canReuseScanState = (text: string, state: StreamScanState): boolean => {
+  if (state.scannedLen === 0) {
+    return true
+  }
+
+  if (text.length < state.scannedLen) {
+    return false
+  }
+
+  if (!text.startsWith(state.headSample)) {
+    return false
+  }
+
+  const tailStart = state.scannedLen - state.tailSample.length
+
+  return text.startsWith(state.tailSample, tailStart)
+}
+
+// Fold one complete line into the fence/math state: ``` / ~~~ open a code
+// fence recording {char, len}; closing requires the same char, length >= open
+// length, and no info string. `$$` / `\[` open display math unless the line
+// also closes it; closers count only against a pending opener; math inside an
+// open code fence is inert.
 const applyLine = (state: StreamScanState, line: string) => {
-  if (/^(?:`{3,}|~{3,})/.test(line)) {
-    state.codeOpen = !state.codeOpen
+  const fenceMatch = FENCE_RE.exec(line)
+
+  if (fenceMatch) {
+    const marker = fenceMatch[1]!
+    const rest = fenceMatch[2]!
+    const char = marker[0] as '`' | '~'
+    const len = marker.length
+
+    if (!state.codeFence) {
+      // CommonMark: backtick fence info strings cannot contain backticks
+      // (so ```inline``` stays an inline code span, not a fence opener).
+      if (char === '`' && rest.includes('`')) {
+        return
+      }
+
+      state.codeFence = { char, len }
+      state.codeOpen = true
+
+      return
+    }
+
+    if (char === state.codeFence.char && len >= state.codeFence.len && rest.length === 0) {
+      state.codeFence = null
+      state.codeOpen = false
+    }
 
     return
   }
@@ -89,7 +144,7 @@ const applyLine = (state: StreamScanState, line: string) => {
 // committed as empty <Md>s. Mutates `state`; re-calling with the same text is
 // a no-op (idempotent).
 export const advanceScan = (text: string, state: StreamScanState) => {
-  const start = state.scanned.length
+  const start = state.scannedLen
 
   let i = start
 
@@ -118,7 +173,13 @@ export const advanceScan = (text: string, state: StreamScanState) => {
   }
 
   if (i > start) {
-    state.scanned += text.slice(start, i)
+    state.scannedLen = i
+
+    if (state.headSample.length < GUARD_SAMPLE_LEN) {
+      state.headSample = text.slice(0, Math.min(i, GUARD_SAMPLE_LEN))
+    }
+
+    state.tailSample = text.slice(Math.max(0, i - GUARD_SAMPLE_LEN), i)
   }
 }
 
@@ -139,7 +200,7 @@ export const StreamingMd = memo(function StreamingMd({ cols, compact, t, text }:
 
   // Reset if `text` no longer extends the scanned prefix (turn reuse, or a
   // front-trim), which would invalidate the persisted fence state.
-  if (!text.startsWith(state.scanned)) {
+  if (!canReuseScanState(text, state)) {
     state = scanRef.current = createScanState()
   }
 

@@ -152,7 +152,10 @@ export const zh: Translations = {
       microphonePermission: '麦克风权限已被拒绝。',
       openaiRejectedApiKey: 'OpenAI 拒绝了该 API 密钥。',
       openaiRejectedApiKeyWithStatus: status => `OpenAI 拒绝了该 API 密钥 (${status} invalid_api_key)。`,
-      openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。'
+      openaiTtsNeedsKey: 'OpenAI TTS 需要 VOICE_TOOLS_OPENAI_KEY 或 OPENAI_API_KEY。',
+      rewindCompactedOrArchived: '这条早期消息已被压缩或归档，无法回退到此位置。',
+      rewindEmptyTranscriptRefused: '为防止清空整个会话记录，本次回退已被拦截。请先刷新会话后再试。',
+      rewindTargetMissing: '目标消息已不在当前会话历史中，请刷新或重新打开会话后再试。'
     },
     voice: {
       configureSpeechToText: '配置语音转文字后即可使用语音模式。',
@@ -1640,7 +1643,8 @@ export const zh: Translations = {
       phraseDescLabel: '仅用于界面提示文案的显示名称。',
       phrasePlaceholder: '例如：你好星猫 或 hey hermes',
       sherpaLangTitle: 'Sherpa 语言模型',
-      sherpaLangDesc: '自动模式会根据唤醒词自动选择中文 WenetSpeech（拼音）或英文 GigaSpeech（首次使用自动下载约 13 MB）。',
+      sherpaLangDesc:
+        '自动模式会根据唤醒词自动选择中文 WenetSpeech（拼音）或英文 GigaSpeech（首次使用自动下载约 13 MB）。',
       sherpaLangAuto: '自动识别（中 / 英）',
       sherpaLangZh: '中文（WenetSpeech 拼音）',
       sherpaLangEn: '英文（GigaSpeech）',
@@ -2642,8 +2646,14 @@ export const zh: Translations = {
       BLUEBUBBLES_ALLOW_ALL_USERS: { label: '允许所有 iMessage 用户', help: '为 true 时跳过 BlueBubbles 允许列表。' },
       MATTERMOST_ALLOW_ALL_USERS: { label: '允许所有 Mattermost 用户' },
       MATTERMOST_HOME_CHANNEL: { label: '主页频道' },
-      MATTERMOST_ALLOWED_CHANNELS: { label: '允许的频道 ID', help: '逗号分隔的频道白名单。设置后机器人仅在这些频道回复。' },
-      MATTERMOST_FREE_RESPONSE_CHANNELS: { label: '免 @ 提及频道 ID', help: '逗号分隔的频道 ID，在这些频道中无需 @ 提及即可回复。' },
+      MATTERMOST_ALLOWED_CHANNELS: {
+        label: '允许的频道 ID',
+        help: '逗号分隔的频道白名单。设置后机器人仅在这些频道回复。'
+      },
+      MATTERMOST_FREE_RESPONSE_CHANNELS: {
+        label: '免 @ 提及频道 ID',
+        help: '逗号分隔的频道 ID，在这些频道中无需 @ 提及即可回复。'
+      },
       MATTERMOST_REPLY_MODE: { label: '回复模式', help: 'thread（嵌套讨论串）或 off（普通消息）。默认 off。' },
       MATTERMOST_REQUIRE_MENTION: { label: '频道内需要 @ 提及', help: '默认 true；设为 false 则在所有频道自由回复。' },
       QQ_APP_ID: { label: 'QQ App ID', help: 'QQ 开放平台注册的应用 App ID。' },
@@ -2663,7 +2673,10 @@ export const zh: Translations = {
         placeholder: '粘贴 Slack 应用令牌'
       },
       SLACK_ALLOWED_USERS: { label: '允许的 Slack 用户 ID', help: '推荐。逗号分隔的 Slack 用户 ID。' },
-      SLACK_ALLOW_ALL_USERS: { label: '允许所有 Slack 用户', help: '仅用于开发。为 true 时允许任意 Slack 用户触发机器人。' },
+      SLACK_ALLOW_ALL_USERS: {
+        label: '允许所有 Slack 用户',
+        help: '仅用于开发。为 true 时允许任意 Slack 用户触发机器人。'
+      },
       SLACK_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认频道 ID（以 C 开头）。' },
       SLACK_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'Slack 主页频道的显示名称。' },
       SLACK_THREAD_REQUIRE_MENTION: { label: '讨论串内需要 @ 提及', help: '在 Slack 讨论串中要求显式 @ 提及才回复。' },
@@ -2675,7 +2688,10 @@ export const zh: Translations = {
       MATRIX_USER_ID: { label: '机器人用户 ID', placeholder: '@hermes:example.org' },
       MATRIX_PASSWORD: { label: 'Matrix 密码', help: 'Matrix 账户密码（可替代访问令牌）。' },
       MATRIX_ALLOWED_USERS: { label: '允许的 Matrix 用户 ID', help: '推荐。@user:server 格式的逗号分隔用户 ID。' },
-      MATRIX_ALLOW_ALL_USERS: { label: '允许所有 Matrix 用户', help: '仅用于开发。为 true 时允许任意 Matrix 用户触发机器人。' },
+      MATRIX_ALLOW_ALL_USERS: {
+        label: '允许所有 Matrix 用户',
+        help: '仅用于开发。为 true 时允许任意 Matrix 用户触发机器人。'
+      },
       MATRIX_HOME_CHANNEL: { label: '主页房间 ID', help: '定时任务与通知投递的默认房间 ID。' },
       MATRIX_HOME_CHANNEL_NAME: { label: '主页房间名称', help: 'Matrix 主页房间的显示名称。' },
       SIGNAL_HTTP_URL: {
@@ -2689,7 +2705,10 @@ export const zh: Translations = {
       WHATSAPP_MODE: { label: '桥接模式' },
       WHATSAPP_DM_POLICY: { label: '私聊授权策略', help: '控制 WhatsApp 私聊消息的授权方式。' },
       WHATSAPP_ALLOWED_USERS: { label: '允许的 WhatsApp 用户', help: '推荐。逗号分隔的电话号码或 WhatsApp ID。' },
-      WHATSAPP_ALLOW_ALL_USERS: { label: '允许所有 WhatsApp 用户', help: '仅用于开发。为 true 时允许任意 WhatsApp 用户触发机器人。' },
+      WHATSAPP_ALLOW_ALL_USERS: {
+        label: '允许所有 WhatsApp 用户',
+        help: '仅用于开发。为 true 时允许任意 WhatsApp 用户触发机器人。'
+      },
       WHATSAPP_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认聊天 ID。' },
       WHATSAPP_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'WhatsApp 主页频道的显示名称。' },
       HASS_URL: {
@@ -2703,8 +2722,16 @@ export const zh: Translations = {
       },
       EMAIL_ADDRESS: { label: '邮箱地址', help: '用于收发消息的电子邮箱地址。' },
       EMAIL_PASSWORD: { label: '邮箱密码 / 应用专用密码', help: '邮箱账户密码或应用专用密码。' },
-      EMAIL_IMAP_HOST: { label: 'IMAP 服务器', help: '用于拉取入站邮件的 IMAP 主机（例如 imap.gmail.com）。', placeholder: 'imap.gmail.com' },
-      EMAIL_SMTP_HOST: { label: 'SMTP 服务器', help: '用于发送回复邮件的 SMTP 主机（例如 smtp.gmail.com）。', placeholder: 'smtp.gmail.com' },
+      EMAIL_IMAP_HOST: {
+        label: 'IMAP 服务器',
+        help: '用于拉取入站邮件的 IMAP 主机（例如 imap.gmail.com）。',
+        placeholder: 'imap.gmail.com'
+      },
+      EMAIL_SMTP_HOST: {
+        label: 'SMTP 服务器',
+        help: '用于发送回复邮件的 SMTP 主机（例如 smtp.gmail.com）。',
+        placeholder: 'smtp.gmail.com'
+      },
       EMAIL_SMTP_PORT: { label: 'SMTP 端口', help: 'SMTP 服务端口（默认 587）。', placeholder: '587' },
       EMAIL_ALLOWED_USERS: { label: '允许的邮箱地址', help: '逗号分隔的允许与机器人交互的发件人邮箱。' },
       EMAIL_HOME_ADDRESS: { label: '默认收件邮箱', help: '定时任务与通知投递的默认邮箱地址。' },
@@ -2715,7 +2742,10 @@ export const zh: Translations = {
       SMS_HOME_CHANNEL: { label: '默认接收号码', help: '定时任务与通知投递的默认手机号。' },
       DINGTALK_CLIENT_ID: { label: '钉钉 Client ID（App Key）', help: '钉钉开放平台应用的 Client ID / App Key。' },
       DINGTALK_CLIENT_SECRET: { label: '钉钉 Client Secret', help: '钉钉开放平台应用的 Client Secret。' },
-      DINGTALK_WEBHOOK_URL: { label: '钉钉机器人 Webhook URL', help: '可选。用于跨平台或定时任务推送的群机器人 Webhook 地址。' },
+      DINGTALK_WEBHOOK_URL: {
+        label: '钉钉机器人 Webhook URL',
+        help: '可选。用于跨平台或定时任务推送的群机器人 Webhook 地址。'
+      },
       DINGTALK_ALLOWED_USERS: { label: '允许的钉钉用户', help: '逗号分隔的员工或发送者 ID（填 * 允许全部）。' },
       DINGTALK_HOME_CHANNEL: { label: '主页会话 ID', help: '定时任务与通知投递的默认会话 ID。' },
       DINGTALK_HOME_CHANNEL_NAME: { label: '主页会话名称', help: '钉钉主页会话的显示名称。' },
@@ -2723,7 +2753,11 @@ export const zh: Translations = {
       FEISHU_APP_SECRET: { label: '飞书 App Secret', help: '飞书 / Lark 开放平台应用的 App Secret。' },
       FEISHU_ENCRYPT_KEY: { label: '事件加密密钥（Encrypt Key）', help: '飞书 / Lark 事件订阅的加密密钥。' },
       FEISHU_VERIFICATION_TOKEN: { label: '校验令牌（Verification Token）', help: '飞书 / Lark 事件订阅的校验令牌。' },
-      FEISHU_DOMAIN: { label: '服务区域（feishu / lark）', help: '填 feishu（中国区）或 lark（国际版）。', placeholder: 'feishu' },
+      FEISHU_DOMAIN: {
+        label: '服务区域（feishu / lark）',
+        help: '填 feishu（中国区）或 lark（国际版）。',
+        placeholder: 'feishu'
+      },
       FEISHU_ALLOWED_USERS: { label: '允许的飞书用户 ID', help: '逗号分隔的允许交互的飞书用户 ID。' },
       FEISHU_ALLOW_ALL_USERS: { label: '允许所有飞书用户', help: '仅用于开发。为 true 时允许任意飞书用户触发机器人。' },
       FEISHU_HOME_CHANNEL: { label: '主页会话 ID', help: '定时任务与通知投递的默认聊天 ID。' },
@@ -2737,7 +2771,10 @@ export const zh: Translations = {
       WECOM_CALLBACK_CORP_SECRET: { label: '应用密钥（Corp Secret）', help: '企业微信自建应用的密钥。' },
       WECOM_CALLBACK_AGENT_ID: { label: '应用 Agent ID', help: '企业微信自建应用的 Agent ID。' },
       WECOM_CALLBACK_TOKEN: { label: '回调校验令牌（Token）', help: '企业微信回调配置的签名校验令牌。' },
-      WECOM_CALLBACK_ENCODING_AES_KEY: { label: '回调加密密钥（EncodingAESKey）', help: '用于企业微信回调消息加解密的 AES 密钥。' },
+      WECOM_CALLBACK_ENCODING_AES_KEY: {
+        label: '回调加密密钥（EncodingAESKey）',
+        help: '用于企业微信回调消息加解密的 AES 密钥。'
+      },
       WEIXIN_ACCOUNT_ID: { label: 'iLink 机器人账号 ID', help: '通过 `hermes gateway setup` 扫码登录获取的账号 ID。' },
       WEIXIN_TOKEN: { label: 'iLink 机器人令牌', help: '通过 `hermes gateway setup` 扫码登录获取的令牌。' },
       WEIXIN_BASE_URL: {
@@ -2747,7 +2784,11 @@ export const zh: Translations = {
       },
       API_SERVER_ENABLED: { label: '启用 API 服务器', help: '开启兼容 OpenAI 的 HTTP API 服务器。' },
       API_SERVER_KEY: { label: 'API 鉴权密钥', help: '访问本地 API 服务器所需的 Bearer 密钥。' },
-      API_SERVER_HOST: { label: '监听主机地址', help: 'API 服务器绑定的主机地址（默认 127.0.0.1）。', placeholder: '127.0.0.1' },
+      API_SERVER_HOST: {
+        label: '监听主机地址',
+        help: 'API 服务器绑定的主机地址（默认 127.0.0.1）。',
+        placeholder: '127.0.0.1'
+      },
       API_SERVER_PORT: { label: '监听端口', help: 'API 服务器监听的端口号。' },
       API_SERVER_MODEL_NAME: { label: '对外暴露的模型名称', help: '在 OpenAI 兼容接口中展示的模型标识名。' },
       WEBHOOK_ENABLED: { label: '启用 Webhook 接收器', help: '开启 HTTP Webhook 事件接收服务。' },
@@ -2757,9 +2798,18 @@ export const zh: Translations = {
         label: '服务账号 JSON 路径或内容',
         help: 'Google 服务账号密钥文件路径或内联 JSON；留空则在 Cloud Run / GCE 上使用 ADC。'
       },
-      GOOGLE_CHAT_HTTP_EVENTS_URL: { label: 'HTTP 事件回调地址', help: '用于接收 Google Chat 消息事件的鉴权 HTTP 端点。' },
-      GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE: { label: 'HTTP 事件令牌受众（Audience）', help: 'Google 签名 Bearer 令牌的预期 Audience，默认与回调 URL 相同。' },
-      GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL: { label: '事件服务账号邮箱', help: 'HTTP 事件 Bearer 令牌对应的预期服务账号邮箱。' },
+      GOOGLE_CHAT_HTTP_EVENTS_URL: {
+        label: 'HTTP 事件回调地址',
+        help: '用于接收 Google Chat 消息事件的鉴权 HTTP 端点。'
+      },
+      GOOGLE_CHAT_HTTP_EVENTS_AUDIENCE: {
+        label: 'HTTP 事件令牌受众（Audience）',
+        help: 'Google 签名 Bearer 令牌的预期 Audience，默认与回调 URL 相同。'
+      },
+      GOOGLE_CHAT_HTTP_EVENTS_SERVICE_ACCOUNT_EMAIL: {
+        label: '事件服务账号邮箱',
+        help: 'HTTP 事件 Bearer 令牌对应的预期服务账号邮箱。'
+      },
       GOOGLE_CHAT_PROJECT_ID: { label: 'GCP 项目 ID', help: '用于 Pub/Sub 拉取模式的 Google Cloud 项目 ID。' },
       GOOGLE_CHAT_SUBSCRIPTION_NAME: { label: 'Pub/Sub 订阅名称', help: '可选。用于拉取入站事件的 Pub/Sub 订阅路径。' },
       GOOGLE_CHAT_ALLOWED_USERS: { label: '允许的用户邮箱', help: '逗号分隔的允许与机器人交互的用户邮箱。' },
@@ -2768,14 +2818,33 @@ export const zh: Translations = {
       TEAMS_CLIENT_SECRET: { label: 'Teams / Azure AD 客户端密钥', help: 'Azure AD 应用的 Client Secret。' },
       TEAMS_TENANT_ID: { label: 'Azure AD 租户 ID', help: '托管机器人应用的 Azure AD Tenant ID。' },
       TEAMS_HOST: { label: 'Webhook 监听主机', help: 'Webhook 绑定主机（留空默认监听全部 IPv4/IPv6 接口）。' },
-      TEAMS_PORT: { label: 'Webhook 监听端口', help: 'Webhook 监听端口（Bot Framework 默认 3978）。', placeholder: '3978' },
+      TEAMS_PORT: {
+        label: 'Webhook 监听端口',
+        help: 'Webhook 监听端口（Bot Framework 默认 3978）。',
+        placeholder: '3978'
+      },
       TEAMS_ALLOWED_USERS: { label: '允许的 Teams 用户', help: '逗号分隔的 Teams 用户 ID 或 UPN。' },
-      TEAMS_ALLOW_ALL_USERS: { label: '允许所有 Teams 用户', help: '仅用于开发。为 true 时允许任意 Teams 用户触发机器人。' },
+      TEAMS_ALLOW_ALL_USERS: {
+        label: '允许所有 Teams 用户',
+        help: '仅用于开发。为 true 时允许任意 Teams 用户触发机器人。'
+      },
       TEAMS_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认聊天或频道 ID。' },
       TEAMS_HOME_CHANNEL_NAME: { label: '主页频道名称', help: 'Teams 主页频道的显示名称。' },
-      IRC_SERVER: { label: 'IRC 服务器', help: 'IRC 服务器主机名（例如 irc.libera.chat）。', placeholder: 'irc.libera.chat' },
-      IRC_CHANNEL: { label: 'IRC 频道', help: '要加入的频道名称（例如 #hermes，多个用逗号分隔）。', placeholder: '#hermes' },
-      IRC_NICKNAME: { label: '机器人昵称', help: '在 IRC 上的机器人昵称（默认 hermes-bot）。', placeholder: 'hermes-bot' },
+      IRC_SERVER: {
+        label: 'IRC 服务器',
+        help: 'IRC 服务器主机名（例如 irc.libera.chat）。',
+        placeholder: 'irc.libera.chat'
+      },
+      IRC_CHANNEL: {
+        label: 'IRC 频道',
+        help: '要加入的频道名称（例如 #hermes，多个用逗号分隔）。',
+        placeholder: '#hermes'
+      },
+      IRC_NICKNAME: {
+        label: '机器人昵称',
+        help: '在 IRC 上的机器人昵称（默认 hermes-bot）。',
+        placeholder: 'hermes-bot'
+      },
       IRC_PORT: { label: 'IRC 端口', help: '服务器端口（TLS 默认 6697，非 TLS 默认 6667）。', placeholder: '6697' },
       IRC_USE_TLS: { label: '启用 TLS 加密', help: '设为 true 启用 TLS 连接（6697 端口默认开启）。' },
       IRC_SERVER_PASSWORD: { label: '服务器密码（可选）', help: '用于 IRC PASS 命令的服务器密码。' },
@@ -2783,18 +2852,31 @@ export const zh: Translations = {
       IRC_ALLOWED_USERS: { label: '允许的 IRC 昵称', help: '逗号分隔的允许与机器人对话的昵称。' },
       IRC_ALLOW_ALL_USERS: { label: '允许频道内所有用户', help: '仅用于开发。为 true 时允许频道中任何人对话。' },
       IRC_HOME_CHANNEL: { label: '主页频道', help: '定时任务与通知投递的目标频道（默认取 IRC_CHANNEL）。' },
-      LINE_CHANNEL_ACCESS_TOKEN: { label: 'LINE 频道访问令牌', help: '在 LINE Developers Console 获取的长期频道访问令牌。' },
+      LINE_CHANNEL_ACCESS_TOKEN: {
+        label: 'LINE 频道访问令牌',
+        help: '在 LINE Developers Console 获取的长期频道访问令牌。'
+      },
       LINE_CHANNEL_SECRET: { label: 'LINE 频道密钥', help: '用于验证 Webhook HMAC-SHA256 签名的频道密钥。' },
       LINE_HOST: { label: 'Webhook 监听主机', help: 'Webhook 绑定主机地址。' },
       LINE_PORT: { label: 'Webhook 监听端口', help: 'Webhook 监听端口（默认 8646）。', placeholder: '8646' },
-      LINE_PUBLIC_URL: { label: '公网 HTTPS 基础地址', help: '用于向 LINE 提供图片、音频、视频附件访问的公网 HTTPS URL。' },
+      LINE_PUBLIC_URL: {
+        label: '公网 HTTPS 基础地址',
+        help: '用于向 LINE 提供图片、音频、视频附件访问的公网 HTTPS URL。'
+      },
       LINE_ALLOWED_USERS: { label: '允许的 LINE 用户 ID', help: '逗号分隔的允许私聊的用户 ID（以 U 开头）。' },
       LINE_ALLOWED_GROUPS: { label: '允许的 LINE 群组 ID', help: '逗号分隔的群组 ID（以 C 开头）。' },
       LINE_ALLOWED_ROOMS: { label: '允许的 LINE 聊天室 ID', help: '逗号分隔的聊天室 ID（以 R 开头）。' },
       LINE_ALLOW_ALL_USERS: { label: '允许所有 LINE 用户', help: '仅用于开发。为 true 时关闭允许列表限制。' },
       LINE_HOME_CHANNEL: { label: '主页频道 ID', help: '定时任务与通知投递的默认用户、群组或聊天室 ID。' },
-      LINE_SLOW_RESPONSE_THRESHOLD: { label: '慢响应阈值（秒）', help: '触发延后拉取按钮的等待秒数（默认 45；设为 0 始终走 Push API）。' },
-      NTFY_SERVER_URL: { label: 'ntfy 服务器地址', help: 'ntfy 服务器 URL（默认 https://ntfy.sh）。', placeholder: 'https://ntfy.sh' },
+      LINE_SLOW_RESPONSE_THRESHOLD: {
+        label: '慢响应阈值（秒）',
+        help: '触发延后拉取按钮的等待秒数（默认 45；设为 0 始终走 Push API）。'
+      },
+      NTFY_SERVER_URL: {
+        label: 'ntfy 服务器地址',
+        help: 'ntfy 服务器 URL（默认 https://ntfy.sh）。',
+        placeholder: 'https://ntfy.sh'
+      },
       NTFY_TOPIC: { label: '订阅主题', help: '要订阅的 ntfy 主题名（例如 hermes-in）。' },
       NTFY_PUBLISH_TOPIC: { label: '发布主题（可选）', help: '发送回复的目标主题（默认与订阅主题相同）。' },
       NTFY_TOKEN: { label: '认证令牌（可选）', help: 'Bearer 令牌或 Basic 认证的 user:pass。' },
@@ -2807,18 +2889,31 @@ export const zh: Translations = {
       PHOTON_PROJECT_SECRET: { label: 'Photon 项目密钥', help: '与 Spectrum 项目 ID 配对的密钥。' },
       PHOTON_ALLOWED_USERS: { label: '允许的手机号', help: '逗号分隔的 E.164 格式手机号。' },
       PHOTON_ALLOW_ALL_USERS: { label: '允许所有发送者', help: '仅用于开发。为 true 时关闭允许列表。' },
-      PHOTON_HOME_CHANNEL: { label: '默认 Photon 目标', help: '定时任务投递目标：Spectrum 空间 ID、私聊 GUID 或 E.164 手机号。' },
+      PHOTON_HOME_CHANNEL: {
+        label: '默认 Photon 目标',
+        help: '定时任务投递目标：Spectrum 空间 ID、私聊 GUID 或 E.164 手机号。'
+      },
       PHOTON_HOME_CHANNEL_NAME: { label: '主页频道名称', help: '主页频道的可读显示名称。' },
       RAFT_PROFILE: { label: 'Raft 智能体配置档', help: 'Raft 智能体配置档标识，设置后将自动启用适配器。' },
-      SIMPLEX_WS_URL: { label: 'SimpleX WebSocket 地址', help: '本地 simplex-chat 守护进程的 WebSocket URL（例如 ws://127.0.0.1:5225）。', placeholder: 'ws://127.0.0.1:5225' },
+      SIMPLEX_WS_URL: {
+        label: 'SimpleX WebSocket 地址',
+        help: '本地 simplex-chat 守护进程的 WebSocket URL（例如 ws://127.0.0.1:5225）。',
+        placeholder: 'ws://127.0.0.1:5225'
+      },
       SIMPLEX_ALLOWED_USERS: { label: '允许的联系人 ID', help: '逗号分隔的 SimpleX 联系人 ID。' },
       SIMPLEX_ALLOW_ALL_USERS: { label: '允许所有联系人', help: '仅用于开发。为 true 时禁用允许列表。' },
       SIMPLEX_AUTO_ACCEPT: { label: '自动接受好友请求', help: '自动接受入站联系人请求（默认 true）。' },
-      SIMPLEX_GROUP_ALLOWED: { label: '允许的群组 ID', help: '逗号分隔的 SimpleX 群组 ID（填 * 允许全部；留空默认忽略群消息）。' },
+      SIMPLEX_GROUP_ALLOWED: {
+        label: '允许的群组 ID',
+        help: '逗号分隔的 SimpleX 群组 ID（填 * 允许全部；留空默认忽略群消息）。'
+      },
       SIMPLEX_HOME_CHANNEL: { label: '主页联系人 / 群组 ID', help: '定时任务与通知投递的默认目标 ID。' },
       SIMPLEX_HOME_CHANNEL_NAME: { label: '主页频道名称', help: '主页频道的可读显示名称。' },
       A2A_PEER_TOKENS: { label: 'A2A 对端令牌列表', help: '按对端分配的 Bearer 令牌（例如 alice:tok1,bob:tok2）。' },
-      A2A_BEARER_TOKEN: { label: 'A2A 共享 Bearer 令牌', help: '入站 A2A 调用的共享令牌；未设置时仅绑定本地 127.0.0.1。' },
+      A2A_BEARER_TOKEN: {
+        label: 'A2A 共享 Bearer 令牌',
+        help: '入站 A2A 调用的共享令牌；未设置时仅绑定本地 127.0.0.1。'
+      },
       A2A_HOST: { label: 'A2A 监听主机', help: '默认 127.0.0.1；仅在配置了令牌并明确开启时放宽至 0.0.0.0。' },
       A2A_PORT: { label: 'A2A 监听端口', help: '入站 A2A 服务端口（默认 9900）。', placeholder: '9900' },
       A2A_AGENT_NAME: { label: 'A2A 智能体名称', help: '发布在 Agent Card 上的对外名称。' },
@@ -2854,7 +2949,8 @@ export const zh: Translations = {
       qqbot: '在 QQ 开放平台 (q.qq.com) 注册一个应用，复制 App ID 和 Client Secret。',
       api_server:
         '把 Hermes 暴露为兼容 OpenAI 的 API。设置一个鉴权密钥，然后把 Open WebUI / LobeChat 等指向 host:port。',
-      webhook: '运行一个 HTTP 服务器，供其他工具（GitHub、GitLab、自定义应用）发送 POST 请求。使用签名密钥验证请求签名。',
+      webhook:
+        '运行一个 HTTP 服务器，供其他工具（GitHub、GitLab、自定义应用）发送 POST 请求。使用签名密钥验证请求签名。',
       google_chat: '配置 Google 服务账号密钥与 HTTP 回调或 Cloud Pub/Sub 订阅，将 Google Chat 空间消息接入 Hermes。',
       teams: '在 Azure Portal 注册 Bot Framework 应用，填写客户端 ID、密钥与租户 ID，并配置回调端口。',
       irc: '填写 IRC 服务器、频道与机器人昵称，Hermes 将直接通过标准异步协议接入频道或私信。',

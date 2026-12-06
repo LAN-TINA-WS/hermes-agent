@@ -19,6 +19,11 @@ from utils import atomic_replace, fast_safe_load
 # pure ASCII (they become HTTP header values).
 _CREDENTIAL_SUFFIXES = ("_API_KEY", "_TOKEN", "_SECRET", "_KEY")
 
+# Path-valued env vars whose names happen to end with ``_KEY`` (e.g. an SSH
+# private key file path) and can legitimately contain non-ASCII characters such
+# as CJK Windows usernames. Shared with ``hermes_cli.config.save_env_value()``.
+_NON_ASCII_CREDENTIAL_EXEMPT_KEYS = frozenset({"TERMINAL_SSH_KEY"})
+
 # Names we've already warned about during this process, so repeated
 # load_hermes_dotenv() calls (user env + project env, gateway hot-reload,
 # tests) don't spam the same warning multiple times.
@@ -308,7 +313,10 @@ def _sanitize_loaded_credentials() -> None:
     provider-side "invalid API key" errors (see #6843).
     """
     for key, value in list(os.environ.items()):
-        if not any(key.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES):
+        upper = key.upper()
+        if upper in _NON_ASCII_CREDENTIAL_EXEMPT_KEYS:
+            continue
+        if not any(upper.endswith(suffix) for suffix in _CREDENTIAL_SUFFIXES):
             continue
         try:
             value.encode("ascii")

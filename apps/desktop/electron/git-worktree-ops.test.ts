@@ -12,6 +12,7 @@ import {
   listBaseBranches,
   listBranches,
   parseWorktrees,
+  removeWorktree,
   sanitizeBranch,
   switchBranch
 } from './git-worktree-ops'
@@ -447,5 +448,32 @@ test('addWorktree rejects option-injecting base refs such as origin/--upload-pac
     )
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('addWorktree, removeWorktree, and switchBranch enforce allowedRoots and dangerous target guards', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-wt-guard-'))
+  const allowedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-wt-allowed-'))
+
+  try {
+    await ensureGitRepo('git', dir)
+    const wt = await addWorktree(dir, { branch: 'feat-guard', name: 'feat-guard' }, 'git')
+
+    const outOfScopeGuard = { allowedRoots: [allowedDir], hermesHome: null, userData: null }
+    await assert.rejects(
+      addWorktree(dir, { branch: 'blocked', name: 'blocked' }, 'git', outOfScopeGuard),
+      /outside allowed workspace roots/i
+    )
+    await assert.rejects(
+      removeWorktree(dir, wt.path, { force: true }, 'git', outOfScopeGuard),
+      /outside allowed workspace roots/i
+    )
+    await assert.rejects(switchBranch(dir, 'main', 'git', outOfScopeGuard), /outside allowed workspace roots/i)
+
+    const hermesHomeGuard = { allowedRoots: [dir], hermesHome: dir, userData: null }
+    await assert.rejects(removeWorktree(dir, wt.path, { force: true }, 'git', hermesHomeGuard), /HERMES_HOME/i)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+    fs.rmSync(allowedDir, { recursive: true, force: true })
   }
 })

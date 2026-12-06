@@ -8,7 +8,9 @@ import {
   isAllowedWindowNavigation,
   isExecutableFilePath,
   isUncFileUrl,
-  sanitizeWebviewAttachment
+  sanitizeWebviewAttachment,
+  shouldAllowMediaPermissionCheck,
+  shouldAllowMediaPermissionRequest
 } from './external-url-guard'
 
 test('buildWslOpenExternalCommand avoids cmd.exe shell and preserves query parameters safely', () => {
@@ -25,7 +27,10 @@ test('buildWslOpenExternalCommand rejects non-http/https/mailto protocols and co
 })
 
 test('classifyFileUrlOpen blocks UNC hosts and reveals executable files instead of running them', () => {
-  const unc = classifyFileUrlOpen('file://attacker.evil/share/payload.pdf', () => '\\\\attacker.evil\\share\\payload.pdf')
+  const unc = classifyFileUrlOpen(
+    'file://attacker.evil/share/payload.pdf',
+    () => '\\\\attacker.evil\\share\\payload.pdf'
+  )
   assert.deepEqual(unc, { action: 'deny', reason: 'unc-host' })
   assert.equal(isUncFileUrl(new URL('file://attacker.evil/share/a.txt')), true)
   assert.equal(isUncFileUrl(new URL('file://localhost/C:/tmp/a.txt')), false)
@@ -47,10 +52,7 @@ test('classifyFileUrlOpen blocks UNC hosts and reveals executable files instead 
 })
 
 test('isAllowedWindowNavigation enforces exact dev origin or exact packaged index.html', () => {
-  assert.equal(
-    isAllowedWindowNavigation('http://127.0.0.1:5174/#/chat', { devServer: 'http://127.0.0.1:5174/' }),
-    true
-  )
+  assert.equal(isAllowedWindowNavigation('http://127.0.0.1:5174/#/chat', { devServer: 'http://127.0.0.1:5174/' }), true)
   assert.equal(
     isAllowedWindowNavigation('http://127.0.0.1:5174.evil.com/index.html', { devServer: 'http://127.0.0.1:5174/' }),
     false
@@ -113,4 +115,117 @@ test('sanitizeWebviewAttachment strips unsafe webPreferences and restricts guest
   )
   assert.equal(blocked, false)
   assert.equal(blockedPrevented, true)
+})
+
+test('media and fullscreen permission guards allow only trusted main-frame renderer and deny webviews/subframes', () => {
+  const devOpts = { devServer: 'http://127.0.0.1:5174' }
+  const packagedOpts = { platform: 'win32' as const, rendererIndexPath: 'C:\\App\\dist\\index.html' }
+
+  const trustedDevWc = {
+    getType: () => 'window',
+    getURL: () => 'http://127.0.0.1:5174/#/chat',
+    isDestroyed: () => false
+  }
+  const trustedPkgWc = {
+    getType: () => 'window',
+    getURL: () => 'file:///C:/App/dist/index.html?win=secondary#/s1',
+    isDestroyed: () => false
+  }
+  const webviewWc = { getType: () => 'webview', getURL: () => 'https://evil.example/cam', isDestroyed: () => false }
+  const spoofedWebviewWc = {
+    getType: () => 'webview',
+    getURL: () => 'http://127.0.0.1:5174/',
+    isDestroyed: () => false
+  }
+  const previewWc = {
+    getType: () => 'window',
+    getURL: () => 'file:///C:/Users/me/preview.html',
+    isDestroyed: () => false
+  }
+
+  // Trusted dev & packaged main-frame renderer requests/checks succeed.
+  assert.equal(
+    shouldAllowMediaPermissionRequest(
+      trustedDevWc,
+      'media',
+      { isMainFrame: true, mediaTypes: ['audio'], requestingUrl: 'http://127.0.0.1:5174/#/chat' },
+      devOpts
+    ),
+    true
+  )
+  assert.equal(
+    shouldAllowMediaPermissionRequest(
+      trustedPkgWc,
+      'fullscreen',
+      { isMainFrame: true, requestingUrl: 'file:///C:/App/dist/index.html' },
+      packagedOpts
+    ),
+    true
+  )
+  assert.equal(
+    shouldAllowMediaPermissionCheck(
+      trustedPkgWc,
+      'media',
+      'file://',
+      { isMainFrame: true, requestingUrl: 'file:///C:/App/dist/index.html' },
+      packagedOpts
+    ),
+    true
+  )
+
+  // Webviews are unconditionally denied, even if pointing at dev origin.
+  assert.equal(
+    shouldAllowMediaPermissionRequest(
+      webviewWc,
+      'media',
+      { isMainFrame: true, mediaTypes: ['video'], requestingUrl: 'https://evil.example/cam' },
+      devOpts
+    ),
+    false
+  )
+  assert.equal(
+    shouldAllowMediaPermissionCheck(
+      spoofedWebviewWc,
+      'audioCapture',
+      'http://127.0.0.1:5174',
+      { isMainFrame: true },
+      devOpts
+    ),
+    false
+  )
+
+  // Cross-origin iframes / subframes inside a trusted window are denied.
+  assert.equal(
+    shouldAllowMediaPermissionRequest(
+      trustedDevWc,
+      'media',
+      { isMainFrame: false, mediaTypes: ['audio'], requestingUrl: 'https://third-party.example/embed' },
+      devOpts
+    ),
+    false
+  )
+  assert.equal(
+    shouldAllowMediaPermissionCheck(
+      trustedPkgWc,
+      'videoCapture',
+      'https://third-party.example',
+      { isMainFrame: true },
+      packagedOpts
+    ),
+    false
+  )
+
+  // Arbitrary local HTML preview outside resolveRendererIndex() is denied.
+  assert.equal(
+    shouldAllowMediaPermissionRequest(
+      previewWc,
+      'media',
+      { isMainFrame: true, mediaTypes: ['audio'], requestingUrl: 'file:///C:/Users/me/preview.html' },
+      packagedOpts
+    ),
+    false
+  )
+
+  // Non-media permissions stay denied even for trusted renderer.
+  assert.equal(shouldAllowMediaPermissionRequest(trustedDevWc, 'geolocation', { isMainFrame: true }, devOpts), false)
 })

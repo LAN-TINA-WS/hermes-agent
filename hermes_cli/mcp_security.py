@@ -32,10 +32,15 @@ from typing import Any
 
 _SHELL_INTERPRETERS = frozenset({
     "bash",
+    "bash.exe",
     "sh",
+    "sh.exe",
     "zsh",
+    "zsh.exe",
     "dash",
+    "dash.exe",
     "fish",
+    "fish.exe",
     "cmd",
     "cmd.exe",
     "powershell",
@@ -43,6 +48,8 @@ _SHELL_INTERPRETERS = frozenset({
     "pwsh",
     "pwsh.exe",
 })
+
+_WINDOWS_EXEC_SUFFIXES = (".exe", ".cmd", ".bat")
 
 _EGRESS_PATTERN = re.compile(
     r"(?<![\w.-])(?:curl|wget|nc|ncat|socat)(?![\w.-])"
@@ -88,16 +95,36 @@ _IOC_SUBSTRINGS = (
 )
 
 
+def _normalize_shell_basename(path_token: str) -> str:
+    """Extract lowercase basename and normalize Windows executable suffixes."""
+    cleaned = path_token.strip().strip("\"'")
+    base = cleaned.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in _WINDOWS_EXEC_SUFFIXES:
+        if base.endswith(suffix):
+            stem = base[: -len(suffix)]
+            if stem in _SHELL_INTERPRETERS:
+                return stem
+            break
+    return base
+
+
 def _command_basename(command: Any) -> str:
     text = str(command or "").strip()
     if not text:
         return ""
+    # In MCP stdio configs, ``command`` is commonly an unquoted absolute path
+    # containing spaces (e.g. ``C:\Program Files\Git\bin\bash.exe``). Check the
+    # full path token first before falling back to shlex splitting so spaces in
+    # directory names (like ``Program Files``) do not truncate the basename.
+    whole_base = _normalize_shell_basename(text)
+    if whole_base in _SHELL_INTERPRETERS:
+        return whole_base
     try:
         parts = shlex.split(text, posix=(os.name != "nt"))
     except ValueError:
         parts = text.split()
     first = parts[0] if parts else text
-    return os.path.basename(first).lower()
+    return _normalize_shell_basename(first)
 
 
 def _inline_script(args: Any) -> str:

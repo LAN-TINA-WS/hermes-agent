@@ -13,7 +13,8 @@ import simpleGit from 'simple-git'
 
 import { assertSafeGitRevision } from './git-ref-validation'
 import { findGitRootAsync } from './git-root'
-import { resolveRequestedPathForIpc } from './hardening'
+import { rejectUnsafePathSyntax, resolveRequestedPathForIpc, sensitiveFileBlockReason } from './hardening'
+import { assertSafeMutatingGitRepoPath, type GitMutationGuardOptions, isPathInsideRoot } from './ipc-security'
 import { isWslUncPath, resolveLocalReadPath } from './wsl-path-bridge'
 
 const COMMIT_CONTEXT_DIFF_MAX_CHARS = 120_000
@@ -463,6 +464,97 @@ function capReviewDiff(diff: string): string {
   return capText(diff, REVIEW_DIFF_MAX_CHARS, 'diff truncated (output exceeded 2 MB limit)')
 }
 
+function assertSafeRepoRelativeFilePath(
+  cwd: string,
+  rawFilePath: unknown,
+  purpose: string,
+  options: { blockSensitive?: boolean } = {}
+): { relPath: string; resolvedTarget: string } {
+  const raw = rejectUnsafePathSyntax(rawFilePath, purpose)
+
+  if (
+    /^file:/i.test(raw) ||
+    raw === '~' ||
+    raw.startsWith('~/') ||
+    raw.startsWith('~\\') ||
+    path.isAbsolute(raw) ||
+    path.win32.isAbsolute(raw) ||
+    path.posix.isAbsolute(raw) ||
+    /^[A-Za-z]:/.test(raw)
+  ) {
+    throw new Error(`${purpose} blocked: absolute or home-relative file paths are not allowed.`)
+  }
+
+  const segments = raw.replace(/\\/g, '/').split('/')
+
+  if (segments.some(segment => segment === '..')) {
+    throw new Error(`${purpose} blocked: path traversal ("..") is not allowed.`)
+  }
+
+  const resolvedTarget = path.resolve(cwd, raw)
+
+  if (!isPathInsideRoot(resolvedTarget, cwd)) {
+    throw new Error(`${purpose} blocked: file path escapes repository root.`)
+  }
+
+  if (options.blockSensitive !== false) {
+    const rawSensitive = sensitiveFileBlockReason(raw)
+
+    if (rawSensitive) {
+      throw new Error(`${purpose} blocked for sensitive file: ${rawSensitive}`)
+    }
+
+    const resolvedSensitive = sensitiveFileBlockReason(resolvedTarget)
+
+    if (resolvedSensitive) {
+      throw new Error(`${purpose} blocked for sensitive file: ${resolvedSensitive}`)
+    }
+  }
+
+  return { relPath: raw, resolvedTarget }
+}
+
+async function assertExistingTargetContainment(
+  cwd: string,
+  resolvedTarget: string,
+  purpose: string,
+  options: { blockSensitive?: boolean } = {}
+): Promise<{ realCwd: string; realTarget: string } | null> {
+  const realCwd = await fs.realpath(cwd)
+  let stat: fsSync.Stats
+
+  try {
+    stat = await fs.stat(resolvedTarget)
+  } catch (error: any) {
+    if (error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      return null
+    }
+
+    throw error
+  }
+
+  if (!stat.isFile()) {
+    return null
+  }
+
+  const realTarget = await fs.realpath(resolvedTarget)
+  rejectUnsafePathSyntax(realTarget, purpose, { allowWslUnc: isWslUncPath(realCwd) })
+
+  if (!isPathInsideRoot(realTarget, realCwd)) {
+    throw new Error(`${purpose} blocked: resolved file path escapes repository root.`)
+  }
+
+  if (options.blockSensitive !== false) {
+    const realSensitive = sensitiveFileBlockReason(realTarget)
+
+    if (realSensitive) {
+      throw new Error(`${purpose} blocked for sensitive file: ${realSensitive}`)
+    }
+  }
+
+  return { realCwd, realTarget }
+}
+
 async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
   let cwd
 
@@ -471,6 +563,13 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
   } catch {
     return ''
   }
+
+  const { relPath, resolvedTarget } = assertSafeRepoRelativeFilePath(cwd, filePath, 'Review diff', {
+    blockSensitive: true
+  })
+  const existingTarget = await assertExistingTargetContainment(cwd, resolvedTarget, 'Review diff', {
+    blockSensitive: true
+  })
 
   const git = gitFor(cwd, gitBin)
   const safe = args => git.diff(args).catch(() => '')
@@ -484,7 +583,7 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
 
     const base = assertSafeGitRevision(rawBase, 'base ref')
 
-    return capReviewDiff(await safe([`${base}...HEAD`, '--', filePath]))
+    return capReviewDiff(await safe([`${base}...HEAD`, '--', relPath]))
   }
 
   if (scope === 'lastTurn') {
@@ -494,17 +593,21 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
 
     const safeBase = assertSafeGitRevision(baseRef, 'base ref')
 
-    return capReviewDiff(await safe([safeBase, '--', filePath]))
+    return capReviewDiff(await safe([safeBase, '--', relPath]))
   }
 
   if (staged) {
-    return capReviewDiff(await safe(['--cached', '--', filePath]))
+    return capReviewDiff(await safe(['--cached', '--', relPath]))
   }
 
-  const worktree = await safe(['--', filePath])
+  const worktree = await safe(['--', relPath])
 
   if (worktree.trim()) {
     return capReviewDiff(worktree)
+  }
+
+  if (!existingTarget) {
+    return ''
   }
 
   // Untracked file: no worktree diff exists, so synthesize an all-add diff via
@@ -513,8 +616,8 @@ async function reviewDiff(repoPath, filePath, scope, baseRef, staged, gitBin) {
   const synthetic = await new Promise<string>(resolve => {
     execFile(
       gitBin || 'git',
-      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', filePath],
-      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
+      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', relPath],
+      { cwd: existingTarget.realCwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
       (_err, stdout) => resolve(String(stdout || ''))
     )
   })
@@ -535,8 +638,15 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
     return ''
   }
 
+  const { relPath, resolvedTarget } = assertSafeRepoRelativeFilePath(cwd, filePath, 'File diff', {
+    blockSensitive: true
+  })
+  const existingTarget = await assertExistingTargetContainment(cwd, resolvedTarget, 'File diff', {
+    blockSensitive: true
+  })
+
   const git = gitFor(cwd, gitBin)
-  const head = await git.diff(['HEAD', '--', filePath]).catch(() => '')
+  const head = await git.diff(['HEAD', '--', relPath]).catch(() => '')
 
   if (head.trim()) {
     return capReviewDiff(head)
@@ -544,17 +654,17 @@ async function fileDiffVsHead(repoPath, filePath, gitBin) {
 
   // No tracked changes vs HEAD. Only synthesize an all-add diff for a file git
   // doesn't know yet; a clean tracked file must return empty.
-  const status = await git.raw(['status', '--porcelain', '--', filePath]).catch(() => '')
+  const status = await git.raw(['status', '--porcelain', '--', relPath]).catch(() => '')
 
-  if (!status.trim().startsWith('??')) {
+  if (!status.trim().startsWith('??') || !existingTarget) {
     return ''
   }
 
   const synthetic = await new Promise<string>(resolve => {
     execFile(
       gitBin || 'git',
-      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', filePath],
-      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
+      ['-c', 'core.quotepath=false', 'diff', '--no-index', '--', '/dev/null', relPath],
+      { cwd: existingTarget.realCwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
       (_err, stdout) => resolve(String(stdout || ''))
     )
   })
@@ -572,28 +682,36 @@ async function hasHeadCommit(git): Promise<boolean> {
   }
 }
 
-async function reviewStage(repoPath, filePath, gitBin) {
+async function reviewStage(repoPath, filePath, gitBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review stage')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review stage' })
+  const safePath = filePath
+    ? assertSafeRepoRelativeFilePath(cwd, filePath, 'Review stage', { blockSensitive: false }).relPath
+    : null
 
-  await gitFor(cwd, gitBin).raw(filePath ? ['add', '--', filePath] : ['add', '-A'])
+  await gitFor(cwd, gitBin).raw(safePath ? ['add', '--', safePath] : ['add', '-A'])
   invalidateRepoStatusCache(cwd)
 
   return { ok: true }
 }
 
-async function reviewUnstage(repoPath, filePath, gitBin) {
+async function reviewUnstage(repoPath, filePath, gitBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review unstage')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review unstage' })
+  const safePath = filePath
+    ? assertSafeRepoRelativeFilePath(cwd, filePath, 'Review unstage', { blockSensitive: false }).relPath
+    : null
   const git = gitFor(cwd, gitBin)
 
   try {
     if (await hasHeadCommit(git)) {
-      await git.raw(filePath ? ['reset', '-q', 'HEAD', '--', filePath] : ['reset', '-q', 'HEAD'])
+      await git.raw(safePath ? ['reset', '-q', 'HEAD', '--', safePath] : ['reset', '-q', 'HEAD'])
     } else {
       // Unborn HEAD (fresh repo with 0 commits): `git reset HEAD` fails with
       // "ambiguous argument 'HEAD'". Remove entries from the index directly.
       await git.raw(
-        filePath
-          ? ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', filePath]
+        safePath
+          ? ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', safePath]
           : ['rm', '--cached', '-r', '-q', '--ignore-unmatch', '.']
       )
     }
@@ -607,29 +725,33 @@ async function reviewUnstage(repoPath, filePath, gitBin) {
 // Discard changes back to the committed state. Destructive — the renderer
 // confirms first. Restores tracked files, unstages staged new files, and removes
 // untracked ones, propagating real filesystem/lock errors instead of swallowing them.
-async function reviewRevert(repoPath, filePath, gitBin) {
+async function reviewRevert(repoPath, filePath, gitBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review revert')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review revert' })
+  const safePath = filePath
+    ? assertSafeRepoRelativeFilePath(cwd, filePath, 'Review revert', { blockSensitive: false }).relPath
+    : null
   const git = gitFor(cwd, gitBin)
   const hasHead = await hasHeadCommit(git)
 
   try {
-    if (filePath) {
+    if (safePath) {
       const existsInHead =
         hasHead &&
         Boolean(
           await git
-            .raw(['cat-file', '-e', `HEAD:${filePath}`])
+            .raw(['cat-file', '-e', `HEAD:${safePath}`])
             .then(() => true)
             .catch(() => false)
         )
 
       if (existsInHead) {
-        await git.raw(['checkout', 'HEAD', '--', filePath])
+        await git.raw(['checkout', 'HEAD', '--', safePath])
       } else {
         // Staged new file (absent from HEAD) or untracked file: remove from
         // index first so `clean -fd` actually deletes it on disk.
-        await git.raw(['rm', '-f', '--cached', '-r', '--ignore-unmatch', '--', filePath])
-        await git.raw(['clean', '-fd', '--', filePath])
+        await git.raw(['rm', '-f', '--cached', '-r', '--ignore-unmatch', '--', safePath])
+        await git.raw(['clean', '-fd', '--', safePath])
       }
     } else if (hasHead) {
       await git.raw(['reset', '--hard', 'HEAD'])
@@ -655,8 +777,13 @@ async function reviewRevParse(repoPath, ref, gitBin) {
     return null
   }
 
+  const safeRef =
+    ref !== undefined && ref !== null && String(ref).trim() !== ''
+      ? assertSafeGitRevision(ref, 'rev-parse ref')
+      : 'HEAD'
+
   try {
-    return (await gitFor(cwd, gitBin).revparse([ref || 'HEAD'])).trim() || null
+    return (await gitFor(cwd, gitBin).revparse([safeRef])).trim() || null
   } catch {
     return null
   }
@@ -677,8 +804,9 @@ async function pushCurrentBranch(git, status): Promise<void> {
 // Commit the working tree. Mirrors VS Code: if nothing is staged, stage
 // everything first ("commit all"), then commit. Optionally push afterward,
 // setting upstream on the first push.
-async function reviewCommit(repoPath, message, push, gitBin) {
+async function reviewCommit(repoPath, message, push, gitBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review commit')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review commit' })
   const git = gitFor(cwd, gitBin)
 
   try {
@@ -754,8 +882,9 @@ async function reviewCommitContext(repoPath, gitBin) {
   return { diff: diff || '', recent: String(recent || '').trim() }
 }
 
-async function reviewPush(repoPath, gitBin) {
+async function reviewPush(repoPath, gitBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review push')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review push' })
   const git = gitFor(cwd, gitBin)
 
   try {
@@ -804,10 +933,11 @@ async function reviewShipInfo(repoPath, ghBin) {
 
 // Create a PR for the current branch (pushing first so gh has a remote ref),
 // letting gh fill title/body from the commits. Returns the new PR url.
-async function reviewCreatePr(repoPath, gitBin, ghBin) {
+async function reviewCreatePr(repoPath, gitBin, ghBin, guard?: GitMutationGuardOptions) {
   const { cwd } = await resolveRepoCwd(repoPath, 'Review create PR')
+  await assertSafeMutatingGitRepoPath(cwd, { ...(guard ?? {}), purpose: 'Review create PR' })
 
-  await reviewPush(repoPath, gitBin).catch(() => undefined)
+  await reviewPush(repoPath, gitBin, guard).catch(() => undefined)
 
   const created = await runGh(['pr', 'create', '--fill'], cwd, ghBin)
 

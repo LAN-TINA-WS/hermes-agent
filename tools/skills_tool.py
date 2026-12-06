@@ -100,6 +100,7 @@ logger = logging.getLogger(__name__)
 #     bump only the file's mtime, invisible to any directory signature.
 # skip_disabled True/False are cached separately.
 _SKILLS_CACHE: dict = {}          # {(base_key, skills_dir): (signature, timestamp, skills_list)}
+_SKILL_LOOKUP_INDEX_CACHE: dict = {}  # {dir_key: (signature, timestamp, {name: [(skill_dir, skill_md), ...]})}
 _SKILLS_CACHE_LOCK = threading.Lock()
 _SKILLS_CACHE_TTL_SECONDS = 120.0
 _SKILLS_CACHE_MAX_ENTRIES = 32
@@ -108,9 +109,171 @@ _SKILLS_CACHE_KEY_FILTERED = "filtered"
 
 
 def invalidate_skills_cache() -> None:
-    """Clear the in-memory skill discovery cache after skill mutations."""
+    """Clear the in-memory skill discovery and lookup caches after skill mutations."""
     with _SKILLS_CACHE_LOCK:
         _SKILLS_CACHE.clear()
+        _SKILL_LOOKUP_INDEX_CACHE.clear()
+
+
+_FAST_FM_NAME_RE = re.compile(r"^name:[ \t]*([^\r\n#]+)", re.MULTILINE)
+_YAML_COMPLEX_CHARS = set("'\"|>[{:,&*!?%")
+
+
+def _extract_frontmatter_name_fast(skill_md: Path) -> Optional[str]:
+    """Fast frontmatter ``name:`` extractor avoiding full YAML parsing on simple headers."""
+    try:
+        with open(skill_md, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(4096)
+    except OSError:
+        return None
+    if head.startswith("\ufeff"):
+        head = head[1:]
+    if not (head.startswith("---\n") or head.startswith("---\r\n")):
+        return None
+    close_idx = head.find("\n---", 3)
+    if close_idx != -1:
+        fm_block = head[4:close_idx]
+        m = _FAST_FM_NAME_RE.search(fm_block)
+        if not m:
+            return None
+        raw_val = m.group(1).strip()
+        if raw_val and not any(ch in _YAML_COMPLEX_CHARS for ch in raw_val):
+            return raw_val
+    # Fallback to full frontmatter parser for quoted/complex or >4KB frontmatter.
+    try:
+        fm, _ = _parse_frontmatter(skill_md.read_text(encoding="utf-8"))
+        val = fm.get("name")
+        return val if isinstance(val, str) and val else None
+    except Exception:
+        return None
+
+
+def _skill_lookup_dir_signature(search_dir: Path) -> tuple:
+    """Cheap mtime_ns signature for *search_dir* and its immediate entries."""
+    from agent.skill_utils import ORG_MIRROR_DIR_NAME, read_active_org_id
+
+    active_org = read_active_org_id(search_dir)
+    try:
+        root_mtime_ns = search_dir.stat().st_mtime_ns
+    except OSError:
+        return (str(search_dir), active_org, 0, ())
+    children: List[Tuple[str, int]] = []
+    try:
+        with os.scandir(search_dir) as it:
+            for entry in it:
+                name = entry.name
+                if name in _EXCLUDED_SKILL_DIRS:
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if entry.is_dir(follow_symlinks=False) or name.endswith(".md"):
+                    children.append((name, st.st_mtime_ns))
+    except OSError:
+        pass
+    if active_org:
+        org_dir = search_dir / ORG_MIRROR_DIR_NAME / active_org
+        try:
+            children.append((f"{ORG_MIRROR_DIR_NAME}/{active_org}", org_dir.stat().st_mtime_ns))
+        except OSError:
+            pass
+    children.sort()
+    return (str(search_dir), active_org, root_mtime_ns, tuple(children))
+
+
+def _build_dir_lookup_index(
+    search_dir: Path,
+) -> Dict[str, List[Tuple[Optional[Path], Path]]]:
+    """Walk *search_dir* once (pruning excluded/support/inactive-org dirs) and
+    build ``{name -> [(skill_dir, skill_md), ...]}`` for O(1) ``skill_view`` lookups.
+
+    Records:
+      - SKILL.md parent directory name
+      - SKILL.md YAML frontmatter ``name:`` (when distinct from parent dir name)
+      - Legacy flat ``<name>.md`` files (excluding ``SKILL.md`` and support paths)
+    """
+    from agent.skill_utils import (
+        ORG_MIRROR_DIR_NAME,
+        SKILL_SUPPORT_DIRS,
+        read_active_org_id,
+    )
+
+    skills_dir_str = str(search_dir)
+    active_org = read_active_org_id(search_dir)
+    org_root = os.path.join(skills_dir_str, ORG_MIRROR_DIR_NAME)
+
+    index: Dict[str, List[Tuple[Optional[Path], Path]]] = {}
+
+    for root, dirs, files in os.walk(skills_dir_str, followlinks=True):
+        has_skill_md = "SKILL.md" in files
+        if root == skills_dir_str and ORG_MIRROR_DIR_NAME in dirs and active_org is None:
+            dirs.remove(ORG_MIRROR_DIR_NAME)
+        elif root == org_root:
+            dirs[:] = [d for d in dirs if d == active_org]
+        dirs[:] = [
+            d
+            for d in dirs
+            if d not in _EXCLUDED_SKILL_DIRS
+            and not (has_skill_md and d in SKILL_SUPPORT_DIRS)
+        ]
+
+        if has_skill_md:
+            sdir = Path(root)
+            smd = sdir / "SKILL.md"
+            index.setdefault(sdir.name, []).append((sdir, smd))
+            fm_name = _extract_frontmatter_name_fast(smd)
+            if fm_name and fm_name != sdir.name:
+                index.setdefault(fm_name, []).append((sdir, smd))
+
+        for fname in files:
+            if fname == "SKILL.md" or not fname.endswith(".md"):
+                continue
+            fmd = Path(root) / fname
+            if _is_skill_support_path(fmd):
+                continue
+            stem = fname[:-3]
+            index.setdefault(stem, []).append((None, fmd))
+
+    for entries in index.values():
+        if len(entries) > 1:
+            entries.sort(key=lambda item: str(item[1]))
+    return index
+
+
+def _get_dir_lookup_index(
+    search_dir: Path,
+    *,
+    force_rebuild: bool = False,
+) -> Dict[str, List[Tuple[Optional[Path], Path]]]:
+    """Return an mtime-validated ``{name -> [(skill_dir, skill_md)]}`` index."""
+    cache_key = str(search_dir)
+    sig = _skill_lookup_dir_signature(search_dir)
+    now = time.monotonic()
+
+    if not force_rebuild:
+        with _SKILLS_CACHE_LOCK:
+            cached = _SKILL_LOOKUP_INDEX_CACHE.get(cache_key)
+        if (
+            cached is not None
+            and cached[0] == sig
+            and (now - cached[1]) < _SKILLS_CACHE_TTL_SECONDS
+        ):
+            return cached[2]
+
+    index = _build_dir_lookup_index(search_dir)
+    with _SKILLS_CACHE_LOCK:
+        if len(_SKILL_LOOKUP_INDEX_CACHE) >= _SKILLS_CACHE_MAX_ENTRIES:
+            expired = [
+                k for k, v in _SKILL_LOOKUP_INDEX_CACHE.items()
+                if (now - v[1]) >= _SKILLS_CACHE_TTL_SECONDS
+            ]
+            for k in expired:
+                _SKILL_LOOKUP_INDEX_CACHE.pop(k, None)
+            while len(_SKILL_LOOKUP_INDEX_CACHE) >= _SKILLS_CACHE_MAX_ENTRIES:
+                _SKILL_LOOKUP_INDEX_CACHE.pop(next(iter(_SKILL_LOOKUP_INDEX_CACHE)), None)
+        _SKILL_LOOKUP_INDEX_CACHE[cache_key] = (sig, now, index)
+    return index
 
 
 def _skills_scan_signature(dirs_to_scan, disabled) -> tuple:
@@ -1162,13 +1325,11 @@ def skill_view(
         skill_md = None
 
         # Collision detection: collect ALL candidates across every dir using
-        # every lookup strategy (direct path, recursive by parent dir name,
-        # legacy flat <name>.md). If more than one matches, refuse and tell
-        # the caller — silent shadowing of a local skill by a same-named
-        # external skill is a real bug class (`/skills` shows one, agent
-        # loaded the other) so we surface it loudly instead of guessing.
-        from agent.skill_utils import iter_skill_index_files
-
+        # every lookup strategy (direct path, recursive by parent dir name /
+        # frontmatter name, legacy flat <name>.md). If more than one matches,
+        # refuse and tell the caller — silent shadowing of a local skill by a
+        # same-named external skill is a real bug class (`/skills` shows one,
+        # agent loaded the other) so we surface it loudly instead of guessing.
         candidates: List[Tuple[Optional[Path], Path]] = []  # (skill_dir, skill_md)
         seen_md: set = set()
 
@@ -1215,32 +1376,18 @@ def skill_view(
                 ):
                     _record(None, categorized_path.with_suffix(".md"))
 
-            # Strategy 2: recursive by directory name (catches nested skills
-            # like "foundations/runtime/explore-codebase" called by bare name),
-            # plus frontmatter `name:` lookup. `skills_list()` exposes the
-            # frontmatter name, so `skill_view(name)` must accept it too even
-            # when the on-disk directory is a shorter category/alias.
-            for found_skill_md in iter_skill_index_files(search_dir, "SKILL.md"):
-                if found_skill_md.parent.name == name:
-                    _record(found_skill_md.parent, found_skill_md)
-                    continue
-                try:
-                    fm_content = found_skill_md.read_text(encoding="utf-8")
-                    fm, _ = _parse_frontmatter(fm_content)
-                except Exception:
-                    fm = {}
-                if fm.get("name") == name:
-                    _record(found_skill_md.parent, found_skill_md)
-
-            # Strategy 3: legacy flat <name>.md files anywhere under the dir.
-            # Exclude skill support docs: references/templates/assets/scripts
-            # are loaded through skill_view(skill, file_path=...) and must not
-            # shadow or collide with real skills that share the same basename.
-            for found_md in search_dir.rglob(f"{name}.md"):
-                if found_md.name != "SKILL.md" and not _is_skill_support_path(
-                    found_md
-                ):
-                    _record(None, found_md)
+            # Strategy 2 & 3: O(1) lookup in the mtime-keyed per-dir index
+            # covering nested SKILL.md dir names, frontmatter `name:`, and
+            # legacy flat `<name>.md` files (with excluded/support/inactive-org
+            # directories properly pruned).
+            dir_index = _get_dir_lookup_index(search_dir)
+            indexed_matches = dir_index.get(name, ())
+            if any(not smd.exists() for _, smd in indexed_matches):
+                dir_index = _get_dir_lookup_index(search_dir, force_rebuild=True)
+                indexed_matches = dir_index.get(name, ())
+            for sd, smd in indexed_matches:
+                if smd.exists():
+                    _record(sd, smd)
 
         if len(candidates) > 1:
             paths = [str(smd) for _, smd in candidates]

@@ -3282,7 +3282,7 @@ def run_conversation(
                     _cache_plan_provider_sig = _current_cache_sig
                     _needs_cache_redecorate = False
                 _initial_attempt_done = True
-                if tools_for_api == agent.tools:
+                if tools_for_api is agent.tools:
                     api_kwargs = agent._build_api_kwargs(api_messages)
                 else:
                     api_kwargs = agent._build_api_kwargs(
@@ -6588,20 +6588,21 @@ def run_conversation(
                     # exists; otherwise "trying fallback..." is a lie and the
                     # session looks like it's recovering when it's about to
                     # abort silently (#35314, #17446).
-                    if agent._has_pending_fallback():
-                        if classified.reason == FailoverReason.content_policy_blocked:
-                            agent._buffer_status("⚠️ Provider safety filter blocked this request — trying fallback...")
-                        elif classified.reason == FailoverReason.ssl_cert_verification:
-                            agent._buffer_status("⚠️ TLS certificate verification failed — trying fallback...")
-                        else:
-                            agent._buffer_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
-                    if agent._try_activate_fallback():
-                        active_system_prompt = _sync_failover_system_message(
-                            agent, api_messages, active_system_prompt)
-                        retry_count = 0
-                        compression_attempts = 0
-                        max_retries = _reset_retry_state_for_fallback(_retry, agent)
-                        continue
+                    if classified.should_fallback:
+                        if agent._has_pending_fallback():
+                            if classified.reason == FailoverReason.content_policy_blocked:
+                                agent._buffer_status("⚠️ Provider safety filter blocked this request — trying fallback...")
+                            elif classified.reason == FailoverReason.ssl_cert_verification:
+                                agent._buffer_status("⚠️ TLS certificate verification failed — trying fallback...")
+                            else:
+                                agent._buffer_status(f"⚠️ Non-retryable error (HTTP {status_code}) — trying fallback...")
+                        if agent._try_activate_fallback(reason=classified.reason):
+                            active_system_prompt = _sync_failover_system_message(
+                                agent, api_messages, active_system_prompt)
+                            retry_count = 0
+                            compression_attempts = 0
+                            max_retries = _reset_retry_state_for_fallback(_retry, agent)
+                            continue
                     if api_kwargs is not None:
                         agent._dump_api_request_debug(
                             api_kwargs, reason="non_retryable_client_error", error=api_error,
@@ -8603,6 +8604,9 @@ def run_conversation(
                                 agent, api_messages, active_system_prompt)
                             agent._empty_content_retries = 0
                             agent._malformed_response_retries = 0
+                            agent._thinking_prefill_retries = 0
+                            agent._ephemeral_tool_choice = None
+                            agent._ephemeral_reasoning_config = None
                             _reset_retry_state_for_fallback(_retry, agent)
                             agent._buffer_status(
                                 f"↻ Switched to fallback: {agent.model} "

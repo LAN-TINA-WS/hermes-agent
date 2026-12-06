@@ -4755,6 +4755,7 @@ def _refresh_provider_credentials(provider: str, *, previous_token: str = "") ->
             if not isinstance(base_url, str) or not base_url.strip():
                 return False
             _evict_cached_clients(normalized)
+            _evict_cached_clients("auto")
             return True
     except Exception as exc:
         logger.debug("Auxiliary provider credential refresh failed for %s: %s", normalized, exc)

@@ -132,10 +132,7 @@ export type FileUrlOpenDecision =
   | { action: 'reveal'; localPath: string; reason: 'executable-extension' }
   | { action: 'deny'; reason: 'invalid-url' | 'not-file' | 'unc-host' | 'unc-path' | 'invalid-path' }
 
-export function classifyFileUrlOpen(
-  rawUrl: string,
-  resolvePath: (fileUrl: string) => string
-): FileUrlOpenDecision {
+export function classifyFileUrlOpen(rawUrl: string, resolvePath: (fileUrl: string) => string): FileUrlOpenDecision {
   const raw = String(rawUrl || '').trim()
 
   if (!raw) {
@@ -283,6 +280,157 @@ export function sanitizeWebviewAttachment(
   }
 
   return true
+}
+
+export interface PermissionWebContentsLike {
+  getType?: () => string
+  getURL?: () => string
+  isDestroyed?: () => boolean
+}
+
+export interface PermissionDetailsLike {
+  embeddingOrigin?: string
+  isMainFrame?: boolean
+  mediaType?: string
+  mediaTypes?: string[]
+  requestingUrl?: string
+  securityOrigin?: string
+}
+
+function isAllowedPermissionOrigin(originRaw: string, options: WindowNavigationGuardOptions): boolean {
+  const raw = String(originRaw || '').trim()
+
+  if (!raw) {
+    return true
+  }
+
+  const devServer = String(options.devServer || '').trim()
+
+  if (devServer) {
+    try {
+      const expected = new URL(devServer)
+      const actual = new URL(raw)
+
+      return actual.protocol === expected.protocol && actual.origin === expected.origin
+    } catch {
+      return false
+    }
+  }
+
+  // Packaged renderer loads from `file://` (matching `rendererIndexPath`).
+  // Chromium reports the security/requesting origin for `file://` main frames
+  // as `'file://'`, `'file:///'`, or `'null'`. Reject any non-file origin (e.g.
+  // `http://`, `https://`, `data:`, `blob:`) and validate full `file://` URLs.
+  if (raw === 'file://' || raw === 'file:///' || raw === 'null') {
+    return true
+  }
+
+  if (/^file:/i.test(raw)) {
+    return isAllowedWindowNavigation(raw, options)
+  }
+
+  return false
+}
+
+export function isTrustedRendererPermissionContext(
+  webContents: PermissionWebContentsLike | null | undefined,
+  options: WindowNavigationGuardOptions & {
+    details?: PermissionDetailsLike | null
+    requestingOrigin?: string | null
+  }
+): boolean {
+  if (!webContents || webContents.isDestroyed?.()) {
+    return false
+  }
+
+  if (typeof webContents.getType === 'function' && webContents.getType() === 'webview') {
+    return false
+  }
+
+  const details = options.details ?? null
+
+  if (details?.isMainFrame === false) {
+    return false
+  }
+
+  const wcUrl = typeof webContents.getURL === 'function' ? String(webContents.getURL() || '').trim() : ''
+
+  if (!wcUrl || !isAllowedWindowNavigation(wcUrl, options)) {
+    return false
+  }
+
+  const requestingUrl = typeof details?.requestingUrl === 'string' ? details.requestingUrl.trim() : ''
+
+  if (requestingUrl && !isAllowedWindowNavigation(requestingUrl, options)) {
+    return false
+  }
+
+  for (const candidateOrigin of [options.requestingOrigin, details?.securityOrigin, details?.embeddingOrigin]) {
+    if (typeof candidateOrigin === 'string' && candidateOrigin.trim()) {
+      if (!isAllowedPermissionOrigin(candidateOrigin, options)) {
+        return false
+      }
+    }
+  }
+
+  return true
+}
+
+export function isMediaCapturePermissionKind(permission: string, details?: PermissionDetailsLike | null): boolean {
+  if (permission === 'audioCapture' || permission === 'videoCapture') {
+    return true
+  }
+
+  if (permission !== 'media') {
+    return false
+  }
+
+  const mediaTypes = details?.mediaTypes
+
+  // Windows: mediaTypes is often empty for a capture request. Don't deny on
+  // missing metadata once the requesting renderer context is trusted.
+  if (!Array.isArray(mediaTypes) || mediaTypes.length === 0) {
+    return true
+  }
+
+  return mediaTypes.includes('audio') || mediaTypes.includes('video')
+}
+
+export function shouldAllowMediaPermissionRequest(
+  webContents: PermissionWebContentsLike | null | undefined,
+  permission: string,
+  details: PermissionDetailsLike | null | undefined,
+  options: WindowNavigationGuardOptions
+): boolean {
+  if (permission !== 'fullscreen' && !isMediaCapturePermissionKind(permission, details)) {
+    return false
+  }
+
+  return isTrustedRendererPermissionContext(webContents, { ...options, details })
+}
+
+export function shouldAllowMediaPermissionCheck(
+  webContents: PermissionWebContentsLike | null | undefined,
+  permission: string,
+  requestingOrigin: string | null | undefined,
+  details: PermissionDetailsLike | null | undefined,
+  options: WindowNavigationGuardOptions
+): boolean {
+  const allowedPermission =
+    permission === 'fullscreen' ||
+    permission === 'media' ||
+    permission === 'audioCapture' ||
+    permission === 'videoCapture'
+
+  if (!allowedPermission) {
+    return false
+  }
+
+  return isTrustedRendererPermissionContext(webContents, {
+    ...options,
+    details,
+    requestingOrigin
+  })
 }
 
 export { BLOCKED_EXECUTABLE_EXTENSIONS }

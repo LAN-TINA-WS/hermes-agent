@@ -205,7 +205,11 @@ function normalizeForContainment(targetPath: string, platform: NodeJS.Platform):
   return platform === 'win32' || platform === 'darwin' ? resolved.toLowerCase() : resolved
 }
 
-export function isPathInsideRoot(targetPath: string, rootPath: string, platform: NodeJS.Platform = process.platform): boolean {
+export function isPathInsideRoot(
+  targetPath: string,
+  rootPath: string,
+  platform: NodeJS.Platform = process.platform
+): boolean {
   const normTarget = normalizeForContainment(targetPath, platform)
   const normRoot = normalizeForContainment(rootPath, platform)
   const sep = platform === 'win32' ? '\\' : '/'
@@ -410,10 +414,7 @@ export interface RenamePathOptions {
   expandUserPath?: (p: string) => string
 }
 
-async function resolveCanonicalRoots(
-  allowedRoots: Iterable<string>,
-  fsImpl: typeof fs
-): Promise<string[]> {
+async function resolveCanonicalRoots(allowedRoots: Iterable<string>, fsImpl: typeof fs): Promise<string[]> {
   const canonicalRoots: string[] = []
 
   for (const root of allowedRoots) {
@@ -750,6 +751,91 @@ export function resolveSafeDefaultProjectDir(
   }
 
   return path.normalize(resolved)
+}
+
+export interface GitMutationGuardOptions {
+  allowedRoots?: Iterable<string>
+  hermesHome?: string | null
+  userData?: string | null
+  fsImpl?: typeof fs
+  platform?: NodeJS.Platform
+  purpose?: string
+}
+
+/**
+ * Validate a repository/worktree directory before running mutating git IPC
+ * operations (`review:stage/unstage/revert/commit/push/createPr`,
+ * `worktreeAdd/Remove`, `branchSwitch`). Mirrors the workspace containment and
+ * protected-root rules enforced by `fs:writeText`, `fs:rename`, and `fs:trash`.
+ */
+export async function assertSafeMutatingGitRepoPath(
+  targetPath: string,
+  options: GitMutationGuardOptions = {}
+): Promise<string> {
+  const purpose = String(options.purpose || 'Git operation')
+  const fsImpl = options.fsImpl ?? fs
+  const platform = options.platform ?? process.platform
+  const resolved = resolveRequestedPathForIpc(targetPath, { purpose })
+
+  if (isUncPath(resolved)) {
+    throw new Error(`${purpose} blocked: UNC paths are not allowed.`)
+  }
+
+  if (isFilesystemRoot(resolved, platform)) {
+    throw new Error(`${purpose} blocked: cannot operate on a filesystem root.`)
+  }
+
+  let realTarget: string
+
+  try {
+    realTarget = await fsImpl.promises.realpath(resolved)
+  } catch (error: any) {
+    if (error && error.code === 'ENOENT') {
+      const parentDir = path.dirname(resolved)
+      const realParent = await fsImpl.promises.realpath(parentDir)
+      realTarget = path.join(realParent, path.basename(resolved))
+    } else {
+      throw error
+    }
+  }
+
+  if (isUncPath(realTarget)) {
+    throw new Error(`${purpose} blocked: UNC paths are not allowed.`)
+  }
+
+  if (isFilesystemRoot(realTarget, platform)) {
+    throw new Error(`${purpose} blocked: cannot operate on a filesystem root.`)
+  }
+
+  const blockOpts = {
+    hermesHome: options.hermesHome,
+    platform,
+    userData: options.userData
+  }
+
+  for (const candidate of [resolved, realTarget]) {
+    const normalized = candidate.replace(/\\/g, '/').toLowerCase()
+
+    if (normalized.endsWith('/.ssh') || normalized.endsWith('/.gnupg') || normalized.endsWith('/.aws')) {
+      throw new Error(`${purpose} blocked: protected credential directory cannot be modified.`)
+    }
+
+    const reason = dangerousWriteTargetBlockReason(candidate, blockOpts)
+
+    if (reason) {
+      throw new Error(`${purpose} blocked: ${reason}`)
+    }
+  }
+
+  if (options.allowedRoots) {
+    const canonicalRoots = await resolveCanonicalRoots(options.allowedRoots, fsImpl)
+
+    if (!canonicalRoots.some(root => isPathInsideRoot(realTarget, root, platform))) {
+      throw new Error(`${purpose} blocked: target path is outside allowed workspace roots.`)
+    }
+  }
+
+  return realTarget
 }
 
 /**

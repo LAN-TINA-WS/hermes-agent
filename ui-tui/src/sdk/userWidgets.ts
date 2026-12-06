@@ -1,7 +1,7 @@
-import { watch } from 'fs'
+import { type FSWatcher, watch } from 'fs'
 import { readdir } from 'fs/promises'
 import { homedir } from 'os'
-import { dirname, join } from 'path'
+import { basename, dirname, join } from 'path'
 import { pathToFileURL } from 'url'
 
 import { Box, Text } from '@hermes/ink'
@@ -155,6 +155,125 @@ export async function loadUserWidgets(dir = widgetsDir()): Promise<UserWidgetLoa
 
 let watching = false
 
+export interface UserWidgetsWatchHandle {
+  close: () => void
+}
+
+type WatchFn = (filename: string, listener: (eventType: string, filename: null | string) => void) => FSWatcher
+
+/** Create a hot-reload watcher handle for `dir` (exported for unit tests). */
+export function createUserWidgetsWatcher(
+  dir = widgetsDir(),
+  watchImpl: WatchFn = (target, listener) => watch(target, listener),
+  loadImpl: (target: string) => Promise<unknown> = loadUserWidgets
+): UserWidgetsWatchHandle {
+  let timer: NodeJS.Timeout | undefined
+  let poll: NodeJS.Timeout | undefined
+  let activeWatcher: FSWatcher | null = null
+  let parentWatcher: FSWatcher | null = null
+  let closed = false
+
+  const targetName = basename(dir)
+
+  const matchesTargetName = (filename: null | string): boolean => {
+    if (typeof filename !== 'string' || !filename) {
+      return false
+    }
+
+    return process.platform === 'win32' ? filename.toLowerCase() === targetName.toLowerCase() : filename === targetName
+  }
+
+  const attach = () => {
+    if (closed) {
+      return false
+    }
+
+    try {
+      const watcher = watchImpl(dir, () => {
+        if (closed) {
+          return
+        }
+
+        clearTimeout(timer)
+        timer = setTimeout(() => void loadImpl(dir), 300)
+        timer.unref?.()
+      })
+
+      watcher.on('error', () => {})
+      watcher.unref?.()
+      activeWatcher = watcher
+
+      return true
+    } catch {
+      return false // directory doesn't exist yet
+    }
+  }
+
+  if (!attach()) {
+    // Event-driven first-creation: watch the PARENT for the widgets dir to
+    // appear, attach + scan the instant it does. Filter by `basename(dir)` so
+    // unrelated writes in HERMES_HOME (state.db-wal, logs/*) don't trigger a
+    // watch storm on Windows.
+    try {
+      const parent = watchImpl(dirname(dir), (_eventType, filename) => {
+        if (closed || !matchesTargetName(filename)) {
+          return
+        }
+
+        if (attach()) {
+          parent.close()
+          parentWatcher = null
+          void loadImpl(dir)
+        }
+      })
+
+      parent.on('error', () => {})
+      parent.unref?.()
+      parentWatcher = parent
+    } catch {
+      poll = setInterval(() => {
+        if (attach()) {
+          if (poll) {
+            clearInterval(poll)
+            poll = undefined
+          }
+
+          void loadImpl(dir)
+        }
+      }, 2_000)
+
+      poll.unref?.()
+    }
+  }
+
+  return {
+    close: () => {
+      closed = true
+      clearTimeout(timer)
+
+      if (poll) {
+        clearInterval(poll)
+        poll = undefined
+      }
+
+      try {
+        activeWatcher?.close()
+      } catch {
+        // best effort
+      }
+
+      try {
+        parentWatcher?.close()
+      } catch {
+        // best effort
+      }
+
+      activeWatcher = null
+      parentWatcher = null
+    }
+  }
+}
+
 /** Generative-UI hot loading: watch the widgets directory and re-scan on
  *  every change, so a widget Hermes writes appears within ~a second — no
  *  `/widgets-reload`, no restart (GUI parity). Debounced (editors and
@@ -166,48 +285,5 @@ export function watchUserWidgets(dir = widgetsDir()): void {
   }
 
   watching = true
-
-  let timer: NodeJS.Timeout | undefined
-
-  const attach = () => {
-    try {
-      const watcher = watch(dir, () => {
-        clearTimeout(timer)
-        timer = setTimeout(() => void loadUserWidgets(dir), 300)
-        timer.unref?.()
-      })
-
-      watcher.unref?.()
-
-      return true
-    } catch {
-      return false // directory doesn't exist yet
-    }
-  }
-
-  if (!attach()) {
-    // Event-driven first-creation: watch the PARENT for the widgets dir to
-    // appear, attach + scan the instant it does. The very first widget a
-    // user (or Hermes) ever writes must hot-load too — a 10s poll here read
-    // as "requires a restart" in live use.
-    try {
-      const parent = watch(dirname(dir), () => {
-        if (attach()) {
-          parent.close()
-          void loadUserWidgets(dir)
-        }
-      })
-
-      parent.unref?.()
-    } catch {
-      const poll = setInterval(() => {
-        if (attach()) {
-          clearInterval(poll)
-          void loadUserWidgets(dir)
-        }
-      }, 2_000)
-
-      poll.unref?.()
-    }
-  }
+  createUserWidgetsWatcher(dir)
 }

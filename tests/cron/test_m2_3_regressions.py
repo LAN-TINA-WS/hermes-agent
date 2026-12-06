@@ -115,7 +115,7 @@ class TestTickShutdownAndSubmitRollback:
             assert reloaded.get("run_claim") is None
             assert "exec-fail" not in sched.get_running_job_ids()
 
-    def test_already_running_job_is_not_rolled_back(self, tmp_path, monkeypatch):
+    def test_already_running_job_rolls_back_fresh_tick_claim(self, tmp_path, monkeypatch):
         import cron.jobs as jobs
         import cron.scheduler as sched
 
@@ -126,9 +126,12 @@ class TestTickShutdownAndSubmitRollback:
             try:
                 assert sched.tick(verbose=False, sync=False) == 0
                 reloaded = jobs.get_job("already-live")
-                # Must remain advanced and claimed because the active worker owns it.
-                assert reloaded["next_run_at"] != old_next
-                assert reloaded.get("run_claim") is not None
+                # This tick minted a fresh run_claim and advanced next_run_at,
+                # then skipped dispatch because the job was still in
+                # _running_job_ids (e.g. overlapping mark_job_run() -> finally:
+                # discard()). Rolling back prevents a 30-min orphaned claim wedge.
+                assert reloaded["next_run_at"] == old_next
+                assert reloaded.get("run_claim") is None
             finally:
                 sched._running_job_ids.discard("already-live")
 

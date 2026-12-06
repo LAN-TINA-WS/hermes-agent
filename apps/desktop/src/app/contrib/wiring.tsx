@@ -272,11 +272,7 @@ const PickerOverlays = memo(function PickerOverlays({
       )}
       <ModelPickerOverlay gateway={gateway} onSelect={onSelectModel} profile={activeGatewayProfile} />
       <SessionPickerOverlay onResume={onResumeSession} />
-      <ModelVisibilityOverlay
-        gateway={gateway}
-        onOpenProviders={onOpenProviders}
-        profile={activeGatewayProfile}
-      />
+      <ModelVisibilityOverlay gateway={gateway} onOpenProviders={onOpenProviders} profile={activeGatewayProfile} />
     </>
   )
 })
@@ -596,7 +592,17 @@ export function ContribWiring({ children }: { children: ReactNode }) {
             return
           }
 
-          const messages = toChatMessages(latest.messages)
+          if (latest.messages.length === 0 && currentCached.messages.length > 0) {
+            if (index < attempts - 1) {
+              await new Promise(resolve => window.setTimeout(resolve, 250))
+
+              continue
+            }
+
+            return
+          }
+
+          const messages = toChatMessages(latest.messages, latest.session_id || storedSessionId)
           let applied = false
 
           updateSessionState(
@@ -672,7 +678,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
       }
 
       messagingTranscriptSignatureRef.current.set(signatureKey, sig)
-      const messages = toChatMessages(latest.messages)
+      const messages = toChatMessages(latest.messages, latest.session_id || storedSessionId)
 
       updateSessionState(
         runtimeSessionId,
@@ -901,8 +907,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     getRouteToken,
     handleSkinCommand,
     openMemoryGraph: openStarmap,
-    openNewSessionTile: (options?: { cwd?: null | string; listed?: boolean }) =>
-      openNewSessionTile('center', options),
+    openNewSessionTile: (options?: { cwd?: null | string; listed?: boolean }) => openNewSessionTile('center', options),
     refreshSessions,
     requestGateway,
     resumeStoredSession: resumeSession,
@@ -1118,7 +1123,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     refreshHermesConfig,
     refreshMessagingSessions,
     refreshSessions,
-    requestGateway
+    requestGateway,
+    updateSessionState
   })
 
   // Electron-main / OS / cross-window integrations: update polling, ⌘W close,
@@ -1312,10 +1318,7 @@ export function ContribWiring({ children }: { children: ReactNode }) {
   const handleOpenSettings = useCallback(() => navigate(SETTINGS_ROUTE), [navigate])
   const handleOpenSession = useCallback((sessionId: string) => openSession(sessionId, navigate), [navigate])
 
-  const handleNavigateWorkspacePage = useCallback(
-    (path: string) => navigateToWorkspacePage(navigate, path),
-    [navigate]
-  )
+  const handleNavigateWorkspacePage = useCallback((path: string) => navigateToWorkspacePage(navigate, path), [navigate])
 
   const handleConfigSaved = useCallback(() => {
     void refreshHermesConfig()

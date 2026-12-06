@@ -79,8 +79,7 @@ const wakeDeviceLabel = (device?: WakeInputDeviceStatus): string => {
 
   const selector = device.selector
 
-  const name =
-    device.name?.trim() || (selector == null ? translateNow('slashOutputs.systemDefault') : String(selector))
+  const name = device.name?.trim() || (selector == null ? translateNow('slashOutputs.systemDefault') : String(selector))
 
   return device.hostapi?.trim() ? `${name} (${device.hostapi.trim()})` : name
 }
@@ -395,9 +394,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             applyGoalStatusText(sessionId, output.output)
           }
 
-          renderSlashOutput(
-            output?.warning ? translateNow('slashOutputs.warningPrefix', output.warning, body) : body
-          )
+          renderSlashOutput(output?.warning ? translateNow('slashOutputs.warningPrefix', output.warning, body) : body)
 
           return
         } catch (error) {
@@ -480,9 +477,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             return
           }
 
-          renderSlashOutput(
-            translateNow('slashOutputs.errorPrefix', err instanceof Error ? err.message : String(err))
-          )
+          renderSlashOutput(translateNow('slashOutputs.errorPrefix', err instanceof Error ? err.message : String(err)))
         }
       }
 
@@ -559,11 +554,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             // toChatMessages handles it directly. updateSessionState only
             // publishes for the active runtime, guarding against a late result
             // clobbering the foreground after a session switch.
+            const rotatedStoredSessionId = result?.info?.stored_session_id || storedSessionId
+
             if (Array.isArray(result?.messages)) {
               updateSessionState(
                 sessionId,
-                state => ({ ...state, messages: toChatMessages(result.messages!) }),
-                storedSessionId
+                state => ({ ...state, messages: toChatMessages(result.messages!, rotatedStoredSessionId) }),
+                rotatedStoredSessionId
               )
             }
 
@@ -574,7 +571,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             }
 
             if (result?.info?.title !== undefined) {
-              const targetStoredId = storedSessionId || sessionId
+              const targetStoredId = rotatedStoredSessionId || sessionId
 
               setSessions(prev =>
                 prev.map(session =>
@@ -728,7 +725,9 @@ export function useSlashCommand(deps: SlashCommandDeps) {
                 renderSlashOutput(
                   translateNow(
                     'slashOutputs.wakeStartFailed',
-                    started?.hint?.trim() || started?.reason?.trim() || translateNow('storeNotices.windows.unknownError')
+                    started?.hint?.trim() ||
+                      started?.reason?.trim() ||
+                      translateNow('storeNotices.windows.unknownError')
                   )
                 )
 

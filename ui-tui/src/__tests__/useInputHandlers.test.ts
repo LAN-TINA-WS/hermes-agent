@@ -3,6 +3,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { getOverlayState, patchOverlayState, resetOverlayState } from '../app/overlayStore.js'
 import {
   applyVoiceRecordResponse,
+  copyActiveInputSelection,
   dismissSensitivePrompt,
   handleIdleHotkeyExit,
   shouldAllowIdleHotkeyExit,
@@ -142,5 +143,39 @@ describe('dismissSensitivePrompt', () => {
     expect(sys).toHaveBeenCalledWith('secret entry cancelled')
     expect(rpc).toHaveBeenCalledWith('secret.respond', { request_id: 'secret-1', value: '' })
     await pending
+  })
+})
+
+describe('copyActiveInputSelection (B-03)', () => {
+  it('copies the selected composer slice to the clipboard before clearing selection', () => {
+    const order: string[] = []
+    const clear = vi.fn(() => order.push('clear'))
+    const copy = vi.fn(async (text: string) => {
+      order.push(`copy:${text}`)
+
+      return true
+    })
+
+    const handled = copyActiveInputSelection(
+      { clear, collapseToEnd: vi.fn(), end: 11, start: 6, value: 'hello world!' },
+      copy
+    )
+
+    expect(handled).toBe(true)
+    expect(copy).toHaveBeenCalledWith('world')
+    expect(clear).toHaveBeenCalledOnce()
+    expect(order).toEqual(['copy:world', 'clear'])
+  })
+
+  it('returns false without copying or clearing when selection is absent or collapsed', () => {
+    const clear = vi.fn()
+    const copy = vi.fn(async () => true)
+
+    expect(copyActiveInputSelection(null, copy)).toBe(false)
+    expect(copyActiveInputSelection({ clear, collapseToEnd: vi.fn(), end: 3, start: 3, value: 'hello' }, copy)).toBe(
+      false
+    )
+    expect(copy).not.toHaveBeenCalled()
+    expect(clear).not.toHaveBeenCalled()
   })
 })

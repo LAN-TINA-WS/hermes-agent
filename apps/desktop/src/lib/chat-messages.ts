@@ -26,8 +26,20 @@ export type ChatMessage = {
   interim?: boolean
   /** Composer attachment ref strings (`@file:...`, `@image:...`) sent with this user message. */
   attachmentRefs?: string[]
+  /** Backend-resolvable attachment refs (e.g. `@image:<path>`) for replay when `attachmentRefs` holds inline `data:` preview URLs. */
+  replayRefs?: string[]
+  /** Exact backend-submitted text for live optimistic user turns (e.g. default image prompt or context refs + prose). */
+  submittedText?: string
+  /** Pre-hoist prompt text for persisted `--- Attached Context ---` turns so rewind expected-text verification matches stored DB content. */
+  rewindExpectedText?: string
   /** Durable backend `messages.id`. Absent until the row is persisted. */
   rowId?: number
+  /** Owning stored session id when known from backend persistence. */
+  sessionId?: string
+  /** True when the persisted row was archived by context compaction. */
+  compacted?: boolean
+  /** False when this row cannot be rewound (ancestor session, compacted row, queued/inflight projection). */
+  rewindable?: boolean
   /** Emoji reactions on this message — one per author (see MessageReaction). */
   reactions?: MessageReaction[]
 }
@@ -126,6 +138,9 @@ export type GatewayEventPayload = {
   // message.complete with status "error" — durable `messages.id` of the
   // persisted `turn_error` row so dismissError can soft-delete the exact row.
   error_row_id?: number
+  // message.start / message.complete — durable `messages.id` of the persisted
+  // user turn row so live turns acquire row_id anchoring without rehydration.
+  user_row_id?: number
   // Structured billing wall forwarded on message.complete when a turn fails
   // with FailoverReason.billing (shape mirrors @hermes/shared BillingBlock).
   billing?: BillingBlock
@@ -285,11 +300,16 @@ function textFromUnknown(value: unknown, depth = 0): string {
   return String(value)
 }
 
-function displayContentForMessage(role: SessionMessage['role'], content: unknown): string {
+interface DisplayContentResult {
+  displayText: string
+  rewindExpectedText?: string
+}
+
+function displayContentForMessage(role: SessionMessage['role'], content: unknown): DisplayContentResult {
   const textContent = textFromUnknown(content)
 
   if (role !== 'user') {
-    return textContent
+    return { displayText: textContent }
   }
 
   // A `/skill` turn is stored expanded (the whole skill body). Current
@@ -298,13 +318,13 @@ function displayContentForMessage(role: SessionMessage['role'], content: unknown
   const invocation = skillInvocationText(textContent)
 
   if (invocation) {
-    return invocation
+    return { displayText: invocation }
   }
 
   const marker = textContent.match(ATTACHED_CONTEXT_MARKER_RE)
 
   if (!marker || marker.index === undefined) {
-    return textContent.replace(CONTEXT_WARNINGS_MARKER_RE, '').trim()
+    return { displayText: textContent.replace(CONTEXT_WARNINGS_MARKER_RE, '').trim() }
   }
 
   const visibleText = textContent.slice(0, marker.index).replace(CONTEXT_WARNINGS_MARKER_RE, '').trim()
@@ -315,8 +335,134 @@ function displayContentForMessage(role: SessionMessage['role'], content: unknown
   // place. Only hoist a ref the prose is missing — a turn persisted by an older
   // backend that stripped the tokens. Re-listing an inline ref would chip twice.
   const missing = refs.filter(ref => !visibleText.includes(ref))
+  const displayText = [missing.join('\n'), visibleText].filter(Boolean).join('\n\n') || visibleText
 
-  return [missing.join('\n'), visibleText].filter(Boolean).join('\n\n') || visibleText
+  return {
+    displayText,
+    ...(missing.length > 0 && visibleText ? { rewindExpectedText: visibleText } : {})
+  }
+}
+
+export const PROCESS_NOTIFICATION_RE = /^\[IMPORTANT: Background process [\s\S]*\]$/
+
+const AUTO_CONTINUE_NOTE_PREFIX = '[System note: Your previous turn was interrupted mid-run'
+const COMPACTION_SUMMARY_PREFIX_RE = /^\[CONTEXT (?:COMPACTION\s*[—–-]|SUMMARY\]:)/i
+const COMPACTION_SUMMARY_PREFIXES = [
+  '[CONTEXT COMPACTION — REFERENCE ONLY]',
+  '[CONTEXT COMPACTION -- REFERENCE ONLY]',
+  '[CONTEXT COMPACTION - REFERENCE ONLY]',
+  '[CONTEXT SUMMARY]:',
+  '[PRIOR CONTEXT — for reference only; not a new message]',
+  '[PRIOR CONTEXT -- for reference only; not a new message]'
+]
+const COMPACTION_SUMMARY_MERGED_DELIMITER = '[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]'
+
+const COMPRESSION_CONTINUATION_CONTENTS = new Set([
+  'Continue from the compressed conversation context above. This marker exists because no human user turn was available.',
+  'Continue from the compressed conversation context above. This marker exists because the compacted transcript contained no preserved user turn.'
+])
+
+/** True when a `role === 'user'` text body is a context-compaction summary
+ *  (mirroring backend `_is_compaction_summary_row` in `tui_gateway/server.py`). */
+export function isCompactionSummaryText(text: string): boolean {
+  const trimmed = text.trim()
+
+  if (!trimmed) {
+    return false
+  }
+
+  if (
+    COMPACTION_SUMMARY_PREFIX_RE.test(trimmed) ||
+    COMPACTION_SUMMARY_PREFIXES.some(prefix => trimmed.startsWith(prefix))
+  ) {
+    return true
+  }
+
+  return trimmed.includes(COMPACTION_SUMMARY_MERGED_DELIMITER)
+}
+
+/** Strip one or more leading `[System: ...]` gateway bookkeeping markers from
+ *  a `role === 'user'` text body (mirroring backend `_strip_leading_system_markers`
+ *  in `tui_gateway/server.py`). Returns `""` when the message contains only
+ *  standalone `[System: ...]` marker(s); returns the remaining user text when
+ *  alternation repair merged a marker with a real user turn. */
+export function stripLeadingSystemMarkers(text: string): string {
+  let remaining = text.trim()
+
+  if (!/^\[System:/i.test(remaining)) {
+    return remaining
+  }
+
+  while (/^\[System:/i.test(remaining)) {
+    const closeIdx = remaining.indexOf(']')
+
+    if (closeIdx === -1) {
+      return ''
+    }
+
+    const afterClose = remaining.slice(closeIdx + 1)
+
+    if (!afterClose.trim()) {
+      return ''
+    }
+
+    if (afterClose[0] === '\n' || afterClose[0] === '\r') {
+      remaining = afterClose.trimStart()
+
+      continue
+    }
+
+    if (remaining.endsWith(']') && !remaining.includes('\n')) {
+      return ''
+    }
+
+    // Handle a multi-line marker (e.g. personality prompt containing `[...]`)
+    // merged with a real user turn separated by a blank line.
+    const blankSep = /\]\s*\r?\n\s*\r?\n/.exec(remaining)
+
+    if (blankSep) {
+      remaining = remaining.slice(blankSep.index + blankSep[0].length).trimStart()
+
+      continue
+    }
+
+    if (remaining.endsWith(']')) {
+      return ''
+    }
+
+    return afterClose.trim()
+  }
+
+  return remaining
+}
+
+/** True for one or more standalone `[System: ...]` gateway bookkeeping markers
+ *  (e.g. personality pivots or chained markers), false when real user text
+ *  follows after the closing bracket (merged `[System: ...]\n\n<user text>`). */
+export function isStandaloneSystemMarker(text: string): boolean {
+  const trimmed = text.trim()
+
+  return /^\[System:/i.test(trimmed) && stripLeadingSystemMarkers(trimmed) === ''
+}
+
+/** True when a `role === 'user'` text body is model-facing synthetic
+ *  scaffolding that backend `_is_countable_user_turn` excludes from rewind
+ *  ordinal indexing. */
+export function isSyntheticNonCountableUserText(text: string): boolean {
+  const trimmed = text.trim()
+
+  if (!trimmed) {
+    return false
+  }
+
+  return (
+    trimmed.startsWith('model_switch:') ||
+    trimmed.startsWith(AUTO_CONTINUE_NOTE_PREFIX) ||
+    isStandaloneSystemMarker(trimmed) ||
+    isCompactionSummaryText(trimmed) ||
+    COMPRESSION_CONTINUATION_CONTENTS.has(trimmed) ||
+    PROCESS_NOTIFICATION_RE.test(trimmed)
+  )
 }
 
 function transcriptContent(displayKind: SessionMessage['display_kind'], content: string): string | null {
@@ -361,6 +507,10 @@ const SYSTEM_MODEL_SWITCH_RE =
   /^\[System:\s*The active model for this chat has changed to\s+([^\s\]]+)(?:\s+via provider\s+([^\s\]]+))?[\s\S]*?\]$/i
 
 export function parseSystemModelSwitch(text: string): { model: string; provider?: string } | null {
+  if (!isStandaloneSystemMarker(text)) {
+    return null
+  }
+
   const match = text.trim().match(SYSTEM_MODEL_SWITCH_RE)
 
   if (!match) {
@@ -377,8 +527,12 @@ export function formatModelSwitchToken(info: { model: string; provider?: string 
   return `model_switch:${info.provider ?? ''}|${info.model}`
 }
 
-function timelineDisplayContent(message: SessionMessage, content: string): string {
-  if (message.display_kind === 'model_switch') {
+function timelineDisplayContent(
+  message: SessionMessage,
+  content: string,
+  effectiveDisplayKind: SessionMessage['display_kind']
+): string {
+  if (effectiveDisplayKind === 'model_switch') {
     const parsed = parseSystemModelSwitch(content)
 
     if (parsed) {
@@ -404,15 +558,15 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
     }
   }
 
-  if (message.display_kind === 'auto_continue') {
+  if (effectiveDisplayKind === 'auto_continue') {
     return translateNow('chatExtras.systemEvents.resumedInterruptedTurn')
   }
 
-  if (message.display_kind === 'turn_interrupted') {
+  if (effectiveDisplayKind === 'turn_interrupted') {
     return content.trim() || translateNow('ui.systemMessage.interruptedByUser')
   }
 
-  if (message.display_kind === 'async_delegation_complete') {
+  if (effectiveDisplayKind === 'async_delegation_complete') {
     const count = timelineTaskCount(message.display_metadata)
 
     return count === undefined
@@ -935,15 +1089,32 @@ function withUniqueToolCallIds(messages: ChatMessage[]): ChatMessage[] {
   })
 }
 
-export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
+export function toChatMessages(messages: SessionMessage[], tipSessionId?: string | null): ChatMessage[] {
   const result: ChatMessage[] = []
   let pendingToolParts: ChatMessagePart[] = []
   let pendingToolTimestamp: number | undefined
+  let pendingToolLineage: { compacted?: boolean; rewindable?: boolean; sessionId?: string } = {}
   let activeAssistantIndex: null | number = null
+  const normalizedTipSessionId = tipSessionId?.trim() || undefined
+
+  const lineageFor = (message: SessionMessage): { compacted?: boolean; rewindable?: boolean; sessionId?: string } => {
+    const msgSessionId =
+      typeof message.session_id === 'string' && message.session_id.trim() ? message.session_id.trim() : undefined
+    const compacted = Boolean(message.compacted)
+    const isAncestorRow = Boolean(msgSessionId && normalizedTipSessionId && msgSessionId !== normalizedTipSessionId)
+    const rewindable = message.rewindable === false || compacted || isAncestorRow ? false : message.rewindable
+
+    return {
+      ...(msgSessionId ? { sessionId: msgSessionId } : {}),
+      ...(compacted ? { compacted: true } : {}),
+      ...(rewindable === false ? { rewindable: false } : {})
+    }
+  }
 
   const clearPendingTools = () => {
     pendingToolParts = []
     pendingToolTimestamp = undefined
+    pendingToolLineage = {}
   }
 
   const appendPartsToActiveAssistant = (parts: ChatMessagePart[], timestamp?: number): boolean => {
@@ -975,7 +1146,8 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         id: `${pendingToolTimestamp || Date.now()}-${index}-tools`,
         role: 'assistant',
         parts: pendingToolParts,
-        timestamp: pendingToolTimestamp
+        timestamp: pendingToolTimestamp,
+        ...pendingToolLineage
       })
       activeAssistantIndex = result.length - 1
     }
@@ -984,6 +1156,8 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
   }
 
   messages.forEach((message, index) => {
+    const lineage = lineageFor(message)
+
     if (message.role === 'tool') {
       const updatedPendingToolParts = applyStoredToolResultToParts(pendingToolParts, message)
 
@@ -997,6 +1171,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
         return
       }
 
+      if (!pendingToolParts.length) {
+        pendingToolLineage = lineage
+      }
+
       pendingToolParts = [...pendingToolParts, storedToolMessagePart(message, index)]
       pendingToolTimestamp ??= message.timestamp
 
@@ -1004,13 +1182,56 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     }
 
     const content = message.content || message.text || message.context || message.name
+    const rawUserText = message.role === 'user' ? textFromUnknown(content).trim() : ''
+    const startsWithSystemMarker = message.role === 'user' && /^\[System:/i.test(rawUserText)
+    const strippedMergedUserText = startsWithSystemMarker ? stripLeadingSystemMarkers(rawUserText) : ''
+
+    // Mirror WS `_history_to_messages` (`tui_gateway/server.py:8693-8735`):
+    // legacy SQLite rows where alternation repair merged a `model_switch` (or
+    // hidden `[System: ...]`) marker with a real user turn must promote back to
+    // a visible `role: 'user'` turn with the leading marker(s) stripped so REST
+    // and WS produce identical bubbles and rewind ordinals.
+    const isMergedMarkerUser =
+      startsWithSystemMarker &&
+      Boolean(strippedMergedUserText) &&
+      (!message.display_kind || message.display_kind === 'model_switch' || message.display_kind === 'hidden')
+
+    const displayResult = isMergedMarkerUser
+      ? displayContentForMessage('user', strippedMergedUserText)
+      : displayContentForMessage(message.role, content)
+    const trimmedRawDisplay = displayResult.displayText.trim()
+
+    const baseDisplayKind = isMergedMarkerUser ? undefined : message.display_kind
+
+    const isLegacyAutoContinue =
+      message.role === 'user' && !baseDisplayKind && trimmedRawDisplay.startsWith(AUTO_CONTINUE_NOTE_PREFIX)
+
+    const effectiveDisplayKind = baseDisplayKind || (isLegacyAutoContinue ? 'auto_continue' : undefined)
+
+    // Drop model-only synthetic user scaffolding that REST `db.get_messages`
+    // ships without running WS `_history_to_messages` (standalone/chained
+    // `[System:...]` non-model-switch markers, compaction summaries, and
+    // continuation fillers).
+    if (
+      message.role === 'user' &&
+      !effectiveDisplayKind &&
+      !parseSystemModelSwitch(trimmedRawDisplay) &&
+      (isStandaloneSystemMarker(trimmedRawDisplay) ||
+        isCompactionSummaryText(trimmedRawDisplay) ||
+        COMPRESSION_CONTINUATION_CONTENTS.has(trimmedRawDisplay))
+    ) {
+      flushPendingTools(index)
+      activeAssistantIndex = null
+
+      return
+    }
 
     const rawDisplayContent = transcriptContent(
-      message.display_kind,
-      timelineDisplayContent(message, displayContentForMessage(message.role, content))
+      effectiveDisplayKind,
+      timelineDisplayContent(message, displayResult.displayText, effectiveDisplayKind)
     )
 
-    if (message.display_kind === 'turn_error') {
+    if (effectiveDisplayKind === 'turn_error') {
       flushPendingTools(index)
       activeAssistantIndex = null
       const metadataError = parseDisplayMetadata(message.display_metadata)?.error
@@ -1021,13 +1242,17 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
 
       result.push({
-        id: rowId !== undefined ? `row-${rowId}-assistant` : `${message.timestamp || Date.now()}-${index}-assistant-error`,
+        id:
+          rowId !== undefined
+            ? `row-${rowId}-assistant`
+            : `${message.timestamp || Date.now()}-${index}-assistant-error`,
         role: 'assistant',
         parts: [],
         error: errorText,
         pending: false,
         timestamp: message.timestamp,
-        ...(rowId !== undefined ? { rowId } : {})
+        ...(rowId !== undefined ? { rowId } : {}),
+        ...lineage
       })
 
       return
@@ -1036,12 +1261,16 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const isBareSystemModelSwitch =
       message.role === 'user' && typeof rawDisplayContent === 'string' && rawDisplayContent.startsWith('model_switch:')
 
+    const isSyntheticUserDisplayKind =
+      message.role === 'user' && Boolean(effectiveDisplayKind) && effectiveDisplayKind !== 'skill_invocation'
+
     const displayRole =
-      message.display_kind === 'model_switch' ||
-      message.display_kind === 'async_delegation_complete' ||
-      message.display_kind === 'auto_continue' ||
-      message.display_kind === 'turn_interrupted' ||
-      isBareSystemModelSwitch
+      effectiveDisplayKind === 'model_switch' ||
+      effectiveDisplayKind === 'async_delegation_complete' ||
+      effectiveDisplayKind === 'auto_continue' ||
+      effectiveDisplayKind === 'turn_interrupted' ||
+      isBareSystemModelSwitch ||
+      isSyntheticUserDisplayKind
         ? 'system'
         : message.role
 
@@ -1093,6 +1322,10 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
       message.role === 'assistant' && parts.length > 0 && parts.every(part => part.type === 'tool-call')
 
     if (isToolOnlyAssistant) {
+      if (!pendingToolParts.length) {
+        pendingToolLineage = lineage
+      }
+
       pendingToolParts = [...pendingToolParts, ...parts]
       pendingToolTimestamp ??= message.timestamp
 
@@ -1113,10 +1346,17 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
           ? result[activeAssistantIndex]
           : null
 
+      const sameAssistantLineage = Boolean(
+        activeAssistant &&
+        activeAssistant.sessionId === lineage.sessionId &&
+        Boolean(activeAssistant.compacted) === Boolean(lineage.compacted) &&
+        (activeAssistant.rewindable ?? true) === (lineage.rewindable ?? true)
+      )
+
       const currentHasToolCall = parts.some(part => part.type === 'tool-call')
       const activeHasToolCall = Boolean(activeAssistant?.parts.some(part => part.type === 'tool-call'))
 
-      if (activeAssistant && (currentHasToolCall || activeHasToolCall)) {
+      if (activeAssistant && sameAssistantLineage && (currentHasToolCall || activeHasToolCall)) {
         activeAssistant.parts = [...activeAssistant.parts, ...parts]
         activeAssistant.timestamp = message.timestamp ?? activeAssistant.timestamp
         const mergedReactions = messageReactions(message.display_metadata)
@@ -1146,13 +1386,20 @@ export function toChatMessages(messages: SessionMessage[]): ChatMessage[] {
     const rowId = message.row_id ?? (typeof message.id === 'number' ? message.id : undefined)
 
     result.push({
-      id: rowId !== undefined ? `row-${rowId}-${displayRole}` : `${message.timestamp || Date.now()}-${index}-${displayRole}`,
+      id:
+        rowId !== undefined
+          ? `row-${rowId}-${displayRole}`
+          : `${message.timestamp || Date.now()}-${index}-${displayRole}`,
       role: displayRole,
       parts,
       timestamp: message.timestamp,
       ...(rowId !== undefined ? { rowId } : {}),
       ...(reactions.length ? { reactions } : {}),
-      ...(extractedAttachmentRefs ? { attachmentRefs: extractedAttachmentRefs } : {})
+      ...(extractedAttachmentRefs ? { attachmentRefs: extractedAttachmentRefs } : {}),
+      ...(displayRole === 'user' && displayResult.rewindExpectedText
+        ? { rewindExpectedText: displayResult.rewindExpectedText }
+        : {}),
+      ...lineage
     })
 
     activeAssistantIndex = displayRole === 'assistant' ? result.length - 1 : null
@@ -1258,7 +1505,8 @@ export function preserveLocalAssistantErrors(
       }
 
       nextVisibleRole = nextCandidate.role
-      nextVisibleErrorNorm = nextCandidate.role === 'assistant' && nextCandidate.error ? normalize(nextCandidate.error) : ''
+      nextVisibleErrorNorm =
+        nextCandidate.role === 'assistant' && nextCandidate.error ? normalize(nextCandidate.error) : ''
       break
     }
 
@@ -1293,13 +1541,20 @@ export function preserveLocalAssistantErrors(
         break
       }
 
-      if (candidate.role === 'assistant' && candidate.error && (!errorNorm || normalize(candidate.error) === errorNorm)) {
+      if (
+        candidate.role === 'assistant' &&
+        candidate.error &&
+        (!errorNorm || normalize(candidate.error) === errorNorm)
+      ) {
         return true
       }
     }
 
     return (splicesAfterIndex.get(anchorIndex) ?? []).some(
-      candidate => candidate.role === 'assistant' && Boolean(candidate.error) && (!errorNorm || normalize(candidate.error ?? '') === errorNorm)
+      candidate =>
+        candidate.role === 'assistant' &&
+        Boolean(candidate.error) &&
+        (!errorNorm || normalize(candidate.error ?? '') === errorNorm)
     )
   }
 
@@ -1313,7 +1568,11 @@ export function preserveLocalAssistantErrors(
         break
       }
 
-      if (candidate.role === 'assistant' && candidate.error && (!errorNorm || normalize(candidate.error) === errorNorm)) {
+      if (
+        candidate.role === 'assistant' &&
+        candidate.error &&
+        (!errorNorm || normalize(candidate.error) === errorNorm)
+      ) {
         return true
       }
     }
@@ -1473,4 +1732,47 @@ export function preserveLocalAssistantErrors(
 
 export function branchGroupForUser(userMessage: ChatMessage): string {
   return `branch:${userMessage.id}`
+}
+
+/** Stamp a backend-persisted `user_row_id` onto the latest live optimistic
+ *  user turn at or before `maxIndex` (skipping non-rewindable / queued /
+ *  inflight-correction / queued-redirect bubbles). Idempotent: no-ops if that
+ *  `rowId` is already present or the target live user turn already carries a
+ *  durable `rowId`. */
+export function stampLiveUserRowId(messages: ChatMessage[], userRowId?: number, maxIndex?: number): ChatMessage[] {
+  if (typeof userRowId !== 'number' || !Number.isFinite(userRowId)) {
+    return messages
+  }
+
+  if (messages.some(message => message.rowId === userRowId)) {
+    return messages
+  }
+
+  const startIndex = maxIndex === undefined ? messages.length - 1 : Math.min(messages.length - 1, Math.floor(maxIndex))
+
+  for (let index = startIndex; index >= 0; index -= 1) {
+    const candidate = messages[index]
+
+    if (
+      candidate.role !== 'user' ||
+      candidate.hidden ||
+      candidate.rewindable === false ||
+      candidate.compacted ||
+      candidate.id.startsWith('user-queued-') ||
+      candidate.id.startsWith('user-redirect-queued-') ||
+      candidate.id.startsWith('user-inflight-correction-')
+    ) {
+      continue
+    }
+
+    if (candidate.rowId !== undefined) {
+      return messages
+    }
+
+    return messages.map((message, messageIndex) =>
+      messageIndex === index ? { ...message, rowId: userRowId } : message
+    )
+  }
+
+  return messages
 }

@@ -8,7 +8,9 @@ import {
   createTerminalDataBatcher,
   createTerminalSessionManager,
   normalizeTerminalSize,
-  type PtyLike
+  type PtyLike,
+  resolveSafeTerminalCwd,
+  sanitizeTerminalShellEnv
 } from './terminal-sessions'
 
 class FakeSender extends EventEmitter {
@@ -191,7 +193,10 @@ test('sender lifecycle preserves HashRouter/iframe navigations and cleans up on 
   // Main-frame navigation disposes all 12 terminals and detaches listeners.
   sender.emit('did-start-navigation', { isInPlace: false, isMainFrame: true })
   assert.equal(manager.size(), 0)
-  assert.equal(ptys.every(p => p.killed && p.disposedData === 1 && p.disposedExit === 1), true)
+  assert.equal(
+    ptys.every(p => p.killed && p.disposedData === 1 && p.disposedExit === 1),
+    true
+  )
   assert.equal(sender.listenerCount('destroyed'), 0)
   assert.equal(sender.listenerCount('did-start-navigation'), 0)
   assert.equal(sender.listenerCount('render-process-gone'), 0)
@@ -395,4 +400,174 @@ test('killProcessTree runs before pty.kill with async mode on single dispose and
   manager.disposeAll()
 
   assert.deepEqual(order, ['tree:1001:async', 'pty:1001', 'tree:1002:sync', 'pty:1002'])
+})
+
+test('async killProcessTree defers pty.kill until completion callback and fires fallback timer if hung', async () => {
+  vi.useFakeTimers()
+
+  const sender = new FakeSender(7)
+  const completions: Array<() => void> = []
+  const manager = createTerminalSessionManager({
+    killProcessTree: (_pid, opts) => {
+      if (opts?.sync) {
+        return false
+      }
+
+      if (opts?.onComplete) {
+        completions.push(opts.onComplete)
+      }
+
+      return true
+    },
+    killProcessTreeTimeoutMs: 500
+  })
+
+  const pty1 = new FakePty()
+  let pty1Kills = 0
+  pty1.kill = () => {
+    pty1Kills += 1
+    pty1.killed = true
+  }
+
+  const pty2 = new FakePty()
+  let pty2Kills = 0
+  pty2.kill = () => {
+    pty2Kills += 1
+    pty2.killed = true
+  }
+
+  await manager.start({
+    id: 'async-cb',
+    resolveTarget: async () => null,
+    sender,
+    spawnPty: () => ({ pty: pty1, result: {} })
+  })
+  await manager.start({
+    id: 'async-timeout',
+    resolveTarget: async () => null,
+    sender,
+    spawnPty: () => ({ pty: pty2, result: {} })
+  })
+
+  // Callback path: pty.kill() is NOT called before taskkill completes.
+  manager.dispose('async-cb')
+  assert.equal(pty1Kills, 0)
+  assert.equal(completions.length, 1)
+
+  completions[0]()
+  assert.equal(pty1Kills, 1)
+
+  // Advancing past fallback timer must not double-kill pty1.
+  vi.advanceTimersByTime(600)
+  assert.equal(pty1Kills, 1)
+
+  // Hung taskkill path: fallback timer forces pty2.kill() once.
+  manager.dispose('async-timeout')
+  assert.equal(pty2Kills, 0)
+  vi.advanceTimersByTime(500)
+  assert.equal(pty2Kills, 1)
+
+  // Late callback after fallback timer must not double-kill pty2.
+  completions[1]()
+  assert.equal(pty2Kills, 1)
+})
+
+test('concurrent start with duplicate explicit ID rejects via pendingIds and prevents PTY leak', async () => {
+  const sender = new FakeSender(8)
+  const manager = createTerminalSessionManager()
+  let releaseTarget!: () => void
+  let spawns = 0
+  const pty1 = new FakePty()
+
+  const first = manager.start({
+    id: 'dup-id',
+    resolveTarget: () =>
+      new Promise<null>(resolve => {
+        releaseTarget = () => resolve(null)
+      }),
+    sender,
+    spawnPty: () => {
+      spawns += 1
+
+      return { pty: pty1, result: { id: 'dup-id' } }
+    }
+  })
+
+  assert.equal(manager.has('dup-id'), true)
+
+  // Second concurrent start with the same explicit ID must reject synchronously.
+  await assert.rejects(
+    manager.start({
+      id: 'dup-id',
+      resolveTarget: async () => null,
+      sender,
+      spawnPty: () => {
+        spawns += 1
+
+        return { pty: new FakePty(), result: { id: 'dup-id' } }
+      }
+    }),
+    /already starting/i
+  )
+
+  releaseTarget()
+  await first
+  assert.equal(spawns, 1)
+  assert.equal(manager.size(), 1)
+
+  // Sequential start reusing an active ID disposes the old PTY cleanly instead of leaking it.
+  const pty2 = new FakePty()
+  await manager.start({
+    id: 'dup-id',
+    resolveTarget: async () => null,
+    sender,
+    spawnPty: () => ({ pty: pty2, result: { id: 'dup-id' } })
+  })
+
+  assert.equal(pty1.killed, true)
+  assert.equal(pty2.killed, false)
+  assert.equal(manager.size(), 1)
+  manager.disposeAll()
+  assert.equal(pty2.killed, true)
+})
+
+test('sanitizeTerminalShellEnv strips auth tokens & Electron overrides and resolveSafeTerminalCwd blocks UNC before statSync', () => {
+  const env = sanitizeTerminalShellEnv(
+    {
+      ELECTRON_DISABLE_SANDBOX: '1',
+      ELECTRON_RUN_AS_NODE: '1',
+      HERMES_DASHBOARD_SESSION_TOKEN: 'secret-session',
+      HERMES_DESKTOP_REMOTE_TOKEN: 'secret-remote',
+      NODE_OPTIONS: '--inspect=9229',
+      No_Color: '1',
+      NPM_CONFIG_PREFIX: '/tmp/npm',
+      USER_SAFE_VAR: 'keep-me'
+    },
+    { appVersion: '1.2.3' }
+  )
+
+  assert.equal('HERMES_DESKTOP_REMOTE_TOKEN' in env, false)
+  assert.equal('HERMES_DASHBOARD_SESSION_TOKEN' in env, false)
+  assert.equal('ELECTRON_DISABLE_SANDBOX' in env, false)
+  assert.equal('ELECTRON_RUN_AS_NODE' in env, false)
+  assert.equal('NODE_OPTIONS' in env, false)
+  assert.equal('No_Color' in env, false)
+  assert.equal('NPM_CONFIG_PREFIX' in env, false)
+  assert.equal(env.USER_SAFE_VAR, 'keep-me')
+  assert.equal(env.HERMES_DESKTOP_TERMINAL, '1')
+  assert.equal(env.TERM_PROGRAM_VERSION, '1.2.3')
+
+  let statCalls = 0
+  const home = 'C:\\Users\\test'
+  const safeStat = () => {
+    statCalls += 1
+
+    return { isDirectory: () => true }
+  }
+
+  assert.equal(resolveSafeTerminalCwd('\\\\attacker\\share\\dir', { homeDir: home, statSync: safeStat }), home)
+  assert.equal(resolveSafeTerminalCwd('//attacker/share/dir', { homeDir: home, statSync: safeStat }), home)
+  assert.equal(resolveSafeTerminalCwd('\\\\?\\C:\\Windows', { homeDir: home, statSync: safeStat }), home)
+  assert.equal(resolveSafeTerminalCwd('C:\\tmp\\foo::$DATA', { homeDir: home, statSync: safeStat }), home)
+  assert.equal(statCalls, 0, 'statSync must NEVER be called for UNC/device/ADS cwds')
 })

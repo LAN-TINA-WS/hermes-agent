@@ -146,6 +146,7 @@ export class GatewayClient extends EventEmitter {
   private ready = false
   private readyTimer: ReturnType<typeof setTimeout> | null = null
   private subscribed = false
+  private drainPending = false
   private drainGeneration = 0
   private stdoutRl: ReturnType<typeof createInterface> | null = null
   private stderrRl: ReturnType<typeof createInterface> | null = null
@@ -218,7 +219,14 @@ export class GatewayClient extends EventEmitter {
     // attached to a discarded child / socket.
     this.rejectPending(new Error('gateway restarting'))
     this.ready = false
-    this.subscribed = false
+    const hasListeners = this.listenerCount('event') > 0 || this.listenerCount('exit') > 0
+    const wasDrainPending = this.drainPending
+    this.drainPending = false
+    // Preserve subscription across restarts/reconnects when consumers are
+    // already bound; otherwise crash recovery (gw.start()) and implicit
+    // reconnects would wedge future events (starting with gateway.ready)
+    // inside bufferedEvents forever because drain() only runs on mount.
+    this.subscribed = this.subscribed && hasListeners
     // Invalidate any pending deferred drain() flush from a prior transport so
     // its queued microtask becomes a no-op (it captured the old generation).
     this.drainGeneration += 1
@@ -229,6 +237,10 @@ export class GatewayClient extends EventEmitter {
     this.stdoutRl = null
     this.stderrRl = null
     this.clearReadyTimer()
+
+    if (!this.subscribed && wasDrainPending && hasListeners) {
+      this.drain()
+    }
   }
 
   private startReadyTimer(python: string, cwd: string) {
@@ -354,10 +366,15 @@ export class GatewayClient extends EventEmitter {
     env.HERMES_PYTHON_SRC_ROOT = root
     this.startReadyTimer(python, cwd)
     this.proc = spawn(python, ['-m', 'tui_gateway.entry'], { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] })
+    const ownedProc = this.proc
     this.lifecycle(`[lifecycle] spawned gateway child ${describeChild(this.proc)} python=${python} cwd=${cwd}`)
 
     this.stdoutRl = createInterface({ input: this.proc.stdout! })
     this.stdoutRl.on('line', raw => {
+      if (this.proc !== ownedProc) {
+        return
+      }
+
       try {
         this.dispatch(JSON.parse(raw))
       } catch {
@@ -370,6 +387,10 @@ export class GatewayClient extends EventEmitter {
 
     this.stderrRl = createInterface({ input: this.proc.stderr! })
     this.stderrRl.on('line', raw => {
+      if (this.proc !== ownedProc) {
+        return
+      }
+
       const line = truncateLine(raw.trim())
 
       if (!line) {
@@ -380,7 +401,6 @@ export class GatewayClient extends EventEmitter {
       this.publish({ type: 'gateway.stderr', payload: { line } })
     })
 
-    const ownedProc = this.proc
     this.proc.on('error', err => {
       // Skip stale errors on an already-replaced child.
       if (this.proc !== ownedProc) {
@@ -453,7 +473,9 @@ export class GatewayClient extends EventEmitter {
               resolve()
             }
 
-            this.connectSidecarMirror()
+            if (this.ws === ws) {
+              this.connectSidecarMirror()
+            }
           },
           { once: true }
         )
@@ -490,7 +512,13 @@ export class GatewayClient extends EventEmitter {
       connectPromise.catch(() => {})
       this.wsConnectPromise = connectPromise
 
-      ws.addEventListener('message', ev => this.handleWebSocketFrame(ev.data))
+      ws.addEventListener('message', ev => {
+        if (this.ws !== ws) {
+          return
+        }
+
+        this.handleWebSocketFrame(ev.data)
+      })
       ws.addEventListener('close', ev => {
         // Skip close events from sockets that have already been
         // replaced — start() / closeGatewaySocket() can swap `this.ws`
@@ -509,6 +537,10 @@ export class GatewayClient extends EventEmitter {
         this.handleTransportExit(ev.code, `gateway websocket closed${ev.code ? ` (${ev.code})` : ''}`)
       })
       ws.addEventListener('error', () => {
+        if (this.ws !== ws) {
+          return
+        }
+
         const line = '[gateway] websocket transport error'
 
         this.pushLog(line)
@@ -638,12 +670,14 @@ export class GatewayClient extends EventEmitter {
     // in-window arrivals are delivered in FIFO order. A generation token makes
     // the queued microtask a no-op if the transport was reset/killed meanwhile.
     const generation = this.drainGeneration
+    this.drainPending = true
 
     queueMicrotask(() => {
       if (this.drainGeneration !== generation) {
         return
       }
 
+      this.drainPending = false
       this.subscribed = true
 
       // Replay everything buffered up to now, then any events that arrived in

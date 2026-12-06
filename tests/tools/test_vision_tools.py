@@ -182,7 +182,10 @@ class TestErrorLoggingExcInfo:
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.get = AsyncMock(side_effect=ConnectionError("network down"))
+            mock_stream_cm = AsyncMock()
+            mock_stream_cm.__aenter__ = AsyncMock(side_effect=ConnectionError("network down"))
+            mock_stream_cm.__aexit__ = AsyncMock(return_value=False)
+            mock_client.stream = MagicMock(return_value=mock_stream_cm)
             mock_client_cls.return_value = mock_client
 
             dest = tmp_path / "image.jpg"
@@ -373,6 +376,9 @@ class TestVisionSafetyGuards:
             def raise_for_status(self):
                 return None
 
+            async def aiter_bytes(self):
+                yield self.content
+
         with (
             patch("tools.vision_tools.check_website_access", side_effect=fake_check),
             patch("tools.vision_tools.httpx.AsyncClient") as mock_client_cls,
@@ -381,7 +387,10 @@ class TestVisionSafetyGuards:
             mock_client = AsyncMock()
             mock_client.__aenter__ = AsyncMock(return_value=mock_client)
             mock_client.__aexit__ = AsyncMock(return_value=False)
-            mock_client.get = AsyncMock(return_value=FakeResponse())
+            mock_stream_cm = AsyncMock()
+            mock_stream_cm.__aenter__ = AsyncMock(return_value=FakeResponse())
+            mock_stream_cm.__aexit__ = AsyncMock(return_value=False)
+            mock_client.stream = MagicMock(return_value=mock_stream_cm)
             mock_client_cls.return_value = mock_client
 
             await _download_image("https://allowed.test/cat.png", tmp_path / "cat.png", max_retries=1)
@@ -707,10 +716,13 @@ class TestDownloadRetryClassification:
         mock_response.raise_for_status = MagicMock(
             side_effect=self._status_error(status_code)
         )
+        mock_stream_cm = AsyncMock()
+        mock_stream_cm.__aenter__ = AsyncMock(return_value=mock_response)
+        mock_stream_cm.__aexit__ = AsyncMock(return_value=False)
         mock_client = AsyncMock()
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=False)
-        mock_client.get = AsyncMock(return_value=mock_response)
+        mock_client.stream = MagicMock(return_value=mock_stream_cm)
         return mock_client
 
     def test_is_retryable_classification(self):
@@ -746,7 +758,7 @@ class TestDownloadRetryClassification:
                 "https://example.com/flaky.jpg", tmp_path / "y.jpg", max_retries=3
             )
         # All three attempts used, two backoff sleeps between them.
-        assert mock_client.get.await_count == 3
+        assert mock_client.stream.call_count == 3
         assert mock_sleep.await_count == 2
 
 

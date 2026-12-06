@@ -12975,7 +12975,11 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             # without flushing causes permanent data loss.
             try:
                 from gateway.shutdown_flush import flush_pending_to_file
-                flush_pending_to_file(dict(self._pending_messages), reason="shutdown")
+                flush_pending_to_file(
+                    dict(self._pending_messages),
+                    reason="shutdown",
+                    session_store=getattr(self, "session_store", None),
+                )
             except Exception:
                 pass
             # On the real runner these are live SessionState views whose
@@ -15435,26 +15439,42 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 if qcmd.get("type") == "exec":
                     exec_cmd = qcmd.get("command", "")
                     if exec_cmd:
+                        proc = None
                         try:
                             # Sanitize env to prevent credential leakage —
                             # quick commands run in the gateway process which
                             # has all API keys in os.environ.
                             from tools.environments.local import build_subprocess_env
                             sanitized_env = build_subprocess_env()
+                            subprocess_kwargs: Dict[str, Any] = {}
+                            if sys.platform == "win32":
+                                from hermes_cli._subprocess_compat import windows_hide_flags
+                                subprocess_kwargs["creationflags"] = windows_hide_flags()
                             proc = await asyncio.create_subprocess_shell(
                                 exec_cmd,
                                 stdout=asyncio.subprocess.PIPE,
                                 stderr=asyncio.subprocess.PIPE,
                                 env=sanitized_env,
+                                **subprocess_kwargs,
                             )
                             stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-                            output = (stdout or stderr).decode().strip()
+                            raw_output = stdout or stderr or b""
+                            output = raw_output.decode("utf-8", errors="replace").strip()
                             # Redact any remaining sensitive patterns in output
                             if output:
                                 from agent.redact import redact_sensitive_text
                                 output = redact_sensitive_text(output)
                             return output if output else "Command returned no output."
                         except asyncio.TimeoutError:
+                            if proc is not None and proc.returncode is None:
+                                try:
+                                    proc.kill()
+                                except ProcessLookupError:
+                                    pass
+                                try:
+                                    await asyncio.wait_for(proc.wait(), timeout=5)
+                                except Exception:
+                                    pass
                             return "Quick command timed out (30s)."
                         except Exception as e:
                             return f"Quick command error: {e}"
@@ -25957,6 +25977,164 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         return response
 
 
+_WIN_CTRL_C_EVENT = 0
+_WIN_CTRL_BREAK_EVENT = 1
+_WIN_CTRL_CLOSE_EVENT = 2
+_WIN_CTRL_LOGOFF_EVENT = 5
+_WIN_CTRL_SHUTDOWN_EVENT = 6
+
+
+def _install_windows_shutdown_handlers(
+    loop: asyncio.AbstractEventLoop,
+    shutdown_handler: Callable[[Any], None],
+    shutdown_complete_event: threading.Event,
+    *,
+    is_main_thread: Optional[bool] = None,
+    drain_wait_seconds: float = 3.8,
+) -> Callable[[], None]:
+    """Register Windows shutdown handlers (Win32 ``SetConsoleCtrlHandler`` + ``SIGBREAK``).
+
+    On Windows, ``loop.add_signal_handler`` raises ``NotImplementedError``, so
+    console closes, user logoffs, OS shutdowns, and ``CTRL_BREAK_EVENT`` never
+    trigger graceful drain or ``mark_exited()``.  This installs:
+
+    1. ``signal.signal`` fallback for ``SIGINT``, ``SIGTERM``, and ``SIGBREAK``
+       (when running on the main thread).
+    2. Win32 ``SetConsoleCtrlHandler`` catching ``CTRL_C_EVENT``,
+       ``CTRL_BREAK_EVENT``, ``CTRL_CLOSE_EVENT``, ``CTRL_LOGOFF_EVENT``, and
+       ``CTRL_SHUTDOWN_EVENT``.  For OS-enforced termination events
+       (close/logoff/shutdown), the handler waits up to ``drain_wait_seconds``
+       for graceful teardown to finish and guarantees ``mark_exited()`` runs
+       before returning (preventing false ``UNCLEANLY`` reports on next boot).
+
+    Returns an idempotent cleanup callable that unregisters both handlers.
+    """
+    if sys.platform != "win32":
+        return lambda: None
+
+    if is_main_thread is None:
+        is_main_thread = threading.current_thread() is threading.main_thread()
+
+    dispatched_lock = threading.Lock()
+    dispatched = False
+
+    def _trigger_once(sig: Any) -> None:
+        nonlocal dispatched
+        with dispatched_lock:
+            if dispatched:
+                return
+            dispatched = True
+        try:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(shutdown_handler, sig)
+        except RuntimeError:
+            pass
+
+    previous_sig_handlers: list[tuple[int, Any]] = []
+    if is_main_thread:
+        win_signals = [signal.SIGINT, signal.SIGTERM]
+        sigbreak = getattr(signal, "SIGBREAK", None)
+        if sigbreak is not None:
+            win_signals.append(sigbreak)
+        for sig in win_signals:
+            try:
+                prev = signal.getsignal(sig)
+
+                def _py_sig_handler(signum, _frame, _sig=sig):
+                    _trigger_once(_sig)
+
+                signal.signal(sig, _py_sig_handler)
+                previous_sig_handlers.append((sig, prev))
+            except (OSError, ValueError, RuntimeError) as exc:
+                logger.debug("Failed to install Windows signal handler for %s: %s", sig, exc)
+
+    ctrl_handler_ref: Any = None
+    kernel32_ref: Any = None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        handler_proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def _win_ctrl_handler(ctrl_type: int) -> bool:
+            if ctrl_type == _WIN_CTRL_C_EVENT:
+                _trigger_once(signal.SIGINT)
+                return True
+            if ctrl_type == _WIN_CTRL_BREAK_EVENT:
+                _trigger_once(getattr(signal, "SIGBREAK", signal.SIGTERM))
+                return True
+            if ctrl_type in (
+                _WIN_CTRL_CLOSE_EVENT,
+                _WIN_CTRL_LOGOFF_EVENT,
+                _WIN_CTRL_SHUTDOWN_EVENT,
+            ):
+                reason_map = {
+                    _WIN_CTRL_CLOSE_EVENT: "win32_ctrl_close",
+                    _WIN_CTRL_LOGOFF_EVENT: "win32_ctrl_logoff",
+                    _WIN_CTRL_SHUTDOWN_EVENT: "win32_ctrl_shutdown",
+                }
+                reason = reason_map[ctrl_type]
+                _trigger_once(signal.SIGTERM)
+                # Windows terminates the process as soon as HandlerRoutine
+                # returns for CLOSE/LOGOFF/SHUTDOWN (or after ~5s). Wait for
+                # graceful drain, and ensure lifecycle sentinel is marked
+                # cleanly exited before handing control back to the OS.
+                finished = shutdown_complete_event.wait(timeout=drain_wait_seconds)
+                if not finished:
+                    try:
+                        from gateway.status import (
+                            release_gateway_runtime_lock,
+                            remove_pid_file,
+                        )
+                        remove_pid_file()
+                        release_gateway_runtime_lock()
+                    except Exception:
+                        pass
+                    try:
+                        from gateway.lifecycle_ledger import mark_exited
+                        mark_exited(0, reason=reason)
+                    except Exception:
+                        pass
+                return True
+            return False
+
+        cb = handler_proto(_win_ctrl_handler)
+        kernel32 = ctypes.windll.kernel32
+        kernel32.SetConsoleCtrlHandler.argtypes = (handler_proto, wintypes.BOOL)
+        kernel32.SetConsoleCtrlHandler.restype = wintypes.BOOL
+        if kernel32.SetConsoleCtrlHandler(cb, True):
+            ctrl_handler_ref = cb
+            kernel32_ref = kernel32
+        else:
+            logger.debug("SetConsoleCtrlHandler registration returned False")
+    except Exception as exc:
+        logger.debug("Failed to install Win32 SetConsoleCtrlHandler: %s", exc)
+
+    cleaned = False
+
+    def _cleanup() -> None:
+        nonlocal cleaned, ctrl_handler_ref, kernel32_ref
+        if cleaned:
+            return
+        cleaned = True
+        if ctrl_handler_ref is not None and kernel32_ref is not None:
+            try:
+                kernel32_ref.SetConsoleCtrlHandler(ctrl_handler_ref, False)
+            except Exception:
+                pass
+            ctrl_handler_ref = None
+            kernel32_ref = None
+        if is_main_thread and previous_sig_handlers:
+            for sig, prev in previous_sig_handlers:
+                try:
+                    signal.signal(sig, prev)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            previous_sig_handlers.clear()
+
+    return _cleanup
+
+
 def _run_planned_stop_watcher(
     stop_event: threading.Event,
     runner,
@@ -26629,10 +26807,15 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     # is forwarded to the default handler so real bugs still surface.
     loop.set_exception_handler(_gateway_loop_exception_handler)
 
+    _shutdown_complete_event = threading.Event()
+    _win_shutdown_cleanup: Callable[[], None] = lambda: None
+    _used_posix_signal_handlers = False
+
     if threading.current_thread() is threading.main_thread():
         for sig in (signal.SIGINT, signal.SIGTERM):
             try:
                 loop.add_signal_handler(sig, shutdown_signal_handler, sig)  # windows-footgun: ok — wrapped in try/except NotImplementedError for Windows
+                _used_posix_signal_handlers = True
             except NotImplementedError:
                 pass
         if hasattr(signal, "SIGUSR1"):
@@ -26642,6 +26825,13 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
                 pass
     else:
         logger.info("Skipping signal handlers (not running in main thread).")
+
+    if sys.platform == "win32" and not _used_posix_signal_handlers:
+        _win_shutdown_cleanup = _install_windows_shutdown_handlers(
+            loop,
+            shutdown_signal_handler,
+            _shutdown_complete_event,
+        )
 
     # Windows fallback: asyncio.add_signal_handler raises NotImplementedError
     # on Windows, so `hermes gateway stop`'s SIGTERM (which Python maps to
@@ -26674,12 +26864,16 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     from gateway.status import write_pid_file, remove_pid_file, get_running_pid
     _current_pid = get_running_pid()
     if _current_pid is not None and _current_pid != os.getpid():
+        _planned_stop_watcher_stop.set()
+        _win_shutdown_cleanup()
         logger.error(
             "Another gateway instance (PID %d) started during our startup. "
             "Exiting to avoid double-running.", _current_pid
         )
         return False
     if not acquire_gateway_runtime_lock():
+        _planned_stop_watcher_stop.set()
+        _win_shutdown_cleanup()
         logger.error(
             "Gateway runtime lock is already held by another instance. Exiting."
         )
@@ -26688,6 +26882,8 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
         write_pid_file()
     except FileExistsError:
         release_gateway_runtime_lock()
+        _planned_stop_watcher_stop.set()
+        _win_shutdown_cleanup()
         logger.error(
             "PID file race lost to another gateway instance. Exiting."
         )
@@ -26732,15 +26928,23 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     try:
         success = await runner.start()
     except BaseException:
+        _planned_stop_watcher_stop.set()
         _shutdown_gateway_health_export(runner)
+        _shutdown_complete_event.set()
+        _win_shutdown_cleanup()
         raise
     if not success:
+        _planned_stop_watcher_stop.set()
         _shutdown_gateway_health_export(runner)
+        _shutdown_complete_event.set()
+        _win_shutdown_cleanup()
         return False
     # Recover any pending messages flushed during a previous shutdown (#72680).
     try:
         from gateway.shutdown_flush import recover_pending_to_db
-        recovered = recover_pending_to_db()
+        _store = getattr(runner, "session_store", None)
+        _db = getattr(_store, "_db", None) if _store is not None else None
+        recovered = recover_pending_to_db(session_db=_db, session_store=_store)
         if recovered:
             logger.info(
                 "Recovered %d pending message(s) from shutdown flush", recovered,
@@ -26748,7 +26952,15 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     except Exception:
         pass
     if runner.should_exit_cleanly:
+        _planned_stop_watcher_stop.set()
         _shutdown_gateway_health_export(runner)
+        try:
+            from gateway.lifecycle_ledger import mark_exited
+            mark_exited(runner.exit_code if runner.exit_code is not None else 0, reason="graceful_shutdown")
+        except Exception:
+            pass
+        _shutdown_complete_event.set()
+        _win_shutdown_cleanup()
         if runner.exit_reason:
             logger.error("Gateway exiting cleanly: %s", runner.exit_reason)
         # A clean exit that carries an explicit exit code (e.g. a fatal
@@ -26782,6 +26994,17 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             except Exception:
                 pass
             _shutdown_gateway_health_export(runner)
+            try:
+                from gateway.lifecycle_ledger import mark_exited
+                _early_code = (
+                    1 if runner.should_exit_with_failure
+                    else (runner.exit_code if runner.exit_code is not None else 0)
+                )
+                mark_exited(_early_code, reason="graceful_shutdown")
+            except Exception:
+                pass
+            _shutdown_complete_event.set()
+            _win_shutdown_cleanup()
 
     # Start the background cron scheduler via the resolved provider so
     # scheduled jobs fire automatically. The built-in provider is the
@@ -26904,6 +27127,20 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
             pass
 
         _shutdown_gateway_health_export(runner)
+        # Mark lifecycle exited before unblocking any Win32 SetConsoleCtrlHandler
+        # close/logoff/shutdown waiter so the sentinel is guaranteed clean even
+        # if the OS terminates the process right after start_gateway returns.
+        try:
+            from gateway.lifecycle_ledger import mark_exited
+            _final_code = (
+                1 if runner.should_exit_with_failure
+                else (runner.exit_code if runner.exit_code is not None else 0)
+            )
+            mark_exited(_final_code, reason="graceful_shutdown")
+        except Exception:
+            pass
+        _shutdown_complete_event.set()
+        _win_shutdown_cleanup()
 
     if runner.should_exit_with_failure:
         if runner.exit_reason:

@@ -105,11 +105,29 @@ def active_profile_may_override_home(hermes_root: str) -> bool:
     return False
 
 
+def _platform_default_hermes_home() -> str:
+    """Return the platform-native default Hermes home path (stdlib-only).
+
+    Mirrors ``hermes_constants._get_platform_default_hermes_home()`` so the
+    pre-import fast path resolves ``%LOCALAPPDATA%\\hermes`` on native Windows
+    and ``~/.hermes`` on POSIX.
+    """
+    if sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        base = (
+            local_appdata
+            if local_appdata
+            else os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        )
+        return os.path.join(base, "hermes")
+    return os.path.join(os.path.expanduser("~"), ".hermes")
+
+
 def _resolved_home() -> str:
     hermes_home = os.environ.get("HERMES_HOME", "").strip()
     if hermes_home:
         return hermes_home
-    return os.path.join(os.path.expanduser("~"), ".hermes")
+    return _platform_default_hermes_home()
 
 
 def container_mode_may_be_active() -> bool:
@@ -136,7 +154,7 @@ def container_mode_may_be_active() -> bool:
             and active_profile_may_override_home(hermes_home)
         )
 
-    default_home = os.path.join(os.path.expanduser("~"), ".hermes")
+    default_home = _platform_default_hermes_home()
     if active_profile_may_override_home(default_home):
         return True
     return os.path.exists(os.path.join(default_home, ".container-mode"))

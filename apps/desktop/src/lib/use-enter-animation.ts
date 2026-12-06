@@ -23,28 +23,32 @@ import { useCallback, useRef } from 'react'
  * suddenly play the animation on existing nodes.
  */
 const playedAnimationKeys = new Set<string>()
-const playedAnimationOrder: string[] = []
 const MAX_TRACKED_KEYS = 2048
 
 function hasPlayedAnimation(key: string): boolean {
-  return playedAnimationKeys.has(key)
+  if (!playedAnimationKeys.has(key)) {
+    return false
+  }
+
+  // Refresh LRU recency in O(1) using Set insertion order.
+  playedAnimationKeys.delete(key)
+  playedAnimationKeys.add(key)
+
+  return true
 }
 
 function rememberPlayedAnimation(key: string): void {
   if (playedAnimationKeys.has(key)) {
-    return
+    playedAnimationKeys.delete(key)
+  } else if (playedAnimationKeys.size >= MAX_TRACKED_KEYS) {
+    const oldest = playedAnimationKeys.values().next().value
+
+    if (oldest !== undefined) {
+      playedAnimationKeys.delete(oldest)
+    }
   }
 
   playedAnimationKeys.add(key)
-  playedAnimationOrder.push(key)
-
-  if (playedAnimationOrder.length > MAX_TRACKED_KEYS) {
-    const evicted = playedAnimationOrder.shift()
-
-    if (evicted) {
-      playedAnimationKeys.delete(evicted)
-    }
-  }
 }
 
 function scheduleMicrotask(cb: () => void): void {

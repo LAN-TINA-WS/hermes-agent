@@ -348,23 +348,27 @@ const renderTable = (k: number, rows: string[][], t: Theme, cols?: number) => {
     let current = ''
     let currentWidth = 0
 
+    const pushHardBroken = (word: string) => {
+      for (const ch of graphemes(word)) {
+        const cw = stringWidth(ch)
+
+        if (currentWidth + cw > width && current) {
+          lines.push(current)
+          current = ''
+          currentWidth = 0
+        }
+
+        current += ch
+        currentWidth += cw
+      }
+    }
+
     for (const word of words) {
       const w = stringWidth(word)
 
       if (currentWidth === 0) {
         if (hard && w > width) {
-          for (const ch of graphemes(word)) {
-            const cw = stringWidth(ch)
-
-            if (currentWidth + cw > width && current) {
-              lines.push(current)
-              current = ''
-              currentWidth = 0
-            }
-
-            current += ch
-            currentWidth += cw
-          }
+          pushHardBroken(word)
         } else {
           current = word
           currentWidth = w
@@ -374,8 +378,15 @@ const renderTable = (k: number, rows: string[][], t: Theme, cols?: number) => {
         currentWidth += 1 + w
       } else {
         lines.push(current)
-        current = word
-        currentWidth = w
+        current = ''
+        currentWidth = 0
+
+        if (hard && w > width) {
+          pushHardBroken(word)
+        } else {
+          current = word
+          currentWidth = w
+        }
       }
     }
 

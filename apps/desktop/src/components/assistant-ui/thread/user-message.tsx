@@ -12,6 +12,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { Tip } from '@/components/ui/tooltip'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { useI18n } from '@/i18n'
+import { PROCESS_NOTIFICATION_RE } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
 import { StopFilled } from '@/lib/icons'
 import { cn } from '@/lib/utils'
@@ -62,12 +63,18 @@ export const USER_ACTION_ICON_BUTTON_CLASS =
 export const USER_ACTION_ICON_SIZE = '0.6875rem'
 export const StopGlyph = <StopFilled aria-hidden className="size-3.5 -translate-y-px" />
 
-// Background-process notifications are injected into the conversation as user
-// messages (the agent must react to them, and message-role alternation forbids
-// a synthetic system row mid-loop). They are NOT something the human typed, so
-// render them as a compact system-style notice instead of a user bubble.
-// Shape: see tools/process_registry.py format_process_notification().
-const PROCESS_NOTIFICATION_RE = /^\[IMPORTANT: Background process [\s\S]*\]$/
+function isNonRewindableMetadata(id: string | undefined, custom: Record<string, unknown> | undefined): boolean {
+  if (custom?.rewindable === false || custom?.compacted === true) {
+    return true
+  }
+
+  return Boolean(
+    id &&
+    (id.startsWith('user-queued-') ||
+      id.startsWith('user-redirect-queued-') ||
+      id.startsWith('user-inflight-correction-'))
+  )
+}
 
 /** True when an event originated inside a nested interactive control within the user bubble. */
 function isInteractiveBubbleDescendant(target: EventTarget | null, currentTarget: EventTarget | null): boolean {
@@ -119,7 +126,59 @@ interface ThreadUserIndex {
 // scan per thread update instead of running O(U*N) scans on every 33ms delta.
 const threadUserIndexCache = new WeakMap<readonly unknown[], ThreadUserIndex>()
 
-function getThreadUserIndex(messages: readonly { id?: string; role?: string }[]): ThreadUserIndex {
+function isUnpersistedFailedThreadUser(
+  messages: readonly {
+    id?: string
+    metadata?: { custom?: Record<string, unknown> }
+    role?: string
+    status?: { reason?: string; type?: string }
+  }[],
+  index: number
+): { failed: boolean; hasLaterTurn: boolean } {
+  const message = messages[index]
+
+  if (!message || message.role !== 'user' || typeof message.metadata?.custom?.rowId === 'number') {
+    return { failed: false, hasLaterTurn: false }
+  }
+
+  let sawErrorAssistant = false
+
+  for (let i = index + 1; i < messages.length; i += 1) {
+    const next = messages[i]
+
+    if (next.role === 'system') {
+      continue
+    }
+
+    if (!sawErrorAssistant && next.role === 'assistant') {
+      if (next.status?.type === 'incomplete' && next.status.reason === 'error') {
+        sawErrorAssistant = true
+
+        continue
+      }
+
+      return { failed: false, hasLaterTurn: false }
+    }
+
+    if (sawErrorAssistant) {
+      return { failed: true, hasLaterTurn: true }
+    }
+
+    return { failed: false, hasLaterTurn: false }
+  }
+
+  return { failed: sawErrorAssistant, hasLaterTurn: false }
+}
+
+function getThreadUserIndex(
+  messages: readonly {
+    content?: unknown
+    id?: string
+    metadata?: { custom?: Record<string, unknown> }
+    role?: string
+    status?: { reason?: string; type?: string }
+  }[]
+): ThreadUserIndex {
   const cached = threadUserIndexCache.get(messages)
 
   if (cached) {
@@ -133,17 +192,33 @@ function getThreadUserIndex(messages: readonly { id?: string; role?: string }[])
   for (let i = 0; i < messages.length; i += 1) {
     const message = messages[i]
 
-    if (message?.role === 'user') {
-      if (message.id) {
-        latestUserId = message.id
-
-        if (!userOrdinals.has(message.id)) {
-          userOrdinals.set(message.id, ordinal)
-        }
-      }
-
-      ordinal += 1
+    if (message?.role !== 'user') {
+      continue
     }
+
+    const text = messageContentText(message.content as Parameters<typeof messageContentText>[0]).trim()
+
+    if (PROCESS_NOTIFICATION_RE.test(text)) {
+      continue
+    }
+
+    if (isNonRewindableMetadata(message.id, message.metadata?.custom)) {
+      continue
+    }
+
+    if (isUnpersistedFailedThreadUser(messages, i).failed) {
+      continue
+    }
+
+    if (message.id) {
+      latestUserId = message.id
+
+      if (!userOrdinals.has(message.id)) {
+        userOrdinals.set(message.id, ordinal)
+      }
+    }
+
+    ordinal += 1
   }
 
   const index: ThreadUserIndex = { latestUserId, userOrdinals }
@@ -244,6 +319,21 @@ export const UserMessage: FC<{
     return messageAttachmentRefs(custom.attachmentRefs)
   })
 
+  const isNonRewindableRow = useAuiState(s => {
+    const custom = (s.message.metadata?.custom ?? {}) as Record<string, unknown>
+
+    if (isNonRewindableMetadata(s.message.id, custom)) {
+      return true
+    }
+
+    // Non-trailing unpersisted failed user turn (no durable rowId, followed by
+    // an errored assistant and then later turns): cannot rewind cleanly.
+    const msgs = s.thread.messages
+    const idx = msgs.findIndex(m => m.id === s.message.id)
+
+    return idx >= 0 && isUnpersistedFailedThreadUser(msgs, idx).hasLaterTurn
+  })
+
   const { target: scrollScope } = useComposerScope()
   const [pickerOpen, setPickerOpen] = useState(false)
   const { enabled: reactionsEnabled, react, reactions: shownReactions } = useMessageReactions(messageId, 'user')
@@ -269,8 +359,9 @@ export const UserMessage: FC<{
   // edited, restored, or stopped from here. The bubble stays a button that
   // toggles the 2-line clamp so long prompts are still fully readable.
   const readOnly = isWatchWindow()
+  const canRewindOrEdit = !readOnly && !isNonRewindableRow
   const [expanded, setExpanded] = useState(false)
-  const clampActive = !(readOnly && expanded)
+  const clampActive = !(!canRewindOrEdit && expanded)
 
   const measureClamp = useCallback((entries: readonly ResizeObserverEntry[]) => {
     const inner = clampInnerRef.current
@@ -338,8 +429,10 @@ export const UserMessage: FC<{
   const showStop = !readOnly && isLatestRunningUser && Boolean(onCancel)
   // Restore (re-run this exact prompt) is available everywhere the Stop button
   // isn't — including mid-stream on older prompts, since the action interrupts
-  // the live turn before rewinding, and including image-only prompts.
-  const showRestore = !readOnly && !showStop && Boolean(onRequestRestoreConfirm) && (hasBody || attachmentRefs.length > 0)
+  // the live turn before rewinding, and including image-only prompts — except
+  // on non-rewindable ancestor/compacted/queued/inflight rows.
+  const showRestore =
+    canRewindOrEdit && !showStop && Boolean(onRequestRestoreConfirm) && (hasBody || attachmentRefs.length > 0)
 
   const bubbleClassName = cn(
     USER_BUBBLE_BASE_CLASS,
@@ -405,12 +498,12 @@ export const UserMessage: FC<{
                       }
                 }
               >
-                {readOnly ? (
-                  // Spectator transcript: clicking only toggles the clamp so the
-                  // full prompt is readable — never opens an edit composer.
-                  // Uses a non-<button> container so inline directive chips and
-                  // zoomable images inside the bubble never produce invalid
-                  // nested <button> DOM trees.
+                {!canRewindOrEdit ? (
+                  // Spectator or archived/compacted/queued bubble: clicking only
+                  // toggles the clamp so the full prompt is readable — never
+                  // opens a broken edit composer. Uses a non-<button> container
+                  // so inline directive chips and zoomable images inside the
+                  // bubble never produce invalid nested <button> DOM trees.
                   <Tip label={bodyClamped ? (expanded ? t.common.collapse : copy.expandMessage) : undefined}>
                     <div
                       aria-expanded={bodyClamped ? expanded : undefined}
@@ -459,10 +552,7 @@ export const UserMessage: FC<{
                       aria-label={copy.editMessage}
                       className={bubbleClassName}
                       onClick={event => {
-                        if (
-                          hasTextSelection() ||
-                          isInteractiveBubbleDescendant(event.target, event.currentTarget)
-                        ) {
+                        if (hasTextSelection() || isInteractiveBubbleDescendant(event.target, event.currentTarget)) {
                           event.preventDefault()
                           event.stopPropagation()
 
@@ -482,10 +572,7 @@ export const UserMessage: FC<{
                         }
                       }}
                       onPointerDown={event => {
-                        if (
-                          hasTextSelection() ||
-                          isInteractiveBubbleDescendant(event.target, event.currentTarget)
-                        ) {
+                        if (hasTextSelection() || isInteractiveBubbleDescendant(event.target, event.currentTarget)) {
                           return
                         }
 

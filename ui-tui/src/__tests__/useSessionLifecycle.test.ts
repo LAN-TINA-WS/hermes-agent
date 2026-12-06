@@ -287,4 +287,195 @@ describe('activateLiveSession racing with submitPrompt preflight (R2-03)', () =>
       instance.unmount()
     }
   })
+
+  it('drops stale resumeById response when activateLiveSession supersedes it (B-06)', async () => {
+    let resolveResume: (v: unknown) => void = () => {}
+    const resumePromise = new Promise(res => {
+      resolveResume = res
+    })
+
+    const closedSids: string[] = []
+
+    const gw = {
+      request: vi.fn((method: string, params?: Record<string, unknown>) => {
+        if (method === 'session.resume') {
+          return resumePromise
+        }
+
+        if (method === 'session.activate') {
+          return Promise.resolve({
+            info: { model: 'm-B', skills: {}, tools: {} },
+            messages: [{ role: 'assistant', text: 'live B msg' }],
+            running: false,
+            session_id: 'sess-B',
+            status: 'idle'
+          })
+        }
+
+        return Promise.resolve({})
+      })
+    } as unknown as GatewayClient
+
+    const rpc = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      if (method === 'setup.status') {
+        return { provider_configured: true }
+      }
+
+      if (method === 'session.close') {
+        closedSids.push(String(params?.session_id ?? ''))
+      }
+
+      return {}
+    }) as any
+
+    let historyItems: Msg[] = []
+    let lifecycle: ReturnType<typeof useSessionLifecycle> | null = null
+
+    function Harness() {
+      lifecycle = useSessionLifecycle({
+        colsRef: { current: 80 },
+        composerActions: { setComposerTokens: vi.fn() } as any,
+        gw,
+        panel: vi.fn(),
+        rpc,
+        scrollRef: { current: null },
+        setHistoryItems: (next => {
+          historyItems = typeof next === 'function' ? next(historyItems) : next
+        }) as any,
+        setLastUserMsg: vi.fn() as any,
+        setSessionStartedAt: vi.fn() as any,
+        setStickyPrompt: vi.fn() as any,
+        setVoiceProcessing: vi.fn() as any,
+        setVoiceRecording: vi.fn() as any,
+        sys: vi.fn()
+      })
+
+      return null
+    }
+
+    const stdout = Object.assign(new PassThrough(), { columns: 80, isTTY: false, rows: 20 })
+    const stdin = Object.assign(new PassThrough(), { isTTY: false })
+    const stderr = Object.assign(new PassThrough(), { isTTY: false })
+    const instance = renderSync(React.createElement(Harness), {
+      patchConsole: false,
+      stderr: stderr as NodeJS.WriteStream,
+      stdin: stdin as NodeJS.ReadStream,
+      stdout: stdout as NodeJS.WriteStream
+    })
+
+    try {
+      // 1. Start slow resume of Session Old.
+      lifecycle!.resumeById('sess-old')
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // 2. Before session.resume resolves, activate Session B.
+      lifecycle!.activateLiveSession('sess-B')
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(getUiState().sid).toBe('sess-B')
+
+      // 3. Now stale session.resume resolves — must NOT overwrite B or close previousSid.
+      resolveResume({
+        info: { model: 'm-old', skills: {}, tools: {} },
+        messages: [{ role: 'assistant', text: 'stale old msg' }],
+        running: false,
+        session_id: 'sess-old',
+        status: 'idle'
+      })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      expect(getUiState().sid).toBe('sess-B')
+      expect(historyItems.some(m => m.text.includes('live B msg'))).toBe(true)
+      expect(historyItems.some(m => m.text.includes('stale old msg'))).toBe(false)
+      expect(closedSids).toEqual([])
+    } finally {
+      instance.unmount()
+    }
+  })
+
+  it('drops stale startNewSession response when activateLiveSession supersedes it (B-06)', async () => {
+    let resolveCreate: (v: unknown) => void = () => {}
+    const createPromise = new Promise(res => {
+      resolveCreate = res
+    })
+
+    const gw = {
+      request: vi.fn((method: string) => {
+        if (method === 'session.activate') {
+          return Promise.resolve({
+            info: { model: 'm-B', skills: {}, tools: {} },
+            messages: [{ role: 'assistant', text: 'live B msg' }],
+            running: false,
+            session_id: 'sess-B',
+            status: 'idle'
+          })
+        }
+
+        return Promise.resolve({})
+      })
+    } as unknown as GatewayClient
+
+    const rpc = vi.fn(async (method: string) => {
+      if (method === 'setup.status') {
+        return { provider_configured: true }
+      }
+
+      if (method === 'session.create') {
+        return createPromise
+      }
+
+      return {}
+    }) as any
+
+    let lifecycle: ReturnType<typeof useSessionLifecycle> | null = null
+
+    function Harness() {
+      lifecycle = useSessionLifecycle({
+        colsRef: { current: 80 },
+        composerActions: { setComposerTokens: vi.fn() } as any,
+        gw,
+        panel: vi.fn(),
+        rpc,
+        scrollRef: { current: null },
+        setHistoryItems: vi.fn() as any,
+        setLastUserMsg: vi.fn() as any,
+        setSessionStartedAt: vi.fn() as any,
+        setStickyPrompt: vi.fn() as any,
+        setVoiceProcessing: vi.fn() as any,
+        setVoiceRecording: vi.fn() as any,
+        sys: vi.fn()
+      })
+
+      return null
+    }
+
+    const stdout = Object.assign(new PassThrough(), { columns: 80, isTTY: false, rows: 20 })
+    const stdin = Object.assign(new PassThrough(), { isTTY: false })
+    const stderr = Object.assign(new PassThrough(), { isTTY: false })
+    const instance = renderSync(React.createElement(Harness), {
+      patchConsole: false,
+      stderr: stderr as NodeJS.WriteStream,
+      stdin: stdin as NodeJS.ReadStream,
+      stdout: stdout as NodeJS.WriteStream
+    })
+
+    try {
+      const pendingNew = lifecycle!.newLiveSession()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      lifecycle!.activateLiveSession('sess-B')
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(getUiState().sid).toBe('sess-B')
+
+      resolveCreate({ info: { model: 'm-new', skills: {}, tools: {} }, session_id: 'sess-new' })
+      await expect(pendingNew).resolves.toBeNull()
+      expect(getUiState().sid).toBe('sess-B')
+    } finally {
+      instance.unmount()
+    }
+  })
 })

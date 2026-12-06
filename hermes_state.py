@@ -28,8 +28,9 @@ import sqlite3
 import sys
 import threading
 import time
+import urllib.parse
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -225,13 +226,78 @@ def _close_conn_quietly(conn: sqlite3.Connection) -> None:
         pass
 
 
+def _sqlite_ro_uri(db_path: Path) -> str:
+    """Return a percent-encoded SQLite read-only file URI for ``db_path``.
+
+    Using ``Path.resolve().as_uri()`` properly percent-encodes ``#``, ``?``,
+    ``%``, spaces, and non-ASCII characters so SQLite URI parsing never
+    truncates or misinterprets paths containing special characters.
+    """
+    p = Path(db_path)
+    try:
+        return f"{p.resolve().as_uri()}?mode=ro"
+    except OSError:
+        raw = str(p.absolute()).replace("\\", "/")
+        encoded = urllib.parse.quote(raw, safe="/:")
+        prefix = "file:///" if not encoded.startswith("/") else "file://"
+        return f"{prefix}{encoded}?mode=ro"
+
+
+_VALID_WAL_CHECKPOINT_MODES = frozenset(
+    {"PASSIVE", "FULL", "RESTART", "TRUNCATE", "NONE"}
+)
+_SCHEMA_INIT_CACHE_LOCK = threading.Lock()
+_SCHEMA_INIT_CACHE_MAX = 64
+_SCHEMA_INIT_CACHE: "OrderedDict[Tuple[str, int, int, int], Dict[str, Any]]" = (
+    OrderedDict()
+)
+
+
+def _schema_init_cache_path_key(db_path: Path) -> str:
+    try:
+        return os.path.normcase(str(Path(db_path).resolve()))
+    except OSError:
+        return os.path.normcase(str(db_path))
+
+
+def _schema_init_cache_key(db_path: Path) -> Tuple[str, int, int, int]:
+    return (
+        _schema_init_cache_path_key(db_path),
+        SCHEMA_VERSION,
+        hash(SCHEMA_SQL),
+        hash(DEFERRED_INDEX_SQL),
+    )
+
+
+def _stat_schema_file_identity(db_path: Path) -> Optional[Tuple[int, int, int]]:
+    try:
+        st = Path(db_path).stat()
+        if st.st_size <= 0:
+            return None
+        return (st.st_dev, st.st_ino, st.st_ctime_ns)
+    except OSError:
+        return None
+
+
+def _invalidate_schema_init_cache(db_path: Optional[Path] = None) -> None:
+    """Drop cached schema-init metadata for ``db_path`` (or all paths if None)."""
+    with _SCHEMA_INIT_CACHE_LOCK:
+        if db_path is None:
+            _SCHEMA_INIT_CACHE.clear()
+            return
+        norm = _schema_init_cache_path_key(db_path)
+        for key in [k for k in _SCHEMA_INIT_CACHE if k[0] == norm]:
+            _SCHEMA_INIT_CACHE.pop(key, None)
+
+
 class _ReadConnHolder:
     """Cycle-free wrapper closing a per-thread read connection on thread exit/GC."""
 
-    __slots__ = ("conn", "_finalizer", "__weakref__")
+    __slots__ = ("conn", "cjk_loaded", "_finalizer", "__weakref__")
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, *, cjk_loaded: bool = False) -> None:
         self.conn: Optional[sqlite3.Connection] = conn
+        self.cjk_loaded: bool = bool(cjk_loaded)
         # Finalizer holds only `conn`, never `self` or `SessionDB` (no ref cycles).
         self._finalizer = weakref.finalize(self, _close_conn_quietly, conn)
 
@@ -2240,9 +2306,22 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 data["system_prompt"] = resolved
         return data
 
-    def __init__(self, db_path: Path = None, read_only: bool = False):
+    def __init__(
+        self,
+        db_path: Path = None,
+        read_only: bool = False,
+        *,
+        checkpoint_on_close: str = "TRUNCATE",
+    ):
+        mode = str(checkpoint_on_close or "TRUNCATE").upper()
+        if mode not in _VALID_WAL_CHECKPOINT_MODES:
+            raise ValueError(
+                f"Invalid checkpoint_on_close mode {checkpoint_on_close!r}; "
+                f"expected one of {sorted(_VALID_WAL_CHECKPOINT_MODES)}"
+            )
         self.db_path = db_path or _default_db_path()
         self.read_only = read_only
+        self._checkpoint_on_close = mode
 
         self._lock = threading.Lock()
         # Read-path split (WAL only): recall/browse queries run on per-thread
@@ -2306,7 +2385,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # db_path.exists()); a SELECT against an empty file raises and
                 # the caller degrades per-profile.
                 self._conn = _connect_tracked_db(
-                    f"file:{self.db_path}?mode=ro",
+                    _sqlite_ro_uri(self.db_path),
                     tracking_path=self.db_path,
                     uri=True,
                     check_same_thread=False,
@@ -2325,6 +2404,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 # that follows would then repair WITHOUT its forensic backup.
                 try:
                     apply_database_pragmas(self._conn, db_label="state.db")
+                    # Detect WAL mode so _get_read_conn() can hand each worker
+                    # thread its own lock-free read-only connection instead of
+                    # serializing concurrent HTTP readers behind self._lock.
+                    jm_row = self._conn.execute("PRAGMA journal_mode").fetchone()
+                    self._wal_active = bool(
+                        jm_row and str(jm_row[0]).lower() == "wal"
+                    )
                     # Parse sqlite_master cheaply without touching virtual
                     # tables so a malformed schema still fails fast and closes
                     # the tracked connection, while avoiding 2-3 FTS virtual-
@@ -2367,6 +2453,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 except OSError:
                     zsize = -1
                 qpath = quarantine_zeroed_state_db(self.db_path)
+                _invalidate_schema_init_cache(self.db_path)
                 snaps = self.db_path.parent / "state-snapshots"
                 msg = (
                     f"state.db looks ZEROED ({zsize} bytes, no SQLite header). "
@@ -2402,7 +2489,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 apply_database_pragmas(self._conn, db_label="state.db")
                 self._conn.execute("PRAGMA foreign_keys=ON")
                 self._fts_cjk_loaded = load_fts5_cjk_extension(self._conn)
-                self._init_schema()
+                fast_init_hit = self._try_fast_init_schema()
+                if not fast_init_hit:
+                    self._init_schema()
                 # Collect bounded planner stats once if sqlite_stat1 is absent
                 # so the optimizer has index cardinality metadata on existing DBs.
                 try:
@@ -2413,6 +2502,8 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     if has_stat1 is None:
                         self._conn.execute("PRAGMA analysis_limit=1000")
                         self._conn.execute("PRAGMA optimize")
+                        if not fast_init_hit:
+                            self._record_schema_init_cache()
                 except sqlite3.Error as exc:
                     logger.debug("Initial PRAGMA optimize skipped: %s", exc)
 
@@ -2477,6 +2568,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 except Exception:
                     pass
                 self._conn = None
+                _invalidate_schema_init_cache(self.db_path)
                 report = repair_state_db_schema(self.db_path)
                 if not report.get("repaired"):
                     raise
@@ -2514,9 +2606,145 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 _set_last_init_error(f"{type(exc).__name__}: {exc}")
             raise
 
+    def _try_fast_init_schema(self) -> bool:
+        """Skip redundant ``:memory:`` schema diffing / ``_reconcile_columns``
+        when this process has already fully initialized this exact DB file.
+
+        Validates file identity ``(st_dev, st_ino, st_ctime_ns)``, SQLite's
+        header DDL counter (``PRAGMA schema_version``), ``schema_version``
+        table version, ``sqlite_master`` entry count, absence of unhealed
+        ``active IS NULL`` rows (O(1) via partial index), and FTS rebuild
+        markers so recreated, downgraded, or externally altered DB files
+        always fall through to the full ``_init_schema()`` path.
+        """
+        if self._conn is None or self.read_only:
+            return False
+        if str(self.db_path) == ":memory:":
+            return False
+        cache_key = _schema_init_cache_key(self.db_path)
+        with _SCHEMA_INIT_CACHE_LOCK:
+            entry = _SCHEMA_INIT_CACHE.get(cache_key)
+            if entry is not None:
+                entry = dict(entry)
+        if entry is None:
+            return False
+        file_id = _stat_schema_file_identity(self.db_path)
+        if file_id is None or file_id != entry["file_id"]:
+            return False
+        if bool(self._fts_cjk_loaded) != entry["fts_cjk_loaded"]:
+            return False
+        if type(self._conn) is not entry.get("conn_type"):
+            return False
+        if id(sqlite3.connect) != entry.get("connect_id"):
+            return False
+        try:
+            sv_row = self._conn.execute("PRAGMA schema_version").fetchone()
+            sqlite_schema_ver = int(sv_row[0]) if sv_row is not None else 0
+            if sqlite_schema_ver <= 0 or sqlite_schema_ver != entry["sqlite_schema_ver"]:
+                return False
+            ver_row = self._conn.execute(
+                "SELECT version FROM schema_version LIMIT 1"
+            ).fetchone()
+            if ver_row is None:
+                return False
+            db_ver = ver_row["version"] if isinstance(ver_row, sqlite3.Row) else ver_row[0]
+            if db_ver != SCHEMA_VERSION:
+                return False
+            mc_row = self._conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master"
+            ).fetchone()
+            if mc_row is None or int(mc_row[0]) != entry["master_count"]:
+                return False
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM messages WHERE active IS NULL LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
+                return False
+            if (
+                self._conn.execute(
+                    "SELECT 1 FROM state_meta "
+                    "WHERE key = 'fts_rebuild_high_water' LIMIT 1"
+                ).fetchone()
+                is not None
+            ):
+                return False
+            if entry["fts_cjk_available"]:
+                if (
+                    self._conn.execute(
+                        "SELECT 1 FROM state_meta "
+                        "WHERE key IN (?, 'fts_cjk_rebuild_high_water') LIMIT 1",
+                        (FTS_CJK_STALE_KEY,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return False
+        except sqlite3.OperationalError:
+            return False
+
+        self._fts_enabled_val = entry["fts_enabled"]
+        self._trigram_available_val = entry["trigram_available"]
+        self._fts_cjk_available_val = entry["fts_cjk_available"]
+        self._has_session_effective_cost_col = entry["has_session_effective_cost_col"]
+        self._has_smu_effective_cost_col = entry["has_smu_effective_cost_col"]
+        with _SCHEMA_INIT_CACHE_LOCK:
+            if cache_key in _SCHEMA_INIT_CACHE:
+                _SCHEMA_INIT_CACHE.move_to_end(cache_key)
+        return True
+
+    def _record_schema_init_cache(self) -> None:
+        """Record this DB file's verified schema signature after full init."""
+        if self._conn is None or self.read_only or str(self.db_path) == ":memory:":
+            return
+        file_id = _stat_schema_file_identity(self.db_path)
+        if file_id is None:
+            return
+        try:
+            sv_row = self._conn.execute("PRAGMA schema_version").fetchone()
+            sqlite_schema_ver = int(sv_row[0]) if sv_row is not None else 0
+            if sqlite_schema_ver <= 0:
+                return
+            ver_row = self._conn.execute(
+                "SELECT version FROM schema_version LIMIT 1"
+            ).fetchone()
+            if ver_row is None:
+                return
+            db_ver = ver_row["version"] if isinstance(ver_row, sqlite3.Row) else ver_row[0]
+            if db_ver != SCHEMA_VERSION:
+                return
+            mc_row = self._conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master"
+            ).fetchone()
+            if mc_row is None:
+                return
+            master_count = int(mc_row[0])
+        except sqlite3.Error:
+            return
+        cache_key = _schema_init_cache_key(self.db_path)
+        entry = {
+            "file_id": file_id,
+            "sqlite_schema_ver": sqlite_schema_ver,
+            "master_count": master_count,
+            "conn_type": type(self._conn),
+            "connect_id": id(sqlite3.connect),
+            "fts_cjk_loaded": bool(self._fts_cjk_loaded),
+            "fts_enabled": bool(self._fts_enabled_val),
+            "trigram_available": bool(self._trigram_available_val),
+            "fts_cjk_available": bool(self._fts_cjk_available_val),
+            "has_session_effective_cost_col": bool(self._has_session_effective_cost_col),
+            "has_smu_effective_cost_col": bool(self._has_smu_effective_cost_col),
+        }
+        with _SCHEMA_INIT_CACHE_LOCK:
+            _SCHEMA_INIT_CACHE[cache_key] = entry
+            _SCHEMA_INIT_CACHE.move_to_end(cache_key)
+            while len(_SCHEMA_INIT_CACHE) > _SCHEMA_INIT_CACHE_MAX:
+                _SCHEMA_INIT_CACHE.popitem(last=False)
+
     def _init_schema(self):
         super()._init_schema()
         self._ensure_effective_cost_columns()
+        self._record_schema_init_cache()
 
     def _ensure_effective_cost_columns(self) -> None:
         """Idempotently add nullable ``effective_cost_usd`` to cost tables.
@@ -2722,10 +2950,16 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         query observes everything committed so far — read-your-writes holds
         for the flush-then-search patterns in a turn.
         """
-        if not self._wal_active or self.read_only or self._read_conns_closed:
+        if not self._wal_active or self._read_conns_closed:
             return None
         holder = getattr(self._read_local, "holder", None)
         if holder is not None and holder.conn is not None:
+            if self._fts_cjk_loaded and not holder.cjk_loaded:
+                try:
+                    if load_fts5_cjk_extension(holder.conn):
+                        holder.cjk_loaded = True
+                except Exception:
+                    pass
             return holder.conn
         if getattr(self._read_local, "failed", False):
             return None
@@ -2733,7 +2967,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         new_holder: Optional[_ReadConnHolder] = None
         try:
             conn = _connect_tracked_db(
-                f"file:{self.db_path}?mode=ro",
+                _sqlite_ro_uri(self.db_path),
                 tracking_path=self.db_path,
                 uri=True,
                 check_same_thread=False,
@@ -2746,9 +2980,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # messages_fts_cjk queries work on the read path. The .so
             # registers the tokenizer in the connection's in-memory
             # registry, not the database file, so mode=ro is fine.
+            cjk_loaded = False
             if self._fts_cjk_loaded:
-                load_fts5_cjk_extension(conn)
-            new_holder = _ReadConnHolder(conn)
+                cjk_loaded = bool(load_fts5_cjk_extension(conn))
+            new_holder = _ReadConnHolder(conn, cjk_loaded=cjk_loaded)
             with self._read_conns_lock:
                 if self._read_conns_closed:
                     # close() already drained — don't register; close
@@ -3285,14 +3520,27 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         except Exception as exc:
             logger.warning("WAL checkpoint (PASSIVE) failed: %s", exc)
 
-    def close(self):
+    def close(self, *, checkpoint_mode: Optional[str] = None):
         """Close the database connection.
 
         Drains queued token deltas first (the background writer needs the
-        connection). Writable connections then attempt a TRUNCATE WAL
-        checkpoint so exiting writer processes help shrink the WAL file.
-        Read-only connections never request a checkpoint.
+        connection). Writable connections then run ``PRAGMA wal_checkpoint``
+        using *checkpoint_mode* (defaulting to ``self._checkpoint_on_close``,
+        which is ``TRUNCATE`` for long-lived handles; short-lived callers can
+        pass ``checkpoint_mode="PASSIVE"`` or ``"NONE"`` to avoid blocking WAL
+        truncation contention). Read-only connections never request a
+        checkpoint.
         """
+        effective_mode = (
+            self._checkpoint_on_close
+            if checkpoint_mode is None
+            else str(checkpoint_mode).upper()
+        )
+        if effective_mode not in _VALID_WAL_CHECKPOINT_MODES:
+            raise ValueError(
+                f"Invalid checkpoint_mode {checkpoint_mode!r}; "
+                f"expected one of {sorted(_VALID_WAL_CHECKPOINT_MODES)}"
+            )
         self._stop_token_writer()
         # The atexit hook holds a strong reference to this instance (bound
         # method); without unregistering, every closed SessionDB stays
@@ -3316,12 +3564,13 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         self._read_local.holder = None
         with self._lock:
             if self._conn:
-                if not self.read_only:
+                if not self.read_only and effective_mode != "NONE":
                     try:
-                        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        self._conn.execute(f"PRAGMA wal_checkpoint({effective_mode})")
                     except Exception as exc:
                         logger.debug(
-                            "WAL checkpoint (TRUNCATE) at close failed: %s",
+                            "WAL checkpoint (%s) at close failed: %s",
+                            effective_mode,
                             exc,
                         )
                 self._conn.close()
@@ -3971,6 +4220,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         profile_name: str = None,
         compression_lock_holder: str = None,
         require_compression_lease: bool = True,
+        row_ids_out: Optional[List[int]] = None,
     ) -> None:
         """Atomically close a parent and publish its durable compression child.
 
@@ -4041,8 +4291,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     time.time(),
                 ),
             )
+            attempt_ids: Optional[List[int]] = [] if row_ids_out is not None else None
             total_messages, total_tool_calls = self._insert_message_rows(
-                conn, child_session_id, messages
+                conn, child_session_id, messages, row_ids_out=attempt_ids
             )
             conn.execute(
                 "UPDATE sessions SET message_count = ?, tool_call_count = ? WHERE id = ?",
@@ -4057,8 +4308,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 raise RuntimeError(
                     f"Compression parent changed during publication: {parent_session_id}"
                 )
+            return attempt_ids
 
-        self._execute_write(_do)
+        attempt_ids = self._execute_write(_do)
+        if row_ids_out is not None and attempt_ids:
+            row_ids_out.extend(attempt_ids)
 
     def end_session(self, session_id: str, end_reason: str) -> None:
         """Mark a session as ended.
@@ -7863,6 +8117,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         compacted_messages: List[Dict[str, Any]],
         model_config_patch: Optional[Dict[str, Any]] = None,
         compression_lock_holder: Optional[str] = None,
+        row_ids_out: Optional[List[int]] = None,
     ) -> int:
         """Non-destructive in-place compaction for a single durable session id.
 
@@ -7915,8 +8170,9 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 "WHERE session_id = ? AND active = 1",
                 (session_id,),
             )
+            attempt_ids: Optional[List[int]] = [] if row_ids_out is not None else None
             inserted, tool_calls_total = self._insert_message_rows(
-                conn, session_id, compacted_messages
+                conn, session_id, compacted_messages, row_ids_out=attempt_ids
             )
             # message_count / tool_call_count reflect the LIVE (active) set —
             # the archived rows are still on disk but not part of the live count.
@@ -7931,9 +8187,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                     "model_config = ? WHERE id = ?",
                     (inserted, tool_calls_total, patched_model_config, session_id),
                 )
-            return inserted
+            return inserted, attempt_ids
 
-        return self._execute_write(_do)
+        inserted, attempt_ids = self._execute_write(_do)
+        if row_ids_out is not None and attempt_ids:
+            row_ids_out.extend(attempt_ids)
+        return inserted
 
     def set_latest_user_api_content(
         self, session_id: str, content: Any, api_content: str
@@ -8729,6 +8988,7 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         session_id: str,
         target_message_id: int,
         compression_lock_holder: Optional[str] = None,
+        require_active: bool = True,
     ) -> Dict[str, Any]:
         """Soft-delete all messages with id >= ``target_message_id`` in *session_id*.
 
@@ -8747,13 +9007,12 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             }
 
         Raises ``ValueError`` if the target message does not exist in
-        *session_id* or if its role is not ``"user"``.
-
-        Always increments ``sessions.rewind_count`` — even when the
-        target is already inactive — so the counter accurately reflects
-        the number of rewind operations performed against the session.
-        Idempotent on the ``active`` flag: re-rewinding past the same
-        target is a no-op on row state but still bumps the counter.
+        *session_id*, if its role is not ``"user"``, if it was archived by
+        compaction (``compacted == 1``), or (when *require_active* is ``True``,
+        the default) if it is already inactive (``active == 0``). Rejecting
+        compacted/inactive targets prevents a stale pre-compaction ``row_id``
+        from running ``WHERE id >= old_id AND active = 1`` and silently wiping
+        the active post-compaction transcript.
         """
 
         # 1) Validate target up-front (read-only, outside the write txn).
@@ -8772,6 +9031,15 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
                 f"rewind target must be a 'user' message (got role="
                 f"{target_row.get('role')!r}, id={target_message_id})"
             )
+        if int(target_row.get("compacted") or 0) != 0:
+            raise ValueError(
+                f"cannot rewind to compacted message {target_message_id}"
+            )
+        target_active = target_row.get("active")
+        if require_active and (target_active is not None and int(target_active) == 0):
+            raise ValueError(
+                f"cannot rewind to inactive message {target_message_id}"
+            )
 
         # Decode content for callers (prefill the prompt buffer).
         target_row["content"] = self._decode_content(target_row.get("content"))
@@ -8780,6 +9048,33 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             self._check_transcript_write_guards(
                 conn, session_id, compression_lock_holder
             )
+            # Re-verify target state inside the write transaction so a
+            # concurrent compaction cannot turn this rewind into a full wipe
+            # of the freshly-inserted post-compaction transcript.
+            live_row = conn.execute(
+                "SELECT role, active, compacted FROM messages "
+                "WHERE id = ? AND session_id = ?",
+                (target_message_id, session_id),
+            ).fetchone()
+            if live_row is None:
+                raise ValueError(
+                    f"message {target_message_id} not found in session {session_id}"
+                )
+            if live_row["role"] != "user":
+                raise ValueError(
+                    f"rewind target must be a 'user' message (got role="
+                    f"{live_row['role']!r}, id={target_message_id})"
+                )
+            if int(live_row["compacted"] or 0) != 0:
+                raise ValueError(
+                    f"cannot rewind to compacted message {target_message_id}"
+                )
+            if require_active and (
+                live_row["active"] is not None and int(live_row["active"]) == 0
+            ):
+                raise ValueError(
+                    f"cannot rewind to inactive message {target_message_id}"
+                )
             cursor = conn.execute(
                 "UPDATE messages SET active = 0 "
                 "WHERE session_id = ? AND id >= ? AND active = 1",

@@ -64,6 +64,7 @@ from gateway.platforms.webhook_filters import (
     WebhookRouteProcessor,
 )
 from gateway.response_filters import is_autonomous_silence_response
+from hermes_cli._subprocess_compat import windows_hide_flags
 
 logger = logging.getLogger(__name__)
 
@@ -1318,31 +1319,66 @@ class WebhookAdapter(BasePlatformAdapter):
             )
 
         try:
-            result = subprocess.run(
-                [
-                    "gh",
-                    "pr",
-                    "comment",
-                    str(pr_int),
-                    "--repo",
-                    repo,
-                    "--body",
-                    content,
-                ],
-                capture_output=True,
-                text=True, encoding='utf-8', errors='replace',
-                timeout=30,
+            subproc_kwargs: Dict[str, Any] = {
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            hide_flags = windows_hide_flags()
+            if hide_flags:
+                subproc_kwargs["creationflags"] = hide_flags
+            proc = await asyncio.create_subprocess_exec(
+                "gh",
+                "pr",
+                "comment",
+                str(pr_int),
+                "--repo",
+                repo,
+                "--body",
+                content,
+                **subproc_kwargs,
             )
-            if result.returncode == 0:
+            try:
+                _stdout, stderr_bytes = await asyncio.wait_for(
+                    proc.communicate(), timeout=30
+                )
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                logger.error(
+                    "[webhook] gh pr comment timed out after 30s on %s#%s",
+                    repo, pr_number,
+                )
+                return SendResult(
+                    success=False, error="gh pr comment timed out after 30s"
+                )
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                raise
+
+            stderr_text = (stderr_bytes or b"").decode("utf-8", errors="replace")
+            if proc.returncode == 0:
                 logger.info(
                     "[webhook] Posted comment on %s#%s", repo, pr_number
                 )
                 return SendResult(success=True)
             else:
                 logger.error(
-                    "[webhook] gh pr comment failed: %s", result.stderr
+                    "[webhook] gh pr comment failed: %s", stderr_text
                 )
-                return SendResult(success=False, error=result.stderr)
+                return SendResult(success=False, error=stderr_text)
         except FileNotFoundError:
             logger.error(
                 "[webhook] 'gh' CLI not found — install GitHub CLI for "

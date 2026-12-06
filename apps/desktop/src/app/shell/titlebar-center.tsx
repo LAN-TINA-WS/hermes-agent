@@ -1,5 +1,4 @@
 import { useStore } from '@nanostores/react'
-import { IconLayoutAlignCenter, IconLayoutAlignLeft, IconLayoutAlignRight } from '@tabler/icons-react'
 import { useLocation } from 'react-router'
 
 import { SessionStatusDot } from '@/app/chat/session-status-dot'
@@ -9,7 +8,7 @@ import { useI18n } from '@/i18n'
 import { sessionTitle } from '@/lib/chat-runtime'
 import { normalizeDisplayPath } from '@/lib/display-path'
 import { triggerHaptic } from '@/lib/haptics'
-import { FolderOpen } from '@/lib/icons'
+import { FolderOpen, IconLayoutAlignCenter, IconLayoutAlignLeft, IconLayoutAlignRight } from '@/lib/icons'
 import { useStoreSelector } from '@/lib/use-session-slice'
 import { $currentCwd, $sessions, sessionMatchesStoredId } from '@/store/session'
 import { $focusedSessionState, $focusedStoredSessionId } from '@/store/session-states'
@@ -30,12 +29,7 @@ function folderLeaf(raw: string): string {
 function AlignCycleButton({ align }: { align: TitlebarAlign }) {
   const { t } = useI18n()
 
-  const Icon =
-    align === 'left'
-      ? IconLayoutAlignLeft
-      : align === 'right'
-        ? IconLayoutAlignRight
-        : IconLayoutAlignCenter
+  const Icon = align === 'left' ? IconLayoutAlignLeft : align === 'right' ? IconLayoutAlignRight : IconLayoutAlignCenter
 
   const label = t.shellExtras.titlebarAlignTips[align]
 

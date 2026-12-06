@@ -585,6 +585,7 @@ def collect_debug_report(
     log_lines: int = 200,
     dump_text: str = "",
     log_snapshots: Optional[dict[str, LogSnapshot]] = None,
+    redact: bool = True,
 ) -> str:
     """Build the summary debug report: system dump + log tails.
 
@@ -595,6 +596,9 @@ def collect_debug_report(
     dump_text
         Pre-captured dump output.  If empty, ``hermes dump`` is run
         internally.
+    redact
+        When True (default) and ``dump_text`` / ``log_snapshots`` are captured
+        internally, apply :func:`_redact_log_text` before embedding.
 
     Returns the report as a plain-text string ready for upload.
     """
@@ -602,10 +606,12 @@ def collect_debug_report(
 
     if not dump_text:
         dump_text = _capture_dump()
+        if redact:
+            dump_text = _redact_log_text(dump_text)
     buf.write(dump_text)
 
     if log_snapshots is None:
-        log_snapshots = _capture_default_log_snapshots(log_lines)
+        log_snapshots = _capture_default_log_snapshots(log_lines, redact=redact)
 
     # ── Recent log tails (summary only) ──────────────────────────────────
     buf.write("\n\n")
@@ -665,12 +671,15 @@ def collect_share_bundle(
     banner is prepended when ``redact`` is True.
     """
     dump_text = _capture_dump()
+    if redact:
+        dump_text = _redact_log_text(dump_text)
     log_snapshots = _capture_default_log_snapshots(log_lines, redact=redact)
 
     report = collect_debug_report(
         log_lines=log_lines,
         dump_text=dump_text,
         log_snapshots=log_snapshots,
+        redact=redact,
     )
     agent_log = log_snapshots["agent"].full_text
     gateway_log = log_snapshots["gateway"].full_text

@@ -39,11 +39,30 @@ export function TerminalFontSetting() {
   const [staleConfig, setStaleConfig] = useState<HermesConfigRecord | null>(null)
   const [saveVersion, setSaveVersion] = useState(0)
   const saveVersionRef = useRef(0)
+  const pendingSaveRef = useRef<{ next: HermesConfigRecord; version: number } | null>(null)
 
-  // Lexically outside every useEffect so async save callbacks can cancel the
-  // in-flight version without assigning to a ref inside an effect body.
+  // Lexically outside every useEffect so async save callbacks and unmount
+  // flushes can manage pending refs without assigning to a ref inside an effect body.
   const cancelPendingSave = () => {
     saveVersionRef.current = 0
+    pendingSaveRef.current = null
+  }
+
+  const setPendingSave = (entry: { next: HermesConfigRecord; version: number } | null) => {
+    pendingSaveRef.current = entry
+  }
+
+  const clearPendingSaveIfVersion = (version: number) => {
+    if (pendingSaveRef.current?.version === version) {
+      pendingSaveRef.current = null
+    }
+  }
+
+  const takePendingSave = () => {
+    const pending = pendingSaveRef.current
+    pendingSaveRef.current = null
+
+    return pending
   }
 
   useEffect(() => {
@@ -58,12 +77,35 @@ export function TerminalFontSetting() {
 
   useOnProfileSwitch(() => {
     saveVersionRef.current += 1
+    pendingSaveRef.current = null
     setDraft(null)
     setStaleConfig(loadedConfig ?? null)
     setSaveVersion(0)
     // Do not show the previous profile's font while the new profile loads.
     setTerminalFontFamilyFromConfig('')
   })
+
+  // Flush any pending debounced font edit if the user closes Settings or
+  // navigates away within the 550ms debounce window instead of silently
+  // dropping the change.
+  useEffect(
+    () => () => {
+      const pending = takePendingSave()
+
+      if (!pending || saveVersionRef.current !== pending.version) {
+        return
+      }
+
+      void saveHermesConfig(pending.next)
+        .then(result => {
+          if (result.ok) {
+            setHermesConfigCache(pending.next)
+          }
+        })
+        .catch(() => undefined)
+    },
+    []
+  )
 
   useEffect(() => {
     if (draft === null || saveVersion === 0 || !loadedConfig) {
@@ -77,6 +119,8 @@ export function TerminalFontSetting() {
     // This also terminates the effect re-run after a successful save updates
     // the shared config cache.
     if (value === fontFamilyFromConfig(loadedConfig)) {
+      clearPendingSaveIfVersion(version)
+
       return
     }
 
@@ -84,9 +128,11 @@ export function TerminalFontSetting() {
     // holds — successful saves write it back via setHermesConfigCache, so
     // rollback re-derives from there instead of mirroring into a ref.
     const rollback = fontFamilyFromConfig(loadedConfig)
+    const next = setNested(loadedConfig, 'terminal.font_family', value)
+    setPendingSave({ next, version })
 
     const timeout = window.setTimeout(() => {
-      const next = setNested(loadedConfig, 'terminal.font_family', value)
+      clearPendingSaveIfVersion(version)
 
       void saveHermesConfig(next)
         .then(result => {

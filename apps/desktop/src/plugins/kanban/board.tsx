@@ -1227,43 +1227,50 @@ export function KanbanBoardPage() {
   const moveMut = useMutation({
     mutationFn: ({ id, status }: { id: string; status: string }) => patchTask(id, { status }),
     onMutate: async ({ id, status }) => {
-      await qc.cancelQueries({ queryKey: boardKey(slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(slug, archived))
+      const targetSlug = slug
+      const targetArchived = archived
+      const key = boardKey(targetSlug, targetArchived)
+      await qc.cancelQueries({ queryKey: key })
+      const previous = qc.getQueryData<KanbanBoard>(key)
 
       if (previous) {
-        qc.setQueryData(boardKey(slug, archived), moveCard(previous, id, status))
+        qc.setQueryData(key, moveCard(previous, id, status))
       }
 
-      return { previous }
+      return { archived: targetArchived, id, previous, slug: targetSlug }
     },
     onError: (err, _vars, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(slug, archived), context.previous)
+        qc.setQueryData(boardKey(context.slug, context.archived), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })
     },
-    onSettled: (_data, _err, vars) => {
+    onSettled: (_data, _err, vars, context) => {
+      const targetSlug = context?.slug ?? slug
       void qc.invalidateQueries({ queryKey: ['kanban', 'board'] })
-      void qc.invalidateQueries({ queryKey: ['kanban', 'task', slug, vars.id] })
+      void qc.invalidateQueries({ queryKey: ['kanban', 'task', targetSlug, vars.id] })
     }
   })
 
   const deleteMut = useMutation({
     mutationFn: (id: string) => deleteTask(id),
     onMutate: async id => {
-      await qc.cancelQueries({ queryKey: boardKey(slug, archived) })
-      const previous = qc.getQueryData<KanbanBoard>(boardKey(slug, archived))
+      const targetSlug = slug
+      const targetArchived = archived
+      const key = boardKey(targetSlug, targetArchived)
+      await qc.cancelQueries({ queryKey: key })
+      const previous = qc.getQueryData<KanbanBoard>(key)
 
       if (previous) {
-        qc.setQueryData(boardKey(slug, archived), removeCard(previous, id))
+        qc.setQueryData(key, removeCard(previous, id))
       }
 
-      return { previous }
+      return { archived: targetArchived, id, previous, slug: targetSlug }
     },
     onError: (err, _id, context) => {
       if (context?.previous) {
-        qc.setQueryData(boardKey(slug, archived), context.previous)
+        qc.setQueryData(boardKey(context.slug, context.archived), context.previous)
       }
 
       host.notify({ kind: 'error', message: errText(err) })

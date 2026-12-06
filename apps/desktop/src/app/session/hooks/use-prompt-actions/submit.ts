@@ -3,7 +3,7 @@ import { type MutableRefObject, useCallback } from 'react'
 import { PROMPT_SUBMIT_REQUEST_TIMEOUT_MS } from '@/hermes'
 import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, textPart } from '@/lib/chat-messages'
-import { optimisticAttachmentRef } from '@/lib/chat-runtime'
+import { attachmentDisplayText, optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
 import { setMutableRef } from '@/lib/mutable-ref'
 import {
@@ -144,6 +144,7 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // Images use their base64 preview so the thumbnail renders inline without
       // a (remote-mode 403-prone) /api/media fetch — see optimisticAttachmentRef.
       let attachmentRefs = attachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
+      let replayRefs = attachments.map(attachmentDisplayText).filter((r): r is string => Boolean(r))
 
       const buildContextText = (atts: ComposerAttachment[]): string => {
         // atts may be the post-sync array, which can reintroduce holes; filter
@@ -160,6 +161,8 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
           (present.some(a => a.kind === 'image') ? translateNow('chatExtras.defaultImagePrompt') : '')
         )
       }
+
+      let submittedText = options?.displayText ? undefined : buildContextText(attachments) || undefined
 
       // Queue drains fire on the busy→false settle edge, where busyRef (synced
       // from $busy by a separate effect) may still read true — honoring it would
@@ -332,7 +335,9 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         id: optimisticId,
         role: 'user',
         parts: [textPart(bubbleText || (attachmentRefs.length ? '' : attachments.map(a => a.label).join(', ')))],
-        attachmentRefs
+        attachmentRefs,
+        ...(replayRefs.length ? { replayRefs } : {}),
+        ...(submittedText ? { submittedText } : {})
       })
 
       const releaseBusy = () => {
@@ -621,47 +626,64 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       }
 
       try {
-        const syncedAttachments = await syncAttachmentsForSubmit(sessionId, attachments, {
-          updateComposerAttachments: usingComposerAttachments
-        })
+        const syncAndSubmit = async (targetId: string, pendingAttachments: ComposerAttachment[]): Promise<boolean> => {
+          const syncedAttachments = await syncAttachmentsForSubmit(targetId, pendingAttachments, {
+            updateComposerAttachments: usingComposerAttachments
+          })
 
-        const attachmentsDrift = sessionDriftReason()
+          const attachmentsDrift = sessionDriftReason()
 
-        if (attachmentsDrift) {
-          console.warn('[submit-drift-abort]', attachmentsDrift, { phase: 'post-attachments' })
+          if (attachmentsDrift) {
+            console.warn('[submit-drift-abort]', attachmentsDrift, { phase: 'post-attachments' })
 
-          return abortForSessionSwitch(sessionId)
+            return abortForSessionSwitch(targetId)
+          }
+
+          // Rewrite the optimistic message + prompt text with the synced refs so
+          // the gateway receives @file: paths that resolve in its workspace.
+          // (Images keep their inline base64 preview — see optimisticAttachmentRef.)
+          attachmentRefs = syncedAttachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
+          replayRefs = syncedAttachments.map(attachmentDisplayText).filter((r): r is string => Boolean(r))
+          const text = buildContextText(syncedAttachments)
+          submittedText = options?.displayText ? undefined : text || undefined
+          rewriteOptimistic(targetId)
+
+          await withSessionBusyRetry(() =>
+            requestGateway(
+              'prompt.submit',
+              {
+                session_id: targetId,
+                text,
+                ...(interrupted && { interrupted }),
+                // A queue drain is a "run after" message, never a live-turn
+                // correction. The flag tells the gateway's busy path to hold it for
+                // the next turn untouched — without it, losing the settle race
+                // (client saw idle, server still unwinding) redirects or interrupts
+                // the live turn with text the user explicitly queued.
+                ...(options?.fromQueue && { queued: true })
+              },
+              PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
+            )
+          )
+
+          return true
         }
 
-        // Rewrite the optimistic message + prompt text with the synced refs so
-        // the gateway receives @file: paths that resolve in its workspace.
-        // (Images keep their inline base64 preview — see optimisticAttachmentRef.)
-        attachmentRefs = syncedAttachments.map(optimisticAttachmentRef).filter((r): r is string => Boolean(r))
-        rewriteOptimistic(sessionId)
-        const text = buildContextText(syncedAttachments)
-
-        const submitParams = (targetId: string) => ({
-          session_id: targetId,
-          text,
-          ...(interrupted && { interrupted }),
-          // A queue drain is a "run after" message, never a live-turn
-          // correction. The flag tells the gateway's busy path to hold it for
-          // the next turn untouched — without it, losing the settle race
-          // (client saw idle, server still unwinding) redirects or interrupts
-          // the live turn with text the user explicitly queued.
-          ...(options?.fromQueue && { queued: true })
-        })
-
-        // On sleep/wake the gateway's in-memory session may have been cleared
-        // while the desktop app still holds the old session ID. Detect this,
-        // resume the stored session to re-register it, and retry once.
+        // On sleep/wake or idle-TTL reap the gateway's in-memory session may
+        // have been cleared while the desktop app still holds the old session
+        // ID. Wrap BOTH attachment sync (`file.attach`) and `prompt.submit` in
+        // the same recovery block: if either hits session-not-found or timeout,
+        // resume the stored session, clear stale `attachedSessionId` tags,
+        // re-sync attachments onto the recovered runtime, and retry once.
         const initialSessionId = sessionId
         let submitErr: unknown = null
 
         try {
-          await withSessionBusyRetry(() =>
-            requestGateway('prompt.submit', submitParams(initialSessionId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-          )
+          const submitted = await syncAndSubmit(initialSessionId, attachments)
+
+          if (!submitted) {
+            return false
+          }
         } catch (firstErr) {
           const recoverStoredSessionId = targetStoredSessionId ?? selectedStoredSessionIdRef.current
 
@@ -744,9 +766,19 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
               sessionId = recoveredId
 
-              await withSessionBusyRetry(() =>
-                requestGateway('prompt.submit', submitParams(recoveredId), PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
-              )
+              // Clear stale `attachedSessionId` so staged files/images are
+              // re-uploaded onto the recovered runtime instead of referencing
+              // the reaped session's workspace.
+              const retryAttachments =
+                recoveredId !== previousSessionId
+                  ? attachments.map(item => (item.attachedSessionId ? { ...item, attachedSessionId: undefined } : item))
+                  : attachments
+
+              const retried = await syncAndSubmit(recoveredId, retryAttachments)
+
+              if (!retried) {
+                return false
+              }
             } else {
               submitErr = firstErr
             }

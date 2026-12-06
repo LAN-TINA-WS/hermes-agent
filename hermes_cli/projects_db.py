@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,6 +151,7 @@ def _normalize_path(path: str) -> str:
 # ---------------------------------------------------------------------------
 
 _INITIALIZED_PATHS: set[str] = set()
+_INIT_LOCK = threading.Lock()
 
 
 def connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
@@ -162,17 +164,19 @@ def connect(db_path: Optional[Path] = None) -> sqlite3.Connection:
     path = db_path if db_path is not None else projects_db_path()
     path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(path.resolve())
-    conn = sqlite3.connect(str(path))
+    conn = sqlite3.connect(str(path), timeout=30.0)
     try:
         conn.row_factory = sqlite3.Row
-        from hermes_state import apply_wal_with_fallback
-
-        apply_wal_with_fallback(conn, db_label="projects.db")
+        conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
-        if resolved not in _INITIALIZED_PATHS:
-            conn.executescript(SCHEMA_SQL)
-            _migrate_add_optional_columns(conn)
-            _INITIALIZED_PATHS.add(resolved)
+        with _INIT_LOCK:
+            if resolved not in _INITIALIZED_PATHS:
+                from hermes_state import apply_wal_with_fallback
+
+                apply_wal_with_fallback(conn, db_label="projects.db")
+                conn.executescript(SCHEMA_SQL)
+                _migrate_add_optional_columns(conn)
+                _INITIALIZED_PATHS.add(resolved)
     except Exception:
         conn.close()
         raise
@@ -741,7 +745,7 @@ def project_for_path(
     """
     if not str(path or "").strip():
         return None
-    target = _normalize_path(path)
+    target_norm = os.path.normcase(_normalize_path(path))
     sql = (
         "SELECT pf.project_id AS pid, pf.path AS folder "
         "FROM project_folders pf JOIN projects p ON p.id = pf.project_id"
@@ -752,10 +756,24 @@ def project_for_path(
     best_len = -1
     for row in conn.execute(sql).fetchall():
         folder = row["folder"]
-        if target == folder or target.startswith(folder.rstrip("/\\") + os.sep) or \
-                target.startswith(folder.rstrip("/\\") + "/"):
-            if len(folder) > best_len:
-                best_len = len(folder)
+        folder_norm = os.path.normcase(_normalize_path(folder))
+        sep_prefix = (
+            folder_norm
+            if folder_norm.endswith((os.sep, "/"))
+            else folder_norm + os.sep
+        )
+        alt_prefix = (
+            folder_norm
+            if folder_norm.endswith((os.sep, "/"))
+            else folder_norm + "/"
+        )
+        if (
+            target_norm == folder_norm
+            or target_norm.startswith(sep_prefix)
+            or target_norm.startswith(alt_prefix)
+        ):
+            if len(folder_norm) > best_len:
+                best_len = len(folder_norm)
                 best_pid = row["pid"]
     if best_pid is None:
         return None

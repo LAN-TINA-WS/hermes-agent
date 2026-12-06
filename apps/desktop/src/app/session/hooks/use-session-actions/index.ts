@@ -104,7 +104,11 @@ interface SessionActionsOptions {
   activeSessionIdRef: MutableRefObject<string | null>
   busyRef: MutableRefObject<boolean>
   creatingSessionRef: MutableRefObject<boolean>
-  ensureSessionState: (sessionId: string, storedSessionId?: string | null, profile?: string | null) => ClientSessionState
+  ensureSessionState: (
+    sessionId: string,
+    storedSessionId?: string | null,
+    profile?: string | null
+  ) => ClientSessionState
   flushQueuedDeltas?: (sessionId?: string) => void
   getRouteToken: () => string
   getRoutedStoredSessionId: () => null | string
@@ -174,9 +178,11 @@ function applyStoredUsage(stored: {
 function reconcileAuthoritativeMessages(
   authoritativeMessages: SessionResumeResponse['messages'],
   previousMessages: ChatMessage[],
-  liveProjection?: Pick<SessionResumeResponse, 'inflight' | 'queued' | 'session_id'>
+  liveProjection?: Pick<SessionResumeResponse, 'inflight' | 'queued' | 'resumed' | 'session_id' | 'session_key'>,
+  tipSessionId?: string | null
 ): ChatMessage[] {
-  const authoritative = toChatMessages(authoritativeMessages)
+  const effectiveTipSessionId = tipSessionId ?? liveProjection?.session_key ?? liveProjection?.resumed ?? undefined
+  const authoritative = toChatMessages(authoritativeMessages, effectiveTipSessionId)
   const withLiveProjection = liveProjection ? appendLiveSessionProjection(authoritative, liveProjection) : authoritative
   const reconciled = reconcileResumeMessages(withLiveProjection, previousMessages)
   const withPendingTurn = preserveLocalPendingTurnMessages(reconciled, previousMessages)
@@ -884,19 +890,22 @@ export function useSessionActions({
                   const liveMessages = state.messages ?? cachedViewState.messages
                   // If the user submitted a new prompt while `session.activate`
                   // was in flight on an idle session, never clobber live state.
-                  const userStartedNewTurn = !running && (state.busy || state.awaitingResponse || state.streamId !== null)
+                  const userStartedNewTurn =
+                    !running && (state.busy || state.awaitingResponse || state.streamId !== null)
 
                   if (userStartedNewTurn) {
                     return runtimeInfo ? { ...state, ...runtimeInfo } : state
                   }
 
                   const baseMessages = !activatedOmitted
-                    ? reconcileAuthoritativeMessages(activated.messages, liveMessages, activated)
+                    ? reconcileAuthoritativeMessages(
+                        activated.messages,
+                        liveMessages,
+                        activated,
+                        activated.session_key || activated.resumed || storedSessionId
+                      )
                     : activated.inflight || activated.queued
-                      ? preserveLocalAssistantErrors(
-                          appendLiveSessionProjection(liveMessages, activated),
-                          liveMessages
-                        )
+                      ? preserveLocalAssistantErrors(appendLiveSessionProjection(liveMessages, activated), liveMessages)
                       : liveMessages
 
                   const pending = applyPendingPromptsToMessages(
@@ -961,7 +970,8 @@ export function useSessionActions({
                       const reconciled = reconcileAuthoritativeMessages(
                         persisted.messages,
                         state.messages,
-                        activated.inflight || activated.queued ? activated : undefined
+                        activated.inflight || activated.queued ? activated : undefined,
+                        persisted.session_id || activatedStoredSessionId || storedSessionId
                       )
 
                       return chatMessageArraysEquivalent(state.messages, reconciled)
@@ -1135,7 +1145,12 @@ export function useSessionActions({
             ? preserveLocalPendingTurnMessages($messages.get(), resumeStartMessages)
             : []
 
-          localSnapshot = reconcileAuthoritativeMessages(prefetchedResult.messages, previousMessages)
+          localSnapshot = reconcileAuthoritativeMessages(
+            prefetchedResult.messages,
+            previousMessages,
+            undefined,
+            prefetchedResult.session_id || storedSessionId
+          )
           prefetchApplied = true
           prefetchedStoredSessionId = prefetchedResult.session_id || storedSessionId
         }
@@ -1172,7 +1187,17 @@ export function useSessionActions({
                     ? prefetchedResult.messages
                     : resumed.messages
 
-                const resumedMessages = reconcileAuthoritativeMessages(authoritativeSource, previousMessages, resumed)
+                const authoritativeTipSessionId =
+                  authoritativeSource === prefetchedResult?.messages
+                    ? prefetchedResult?.session_id || effectiveStoredSessionId
+                    : effectiveStoredSessionId
+
+                const resumedMessages = reconcileAuthoritativeMessages(
+                  authoritativeSource,
+                  previousMessages,
+                  resumed,
+                  authoritativeTipSessionId
+                )
 
                 return chatMessageArraysEquivalent(currentMessages, resumedMessages) ? currentMessages : resumedMessages
               })()
@@ -1296,7 +1321,12 @@ export function useSessionActions({
           // only carrier of a crashed turn's progress on this path.
           const fallbackRecovery = recoverInFlightTurnJournal(
             storedSessionId,
-            reconcileAuthoritativeMessages(fallback.messages, previousMessages)
+            reconcileAuthoritativeMessages(
+              fallback.messages,
+              previousMessages,
+              undefined,
+              fallback.session_id || storedSessionId
+            )
           )
 
           setMessages(fallbackRecovery.messages)
@@ -1467,7 +1497,12 @@ export function useSessionActions({
         patchSessionWorkspace(routedSessionId, runtimeInfo?.cwd)
 
         if (runtimeInfo) {
-          updateSessionState(branched.session_id, state => ({ ...state, ...runtimeInfo }), routedSessionId, branchProfile)
+          updateSessionState(
+            branched.session_id,
+            state => ({ ...state, ...runtimeInfo }),
+            routedSessionId,
+            branchProfile
+          )
         }
 
         // Open the branch as its own tab and switch to it, leaving the parent
@@ -1562,8 +1597,8 @@ export function useSessionActions({
 
       try {
         await ensureGatewayProfile(profile)
-        const { messages } = await getSessionMessages(storedSessionId, profile)
-        const branchMessages = toBranchMessages(toChatMessages(messages))
+        const { messages, session_id: tipSessionId } = await getSessionMessages(storedSessionId, profile)
+        const branchMessages = toBranchMessages(toChatMessages(messages, tipSessionId || storedSessionId))
 
         if (!branchMessages.length) {
           notify({ kind: 'warning', title: copy.nothingToBranch, message: copy.branchNoText })

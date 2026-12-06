@@ -733,6 +733,105 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
     # Pass 2: merge consecutive user messages. Preserves all user input
     # so nothing the user typed is lost, including multimodal (list)
     # content blocks (image_url, input_image, native media parts, etc.).
+    _SYNTHETIC_USER_DISPLAY_KINDS = frozenset(
+        {
+            "model_switch",
+            "auto_continue",
+            "turn_interrupted",
+            "personality",
+            "async_delegation_complete",
+            "hidden",
+        }
+    )
+
+    def _is_standalone_system_marker_text(content: Any) -> bool:
+        if not isinstance(content, str):
+            return False
+        stripped = content.strip()
+        if not stripped:
+            return False
+        blocks = [b.strip() for b in stripped.split("\n\n") if b.strip()]
+        if not blocks:
+            return False
+        return all(
+            b.startswith("[System:")
+            and b.endswith("]")
+            and b.find("]") == len(b) - 1
+            for b in blocks
+        )
+
+    def _is_synthetic_user_marker(m: Dict[str, Any]) -> bool:
+        if m.get("_has_real_user_turn"):
+            return False
+        dk = m.get("display_kind")
+        if isinstance(dk, str) and dk:
+            if dk in _SYNTHETIC_USER_DISPLAY_KINDS or dk != "skill_invocation":
+                return True
+        if _is_standalone_system_marker_text(m.get("content")):
+            return True
+        return False
+
+    def _is_real_user_turn(m: Dict[str, Any]) -> bool:
+        if m.get("_has_real_user_turn"):
+            return True
+        dk = m.get("display_kind")
+        if dk and dk != "skill_invocation":
+            return False
+        if m.get("_compressed_summary") or m.get("_todo_snapshot_synthetic"):
+            return False
+        if _is_standalone_system_marker_text(m.get("content")):
+            return False
+        content = m.get("content")
+        if isinstance(content, str):
+            return bool(content.strip())
+        if isinstance(content, list):
+            return bool(content)
+        return False
+
+    def _collect_merged_row_ids(first: Dict[str, Any], second: Dict[str, Any]) -> List[int]:
+        seen: set[int] = set()
+        collected: List[int] = []
+
+        def _add(val: Any) -> None:
+            if isinstance(val, bool) or not isinstance(val, int):
+                return
+            if val not in seen:
+                seen.add(val)
+                collected.append(val)
+
+        for src in (first, second):
+            _add(src.get("_row_id"))
+            prior = src.get("_merged_row_ids")
+            if isinstance(prior, (list, tuple)):
+                for item in prior:
+                    _add(item)
+        return collected
+
+    def _apply_merged_user_metadata(
+        prev: Dict[str, Any],
+        orig_prev: Dict[str, Any],
+        absorbed: Dict[str, Any],
+    ) -> None:
+        merged_row_ids = _collect_merged_row_ids(orig_prev, absorbed)
+        if merged_row_ids:
+            prev["_merged_row_ids"] = merged_row_ids
+
+        prev_is_synth = _is_synthetic_user_marker(orig_prev)
+        absorbed_is_real = _is_real_user_turn(absorbed)
+        if prev_is_synth and absorbed_is_real:
+            real_dk = absorbed.get("display_kind")
+            if real_dk:
+                prev["display_kind"] = real_dk
+            else:
+                prev.pop("display_kind", None)
+            if absorbed.get("display_metadata") is not None:
+                prev["display_metadata"] = absorbed["display_metadata"]
+            else:
+                prev.pop("display_metadata", None)
+            prev["_has_real_user_turn"] = True
+        elif _is_real_user_turn(orig_prev) and _is_synthetic_user_marker(absorbed):
+            prev["_has_real_user_turn"] = True
+
     def _normalize_user_parts(content: Any) -> Optional[List[Any]]:
         if isinstance(content, list):
             return list(content)
@@ -772,6 +871,7 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
                     if prev_content and new_content
                     else (prev_content or new_content)
                 )
+                _apply_merged_user_metadata(prev, orig_prev, msg)
                 # Merged content invalidates the api_content sidecar (exact
                 # bytes previously sent for the pre-merge message) — drop it
                 # so replay can't substitute stale bytes.
@@ -804,6 +904,7 @@ def repair_message_sequence(agent, messages: List[Dict]) -> int:
                     else:
                         combined = prev_parts or new_parts
                     prev["content"] = combined
+                    _apply_merged_user_metadata(prev, orig_prev, msg)
                     drop_stale_api_content(prev)
                     repairs += 1
                     continue
@@ -2150,8 +2251,8 @@ def plan_cache_sections_for_destination(
     user turned caching off (#76085).
     """
     from agent.prompt_caching import (
+        _strip_cache_control_cow,
         build_prompt_cache_plan,
-        strip_anthropic_cache_control,
         strip_anthropic_tool_cache_control,
     )
 
@@ -2166,9 +2267,10 @@ def plan_cache_sections_for_destination(
         model=model,
     )
     if not should_cache:
-        canonical_messages = copy.deepcopy(messages or [])
-        strip_anthropic_cache_control(canonical_messages)
-        return canonical_messages, strip_anthropic_tool_cache_control(tools)
+        return (
+            _strip_cache_control_cow(messages or []),
+            strip_anthropic_tool_cache_control(tools),
+        )
     if cache_ttl in ("5m", "1h"):
         eff_ttl = cache_ttl
     elif agent is not None and getattr(agent, "_cache_ttl", None) in ("5m", "1h"):

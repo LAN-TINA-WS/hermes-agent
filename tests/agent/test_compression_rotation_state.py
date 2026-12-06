@@ -678,7 +678,11 @@ class TestTodoSnapshotScaffoldingTails:
             _msgs(), "sys", approx_tokens=120_000
         )
 
-        assert compressed == expected
+        assert [
+            {k: v for k, v in message.items() if k != "_row_id"}
+            for message in compressed
+        ] == expected
+        assert all(isinstance(message.get("_row_id"), int) for message in compressed)
         assert not any(
             TODO_INJECTION_HEADER in str(message.get("content") or "")
             for message in compressed

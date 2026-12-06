@@ -141,33 +141,22 @@ def authenticate_token(
     return None, unreachable
 
 
-async def token_auth_middleware(
-    request: Request,
-    call_next: Callable[[Request], Awaitable[Response]],
-) -> Response:
-    """Outermost auth seam for token-authable routes.
+def _evaluate_token_auth(request: Request) -> Optional[Response]:
+    """Evaluate non-interactive bearer-token auth for opted-in routes.
 
-    No-op pass-through for any path not registered via
-    :func:`register_token_route`. For a registered path, token auth is the
-    only accepted scheme:
-
-      * valid token  → attach principal + ``token_authenticated`` flag, pass through.
-      * unreachable  → 503 (provider backing store down; not "bad credentials").
-      * otherwise    → 401 unauthenticated.
-
-    Runs before the cookie/session gates (installed last in ``web_server.py``).
-    The cookie gates honour ``request.state.token_authenticated`` and skip
-    enforcement, so a token-authed request is never redirected to ``/login``.
+    Returns ``None`` when the request may proceed (either not a registered
+    token route, or successfully authenticated with ``request.state`` populated),
+    or a 401/503 ``JSONResponse`` when rejected.
     """
     path = request.url.path
     if not is_token_route(path):
-        return await call_next(request)
+        return None
 
     principal, unreachable = authenticate_token(request)
     if principal is not None:
         request.state.token_principal = principal
         request.state.token_authenticated = True
-        return await call_next(request)
+        return None
 
     if unreachable:
         audit_log(
@@ -192,3 +181,45 @@ async def token_auth_middleware(
         {"error": "unauthenticated", "detail": "Unauthorized"},
         status_code=401,
     )
+
+
+async def token_auth_middleware(
+    request: Request,
+    call_next: Callable[[Request], Awaitable[Response]],
+) -> Response:
+    """Outermost auth seam for token-authable routes.
+
+    No-op pass-through for any path not registered via
+    :func:`register_token_route`. For a registered path, token auth is the
+    only accepted scheme:
+
+      * valid token  → attach principal + ``token_authenticated`` flag, pass through.
+      * unreachable  → 503 (provider backing store down; not "bad credentials").
+      * otherwise    → 401 unauthenticated.
+
+    Runs before the cookie/session gates (installed last in ``web_server.py``).
+    The cookie gates honour ``request.state.token_authenticated`` and skip
+    enforcement, so a token-authed request is never redirected to ``/login``.
+    """
+    early = _evaluate_token_auth(request)
+    if early is not None:
+        return early
+    return await call_next(request)
+
+
+class TokenAuthMiddleware:
+    """Pure ASGI middleware for the non-interactive bearer-token auth seam."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope)
+        early = _evaluate_token_auth(request)
+        if early is not None:
+            await early(scope, receive, send)
+            return
+        await self.app(scope, receive, send)

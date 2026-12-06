@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect } from 'react'
 
+import type { ClientSessionState } from '@/app/types'
 import { createClientSessionState } from '@/lib/chat-runtime'
 import { $changeEventsAvailable, $cronChangeTick, $sessionsChangeTick } from '@/store/live-sync'
 import { $onBattery, batteryPollInterval } from '@/store/power'
@@ -10,6 +11,7 @@ import {
   $sessionStates,
   publishSessionState,
   SESSION_WATCHDOG_TIMEOUT_MS,
+  sessionTileDelegate,
   setSessionStalled
 } from '@/store/session-states'
 import { setSessionWaitStatus } from '@/store/wait-status'
@@ -74,13 +76,43 @@ const liveRuntimeIdsByProfile = new Map<string, Set<string>>()
  * `running: false` edge, so the row keeps spinning and the busy→idle transition
  * that paints the green "your turn" dot never fires. Reaping runtimes that
  * vanish between polls restores both. */
+export type RehydrateSessionUpdater = (
+  runtimeId: string,
+  updater: (state: ClientSessionState) => ClientSessionState,
+  storedSessionId?: string | null,
+  profile?: string | null
+) => ClientSessionState
+
 export function rehydrateLiveSessionStatuses(
   response: LiveSessionStatusResponse,
   nowMs = Date.now(),
-  profileKey = 'default'
+  profileKey = 'default',
+  updateSession?: RehydrateSessionUpdater
 ): void {
   const normalizedProfile = normalizeProfileKey(profileKey)
   const seen = new Set<string>()
+  const writer: RehydrateSessionUpdater | undefined = updateSession ?? sessionTileDelegate()?.updateSession
+
+  const applyUpdate = (
+    runtimeSessionId: string,
+    updater: (state: ClientSessionState) => ClientSessionState,
+    storedSessionId?: string | null,
+    profile?: string | null
+  ) => {
+    if (writer) {
+      writer(runtimeSessionId, updater, storedSessionId, profile)
+
+      return
+    }
+
+    const existing = $sessionStates.get()[runtimeSessionId]
+    const base = existing ?? createClientSessionState(storedSessionId ?? null, [], profile ?? undefined)
+    const next = updater(base)
+
+    if (!existing || next !== existing) {
+      publishSessionState(runtimeSessionId, next)
+    }
+  }
 
   for (const session of response.sessions ?? []) {
     const runtimeSessionId = session.id?.trim()
@@ -94,38 +126,47 @@ export function rehydrateLiveSessionStatuses(
 
     seen.add(runtimeSessionId)
 
-    const existing = $sessionStates.get()[runtimeSessionId]
+    const knownInStore = Boolean($sessionStates.get()[runtimeSessionId])
 
-    const hasStaleIdleTurn =
-      !working &&
-      Boolean(existing && (existing.awaitingResponse || existing.streamId !== null || existing.turnStartedAt !== null))
+    // Avoid re-arming the watchdog on every poll. Route through
+    // `updateSessionState` (when mounted) so `sessionStateByRuntimeIdRef`,
+    // `$sessionStates`, and the foreground view never diverge; return the same
+    // state reference when unchanged so no publish fires.
+    applyUpdate(
+      runtimeSessionId,
+      existing => {
+        const hasStaleIdleTurn =
+          !working && (existing.awaitingResponse || existing.streamId !== null || existing.turnStartedAt !== null)
 
-    // Avoid re-arming the watchdog on every poll. Publish only when the
-    // authoritative live snapshot differs from the renderer mirror; normal
-    // gateway events continue to own subsequent transitions.
-    if (
-      !existing ||
-      existing.storedSessionId !== storedSessionId ||
-      existing.busy !== working ||
-      existing.needsInput !== needsInput ||
-      existing.profile !== normalizedProfile ||
-      hasStaleIdleTurn
-    ) {
-      publishSessionState(runtimeSessionId, {
-        ...(existing ?? createClientSessionState(storedSessionId, [], normalizedProfile)),
-        busy: working,
-        needsInput,
-        profile: normalizedProfile,
-        storedSessionId,
-        ...(!working
-          ? {
-              awaitingResponse: false,
-              streamId: null,
-              turnStartedAt: null
-            }
-          : {})
-      })
-    }
+        if (
+          knownInStore &&
+          existing.storedSessionId === storedSessionId &&
+          existing.busy === working &&
+          existing.needsInput === needsInput &&
+          existing.profile === normalizedProfile &&
+          !hasStaleIdleTurn
+        ) {
+          return existing
+        }
+
+        return {
+          ...existing,
+          busy: working,
+          needsInput,
+          profile: normalizedProfile,
+          storedSessionId,
+          ...(!working
+            ? {
+                awaitingResponse: false,
+                streamId: null,
+                turnStartedAt: null
+              }
+            : {})
+        }
+      },
+      storedSessionId,
+      normalizedProfile
+    )
 
     if (!working) {
       setSessionStalled(storedSessionId, false)
@@ -147,9 +188,10 @@ export function rehydrateLiveSessionStatuses(
 
   // A runtime this profile's snapshot reported live LAST poll but not this one
   // has ended: the gateway reaps a session out of `_sessions` when its turn
-  // completes and its transport goes away. Settle it through the normal publish
-  // path so the busy→idle transition fires — that edge is what clears the
-  // spinner AND marks the row unread ("your turn"). Only ids this profile
+  // completes and its transport goes away. Settle it through the normal cache
+  // write path so `sessionStateByRuntimeIdRef`, `$sessionStates`, and
+  // foreground flags all agree — clearing the spinner AND marking the row
+  // unread ("your turn") without stale-ref resurrection. Only ids this profile
   // previously saw are eligible, so another profile's live rows are untouched.
   const previouslyLive = liveRuntimeIdsByProfile.get(profileKey)
 
@@ -162,14 +204,31 @@ export function rehydrateLiveSessionStatuses(
       const existing = $sessionStates.get()[runtimeSessionId]
 
       if (existing?.busy || existing?.needsInput) {
-        publishSessionState(runtimeSessionId, {
-          ...existing,
-          awaitingResponse: false,
-          busy: false,
-          needsInput: false,
-          streamId: null,
-          turnStartedAt: null
-        })
+        applyUpdate(
+          runtimeSessionId,
+          current => {
+            if (
+              !current.busy &&
+              !current.needsInput &&
+              !current.awaitingResponse &&
+              current.streamId === null &&
+              current.turnStartedAt === null
+            ) {
+              return current
+            }
+
+            return {
+              ...current,
+              awaitingResponse: false,
+              busy: false,
+              needsInput: false,
+              streamId: null,
+              turnStartedAt: null
+            }
+          },
+          existing.storedSessionId,
+          existing.profile
+        )
         setSessionWaitStatus(runtimeSessionId, null)
       }
     }
@@ -198,6 +257,7 @@ interface BackgroundSyncParams {
   refreshMessagingSessions: () => Promise<unknown> | unknown
   refreshSessions: () => Promise<unknown> | unknown
   requestGateway: GatewayRequester
+  updateSessionState?: RehydrateSessionUpdater
 }
 
 /** Poll a callback while the tab is visible, on `intervalMs`; re-checks on tab
@@ -205,11 +265,7 @@ interface BackgroundSyncParams {
  *  safety-net refreshes, not the live path, so they're the right thing to slow
  *  when the machine is spending its charge. Returns nothing — meant to live
  *  inside an effect. */
-function visiblePoll(
-  intervalMs: number,
-  tick: () => void,
-  minGapMs = VISIBILITY_RESTORE_MIN_GAP_MS
-): () => void {
+function visiblePoll(intervalMs: number, tick: () => void, minGapMs = VISIBILITY_RESTORE_MIN_GAP_MS): () => void {
   let lastRunAt = Date.now()
 
   const runInterval = () => {
@@ -268,7 +324,8 @@ export function useBackgroundSync({
   refreshHermesConfig,
   refreshMessagingSessions,
   refreshSessions,
-  requestGateway
+  requestGateway,
+  updateSessionState
 }: BackgroundSyncParams): void {
   const changeEventsAvailable = useStore($changeEventsAvailable)
 
@@ -329,7 +386,7 @@ export function useBackgroundSync({
           const response = await requestGateway<LiveSessionStatusResponse>('session.active_list', {})
 
           if (!cancelled) {
-            rehydrateLiveSessionStatuses(response, Date.now(), activeGatewayProfile)
+            rehydrateLiveSessionStatuses(response, Date.now(), activeGatewayProfile, updateSessionState)
           }
         } while (!cancelled && pending)
       } catch {
@@ -389,7 +446,7 @@ export function useBackgroundSync({
 
       dispose()
     }
-  }, [activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway])
+  }, [activeGatewayProfile, changeEventsAvailable, gatewayState, requestGateway, updateSessionState])
 
   // sessions.changed also means the *stored* list may have new rows (a cron
   // run's session, an inbound messaging turn creating a thread). The full list

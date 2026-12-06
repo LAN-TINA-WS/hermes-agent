@@ -1816,6 +1816,99 @@ def _image_source_from_openai_url(url: str) -> Dict[str, str]:
     return {"type": "url", "url": url}
 
 
+def _document_block_from_data_url(url_stripped: str, *, filename: str = "") -> Dict[str, Any]:
+    """Convert a ``data:`` URL from a file/PDF content part into an Anthropic block."""
+    header, _, data = url_stripped.partition(",")
+    mime_part = header[len("data:"):].split(";", 1)[0].strip().lower()
+    if mime_part == "application/pdf" or (not mime_part and filename.lower().endswith(".pdf")):
+        return {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": data,
+            },
+        }
+    if mime_part.startswith("image/"):
+        return {
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": mime_part,
+                "data": data,
+            },
+        }
+    if mime_part.startswith("audio/"):
+        return {"type": "text", "text": "[Audio attachment unsupported on Anthropic Messages API]"}
+    if mime_part.startswith("video/"):
+        return {"type": "text", "text": "[Video attachment unsupported on Anthropic Messages API]"}
+    if mime_part.startswith("text/"):
+        text_payload = data
+        if ";base64" in header.lower():
+            try:
+                import base64 as _b64
+                text_payload = _b64.b64decode(data).decode("utf-8", errors="replace")
+            except Exception:
+                text_payload = ""
+        if text_payload:
+            return {
+                "type": "document",
+                "source": {
+                    "type": "text",
+                    "media_type": "text/plain",
+                    "data": text_payload,
+                },
+            }
+    return {
+        "type": "text",
+        "text": f"[File attachment ({mime_part or filename or 'unknown'}) unsupported on Anthropic Messages API]",
+    }
+
+
+def _convert_file_part_to_anthropic(part: Dict[str, Any]) -> Dict[str, Any]:
+    """Convert OpenAI ``file`` / ``input_file`` parts to Anthropic ``document`` blocks."""
+    fobj = part.get("file") if isinstance(part.get("file"), dict) else {}
+    filename = str(fobj.get("filename") or part.get("filename") or "").strip()
+    file_data = fobj.get("file_data") or fobj.get("data") or part.get("file_data") or part.get("data") or ""
+    file_url = fobj.get("file_url") or fobj.get("url") or part.get("file_url") or part.get("url") or ""
+
+    if isinstance(file_data, str) and file_data.strip():
+        raw = file_data.strip()
+        if raw.lower().startswith("data:"):
+            return _document_block_from_data_url(raw, filename=filename)
+        if filename.lower().endswith(".pdf") or raw.startswith("JVBERi"):
+            return {
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": raw,
+                },
+            }
+        return {
+            "type": "text",
+            "text": f"[File attachment ({filename or 'unknown'}) unsupported on Anthropic Messages API]",
+        }
+
+    if isinstance(file_url, str) and file_url.strip():
+        u = file_url.strip()
+        if u.lower().startswith("data:"):
+            return _document_block_from_data_url(u, filename=filename)
+        if u.lower().startswith(("http://", "https://")):
+            return {
+                "type": "document",
+                "source": {
+                    "type": "url",
+                    "url": u,
+                },
+            }
+
+    return {
+        "type": "text",
+        "text": f"[File attachment ({filename or 'unknown'}) unsupported on Anthropic Messages API]",
+    }
+
+
 def _convert_content_part_to_anthropic(part: Any) -> Optional[Dict[str, Any]]:
     """Convert a single OpenAI-style content part to Anthropic format."""
     if part is None:
@@ -1839,7 +1932,9 @@ def _convert_content_part_to_anthropic(part: Any) -> Optional[Dict[str, Any]]:
         if isinstance(cits, list) and cits:
             block["citations"] = cits
     elif ptype in {"image_url", "input_image"}:
-        image_value = part.get("image_url", {})
+        image_value = part.get("image_url")
+        if image_value is None and ptype == "input_image":
+            image_value = part.get("url") or ""
         url = image_value.get("url", "") if isinstance(image_value, dict) else str(image_value or "")
         url_stripped = str(url or "").strip()
         if url_stripped.lower().startswith("data:"):
@@ -1848,10 +1943,14 @@ def _convert_content_part_to_anthropic(part: Any) -> Optional[Dict[str, Any]]:
                 block = {"type": "text", "text": "[Audio attachment unsupported on Anthropic Messages API]"}
             elif mime_part.startswith("video/"):
                 block = {"type": "text", "text": "[Video attachment unsupported on Anthropic Messages API]"}
+            elif mime_part == "application/pdf":
+                block = _document_block_from_data_url(url_stripped)
             else:
                 block = {"type": "image", "source": _image_source_from_openai_url(url)}
         else:
             block = {"type": "image", "source": _image_source_from_openai_url(url)}
+    elif ptype in {"file", "input_file"}:
+        block = _convert_file_part_to_anthropic(part)
     elif ptype in {"audio_url", "input_audio", "audio"}:
         block = {"type": "text", "text": "[Audio attachment unsupported on Anthropic Messages API]"}
     elif ptype in {"video_url", "input_video", "video"}:

@@ -80,6 +80,7 @@ from gateway.platforms.base import (
 from gateway.platforms.whatsapp_common import WhatsAppBehaviorMixin, _get_wsecret
 from gateway.platforms.media_cache import ext_for_mime
 from gateway import rich_sent_store
+from hermes_cli._subprocess_compat import windows_hide_flags
 from hermes_constants import get_hermes_dir
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,7 @@ _DEFAULT_MIME = {
 # Windows so a user's ``ffmpeg.exe`` is picked up. None means MP3 voice
 # falls back to "audio file attachment" rendering in WhatsApp.
 _FFMPEG_PATH = shutil.which("ffmpeg")
+_FFMPEG_OPUS_TIMEOUT_SECONDS = 30.0
 
 # Python's mimetypes module returns RFC-correct but real-world-uncommon
 # extensions for some types (audio/ogg → .oga since RFC 5334; audio/mp4
@@ -1277,14 +1279,56 @@ class WhatsAppCloudAdapter(WhatsAppBehaviorMixin, BasePlatformAdapter):
 
         out_path = mp3_path.rsplit(".", 1)[0] + ".ogg"
         try:
+            subproc_kwargs: Dict[str, Any] = {
+                "stdout": asyncio.subprocess.DEVNULL,
+                "stderr": asyncio.subprocess.PIPE,
+            }
+            hide_flags = windows_hide_flags()
+            if hide_flags:
+                subproc_kwargs["creationflags"] = hide_flags
             proc = await asyncio.create_subprocess_exec(
                 _FFMPEG_PATH, "-y", "-i", mp3_path,
                 "-c:a", "libopus", "-b:a", "32k", "-vbr", "on",
                 "-application", "voip", out_path,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
+                **subproc_kwargs,
             )
-            _, stderr = await proc.communicate()
+            try:
+                _, stderr = await asyncio.wait_for(
+                    proc.communicate(),
+                    timeout=_FFMPEG_OPUS_TIMEOUT_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                try:
+                    Path(out_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                logger.error(
+                    "[whatsapp_cloud] ffmpeg opus conversion timed out after %ss",
+                    _FFMPEG_OPUS_TIMEOUT_SECONDS,
+                )
+                return None
+            except asyncio.CancelledError:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await proc.wait()
+                except Exception:
+                    pass
+                try:
+                    Path(out_path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             if proc.returncode != 0 or not Path(out_path).exists():
                 logger.error(
                     "[whatsapp_cloud] ffmpeg opus conversion failed "

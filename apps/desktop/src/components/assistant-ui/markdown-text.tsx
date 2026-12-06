@@ -7,8 +7,16 @@ import {
   type SyntaxHighlighterProps,
   tailBoundedRemend
 } from '@assistant-ui/react-streamdown'
-import type { code as streamdownCode } from '@streamdown/code'
-import { type ComponentProps, createContext, memo, type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
+import {
+  type ComponentProps,
+  createContext,
+  memo,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useMemo,
+  useState
+} from 'react'
 
 import { SystemDividerPill } from '@/components/assistant-ui/thread/system-message'
 import { ExpandableBlock } from '@/components/chat/expandable-block'
@@ -19,7 +27,7 @@ import { useI18n } from '@/i18n'
 import { detectArtifact } from '@/lib/artifact-detect'
 import { parseSystemModelSwitch } from '@/lib/chat-messages'
 import { normalizeExternalUrl, openExternalLink, PrettyLink } from '@/lib/external-link'
-import { createMemoizedMathPlugin } from '@/lib/katex-memo'
+import type { createMemoizedMathPlugin } from '@/lib/katex-memo'
 import { parseMarkdownIntoBlocksCached } from '@/lib/markdown-blocks'
 import { preprocessMarkdown } from '@/lib/markdown-preprocess'
 import {
@@ -41,53 +49,83 @@ import { ArtifactCard } from './artifact-card'
 import { SessionRefLink } from './directive-text'
 import { detectEmbed, extractAlert, MarkdownAlert, RichCodeBlock, UrlEmbed } from './embeds'
 
-// Math rendering plugin (KaTeX). Configured once at module scope — the
-// plugin is stateless beyond its internal cache so re-creating per-render
-// would needlessly thrash. We use a memoizing wrapper around rehype-katex
-// (see lib/katex-memo.ts) so that during streaming we re-katex only the
-// equations whose source actually changed since the last token. With the
-// stock @streamdown/math plugin every equation re-renders on every token,
-// which throttles UI updates badly for math-heavy responses; the memoized
-// plugin keeps the steady-state work proportional to "new equations
-// arriving" rather than "equations × tokens-per-second".
-//
-// `singleDollarTextMath: true` enables `$x^2$` for inline math (de-facto
-// LLM convention). The default false-setting only accepts `$$...$$`.
-const mathPlugin = createMemoizedMathPlugin({ singleDollarTextMath: true })
+// Math rendering plugin (KaTeX) is lazy-loaded only when a markdown message
+// actually contains math delimiters (`$`, `\[`, `\(`, `[/math]`, `[/inline]`,
+// or math/latex/tex fences). Messages without math pass the static
+// `EMPTY_PLUGINS` reference so (1) the ~259 KB KaTeX chunk stays off the
+// cold-start boot path and (2) Streamdown's block memoization
+// (`prev.plugins === next.plugins`) is never invalidated by ephemeral object
+// identities. Note that `MARKDOWN_COMPONENTS` supplies its own
+// `SyntaxHighlighter` (`LazyShiki` via `shiki-core`), so `@streamdown/code` is
+// unused and deliberately not loaded.
+type MathPluginsObject = { math: ReturnType<typeof createMemoizedMathPlugin> }
 
-// `@streamdown/code` statically imports ALL of shiki (every grammar + theme —
-// the single largest chunk in the renderer), so it must never sit on the
-// entry graph. Load it on first markdown mount and swap it into the plugin
-// table when it lands; until then fenced code renders through the
-// `SyntaxHighlighter` override's plain path (same output Shiki's own
-// `delay` fallback shows), so nothing flashes or reflows unexpectedly.
-type CodePlugin = typeof streamdownCode
-let codePluginCache: CodePlugin | null = null
+const EMPTY_PLUGINS: Record<string, never> = {}
+const MATH_DELIMITER_HINT_RE = /\$|\\[[\]()]|\[\/(?:math|inline)\]/i
+const MATH_FENCE_HINT_RE = /(?:```|~~~)\s*(?:math|latex|tex)\b/i
 
-function useCodePlugin(): CodePlugin | null {
-  const [plugin, setPlugin] = useState(codePluginCache)
+let mathPluginsCache: MathPluginsObject | null = null
+let mathPluginsPromise: Promise<MathPluginsObject> | null = null
+
+export function mightContainMath(text: string): boolean {
+  return MATH_DELIMITER_HINT_RE.test(text) || MATH_FENCE_HINT_RE.test(text)
+}
+
+function loadMathPlugins(): Promise<MathPluginsObject> {
+  if (mathPluginsCache) {
+    return Promise.resolve(mathPluginsCache)
+  }
+
+  if (!mathPluginsPromise) {
+    mathPluginsPromise = import('@/lib/katex-memo')
+      .then(({ createMemoizedMathPlugin }) => {
+        mathPluginsCache = { math: createMemoizedMathPlugin({ singleDollarTextMath: true }) }
+
+        return mathPluginsCache
+      })
+      .catch(error => {
+        mathPluginsPromise = null
+        throw error
+      })
+  }
+
+  return mathPluginsPromise
+}
+
+function useMathPlugins(needsMath: boolean): MathPluginsObject | Record<string, never> {
+  const [loaded, setLoaded] = useState<MathPluginsObject | null>(() => (needsMath ? mathPluginsCache : null))
 
   useEffect(() => {
-    if (plugin) {
+    if (!needsMath) {
+      return
+    }
+
+    if (mathPluginsCache) {
+      setLoaded(mathPluginsCache)
+
       return
     }
 
     let cancelled = false
 
-    void import('@streamdown/code').then(({ code }) => {
-      codePluginCache = code
-
-      if (!cancelled) {
-        setPlugin(code)
-      }
-    })
+    void loadMathPlugins()
+      .then(plugins => {
+        if (!cancelled) {
+          setLoaded(plugins)
+        }
+      })
+      .catch(() => undefined)
 
     return () => {
       cancelled = true
     }
-  }, [plugin])
+  }, [needsMath])
 
-  return plugin
+  if (!needsMath) {
+    return EMPTY_PLUGINS
+  }
+
+  return loaded ?? mathPluginsCache ?? EMPTY_PLUGINS
 }
 
 // Bounded caches for `preprocessWithTailRepair`:
@@ -177,7 +215,7 @@ function findSafePreprocessBoundary(text: string): number {
 
   const len = text.length
 
-  for (let lineStart = 0; lineStart < len; ) {
+  for (let lineStart = 0; lineStart < len;) {
     const nl = text.indexOf('\n', lineStart)
     const lineEnd = nl === -1 ? len : nl
     const line = text.slice(lineStart, lineEnd)
@@ -681,9 +719,7 @@ function MarkdownImageContent({ className, sourcePath, src, alt, ...props }: Mar
 
   if (!resolvedSrc) {
     return (
-      <span className="my-2 block text-sm text-muted-foreground">
-        {t.assistantExtras.markdown.loadingItem(name)}
-      </span>
+      <span className="my-2 block text-sm text-muted-foreground">{t.assistantExtras.markdown.loadingItem(name)}</span>
     )
   }
 
@@ -845,9 +881,7 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
   // mirroring the CSS isolate that already keeps it out of the
   // plaintext scan. Fenced code never reaches this override; it goes
   // through the code plugin's CodeCard path.
-  inlineCode: ({ className, ...props }: ComponentProps<'code'>) => (
-    <code className={className} dir="ltr" {...props} />
-  ),
+  inlineCode: ({ className, ...props }: ComponentProps<'code'>) => <code className={className} dir="ltr" {...props} />,
   hr: (_props: ComponentProps<'hr'>) => <hr className="my-5 border-0 border-t border-(--ui-stroke-tertiary)/75" />,
   // Lists and blockquotes have chrome that sits *beside* the text
   // (markers, the quote border), and that side is driven by the CSS
@@ -899,7 +933,10 @@ const MARKDOWN_COMPONENTS: StreamdownTextComponents = {
   ),
   thead: ({ className, ...props }: ComponentProps<'thead'>) => (
     <thead
-      className={cn('m-0 border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-secondary)/60 text-(--ui-text-secondary)', className)}
+      className={cn(
+        'm-0 border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-secondary)/60 text-(--ui-text-secondary)',
+        className
+      )}
       {...props}
     />
   ),
@@ -932,12 +969,12 @@ function MarkdownTextSurface({
   const { status, text } = useMessagePartText()
   const isStreaming = status.type === 'running'
 
-  // Keep code parsing enabled while streaming so incomplete fenced blocks still
-  // render as code cards. The expensive Shiki pass is deferred by
-  // `SyntaxHighlighter` below when `isStreaming` is true, and the code plugin
-  // itself arrives async (useCodePlugin) so shiki never blocks cold start.
-  const code = useCodePlugin()
-  const plugins = useMemo(() => (code ? { math: mathPlugin, code } : { math: mathPlugin }), [code])
+  // Fenced code highlighting is owned by `MARKDOWN_COMPONENTS.SyntaxHighlighter`
+  // (`LazyShiki` -> `shiki-core`), so `@streamdown/code` is never loaded. KaTeX
+  // is lazy-loaded only when the message contains math delimiters; non-math
+  // messages keep a stable empty `plugins` reference.
+  const needsMath = mightContainMath(text)
+  const plugins = useMathPlugins(needsMath)
 
   const streamContext = useMemo(
     () => ({ disableArtifacts: Boolean(disableArtifacts), isStreaming }),

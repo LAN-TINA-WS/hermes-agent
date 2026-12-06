@@ -1,6 +1,10 @@
 import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
 
+import { rejectUnsafePathSyntax } from './hardening'
 import { createSenderLifecycleRegistry, type SenderLike } from './sender-lifecycle'
+import { isWslUncPath } from './wsl-path-bridge'
 
 export const TERMINAL_MIN_COLS = 2
 export const TERMINAL_MAX_COLS = 1000
@@ -14,6 +18,99 @@ export const TERMINAL_BATCH_INTERVAL_MS = 16
 export const TERMINAL_HIGH_WATER_CHARS = 128 * 1024
 export const TERMINAL_LOW_WATER_CHARS = 32 * 1024
 export const TERMINAL_MAX_FLUSH_CHARS = 64 * 1024
+
+export const TERMINAL_TREE_KILL_FALLBACK_MS = 750
+
+const STRIPPED_TERMINAL_ENV_VARS = new Set([
+  'npm_config_prefix',
+  'no_color',
+  'force_color',
+  'colorfgbg',
+  'hermes_desktop_remote_token',
+  'hermes_dashboard_session_token',
+  'electron_disable_sandbox',
+  'electron_run_as_node',
+  'node_options'
+])
+
+/**
+ * Build a clean environment for integrated terminal PTYs. Strips npm dev vars,
+ * color-suppression flags, Hermes auth secrets, and Electron/Node runtime
+ * overrides (`ELECTRON_DISABLE_SANDBOX`, `ELECTRON_RUN_AS_NODE`, `NODE_OPTIONS`).
+ */
+export function sanitizeTerminalShellEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  options: { appVersion?: string } = {}
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...baseEnv }
+
+  for (const key of Object.keys(env)) {
+    const normalized = key.toLowerCase()
+
+    if (
+      normalized.startsWith('npm_config_') ||
+      normalized.startsWith('npm_package_') ||
+      STRIPPED_TERMINAL_ENV_VARS.has(normalized)
+    ) {
+      delete env[key]
+    }
+  }
+
+  env.COLORTERM = 'truecolor'
+  env.LC_CTYPE = env.LC_CTYPE || 'UTF-8'
+  env.TERM = 'xterm-256color'
+  env.TERM_PROGRAM = 'Hermes'
+
+  if (options.appVersion) {
+    env.TERM_PROGRAM_VERSION = options.appVersion
+  }
+
+  // Let a hermes/--tui launched in this pane know it's embedded in the desktop
+  // GUI (build_environment_hints surfaces this). Distinct from HERMES_DESKTOP,
+  // which marks the agent *backend* and gates cron/gateway behavior.
+  env.HERMES_DESKTOP_TERMINAL = '1'
+
+  return env
+}
+
+/**
+ * Validate and resolve an integrated terminal working directory. Rejects UNC,
+ * Windows device paths, and NTFS ADS via `rejectUnsafePathSyntax` BEFORE any
+ * filesystem stat so `\\attacker\share` cannot trigger SMB/NTLMv2 auth.
+ */
+export function resolveSafeTerminalCwd(
+  cwd: unknown,
+  options: {
+    homeDir: string
+    expandUserPath?: (p: string) => string
+    resolveLocalReadPath?: (p: string) => string
+    statSync?: (p: string) => { isDirectory: () => boolean }
+  }
+): string {
+  const raw = String(cwd || '').trim()
+
+  if (!raw) {
+    return options.homeDir
+  }
+
+  try {
+    const allowRawWslUnc = isWslUncPath(raw)
+    rejectUnsafePathSyntax(raw, 'Terminal cwd', { allowWslUnc: allowRawWslUnc })
+
+    const expandedRaw = options.expandUserPath ? options.expandUserPath(raw) : raw
+    const bridged = options.resolveLocalReadPath ? options.resolveLocalReadPath(expandedRaw) : expandedRaw
+    const allowWslUnc = isWslUncPath(bridged)
+    const safeExpanded = rejectUnsafePathSyntax(bridged, 'Terminal cwd', { allowWslUnc })
+    const candidate = path.resolve(safeExpanded)
+    rejectUnsafePathSyntax(candidate, 'Terminal cwd', { allowWslUnc })
+
+    const stat = (options.statSync ?? fs.statSync)(candidate)
+
+    return stat.isDirectory() ? candidate : path.dirname(candidate)
+  } catch {
+    return options.homeDir
+  }
+}
 
 export interface DisposableLike {
   dispose?: () => void
@@ -73,8 +170,18 @@ export interface TerminalSessionManagerDeps {
    * On Windows ConPTY, `node-pty`'s `kill()` enumerates console children
    * asynchronously and can miss grandchildren on tab close or `before-quit`.
    * `sync: true` is passed from `disposeAll()` during app shutdown.
+   *
+   * When `sync` is false, implementations performing async tree teardown
+   * (e.g. `execFile('taskkill', ...)`) should invoke `options.onComplete()`
+   * when done and return `true` (or return a Promise) so `pty.kill()` waits
+   * for tree teardown with a bounded fallback timer.
    */
-  killProcessTree?: (pid: number, options?: { sync?: boolean }) => void
+  killProcessTree?: (
+    pid: number,
+    options?: { sync?: boolean; onComplete?: () => void }
+  ) => boolean | Promise<void> | void
+  /** Fallback delay before forcing `pty.kill()` if async tree kill hangs. */
+  killProcessTreeTimeoutMs?: number
 }
 
 export interface StartTerminalOptions<TTarget, TResult> {
@@ -96,6 +203,7 @@ export interface TerminalSessionManager {
   disposeBySshScope: (scope: string) => void
   disposeAll: () => void
   get: (id: string) => TerminalSessionRecord | undefined
+  has: (id: string) => boolean
   size: () => number
   activeSenderCount: () => number
 }
@@ -301,25 +409,81 @@ export function createTerminalDataBatcher(options: TerminalDataBatcherOptions): 
 
 export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = {}): TerminalSessionManager {
   const makeId = deps.makeId ?? (() => crypto.randomUUID())
+  const treeKillTimeoutMs = deps.killProcessTreeTimeoutMs ?? TERMINAL_TREE_KILL_FALLBACK_MS
   const sessions = new Map<string, InternalSession>()
+  const pendingIds = new Set<string>()
+  const cancelledPendingIds = new Set<string>()
 
   const killPtyWithTree = (pty: PtyLike, sync: boolean): void => {
-    if (deps.killProcessTree && Number.isInteger(pty.pid) && pty.pid > 0) {
+    let ptyKilled = false
+    let fallbackTimer: ReturnType<typeof setTimeout> | null = null
+
+    const killPtyOnce = (): void => {
+      if (ptyKilled) {
+        return
+      }
+
+      ptyKilled = true
+
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer)
+        fallbackTimer = null
+      }
+
       try {
-        deps.killProcessTree(pty.pid, { sync })
+        pty.kill()
+      } catch {
+        // Process may already be gone.
+      }
+    }
+
+    if (deps.killProcessTree && Number.isInteger(pty.pid) && pty.pid > 0) {
+      if (sync) {
+        try {
+          deps.killProcessTree(pty.pid, { sync: true })
+        } catch {
+          // Best-effort tree cleanup; fall through to pty.kill().
+        }
+
+        killPtyOnce()
+
+        return
+      }
+
+      try {
+        const outcome = deps.killProcessTree(pty.pid, { onComplete: killPtyOnce, sync: false })
+
+        if (outcome === true) {
+          if (!ptyKilled) {
+            fallbackTimer = setTimeout(killPtyOnce, treeKillTimeoutMs)
+            fallbackTimer.unref?.()
+          }
+
+          return
+        }
+
+        if (outcome && typeof (outcome as Promise<void>).then === 'function') {
+          if (!ptyKilled) {
+            fallbackTimer = setTimeout(killPtyOnce, treeKillTimeoutMs)
+            fallbackTimer.unref?.()
+            void (outcome as Promise<void>).then(killPtyOnce, killPtyOnce)
+          }
+
+          return
+        }
       } catch {
         // Best-effort tree cleanup; fall through to pty.kill().
       }
     }
 
-    try {
-      pty.kill()
-    } catch {
-      // Process may already be gone.
-    }
+    killPtyOnce()
   }
 
   const disposeSession = (id: string, sync = false): boolean => {
+    if (pendingIds.has(id)) {
+      cancelledPendingIds.add(id)
+    }
+
     const session = sessions.get(id)
 
     if (!session || session.disposed) {
@@ -362,6 +526,10 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
     dispose,
 
     disposeAll(): void {
+      for (const id of pendingIds) {
+        cancelledPendingIds.add(id)
+      }
+
       for (const id of [...sessions.keys()]) {
         disposeSession(id, true)
       }
@@ -377,6 +545,10 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
 
     get(id: string): TerminalSessionRecord | undefined {
       return sessions.get(id)
+    },
+
+    has(id: string): boolean {
+      return sessions.has(id) || pendingIds.has(id)
     },
 
     resize(id: string, size: unknown): boolean {
@@ -407,26 +579,39 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
       sender,
       spawnPty
     }: StartTerminalOptions<TTarget, TResult>): Promise<TResult> {
+      const id = explicitId ?? makeId()
+
+      if (pendingIds.has(id)) {
+        throw new Error(`Terminal start cancelled: session "${id}" is already starting`)
+      }
+
       const guard = senderLifecycle.acquire(sender)
 
       if (!guard) {
         throw new Error('Terminal start cancelled: sender destroyed')
       }
 
+      pendingIds.add(id)
+      cancelledPendingIds.delete(id)
+
       try {
         const target = await resolveTarget()
 
-        if (guard.isStale()) {
+        if (guard.isStale() || cancelledPendingIds.has(id)) {
           throw new Error('Terminal start cancelled: sender closed or navigated')
         }
 
-        const id = explicitId ?? makeId()
         const { meta, pty, result } = spawnPty(target)
 
-        if (guard.isStale()) {
+        if (guard.isStale() || cancelledPendingIds.has(id)) {
           killPtyWithTree(pty, false)
 
           throw new Error('Terminal start cancelled: sender closed or navigated')
+        }
+
+        // Never leak a previous PTY if an explicit ID collided with an active session.
+        if (sessions.has(id)) {
+          disposeSession(id, false)
         }
 
         const batcher = createTerminalDataBatcher({
@@ -484,42 +669,48 @@ export function createTerminalSessionManager(deps: TerminalSessionManagerDeps = 
 
         session.exitDisposable =
           pty.onExit(({ exitCode, signal }) => {
-          if (session.disposed) {
-            return
-          }
-
-          session.disposed = true
-          sessions.delete(id)
-          senderLifecycle.detach(session.webContentsId, id)
-
-          try {
-            session.dataDisposable?.dispose?.()
-          } catch {
-            // Ignore disposal errors.
-          }
-
-          try {
-            session.exitDisposable?.dispose?.()
-          } catch {
-            // Ignore disposal errors.
-          }
-
-          // Synchronously flush buffered chunks before emitting exit so the
-          // renderer sees all output prior to closing the terminal tab.
-          batcher.flushAll()
-          batcher.dispose()
-
-          if (!sender.isDestroyed()) {
-            try {
-              sender.send(terminalChannel(id, 'exit'), { code: exitCode, signal: signal || null })
-            } catch {
-              // Ignore send errors on closing sender.
+            if (session.disposed) {
+              return
             }
-          }
-        }) || undefined
+
+            session.disposed = true
+
+            if (sessions.get(id) === session) {
+              sessions.delete(id)
+            }
+
+            senderLifecycle.detach(session.webContentsId, id)
+
+            try {
+              session.dataDisposable?.dispose?.()
+            } catch {
+              // Ignore disposal errors.
+            }
+
+            try {
+              session.exitDisposable?.dispose?.()
+            } catch {
+              // Ignore disposal errors.
+            }
+
+            // Synchronously flush buffered chunks before emitting exit so the
+            // renderer sees all output prior to closing the terminal tab.
+            batcher.flushAll()
+            batcher.dispose()
+
+            if (!sender.isDestroyed()) {
+              try {
+                sender.send(terminalChannel(id, 'exit'), { code: exitCode, signal: signal || null })
+              } catch {
+                // Ignore send errors on closing sender.
+              }
+            }
+          }) || undefined
 
         return result
       } finally {
+        pendingIds.delete(id)
+        cancelledPendingIds.delete(id)
         guard.releaseInFlight()
       }
     },

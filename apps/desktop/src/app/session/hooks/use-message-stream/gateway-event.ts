@@ -9,7 +9,7 @@ import { readActiveTerminal } from '@/app/right-sidebar/terminal/buffer'
 import { closeAgentTerminalByProc } from '@/app/right-sidebar/terminal/terminals'
 import { burstVibeHearts } from '@/components/chat/vibe-hearts'
 import { translateNow } from '@/i18n'
-import { chatMessageText, type GatewayEventPayload, textPart } from '@/lib/chat-messages'
+import { chatMessageText, type GatewayEventPayload, stampLiveUserRowId, textPart } from '@/lib/chat-messages'
 import { coerceGatewayText, coerceThinkingText, normalizePersonalityValue } from '@/lib/chat-runtime'
 import { playCompletionSound } from '@/lib/completion-sound'
 import { resolveGatewayEventSessionId } from '@/lib/gateway-events'
@@ -199,7 +199,13 @@ interface GatewayEventDeps {
   activeGatewayProfile: string
   activeSessionIdRef: MutableRefObject<string | null>
   compactedTurnRef: MutableRefObject<Set<string>>
+  compactionHydratePendingRef: MutableRefObject<Set<string>>
   evictSessionRuntime?: (runtimeId: string) => void
+  hydrateFromStoredSession: (
+    attempts?: number,
+    storedSessionId?: string | null,
+    runtimeSessionId?: string | null
+  ) => Promise<void>
   lastCwdInfoSessionRef: MutableRefObject<string | null>
   nativeSubagentSessionsRef: MutableRefObject<Set<string>>
   appendAssistantDelta: (sessionId: string, delta: string, profile?: string) => void
@@ -208,9 +214,10 @@ interface GatewayEventDeps {
     sessionId: string,
     text: string,
     responsePreviewed?: boolean,
-    failure?: { error: string; partial: boolean },
+    failure?: { error: string; errorRowId?: number; partial: boolean },
     reasoning?: string,
-    profile?: string
+    profile?: string,
+    userRowId?: number
   ) => void
   failAssistantMessage: (sessionId: string, errorMessage: string, profile?: string) => void
   flushQueuedDeltas: (sessionId?: string) => void
@@ -242,7 +249,9 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
     activeGatewayProfile,
     activeSessionIdRef,
     compactedTurnRef,
+    compactionHydratePendingRef,
     evictSessionRuntime,
+    hydrateFromStoredSession,
     lastCwdInfoSessionRef,
     nativeSubagentSessionsRef,
     completeAssistantMessage,
@@ -523,13 +532,24 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           }
         }
 
-        if (sessionId && hasStatePatch) {
+        const incomingStoredId =
+          typeof payload?.stored_session_id === 'string' && payload.stored_session_id.trim()
+            ? payload.stored_session_id.trim()
+            : undefined
+        const previousStoredId = knownState?.storedSessionId ?? null
+        const storedSessionRotated = Boolean(
+          incomingStoredId && previousStoredId && incomingStoredId !== previousStoredId
+        )
+
+        if (sessionId && (hasStatePatch || (incomingStoredId && incomingStoredId !== previousStoredId))) {
           updateSessionState(
             sessionId,
             state => {
               const nextBranch = statePatch.branch ?? state.branch
               const nextCwd = statePatch.cwd ?? state.cwd
-              let changed = nextBranch !== state.branch || nextCwd !== state.cwd
+              const nextStoredId = incomingStoredId ?? state.storedSessionId
+              let changed =
+                nextBranch !== state.branch || nextCwd !== state.cwd || nextStoredId !== state.storedSessionId
 
               if (!changed) {
                 for (const key of Object.keys(statePatch) as (keyof typeof statePatch)[]) {
@@ -541,6 +561,26 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                 }
               }
 
+              let nextMessages = state.messages
+
+              if (storedSessionRotated && incomingStoredId) {
+                let markedAncestor = false
+                const updatedMessages = state.messages.map(message => {
+                  if (message.sessionId && message.sessionId !== incomingStoredId && message.rewindable !== false) {
+                    markedAncestor = true
+
+                    return { ...message, rewindable: false }
+                  }
+
+                  return message
+                })
+
+                if (markedAncestor) {
+                  nextMessages = updatedMessages
+                  changed = true
+                }
+              }
+
               if (!changed) {
                 return state
               }
@@ -549,12 +589,27 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
                 ...state,
                 ...statePatch,
                 branch: nextBranch,
-                cwd: nextCwd
+                cwd: nextCwd,
+                messages: nextMessages,
+                storedSessionId: nextStoredId
               }
             },
-            payload?.stored_session_id || undefined,
+            incomingStoredId,
             eventProfile
           )
+        }
+
+        if (sessionId && storedSessionRotated && incomingStoredId) {
+          compactionHydratePendingRef.current.add(sessionId)
+
+          const willBeBusy = runningChanged
+            ? Boolean(payload?.running)
+            : Boolean(knownState?.busy || knownState?.awaitingResponse || knownState?.streamId !== null)
+
+          if (!willBeBusy) {
+            compactionHydratePendingRef.current.delete(sessionId)
+            void hydrateFromStoredSession(3, incomingStoredId, sessionId)
+          }
         }
 
         // The running→busy transition must reach EVERY session, not just the
@@ -725,76 +780,109 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         const autoStartUserText = typeof payload?.user === 'string' ? payload.user.trim() : ''
 
-        updateSessionState(sessionId, state => {
-          // If the user clicked Stop (cancelRun set interrupted=true), don't
-          // let a stale message.start from an in-flight LLM response re-arm
-          // busy. Autonomous backend wakeups (background-process / async-subagent
-          // completion turns) carry `payload.user` — those are brand-new turns
-          // and must clear `interrupted` instead of being dropped.
-          if (state.interrupted && !autoStartUserText) {
-            return state
-          }
+        const startUserRowId =
+          typeof payload?.user_row_id === 'number' && Number.isFinite(payload.user_row_id)
+            ? payload.user_row_id
+            : undefined
 
-          // Finalize any dangling pending assistant bubble from a prior turn
-          // and reset `streamId: null` so the new turn NEVER appends deltas
-          // into an earlier turn's assistant bubble above a new user prompt.
-          let nextMessages = state.messages.some(m => m.role === 'assistant' && m.pending)
-            ? state.messages.map(m => (m.role === 'assistant' && m.pending ? { ...m, pending: false } : m))
-            : state.messages
-
-          // Autonomous backend-triggered turns (background process completion,
-          // goal continuation, kanban dispatch) carry `payload.user` so the
-          // triggering prompt renders BEFORE the assistant reply instead of
-          // appearing after it when `appendLiveSessionProjection` runs.
-          if (autoStartUserText) {
-            const normalizeLine = (value: string) => value.replace(/\s+/g, ' ').trim()
-            const targetNorm = normalizeLine(autoStartUserText)
-            let alreadyAtTail = false
-
-            for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
-              const candidate = nextMessages[i]
-
-              if (candidate.hidden || candidate.role === 'system') {
-                continue
-              }
-
-              if (candidate.role === 'assistant') {
-                break
-              }
-
-              if (candidate.role === 'user' && normalizeLine(chatMessageText(candidate)) === targetNorm) {
-                alreadyAtTail = true
-
-                break
-              }
+        updateSessionState(
+          sessionId,
+          state => {
+            // If the user clicked Stop (cancelRun set interrupted=true), don't
+            // let a stale message.start from an in-flight LLM response re-arm
+            // busy. Autonomous backend wakeups (background-process / async-subagent
+            // completion turns) carry `payload.user` — those are brand-new turns
+            // and must clear `interrupted` instead of being dropped.
+            if (state.interrupted && !autoStartUserText) {
+              return state
             }
 
-            if (!alreadyAtTail) {
-              nextMessages = [
-                ...nextMessages,
-                {
-                  id: nextGatewayEventMessageId('user-auto'),
-                  role: 'user',
-                  parts: [textPart(autoStartUserText)],
-                  timestamp: Math.floor(Date.now() / 1000)
+            // Finalize any dangling pending assistant bubble from a prior turn
+            // and reset `streamId: null` so the new turn NEVER appends deltas
+            // into an earlier turn's assistant bubble above a new user prompt.
+            let nextMessages = state.messages.some(m => m.role === 'assistant' && m.pending)
+              ? state.messages.map(m => (m.role === 'assistant' && m.pending ? { ...m, pending: false } : m))
+              : state.messages
+
+            // Autonomous backend-triggered turns (background process completion,
+            // goal continuation, kanban dispatch) carry `payload.user` so the
+            // triggering prompt renders BEFORE the assistant reply instead of
+            // appearing after it when `appendLiveSessionProjection` runs.
+            if (autoStartUserText) {
+              const normalizeLine = (value: string) => value.replace(/\s+/g, ' ').trim()
+              const targetNorm = normalizeLine(autoStartUserText)
+              let alreadyAtTail = false
+
+              for (let i = nextMessages.length - 1; i >= 0; i -= 1) {
+                const candidate = nextMessages[i]
+
+                if (candidate.hidden || candidate.role === 'system') {
+                  continue
                 }
-              ]
-            }
-          }
 
-          return {
-            ...state,
-            messages: nextMessages,
-            streamId: null,
-            busy: true,
-            awaitingResponse: true,
-            sawAssistantPayload: false,
-            interrupted: false,
-            interimBoundaryPending: false,
-            turnConfirmedByServer: true,
-            turnStartedAt: Date.now()
-          }
-        }, undefined, eventProfile)
+                if (candidate.role === 'assistant') {
+                  break
+                }
+
+                if (candidate.role === 'user' && normalizeLine(chatMessageText(candidate)) === targetNorm) {
+                  alreadyAtTail = true
+
+                  break
+                }
+              }
+
+              if (!alreadyAtTail) {
+                nextMessages = [
+                  ...nextMessages,
+                  {
+                    id: nextGatewayEventMessageId('user-auto'),
+                    role: 'user',
+                    parts: [textPart(autoStartUserText)],
+                    timestamp: Math.floor(Date.now() / 1000)
+                  }
+                ]
+              }
+            }
+
+            // Promote any trailing queued redirect bubble when its turn actually
+            // starts so it becomes rewindable and eligible to receive this turn's
+            // `user_row_id`.
+            const trailingQueuedRedirectIndex = nextMessages.findLastIndex(
+              m => m.role === 'user' && m.id.startsWith('user-redirect-queued-')
+            )
+
+            if (trailingQueuedRedirectIndex >= 0) {
+              const hasAssistantAfterQueued = nextMessages
+                .slice(trailingQueuedRedirectIndex + 1)
+                .some(m => m.role === 'assistant' && !m.hidden)
+
+              if (!hasAssistantAfterQueued) {
+                nextMessages = nextMessages.map((m, i) =>
+                  i === trailingQueuedRedirectIndex
+                    ? { ...m, id: m.id.replace(/^user-redirect-queued-/, 'user-'), rewindable: undefined }
+                    : m
+                )
+              }
+            }
+
+            nextMessages = stampLiveUserRowId(nextMessages, startUserRowId)
+
+            return {
+              ...state,
+              messages: nextMessages,
+              streamId: null,
+              busy: true,
+              awaitingResponse: true,
+              sawAssistantPayload: false,
+              interrupted: false,
+              interimBoundaryPending: false,
+              turnConfirmedByServer: true,
+              turnStartedAt: Date.now()
+            }
+          },
+          undefined,
+          eventProfile
+        )
 
         if (isActiveEvent) {
           setTurnStartedAt(Date.now())
@@ -985,13 +1073,19 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
               }
             : undefined
 
+        const completeUserRowId =
+          typeof payload?.user_row_id === 'number' && Number.isFinite(payload.user_row_id)
+            ? payload.user_row_id
+            : undefined
+
         completeAssistantMessage(
           sessionId,
           finalText,
           payload?.response_previewed,
           failure,
           coerceThinkingText(payload?.reasoning),
-          eventProfile
+          eventProfile,
+          completeUserRowId
         )
 
         // Structured billing wall forwarded by the gateway (out of credits /
@@ -1464,9 +1558,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
         if (sessionId && payload?.kind === 'compacting') {
           setSessionCompacting(sessionId, true)
           compactedTurnRef.current.add(sessionId)
+          compactionHydratePendingRef.current.add(sessionId)
         } else if (sessionId && payload?.kind === 'compacted') {
           setSessionCompacting(sessionId, false)
           compactedTurnRef.current.delete(sessionId)
+          // Keep compactionHydratePendingRef armed until the turn settles so
+          // post-compaction lineage, compacted flags, and fresh rowIds hydrate.
+          compactionHydratePendingRef.current.add(sessionId)
         } else if (sessionId && payload?.kind === 'process') {
           // The gateway's notification poller announces background process
           // completions / watch matches here — re-sync the status stack.
@@ -1617,11 +1715,13 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
       activeSessionIdRef,
       activeGatewayProfile,
       compactedTurnRef,
+      compactionHydratePendingRef,
       completeAssistantMessage,
       evictSessionRuntime,
       failAssistantMessage,
       finalizeInterimAssistantMessage,
       flushQueuedDeltas,
+      hydrateFromStoredSession,
       lastCwdInfoSessionRef,
       nativeSubagentSessionsRef,
       queryClient,

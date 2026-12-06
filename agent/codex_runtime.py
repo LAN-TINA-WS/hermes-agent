@@ -1033,6 +1033,9 @@ def _consume_codex_event_stream(
     terminal_incomplete_details: Any = None
     terminal_error: Any = None
     saw_terminal = False
+    was_interrupted = False
+    open_items = 0
+    has_unfinalized_text = False
 
     for event in event_iter:
         if on_event is not None:
@@ -1047,6 +1050,7 @@ def _consume_codex_event_stream(
                 # stream consumption.
                 logger.debug("Codex stream on_event hook raised", exc_info=True)
         if interrupt_check is not None and interrupt_check():
+            was_interrupted = True
             break
 
         event_type = _event_field(event, "type", "")
@@ -1066,6 +1070,7 @@ def _consume_codex_event_stream(
         # items for replay, but route those deltas to the reasoning callback so
         # they display like thinking text instead of assistant content.
         if event_type == "response.output_item.added":
+            open_items += 1
             item = _event_field(event, "item")
             item_type = _item_field(item, "type", "")
             if item_type == "message":
@@ -1098,6 +1103,7 @@ def _consume_codex_event_stream(
                         logger.debug("Codex stream on_reasoning_delta raised", exc_info=True)
             elif delta_text:
                 collected_text_deltas.append(delta_text)
+                has_unfinalized_text = True
                 if not has_tool_calls:
                     if not first_delta_fired:
                         first_delta_fired = True
@@ -1127,9 +1133,12 @@ def _consume_codex_event_stream(
             continue
 
         if event_type == "response.output_item.done":
+            open_items = max(0, open_items - 1)
             done_item = _event_field(event, "item")
             if done_item is not None:
                 collected_output_items.append(done_item)
+                if _item_field(done_item, "type", "") == "message":
+                    has_unfinalized_text = False
                 done_phase = _item_field(done_item, "phase", None)
                 done_phase = done_phase.strip().lower() if isinstance(done_phase, str) else None
                 if done_phase == "commentary" and on_commentary_message is not None:
@@ -1189,14 +1198,51 @@ def _consume_codex_event_stream(
     # Build the final output list.  Prefer items observed via output_item.done;
     # if none arrived but we streamed plain text deltas (no tool calls), synthesize
     # a single message item so downstream normalization has something to work with.
+    _stream_dropped_without_terminal = False
     if collected_output_items:
         output = list(collected_output_items)
+        if not saw_terminal and not was_interrupted:
+            # A stream that closed cleanly without a terminal event after only
+            # reasoning/commentary/in-progress items, or with an open item or
+            # unfinalized trailing text deltas, dropped mid-stream. Only treat
+            # it as completed when at least one completed deliverable item
+            # (final message or function_call) closed cleanly with no open items.
+            def _is_completed_deliverable(item: Any) -> bool:
+                itype = str(_item_field(item, "type", "") or "").strip().lower()
+                istatus = _item_field(item, "status", None)
+                istatus_norm = (
+                    istatus.strip().lower() if isinstance(istatus, str) else None
+                )
+                iphase = _item_field(item, "phase", None)
+                iphase_norm = (
+                    iphase.strip().lower() if isinstance(iphase, str) else None
+                )
+                if itype == "message":
+                    return (
+                        istatus_norm == "completed"
+                        and iphase_norm not in {"commentary", "analysis"}
+                    )
+                if itype == "function_call":
+                    return istatus_norm in {None, "", "completed"}
+                return False
+
+            if (
+                open_items > 0
+                or has_unfinalized_text
+                or not any(_is_completed_deliverable(it) for it in output)
+            ):
+                _stream_dropped_without_terminal = True
     elif collected_text_deltas and not has_tool_calls:
         assembled = "".join(collected_text_deltas)
+        _synth_status = (
+            "incomplete" if (not saw_terminal and not was_interrupted) else "completed"
+        )
+        if not saw_terminal and not was_interrupted:
+            _stream_dropped_without_terminal = True
         output = [SimpleNamespace(
             type="message",
             role="assistant",
-            status="completed",
+            status=_synth_status,
             content=[SimpleNamespace(type="output_text", text=assembled)],
         )]
     else:
@@ -1212,6 +1258,11 @@ def _consume_codex_event_stream(
         raise RuntimeError(
             "Codex Responses stream did not emit a terminal response"
         )
+
+    if _stream_dropped_without_terminal:
+        terminal_status = terminal_status or "incomplete"
+        if terminal_incomplete_details is None:
+            terminal_incomplete_details = {"reason": "stream_ended_without_terminal"}
 
     assembled_text = "".join(collected_text_deltas)
 
@@ -1243,6 +1294,16 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
 
     active_client = client or agent._ensure_primary_openai_client(reason="codex_stream_direct")
     max_stream_retries = 1
+    _transient_stream_errors = (
+        _httpx.RemoteProtocolError,
+        _httpx.ReadTimeout,
+        _httpx.ConnectTimeout,
+        _httpx.PoolTimeout,
+        _httpx.ConnectError,
+        _httpx.ReadError,
+        _httpx.WriteError,
+        ConnectionError,
+    )
     # Accumulate streamed text so callers / compat shims can read it.
     agent._codex_streamed_text_parts: list = []
 
@@ -1340,12 +1401,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 },
                 defer_logical_completion=True,
             )
-        except (
-            _httpx.RemoteProtocolError,
-            _httpx.ReadTimeout,
-            _httpx.ConnectError,
-            ConnectionError,
-        ) as exc:
+        except _transient_stream_errors as exc:
             if attempt < max_stream_retries:
                 logger.debug(
                     "Codex Responses stream connect failed (attempt %s/%s); "
@@ -1380,7 +1436,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                     on_event=_on_event,
                     interrupt_check=_interrupt_or_superseded,
                 )
-            except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
+            except _transient_stream_errors as exc:
                 if attempt < max_stream_retries and not emitted_any_delta:
                     logger.debug(
                         "Codex Responses stream transport failed mid-iteration "
@@ -1405,7 +1461,7 @@ def run_codex_stream(agent, api_kwargs: dict, client: Any = None, on_first_delta
                 try:
                     for _ignored in event_stream:
                         pass
-                except (_httpx.RemoteProtocolError, _httpx.ReadTimeout, _httpx.ConnectError, ConnectionError) as exc:
+                except _transient_stream_errors as exc:
                     logger.warning(
                         "Codex Responses stream transport finalization failed "
                         "after a terminal response was already received; "

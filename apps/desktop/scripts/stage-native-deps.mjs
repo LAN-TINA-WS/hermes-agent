@@ -54,6 +54,37 @@ function patchUnixTerminalAsarPaths(destRoot) {
 }
 
 /**
+ * Locate @electron/rebuild's JS CLI entry via real module resolution.
+ * Executing `node_modules/.bin/electron-rebuild` through `node.exe` fails on
+ * Windows with SyntaxError because `.bin/electron-rebuild` is a `#!/bin/sh`
+ * wrapper, and `@electron/rebuild` does not export `./package.json` or
+ * `./lib/cli.js` in its `"exports"` map.
+ */
+export function resolveElectronRebuildCli() {
+  const mainEntry = require.resolve('@electron/rebuild', {
+    paths: [projectRoot]
+  })
+  const pkgRoot = resolve(dirname(mainEntry), '..')
+  const pkgJsonPath = join(pkgRoot, 'package.json')
+  if (existsSync(pkgJsonPath)) {
+    const pkg = JSON.parse(readFileSync(pkgJsonPath, 'utf8'))
+    const bin = pkg?.bin
+    const rel = typeof bin === 'string' ? bin : bin?.['electron-rebuild']
+    if (rel) {
+      const candidate = resolve(pkgRoot, rel)
+      if (existsSync(candidate)) {
+        return candidate
+      }
+    }
+  }
+  const fallback = join(dirname(mainEntry), 'cli.js')
+  if (existsSync(fallback)) {
+    return fallback
+  }
+  throw new Error(`[stage-native-deps] could not locate @electron/rebuild CLI from ${mainEntry}`)
+}
+
+/**
  * Locate node-pty's package root via real module resolution, so this
  * works whether it's hoisted to a workspace root or local to this app.
  */
@@ -324,8 +355,9 @@ export function stageNodePtyInto(srcRoot, destRoot, { platform = process.platfor
       `[stage-native-deps] no native binary for ${platform}-${arch}; ` +
         `running electron-rebuild (target arch: ${arch})...`
     )
+    const rebuildCli = resolveElectronRebuildCli()
     const rebuildArgs = [
-      '../../node_modules/.bin/electron-rebuild',
+      rebuildCli,
       '-f',
       '-w',
       'node-pty',

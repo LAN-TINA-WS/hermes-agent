@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from hermes_constants import get_default_hermes_root, get_hermes_home, display_hermes_home
+from utils import atomic_replace
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +91,8 @@ _EXCLUDED_SUFFIXES = (
 # File names to skip (runtime state that's meaningless on another machine)
 _EXCLUDED_NAMES = {
     ".backup.lock",
+    ".config.yaml.lock",
+    ".env.lock",
     "gateway.pid",
     "cron.pid",
 }
@@ -124,6 +127,8 @@ _IMPORT_SKIP_NAMES = {
     "gateway.pid",
     "cron.pid",
     "gateway.lock",
+    ".config.yaml.lock",
+    ".env.lock",
     "processes.json",
 }
 
@@ -211,7 +216,7 @@ def _atomic_output_path(final_path: Path):
     partial_path.unlink(missing_ok=True)
     try:
         yield partial_path
-        os.replace(partial_path, final_path)
+        atomic_replace(partial_path, final_path)
     except BaseException:
         partial_path.unlink(missing_ok=True)
         raise
@@ -1238,7 +1243,7 @@ def _create_quick_snapshot_locked(
         snap_id = f"{base_snap_id}-{suffix}"
         suffix += 1
     snap_dir = root / snap_id
-    staging_dir = root / f".{snap_id}.{os.getpid()}.partial"
+    staging_dir = root / f".{snap_id}.{os.getpid()}-{threading.get_ident()}.partial"
     shutil.rmtree(staging_dir, ignore_errors=True)
     staging_dir.mkdir(parents=True, exist_ok=False)
     logger.info("quick snapshot phase=copy status=started id=%s", snap_id)
@@ -1371,7 +1376,7 @@ def _create_quick_snapshot_locked(
     with open(staging_dir / "manifest.json", "w", encoding="utf-8") as f:
         json.dump(meta, f, indent=2)
 
-    os.replace(staging_dir, snap_dir)
+    atomic_replace(staging_dir, snap_dir)
 
     # Auto-prune. Defaults preserve historical manual /snapshot behavior; callers
     # with known high-churn safety snapshots (for example pre-update) can pass a
@@ -1654,12 +1659,12 @@ def restore_quick_snapshot_detailed(
         try:
             if dst.suffix == ".db":
                 # Atomic-ish replace for databases: avoid unlinking dst before
-                # os.replace succeeds so a locked DB is never half-removed, and
+                # replace succeeds so a locked DB is never half-removed, and
                 # clean up stale WAL/SHM/journal sidecars after replacement.
-                tmp = dst.parent / f".{dst.name}.snap_restore"
+                tmp = dst.parent / f".{dst.name}.{os.getpid()}-{threading.get_ident()}.snap_restore"
                 try:
                     shutil.copy2(src, tmp)
-                    os.replace(str(tmp), str(dst))
+                    atomic_replace(tmp, dst)
                 except BaseException:
                     tmp.unlink(missing_ok=True)
                     raise

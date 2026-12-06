@@ -1,7 +1,7 @@
 'use client'
 
 import * as React from 'react'
-import type { BundledLanguage, ShikiTransformer, ThemedToken } from 'shiki'
+import type { ShikiTransformer, ThemedToken } from 'shiki/core'
 
 import { chunkLines, type LineChunk, useFixedRowWindow } from '@/components/chat/fixed-row-window'
 import { exceedsHighlightBudget, SHIKI_THEME } from '@/components/chat/shiki-highlighter'
@@ -406,10 +406,7 @@ function TokenizedDiffBody({
     () => (chunked ? (chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)) : []),
     [chunked, chunks, lines]
   )
-  const fullCode = React.useMemo(
-    () => (chunked ? '' : lines.map(line => line.text).join('\n')),
-    [chunked, lines]
-  )
+  const fullCode = React.useMemo(() => (chunked ? '' : lines.map(line => line.text).join('\n')), [chunked, lines])
   const [tokens, setTokens] = React.useState<ThemedToken[][] | null>(null)
   const [tokensByChunk, setTokensByChunk] = React.useState<Record<number, ThemedToken[][]>>({})
 
@@ -440,7 +437,7 @@ function TokenizedDiffBody({
         return
       }
 
-      void import('shiki')
+      void import('./shiki-core')
         .then(async ({ codeToTokens }) => {
           const resolved: Record<number, ThemedToken[][]> = {}
 
@@ -449,7 +446,7 @@ function TokenizedDiffBody({
               return
             }
 
-            const result = await codeToTokens(item.code, { lang: language as BundledLanguage, theme })
+            const result = await codeToTokens(item.code, { lang: language, theme })
             setChunkTokensCached(item.cacheKey, result.tokens)
             resolved[item.start] = result.tokens
           }
@@ -466,10 +463,10 @@ function TokenizedDiffBody({
     }
 
     setTokens(null)
-    // Dynamic import so the multi-MB shiki chunk stays off the cold-start
+    // Dynamic import so the shiki core chunk stays off the cold-start
     // path — this effect only runs once a highlightable diff is on screen.
-    void import('shiki')
-      .then(({ codeToTokens }) => codeToTokens(fullCode, { lang: language as BundledLanguage, theme }))
+    void import('./shiki-core')
+      .then(({ codeToTokens }) => codeToTokens(fullCode, { lang: language, theme }))
       .then(result => {
         if (!cancelled) {
           setTokens(result.tokens)
@@ -721,7 +718,10 @@ export function FileDiffPanel({
   // a left column; the scroller owns scroll so the overview ruler (an absolute
   // sibling) stays viewport-fixed.
   return (
-    <div className={cn(DIFF_BOX_CLASS, 'relative flex flex-col overflow-hidden', className)} data-slot="file-diff-panel">
+    <div
+      className={cn(DIFF_BOX_CLASS, 'relative flex flex-col overflow-hidden', className)}
+      data-slot="file-diff-panel"
+    >
       <div
         className={cn('min-h-0 flex-auto overflow-auto', showLineNumbers && 'pr-2.5')}
         onScroll={onScroll}
