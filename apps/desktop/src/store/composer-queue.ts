@@ -17,6 +17,29 @@ type QueueState = Record<string, QueuedPromptEntry[]>
 
 const STORAGE_KEY = 'hermes.desktop.composerQueue.v1'
 
+const normalizeLoadedQueueState = (parsed: unknown): QueueState => {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {}
+  }
+
+  const out: QueueState = {}
+
+  for (const [sid, entries] of Object.entries(parsed as Record<string, unknown>)) {
+    if (!Array.isArray(entries)) {
+      continue
+    }
+
+    out[sid] = entries
+      .filter((entry): entry is QueuedPromptEntry => Boolean(entry) && typeof entry === 'object')
+      .map(entry => ({
+        ...entry,
+        attachments: Array.isArray(entry.attachments) ? entry.attachments : []
+      }))
+  }
+
+  return out
+}
+
 const load = (): QueueState => {
   if (typeof window === 'undefined') {
     return {}
@@ -24,9 +47,9 @@ const load = (): QueueState => {
 
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY)
-    const parsed = raw ? JSON.parse(raw) : null
+    const parsed: unknown = raw ? JSON.parse(raw) : null
 
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as QueueState) : {}
+    return normalizeLoadedQueueState(parsed)
   } catch {
     return {}
   }
@@ -104,7 +127,42 @@ const queueFor = (sid: string) => $queuedPromptsBySession.get()[sid] ?? []
 
 const nextId = () => `queued-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
 
-const cloneAttachments = (attachments: ComposerAttachment[]) => attachments.map(a => ({ ...a }))
+const cloneAttachments = (attachments?: readonly ComposerAttachment[] | null) =>
+  (attachments ?? []).map(a => ({ ...a }))
+
+export const queuedAttachmentsEqual = (
+  a?: readonly ComposerAttachment[] | null,
+  b?: readonly ComposerAttachment[] | null
+): boolean => {
+  const left = a ?? []
+  const right = b ?? []
+
+  if (left === right) {
+    return true
+  }
+
+  if (left.length !== right.length) {
+    return false
+  }
+
+  return left.every((item, index) => {
+    const other = right[index]
+
+    if (!other) {
+      return false
+    }
+
+    const keys = new Set([...Object.keys(item), ...Object.keys(other)])
+
+    for (const key of keys) {
+      if ((item as unknown as Record<string, unknown>)[key] !== (other as unknown as Record<string, unknown>)[key]) {
+        return false
+      }
+    }
+
+    return true
+  })
+}
 
 export const getQueuedPrompts = (key: string | null | undefined): QueuedPromptEntry[] => {
   const sid = sidOf(key)
@@ -199,7 +257,7 @@ export const promoteQueuedPrompt = (key: string | null | undefined, id: string):
 export const updateQueuedPrompt = (
   key: string | null | undefined,
   id: string,
-  update: { text: string; attachments?: ComposerAttachment[] }
+  update: { text: string; attachments?: ComposerAttachment[]; displayText?: string }
 ): boolean => {
   const sid = sidOf(key)
 
@@ -215,20 +273,44 @@ export const updateQueuedPrompt = (
       return entry
     }
 
-    const attachments = update.attachments ? cloneAttachments(update.attachments) : entry.attachments
+    const visibleCurrent = entry.displayText ?? entry.text
+    const hasExplicitDisplayText = Object.prototype.hasOwnProperty.call(update, 'displayText')
+    const attachments = update.attachments ? cloneAttachments(update.attachments) : (entry.attachments ?? [])
+    const attachmentsChanged = update.attachments ? !queuedAttachmentsEqual(entry.attachments, update.attachments) : false
 
-    if (entry.text === update.text && !update.attachments) {
+    // Editing loads `entry.displayText ?? entry.text` into the composer. If the
+    // visible text was not modified (and no new displayText was provided), keep
+    // the underlying `text` (e.g. expanded `/skill` body) and `displayText` intact.
+    if (update.text === visibleCurrent && !hasExplicitDisplayText) {
+      if (!attachmentsChanged) {
+        return entry
+      }
+
+      changed = true
+
+      return { ...entry, attachments }
+    }
+
+    if (
+      entry.text === update.text &&
+      (!hasExplicitDisplayText || entry.displayText === update.displayText) &&
+      !attachmentsChanged
+    ) {
       return entry
     }
 
     changed = true
 
-    // The user rewrote the text, so any display projection it carried (a
-    // `/skill` invocation standing in for the expanded body) no longer
-    // describes it — what they typed is now what sends.
+    // The user rewrote the text, so any previous display projection it carried
+    // no longer describes it unless a new displayText was explicitly supplied.
     const { displayText: _dropped, ...rest } = entry
 
-    return { ...rest, text: update.text, attachments }
+    return {
+      ...rest,
+      text: update.text,
+      ...(hasExplicitDisplayText && update.displayText ? { displayText: update.displayText } : {}),
+      attachments
+    }
   })
 
   if (!changed) {

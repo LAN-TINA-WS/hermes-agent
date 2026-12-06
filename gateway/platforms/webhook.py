@@ -697,6 +697,11 @@ class WebhookAdapter(BasePlatformAdapter):
                     {"error": "Cannot parse body"}, status=400
                 )
 
+        if not isinstance(payload, dict):
+            return web.json_response(
+                {"error": "Request body must be a JSON object"}, status=400
+            )
+
         # Check event type filter
         event_type = (
             request.headers.get("X-GitHub-Event", "")
@@ -812,6 +817,13 @@ class WebhookAdapter(BasePlatformAdapter):
                 status=200,
             )
 
+        configured_profile = route_config.get("profile")
+        effective_profile = profile or (
+            configured_profile.strip()
+            if isinstance(configured_profile, str) and configured_profile.strip()
+            else None
+        )
+
         # ── Direct delivery mode (deliver_only) ─────────────────
         # Skip the agent entirely — the rendered prompt IS the message we
         # deliver.  Use case: external services (Supabase, monitoring,
@@ -826,6 +838,8 @@ class WebhookAdapter(BasePlatformAdapter):
                 ),
                 "payload": payload,
             }
+            if effective_profile:
+                delivery["profile"] = effective_profile
             logger.info(
                 "[webhook] direct-deliver event=%s route=%s target=%s msg_len=%d delivery=%s",
                 event_type,
@@ -883,6 +897,8 @@ class WebhookAdapter(BasePlatformAdapter):
                 route_config.get("deliver_extra", {}), payload
             ),
         }
+        if effective_profile:
+            deliver_config["profile"] = effective_profile
         self._delivery_info[session_chat_id] = deliver_config
         self._delivery_info_created[session_chat_id] = now
         self._delivery_info_order.append((now, session_chat_id))
@@ -1391,6 +1407,36 @@ class WebhookAdapter(BasePlatformAdapter):
             logger.error("[webhook] github_comment delivery error: %s", e)
             return SendResult(success=False, error=str(e))
 
+    def _resolve_profile_home_channel(
+        self, route_profile: str, target_platform: Platform, adapter: Any
+    ) -> Optional[Any]:
+        """Resolve home_channel for *route_profile* using its profile directory."""
+        home = None
+        try:
+            from hermes_cli.profiles import get_profile_dir
+            from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+            from gateway.config import load_gateway_config
+
+            profile_dir = get_profile_dir(route_profile)
+            token = set_hermes_home_override(str(profile_dir))
+            try:
+                profile_cfg = load_gateway_config()
+                home = profile_cfg.get_home_channel(target_platform)
+            finally:
+                reset_hermes_home_override(token)
+        except Exception:
+            home = None
+
+        if home is None:
+            cand_home = getattr(getattr(adapter, "config", None), "home_channel", None)
+            if (
+                cand_home is not None
+                and isinstance(getattr(cand_home, "chat_id", None), str)
+                and cand_home.chat_id
+            ):
+                home = cand_home
+        return home
+
     async def _deliver_cross_platform(
         self, platform_name: str, content: str, delivery: dict
     ) -> SendResult:
@@ -1408,12 +1454,21 @@ class WebhookAdapter(BasePlatformAdapter):
                 success=False, error=f"Unknown platform: {platform_name}"
             )
 
-        # Default adapters first; multiplex may park Slack/etc. only on a
-        # secondary profile (self._profile_adapters). Fall back so webhook
-        # deliver:slack still works when default has slack disabled.
-        adapter = self.gateway_runner.adapters.get(target_platform)
-        if not adapter:
-            for _prof, amap in (getattr(self.gateway_runner, "_profile_adapters", None) or {}).items():
+        route_profile = str(delivery.get("profile") or "").strip()
+        profile_adapters = getattr(self.gateway_runner, "_profile_adapters", None) or {}
+
+        adapter = None
+        if route_profile:
+            prof_map = profile_adapters.get(route_profile)
+            if isinstance(prof_map, dict):
+                adapter = prof_map.get(target_platform)
+        if adapter is None:
+            # Default adapters; multiplex may park Slack/etc. only on a
+            # secondary profile (self._profile_adapters). Fall back when no
+            # explicit profile was selected or the target profile wasn't matched.
+            adapter = self.gateway_runner.adapters.get(target_platform)
+        if not adapter and not route_profile:
+            for _prof, amap in profile_adapters.items():
                 if not isinstance(amap, dict):
                     continue
                 cand = amap.get(target_platform)
@@ -1430,7 +1485,16 @@ class WebhookAdapter(BasePlatformAdapter):
         extra = delivery.get("deliver_extra", {})
         chat_id = extra.get("chat_id", "")
         if not chat_id:
-            home = self.gateway_runner.config.get_home_channel(target_platform)
+            home = None
+            if route_profile:
+                home = self._resolve_profile_home_channel(
+                    route_profile, target_platform, adapter
+                )
+            if home is None and (
+                not route_profile
+                or adapter is self.gateway_runner.adapters.get(target_platform)
+            ):
+                home = self.gateway_runner.config.get_home_channel(target_platform)
             if home:
                 chat_id = home.chat_id
             else:

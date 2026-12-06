@@ -19017,7 +19017,15 @@ async def pub_ws(ws: WebSocket) -> None:
 
     try:
         while True:
-            await _broadcast_event(ws.app, channel, await ws.receive_text())
+            try:
+                msg = await ws.receive()
+            except RuntimeError:
+                break
+            if msg.get("type") == "websocket.disconnect":
+                break
+            text = msg.get("text")
+            if isinstance(text, str):
+                await _broadcast_event(ws.app, channel, text)
     except WebSocketDisconnect:
         pass
 
@@ -19052,7 +19060,12 @@ async def events_ws(ws: WebSocket) -> None:
             # Subscribers don't speak — the receive() just blocks until
             # disconnect so the connection stays open as long as the
             # browser holds it.
-            await ws.receive_text()
+            try:
+                msg = await ws.receive()
+            except RuntimeError:
+                break
+            if msg.get("type") == "websocket.disconnect":
+                break
     except WebSocketDisconnect:
         pass
     finally:

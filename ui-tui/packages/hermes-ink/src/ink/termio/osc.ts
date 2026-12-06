@@ -303,6 +303,15 @@ export async function setClipboard(text: string): Promise<ClipboardResult> {
   return { sequence, success }
 }
 
+// PowerShell on Windows/WSL decodes piped stdin with the system ANSI code
+// page (e.g. CP936), not UTF-8, so raw `clip.exe` or `$input` mangles CJK/emoji.
+// Reading raw bytes from [Console]::OpenStandardInput() through an explicit
+// no-BOM UTF8Encoding StreamReader keeps argv constant-size while streaming
+// arbitrary-length UTF-8 over stdin regardless of system code page.
+const POWERSHELL_WRITE_SCRIPT =
+  '$sr = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)), $false); try { Set-Clipboard -Value $sr.ReadToEnd() } finally { $sr.Dispose() }'
+const POWERSHELL_WRITE_ARGS = ['-NoProfile', '-NonInteractive', '-Command', POWERSHELL_WRITE_SCRIPT] as const
+
 // Linux clipboard tool: undefined = not yet probed, null = none available.
 // Probe order: wl-copy (Wayland) → xclip (X11) → xsel (X11 fallback).
 // Cached after first attempt so repeated mouse-ups skip the probe chain.
@@ -323,25 +332,25 @@ function linuxCopyArgs(tool: 'wl-copy' | 'xclip' | 'xsel'): string[] {
 }
 
 /** Internal: probe once and cache — wl-copy first, then xclip, then xsel. */
-async function probeLinuxCopy(): Promise<'wl-copy' | 'xclip' | 'xsel' | null> {
+async function probeLinuxCopy(runExec: typeof execFileNoThrow = execFileNoThrow): Promise<'wl-copy' | 'xclip' | 'xsel' | null> {
   // resolveOnExit: wl-copy daemonizes and the daemon inherits stdio pipes,
   // so 'close' never fires and the await would hang past the timeout.
   // 'exit' fires on the immediate child's exit — what we actually care about.
   const opts = { useCwd: false, timeout: 500, resolveOnExit: true }
 
-  const r = await execFileNoThrow('wl-copy', [], opts)
+  const r = await runExec('wl-copy', [], opts)
 
   if (r.code === 0) {
     return 'wl-copy'
   }
 
-  const r2 = await execFileNoThrow('xclip', linuxCopyArgs('xclip'), opts)
+  const r2 = await runExec('xclip', linuxCopyArgs('xclip'), opts)
 
   if (r2.code === 0) {
     return 'xclip'
   }
 
-  const r3 = await execFileNoThrow('xsel', linuxCopyArgs('xsel'), opts)
+  const r3 = await runExec('xsel', linuxCopyArgs('xsel'), opts)
 
   return r3.code === 0 ? 'xsel' : null
 }
@@ -353,59 +362,87 @@ async function probeLinuxCopy(): Promise<'wl-copy' | 'xclip' | 'xsel' | null> {
  * Fire-and-forget: failures are silent since OSC 52 may have succeeded.
  *
  * Returns true when a native copy path was (or will be) attempted — i.e.
- * we'll spawn pbcopy on macOS, clip on Windows, or a known-working Linux
- * tool. Returns false only when we know no native tool is viable (Linux
- * without DISPLAY/WAYLAND_DISPLAY, or previously-probed-to-null). The
- * return value is used to decide whether to tell the user the copy
- * succeeded — spawning is best-effort but good enough to claim success.
+ * we'll spawn pbcopy on macOS, UTF-8 PowerShell Set-Clipboard on Windows/WSL,
+ * or a known-working Linux tool. Returns false only when we know no native
+ * tool is viable (Linux without DISPLAY/WAYLAND_DISPLAY/WSL, or
+ * previously-probed-to-null). The return value is used to decide whether to
+ * tell the user the copy succeeded — spawning is best-effort but good enough
+ * to claim success.
  *
  * Linux behaviour: if DISPLAY and WAYLAND_DISPLAY are both unset, native
- * clipboard tools cannot work (they need a display server). In that case
- * we skip probing entirely and treat linuxCopy as permanently null.
+ * X11/Wayland clipboard tools cannot work. Under WSL, we still fall back to
+ * `powershell.exe`; otherwise we skip probing and treat linuxCopy as null.
  */
-function copyNative(text: string): boolean {
-  // resolveOnExit: pbcopy/wl-copy/xclip/xsel/clip all daemonize or hold
+export function copyNative(
+  text: string,
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  runExec: typeof execFileNoThrow = execFileNoThrow
+): boolean {
+  // resolveOnExit: pbcopy/wl-copy/xclip/xsel/powershell all daemonize or hold
   // the system selection live in a forked process. Without resolveOnExit,
   // the inherited stdio pipes keep node from seeing 'close' → the
   // fire-and-forget await never resolves and the actual copy never runs.
   const opts = { input: text, useCwd: false, timeout: 2000, resolveOnExit: true }
 
-  switch (process.platform) {
+  switch (platform) {
     case 'darwin':
-      void execFileNoThrow('pbcopy', [], opts)
+      void runExec('pbcopy', [], opts).catch(() => {})
 
       return true
     case 'linux': {
+      const isWsl = Boolean(env.WSL_INTEROP || env.WSL_DISTRO_NAME)
+
       // If we already probed (success or hard-fail), short-circuit.
-      if (linuxCopy !== undefined) {
+      if (runExec === execFileNoThrow && linuxCopy !== undefined) {
         if (linuxCopy === null) {
+          if (isWsl) {
+            void runExec('powershell.exe', [...POWERSHELL_WRITE_ARGS], opts).catch(() => {})
+
+            return true
+          }
+
           // No working native tool — skip silently.
           return false
         }
 
         // linuxCopy is a known-working tool; fire-and-forget.
-        void execFileNoThrow(linuxCopy, linuxCopyArgs(linuxCopy), opts)
+        void runExec(linuxCopy, linuxCopyArgs(linuxCopy), opts).catch(() => {})
 
         return true
       }
 
-      // No display server → native tools will fail immediately. Cache null.
-      if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
-        linuxCopy = null
+      // No display server → X11/Wayland tools will fail immediately.
+      if (!env.DISPLAY && !env.WAYLAND_DISPLAY) {
+        if (isWsl) {
+          void runExec('powershell.exe', [...POWERSHELL_WRITE_ARGS], opts).catch(() => {})
+
+          return true
+        }
+
+        if (runExec === execFileNoThrow) {
+          linuxCopy = null
+        }
 
         return false
       }
       // First call: probe in the background and cache the result for future copies.
       // We don't await — this is fire-and-forget. Treat as an attempt:
       // the probe will discover a tool and spawn it. If probing finds
-      // nothing, the NEXT copy will short-circuit above.
+      // nothing, the NEXT copy will short-circuit above (or fall back to
+      // powershell.exe under WSL).
       void (async () => {
-        const winner = await probeLinuxCopy()
-        linuxCopy = winner
+        const winner = await probeLinuxCopy(runExec)
+
+        if (runExec === execFileNoThrow) {
+          linuxCopy = winner
+        }
 
         // Actually perform the copy with the discovered tool.
         if (winner) {
-          void execFileNoThrow(winner, linuxCopyArgs(winner), opts)
+          void runExec(winner, linuxCopyArgs(winner), opts).catch(() => {})
+        } else if (isWsl) {
+          void runExec('powershell.exe', [...POWERSHELL_WRITE_ARGS], opts).catch(() => {})
         }
       })()
 
@@ -413,9 +450,16 @@ function copyNative(text: string): boolean {
     }
 
     case 'win32':
-      // clip.exe is always available on Windows. Unicode handling is
-      // imperfect (system locale encoding) but good enough for a fallback.
-      void execFileNoThrow('clip', [], opts)
+      // Stream UTF-8 stdin via PowerShell Set-Clipboard so CJK/emoji do not
+      // get mangled by clip.exe's OEM code-page decoding; fall back to clip
+      // if PowerShell exits non-zero.
+      void runExec('powershell', [...POWERSHELL_WRITE_ARGS], opts)
+        .then(result => {
+          if (result.code !== 0) {
+            return runExec('clip', [], opts)
+          }
+        })
+        .catch(() => {})
 
       return true
   }

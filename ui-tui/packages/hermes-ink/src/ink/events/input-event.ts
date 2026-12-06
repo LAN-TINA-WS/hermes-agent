@@ -2,8 +2,23 @@ import { nonAlphanumericKeys, type ParsedKey } from '../parse-keypress.js'
 
 import { Event } from './event.js'
 
-const inputForSpecialSequence = (name: string): string =>
-  name === 'space' ? ' ' : name === 'return' || name === 'escape' ? '' : name
+const inputForSpecialSequence = (name: string): string => {
+  if (name === 'space') {
+    return ' '
+  }
+
+  if (
+    name === 'return' ||
+    name === 'escape' ||
+    name === 'backspace' ||
+    name === 'tab' ||
+    nonAlphanumericKeys.includes(name)
+  ) {
+    return ''
+  }
+
+  return name
+}
 
 export type Key = {
   upArrow: boolean

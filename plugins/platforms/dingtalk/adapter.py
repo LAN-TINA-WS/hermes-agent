@@ -349,6 +349,13 @@ class DingTalkAdapter(BasePlatformAdapter):
             return True
         except Exception as e:
             logger.error("[%s] Failed to connect: %s", self.name, e)
+            if self._http_client is not None:
+                try:
+                    await self._http_client.aclose()
+                except Exception:
+                    pass
+                self._http_client = None
+            self._stream_client = None
             return False
 
     async def _run_stream(self) -> None:

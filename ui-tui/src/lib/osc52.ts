@@ -53,20 +53,40 @@ export async function readOsc52Clipboard(querier: null | OscQuerier, timeoutMs =
     return null
   }
 
-  const timeout = new Promise<void>(resolve => setTimeout(resolve, timeoutMs))
+  let timerId: ReturnType<typeof setTimeout> | undefined
 
-  const query = querier.send<OscResponse>({
-    request: buildOsc52ClipboardQuery(),
-    match: (r: unknown): r is OscResponse => {
-      return !!r && typeof r === 'object' && (r as OscResponse).type === 'osc' && (r as OscResponse).code === 52
+  try {
+    const timeout = new Promise<undefined>(resolve => {
+      timerId = setTimeout(() => resolve(undefined), timeoutMs)
+      timerId.unref?.()
+    })
+
+    const query = querier
+      .send<OscResponse>({
+        request: buildOsc52ClipboardQuery(),
+        match: (r: unknown): r is OscResponse => {
+          return !!r && typeof r === 'object' && (r as OscResponse).type === 'osc' && (r as OscResponse).code === 52
+        }
+      })
+      .catch(() => undefined)
+
+    // Flush the DA1 sentinel immediately so unsupported terminals resolve `query`
+    // as soon as DA1 arrives instead of stalling for the full timeoutMs.
+    const flushPromise = querier.flush().catch(() => undefined)
+
+    const response = await Promise.race([
+      query.then(res => (res ? res : flushPromise.then(() => undefined))),
+      timeout
+    ])
+
+    return response ? parseOsc52ClipboardData(response.data) : null
+  } catch {
+    return null
+  } finally {
+    if (timerId !== undefined) {
+      clearTimeout(timerId)
     }
-  })
-
-  const response = await Promise.race([query, timeout])
-
-  await querier.flush()
-
-  return response ? parseOsc52ClipboardData(response.data) : null
+  }
 }
 
 export const writeOsc52Clipboard = (s: string) => {

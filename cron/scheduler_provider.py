@@ -101,7 +101,7 @@ class CronScheduler(ABC):
         Returns True if THIS caller claimed and ran the job, False if the claim
         was lost (another machine/retry won it) or the job no longer exists.
         """
-        from cron.jobs import claim_job_for_fire, get_job
+        from cron.jobs import claim_job_for_fire, get_job, release_fire_claim
         from cron.executions import create_execution
         from cron.scheduler import (
             release_running_job,
@@ -111,15 +111,29 @@ class CronScheduler(ABC):
 
         if not try_claim_running_job(job_id):
             return False  # already executing in this process
+        claimed_fire = False
+        fire_owner = None
         try:
             if not claim_job_for_fire(job_id):
                 return False  # another machine already claimed this fire
+            claimed_fire = True
             job = get_job(job_id)
             if job is None:
                 return False  # job removed (e.g. repeat-N exhausted) between arm and fire
+            fire_claim = job.get("fire_claim")
+            if isinstance(fire_claim, dict):
+                fire_owner = fire_claim.get("by")
             job["execution_id"] = create_execution(job_id, source=self.name)["id"]
-            return run_one_job(job, adapters=adapters, loop=loop)
+            ran = run_one_job(job, adapters=adapters, loop=loop)
+            if ran:
+                claimed_fire = False
+            return ran
         finally:
+            if claimed_fire:
+                try:
+                    release_fire_claim(job_id, expected_owner=fire_owner)
+                except Exception:
+                    pass
             release_running_job(job_id)
 
     def reconcile(self) -> None:

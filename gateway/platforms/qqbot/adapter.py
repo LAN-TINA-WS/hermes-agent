@@ -482,9 +482,30 @@ class QQAdapter(BasePlatformAdapter):
                 },
                 timeout=DEFAULT_API_TIMEOUT,
             )
+            if resp.status_code in (401, 403):
+                logger.warning(
+                    "[%s] Gateway URL returned HTTP %s; invalidating token and retrying",
+                    self._log_tag,
+                    resp.status_code,
+                )
+                await self._invalidate_token(token)
+                token = await self._ensure_token()
+                resp = await self._http_client.get(
+                    f"{API_BASE}{GATEWAY_URL_PATH}",
+                    headers={
+                        "Authorization": f"QQBot {token}",
+                        "User-Agent": build_user_agent(),
+                    },
+                    timeout=DEFAULT_API_TIMEOUT,
+                )
+                if resp.status_code in (401, 403):
+                    await self._invalidate_token(token)
             resp.raise_for_status()
             data = resp.json()
         except Exception as exc:
+            status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in (401, 403):
+                await self._invalidate_token(token)
             raise RuntimeError(f"Failed to get QQ Bot gateway URL: {exc}") from exc
 
         url = data.get("url")
@@ -528,7 +549,7 @@ class QQAdapter(BasePlatformAdapter):
 
         # Honor WSL proxy env for QQ WebSocket. Hermes upgrades overwrite this
         # local patch, so QQ can regress to direct-connect timeouts after update.
-        self._session = aiohttp.ClientSession(trust_env=True)
+        session = aiohttp.ClientSession(trust_env=True)
         ws_proxy = (
             os.getenv("WSS_PROXY")
             or os.getenv("wss_proxy")
@@ -537,15 +558,25 @@ class QQAdapter(BasePlatformAdapter):
             or os.getenv("ALL_PROXY")
             or os.getenv("all_proxy")
         )
-        self._ws = await self._session.ws_connect(
-            gateway_url,
-            headers={
-                "User-Agent": build_user_agent(),
-            },
-            timeout=CONNECT_TIMEOUT_SECONDS,
-            receive_timeout=self._ws_receive_timeout(),
-            proxy=ws_proxy,
-        )
+        try:
+            ws = await session.ws_connect(
+                gateway_url,
+                headers={
+                    "User-Agent": build_user_agent(),
+                },
+                timeout=CONNECT_TIMEOUT_SECONDS,
+                receive_timeout=self._ws_receive_timeout(),
+                proxy=ws_proxy,
+            )
+        except Exception:
+            if not session.closed:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+            raise
+        self._session = session
+        self._ws = ws
         self._wake_heartbeat_loop()
         logger.info("[%s] WebSocket connected to %s", self._log_tag, gateway_url)
 
@@ -598,197 +629,215 @@ class QQAdapter(BasePlatformAdapter):
         connect_time = 0.0
         quick_disconnect_count = 0
 
-        while self._running:
-            try:
-                connect_time = time.monotonic()
-                await self._read_events()
-                backoff_idx = 0
-                quick_disconnect_count = 0
-            except asyncio.CancelledError:
-                return
-            except QQCloseError as exc:
-                if not self._running:
+        try:
+            while self._running:
+                try:
+                    connect_time = time.monotonic()
+                    await self._read_events()
+                    backoff_idx = 0
+                    quick_disconnect_count = 0
+                except asyncio.CancelledError:
                     return
+                except QQCloseError as exc:
+                    if not self._running:
+                        return
 
-                code = exc.code
-                expected_reconnect = self._expected_reconnect_close
-                self._expected_reconnect_close = False
+                    code = exc.code
+                    expected_reconnect = self._expected_reconnect_close
+                    self._expected_reconnect_close = False
 
-                if expected_reconnect:
-                    logger.info(
-                        "[%s] WebSocket closed after server reconnect request (op 7): code=%s reason=%s",
-                        self._log_tag,
-                        code,
-                        exc.reason,
-                    )
-                else:
-                    logger.warning(
-                        "[%s] WebSocket closed: code=%s reason=%s",
-                        self._log_tag,
-                        code,
-                        exc.reason,
-                    )
-
-                    # Quick disconnect detection (permission issues, misconfiguration)
-                    duration = time.monotonic() - connect_time
-                    if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
-                        quick_disconnect_count += 1
+                    if expected_reconnect:
                         logger.info(
-                            "[%s] Quick disconnect (%.1fs), count: %d",
+                            "[%s] WebSocket closed after server reconnect request (op 7): code=%s reason=%s",
                             self._log_tag,
-                            duration,
-                            quick_disconnect_count,
+                            code,
+                            exc.reason,
                         )
-                        if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
-                            logger.error(
-                                "[%s] Too many quick disconnects. "
-                                "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
-                                self._log_tag,
-                            )
-                            self._set_fatal_error(
-                                "qq_quick_disconnect",
-                                "Too many quick disconnects — check bot permissions",
-                                retryable=True,
-                            )
-                            await self._notify_fatal_error()
-                            return
                     else:
-                        quick_disconnect_count = 0
-
-                self._mark_transport_disconnected()
-                self._fail_pending("Connection closed")
-
-                # Stop reconnecting for fatal codes (unrecoverable errors)
-                if code in {
-                        4001,  # Invalid opcode
-                        4002,  # Invalid payload
-                        4010,  # Invalid shard
-                        4011,  # Sharding required
-                        4012,  # Invalid API version
-                        4013,  # Invalid intent
-                        4014,  # Intent not authorized
-                        4914,  # Offline/sandbox-only
-                        4915,  # Banned
-                }:
-                    fatal_descriptions = {
-                        4001: "invalid opcode",
-                        4002: "invalid payload",
-                        4010: "invalid shard",
-                        4011: "sharding required",
-                        4012: "invalid API version",
-                        4013: "invalid intent",
-                        4014: "intent not authorized",
-                        4914: "offline/sandbox-only",
-                        4915: "banned",
-                    }
-                    desc = fatal_descriptions.get(code, f"fatal error (code={code})")
-                    logger.error(
-                        "[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc
-                    )
-                    self._set_fatal_error(
-                        f"qq_{desc}", f"Bot is {desc}", retryable=False
-                    )
-                    await self._notify_fatal_error()
-                    return
-
-                # Rate limited
-                if code == 4008:
-                    logger.info(
-                        "[%s] Rate limited (4008), waiting %ds",
-                        self._log_tag,
-                        RATE_LIMIT_DELAY,
-                    )
-                    if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
-                        self._set_fatal_error(
-                            "qq_reconnect_exhausted",
-                            "QQBot max reconnect attempts reached after rate limit (4008)",
-                            retryable=True,
+                        logger.warning(
+                            "[%s] WebSocket closed: code=%s reason=%s",
+                            self._log_tag,
+                            code,
+                            exc.reason,
                         )
-                        self._mark_disconnected()
+
+                        # Quick disconnect detection (permission issues, misconfiguration)
+                        duration = time.monotonic() - connect_time
+                        if duration < QUICK_DISCONNECT_THRESHOLD and connect_time > 0:
+                            quick_disconnect_count += 1
+                            logger.info(
+                                "[%s] Quick disconnect (%.1fs), count: %d",
+                                self._log_tag,
+                                duration,
+                                quick_disconnect_count,
+                            )
+                            if quick_disconnect_count >= MAX_QUICK_DISCONNECT_COUNT:
+                                logger.error(
+                                    "[%s] Too many quick disconnects. "
+                                    "Check: 1) AppID/Secret correct 2) Bot permissions on QQ Open Platform",
+                                    self._log_tag,
+                                )
+                                self._mark_transport_disconnected()
+                                self._fail_pending("Too many quick disconnects")
+                                self._set_fatal_error(
+                                    "qq_quick_disconnect",
+                                    "Too many quick disconnects — check bot permissions",
+                                    retryable=True,
+                                )
+                                await self._notify_fatal_error()
+                                return
+                        else:
+                            quick_disconnect_count = 0
+
+                    self._mark_transport_disconnected()
+                    self._fail_pending("Connection closed")
+
+                    # Stop reconnecting for fatal codes (unrecoverable errors)
+                    if code in {
+                            4001,  # Invalid opcode
+                            4002,  # Invalid payload
+                            4010,  # Invalid shard
+                            4011,  # Sharding required
+                            4012,  # Invalid API version
+                            4013,  # Invalid intent
+                            4014,  # Intent not authorized
+                            4914,  # Offline/sandbox-only
+                            4915,  # Banned
+                    }:
+                        fatal_descriptions = {
+                            4001: "invalid opcode",
+                            4002: "invalid payload",
+                            4010: "invalid shard",
+                            4011: "sharding required",
+                            4012: "invalid API version",
+                            4013: "invalid intent",
+                            4014: "intent not authorized",
+                            4914: "offline/sandbox-only",
+                            4915: "banned",
+                        }
+                        desc = fatal_descriptions.get(code, f"fatal error (code={code})")
+                        logger.error(
+                            "[%s] Bot is %s. Check QQ Open Platform.", self._log_tag, desc
+                        )
+                        self._set_fatal_error(
+                            f"qq_{desc}", f"Bot is {desc}", retryable=False
+                        )
                         await self._notify_fatal_error()
                         return
-                    await asyncio.sleep(RATE_LIMIT_DELAY)
+
+                    # Rate limited
+                    if code == 4008:
+                        logger.info(
+                            "[%s] Rate limited (4008), waiting %ds",
+                            self._log_tag,
+                            RATE_LIMIT_DELAY,
+                        )
+                        if backoff_idx >= MAX_RECONNECT_ATTEMPTS:
+                            self._set_fatal_error(
+                                "qq_reconnect_exhausted",
+                                "QQBot max reconnect attempts reached after rate limit (4008)",
+                                retryable=True,
+                            )
+                            self._mark_disconnected()
+                            await self._notify_fatal_error()
+                            return
+                        await asyncio.sleep(RATE_LIMIT_DELAY)
+                        next_backoff = await self._reconnect_with_backoff(
+                            backoff_idx,
+                            error_suffix=" after rate limit (4008)",
+                        )
+                        if next_backoff is None:
+                            return
+                        backoff_idx = next_backoff
+                        quick_disconnect_count = 0
+                        continue
+
+                    # Token invalid → clear cached token so _ensure_token() refreshes
+                    if code == 4004:
+                        logger.info(
+                            "[%s] Invalid token (4004), will refresh and reconnect",
+                            self._log_tag,
+                        )
+                        self._access_token = None
+                        self._token_expires_at = 0.0
+
+                    # Session invalid → clear session, will re-identify on next Hello
+                    # Note: 4009 (connection timeout) is NOT included here — it is
+                    # resumable per the QQ protocol and should preserve session state.
+                    if code in {
+                            4006,
+                            4007,
+                            4900,
+                            4901,
+                            4902,
+                            4903,
+                            4904,
+                            4905,
+                            4906,
+                            4907,
+                            4908,
+                            4909,
+                            4910,
+                            4911,
+                            4912,
+                            4913,
+                    }:
+                        logger.info(
+                            "[%s] Session error (%d), clearing session for re-identify",
+                            self._log_tag,
+                            code,
+                        )
+                        self._session_id = None
+                        self._last_seq = None
+
                     next_backoff = await self._reconnect_with_backoff(
                         backoff_idx,
-                        error_suffix=" after rate limit (4008)",
+                        error_suffix=" (QQCloseError)",
                     )
                     if next_backoff is None:
                         return
                     backoff_idx = next_backoff
                     quick_disconnect_count = 0
-                    continue
 
-                # Token invalid → clear cached token so _ensure_token() refreshes
-                if code == 4004:
-                    logger.info(
-                        "[%s] Invalid token (4004), will refresh and reconnect",
-                        self._log_tag,
+                except Exception as exc:
+                    if not self._running:
+                        return
+                    expected_reconnect = self._expected_reconnect_close
+                    self._expected_reconnect_close = False
+                    if expected_reconnect:
+                        logger.info(
+                            "[%s] WebSocket closed after server reconnect request (op 7): %s",
+                            self._log_tag,
+                            exc,
+                        )
+                    else:
+                        logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
+                    self._mark_transport_disconnected()
+                    self._fail_pending("Connection interrupted")
+
+                    next_backoff = await self._reconnect_with_backoff(
+                        backoff_idx,
+                        error_suffix=f": {exc}",
                     )
-                    self._access_token = None
-                    self._token_expires_at = 0.0
-
-                # Session invalid → clear session, will re-identify on next Hello
-                # Note: 4009 (connection timeout) is NOT included here — it is
-                # resumable per the QQ protocol and should preserve session state.
-                if code in {
-                        4006,
-                        4007,
-                        4900,
-                        4901,
-                        4902,
-                        4903,
-                        4904,
-                        4905,
-                        4906,
-                        4907,
-                        4908,
-                        4909,
-                        4910,
-                        4911,
-                        4912,
-                        4913,
-                }:
-                    logger.info(
-                        "[%s] Session error (%d), clearing session for re-identify",
-                        self._log_tag,
-                        code,
-                    )
-                    self._session_id = None
-                    self._last_seq = None
-
-                next_backoff = await self._reconnect_with_backoff(
-                    backoff_idx,
-                    error_suffix=" (QQCloseError)",
-                )
-                if next_backoff is None:
-                    return
-                backoff_idx = next_backoff
-                quick_disconnect_count = 0
-
-            except Exception as exc:
-                if not self._running:
-                    return
-                expected_reconnect = self._expected_reconnect_close
-                self._expected_reconnect_close = False
-                if expected_reconnect:
-                    logger.info(
-                        "[%s] WebSocket closed after server reconnect request (op 7): %s",
-                        self._log_tag,
-                        exc,
-                    )
-                else:
-                    logger.warning("[%s] WebSocket error: %s", self._log_tag, exc)
-                self._mark_transport_disconnected()
-                self._fail_pending("Connection interrupted")
-
-                next_backoff = await self._reconnect_with_backoff(
-                    backoff_idx,
-                    error_suffix=f": {exc}",
-                )
-                if next_backoff is None:
-                    return
-                backoff_idx = next_backoff
-                quick_disconnect_count = 0
+                    if next_backoff is None:
+                        return
+                    backoff_idx = next_backoff
+                    quick_disconnect_count = 0
+        finally:
+            self._running = False
+            hb_task = self._heartbeat_task
+            self._heartbeat_task = None
+            if hb_task:
+                hb_task.cancel()
+                try:
+                    await hb_task
+                except (asyncio.CancelledError, TypeError):
+                    pass
+            try:
+                await self._cleanup()
+            except Exception:
+                logger.debug("[%s] Cleanup error on _listen_loop exit", self._log_tag, exc_info=True)
+            self._release_platform_lock()
 
     async def _reconnect(self, backoff_idx: int) -> bool:
         """Attempt to reconnect the WebSocket. Returns True on success."""
@@ -1071,7 +1120,7 @@ class QQAdapter(BasePlatformAdapter):
                     "GUILD_MESSAGE_CREATE",
                     "GUILD_AT_MESSAGE_CREATE",
             }:
-                asyncio.create_task(self._on_message(t, d))
+                self._create_task(self._on_message(t, d))
             elif t == "INTERACTION_CREATE":
                 self._create_task(self._on_interaction(d))
             else:

@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 import webbrowser
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -2094,11 +2094,72 @@ def _get_config_hint_for_unknown_provider(provider_name: str) -> str:
         return ""
 
 
+_PROVIDER_RESOLUTION_ALIASES: Dict[str, str] = {
+    "glm": "zai", "z-ai": "zai", "z.ai": "zai", "zhipu": "zai",
+    "google": "gemini", "google-gemini": "gemini", "google-ai-studio": "gemini",
+    "x-ai": "xai", "x.ai": "xai", "grok": "xai",
+    "xai-oauth": "xai-oauth", "x-ai-oauth": "xai-oauth",
+    "grok-oauth": "xai-oauth", "xai-grok-oauth": "xai-oauth",
+    "kimi": "kimi-coding", "kimi-for-coding": "kimi-coding", "moonshot": "kimi-coding",
+    "kimi-cn": "kimi-coding-cn", "moonshot-cn": "kimi-coding-cn",
+    "step": "stepfun", "stepfun-coding-plan": "stepfun",
+    "arcee-ai": "arcee", "arceeai": "arcee",
+    "gmi-cloud": "gmi", "gmicloud": "gmi",
+    "actual-computer": "actual", "actualcomputer": "actual", "aci": "actual",
+    "minimax-china": "minimax-cn", "minimax_cn": "minimax-cn",
+    "minimax-portal": "minimax-oauth", "minimax-global": "minimax-oauth", "minimax_oauth": "minimax-oauth",
+    "alibaba_coding": "alibaba-coding-plan", "alibaba-coding": "alibaba-coding-plan",
+    "alibaba_coding_plan": "alibaba-coding-plan",
+    "claude": "anthropic", "claude-code": "anthropic",
+    "github": "copilot", "github-copilot": "copilot",
+    "github-models": "copilot", "github-model": "copilot",
+    "github-copilot-acp": "copilot-acp", "copilot-acp-agent": "copilot-acp",
+    "aigateway": "ai-gateway", "vercel": "ai-gateway", "vercel-ai-gateway": "ai-gateway",
+    "opencode": "opencode-zen", "zen": "opencode-zen",
+    "qwen-portal": "qwen-oauth", "qwen-cli": "qwen-oauth", "qwen-oauth": "qwen-oauth",
+    "hf": "huggingface", "hugging-face": "huggingface", "huggingface-hub": "huggingface",
+    "mimo": "xiaomi", "xiaomi-mimo": "xiaomi",
+    "tencent": "tencent-tokenhub", "tokenhub": "tencent-tokenhub",
+    "tencent-cloud": "tencent-tokenhub", "tencentmaas": "tencent-tokenhub",
+    "aws": "bedrock", "aws-bedrock": "bedrock", "amazon-bedrock": "bedrock", "amazon": "bedrock",
+    "go": "opencode-go", "opencode-go-sub": "opencode-go",
+    "kilo": "kilocode", "kilo-code": "kilocode", "kilo-gateway": "kilocode",
+    "lmstudio": "lmstudio", "lm-studio": "lmstudio", "lm_studio": "lmstudio",
+    # Local server aliases — route through the generic custom provider
+    "ollama": "custom", "ollama_cloud": "ollama-cloud",
+    "vllm": "custom", "llamacpp": "custom",
+    "llama.cpp": "custom", "llama-cpp": "custom",
+}
+
+
+def _disabled_providers_from_config(cfg: Any) -> set[str]:
+    disabled: set[str] = set()
+    if not isinstance(cfg, dict):
+        return disabled
+    providers = cfg.get("providers")
+    if not isinstance(providers, dict):
+        return disabled
+    try:
+        from hermes_cli.config import is_provider_enabled
+    except Exception:
+        return disabled
+    for key, block in providers.items():
+        if isinstance(block, dict) and not is_provider_enabled(block):
+            norm = str(key).strip().lower()
+            if norm:
+                disabled.add(norm)
+                canon = _PROVIDER_RESOLUTION_ALIASES.get(norm)
+                if canon:
+                    disabled.add(canon)
+    return disabled
+
+
 def resolve_provider(
     requested: Optional[str] = None,
     *,
     explicit_api_key: Optional[str] = None,
     explicit_base_url: Optional[str] = None,
+    disabled_providers: Optional[Iterable[str]] = None,
 ) -> str:
     """
     Determine which inference provider to use.
@@ -2117,42 +2178,7 @@ def resolve_provider(
     normalized = (requested or "auto").strip().lower()
 
     # Normalize provider aliases
-    _PROVIDER_ALIASES = {
-        "glm": "zai", "z-ai": "zai", "z.ai": "zai", "zhipu": "zai",
-        "google": "gemini", "google-gemini": "gemini", "google-ai-studio": "gemini",
-        "x-ai": "xai", "x.ai": "xai", "grok": "xai",
-        "xai-oauth": "xai-oauth", "x-ai-oauth": "xai-oauth",
-        "grok-oauth": "xai-oauth", "xai-grok-oauth": "xai-oauth",
-        "kimi": "kimi-coding", "kimi-for-coding": "kimi-coding", "moonshot": "kimi-coding",
-        "kimi-cn": "kimi-coding-cn", "moonshot-cn": "kimi-coding-cn",
-        "step": "stepfun", "stepfun-coding-plan": "stepfun",
-        "arcee-ai": "arcee", "arceeai": "arcee",
-        "gmi-cloud": "gmi", "gmicloud": "gmi",
-        "actual-computer": "actual", "actualcomputer": "actual", "aci": "actual",
-        "minimax-china": "minimax-cn", "minimax_cn": "minimax-cn",
-        "minimax-portal": "minimax-oauth", "minimax-global": "minimax-oauth", "minimax_oauth": "minimax-oauth",
-        "alibaba_coding": "alibaba-coding-plan", "alibaba-coding": "alibaba-coding-plan",
-        "alibaba_coding_plan": "alibaba-coding-plan",
-        "claude": "anthropic", "claude-code": "anthropic",
-        "github": "copilot", "github-copilot": "copilot",
-        "github-models": "copilot", "github-model": "copilot",
-        "github-copilot-acp": "copilot-acp", "copilot-acp-agent": "copilot-acp",
-        "aigateway": "ai-gateway", "vercel": "ai-gateway", "vercel-ai-gateway": "ai-gateway",
-        "opencode": "opencode-zen", "zen": "opencode-zen",
-        "qwen-portal": "qwen-oauth", "qwen-cli": "qwen-oauth", "qwen-oauth": "qwen-oauth",
-        "hf": "huggingface", "hugging-face": "huggingface", "huggingface-hub": "huggingface",
-        "mimo": "xiaomi", "xiaomi-mimo": "xiaomi",
-        "tencent": "tencent-tokenhub", "tokenhub": "tencent-tokenhub",
-        "tencent-cloud": "tencent-tokenhub", "tencentmaas": "tencent-tokenhub",
-        "aws": "bedrock", "aws-bedrock": "bedrock", "amazon-bedrock": "bedrock", "amazon": "bedrock",
-        "go": "opencode-go", "opencode-go-sub": "opencode-go",
-        "kilo": "kilocode", "kilo-code": "kilocode", "kilo-gateway": "kilocode",
-        "lmstudio": "lmstudio", "lm-studio": "lmstudio", "lm_studio": "lmstudio",
-        # Local server aliases — route through the generic custom provider
-        "ollama": "custom", "ollama_cloud": "ollama-cloud",
-        "vllm": "custom", "llamacpp": "custom",
-        "llama.cpp": "custom", "llama-cpp": "custom",
-    }
+    _PROVIDER_ALIASES = dict(_PROVIDER_RESOLUTION_ALIASES)
     # Extend with aliases declared in plugins/model-providers/<name>/ that aren't already mapped.
     # This keeps providers/ as the single source for new aliases while the
     # hardcoded dict above remains authoritative for existing ones.
@@ -2196,18 +2222,34 @@ def resolve_provider(
     # check is the safety net for the lone direct caller (main.py resolve_provider
     # ("auto")) and any future bypass of that stage.
     _model_cfg: Any = None
+    _loaded_cfg: Any = None
     try:
         from hermes_cli.config import load_config
 
-        _model_cfg = (load_config() or {}).get("model")
+        _loaded_cfg = load_config() or {}
+        _model_cfg = _loaded_cfg.get("model") if isinstance(_loaded_cfg, dict) else None
+        _disabled = (
+            {str(p).strip().lower() for p in disabled_providers if p}
+            if disabled_providers is not None
+            else _disabled_providers_from_config(_loaded_cfg)
+        )
         if isinstance(_model_cfg, dict):
             _cfg_provider = _model_cfg.get("provider")
-            if isinstance(_cfg_provider, str) and _cfg_provider.strip().lower() in PROVIDER_REGISTRY:
-                return _cfg_provider.strip().lower()
+            if isinstance(_cfg_provider, str):
+                _cfg_p_norm = _cfg_provider.strip().lower()
+                if _cfg_p_norm in PROVIDER_REGISTRY and _cfg_p_norm not in _disabled:
+                    return _cfg_p_norm
     except Exception as e:
         logger.debug("Could not read config.yaml model.provider for auto-resolution: %s", e)
+        _disabled = (
+            {str(p).strip().lower() for p in disabled_providers if p}
+            if disabled_providers is not None
+            else set()
+        )
 
-    if has_usable_secret(os.getenv("OPENAI_API_KEY")) or has_usable_secret(os.getenv("OPENROUTER_API_KEY")):
+    if "openrouter" not in _disabled and (
+        has_usable_secret(os.getenv("OPENAI_API_KEY")) or has_usable_secret(os.getenv("OPENROUTER_API_KEY"))
+    ):
         return "openrouter"
 
     # Auto-detect an OpenRouter credential added via `hermes auth add openrouter`
@@ -2217,13 +2259,14 @@ def resolve_provider(
     # Authorization header ("HTTP 401: Missing Authentication header"). The
     # env-var check above only covers keys exported as OPENROUTER_API_KEY /
     # OPENAI_API_KEY. See issue #42130.
-    try:
-        from agent.credential_pool import load_pool as _load_pool
+    if "openrouter" not in _disabled:
+        try:
+            from agent.credential_pool import load_pool as _load_pool
 
-        if _load_pool("openrouter").has_credentials():
-            return "openrouter"
-    except Exception as e:
-        logger.debug("Could not check OpenRouter credential pool: %s", e)
+            if _load_pool("openrouter").has_credentials():
+                return "openrouter"
+        except Exception as e:
+            logger.debug("Could not check OpenRouter credential pool: %s", e)
 
     # Determine the logged-in OAuth provider up front so the env-key loop below
     # can WARN when an exported API key preempts it (#29285 transparency). The
@@ -2232,13 +2275,20 @@ def resolve_provider(
     try:
         _store = _load_auth_store()
         _maybe = _store.get("active_provider")
-        if _maybe and _maybe in PROVIDER_REGISTRY and get_auth_status(_maybe).get("logged_in"):
+        if (
+            _maybe
+            and _maybe not in _disabled
+            and _maybe in PROVIDER_REGISTRY
+            and get_auth_status(_maybe).get("logged_in")
+        ):
             _oauth_active = _maybe
     except Exception as e:
         logger.debug("Could not pre-read active auth provider: %s", e)
 
     # Auto-detect API-key providers by checking their env vars
     for pid, pconfig in PROVIDER_REGISTRY.items():
+        if pid in _disabled:
+            continue
         if pconfig.auth_type != "api_key":
             continue
         # GitHub tokens are commonly present for repo/tool access but should not
@@ -2284,12 +2334,13 @@ def resolve_provider(
 
     # AWS Bedrock — detect via boto3 credential chain (IAM roles, SSO, env vars).
     # This runs after API-key providers so explicit keys always win.
-    try:
-        from agent.bedrock_adapter import has_aws_credentials
-        if has_aws_credentials():
-            return "bedrock"
-    except ImportError:
-        pass  # boto3 not installed — skip Bedrock auto-detection
+    if "bedrock" not in _disabled:
+        try:
+            from agent.bedrock_adapter import has_aws_credentials
+            if has_aws_credentials():
+                return "bedrock"
+        except ImportError:
+            pass  # boto3 not installed — skip Bedrock auto-detection
 
     raise AuthError(
         "No inference provider configured. Run 'hermes model' to choose a "
@@ -2734,76 +2785,119 @@ def _qwen_access_token_is_expiring(expiry_date_ms: Any, skew_seconds: int = QWEN
     return (time.time() + max(0, int(skew_seconds))) * 1000 >= expiry_ms
 
 
-def _refresh_qwen_cli_tokens(tokens: Dict[str, Any], timeout_seconds: float = 20.0) -> Dict[str, Any]:
-    refresh_token = str(tokens.get("refresh_token", "") or "").strip()
-    if not refresh_token:
-        raise AuthError(
-            "Qwen OAuth refresh token missing. Re-run 'qwen auth qwen-oauth'.",
-            provider="qwen-oauth",
-            code="qwen_refresh_token_missing",
-        )
+_qwen_cli_locks_guard = threading.Lock()
+_qwen_cli_locks: Dict[str, threading.RLock] = {}
 
+
+@contextmanager
+def _qwen_cli_lock(timeout_seconds: float = AUTH_LOCK_TIMEOUT_SECONDS):
+    """In-process + cross-process lock guarding ~/.qwen/oauth_creds.json."""
+    auth_path = _qwen_cli_auth_path()
     try:
-        response = httpx.post(
-            QWEN_OAUTH_TOKEN_URL,
-            headers={
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Accept": "application/json",
-            },
-            data={
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                "client_id": QWEN_OAUTH_CLIENT_ID,
-            },
-            timeout=timeout_seconds,
-        )
-    except Exception as exc:
-        raise AuthError(
-            f"Qwen OAuth refresh failed: {exc}",
-            provider="qwen-oauth",
-            code="qwen_refresh_failed",
-        ) from exc
-
-    if response.status_code >= 400:
-        body = response.text.strip()
-        raise AuthError(
-            "Qwen OAuth refresh failed. Re-run 'qwen auth qwen-oauth'."
-            + (f" Response: {body}" if body else ""),
-            provider="qwen-oauth",
-            code="qwen_refresh_failed",
-        )
-
-    try:
-        payload = response.json()
-    except Exception as exc:
-        raise AuthError(
-            f"Qwen OAuth refresh returned invalid JSON: {exc}",
-            provider="qwen-oauth",
-            code="qwen_refresh_invalid_json",
-        ) from exc
-
-    if not isinstance(payload, dict) or not str(payload.get("access_token", "") or "").strip():
-        raise AuthError(
-            "Qwen OAuth refresh response missing access_token.",
-            provider="qwen-oauth",
-            code="qwen_refresh_invalid_response",
-        )
-
-    expires_in = payload.get("expires_in")
-    try:
-        expires_in_seconds = int(expires_in)
+        key = str(auth_path.resolve(strict=False))
     except Exception:
-        expires_in_seconds = 6 * 60 * 60
+        key = str(auth_path)
+    with _qwen_cli_locks_guard:
+        tlock = _qwen_cli_locks.setdefault(key, threading.RLock())
+    lock_path = auth_path.with_suffix(".lock")
+    with tlock:
+        with _file_lock(
+            lock_path,
+            _auth_lock_holder_for(auth_path),
+            timeout_seconds,
+            "Timed out waiting for Qwen CLI credentials lock",
+        ):
+            yield
 
-    refreshed = {
-        "access_token": str(payload.get("access_token", "") or "").strip(),
-        "refresh_token": str(payload.get("refresh_token", refresh_token) or refresh_token).strip(),
-        "token_type": str(payload.get("token_type", tokens.get("token_type", "Bearer")) or "Bearer").strip() or "Bearer",
-        "resource_url": str(payload.get("resource_url", tokens.get("resource_url", "portal.qwen.ai")) or "portal.qwen.ai").strip(),
-        "expiry_date": int(time.time() * 1000) + max(1, expires_in_seconds) * 1000,
-    }
-    _save_qwen_cli_tokens(refreshed)
-    return refreshed
+
+def _refresh_qwen_cli_tokens(tokens: Dict[str, Any], timeout_seconds: float = 20.0) -> Dict[str, Any]:
+    with _qwen_cli_lock(timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), float(timeout_seconds) + 5.0)):
+        auth_path = _qwen_cli_auth_path()
+        if auth_path.exists():
+            try:
+                disk_tokens = _read_qwen_cli_tokens()
+            except AuthError:
+                disk_tokens = None
+            if (
+                isinstance(disk_tokens, dict)
+                and str(disk_tokens.get("access_token", "") or "").strip()
+                and (
+                    disk_tokens.get("refresh_token") != tokens.get("refresh_token")
+                    or disk_tokens.get("access_token") != tokens.get("access_token")
+                )
+                and not _qwen_access_token_is_expiring(disk_tokens.get("expiry_date"))
+            ):
+                return disk_tokens
+
+        refresh_token = str(tokens.get("refresh_token", "") or "").strip()
+        if not refresh_token:
+            raise AuthError(
+                "Qwen OAuth refresh token missing. Re-run 'qwen auth qwen-oauth'.",
+                provider="qwen-oauth",
+                code="qwen_refresh_token_missing",
+            )
+
+        try:
+            response = httpx.post(
+                QWEN_OAUTH_TOKEN_URL,
+                headers={
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+                data={
+                    "grant_type": "refresh_token",
+                    "refresh_token": refresh_token,
+                    "client_id": QWEN_OAUTH_CLIENT_ID,
+                },
+                timeout=timeout_seconds,
+            )
+        except Exception as exc:
+            raise AuthError(
+                f"Qwen OAuth refresh failed: {exc}",
+                provider="qwen-oauth",
+                code="qwen_refresh_failed",
+            ) from exc
+
+        if response.status_code >= 400:
+            body = response.text.strip()
+            raise AuthError(
+                "Qwen OAuth refresh failed. Re-run 'qwen auth qwen-oauth'."
+                + (f" Response: {body}" if body else ""),
+                provider="qwen-oauth",
+                code="qwen_refresh_failed",
+            )
+
+        try:
+            payload = response.json()
+        except Exception as exc:
+            raise AuthError(
+                f"Qwen OAuth refresh returned invalid JSON: {exc}",
+                provider="qwen-oauth",
+                code="qwen_refresh_invalid_json",
+            ) from exc
+
+        if not isinstance(payload, dict) or not str(payload.get("access_token", "") or "").strip():
+            raise AuthError(
+                "Qwen OAuth refresh response missing access_token.",
+                provider="qwen-oauth",
+                code="qwen_refresh_invalid_response",
+            )
+
+        expires_in = payload.get("expires_in")
+        try:
+            expires_in_seconds = int(expires_in)
+        except Exception:
+            expires_in_seconds = 6 * 60 * 60
+
+        refreshed = {
+            "access_token": str(payload.get("access_token", "") or "").strip(),
+            "refresh_token": str(payload.get("refresh_token", refresh_token) or refresh_token).strip(),
+            "token_type": str(payload.get("token_type", tokens.get("token_type", "Bearer")) or "Bearer").strip() or "Bearer",
+            "resource_url": str(payload.get("resource_url", tokens.get("resource_url", "portal.qwen.ai")) or "portal.qwen.ai").strip(),
+            "expiry_date": int(time.time() * 1000) + max(1, expires_in_seconds) * 1000,
+        }
+        _save_qwen_cli_tokens(refreshed)
+        return refreshed
 
 
 def _mark_qwen_oauth_active(creds: Dict[str, Any]) -> None:
@@ -2837,8 +2931,17 @@ def resolve_qwen_runtime_credentials(
     if not should_refresh and refresh_if_expiring:
         should_refresh = _qwen_access_token_is_expiring(tokens.get("expiry_date"), refresh_skew_seconds)
     if should_refresh:
-        tokens = _refresh_qwen_cli_tokens(tokens)
-        access_token = str(tokens.get("access_token", "") or "").strip()
+        with _qwen_cli_lock():
+            tokens = _read_qwen_cli_tokens()
+            access_token = str(tokens.get("access_token", "") or "").strip()
+            should_refresh = bool(force_refresh)
+            if not should_refresh and refresh_if_expiring:
+                should_refresh = _qwen_access_token_is_expiring(
+                    tokens.get("expiry_date"), refresh_skew_seconds
+                )
+            if should_refresh:
+                tokens = _refresh_qwen_cli_tokens(tokens)
+                access_token = str(tokens.get("access_token", "") or "").strip()
     if not access_token:
         raise AuthError(
             "Qwen OAuth access token missing. Re-run 'qwen auth qwen-oauth'.",
@@ -3268,9 +3371,11 @@ def resolve_spotify_runtime_credentials(
     refresh_if_expiring: bool = True,
     refresh_skew_seconds: int = SPOTIFY_ACCESS_TOKEN_REFRESH_SKEW_SECONDS,
 ) -> Dict[str, Any]:
-    with _auth_store_lock():
-        auth_store = _load_auth_store()
-        state = _load_provider_state(auth_store, "spotify")
+    with _provider_state_transaction("spotify") as (
+        auth_store,
+        state,
+        state_source_path,
+    ):
         if not state:
             raise AuthError(
                 "Spotify is not authenticated. Run `hermes auth spotify` first.",
@@ -3285,13 +3390,19 @@ def resolve_spotify_runtime_credentials(
         if should_refresh:
             try:
                 state = _refresh_spotify_oauth_state(state)
-                _store_provider_state(auth_store, "spotify", state, set_active=False)
-                _save_auth_store(auth_store)
+                _save_provider_state_to_source(
+                    auth_store,
+                    "spotify",
+                    state,
+                    state_source_path,
+                    set_active=False,
+                )
             except AuthError as exc:
                 if exc.relogin_required and state.get("refresh_token"):
-                    # Terminal refresh failure — clear dead tokens from auth.json
-                    # so subsequent calls fail fast without a network retry.
-                    # Mirrors the Nous / xAI-OAuth / Codex-OAuth / MiniMax pattern.
+                    # Terminal refresh failure — clear dead tokens from the
+                    # source auth.json so subsequent calls fail fast without a
+                    # network retry. Mirrors the Nous / xAI-OAuth / Codex-OAuth
+                    # / MiniMax pattern.
                     for _k in ("access_token", "refresh_token", "expires_at", "expires_in", "obtained_at"):
                         state.pop(_k, None)
                     state["last_auth_error"] = {
@@ -3303,8 +3414,13 @@ def resolve_spotify_runtime_credentials(
                         "at": datetime.now(timezone.utc).isoformat(),
                     }
                     try:
-                        _store_provider_state(auth_store, "spotify", state, set_active=False)
-                        _save_auth_store(auth_store)
+                        _save_provider_state_to_source(
+                            auth_store,
+                            "spotify",
+                            state,
+                            state_source_path,
+                            set_active=False,
+                        )
                     except Exception as _save_exc:
                         logger.debug("Spotify OAuth: failed to persist quarantined state: %s", _save_exc)
                 raise
@@ -5136,7 +5252,28 @@ def resolve_xai_oauth_runtime_credentials(
     if (not should_refresh) and refresh_if_expiring:
         should_refresh = _xai_access_token_is_expiring(access_token, effective_skew)
     if should_refresh:
-        with _auth_store_lock(timeout_seconds=max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)):
+        lock_timeout = max(float(AUTH_LOCK_TIMEOUT_SECONDS), refresh_timeout_seconds + 5.0)
+        with ExitStack() as lock_stack:
+            lock_stack.enter_context(_auth_store_lock(timeout_seconds=lock_timeout))
+            active_path = _auth_file_path()
+            _tx_store = _load_auth_store()
+            _tx_state, _tx_source_path = _load_provider_state_with_source(
+                _tx_store, "xai-oauth"
+            )
+            if not _xai_oauth_state_has_usable_tokens(_tx_state):
+                global_path = _global_auth_file_path()
+                if global_path is not None and not _same_path(global_path, active_path):
+                    global_state = _xai_oauth_state_from_store(_load_global_auth_store())
+                    if _xai_oauth_state_has_usable_tokens(global_state):
+                        _tx_source_path = global_path
+            if _tx_source_path is not None and not _same_path(_tx_source_path, active_path):
+                lock_stack.enter_context(
+                    _auth_store_lock(
+                        timeout_seconds=lock_timeout,
+                        target_path=_tx_source_path,
+                    )
+                )
+
             data = _read_xai_oauth_tokens(_lock=False)
             tokens = dict(data["tokens"])
             access_token = str(tokens.get("access_token", "") or "").strip()
@@ -5165,11 +5302,24 @@ def resolve_xai_oauth_runtime_credentials(
                 except AuthError as exc:
                     if _is_terminal_xai_oauth_refresh_error(exc):
                         # Terminal failure (HTTP 400/401/403 — invalid_grant, token revoked).
-                        # Clear dead tokens from auth.json so subsequent sessions fail fast
-                        # without a network retry. Mirrors credential_pool.py quarantine.
+                        # Clear dead tokens from the source auth.json so subsequent sessions
+                        # fail fast without a network retry. Mirrors credential_pool.py quarantine.
                         try:
                             _q_store = _load_auth_store()
-                            _q_state = _load_provider_state(_q_store, "xai-oauth") or {}
+                            _q_state, _q_source_path = _load_provider_state_with_source(
+                                _q_store, "xai-oauth"
+                            )
+                            if (
+                                not _xai_oauth_state_has_usable_tokens(_q_state)
+                                and _tx_source_path is not None
+                                and not _same_path(_tx_source_path, active_path)
+                            ):
+                                _g_store = _load_auth_store(_tx_source_path)
+                                _g_providers = _g_store.get("providers")
+                                if isinstance(_g_providers, dict) and isinstance(_g_providers.get("xai-oauth"), dict):
+                                    _q_state = dict(_g_providers["xai-oauth"])
+                                    _q_source_path = _tx_source_path
+                            _q_state = dict(_q_state or {})
                             _q_tokens = dict(_q_state.get("tokens") or {})
                             _q_tokens.pop("access_token", None)
                             _q_tokens.pop("refresh_token", None)
@@ -5182,8 +5332,13 @@ def resolve_xai_oauth_runtime_credentials(
                                 "relogin_required": True,
                                 "at": datetime.now(timezone.utc).isoformat(),
                             }
-                            _store_provider_state(_q_store, "xai-oauth", _q_state, set_active=False)
-                            _save_auth_store(_q_store)
+                            _save_provider_state_to_source(
+                                _q_store,
+                                "xai-oauth",
+                                _q_state,
+                                _q_source_path,
+                                set_active=False,
+                            )
                         except Exception as _save_exc:
                             logger.debug(
                                 "xAI OAuth: failed to persist quarantined state: %s", _save_exc,
@@ -7221,7 +7376,15 @@ def get_external_process_provider_status(provider_id: str) -> Dict[str, Any]:
         or "copilot"
     )
     raw_args = _env_prefer_dotenv("HERMES_COPILOT_ACP_ARGS")
-    args = shlex.split(raw_args) if raw_args else ["--acp", "--stdio"]
+    if raw_args:
+        if sys.platform == "win32":
+            from hermes_cli.config import _split_win32_cmdline
+
+            args = _split_win32_cmdline(raw_args)
+        else:
+            args = shlex.split(raw_args)
+    else:
+        args = ["--acp", "--stdio"]
     base_url = _env_prefer_dotenv(pconfig.base_url_env_var) if pconfig.base_url_env_var else ""
     if not base_url:
         base_url = pconfig.inference_base_url
@@ -7447,7 +7610,15 @@ def resolve_external_process_provider_credentials(provider_id: str) -> Dict[str,
         or "copilot"
     )
     raw_args = _env_prefer_dotenv("HERMES_COPILOT_ACP_ARGS")
-    args = shlex.split(raw_args) if raw_args else ["--acp", "--stdio"]
+    if raw_args:
+        if sys.platform == "win32":
+            from hermes_cli.config import _split_win32_cmdline
+
+            args = _split_win32_cmdline(raw_args)
+        else:
+            args = shlex.split(raw_args)
+    else:
+        args = ["--acp", "--stdio"]
     resolved_command = shutil.which(command) if command else None
     if not resolved_command and not base_url.startswith("acp+tcp://"):
         raise AuthError(

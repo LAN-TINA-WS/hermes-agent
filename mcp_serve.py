@@ -313,6 +313,22 @@ def _ts_float(ts) -> float:
     return 0.0
 
 
+def _db_state_signature(db_file: Path) -> tuple[tuple[tuple[int, int], ...], float]:
+    """Return ``(((mtime_ns, size), ...), main_mtime)`` across db and WAL/SHM sidecars."""
+    sigs = []
+    main_mtime = 0.0
+    for idx, suffix in enumerate(("", "-wal", "-shm")):
+        p = Path(f"{db_file}{suffix}")
+        try:
+            st = p.stat()
+            sigs.append((st.st_mtime_ns, st.st_size))
+            if idx == 0:
+                main_mtime = st.st_mtime
+        except OSError:
+            sigs.append((0, 0))
+    return tuple(sigs), main_mtime
+
+
 class EventBridge:
     """Background poller that watches SessionDB for new messages and
     maintains an in-memory event queue with waiter support.
@@ -324,15 +340,17 @@ class EventBridge:
     def __init__(self):
         self._queue: List[QueueEvent] = []
         self._cursor = 0
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._cond = threading.Condition(self._lock)
         self._new_event = threading.Event()
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._last_poll_timestamps: Dict[str, float] = {}  # session_key -> unix timestamp
         # In-memory approval tracking (populated from events)
         self._pending_approvals: Dict[str, dict] = {}
-        # mtime cache — skip expensive work when state.db hasn't changed
+        # mtime/size signature cache — skip expensive work when state.db & WAL haven't changed
         self._state_db_mtime: float = 0.0
+        self._state_db_sig: tuple[tuple[int, int], ...] = ((0, 0), (0, 0), (0, 0))
         self._cached_sessions_index: dict = {}
 
     def start(self):
@@ -354,7 +372,9 @@ class EventBridge:
     def stop(self):
         """Stop the background polling thread."""
         self._running = False
-        self._new_event.set()  # Wake any waiters
+        with self._cond:
+            self._new_event.set()  # Wake any waiters
+            self._cond.notify_all()
         if self._thread:
             self._thread.join(timeout=5)
         logger.debug("EventBridge stopped")
@@ -392,8 +412,8 @@ class EventBridge:
         """Block until a matching event arrives or timeout expires."""
         deadline = time.monotonic() + (timeout_ms / 1000.0)
 
-        while time.monotonic() < deadline:
-            with self._lock:
+        with self._cond:
+            while True:
                 for e in self._queue:
                     if e.cursor > after_cursor and (
                         not session_key or e.session_key == session_key
@@ -403,11 +423,11 @@ class EventBridge:
                             "session_key": e.session_key, **e.data,
                         }
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self._new_event.clear()
-            self._new_event.wait(timeout=min(remaining, POLL_INTERVAL))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._new_event.clear()
+                self._cond.wait(timeout=min(remaining, POLL_INTERVAL))
 
         return None
 
@@ -438,14 +458,15 @@ class EventBridge:
 
     def _enqueue(self, event: QueueEvent) -> None:
         """Add an event to the queue and wake any waiters."""
-        with self._lock:
+        with self._cond:
             self._cursor += 1
             event.cursor = self._cursor
             self._queue.append(event)
             # Trim queue to limit
             while len(self._queue) > QUEUE_LIMIT:
                 self._queue.pop(0)
-        self._new_event.set()
+            self._new_event.set()
+            self._cond.notify_all()
 
     def _establish_baseline(self) -> None:
         """Record the latest per-session message timestamp and the current
@@ -465,10 +486,9 @@ class EventBridge:
             db_file = get_hermes_home() / "state.db"
         except ImportError:
             db_file = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state.db"
-        try:
-            self._state_db_mtime = db_file.stat().st_mtime if db_file.exists() else 0.0
-        except OSError:
-            self._state_db_mtime = 0.0
+        db_sig, db_mtime = _db_state_signature(db_file)
+        self._state_db_sig = db_sig
+        self._state_db_mtime = db_mtime
         try:
             self._cached_sessions_index = _load_sessions_index()
         except Exception:
@@ -518,14 +538,12 @@ class EventBridge:
         except ImportError:
             db_file = Path(os.environ.get("HERMES_HOME", Path.home() / ".hermes")) / "state.db"
 
-        try:
-            db_mtime = db_file.stat().st_mtime if db_file.exists() else 0.0
-        except OSError:
-            db_mtime = 0.0
+        db_sig, db_mtime = _db_state_signature(db_file)
 
-        if db_mtime == self._state_db_mtime:
+        if db_sig == self._state_db_sig and db_mtime == self._state_db_mtime:
             return  # Nothing changed since last poll — skip entirely
 
+        self._state_db_sig = db_sig
         self._state_db_mtime = db_mtime
         # Refresh the routing index from state.db on every change tick —
         # it's a single indexed query and it can never lag the messages

@@ -18,6 +18,7 @@ from tools.file_operations import (
     normalize_search_pagination,
 )
 from tools import file_state
+from tools.file_state import _norm_path_key
 from agent.redact import redact_sensitive_text
 
 logger = logging.getLogger(__name__)
@@ -1028,7 +1029,13 @@ def _cap_read_tracker_data(task_data: dict) -> None:
                 break
 
 
-def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | None:
+def _check_not_found_cache(
+    op: str,
+    resolved_str: str,
+    task_id: str,
+    *,
+    container_paths: bool = False,
+) -> str | None:
     """Return cached not-found JSON for *(op, resolved_str)* if still fresh.
 
     Skips the expensive subprocess + suggestion walk when the model retries
@@ -1043,6 +1050,11 @@ def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | No
     """
     import os as _os
     import time
+    fold_case = not container_paths and sys.platform == "win32"
+    target_key = (
+        _norm_path_key(resolved_str, container_paths=False) if fold_case else resolved_str
+    )
+    matched_key = (op, resolved_str)
     with _read_tracker_lock:
         task_data = _read_tracker.get(task_id)
         if not task_data:
@@ -1050,12 +1062,21 @@ def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | No
         nf = task_data.get("not_found")
         if not nf:
             return None
-        entry = nf.get((op, resolved_str))
+        entry = nf.get(matched_key)
+        if entry is None and fold_case:
+            for k, v in nf.items():
+                if (
+                    k[0] == op
+                    and _norm_path_key(k[1], container_paths=False) == target_key
+                ):
+                    matched_key = k
+                    entry = v
+                    break
         if entry is None:
             return None
         ts, cached_json = entry
         if time.monotonic() - ts > _NOT_FOUND_TTL_SECONDS:
-            nf.pop((op, resolved_str), None)
+            nf.pop(matched_key, None)
             return None
     # Existence guard: the path may have been created since we cached the
     # miss — by a terminal command, another agent, or any external process
@@ -1073,7 +1094,7 @@ def _check_not_found_cache(op: str, resolved_str: str, task_id: str) -> str | No
             task_data = _read_tracker.get(task_id)
             nf = task_data.get("not_found") if task_data else None
             if nf:
-                nf.pop((op, resolved_str), None)
+                nf.pop(matched_key, None)
         return None
     return cached_json
 
@@ -1448,8 +1469,12 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
         # If we already discovered this path doesn't exist (within TTL),
         # return the cached error without spawning the subprocess +
         # similar-files walk. Cleared by write_file/patch on the same path.
-        resolved_str_for_neg = str(_resolved)
-        cached_not_found = _check_not_found_cache("read", resolved_str_for_neg, task_id)
+        container_paths = _uses_container_paths(task_id)
+        resolved_str = str(_resolved)
+        resolved_key = _norm_path_key(resolved_str, container_paths=container_paths)
+        cached_not_found = _check_not_found_cache(
+            "read", resolved_str, task_id, container_paths=container_paths
+        )
         if cached_not_found is not None:
             return cached_not_found
 
@@ -1457,7 +1482,6 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
         # If we already read this exact (path, offset, limit) and the
         # file hasn't been modified since, return a lightweight stub
         # instead of re-sending the same content.  Saves context tokens.
-        resolved_str = str(_resolved)
         dedup_key = (resolved_str, offset, limit)
         with _read_tracker_lock:
             task_data = _read_tracker.setdefault(task_id, {
@@ -1472,7 +1496,18 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
                 task_data["dedup_hits"] = {}
             if "read_timestamps" not in task_data:
                 task_data["read_timestamps"] = {}
-            cached_mtime = task_data.get("dedup", {}).get(dedup_key)
+            dedup_map = task_data.get("dedup", {})
+            cached_mtime = dedup_map.get(dedup_key)
+            if cached_mtime is None and not container_paths and sys.platform == "win32":
+                for k, v in dedup_map.items():
+                    if (
+                        k[1] == offset
+                        and k[2] == limit
+                        and _norm_path_key(k[0], container_paths=False) == resolved_key
+                    ):
+                        dedup_key = k
+                        cached_mtime = v
+                        break
 
         if cached_mtime is not None:
             try:
@@ -1528,7 +1563,7 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
         _err = result_dict.get("error") or ""
         if isinstance(_err, str) and _err.startswith("File not found:"):
             _not_found_json = json.dumps(result_dict, ensure_ascii=False)
-            _record_not_found("read", resolved_str_for_neg, task_id, _not_found_json)
+            _record_not_found("read", resolved_str, task_id, _not_found_json)
 
         # ── Character-count guard ─────────────────────────────────────
         # We're model-agnostic so we can't count tokens; characters are
@@ -1616,7 +1651,15 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
             try:
                 _mtime_now = os.path.getmtime(resolved_str)
                 task_data["dedup"][dedup_key] = _mtime_now
-                task_data.setdefault("read_timestamps", {})[resolved_str] = _mtime_now
+                ts_map = task_data.setdefault("read_timestamps", {})
+                if not container_paths and sys.platform == "win32":
+                    for k in [
+                        k for k in ts_map
+                        if k != resolved_str
+                        and _norm_path_key(k, container_paths=False) == resolved_key
+                    ]:
+                        ts_map.pop(k, None)
+                ts_map[resolved_str] = _mtime_now
             except OSError:
                 pass  # Can't stat — skip tracking for this entry
 
@@ -1633,7 +1676,12 @@ def read_file_tool(path: str, offset: int = 1, limit: int = 2000, task_id: str =
         # isn't nested under ours.
         try:
             _partial = (offset > 1) or bool(result_dict.get("truncated"))
-            file_state.record_read(task_id, resolved_str, partial=_partial)
+            file_state.record_read(
+                task_id,
+                resolved_str,
+                partial=_partial,
+                container_paths=container_paths,
+            )
         except Exception:
             logger.debug("file_state.record_read failed", exc_info=True)
 
@@ -1729,8 +1777,12 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
     Must be called with ``_read_tracker_lock`` **not** held — acquires it
     internally.
     """
+    container_paths = _uses_container_paths(task_id)
     try:
-        resolved = str(_resolve_path(filepath, task_id))
+        resolved = _norm_path_key(
+            str(_resolve_path(filepath, task_id)),
+            container_paths=container_paths,
+        )
     except (OSError, ValueError):
         return
     with _read_tracker_lock:
@@ -1740,7 +1792,10 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
         dedup = task_data.get("dedup")
         if dedup:
             # Collect keys to remove (can't mutate dict during iteration).
-            stale_keys = [k for k in dedup if k[0] == resolved]
+            stale_keys = [
+                k for k in dedup
+                if _norm_path_key(k[0], container_paths=container_paths) == resolved
+            ]
             for k in stale_keys:
                 del dedup[k]
         # Also evict from the negative-result cache: a write_file that
@@ -1748,8 +1803,13 @@ def _invalidate_dedup_for_path(filepath: str, task_id: str) -> None:
         # must hit disk.
         nf = task_data.get("not_found")
         if nf:
-            nf.pop(("read", resolved), None)
-            nf.pop(("search", resolved), None)
+            stale_nf = [
+                k for k in nf
+                if k[0] in ("read", "search")
+                and _norm_path_key(k[1], container_paths=container_paths) == resolved
+            ]
+            for k in stale_nf:
+                del nf[k]
 
 
 def _update_read_timestamp(filepath: str, task_id: str) -> None:
@@ -1764,15 +1824,25 @@ def _update_read_timestamp(filepath: str, task_id: str) -> None:
     """
     # Invalidate dedup first (before acquiring lock for timestamp update).
     _invalidate_dedup_for_path(filepath, task_id)
+    container_paths = _uses_container_paths(task_id)
     try:
         resolved = str(_resolve_path_for_task(filepath, task_id))
+        resolved_key = _norm_path_key(resolved, container_paths=container_paths)
         current_mtime = os.path.getmtime(resolved)
     except (OSError, ValueError):
         return
     with _read_tracker_lock:
         task_data = _read_tracker.get(task_id)
         if task_data is not None:
-            task_data.setdefault("read_timestamps", {})[resolved] = current_mtime
+            ts_map = task_data.setdefault("read_timestamps", {})
+            if not container_paths and sys.platform == "win32":
+                for k in [
+                    k for k in ts_map
+                    if k != resolved
+                    and _norm_path_key(k, container_paths=False) == resolved_key
+                ]:
+                    ts_map.pop(k, None)
+            ts_map[resolved] = current_mtime
             _cap_read_tracker_data(task_data)
 
 
@@ -1783,15 +1853,23 @@ def _check_file_staleness(filepath: str, task_id: str) -> str | None:
     the last read_file call for this task), or None if the file is fresh
     or was never read.  Does not block — the write still proceeds.
     """
+    container_paths = _uses_container_paths(task_id)
     try:
         resolved = str(_resolve_path_for_task(filepath, task_id))
+        resolved_key = _norm_path_key(resolved, container_paths=container_paths)
     except (OSError, ValueError):
         return None
     with _read_tracker_lock:
         task_data = _read_tracker.get(task_id)
         if not task_data:
             return None
-        read_mtime = task_data.get("read_timestamps", {}).get(resolved)
+        ts_map = task_data.get("read_timestamps", {})
+        read_mtime = ts_map.get(resolved)
+        if read_mtime is None and not container_paths and sys.platform == "win32":
+            for k, v in ts_map.items():
+                if _norm_path_key(k, container_paths=False) == resolved_key:
+                    read_mtime = v
+                    break
     if read_mtime is None:
         return None  # File was never read — nothing to compare against
     try:
@@ -1886,13 +1964,16 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             _update_read_timestamp(path, task_id)
             return json.dumps(result_dict, ensure_ascii=False)
 
+        container_paths = _uses_container_paths(task_id)
         # Serialize the read→modify→write region per-path so concurrent
         # subagents can't interleave on the same file.  Different paths
         # remain fully parallel.
-        with file_state.lock_path(_resolved):
+        with file_state.lock_path(_resolved, container_paths=container_paths):
             # Cross-agent staleness wins over per-task warning when both
             # fire — its message names the sibling subagent.
-            cross_warning = file_state.check_stale(task_id, _resolved)
+            cross_warning = file_state.check_stale(
+                task_id, _resolved, container_paths=container_paths
+            )
             stale_warning = _check_file_staleness(path, task_id)
             # Workspace-divergence warning: relative path resolving outside the
             # terminal's cwd (the worktree-cwd bug). Lowest priority of the three.
@@ -1914,7 +1995,9 @@ def write_file_tool(path: str, content: str, task_id: str = "default",
             # writes by this task don't trigger false staleness warnings.
             _update_read_timestamp(path, task_id)
             if not result_dict.get("error"):
-                file_state.note_write(task_id, _resolved)
+                file_state.note_write(
+                    task_id, _resolved, container_paths=container_paths
+                )
         return json.dumps(result_dict, ensure_ascii=False)
     except Exception as e:
         if _is_expected_write_exception(e):
@@ -1988,28 +2071,33 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
             if cross_warning:
                 return tool_error(cross_warning)
     try:
+        container_paths = _uses_container_paths(task_id)
         # Resolve paths for locking.  Ordered + deduplicated so concurrent
         # callers lock in the same order — prevents deadlock on overlapping
         # multi-file V4A patches.
-        _resolved_paths: list[str] = []
+        _resolved_lock_keys: list[str] = []
         _seen: set[str] = set()
         for _p in _paths_to_check:
             try:
                 _r = str(_resolve_path_for_task(_p, task_id))
             except Exception:
                 _r = None
-            if _r and _r not in _seen:
-                _resolved_paths.append(_r)
-                _seen.add(_r)
-        _resolved_paths.sort()
+            if _r:
+                _lk = _norm_path_key(_r, container_paths=container_paths)
+                if _lk not in _seen:
+                    _resolved_lock_keys.append(_lk)
+                    _seen.add(_lk)
+        _resolved_lock_keys.sort()
 
         # Acquire per-path locks in sorted order via ExitStack.  On single
         # path this degenerates to one lock; on empty list (unresolvable)
         # it's a no-op and execution falls through unchanged.
         from contextlib import ExitStack
         with ExitStack() as _locks:
-            for _r in _resolved_paths:
-                _locks.enter_context(file_state.lock_path(_r))
+            for _lk in _resolved_lock_keys:
+                _locks.enter_context(
+                    file_state.lock_path(_lk, container_paths=container_paths)
+                )
 
             # Collect warnings — cross-agent registry first (names sibling),
             # then per-task tracker as a fallback.
@@ -2021,7 +2109,13 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 except Exception:
                     _r = None
                 _path_to_resolved[_p] = _r
-                _cross = file_state.check_stale(task_id, _r) if _r else None
+                _cross = (
+                    file_state.check_stale(
+                        task_id, _r, container_paths=container_paths
+                    )
+                    if _r
+                    else None
+                )
                 _sw = _cross or _check_file_staleness(_p, task_id)
                 if not _sw and _r:
                     # Workspace-divergence warning (worktree-cwd bug): relative
@@ -2079,12 +2173,16 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                     _update_read_timestamp(_p, task_id)
                     _r = _path_to_resolved.get(_p)
                     if _r:
-                        file_state.note_write(task_id, _r)
+                        file_state.note_write(
+                            task_id, _r, container_paths=container_paths
+                        )
                 # Successful patch: clear any prior consecutive-failure
                 # counters for the touched paths so a future failure on
                 # the same path starts the escalation cycle fresh.
                 _reset_patch_failures(task_id, [
-                    _r for _r in (_path_to_resolved.get(_p) for _p in _paths_to_check) if _r
+                    _norm_path_key(_r, container_paths=container_paths)
+                    for _r in (_path_to_resolved.get(_p) for _p in _paths_to_check)
+                    if _r
                 ])
         # Hint when old_string not found — saves iterations where the agent
         # retries with stale content instead of re-reading the file.
@@ -2098,7 +2196,10 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
             failure_count = 0
             if mode == "replace" and path:
                 resolved = _path_to_resolved.get(path) or path
-                failure_count = _record_patch_failure(task_id, resolved)
+                failure_count = _record_patch_failure(
+                    task_id,
+                    _norm_path_key(resolved, container_paths=container_paths),
+                )
 
             if failure_count >= 3:
                 # Escalating hint after multiple consecutive failures on the
@@ -2179,11 +2280,14 @@ def search_tool(pattern: str, target: str = "content", path: str = ".",
         # doesn't exist. The error path also lists the parent directory
         # (file_operations.py:1402) — expensive to repeat. Cache so the
         # next call to a known-missing root skips both shells.
+        container_paths = _uses_container_paths(task_id)
         try:
             resolved_search_path = str(_resolve_path_for_task(path, task_id))
         except (OSError, ValueError):
             resolved_search_path = path
-        cached_search_nf = _check_not_found_cache("search", resolved_search_path, task_id)
+        cached_search_nf = _check_not_found_cache(
+            "search", resolved_search_path, task_id, container_paths=container_paths
+        )
         if cached_search_nf is not None:
             return cached_search_nf
 

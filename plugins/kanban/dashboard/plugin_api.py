@@ -813,6 +813,8 @@ def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
         att = kanban_db.get_attachment(conn, attachment_id)
         if att is None:
             raise HTTPException(status_code=404, detail="attachment not found")
+        if kanban_db.get_task(conn, att.task_id) is None:
+            raise HTTPException(status_code=404, detail="attachment task not found")
         # Confirm the blob still lives under the board's attachments root
         # before serving — defense in depth against a tampered DB row.
         root = kanban_db.attachments_root(board=board).resolve()
@@ -886,106 +888,132 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         if task is None:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
 
-        # --- assignee ----------------------------------------------------
-        if payload.assignee is not None:
-            try:
-                ok = kanban_db.assign_task(
-                    conn, task_id, payload.assignee or None,
-                )
-            except RuntimeError as e:
-                raise HTTPException(status_code=409, detail=str(e))
-            if not ok:
-                raise HTTPException(status_code=404, detail="task not found")
-
-        # --- status -------------------------------------------------------
+        # --- pre-validate all inputs before opening a write transaction ---
+        if payload.title is not None and not payload.title.strip():
+            raise HTTPException(status_code=400, detail="title cannot be empty")
         if payload.status is not None:
             s = payload.status
-            ok = True
-            if s == "done":
-                ok = kanban_db.complete_task(
-                    conn, task_id,
-                    result=payload.result,
-                    summary=payload.summary,
-                    metadata=payload.metadata,
-                )
-            elif s == "blocked":
-                ok = kanban_db.block_task(conn, task_id, reason=payload.block_reason)
-            elif s == "scheduled":
-                ok = kanban_db.schedule_task(conn, task_id, reason=payload.block_reason)
-            elif s == "ready":
-                # Re-open a blocked/scheduled task, or just an explicit status set.
-                current = kanban_db.get_task(conn, task_id)
-                if current and current.status in ("blocked", "scheduled"):
-                    ok = kanban_db.unblock_task(conn, task_id)
-                else:
-                    # Direct status write for drag-drop (todo -> ready etc).
-                    ok = _set_status_direct(conn, task_id, "ready")
-            elif s == "archived":
-                ok = kanban_db.archive_task(conn, task_id)
-            elif s == "running":
+            if s == "running":
                 raise HTTPException(
                     status_code=400,
                     detail="Cannot set status to 'running' directly; use the dispatcher/claim path",
                 )
-            elif s in ("todo", "triage", "scheduled"):
-                ok = _set_status_direct(conn, task_id, s)
-            else:
+            if s not in ("done", "blocked", "scheduled", "ready", "archived", "todo", "triage"):
                 raise HTTPException(status_code=400, detail=f"unknown status: {s}")
-            if not ok:
-                # For ``ready``, name the blocking parent(s) so the dashboard
-                # can render an actionable toast instead of a silent no-op.
-                # See #26744.
-                if s == "ready":
-                    blockers = _parents_blocking_ready(conn, task_id)
-                    if blockers:
-                        names = ", ".join(
-                            f"{p['title']!r} ({p['id']}, status={p['status']})"
-                            for p in blockers
-                        )
-                        raise HTTPException(
-                            status_code=409,
-                            detail=(
-                                f"Cannot move to 'ready': blocked by parent(s) "
-                                f"not done — {names}"
-                            ),
-                        )
-                raise HTTPException(
-                    status_code=409,
-                    detail=f"status transition to {s!r} not valid from current state",
-                )
-
-        # --- model/provider override ---------------------------------------
         if payload.clear_model_override or payload.model_override is not None:
-            new_model = (
+            pre_model = (
                 None if payload.clear_model_override
                 else (payload.model_override or "").strip() or None
             )
-            try:
-                ok = kanban_db.set_model_override(
-                    conn, task_id, new_model,
-                    provider=payload.provider_override,
+            pre_provider = (payload.provider_override or "").strip() or None
+            if pre_provider and not pre_model:
+                raise HTTPException(
+                    status_code=400,
+                    detail="provider_override requires a model_override",
                 )
-            except (ValueError, RuntimeError) as e:
-                raise HTTPException(status_code=400, detail=str(e))
-            if not ok:
-                raise HTTPException(status_code=404, detail="task not found")
-
-        # --- reasoning effort ----------------------------------------------
         if payload.clear_reasoning_effort or payload.reasoning_effort is not None:
-            new_effort = (
+            pre_effort = (
                 None if payload.clear_reasoning_effort
                 else payload.reasoning_effort
             )
             try:
-                ok = kanban_db.set_reasoning_effort(conn, task_id, new_effort)
-            except (ValueError, RuntimeError) as e:
+                kanban_db.normalize_reasoning_effort(pre_effort)
+            except ValueError as e:
                 raise HTTPException(status_code=400, detail=str(e))
-            if not ok:
-                raise HTTPException(status_code=404, detail="task not found")
 
-        # --- priority -----------------------------------------------------
-        if payload.priority is not None:
-            with kanban_db.write_txn(conn):
+        with kanban_db.write_txn(conn):
+            # --- assignee ----------------------------------------------------
+            if payload.assignee is not None:
+                try:
+                    ok = kanban_db.assign_task(
+                        conn, task_id, payload.assignee or None,
+                    )
+                except RuntimeError as e:
+                    raise HTTPException(status_code=409, detail=str(e))
+                if not ok:
+                    raise HTTPException(status_code=404, detail="task not found")
+
+            # --- status -------------------------------------------------------
+            if payload.status is not None:
+                s = payload.status
+                ok = True
+                if s == "done":
+                    ok = kanban_db.complete_task(
+                        conn, task_id,
+                        result=payload.result,
+                        summary=payload.summary,
+                        metadata=payload.metadata,
+                    )
+                elif s == "blocked":
+                    ok = kanban_db.block_task(conn, task_id, reason=payload.block_reason)
+                elif s == "scheduled":
+                    ok = kanban_db.schedule_task(conn, task_id, reason=payload.block_reason)
+                elif s == "ready":
+                    # Re-open a blocked/scheduled task, or just an explicit status set.
+                    current = kanban_db.get_task(conn, task_id)
+                    if current and current.status in ("blocked", "scheduled"):
+                        ok = kanban_db.unblock_task(conn, task_id)
+                    else:
+                        # Direct status write for drag-drop (todo -> ready etc).
+                        ok = _set_status_direct(conn, task_id, "ready")
+                elif s == "archived":
+                    ok = kanban_db.archive_task(conn, task_id)
+                elif s in ("todo", "triage"):
+                    ok = _set_status_direct(conn, task_id, s)
+                if not ok:
+                    # For ``ready``, name the blocking parent(s) so the dashboard
+                    # can render an actionable toast instead of a silent no-op.
+                    # See #26744.
+                    if s == "ready":
+                        blockers = _parents_blocking_ready(conn, task_id)
+                        if blockers:
+                            names = ", ".join(
+                                f"{p['title']!r} ({p['id']}, status={p['status']})"
+                                for p in blockers
+                            )
+                            raise HTTPException(
+                                status_code=409,
+                                detail=(
+                                    f"Cannot move to 'ready': blocked by parent(s) "
+                                    f"not done — {names}"
+                                ),
+                            )
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"status transition to {s!r} not valid from current state",
+                    )
+
+            # --- model/provider override ---------------------------------------
+            if payload.clear_model_override or payload.model_override is not None:
+                new_model = (
+                    None if payload.clear_model_override
+                    else (payload.model_override or "").strip() or None
+                )
+                try:
+                    ok = kanban_db.set_model_override(
+                        conn, task_id, new_model,
+                        provider=payload.provider_override,
+                    )
+                except (ValueError, RuntimeError) as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+                if not ok:
+                    raise HTTPException(status_code=404, detail="task not found")
+
+            # --- reasoning effort ----------------------------------------------
+            if payload.clear_reasoning_effort or payload.reasoning_effort is not None:
+                new_effort = (
+                    None if payload.clear_reasoning_effort
+                    else payload.reasoning_effort
+                )
+                try:
+                    ok = kanban_db.set_reasoning_effort(conn, task_id, new_effort)
+                except (ValueError, RuntimeError) as e:
+                    raise HTTPException(status_code=400, detail=str(e))
+                if not ok:
+                    raise HTTPException(status_code=404, detail="task not found")
+
+            # --- priority -----------------------------------------------------
+            if payload.priority is not None:
                 conn.execute(
                     "UPDATE tasks SET priority = ? WHERE id = ?",
                     (int(payload.priority), task_id),
@@ -997,13 +1025,10 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
                      int(time.time())),
                 )
 
-        # --- title / body -------------------------------------------------
-        if payload.title is not None or payload.body is not None:
-            with kanban_db.write_txn(conn):
+            # --- title / body -------------------------------------------------
+            if payload.title is not None or payload.body is not None:
                 sets, vals = [], []
                 if payload.title is not None:
-                    if not payload.title.strip():
-                        raise HTTPException(status_code=400, detail="title cannot be empty")
                     sets.append("title = ?")
                     vals.append(payload.title.strip())
                 if payload.body is not None:
@@ -1034,7 +1059,7 @@ def delete_task(task_id: str, board: Optional[str] = Query(None)):
     board = _resolve_board(board)
     conn = _conn(board=board)
     try:
-        ok = kanban_db.delete_task(conn, task_id)
+        ok = kanban_db.delete_task(conn, task_id, board=board)
         if not ok:
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
         return {"deleted": True, "task_id": task_id}
@@ -2854,6 +2879,24 @@ async def stream_events(ws: WebSocket):
     if not _ws_upgrade_authorized(ws):
         await ws.close(code=http_status.WS_1008_POLICY_VIOLATION)
         return
+    # Board selection — pinned at the WS handshake; re-subscribe to
+    # switch boards. Validate slug & existence BEFORE ws.accept() so
+    # unknown/malformed boards never auto-create ghost DBs on disk.
+    ws_board_raw = ws.query_params.get("board")
+    ws_board: Optional[str] = None
+    if ws_board_raw:
+        try:
+            ws_board = kanban_db._normalize_board_slug(ws_board_raw)
+        except ValueError:
+            await ws.close(code=4400)
+            return
+        if (
+            ws_board
+            and ws_board != kanban_db.DEFAULT_BOARD
+            and not kanban_db.board_exists(ws_board)
+        ):
+            await ws.close(code=4404)
+            return
     await ws.accept()
     try:
         since_raw = ws.query_params.get("since", "0")
@@ -2861,16 +2904,6 @@ async def stream_events(ws: WebSocket):
             cursor = int(since_raw)
         except ValueError:
             cursor = 0
-
-        # Board selection — pinned at the WS handshake; re-subscribe to
-        # switch boards. Changing boards mid-stream would require
-        # reconciling two cursors, so the UI just opens a new WS on
-        # board change.
-        ws_board_raw = ws.query_params.get("board")
-        try:
-            ws_board = kanban_db._normalize_board_slug(ws_board_raw) if ws_board_raw else None
-        except ValueError:
-            ws_board = None
 
         def _fetch_new(cursor_val: int) -> tuple[int, list[dict]]:
             conn = kanban_db.connect(board=ws_board)

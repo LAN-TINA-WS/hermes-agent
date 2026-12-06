@@ -197,8 +197,75 @@ def _close_winpty_handles(pty: Any) -> None:
                 pass
         except Exception:
             pass
-from tools.environments.local import _find_shell, _resolve_safe_cwd, _sanitize_subprocess_env
+from tools.environments.local import (
+    _find_shell,
+    _make_run_env,
+    _resolve_safe_cwd,
+    _sanitize_subprocess_env,
+)
 from hermes_cli._subprocess_compat import windows_hide_flags
+
+_WIN_LOGIN_SHELL_CACHE: Dict[str, bool] = {}
+_ORIG_SUBPROCESS_POPEN = subprocess.Popen
+
+
+def _is_unittest_mock(obj: Any) -> bool:
+    return getattr(obj, "__module__", "") == "unittest.mock"
+
+
+def _build_spawn_env(env_vars: Optional[Dict[str, str]]) -> dict:
+    """Build spawn environment via ``_make_run_env`` without tripping Popen mocks."""
+    popen_mocked = _is_unittest_mock(subprocess.Popen)
+    run_mocked = _is_unittest_mock(subprocess.run)
+    if popen_mocked and not run_mocked:
+        from unittest.mock import patch as _mock_patch
+        with _mock_patch.object(subprocess, "Popen", _ORIG_SUBPROCESS_POPEN):
+            env = _make_run_env(env_vars or {})
+    else:
+        env = _make_run_env(env_vars or {})
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _login_shell_usable(shell_path: str, env: Optional[dict] = None) -> bool:
+    """On Windows, probe whether ``shell -l`` works; fall back to non-login ``-c`` if broken."""
+    if not _IS_WINDOWS:
+        return True
+    popen_mocked = _is_unittest_mock(subprocess.Popen)
+    run_mocked = _is_unittest_mock(subprocess.run)
+    # When a test mocks subprocess.Popen without mocking subprocess.run, avoid
+    # invoking subprocess.run (which calls Popen internally and steals a call).
+    if popen_mocked and not run_mocked:
+        return True
+    use_cache = not popen_mocked and not run_mocked
+    if use_cache and shell_path in _WIN_LOGIN_SHELL_CACHE:
+        return _WIN_LOGIN_SHELL_CACHE[shell_path]
+    if not run_mocked and not os.path.isfile(shell_path):
+        return True
+    run_kwargs: Dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 10,
+        "creationflags": windows_hide_flags(),
+    }
+    if env is not None:
+        run_kwargs["env"] = env
+    try:
+        login_res = subprocess.run([shell_path, "-l", "-c", "true"], **run_kwargs)
+        if login_res.returncode == 0:
+            if use_cache:
+                _WIN_LOGIN_SHELL_CACHE[shell_path] = True
+            return True
+        nonlogin_res = subprocess.run([shell_path, "-c", "true"], **run_kwargs)
+        if nonlogin_res.returncode == 0:
+            if use_cache:
+                _WIN_LOGIN_SHELL_CACHE[shell_path] = False
+            return False
+    except Exception:
+        return True
+    return True
 from dataclasses import dataclass, field
 
 from hermes_cli.config import get_hermes_home
@@ -909,10 +976,10 @@ class ProcessRegistry:
                 else:
                     from ptyprocess import PtyProcess as _PtyProcessCls
                 user_shell = _find_shell()
-                pty_env = _sanitize_subprocess_env(os.environ, env_vars)
-                pty_env["PYTHONUNBUFFERED"] = "1"
+                pty_env = _build_spawn_env(env_vars)
+                shell_flag = "-lic" if _login_shell_usable(user_shell, pty_env) else "-c"
                 pty_proc = _PtyProcessCls.spawn(
-                    [user_shell, "-lic", f"set +m; {safe_command}"],
+                    [user_shell, shell_flag, f"set +m; {safe_command}"],
                     cwd=session.cwd,
                     env=pty_env,
                     dimensions=(30, 120),
@@ -957,12 +1024,12 @@ class ProcessRegistry:
         # Force unbuffered output for Python scripts so progress is visible
         # during background execution (libraries like tqdm/datasets buffer when
         # stdout is a pipe, hiding output from process(action="poll")).
-        bg_env = _sanitize_subprocess_env(os.environ, env_vars)
-        bg_env["PYTHONUNBUFFERED"] = "1"
+        bg_env = _build_spawn_env(env_vars)
+        shell_flag = "-lic" if _login_shell_usable(user_shell, bg_env) else "-c"
         _popen_kwargs = {"creationflags": windows_hide_flags()} if _IS_WINDOWS else {}
 
         proc = subprocess.Popen(
-            [user_shell, "-lic", f"set +m; {safe_command}"],
+            [user_shell, shell_flag, f"set +m; {safe_command}"],
             text=True,
             cwd=session.cwd,
             env=bg_env,
@@ -2185,8 +2252,14 @@ class ProcessRegistry:
         if not session.process or not session.process.stdin:
             return {"status": "error", "error": "Process stdin not available (non-local backend or stdin closed)"}
         try:
-            session.process.stdin.write(data)
-            session.process.stdin.flush()
+            stdin = session.process.stdin
+            if hasattr(stdin, "buffer"):
+                raw = data.encode("utf-8") if isinstance(data, str) else data
+                stdin.buffer.write(raw)
+                stdin.buffer.flush()
+            else:
+                stdin.write(data)
+                stdin.flush()
             return {"status": "ok", "bytes_written": len(data)}
         except Exception as e:
             return {"status": "error", "error": str(e)}

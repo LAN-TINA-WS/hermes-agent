@@ -2,7 +2,7 @@ import { useStdin } from '@hermes/ink'
 import { useStore } from '@nanostores/react'
 import { useCallback, useMemo, useRef, useState } from 'react'
 
-import type { PasteEvent } from '../components/textInput.js'
+import { getActiveTextInputLiveControl, type PasteEvent, type TextInputLiveControl } from '../components/textInput.js'
 import { droppedTokens, imageToken, nextImageIndex } from '../domain/attachments.js'
 import type { ClipboardPasteResponse, ImageAttachResponse, InputDetectDropResponse } from '../gatewayTypes.js'
 import { useCompletion } from '../hooks/useCompletion.js'
@@ -109,6 +109,12 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   // of truth for "what is in the composer right now".
   const inputRef = useRef('')
   const tokensRef = useRef<ComposerToken[]>([])
+  const liveInputRef = useRef<null | TextInputLiveControl>({
+    clearLive: () => {
+      getActiveTextInputLiveControl()?.clearLive()
+    },
+    getLiveValue: () => getActiveTextInputLiveControl()?.getLiveValue() ?? inputRef.current
+  })
 
   const setInput = useCallback<StateSetter<string>>(next => {
     inputRef.current = typeof next === 'function' ? next(inputRef.current) : next
@@ -140,6 +146,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
   const { completions, compIdx, setCompIdx, compReplace } = useCompletion(input, isBlocked, gw)
 
   const clearIn = useCallback(() => {
+    liveInputRef.current?.clearLive()
     setInput('')
     setInputBuf([])
     setComposerTokens([])
@@ -447,6 +454,7 @@ export function useComposerState({ gw, submitRef, sys }: UseComposerStateOptions
     () => ({
       historyDraftRef,
       historyRef,
+      liveInputRef,
       queueEditRef,
       queueRef,
       submitRef,

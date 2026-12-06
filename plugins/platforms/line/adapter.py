@@ -811,7 +811,8 @@ class LineAdapter(BasePlatformAdapter):
             from gateway.status import acquire_scoped_lock
             # Use a hash of the token so we don't write the secret to disk.
             tok_hash = hashlib.sha256(self.channel_access_token.encode()).hexdigest()[:16]
-            if not acquire_scoped_lock("line", tok_hash):
+            acquired, _holder = acquire_scoped_lock("line", tok_hash)
+            if not acquired:
                 self._set_fatal_error(
                     "lock_conflict",
                     "LINE channel already in use by another profile",
@@ -838,6 +839,7 @@ class LineAdapter(BasePlatformAdapter):
         try:
             from aiohttp import web
         except ImportError:
+            self._release_lock()
             self._set_fatal_error(
                 "missing_dep",
                 "aiohttp is required for the LINE adapter — install with `pip install aiohttp`",
@@ -873,6 +875,13 @@ class LineAdapter(BasePlatformAdapter):
             )
             await self._site.start()
         except OSError as exc:
+            try:
+                await self._runner.cleanup()
+            except Exception:
+                pass
+            self._runner = None
+            self._site = None
+            self._release_lock()
             self._set_fatal_error(
                 "bind_failed",
                 "Could not bind LINE webhook on "
@@ -917,8 +926,10 @@ class LineAdapter(BasePlatformAdapter):
                 pass
         self._media_temp_paths.clear()
         self._media_tokens.clear()
+        self._release_lock()
 
-        if self._lock_key:
+    def _release_lock(self) -> None:
+        if getattr(self, "_lock_key", None):
             try:
                 from gateway.status import release_scoped_lock
                 release_scoped_lock("line", self._lock_key)

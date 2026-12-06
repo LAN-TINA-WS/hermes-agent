@@ -114,7 +114,7 @@ export const scheduleResumeScrollToBottom = (
 const trimTail = (items: Msg[]) => {
   const q = [...items]
 
-  while (q.at(-1)?.role === 'assistant' || q.at(-1)?.role === 'tool') {
+  while (q.at(-1)?.role === 'assistant' || q.at(-1)?.role === 'tool' || q.at(-1)?.kind === 'trail') {
     q.pop()
   }
 

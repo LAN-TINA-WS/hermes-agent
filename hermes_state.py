@@ -2334,6 +2334,10 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # before PRAGMA wal_checkpoint(TRUNCATE).
         self._read_conns: "weakref.WeakSet[_ReadConnHolder]" = weakref.WeakSet()
         self._read_conns_lock = threading.Lock()
+        # Active reader lease counter + CV so close() waits for in-flight
+        # _read_ctx() queries to finish before closing their connections.
+        self._active_readers = 0
+        self._readers_cv = threading.Condition(self._read_conns_lock)
         # Set when close() begins.  _get_read_conn checks this under the
         # lock so a reader that finishes opening after the drain finds the
         # shutdown in progress and closes its own connection immediately.
@@ -3021,11 +3025,44 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         Non-WAL or read-conn failure: the shared writer connection under
         self._lock, byte-for-byte the legacy behavior.
         """
-        conn = self._get_read_conn()
-        if conn is not None:
-            yield conn
+        holder = getattr(self._read_local, "holder", None)
+        if (
+            self._wal_active
+            and not self._read_conns_closed
+            and (holder is None or holder.conn is None)
+            and not getattr(self._read_local, "failed", False)
+        ):
+            self._get_read_conn()
+
+        conn: Optional[sqlite3.Connection] = None
+        leased = False
+        with self._read_conns_lock:
+            if self._read_conns_closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
+            if self._wal_active:
+                holder = getattr(self._read_local, "holder", None)
+                if holder is not None and holder.conn is not None:
+                    conn = holder.conn
+                    self._active_readers += 1
+                    leased = True
+        if leased and conn is not None:
+            if self._fts_cjk_loaded and not holder.cjk_loaded:
+                try:
+                    if load_fts5_cjk_extension(conn):
+                        holder.cjk_loaded = True
+                except Exception:
+                    pass
+            try:
+                yield conn
+            finally:
+                with self._read_conns_lock:
+                    self._active_readers -= 1
+                    if self._active_readers == 0:
+                        self._readers_cv.notify_all()
             return
         with self._lock:
+            if self._read_conns_closed or self._conn is None:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed database.")
             yield self._conn
 
     # ── Core write helper ──
@@ -3557,6 +3594,11 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # connection after the drain.
         with self._read_conns_lock:
             self._read_conns_closed = True
+            if self._active_readers > 0:
+                self._readers_cv.wait_for(
+                    lambda: self._active_readers == 0,
+                    timeout=2.0,
+                )
             read_holders = list(self._read_conns)
             self._read_conns.clear()
         for holder in read_holders:
@@ -6960,6 +7002,54 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # pass id_query=None.
         id_needle = (id_query or "").strip().lower()
         search_needle = (search_query or "").strip().lower()
+        outer_where = where_sql
+        id_params: List[Any] = []
+        filter_clauses: List[str] = []
+
+        def _like_pattern(needle: str) -> str:
+            return f"%{_escape_like(needle)}%"
+
+        if id_needle:
+            # Admit a surfaced row if its own id or any id in its forward
+            # compression chain matches the needle. LIKE with a leading
+            # wildcard can't use an index, but the chain membership and
+            # the small result set keep this bounded — far cheaper than
+            # fetching every session and scanning in Python.
+            filter_clauses.append(
+                "EXISTS (SELECT 1 FROM chain cq"
+                "        WHERE cq.root_id = s.id"
+                "          AND LOWER(cq.cur_id) LIKE ? ESCAPE '\\')"
+            )
+            id_params.append(_like_pattern(id_needle))
+        if search_needle:
+            # Same chain-membership trick as id_query, but matching either
+            # the title or the id of any session in the chain. The compact
+            # (punctuation-stripped) variant lets `an94` match `AN-94`.
+            compact_needle = re.sub(r"[\W_]+", "", search_needle)
+            compact_sql = (
+                "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE({0}, '')),"
+                " '-', ''), '_', ''), '.', ''), ' ', '')"
+            )
+            search_clause = (
+                "EXISTS (SELECT 1 FROM chain cq"
+                " JOIN sessions cs ON cs.id = cq.cur_id"
+                " WHERE cq.root_id = s.id"
+                " AND (LOWER(COALESCE(cs.title, '')) LIKE ? ESCAPE '\\'"
+                " OR LOWER(cq.cur_id) LIKE ? ESCAPE '\\'"
+            )
+            id_params.extend([_like_pattern(search_needle)] * 2)
+            if compact_needle:
+                search_clause += (
+                    f" OR {compact_sql.format('cs.title')} LIKE ? ESCAPE '\\'"
+                )
+                id_params.append(_like_pattern(compact_needle))
+            filter_clauses.append(search_clause + "))")
+        if filter_clauses:
+            combined = " AND ".join(filter_clauses)
+            outer_where = (
+                f"{where_sql} AND {combined}" if where_sql else f"WHERE {combined}"
+            )
+
         if order_by_last_active:
             # Compute effective_last_active by walking each surfaced session's
             # compression-continuation chain forward in SQL and taking the MAX
@@ -6974,53 +7064,6 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
             # races can insert the continuation row before the parent's
             # ended_at is written, while stale websocket siblings may satisfy
             # the timestamp test and hijack resume/list projection.
-            outer_where = where_sql
-            id_params: List[Any] = []
-            filter_clauses: List[str] = []
-
-            def _like_pattern(needle: str) -> str:
-                return f"%{_escape_like(needle)}%"
-
-            if id_needle:
-                # Admit a surfaced row if its own id or any id in its forward
-                # compression chain matches the needle. LIKE with a leading
-                # wildcard can't use an index, but the chain membership and
-                # the small result set keep this bounded — far cheaper than
-                # fetching every session and scanning in Python.
-                filter_clauses.append(
-                    "EXISTS (SELECT 1 FROM chain cq"
-                    "        WHERE cq.root_id = s.id"
-                    "          AND LOWER(cq.cur_id) LIKE ? ESCAPE '\\')"
-                )
-                id_params.append(_like_pattern(id_needle))
-            if search_needle:
-                # Same chain-membership trick as id_query, but matching either
-                # the title or the id of any session in the chain. The compact
-                # (punctuation-stripped) variant lets `an94` match `AN-94`.
-                compact_needle = re.sub(r"[\W_]+", "", search_needle)
-                compact_sql = (
-                    "REPLACE(REPLACE(REPLACE(REPLACE(LOWER(COALESCE({0}, '')),"
-                    " '-', ''), '_', ''), '.', ''), ' ', '')"
-                )
-                search_clause = (
-                    "EXISTS (SELECT 1 FROM chain cq"
-                    " JOIN sessions cs ON cs.id = cq.cur_id"
-                    " WHERE cq.root_id = s.id"
-                    " AND (LOWER(COALESCE(cs.title, '')) LIKE ? ESCAPE '\\'"
-                    " OR LOWER(cq.cur_id) LIKE ? ESCAPE '\\'"
-                )
-                id_params.extend([_like_pattern(search_needle)] * 2)
-                if compact_needle:
-                    search_clause += (
-                        f" OR {compact_sql.format('cs.title')} LIKE ? ESCAPE '\\'"
-                    )
-                    id_params.append(_like_pattern(compact_needle))
-                filter_clauses.append(search_clause + "))")
-            if filter_clauses:
-                combined = " AND ".join(filter_clauses)
-                outer_where = (
-                    f"{where_sql} AND {combined}" if where_sql else f"WHERE {combined}"
-                )
             _sel = self._compact_session_cols() if compact_rows else "s.*"
             query = f"""
                 WITH RECURSIVE chain(root_id, cur_id) AS (
@@ -7114,30 +7157,69 @@ class SessionDB(SessionSearchMixin, SessionSchemaMixin, SessionPortabilityMixin)
         # number of pins (a handful), never N+1 per pin.
         if include_pinned:
             seen_ids = {s["id"] for s in sessions}
-            pinned_where = (
-                f"{where_sql} AND s.pinned = 1" if where_sql else "WHERE s.pinned = 1"
-            )
             _sel = self._compact_session_cols() if compact_rows else "s.*"
-            pinned_query = f"""
-                SELECT {_sel}{prompt_select},
-                    COALESCE(
-                        (SELECT {_PREVIEW_RAW_SELECT}
-                         FROM messages m
-                         WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
-                         ORDER BY m.timestamp, m.id LIMIT 1),
-                        ''
-                    ) AS _preview_raw,
-                    COALESCE(
-                        (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
-                        s.started_at
-                    ) AS last_active
-                FROM sessions s
-                {prompt_join}
-                {pinned_where}
-                ORDER BY s.started_at DESC
-            """
+            if filter_clauses:
+                pinned_where = (
+                    f"{outer_where} AND s.pinned = 1"
+                    if outer_where
+                    else "WHERE s.pinned = 1"
+                )
+                pinned_query = f"""
+                    WITH RECURSIVE chain(root_id, cur_id) AS (
+                        SELECT s.id, s.id FROM sessions s {where_sql}
+                        UNION ALL
+                        SELECT c.root_id, child.id
+                        FROM chain c
+                        JOIN sessions parent ON parent.id = c.cur_id
+                        JOIN sessions child ON child.parent_session_id = c.cur_id
+                        WHERE parent.end_reason = 'compression'
+                          AND json_extract(COALESCE(child.model_config, '{{}}'), '$._branched_from') IS NULL
+                          AND json_extract(COALESCE(child.model_config, '{{}}'), '$._delegate_from') IS NULL
+                          AND COALESCE(child.source, '') != 'tool'
+                    )
+                    SELECT {_sel}{prompt_select},
+                        COALESCE(
+                            (SELECT {_PREVIEW_RAW_SELECT}
+                             FROM messages m
+                             WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
+                             ORDER BY m.timestamp, m.id LIMIT 1),
+                            ''
+                        ) AS _preview_raw,
+                        COALESCE(
+                            (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                            s.started_at
+                        ) AS last_active
+                    FROM sessions s
+                    {prompt_join}
+                    {pinned_where}
+                    ORDER BY s.started_at DESC
+                """
+                pinned_params = base_where_params + base_where_params + id_params
+            else:
+                pinned_where = (
+                    f"{where_sql} AND s.pinned = 1" if where_sql else "WHERE s.pinned = 1"
+                )
+                pinned_query = f"""
+                    SELECT {_sel}{prompt_select},
+                        COALESCE(
+                            (SELECT {_PREVIEW_RAW_SELECT}
+                             FROM messages m
+                             WHERE m.session_id = s.id AND m.role = 'user' AND m.content IS NOT NULL
+                             ORDER BY m.timestamp, m.id LIMIT 1),
+                            ''
+                        ) AS _preview_raw,
+                        COALESCE(
+                            (SELECT MAX(m2.timestamp) FROM messages m2 WHERE m2.session_id = s.id),
+                            s.started_at
+                        ) AS last_active
+                    FROM sessions s
+                    {prompt_join}
+                    {pinned_where}
+                    ORDER BY s.started_at DESC
+                """
+                pinned_params = base_where_params
             with self._read_ctx() as conn:
-                pinned_cursor = conn.execute(pinned_query, base_where_params)
+                pinned_cursor = conn.execute(pinned_query, pinned_params)
                 pinned_rows = pinned_cursor.fetchall()
             for row in pinned_rows:
                 s = self._session_row_dict(row)

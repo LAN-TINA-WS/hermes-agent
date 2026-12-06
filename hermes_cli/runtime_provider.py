@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import re
@@ -44,6 +45,7 @@ from hermes_cli.auth import (
 from hermes_cli.config import (
     get_compatible_custom_providers,
     get_env_value_prefer_dotenv,
+    is_provider_enabled,
     load_config,
     normalize_extra_headers,
 )
@@ -1709,16 +1711,54 @@ def resolve_runtime_provider(
     #
     # Fail fast with a typed error so the fallback chain can advance to
     # the next provider instead of using a disabled one.
-    from hermes_cli.config import is_provider_enabled, load_config
     _full_cfg = load_config()
     _provs_cfg = _full_cfg.get("providers") if isinstance(_full_cfg, dict) else None
+    _disabled_providers: set[str] = set()
     if isinstance(_provs_cfg, dict):
-        _block = _provs_cfg.get(requested_provider)
-        if isinstance(_block, dict) and not is_provider_enabled(_block):
-            raise ValueError(
-                f"provider {requested_provider!r} is disabled in config "
-                f"(providers.{requested_provider}.enabled: false)"
-            )
+        from hermes_cli.models import normalize_provider
+
+        _provs_ci = {
+            str(k).strip().lower(): v
+            for k, v in _provs_cfg.items()
+            if isinstance(v, dict)
+        }
+        for _k, _block in _provs_ci.items():
+            if not is_provider_enabled(_block):
+                _disabled_providers.add(_k)
+                _canon_k = normalize_provider(_k)
+                if _canon_k:
+                    _disabled_providers.add(_canon_k)
+                try:
+                    _res_k = auth_mod.resolve_provider(_k)
+                except AuthError:
+                    _res_k = ""
+                if _res_k and _res_k != "auto":
+                    _disabled_providers.add(_res_k)
+
+        if requested_provider != "auto":
+            _raw_req = requested_provider.strip().lower()
+            _canon_req = normalize_provider(_raw_req)
+            try:
+                _resolved_req = auth_mod.resolve_provider(_raw_req)
+            except AuthError:
+                _resolved_req = _canon_req
+
+            _check_keys = [_raw_req]
+            for _cand in (_canon_req, _resolved_req):
+                if _cand and _cand not in _check_keys:
+                    _check_keys.append(_cand)
+            if _raw_req.startswith("custom:"):
+                _slug = _raw_req[len("custom:"):].strip()
+                if _slug and _slug not in _check_keys:
+                    _check_keys.append(_slug)
+
+            for _k in _check_keys:
+                _block = _provs_ci.get(_k)
+                if isinstance(_block, dict) and not is_provider_enabled(_block):
+                    raise ValueError(
+                        f"provider {requested_provider!r} is disabled in config "
+                        f"(providers.{_k}.enabled: false)"
+                    )
 
     if requested_provider == "moa":
         return {
@@ -1847,11 +1887,25 @@ def resolve_runtime_provider(
                 runtime["requested_provider"] = requested_provider
                 return runtime
 
+    _resolve_kwargs: Dict[str, Any] = {
+        "explicit_api_key": explicit_api_key,
+        "explicit_base_url": explicit_base_url,
+    }
+    try:
+        if "disabled_providers" in inspect.signature(resolve_provider).parameters:
+            _resolve_kwargs["disabled_providers"] = _disabled_providers
+    except (TypeError, ValueError):
+        pass
+
     provider = resolve_provider(
         requested_provider,
-        explicit_api_key=explicit_api_key,
-        explicit_base_url=explicit_base_url,
+        **_resolve_kwargs,
     )
+    if requested_provider == "auto" and provider in _disabled_providers:
+        raise ValueError(
+            f"provider {provider!r} is disabled in config "
+            f"(providers.{provider}.enabled: false)"
+        )
     model_cfg = _get_model_config()
     explicit_runtime = _resolve_explicit_runtime(
         provider=provider,
@@ -2035,16 +2089,24 @@ def resolve_runtime_provider(
     if provider == "minimax-oauth":
         pconfig = PROVIDER_REGISTRY.get(provider)
         if pconfig and pconfig.auth_type == "oauth_minimax":
-            from hermes_cli.auth import resolve_minimax_oauth_runtime_credentials
-            creds = resolve_minimax_oauth_runtime_credentials()
-            return {
-                "provider": provider,
-                "api_mode": "anthropic_messages",
-                "base_url": creds["base_url"],
-                "api_key": creds["api_key"],
-                "source": creds.get("source", "oauth"),
-                "requested_provider": requested_provider,
-            }
+            try:
+                from hermes_cli.auth import resolve_minimax_oauth_runtime_credentials
+                creds = resolve_minimax_oauth_runtime_credentials()
+                return {
+                    "provider": provider,
+                    "api_mode": "anthropic_messages",
+                    "base_url": creds["base_url"],
+                    "api_key": creds["api_key"],
+                    "source": creds.get("source", "oauth"),
+                    "requested_provider": requested_provider,
+                }
+            except AuthError:
+                if requested_provider != "auto":
+                    raise
+                logger.info(
+                    "MiniMax OAuth credentials failed; "
+                    "falling through to next provider."
+                )
 
     if provider == "copilot-acp":
         creds = resolve_external_process_provider_credentials(provider)
@@ -2303,6 +2365,12 @@ def resolve_runtime_provider(
             "source": creds.get("source", "env"),
             "requested_provider": requested_provider,
         }
+
+    if requested_provider == "auto" and "openrouter" in _disabled_providers:
+        raise AuthError(
+            "No enabled inference provider configured. Check `providers.<name>.enabled` in config.yaml.",
+            code="no_provider_configured",
+        )
 
     runtime = _resolve_openrouter_runtime(
         requested_provider=requested_provider,

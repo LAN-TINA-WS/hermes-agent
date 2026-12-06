@@ -191,7 +191,8 @@ class IRCAdapter(BasePlatformAdapter):
         try:
             from gateway.status import acquire_scoped_lock, release_scoped_lock
             lock_key = f"{self.server}:{self.nickname}"
-            if not acquire_scoped_lock("irc", lock_key):
+            acquired, _holder = acquire_scoped_lock("irc", lock_key)
+            if not acquired:
                 logger.error("IRC: %s@%s already in use by another profile", self.nickname, self.server)
                 self._set_fatal_error("lock_conflict", "IRC identity in use by another profile", retryable=False)
                 return False
@@ -210,6 +211,13 @@ class IRCAdapter(BasePlatformAdapter):
             )
         except Exception as e:
             logger.error("IRC: failed to connect to %s:%s — %s", self.server, self.port, e)
+            if getattr(self, "_lock_key", None):
+                try:
+                    from gateway.status import release_scoped_lock
+                    release_scoped_lock("irc", self._lock_key)
+                except Exception:
+                    pass
+                self._lock_key = None
             self._set_fatal_error("connect_failed", str(e), retryable=True)
             return False
 
@@ -252,6 +260,7 @@ class IRCAdapter(BasePlatformAdapter):
                 release_scoped_lock("irc", self._lock_key)
             except Exception:
                 pass
+            self._lock_key = None
         self._mark_disconnected()
         if self._writer and not self._writer.is_closing():
             try:

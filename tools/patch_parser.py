@@ -30,7 +30,11 @@ Usage:
 
 import difflib
 import inspect
+import ntpath
+import os
+import posixpath
 import re
+import sys
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple, Any
 from enum import Enum
@@ -247,40 +251,166 @@ def _count_occurrences(text: str, pattern: str) -> int:
     return count
 
 
+def _file_ops_uses_container_paths(file_ops: Any) -> bool:
+    """Return True when *file_ops* operates inside a container/remote namespace."""
+    explicit = getattr(file_ops, "container_paths", None)
+    if isinstance(explicit, bool):
+        return explicit
+    env = getattr(file_ops, "env", None)
+    if env is None:
+        return False
+    try:
+        from tools.environments.local import LocalEnvironment
+        return not isinstance(env, LocalEnvironment)
+    except ImportError:
+        return False
+
+
+def _resolve_file_ops_cwd(file_ops: Any) -> Optional[str]:
+    """Extract a valid string cwd from *file_ops* (or its ``env``) if present."""
+    if file_ops is None:
+        return None
+    env = getattr(file_ops, "env", None)
+    for candidate in (
+        getattr(env, "cwd", None) if env is not None else None,
+        getattr(file_ops, "cwd", None),
+    ):
+        if isinstance(candidate, (str, os.PathLike)):
+            text = os.fspath(candidate)
+            if isinstance(text, str) and text.strip():
+                return text
+    return None
+
+
+def _patch_path_key(
+    path: str,
+    *,
+    file_ops: Any = None,
+    container_paths: bool = False,
+) -> str:
+    """Canonical in-memory lookup key for V4A overlay & cache dictionaries."""
+    from tools.file_state import _is_posix_container_path, _norm_path_key
+
+    cwd = _resolve_file_ops_cwd(file_ops)
+    candidate = path
+    if cwd:
+        if container_paths:
+            if not posixpath.isabs(path):
+                candidate = posixpath.normpath(posixpath.join(cwd, path))
+        else:
+            if sys.platform == "win32":
+                try:
+                    from tools.environments.local import _msys_to_windows_path
+                    cwd = _msys_to_windows_path(cwd)
+                except Exception:
+                    pass
+            is_drive_relative = (
+                len(path) >= 2
+                and path[1] == ":"
+                and path[0].isalpha()
+                and (len(path) == 2 or path[2] not in ("/", "\\"))
+            )
+            is_abs = ntpath.isabs(path) if sys.platform == "win32" else os.path.isabs(path)
+            if (
+                not is_abs
+                and not is_drive_relative
+                and not _is_posix_container_path(path)
+            ):
+                candidate = os.path.normpath(os.path.join(cwd, path))
+    return _norm_path_key(candidate, container_paths=container_paths)
+
+
+def _extract_add_content(op: PatchOperation) -> str:
+    """Extract target file text for an ADD operation from hunks or ``op.content``."""
+    if op.content is not None and not op.hunks:
+        return op.content
+    content_lines = []
+    for hunk in op.hunks:
+        for line in hunk.lines:
+            if line.prefix == '+':
+                content_lines.append(line.content)
+    if not content_lines and op.content is not None:
+        return op.content
+    return '\n'.join(content_lines)
+
+
+def _find_and_replace_with_context_hint(
+    text: str,
+    search_pattern: str,
+    replacement: str,
+    context_hint: Optional[str],
+    fuzzy_find_and_replace: Any,
+) -> Tuple[str, int, Any, Optional[str]]:
+    """Run ``fuzzy_find_and_replace`` globally, falling back to a ``context_hint`` window."""
+    new_text, count, strategy, match_error = fuzzy_find_and_replace(
+        text, search_pattern, replacement, replace_all=False
+    )
+    if count == 0 and context_hint:
+        hint_pos = text.find(context_hint)
+        if hint_pos != -1:
+            window_start = max(0, hint_pos - 500)
+            window_end = min(len(text), hint_pos + 2000)
+            window = text[window_start:window_end]
+            win_new, win_count, win_strategy, win_error = fuzzy_find_and_replace(
+                window, search_pattern, replacement, replace_all=False
+            )
+            if win_count > 0:
+                return (
+                    text[:window_start] + win_new + text[window_end:],
+                    win_count,
+                    win_strategy,
+                    None,
+                )
+            return new_text, win_count, win_strategy, win_error or match_error
+    return new_text, count, strategy, match_error
+
+
 def _validate_operations_with_cache(
     operations: List[PatchOperation],
     file_ops: Any,
+    *,
+    container_paths: Optional[bool] = None,
 ) -> Tuple[List[str], dict]:
     """Validate all operations without writing any files, caching initial reads.
 
     Returns ``(errors, initial_reads)`` where ``initial_reads`` maps each
-    read file path to its initial on-disk content so the apply phase can avoid
-    a redundant ``read_file_raw`` call on unmutated files.
+    normalized path key to its initial on-disk content so the apply phase can
+    avoid a redundant ``read_file_raw`` call on unmutated files.
     """
     # Deferred import: breaks the patch_parser ↔ fuzzy_match circular dependency
     from tools.fuzzy_match import fuzzy_find_and_replace
 
+    if container_paths is None:
+        container_paths = _file_ops_uses_container_paths(file_ops)
+
     errors: List[str] = []
     real_change_count = 0
 
-    # Virtual filesystem overlay so inter-op state (notably a MOVE creating the
-    # destination a later UPDATE targets) validates correctly. Maps a path to
-    # its pending content; ``None`` marks a path moved/deleted away. UPDATE and
-    # MOVE reads consult this overlay before hitting disk.
-    pending_content: dict = {}   # path -> content produced by an earlier op
-    removed_paths: set = set()   # paths a MOVE/DELETE has taken away
-    initial_reads: dict = {}     # path -> initial on-disk content from first read
+    def _key(path: str) -> str:
+        return _patch_path_key(
+            path, file_ops=file_ops, container_paths=bool(container_paths)
+        )
+
+    # Virtual filesystem overlay so inter-op state (notably a MOVE/ADD creating
+    # the destination a later UPDATE targets) validates correctly. Maps a
+    # normalized path key to its pending content; ``removed_paths`` tracks
+    # deleted/moved-away keys. UPDATE, DELETE, and MOVE reads consult this
+    # overlay before hitting disk.
+    pending_content: dict = {}   # key -> content produced by an earlier op
+    removed_paths: set = set()   # keys a MOVE/DELETE has taken away
+    initial_reads: dict = {}     # key -> initial on-disk content from first read
 
     def _read(path: str):
-        """Read a path honoring the pending-move overlay."""
-        if path in removed_paths and path not in pending_content:
+        """Read a path honoring the pending-move/add overlay."""
+        k = _key(path)
+        if k in removed_paths and k not in pending_content:
             return None, "file not found"
-        if path in pending_content:
-            return pending_content[path], None
+        if k in pending_content:
+            return pending_content[k], None
         r = file_ops.read_file_raw(path)
         if r.error:
             return None, r.error
-        initial_reads.setdefault(path, r.content)
+        initial_reads.setdefault(k, r.content)
         return r.content, None
 
     for op in operations:
@@ -302,6 +432,11 @@ def _validate_operations_with_cache(
                     # changes. Ignore them without poisoning the atomic patch.
                     continue
                 real_change_count += 1
+                replace_lines = [l.content for l in hunk.lines if l.prefix in {' ', '+'}]
+                if search_lines and search_lines == replace_lines:
+                    # Redundant no-op hunk (identical search and replace text):
+                    # _apply_update skips these, so validation must too.
+                    continue
                 if not search_lines:
                     # Addition-only hunk: validate context hint uniqueness
                     if hunk.context_hint:
@@ -320,11 +455,14 @@ def _validate_operations_with_cache(
                     continue
 
                 search_pattern = '\n'.join(search_lines)
-                replace_lines = [l.content for l in hunk.lines if l.prefix in {' ', '+'}]
                 replacement = '\n'.join(replace_lines)
 
-                new_simulated, count, _strategy, match_error = fuzzy_find_and_replace(
-                    simulated, search_pattern, replacement, replace_all=False
+                new_simulated, count, _strategy, match_error = _find_and_replace_with_context_hint(
+                    simulated,
+                    search_pattern,
+                    replacement,
+                    hunk.context_hint,
+                    fuzzy_find_and_replace,
                 )
                 if count == 0:
                     # Already-applied hunk: validate as a no-op when the
@@ -353,15 +491,16 @@ def _validate_operations_with_cache(
                     simulated = new_simulated
             # Record the post-update content so a later op (e.g. a MOVE of this
             # file) sees the edited version in the overlay.
-            pending_content[op.file_path] = simulated
+            pending_content[_key(op.file_path)] = simulated
 
         elif op.operation == OperationType.DELETE:
             _content, read_err = _read(op.file_path)
             if read_err:
                 errors.append(f"{op.file_path}: file not found for deletion")
             else:
-                removed_paths.add(op.file_path)
-                pending_content.pop(op.file_path, None)
+                del_key = _key(op.file_path)
+                removed_paths.add(del_key)
+                pending_content.pop(del_key, None)
 
         elif op.operation == OperationType.MOVE:
             if not op.new_path:
@@ -379,11 +518,19 @@ def _validate_operations_with_cache(
             # destination validates against the moved content, and the source
             # reads as gone. Only when the move itself validated cleanly.
             if not src_err and dst_err:
-                pending_content[op.new_path] = src_content if src_content is not None else ""
-                pending_content.pop(op.file_path, None)
-                removed_paths.add(op.file_path)
+                src_key = _key(op.file_path)
+                dst_key = _key(op.new_path)
+                pending_content[dst_key] = src_content if src_content is not None else ""
+                pending_content.pop(src_key, None)
+                removed_paths.add(src_key)
+                removed_paths.discard(dst_key)
 
-        # ADD: parent directory creation handled by write_file; no pre-check needed.
+        elif op.operation == OperationType.ADD:
+            # Populate the virtual filesystem overlay so subsequent UPDATE/MOVE
+            # ops in the same patch batch validate against the newly added file.
+            add_key = _key(op.file_path)
+            pending_content[add_key] = _extract_add_content(op)
+            removed_paths.discard(add_key)
 
     if not errors and real_change_count == 0:
         errors.append("Patch contains no changes (only context lines were provided)")
@@ -394,14 +541,22 @@ def _validate_operations_with_cache(
 def _validate_operations(
     operations: List[PatchOperation],
     file_ops: Any,
+    *,
+    container_paths: Optional[bool] = None,
 ) -> List[str]:
     """Validate all operations without writing any files."""
-    errors, _initial_reads = _validate_operations_with_cache(operations, file_ops)
+    errors, _initial_reads = _validate_operations_with_cache(
+        operations, file_ops, container_paths=container_paths
+    )
     return errors
 
 
-def apply_v4a_operations(operations: List[PatchOperation],
-                          file_ops: Any) -> 'PatchResult':
+def apply_v4a_operations(
+    operations: List[PatchOperation],
+    file_ops: Any,
+    *,
+    container_paths: Optional[bool] = None,
+) -> 'PatchResult':
     """Apply V4A patch operations using a file operations interface.
 
     Uses a two-phase validate-then-apply approach:
@@ -421,8 +576,18 @@ def apply_v4a_operations(operations: List[PatchOperation],
     # Import here to avoid circular imports
     from tools.file_operations import PatchResult
 
+    if container_paths is None:
+        container_paths = _file_ops_uses_container_paths(file_ops)
+
+    def _key(path: str) -> str:
+        return _patch_path_key(
+            path, file_ops=file_ops, container_paths=bool(container_paths)
+        )
+
     # ---- Phase 1: validate ----
-    validation_errors, initial_reads = _validate_operations_with_cache(operations, file_ops)
+    validation_errors, initial_reads = _validate_operations_with_cache(
+        operations, file_ops, container_paths=container_paths
+    )
     if validation_errors:
         return PatchResult(
             success=False,
@@ -447,10 +612,11 @@ def apply_v4a_operations(operations: List[PatchOperation],
 
     for op in operations:
         try:
+            op_key = _key(op.file_path)
             if op.operation == OperationType.ADD:
                 result = _apply_add(op, file_ops)
                 if result[0]:
-                    mutated_paths.add(op.file_path)
+                    mutated_paths.add(op_key)
                     files_created.append(op.file_path)
                     all_diffs.append(result[1])
                     if result[2]:
@@ -461,10 +627,10 @@ def apply_v4a_operations(operations: List[PatchOperation],
                     errors.append(f"Failed to add {op.file_path}: {result[1]}")
 
             elif op.operation == OperationType.DELETE:
-                cached = None if op.file_path in mutated_paths else initial_reads.get(op.file_path)
+                cached = None if op_key in mutated_paths else initial_reads.get(op_key)
                 result = _apply_delete(op, file_ops, initial_content=cached)
                 if result[0]:
-                    mutated_paths.add(op.file_path)
+                    mutated_paths.add(op_key)
                     files_deleted.append(op.file_path)
                     all_diffs.append(result[1])
                 else:
@@ -473,19 +639,19 @@ def apply_v4a_operations(operations: List[PatchOperation],
             elif op.operation == OperationType.MOVE:
                 result = _apply_move(op, file_ops)
                 if result[0]:
-                    mutated_paths.add(op.file_path)
+                    mutated_paths.add(op_key)
                     if op.new_path:
-                        mutated_paths.add(op.new_path)
+                        mutated_paths.add(_key(op.new_path))
                     files_modified.append(f"{op.file_path} -> {op.new_path}")
                     all_diffs.append(result[1])
                 else:
                     errors.append(f"Failed to move {op.file_path}: {result[1]}")
 
             elif op.operation == OperationType.UPDATE:
-                cached = None if op.file_path in mutated_paths else initial_reads.get(op.file_path)
+                cached = None if op_key in mutated_paths else initial_reads.get(op_key)
                 result = _apply_update(op, file_ops, initial_content=cached)
                 if result[0]:
-                    mutated_paths.add(op.file_path)
+                    mutated_paths.add(op_key)
                     files_modified.append(op.file_path)
                     all_diffs.append(result[1])
                     if result[2]:
@@ -565,14 +731,8 @@ def _apply_add(op: PatchOperation, file_ops: Any) -> Tuple[bool, str, Optional[s
     can propagate lint to ``PatchResult.lint`` without a redundant
     ``_check_lint`` re-read — write_file already ran the check internally.
     """
-    # Extract content from hunks (all + lines)
-    content_lines = []
-    for hunk in op.hunks:
-        for line in hunk.lines:
-            if line.prefix == '+':
-                content_lines.append(line.content)
-    
-    content = '\n'.join(content_lines)
+    content = _extract_add_content(op)
+    content_lines = content.splitlines() if content else []
     
     # _apply_add creates a new file, no pre_content to pass
     result = file_ops.write_file(op.file_path, content)
@@ -671,44 +831,29 @@ def _apply_update(
             search_pattern = '\n'.join(search_lines)
             replacement = '\n'.join(replace_lines)
 
-            new_content, count, _strategy, error = fuzzy_find_and_replace(
-                new_content, search_pattern, replacement, replace_all=False
+            new_content, count, _strategy, error = _find_and_replace_with_context_hint(
+                new_content,
+                search_pattern,
+                replacement,
+                hunk.context_hint,
+                fuzzy_find_and_replace,
             )
 
             if error and count == 0:
-                # Try with context hint if available
-                if hunk.context_hint:
-                    # Find the context hint location and search nearby
-                    hint_pos = new_content.find(hunk.context_hint)
-                    if hint_pos != -1:
-                        # Search in a window around the hint
-                        window_start = max(0, hint_pos - 500)
-                        window_end = min(len(new_content), hint_pos + 2000)
-                        window = new_content[window_start:window_end]
-
-                        window_new, count, _strategy, error = fuzzy_find_and_replace(
-                            window, search_pattern, replacement, replace_all=False
-                        )
-                        
-                        if count > 0:
-                            new_content = new_content[:window_start] + window_new + new_content[window_end:]
-                            error = None
-                
-                if error:
-                    # Already-applied hunk: skip it, mirroring the
-                    # validation-phase check (validation may also have
-                    # passed via this path, so apply MUST skip too or the
-                    # two phases disagree and the whole patch fails here).
-                    from tools.fuzzy_match import is_already_applied
-                    if is_already_applied(new_content, search_pattern, replacement):
-                        continue
-                    err_msg = f"Could not apply hunk: {error}"
-                    try:
-                        from tools.fuzzy_match import format_no_match_hint
-                        err_msg += format_no_match_hint(error, 0, search_pattern, new_content)
-                    except Exception:
-                        pass
-                    return False, err_msg, None, None
+                # Already-applied hunk: skip it, mirroring the
+                # validation-phase check (validation may also have
+                # passed via this path, so apply MUST skip too or the
+                # two phases disagree and the whole patch fails here).
+                from tools.fuzzy_match import is_already_applied
+                if is_already_applied(new_content, search_pattern, replacement):
+                    continue
+                err_msg = f"Could not apply hunk: {error}"
+                try:
+                    from tools.fuzzy_match import format_no_match_hint
+                    err_msg += format_no_match_hint(error, 0, search_pattern, new_content)
+                except Exception:
+                    pass
+                return False, err_msg, None, None
         else:
             # Addition-only hunk (no context or removed lines).
             # Insert at the location indicated by the context hint, or at end of file.

@@ -299,6 +299,22 @@ class WeComAdapter(BasePlatformAdapter):
         self._dedup.clear()
         logger.info("[%s] Disconnected", self.name)
 
+    def _mark_transport_disconnected(self) -> None:
+        """Mark WeCom WS down without stopping the reconnect loop."""
+        if self.has_fatal_error:
+            return
+        self._write_runtime_status_safe(
+            "disconnected",
+            platform_state="disconnected",
+            error_code=None,
+            error_message=None,
+        )
+
+    @property
+    def is_connected(self) -> bool:
+        """Return True only when the WeCom WebSocket transport is active."""
+        return bool(self._running and self._ws and not self._ws.closed)
+
     async def _cleanup_ws(self) -> None:
         """Close the live websocket/session, if any."""
         if self._ws and not self._ws.closed:
@@ -312,35 +328,59 @@ class WeComAdapter(BasePlatformAdapter):
     async def _open_connection(self) -> None:
         """Open and authenticate a websocket connection."""
         await self._cleanup_ws()
-        self._session = aiohttp.ClientSession(trust_env=True)
-        self._ws = await self._session.ws_connect(
-            self._ws_url,
-            heartbeat=HEARTBEAT_INTERVAL_SECONDS * 2,
-            timeout=CONNECT_TIMEOUT_SECONDS,
-        )
+        session = aiohttp.ClientSession(trust_env=True)
+        ws: Optional["aiohttp.ClientWebSocketResponse"] = None
+        try:
+            ws = await session.ws_connect(
+                self._ws_url,
+                heartbeat=HEARTBEAT_INTERVAL_SECONDS * 2,
+                timeout=CONNECT_TIMEOUT_SECONDS,
+            )
 
-        req_id = self._new_req_id("subscribe")
-        await self._send_json(
-            {
-                "cmd": APP_CMD_SUBSCRIBE,
-                "headers": {"req_id": req_id},
-                "body": {
-                    "bot_id": self._bot_id,
-                    "secret": self._secret,
-                    "device_id": self._device_id,
-                },
-            }
-        )
+            req_id = self._new_req_id("subscribe")
+            await ws.send_json(
+                {
+                    "cmd": APP_CMD_SUBSCRIBE,
+                    "headers": {"req_id": req_id},
+                    "body": {
+                        "bot_id": self._bot_id,
+                        "secret": self._secret,
+                        "device_id": self._device_id,
+                    },
+                }
+            )
 
-        auth_payload = await self._wait_for_handshake(req_id)
-        errcode = auth_payload.get("errcode", 0)
-        if errcode not in {0, None}:
-            errmsg = auth_payload.get("errmsg", "authentication failed")
-            raise RuntimeError(f"{errmsg} (errcode={errcode})")
+            auth_payload = await self._wait_for_handshake(req_id, ws=ws)
+            errcode = auth_payload.get("errcode", 0)
+            if errcode not in {0, None}:
+                errmsg = auth_payload.get("errmsg", "authentication failed")
+                raise RuntimeError(f"{errmsg} (errcode={errcode})")
+        except Exception:
+            if ws and not ws.closed:
+                try:
+                    await ws.close()
+                except Exception:
+                    pass
+            if not session.closed:
+                try:
+                    await session.close()
+                except Exception:
+                    pass
+            self._ws = None
+            self._session = None
+            raise
 
-    async def _wait_for_handshake(self, req_id: str) -> Dict[str, Any]:
+        self._session = session
+        self._ws = ws
+
+    async def _wait_for_handshake(
+        self,
+        req_id: str,
+        ws: Optional["aiohttp.ClientWebSocketResponse"] = None,
+    ) -> Dict[str, Any]:
         """Wait for the subscribe acknowledgement."""
-        if not self._ws:
+        target_ws = ws or self._ws
+        if not target_ws:
             raise RuntimeError("WebSocket not initialized")
 
         deadline = asyncio.get_running_loop().time() + CONNECT_TIMEOUT_SECONDS
@@ -349,7 +389,7 @@ class WeComAdapter(BasePlatformAdapter):
             if remaining <= 0:
                 raise TimeoutError("Timed out waiting for WeCom subscribe acknowledgement")
 
-            msg = await asyncio.wait_for(self._ws.receive(), timeout=remaining)
+            msg = await asyncio.wait_for(target_ws.receive(), timeout=remaining)
             if msg.type == aiohttp.WSMsgType.TEXT:
                 payload = self._parse_json(msg.data)
                 if not payload:
@@ -376,6 +416,8 @@ class WeComAdapter(BasePlatformAdapter):
                     return
                 logger.warning("[%s] WebSocket error: %s", self.name, exc)
                 self._fail_pending_responses(RuntimeError("WeCom connection interrupted"))
+                self._mark_transport_disconnected()
+                await self._cleanup_ws()
 
                 delay = RECONNECT_BACKOFF[min(backoff_idx, len(RECONNECT_BACKOFF) - 1)]
                 backoff_idx += 1
@@ -391,8 +433,8 @@ class WeComAdapter(BasePlatformAdapter):
 
     async def _read_events(self) -> None:
         """Read websocket frames until the connection closes."""
-        if not self._ws:
-            raise RuntimeError("WebSocket not connected")
+        if not self._ws or self._ws.closed:
+            raise ConnectionError("WeCom WebSocket closed")
 
         while self._running and self._ws and not self._ws.closed:
             msg = await self._ws.receive()
@@ -402,6 +444,9 @@ class WeComAdapter(BasePlatformAdapter):
                     await self._dispatch_payload(payload)
             elif msg.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR, aiohttp.WSMsgType.CLOSING}:
                 raise RuntimeError("WeCom websocket closed")
+
+        if self._running:
+            raise ConnectionError("WeCom WebSocket closed")
 
     async def _heartbeat_loop(self) -> None:
         """Send lightweight application-level pings."""

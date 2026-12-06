@@ -15,6 +15,7 @@ import {
   migrateQueuedPrompts,
   promoteQueuedPrompt,
   type QueuedPromptEntry,
+  queuedAttachmentsEqual,
   removeQueuedPrompt,
   shouldAutoDrain,
   unparkQueuedPrompts,
@@ -152,10 +153,20 @@ export function useComposerQueue({
       return index >= 0 // at the oldest: swallow; missing entry: let it fall through
     }
 
-    const saved = updateQueuedPrompt(queueEdit.sessionKey, queueEdit.entryId, {
-      attachments: cloneAttachments(attachments),
-      text: draftRef.current
-    })
+    const currentEntry = queuedPrompts[index]
+    const nextAttachments = cloneAttachments(attachments)
+    const draftText = draftRef.current
+    const unchanged =
+      currentEntry != null &&
+      draftText === (currentEntry.displayText ?? currentEntry.text) &&
+      queuedAttachmentsEqual(currentEntry.attachments, nextAttachments)
+
+    const saved = unchanged
+      ? false
+      : updateQueuedPrompt(queueEdit.sessionKey, queueEdit.entryId, {
+          attachments: nextAttachments,
+          text: draftText
+        })
 
     const next = queuedPrompts[target]
 
@@ -186,7 +197,15 @@ export function useComposerQueue({
         return false
       }
 
-      const saved = updateQueuedPrompt(queueEdit.sessionKey, queueEdit.entryId, { attachments: next, text })
+      const currentEntry = queuedPrompts.find(e => e.id === queueEdit.entryId) ?? null
+      const unchanged =
+        currentEntry != null &&
+        text === (currentEntry.displayText ?? currentEntry.text) &&
+        queuedAttachmentsEqual(currentEntry.attachments, next)
+
+      const saved = unchanged
+        ? false
+        : updateQueuedPrompt(queueEdit.sessionKey, queueEdit.entryId, { attachments: next, text })
       triggerHaptic(saved ? 'success' : 'selection')
     } else {
       triggerHaptic('cancel')

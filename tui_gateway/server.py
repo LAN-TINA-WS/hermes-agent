@@ -3194,6 +3194,47 @@ def _ensure_session_db_row(session: dict) -> None:
                 pass
 
 
+_BRANCH_MESSAGE_EXTRA_FIELDS = (
+    "tool_name",
+    "tool_calls",
+    "tool_call_id",
+    "finish_reason",
+    "reasoning",
+    "reasoning_content",
+    "reasoning_details",
+    "codex_reasoning_items",
+    "codex_message_items",
+    "codex_compaction_item",
+    "api_content",
+    "display_kind",
+    "display_metadata",
+    "effect_disposition",
+    "token_count",
+    "platform_message_id",
+    "message_id",
+    "observed",
+)
+
+
+def _branch_seed_rows(messages: list[dict]) -> list[dict]:
+    """Serialize branch history dicts preserving tool/reasoning/display metadata."""
+    rows: list[dict] = []
+    for msg in messages:
+        row: dict = {
+            "role": msg.get("role", "user"),
+            "content": msg.get("content"),
+            # Preserve the parent's original message timestamps —
+            # append_message would otherwise stamp time.time() and the
+            # branch's copied history would all appear authored "now".
+            "timestamp": msg.get("timestamp"),
+        }
+        for field in _BRANCH_MESSAGE_EXTRA_FIELDS:
+            if field in msg and msg[field] is not None:
+                row[field] = msg[field]
+        rows.append(row)
+    return rows
+
+
 def _persist_branch_seed(session: dict) -> None:
     """First-turn persist of a branch's copied transcript.
 
@@ -3223,17 +3264,7 @@ def _persist_branch_seed(session: dict) -> None:
             # _branch_seed_persisted unset).
             db.append_messages_batch(
                 key,
-                [
-                    {
-                        "role": msg.get("role", "user"),
-                        "content": msg.get("content"),
-                        # Preserve the parent's original message timestamps —
-                        # append_message would otherwise stamp time.time() and the
-                        # branch's copied history would all appear authored "now".
-                        "timestamp": msg.get("timestamp"),
-                    }
-                    for msg in seed
-                ],
+                _branch_seed_rows(seed),
                 chunk_rows=500,
             )
             session["_branch_seed_persisted"] = True

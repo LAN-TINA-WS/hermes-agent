@@ -24,13 +24,14 @@ logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class EditProposal:
-    """A proposed single-file edit that can be shown to an ACP client."""
+    """A proposed file edit (or multi-file V4A patch) that can be shown to an ACP client."""
 
     tool_name: str
     path: str
     old_text: str | None
     new_text: str
     arguments: dict[str, Any]
+    paths: tuple[str, ...] | list[str] = ()
 
 
 EditApprovalRequester = Callable[[EditProposal], bool]
@@ -92,6 +93,7 @@ def _proposal_for_write_file(arguments: dict[str, Any]) -> EditProposal:
         old_text=_read_text_if_exists(path),
         new_text=str(content),
         arguments=dict(arguments),
+        paths=(path,),
     )
 
 
@@ -125,13 +127,14 @@ def _proposal_for_patch_replace(arguments: dict[str, Any]) -> EditProposal:
         old_text=old_text,
         new_text=new_text,
         arguments=dict(arguments),
+        paths=(path,),
     )
 
 
 def _extract_v4a_patch_paths(patch_body: str) -> list[str]:
     paths: list[str] = []
     for match in re.finditer(
-        r'^\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*(.+)$',
+        r'^\*\*\*\s*(?:Update|Add|Delete)\s+File:\s*(.+)$',
         patch_body,
         re.MULTILINE,
     ):
@@ -139,7 +142,7 @@ def _extract_v4a_patch_paths(patch_body: str) -> list[str]:
         if path:
             paths.append(path)
     for match in re.finditer(
-        r'^\*\*\*\s+Move\s+File:\s*(.+?)\s*->\s*(.+)$',
+        r'^\*\*\*\s*Move\s+File:\s*(.+?)\s*->\s*(.+)$',
         patch_body,
         re.MULTILINE,
     ):
@@ -147,6 +150,14 @@ def _extract_v4a_patch_paths(patch_body: str) -> list[str]:
         dst = match.group(2).strip()
         if src:
             paths.append(src)
+        if dst:
+            paths.append(dst)
+    for match in re.finditer(
+        r'^\*\*\*\s*Move\s+to:\s*(.+)$',
+        patch_body,
+        re.MULTILINE,
+    ):
+        dst = match.group(1).strip()
         if dst:
             paths.append(dst)
     return paths
@@ -172,6 +183,7 @@ def _proposal_for_patch_v4a(arguments: dict[str, Any]) -> EditProposal:
         # and denied patches cannot mutate.
         new_text=patch_body,
         arguments=dict(arguments),
+        paths=tuple(paths),
     )
 
 
@@ -201,13 +213,18 @@ def should_auto_approve_edit(proposal: EditProposal, policy: str, cwd: str | Non
     """Return whether an ACP edit proposal may bypass the prompt for this session.
 
     This is intentionally session-scoped and conservative: sensitive paths still
-    ask even under autonomous policies.
+    ask even under autonomous policies. Multi-file proposals are checked
+    per-path so a single sensitive or out-of-workspace path denies auto-approval.
     """
 
     policy = str(policy or AUTO_APPROVE_ASK).strip()
-    if policy == AUTO_APPROVE_ASK or _is_sensitive_auto_approve_path(proposal.path):
+    if policy == AUTO_APPROVE_ASK:
         return False
-    path = Path(proposal.path).expanduser().resolve(strict=False)
+    target_paths = list(proposal.paths) if proposal.paths else ([proposal.path] if proposal.path else [])
+    if not target_paths:
+        return False
+    if any(_is_sensitive_auto_approve_path(p) for p in target_paths):
+        return False
     if policy == AUTO_APPROVE_SESSION:
         return True
     if policy == AUTO_APPROVE_WORKSPACE:
@@ -215,18 +232,41 @@ def should_auto_approve_edit(proposal: EditProposal, policy: str, cwd: str | Non
         # every platform: `/private/tmp` on macOS (because `/tmp` is a symlink
         # and Path.resolve() follows it) and the per-user Temp dir on Windows.
         tmp_root = Path(tempfile.gettempdir()).resolve(strict=False)
-        try:
-            path.relative_to(tmp_root)
-            return True
-        except ValueError:
-            pass
-        if cwd:
-            root = Path(cwd).expanduser().resolve(strict=False)
+        root = Path(cwd).expanduser().resolve(strict=False) if cwd else None
+        for raw_path in target_paths:
+            candidate = Path(raw_path).expanduser()
+            if not candidate.is_absolute():
+                # Reject Windows drive-relative paths (e.g. ``C:evil.txt``) and
+                # rooted non-absolute paths (e.g. ``\evil.txt``): on Windows
+                # ``(root / "C:evil.txt")`` drops ``root`` and resolves against
+                # the process cwd on that drive.
+                if (
+                    candidate.drive
+                    or candidate.root
+                    or re.match(r"^[A-Za-z]:", str(raw_path).strip())
+                ):
+                    return False
+                if root is None:
+                    return False
+                resolved = (root / candidate).resolve(strict=False)
+            else:
+                resolved = candidate.resolve(strict=False)
+            in_tmp = False
             try:
-                path.relative_to(root)
-                return True
+                resolved.relative_to(tmp_root)
+                in_tmp = True
             except ValueError:
+                pass
+            in_cwd = False
+            if root is not None:
+                try:
+                    resolved.relative_to(root)
+                    in_cwd = True
+                except ValueError:
+                    pass
+            if not (in_tmp or in_cwd):
                 return False
+        return True
     return False
 
 

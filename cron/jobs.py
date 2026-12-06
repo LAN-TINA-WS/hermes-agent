@@ -34,7 +34,7 @@ except ImportError:  # pragma: no cover - non-Windows
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from hermes_constants import get_hermes_home
-from typing import Optional, Dict, List, Any, Set, Tuple, Union
+from typing import AbstractSet, Any, Dict, List, Optional, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -2377,6 +2377,41 @@ def _claim_is_fresh(claim: Any, now: datetime, ttl_seconds: float) -> bool:
         return False
 
 
+def release_fire_claim(job_id: str, *, expected_owner: Optional[str] = None) -> bool:
+    """Clear ``fire_claim`` (and matching ``run_claim``) when a fire aborts.
+
+    Called by ``CronScheduler.fire_due`` if ``get_job`` returns None,
+    ``create_execution`` fails, or ``run_one_job`` fails before
+    ``mark_job_run`` can clear the durable claim.
+    """
+    with _jobs_lock():
+        jobs = load_jobs()
+        for job in jobs:
+            if job.get("id") != job_id:
+                continue
+            fire_claim = job.get("fire_claim")
+            run_claim = job.get("run_claim")
+            if expected_owner is not None:
+                if not isinstance(fire_claim, dict) or fire_claim.get("by") != expected_owner:
+                    return False
+            released = False
+            fire_owner = fire_claim.get("by") if isinstance(fire_claim, dict) else None
+            if fire_claim is not None:
+                job["fire_claim"] = None
+                released = True
+            if isinstance(run_claim, dict) and (
+                expected_owner is None
+                or run_claim.get("by") == expected_owner
+                or (fire_owner is not None and run_claim.get("by") == fire_owner)
+            ):
+                job["run_claim"] = None
+                released = True
+            if released:
+                save_jobs(jobs)
+            return released
+        return False
+
+
 def claim_job_for_fire(job_id: str, *, claim_ttl_seconds: int = 300) -> bool:
     """Atomically claim a job for a single external 'fire' (multi-machine
     at-most-once). Returns True iff THIS caller won the claim.
@@ -2489,7 +2524,7 @@ def _sweep_completed_oneshots(raw_jobs: List[Dict[str, Any]], now: datetime) -> 
     return removed
 
 
-def get_due_jobs() -> List[Dict[str, Any]]:
+def get_due_jobs(skip_job_ids: Optional[AbstractSet[str]] = None) -> List[Dict[str, Any]]:
     """Get all jobs that are due to run now.
 
     For recurring jobs (cron/interval), if the scheduled time is stale (more
@@ -2504,11 +2539,14 @@ def get_due_jobs() -> List[Dict[str, Any]]:
     a ``repeat.times`` limit consumes one of its runs on that catch-up fire.
     """
     with _jobs_lock():
-        return _get_due_jobs_locked()
+        return _get_due_jobs_locked(skip_job_ids=skip_job_ids)
 
 
-def _get_due_jobs_locked() -> List[Dict[str, Any]]:
+def _get_due_jobs_locked(
+    skip_job_ids: Optional[AbstractSet[str]] = None,
+) -> List[Dict[str, Any]]:
     """Inner implementation of get_due_jobs(); must be called with _jobs_lock held."""
+    _skip_ids = set(skip_job_ids) if skip_job_ids else set()
     now = _hermes_now()
     now_utc = _to_utc(now)
     raw_jobs = load_jobs()
@@ -2627,6 +2665,28 @@ def _get_due_jobs_locked() -> List[Dict[str, Any]]:
         # state still reaches save_jobs() below.
         try:
             if not job.get("enabled", True):
+                continue
+
+            if job.get("id") in _skip_ids:
+                # Job is actively running in this process (_running_job_ids):
+                # - Never mint a new run_claim or advance/fast-forward next_run_at
+                #   (preserves run_claim=None during mark_job_run() completion window).
+                # - If a durable run_claim already exists on disk (e.g. a slow
+                #   run whose claim is nearing/past TTL), renew its timestamp in
+                #   place so another process cannot double-dispatch it.
+                existing_claim = job.get("run_claim")
+                if isinstance(existing_claim, dict):
+                    claim_owner = existing_claim.get("by")
+                    if claim_owner == _machine_id() or not _claim_is_fresh(
+                        existing_claim, now, _run_claim_ttl
+                    ):
+                        for rj in raw_jobs:
+                            if rj.get("id") == job.get("id") and isinstance(
+                                rj.get("run_claim"), dict
+                            ):
+                                rj["run_claim"]["at"] = now.isoformat()
+                                needs_save = True
+                                break
                 continue
 
             # Cross-process running-claim guard (#59229): skip if either

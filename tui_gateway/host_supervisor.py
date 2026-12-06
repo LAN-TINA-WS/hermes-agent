@@ -742,6 +742,15 @@ class HostSupervisor:
     def _terminate_process(self, proc: subprocess.Popen[str]) -> None:
         if proc.poll() is not None:
             return
+        if _IS_WINDOWS:
+            # Windows proc.terminate()/proc.kill() only kills the direct
+            # process and strands grandchildren (MCP/worker children).
+            self._taskkill_tree(proc.pid)
+            try:
+                proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECS)
+                return
+            except Exception:
+                pass
         try:
             proc.terminate()
             proc.wait(timeout=_SHUTDOWN_TIMEOUT_SECS)

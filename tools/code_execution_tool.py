@@ -29,6 +29,7 @@ Remote execution additionally requires Python 3 in the terminal backend.
 """
 
 import base64
+import contextlib
 import functools
 import json
 import logging
@@ -645,6 +646,44 @@ def _call(tool_name, args):
 # Terminal parameters that must not be used from ephemeral sandbox scripts
 _TERMINAL_BLOCKED_PARAMS = {"background", "pty", "notify_on_complete", "watch_patterns"}
 
+_STDIO_REDIRECT_LOCK = threading.Lock()
+_stdio_redirect_depth = 0
+_stdio_orig_stdout = None
+_stdio_orig_stderr = None
+_stdio_devnull = None
+
+
+@contextlib.contextmanager
+def _suppress_stdio_refcounted():
+    """Reference-counted global stdout/stderr suppression for concurrent RPC threads."""
+    global _stdio_redirect_depth, _stdio_orig_stdout, _stdio_orig_stderr, _stdio_devnull
+    with _STDIO_REDIRECT_LOCK:
+        if _stdio_redirect_depth == 0:
+            devnull = open(os.devnull, "w", encoding="utf-8")
+            _stdio_orig_stdout = sys.stdout
+            _stdio_orig_stderr = sys.stderr
+            _stdio_devnull = devnull
+            sys.stdout = devnull
+            sys.stderr = devnull
+        _stdio_redirect_depth += 1
+    try:
+        yield
+    finally:
+        with _STDIO_REDIRECT_LOCK:
+            _stdio_redirect_depth -= 1
+            if _stdio_redirect_depth == 0:
+                sys.stdout = _stdio_orig_stdout
+                sys.stderr = _stdio_orig_stderr
+                devnull = _stdio_devnull
+                _stdio_orig_stdout = None
+                _stdio_orig_stderr = None
+                _stdio_devnull = None
+                if devnull is not None:
+                    try:
+                        devnull.close()
+                    except Exception:
+                        pass
+
 
 def _rpc_server_loop(
     server_sock: socket.socket,
@@ -741,17 +780,10 @@ def _rpc_server_loop(
                 # Suppress stdout/stderr from internal tool handlers so
                 # their status prints don't leak into the CLI spinner.
                 try:
-                    _real_stdout, _real_stderr = sys.stdout, sys.stderr
-                    devnull = open(os.devnull, "w", encoding="utf-8")
-                    try:
-                        sys.stdout = devnull
-                        sys.stderr = devnull
+                    with _suppress_stdio_refcounted():
                         result = handle_function_call(
                             tool_name, tool_args, task_id=task_id
                         )
-                    finally:
-                        sys.stdout, sys.stderr = _real_stdout, _real_stderr
-                        devnull.close()
                 except Exception as exc:
                     logger.error("Tool call failed in sandbox: %s", exc, exc_info=True)
                     result = tool_error(str(exc))
@@ -795,11 +827,13 @@ def _get_or_create_env(task_id: str):
     from tools.terminal_tool import (
         _active_environments, _env_lock, _create_environment,
         _get_env_config, _last_activity, _start_cleanup_thread,
-        _creation_locks, _creation_locks_lock, _task_env_overrides,
-        _resolve_container_task_id,
+        _creation_locks, _creation_locks_lock,
+        _resolve_container_task_id, resolve_task_overrides,
+        _is_unusable_container_cwd, _CONTAINER_BACKENDS,
     )
 
-    effective_task_id = _resolve_container_task_id(task_id)
+    raw_task_id = task_id or "default"
+    effective_task_id = _resolve_container_task_id(raw_task_id)
 
     # Fast path: environment already exists
     with _env_lock:
@@ -821,7 +855,7 @@ def _get_or_create_env(task_id: str):
 
         config = _get_env_config()
         env_type = config["env_type"]
-        overrides = _task_env_overrides.get(effective_task_id, {})
+        overrides = resolve_task_overrides(raw_task_id)
 
         if env_type == "docker":
             image = overrides.get("docker_image") or config["docker_image"]
@@ -834,7 +868,20 @@ def _get_or_create_env(task_id: str):
         else:
             image = ""
 
-        cwd = overrides.get("cwd") or config["cwd"]
+        try:
+            from tools.terminal_tool import get_session_cwd
+            recorded_cwd = get_session_cwd(raw_task_id)
+        except Exception:
+            recorded_cwd = None
+        cwd = overrides.get("cwd") or recorded_cwd or config["cwd"]
+        if env_type in _CONTAINER_BACKENDS and _is_unusable_container_cwd(cwd):
+            if cwd != config["cwd"]:
+                logger.info(
+                    "Ignoring host/relative cwd override %r for %s backend "
+                    "(won't exist in sandbox). Using %r instead.",
+                    cwd, env_type, config["cwd"],
+                )
+            cwd = config["cwd"]
 
         container_config = None
         if env_type in {"docker", "singularity", "modal", "daytona", "vercel_sandbox"}:
@@ -845,6 +892,8 @@ def _get_or_create_env(task_id: str):
                 "container_persistent": config.get("container_persistent", True),
                 "vercel_runtime": config.get("vercel_runtime", ""),
                 "docker_volumes": config.get("docker_volumes", []),
+                "docker_mount_cwd_to_workspace": config.get("docker_mount_cwd_to_workspace", False),
+                "docker_forward_env": config.get("docker_forward_env", []),
                 "docker_run_as_host_user": config.get("docker_run_as_host_user", False),
                 "docker_network": config.get("docker_network", True),
             }
@@ -1023,17 +1072,10 @@ def _rpc_poll_loop(
 
                     # Dispatch through the standard tool handler
                     try:
-                        _real_stdout, _real_stderr = sys.stdout, sys.stderr
-                        devnull = open(os.devnull, "w", encoding="utf-8")
-                        try:
-                            sys.stdout = devnull
-                            sys.stderr = devnull
+                        with _suppress_stdio_refcounted():
                             tool_result = handle_function_call(
                                 tool_name, tool_args, task_id=task_id
                             )
-                        finally:
-                            sys.stdout, sys.stderr = _real_stdout, _real_stderr
-                            devnull.close()
                     except Exception as exc:
                         logger.error("Tool call failed in remote sandbox: %s",
                                      exc, exc_info=True)

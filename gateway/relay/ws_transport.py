@@ -440,6 +440,7 @@ class WebSocketRelayTransport:
 
     # ── lifecycle ────────────────────────────────────────────────────────
     async def connect(self) -> bool:
+        self._closing = False
         await self._dial_and_start()
         return True
 
@@ -546,6 +547,8 @@ class WebSocketRelayTransport:
             finally:
                 self._ws = None
         # Fail any in-flight outbound waiters so callers don't hang.
+        if self._descriptor_ready is not None and not self._descriptor_ready.done():
+            self._descriptor_ready.set_exception(RuntimeError("relay transport closed"))
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(RuntimeError("relay transport closed"))
@@ -873,6 +876,9 @@ class WebSocketRelayTransport:
             frame = json.loads(line)
         except json.JSONDecodeError:
             logger.warning("relay: skipping malformed frame")
+            return
+        if not isinstance(frame, dict):
+            logger.warning("relay: skipping non-object frame (%s)", type(frame).__name__)
             return
         ftype = frame.get("type")
         if ftype == "descriptor":

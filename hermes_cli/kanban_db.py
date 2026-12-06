@@ -72,6 +72,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -2797,19 +2798,42 @@ def _execute_boundary_with_retry(conn: sqlite3.Connection, sql: str) -> None:
             time.sleep(random.uniform(_BUSY_RETRY_MIN_S, _BUSY_RETRY_MAX_S))
 
 
+_TXN_SAVEPOINT_SEQ = itertools.count(1)
+
+
 @contextlib.contextmanager
 def write_txn(conn: sqlite3.Connection):
-    """Context manager for an IMMEDIATE write transaction.
+    """Context manager for an IMMEDIATE write transaction (with SAVEPOINT nesting).
 
     Use for any multi-statement write (creating a task + link, claiming a
     task + recording an event, etc.).  A claim CAS inside this context is
     atomic -- at most one concurrent writer can succeed.
+
+    When ``conn.in_transaction`` is already True (nested ``write_txn`` call),
+    uses ``SAVEPOINT`` / ``RELEASE SAVEPOINT`` / ``ROLLBACK TO SAVEPOINT`` so
+    helper functions can compose atomically under a single outer transaction.
 
     The explicit ROLLBACK on exception is wrapped in try/except so that
     a SQLite auto-rollback (which leaves no active transaction) does not
     shadow the original exception with a spurious rollback error.
     """
     _assert_not_delegated_child_mutation()
+    if conn.in_transaction:
+        sp_name = f"kanban_sp_{next(_TXN_SAVEPOINT_SEQ)}"
+        conn.execute(f"SAVEPOINT {sp_name}")
+        try:
+            yield conn
+        except Exception:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name}")
+                conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+            except sqlite3.OperationalError:
+                pass
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {sp_name}")
+        return
+
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
         yield conn
@@ -6314,13 +6338,95 @@ def archive_task(conn: sqlite3.Connection, task_id: str) -> bool:
     return True
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def _attachments_root_for_conn(
+    conn: sqlite3.Connection,
+    board: Optional[str] = None,
+) -> Path:
+    """Resolve the attachments root directory for *conn* (multi-board safe).
+
+    Avoids relying on global ``get_current_board()`` when ``board`` is
+    omitted by inspecting ``PRAGMA database_list`` for the ``main`` DB file.
+    """
+    override = os.environ.get("HERMES_KANBAN_ATTACHMENTS_ROOT", "").strip()
+    if override:
+        return Path(override).expanduser()
+    if board is not None:
+        return attachments_root(board=board)
+    try:
+        rows = conn.execute("PRAGMA database_list").fetchall()
+    except sqlite3.Error:
+        rows = []
+    for row in rows:
+        name = row["name"] if isinstance(row, sqlite3.Row) else row[1]
+        db_file_raw = row["file"] if isinstance(row, sqlite3.Row) else row[2]
+        if name == "main" and db_file_raw:
+            db_file = Path(db_file_raw).resolve()
+            db_dir = db_file.parent
+            try:
+                if db_dir.parent == boards_root().resolve():
+                    return db_dir / "attachments"
+            except OSError:
+                pass
+            try:
+                if db_file == (kanban_home() / "kanban.db").resolve():
+                    return kanban_home() / "kanban" / "attachments"
+            except OSError:
+                pass
+            if (db_dir / "attachments").is_dir():
+                return db_dir / "attachments"
+            if (db_dir / "kanban" / "attachments").is_dir():
+                return db_dir / "kanban" / "attachments"
+            return db_dir / "attachments"
+    return attachments_root()
+
+
+def _cleanup_task_attachment_files(
+    conn: sqlite3.Connection,
+    task_id: str,
+    stored_paths: list[str],
+    *,
+    board: Optional[str] = None,
+) -> None:
+    """Best-effort removal of deleted task's attachment blobs under att_root."""
+    try:
+        att_root = _attachments_root_for_conn(conn, board=board).resolve()
+    except OSError:
+        return
+    for raw_path in stored_paths:
+        if not raw_path:
+            continue
+        try:
+            p = Path(raw_path).resolve()
+            p.relative_to(att_root)
+        except (ValueError, OSError):
+            continue
+        try:
+            if p.is_file():
+                p.unlink()
+        except OSError:
+            pass
+    try:
+        task_dir = (att_root / task_id).resolve()
+        task_dir.relative_to(att_root)
+        if task_dir != att_root and task_dir.is_dir():
+            task_dir.rmdir()
+    except OSError:
+        pass
+
+
+def delete_archived_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    board: Optional[str] = None,
+) -> bool:
     """Permanently remove an already-archived task and its related rows.
 
     Safety guard: only archived tasks can be deleted. Active / blocked / done
     tasks must be explicitly archived first so accidental data loss requires a
     second deliberate action.
     """
+    stored_paths: list[str] = []
     with write_txn(conn):
         row = conn.execute(
             "SELECT status FROM tasks WHERE id = ?",
@@ -6328,6 +6434,15 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         ).fetchone()
         if not row or row["status"] != "archived":
             return False
+        att_rows = conn.execute(
+            "SELECT stored_path FROM task_attachments WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
+        stored_paths = [
+            (r["stored_path"] if isinstance(r, sqlite3.Row) else r[0])
+            for r in att_rows
+        ]
+        conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (task_id,))
         conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? OR child_id = ?",
             (task_id, task_id),
@@ -6337,10 +6452,18 @@ def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
-        return cur.rowcount == 1
+        if cur.rowcount != 1:
+            return False
+    _cleanup_task_attachment_files(conn, task_id, stored_paths, board=board)
+    return True
 
 
-def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def delete_task(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    board: Optional[str] = None,
+) -> bool:
     """Hard-delete a task and cascade to all related rows.
 
     Because the schema does not use ``ON DELETE CASCADE`` foreign keys,
@@ -6350,15 +6473,26 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
     Returns ``True`` if the task existed and was deleted, ``False``
     if the task was not found.
     """
+    stored_paths: list[str] = []
     with write_txn(conn):
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         if cur.rowcount != 1:
             return False
+        att_rows = conn.execute(
+            "SELECT stored_path FROM task_attachments WHERE task_id = ?",
+            (task_id,),
+        ).fetchall()
+        stored_paths = [
+            (r["stored_path"] if isinstance(r, sqlite3.Row) else r[0])
+            for r in att_rows
+        ]
+        conn.execute("DELETE FROM task_attachments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_links WHERE parent_id = ? OR child_id = ?", (task_id, task_id))
         conn.execute("DELETE FROM task_comments WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_events WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
         conn.execute("DELETE FROM kanban_notify_subs WHERE task_id = ?", (task_id,))
+    _cleanup_task_attachment_files(conn, task_id, stored_paths, board=board)
     recompute_ready(conn)
     return True
 

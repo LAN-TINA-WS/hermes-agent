@@ -3649,6 +3649,10 @@ class FeishuAdapter(BasePlatformAdapter):
             self._record_webhook_anomaly(remote_ip, "400")
             return web.json_response({"code": 400, "msg": "invalid json"}, status=400)
 
+        if not isinstance(payload, dict):
+            self._record_webhook_anomaly(remote_ip, "400")
+            return web.json_response({"code": 400, "msg": "payload must be a JSON object"}, status=400)
+
         # Verification token check — second layer of defence beyond signature (matches openclaw).
         if self._verification_token:
             header = payload.get("header") or {}

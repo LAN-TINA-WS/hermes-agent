@@ -33,6 +33,8 @@ loop detection, which is a different concern.
 from __future__ import annotations
 
 import os
+import posixpath
+import sys
 import threading
 import time
 from collections import defaultdict
@@ -56,6 +58,33 @@ _MAX_PATHS_PER_AGENT = 4096
 _MAX_GLOBAL_WRITERS = 4096
 
 
+def _is_posix_container_path(raw: str) -> bool:
+    """Return True for POSIX-rooted container paths like ``/workspace/Foo.py``."""
+    return raw.startswith("/") and not raw.startswith("//")
+
+
+def _norm_path_key(path: str | Path, *, container_paths: bool = False) -> str:
+    """Return the canonical in-memory lookup key for *path*.
+
+    Only folds case via ``os.path.normcase`` on native Windows host paths when
+    ``container_paths`` is False and the path is not an obvious POSIX container
+    mount path. Container POSIX paths and POSIX hosts never invoke
+    ``os.path.normcase``.
+    """
+    raw = str(path)
+    if container_paths or _is_posix_container_path(raw):
+        return posixpath.normpath(raw)
+    if sys.platform == "win32":
+        normed = os.path.normpath(raw)
+        if os.name == "nt" and os.path.isabs(normed):
+            try:
+                normed = str(Path(normed).resolve(strict=False))
+            except (OSError, RuntimeError, ValueError):
+                pass
+        return os.path.normcase(normed)
+    return os.path.normpath(raw)
+
+
 class FileStateRegistry:
     """Process-wide coordinator for cross-agent file edits."""
 
@@ -67,22 +96,23 @@ class FileStateRegistry:
         self._state_lock = threading.Lock()  # guards _reads + _last_writer
 
     # ── Path lock management ────────────────────────────────────────
-    def _lock_for(self, resolved: str) -> threading.Lock:
+    def _lock_for(self, resolved: str, *, container_paths: bool = False) -> threading.Lock:
+        key = _norm_path_key(resolved, container_paths=container_paths)
         with self._meta_lock:
-            lock = self._path_locks.get(resolved)
+            lock = self._path_locks.get(key)
             if lock is None:
                 lock = threading.Lock()
-                self._path_locks[resolved] = lock
+                self._path_locks[key] = lock
             return lock
 
     @contextmanager
-    def lock_path(self, resolved: str):
+    def lock_path(self, resolved: str, *, container_paths: bool = False):
         """Acquire the per-path lock for a read→modify→write section.
 
         Same process, same filesystem — threads on the same path serialize.
         Different paths proceed in parallel.
         """
-        lock = self._lock_for(resolved)
+        lock = self._lock_for(resolved, container_paths=container_paths)
         lock.acquire()
         try:
             yield
@@ -97,6 +127,7 @@ class FileStateRegistry:
         *,
         partial: bool = False,
         mtime: Optional[float] = None,
+        container_paths: bool = False,
     ) -> None:
         if _disabled():
             return
@@ -105,10 +136,11 @@ class FileStateRegistry:
                 mtime = os.path.getmtime(resolved)
             except OSError:
                 return
+        key = _norm_path_key(resolved, container_paths=container_paths)
         now = time.time()
         with self._state_lock:
             agent_reads = self._reads[task_id]
-            agent_reads[resolved] = (float(mtime), now, bool(partial))
+            agent_reads[key] = (float(mtime), now, bool(partial))
             _cap_dict(agent_reads, _MAX_PATHS_PER_AGENT)
 
     def note_write(
@@ -117,6 +149,7 @@ class FileStateRegistry:
         resolved: str,
         *,
         mtime: Optional[float] = None,
+        container_paths: bool = False,
     ) -> None:
         """Record a successful write.
 
@@ -131,15 +164,22 @@ class FileStateRegistry:
                 mtime = os.path.getmtime(resolved)
             except OSError:
                 return
+        key = _norm_path_key(resolved, container_paths=container_paths)
         now = time.time()
         with self._state_lock:
-            self._last_writer[resolved] = (task_id, now)
+            self._last_writer[key] = (task_id, now)
             _cap_dict(self._last_writer, _MAX_GLOBAL_WRITERS)
             # Writer's own view is now up-to-date.
-            self._reads[task_id][resolved] = (float(mtime), now, False)
+            self._reads[task_id][key] = (float(mtime), now, False)
             _cap_dict(self._reads[task_id], _MAX_PATHS_PER_AGENT)
 
-    def check_stale(self, task_id: str, resolved: str) -> Optional[str]:
+    def check_stale(
+        self,
+        task_id: str,
+        resolved: str,
+        *,
+        container_paths: bool = False,
+    ) -> Optional[str]:
         """Return a model-facing warning if this write would be stale.
 
         Three staleness classes, in order of severity:
@@ -153,9 +193,10 @@ class FileStateRegistry:
         """
         if _disabled():
             return None
+        key = _norm_path_key(resolved, container_paths=container_paths)
         with self._state_lock:
-            stamp = self._reads.get(task_id, {}).get(resolved)
-            last_writer = self._last_writer.get(resolved)
+            stamp = self._reads.get(task_id, {}).get(key)
+            last_writer = self._last_writer.get(key)
 
         # Case 3: never read AND we have no write record — net-new file or
         # first touch by this agent.  Let existing _check_sensitive_path
@@ -220,6 +261,8 @@ class FileStateRegistry:
         exclude_task_id: str,
         since_ts: float,
         paths: Iterable[str],
+        *,
+        container_paths: bool = False,
     ) -> Dict[str, List[str]]:
         """Return ``{writer_task_id: [paths]}`` for writes done after
         ``since_ts`` by agents OTHER than ``exclude_task_id``.
@@ -229,7 +272,7 @@ class FileStateRegistry:
         """
         if _disabled():
             return {}
-        paths_set = set(paths)
+        paths_set = {_norm_path_key(str(p), container_paths=container_paths) for p in paths}
         out: Dict[str, List[str]] = defaultdict(list)
         with self._state_lock:
             for p, (writer_tid, ts) in self._last_writer.items():
@@ -292,28 +335,67 @@ def _cap_dict(d: dict, limit: int) -> None:
 
 
 # ── Convenience wrappers (short names used at call sites) ────────────
-def record_read(task_id: str, resolved_or_path: str | Path, *, partial: bool = False) -> None:
-    _registry.record_read(task_id, str(resolved_or_path), partial=partial)
+def record_read(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    partial: bool = False,
+    container_paths: bool = False,
+) -> None:
+    _registry.record_read(
+        task_id,
+        str(resolved_or_path),
+        partial=partial,
+        container_paths=container_paths,
+    )
 
 
-def note_write(task_id: str, resolved_or_path: str | Path) -> None:
-    _registry.note_write(task_id, str(resolved_or_path))
+def note_write(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    container_paths: bool = False,
+) -> None:
+    _registry.note_write(
+        task_id,
+        str(resolved_or_path),
+        container_paths=container_paths,
+    )
 
 
-def check_stale(task_id: str, resolved_or_path: str | Path) -> Optional[str]:
-    return _registry.check_stale(task_id, str(resolved_or_path))
+def check_stale(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    container_paths: bool = False,
+) -> Optional[str]:
+    return _registry.check_stale(
+        task_id,
+        str(resolved_or_path),
+        container_paths=container_paths,
+    )
 
 
-def lock_path(resolved_or_path: str | Path):
-    return _registry.lock_path(str(resolved_or_path))
+def lock_path(resolved_or_path: str | Path, *, container_paths: bool = False):
+    return _registry.lock_path(
+        str(resolved_or_path),
+        container_paths=container_paths,
+    )
 
 
 def writes_since(
     exclude_task_id: str,
     since_ts: float,
     paths: Iterable[str | Path],
+    *,
+    container_paths: bool = False,
 ) -> Dict[str, List[str]]:
-    return _registry.writes_since(exclude_task_id, since_ts, [str(p) for p in paths])
+    return _registry.writes_since(
+        exclude_task_id,
+        since_ts,
+        [str(p) for p in paths],
+        container_paths=container_paths,
+    )
 
 
 def known_reads(task_id: str) -> List[str]:

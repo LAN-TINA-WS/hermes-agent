@@ -697,85 +697,96 @@ class ComputeHost:
         history = frame.get("history") if isinstance(frame.get("history"), list) else []
         profile_home = str(frame.get("profile_home") or "")
         session_db = None
+        session_db_transferred = False
         home_token = None
         secret_token = None
         try:
-            if profile_home:
-                from hermes_constants import set_hermes_home_override
-                from agent.secret_scope import build_profile_secret_scope, set_secret_scope
-                from hermes_state import SessionDB
-
-                home_token = set_hermes_home_override(profile_home)
-                secret_token = set_secret_scope(build_profile_secret_scope(Path(profile_home)))
-                session_db = SessionDB(db_path=Path(profile_home) / "state.db")
-            agent = server._make_agent(
-                sid,
-                key,
-                session_id=key,
-                model_override=frame.get("model_override"),
-                reasoning_config_override=frame.get("reasoning_config_override"),
-                service_tier_override=frame.get("service_tier_override"),
-                platform_override=frame.get("source"),
-                session_db=session_db,
-            )
-        finally:
-            if home_token is not None:
-                try:
-                    from hermes_constants import reset_hermes_home_override
-                    from agent.secret_scope import reset_secret_scope
-
-                    reset_hermes_home_override(home_token)
-                    reset_secret_scope(secret_token)
-                except Exception:
-                    pass
-        try:
-            from tui_gateway.transport import bind_transport, reset_transport
-
-            token = bind_transport(self._transport)
             try:
-                server._init_session(
+                if profile_home:
+                    from hermes_constants import set_hermes_home_override
+                    from agent.secret_scope import build_profile_secret_scope, set_secret_scope
+                    from hermes_state import SessionDB
+
+                    home_token = set_hermes_home_override(profile_home)
+                    secret_token = set_secret_scope(build_profile_secret_scope(Path(profile_home)))
+                    session_db = SessionDB(db_path=Path(profile_home) / "state.db")
+                agent = server._make_agent(
                     sid,
                     key,
-                    agent,
-                    list(history),
-                    cols=int(frame.get("cols") or 80),
-                    cwd=str(frame.get("cwd") or "") or None,
+                    session_id=key,
+                    model_override=frame.get("model_override"),
+                    reasoning_config_override=frame.get("reasoning_config_override"),
+                    service_tier_override=frame.get("service_tier_override"),
+                    platform_override=frame.get("source"),
                     session_db=session_db,
-                    source=frame.get("source"),
                 )
             finally:
-                reset_transport(token)
-        except Exception:
-            # If _init_session's side machinery (slash worker, approval notify) is
-            # unavailable, keep a minimal host-owned session rather than failing
-            # the turn after the expensive agent build succeeded.
-            server._sessions[sid] = {
-                "agent": agent,
-                "session_key": key,
-                "history": list(history),
-                "history_lock": threading.Lock(),
-                "history_version": int(frame.get("history_version") or 0),
-                "inflight_turn": None,
-                "created_at": time.time(),
-                "last_active": time.time(),
-                "running": False,
-                "attached_images": [],
-                "image_counter": 0,
-                "cwd": str(frame.get("cwd") or os.getcwd()),
-                "cols": int(frame.get("cols") or 80),
-                "slash_worker": None,
-                "show_reasoning": server._load_show_reasoning(),
-                "tool_progress_mode": server._load_tool_progress_mode(),
-                "edit_snapshots": {},
-                "tool_started_at": {},
-                "model_override": frame.get("model_override"),
-                "source": (
-                    server._resolve_session_source(frame.get("source"))
-                    if hasattr(server, "_resolve_session_source")
-                    else str(frame.get("source") or "tui")
-                ),
-                "transport": self._transport,
-            }
+                if home_token is not None:
+                    try:
+                        from hermes_constants import reset_hermes_home_override
+                        from agent.secret_scope import reset_secret_scope
+
+                        reset_hermes_home_override(home_token)
+                        reset_secret_scope(secret_token)
+                    except Exception:
+                        pass
+            try:
+                from tui_gateway.transport import bind_transport, reset_transport
+
+                token = bind_transport(self._transport)
+                try:
+                    server._init_session(
+                        sid,
+                        key,
+                        agent,
+                        list(history),
+                        cols=int(frame.get("cols") or 80),
+                        cwd=str(frame.get("cwd") or "") or None,
+                        session_db=session_db,
+                        source=frame.get("source"),
+                    )
+                finally:
+                    reset_transport(token)
+                session_db_transferred = True
+            except Exception:
+                # If _init_session's side machinery (slash worker, approval notify) is
+                # unavailable, keep a minimal host-owned session rather than failing
+                # the turn after the expensive agent build succeeded.
+                server._sessions[sid] = {
+                    "agent": agent,
+                    "session_key": key,
+                    "history": list(history),
+                    "history_lock": threading.Lock(),
+                    "history_version": int(frame.get("history_version") or 0),
+                    "inflight_turn": None,
+                    "created_at": time.time(),
+                    "last_active": time.time(),
+                    "running": False,
+                    "attached_images": [],
+                    "image_counter": 0,
+                    "cwd": str(frame.get("cwd") or os.getcwd()),
+                    "cols": int(frame.get("cols") or 80),
+                    "slash_worker": None,
+                    "show_reasoning": server._load_show_reasoning(),
+                    "tool_progress_mode": server._load_tool_progress_mode(),
+                    "edit_snapshots": {},
+                    "tool_started_at": {},
+                    "model_override": frame.get("model_override"),
+                    "source": (
+                        server._resolve_session_source(frame.get("source"))
+                        if hasattr(server, "_resolve_session_source")
+                        else str(frame.get("source") or "tui")
+                    ),
+                    "transport": self._transport,
+                    "_owned_session_db": session_db if session_db is not None else None,
+                }
+                session_db_transferred = True
+        finally:
+            if session_db is not None and not session_db_transferred:
+                try:
+                    session_db.close()
+                except Exception:
+                    pass
         session = server._sessions[sid]
         session["transport"] = self._transport
         session["profile_home"] = profile_home or session.get("profile_home")

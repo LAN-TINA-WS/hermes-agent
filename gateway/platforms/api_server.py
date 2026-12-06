@@ -3958,10 +3958,9 @@ class APIServerAdapter(BasePlatformAdapter):
             return limited
 
         # Parse request body
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, Exception):
-            return web.json_response(_openai_error("Invalid JSON in request body"), status=400)
+        body, body_err = await self._read_json_body(request)
+        if body_err is not None:
+            return body_err
 
         messages = body.get("messages")
         if not messages or not isinstance(messages, list):
@@ -5125,13 +5124,9 @@ class APIServerAdapter(BasePlatformAdapter):
             return key_err
 
         # Parse request body
-        try:
-            body = await request.json()
-        except (json.JSONDecodeError, Exception):
-            return web.json_response(
-                {"error": {"message": "Invalid JSON in request body", "type": "invalid_request_error"}},
-                status=400,
-            )
+        body, body_err = await self._read_json_body(request)
+        if body_err is not None:
+            return body_err
 
         raw_input = body.get("input")
         if raw_input is None:
@@ -5524,6 +5519,11 @@ class APIServerAdapter(BasePlatformAdapter):
             return cron_err
         try:
             body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON in request body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+        try:
             name = (body.get("name") or "").strip()
             schedule = (body.get("schedule") or "").strip()
             prompt = body.get("prompt", "")
@@ -5600,6 +5600,11 @@ class APIServerAdapter(BasePlatformAdapter):
             return id_err
         try:
             body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON in request body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+        try:
             # Whitelist allowed fields to prevent arbitrary key injection
             sanitized = {k: v for k, v in body.items() if k in self._UPDATE_ALLOWED_FIELDS}
             if not sanitized:
@@ -5763,8 +5768,18 @@ class APIServerAdapter(BasePlatformAdapter):
             try:
                 body = await request.json()
             except Exception:
+                raw_text = ""
+                if hasattr(request, "text"):
+                    try:
+                        raw_text = await request.text()
+                    except Exception:
+                        raw_text = ""
+                if raw_text and raw_text.strip():
+                    return web.json_response({"error": "Invalid JSON in request body"}, status=400)
                 body = {}
-            job_id = (body or {}).get("job_id")
+            if not isinstance(body, dict):
+                return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+            job_id = body.get("job_id")
             if not job_id:
                 return web.json_response({"error": "missing job_id"}, status=400)
 
@@ -5772,10 +5787,11 @@ class APIServerAdapter(BasePlatformAdapter):
             provider = resolve_cron_scheduler()
 
             loop = asyncio.get_running_loop()
+            adapters = getattr(self.gateway_runner, "adapters", None) if self.gateway_runner is not None else None
             # Fire in the background (202 immediately). fire_due claims via the
             # store CAS, so a retry while this is in flight is de-duped.
             task = asyncio.create_task(
-                asyncio.to_thread(provider.fire_due, job_id, adapters=None, loop=loop)
+                asyncio.to_thread(provider.fire_due, job_id, adapters=adapters, loop=loop)
             )
             reservation["detached"] = True
             task.add_done_callback(
@@ -6384,10 +6400,9 @@ class APIServerAdapter(BasePlatformAdapter):
         if limited is not None:
             return limited
 
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(_openai_error("Invalid JSON"), status=400)
+        body, body_err = await self._read_json_body(request)
+        if body_err is not None:
+            return body_err
 
         raw_input = body.get("input")
         if not raw_input:
@@ -6867,10 +6882,9 @@ class APIServerAdapter(BasePlatformAdapter):
                 status=404,
             )
 
-        try:
-            body = await request.json()
-        except Exception:
-            return web.json_response(_openai_error("Invalid JSON"), status=400)
+        body, body_err = await self._read_json_body(request)
+        if body_err is not None:
+            return body_err
 
         raw_choice = str(body.get("choice", "")).strip().lower()
         aliases = {"approve": "once", "approved": "once", "allow": "once"}
@@ -7121,15 +7135,6 @@ class APIServerAdapter(BasePlatformAdapter):
             if self.gateway_runner is not None:
                 self._app["gateway_runner"] = self.gateway_runner
 
-            # Start background sweep to clean up orphaned (unconsumed) run streams
-            sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
-            try:
-                self._background_tasks.add(sweep_task)
-            except TypeError:
-                pass
-            if hasattr(sweep_task, "add_done_callback"):
-                sweep_task.add_done_callback(self._background_tasks.discard)
-
             # Loud warning when a network-accessible API server runs against an
             # unsandboxed local terminal backend. The API server can drive the
             # agent's terminal/file tools as the host user; on a public bind
@@ -7210,6 +7215,15 @@ class APIServerAdapter(BasePlatformAdapter):
                 )
                 return False
 
+            # Start background sweep only after the socket is successfully bound
+            sweep_task = asyncio.create_task(self._sweep_orphaned_runs())
+            try:
+                self._background_tasks.add(sweep_task)
+            except TypeError:
+                pass
+            if hasattr(sweep_task, "add_done_callback"):
+                sweep_task.add_done_callback(self._background_tasks.discard)
+
             self._mark_connected()
             logger.info(
                 "[%s] API server listening on http://%s:%d (model: %s)",
@@ -7218,8 +7232,37 @@ class APIServerAdapter(BasePlatformAdapter):
             return True
 
         except Exception as e:
+            await self._cancel_background_tasks()
+            if self._site is not None:
+                try:
+                    await self._site.stop()
+                except Exception:
+                    pass
+                self._site = None
+            if self._runner is not None:
+                try:
+                    await self._runner.cleanup()
+                except Exception:
+                    pass
+                self._runner = None
             logger.error("[%s] Failed to start API server: %s", self.name, e)
             return False
+
+    async def _cancel_background_tasks(self) -> None:
+        """Cancel and await all tracked background tasks."""
+        bg_tasks = getattr(self, "_background_tasks", None)
+        if not bg_tasks:
+            return
+        tasks = list(bg_tasks)
+        bg_tasks.clear()
+        for task in tasks:
+            if hasattr(task, "done") and not task.done():
+                task.cancel()
+            elif not hasattr(task, "done") and hasattr(task, "cancel"):
+                task.cancel()
+        awaitable_tasks = [t for t in tasks if asyncio.isfuture(t) or asyncio.iscoroutine(t)]
+        if awaitable_tasks:
+            await asyncio.gather(*awaitable_tasks, return_exceptions=True)
 
     async def disconnect(self) -> None:
         """Stop the aiohttp web server and release all owned resources.
@@ -7234,6 +7277,7 @@ class APIServerAdapter(BasePlatformAdapter):
         (OSError: [Errno 24] Too many open files, #37011).
         """
         self._mark_disconnected()
+        await self._cancel_background_tasks()
         if self._response_store is not None:
             try:
                 self._response_store.close()

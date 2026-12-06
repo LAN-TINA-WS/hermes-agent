@@ -2064,8 +2064,8 @@ class SessionSearchMixin:
             and not is_cjk
             and not (bool(role_filter) and "tool" in role_filter)
         ):
-            _fb_query = query.strip('"').strip()
-            if self._fts_cjk_available:
+            _fb_query = query.strip()
+            if _fb_query and self._fts_cjk_available:
                 cjk_fb = self._run_trigram_search(
                     _fb_query,
                     table="messages_fts_cjk",
@@ -2081,6 +2081,7 @@ class SessionSearchMixin:
                     matches = cjk_fb
             if (
                 not matches
+                and _fb_query
                 and self._trigram_available
                 and self._trigram_eligible_tokens(query)
             ):

@@ -356,9 +356,12 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
 
       lastEscRef.current = isDouble ? 0 : now
 
-      if (isDouble && (cState.input || cState.inputBuf.length)) {
-        if (cState.input.trim()) {
-          cActions.pushHistory(cState.input)
+      const liveCtrl = cRefs.liveInputRef?.current
+      const liveInput = liveCtrl ? liveCtrl.getLiveValue() : cState.input
+
+      if (isDouble && (liveInput || cState.inputBuf.length)) {
+        if (liveInput.trim()) {
+          cActions.pushHistory(liveInput)
         }
 
         cActions.clearIn()
@@ -620,7 +623,10 @@ export function useInputHandlers(ctx: InputHandlerContext): InputHandlerResult {
         })
       }
 
-      if (cState.input || cState.inputBuf.length) {
+      const liveCtrl = cRefs.liveInputRef?.current
+      const liveInput = liveCtrl ? liveCtrl.getLiveValue() : cState.input
+
+      if (liveInput || cState.inputBuf.length) {
         return cActions.clearIn()
       }
 

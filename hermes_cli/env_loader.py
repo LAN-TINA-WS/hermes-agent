@@ -482,7 +482,17 @@ def load_hermes_dotenv(
     """
     loaded: list[Path] = []
 
-    home_path = Path(hermes_home or os.getenv("HERMES_HOME", Path.home() / ".hermes"))
+    explicit_home = str(hermes_home).strip() if hermes_home is not None else ""
+    if explicit_home:
+        home_path = Path(hermes_home)
+    else:
+        env_home = os.getenv("HERMES_HOME", "").strip()
+        if env_home:
+            home_path = Path(env_home)
+        else:
+            from hermes_constants import get_hermes_home
+
+            home_path = get_hermes_home()
     user_env = home_path / ".env"
     project_env_path = Path(project_env) if project_env else None
 

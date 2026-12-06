@@ -12,6 +12,7 @@ import asyncio
 import atexit
 import concurrent.futures
 import contextvars
+import inspect
 import json
 import logging
 import os
@@ -4452,7 +4453,11 @@ def tick(
             logger.warning("Cron tick skipped — interpreter is shutting down")
             return 0
 
-        due_jobs = get_due_jobs()
+        running_ids = get_running_job_ids()
+        if running_ids and "skip_job_ids" in inspect.signature(get_due_jobs).parameters:
+            due_jobs = get_due_jobs(skip_job_ids=running_ids)
+        else:
+            due_jobs = get_due_jobs()
 
         if not due_jobs:
             # Idle tick: skip config load + pool partitioning entirely

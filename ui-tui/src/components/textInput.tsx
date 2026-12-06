@@ -638,12 +638,37 @@ const isPasteResultPromise = (
   value: PasteResult | Promise<PasteResult> | null | undefined
 ): value is Promise<PasteResult> => !!value && typeof (value as PromiseLike<PasteResult>).then === 'function'
 
+const activeLiveControls: TextInputLiveControl[] = []
+
+export function getActiveTextInputLiveControl(): null | TextInputLiveControl {
+  return activeLiveControls.at(-1) ?? null
+}
+
+function registerLiveControl(control: TextInputLiveControl): void {
+  const idx = activeLiveControls.indexOf(control)
+
+  if (idx !== -1) {
+    activeLiveControls.splice(idx, 1)
+  }
+
+  activeLiveControls.push(control)
+}
+
+function unregisterLiveControl(control: TextInputLiveControl): void {
+  const idx = activeLiveControls.indexOf(control)
+
+  if (idx !== -1) {
+    activeLiveControls.splice(idx, 1)
+  }
+}
+
 export function TextInput({
   columns = 80,
   value,
   onChange,
   onPaste,
   onSubmit,
+  liveControlRef,
   mask,
   mouseApiRef,
   voiceRecordKey = DEFAULT_VOICE_RECORD_KEY,
@@ -654,6 +679,7 @@ export function TextInput({
 }: TextInputProps) {
   const [cur, setCur] = useState(value.length)
   const [sel, setSel] = useState<null | { end: number; start: number }>(null)
+  const [, setSyncRevision] = useState(0)
   const fwdDel = useFwdDelete(focus)
   const termFocus = useTerminalFocus()
   const { stdout } = useStdout()
@@ -662,6 +688,8 @@ export function TextInput({
   const curRef = useRef(cur)
   const selRef = useRef<null | { end: number; start: number }>(null)
   const vRef = useRef(value)
+  const lastExternalValueRef = useRef(value)
+  const awaitingEchoValueRef = useRef<null | string>(null)
   const self = useRef(false)
   const mountedRef = useRef(true)
   const keyBurstTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -682,7 +710,7 @@ export function TextInput({
   cbSubmit.current = onSubmit
   cbPaste.current = onPaste
 
-  const raw = self.current ? vRef.current : value
+  const raw = pendingParentValue.current !== null || self.current ? vRef.current : value
   const display = mask ? raw.replace(/[^\n]/g, mask[0] ?? '*') : raw
 
   const selected = useMemo(
@@ -766,17 +794,42 @@ export function TextInput({
   }, [cur, display, focus, nativeCursor, placeholder, placeholderColor, selected])
 
   useEffect(() => {
-    if (self.current) {
+    if (value === lastExternalValueRef.current) {
+      return
+    }
+
+    if (self.current && value === awaitingEchoValueRef.current) {
       self.current = false
-    } else {
-      setCur(value.length)
-      setSel(null)
-      curRef.current = value.length
-      selRef.current = null
-      vRef.current = value
-      lineWidthRef.current = stringWidth(value.includes('\n') ? value.slice(value.lastIndexOf('\n') + 1) : value)
-      undo.current = []
-      redo.current = []
+      awaitingEchoValueRef.current = null
+      lastExternalValueRef.current = value
+
+      return
+    }
+
+    const hadStaleDraft = pendingParentValue.current !== null || self.current
+
+    clearPendingParentChange()
+    cancelLocalRender()
+
+    if (keyBurstTimer.current) {
+      clearTimeout(keyBurstTimer.current)
+      keyBurstTimer.current = null
+    }
+
+    self.current = false
+    awaitingEchoValueRef.current = null
+    lastExternalValueRef.current = value
+    setCur(value.length)
+    setSel(null)
+    curRef.current = value.length
+    selRef.current = null
+    vRef.current = value
+    lineWidthRef.current = stringWidth(value.includes('\n') ? value.slice(value.lastIndexOf('\n') + 1) : value)
+    undo.current = []
+    redo.current = []
+
+    if (hadStaleDraft) {
+      setSyncRevision(n => n + 1)
     }
   }, [value])
 
@@ -829,6 +882,15 @@ export function TextInput({
     }
   }, [])
 
+  const clearPendingParentChange = () => {
+    if (parentChangeTimer.current) {
+      clearTimeout(parentChangeTimer.current)
+      parentChangeTimer.current = null
+    }
+
+    pendingParentValue.current = null
+  }
+
   const flushParentChange = () => {
     if (parentChangeTimer.current) {
       clearTimeout(parentChangeTimer.current)
@@ -839,6 +901,14 @@ export function TextInput({
     pendingParentValue.current = null
 
     if (next !== null) {
+      if (next === lastExternalValueRef.current) {
+        self.current = false
+        awaitingEchoValueRef.current = null
+
+        return
+      }
+
+      awaitingEchoValueRef.current = next
       self.current = true
       cbChange.current(next)
     }
@@ -860,6 +930,59 @@ export function TextInput({
       localRenderTimer.current = null
     }
   }
+
+  const liveControl = useMemo<TextInputLiveControl>(
+    () => ({
+      clearLive: () => {
+        clearPendingParentChange()
+        cancelLocalRender()
+
+        if (keyBurstTimer.current) {
+          clearTimeout(keyBurstTimer.current)
+          keyBurstTimer.current = null
+        }
+
+        self.current = false
+        awaitingEchoValueRef.current = null
+        vRef.current = ''
+        curRef.current = 0
+        selRef.current = null
+        lineWidthRef.current = 0
+        undo.current = []
+        redo.current = []
+        setCur(0)
+        setSel(null)
+        setSyncRevision(n => n + 1)
+      },
+      getLiveValue: () => vRef.current
+    }),
+    []
+  )
+
+  if (liveControlRef) {
+    liveControlRef.current = liveControl
+  }
+
+  useEffect(() => {
+    if (!focus) {
+      return
+    }
+
+    registerLiveControl(liveControl)
+
+    return () => {
+      unregisterLiveControl(liveControl)
+    }
+  }, [focus, liveControl])
+
+  useEffect(
+    () => () => {
+      if (liveControlRef && liveControlRef.current === liveControl) {
+        liveControlRef.current = null
+      }
+    },
+    [liveControl, liveControlRef]
+  )
 
   const scheduleLocalRender = () => {
     if (localRenderTimer.current) {
@@ -922,11 +1045,17 @@ export function TextInput({
 
     if (next !== prev) {
       if (syncParent) {
-        flushParentChange()
-        self.current = true
-        cbChange.current(next)
+        clearPendingParentChange()
+
+        if (next === lastExternalValueRef.current) {
+          self.current = false
+          awaitingEchoValueRef.current = null
+        } else {
+          awaitingEchoValueRef.current = next
+          self.current = true
+          cbChange.current(next)
+        }
       } else {
-        self.current = true
         scheduleParentChange(next)
       }
     }
@@ -1525,11 +1654,17 @@ export interface PasteEvent {
   value: string
 }
 
+export interface TextInputLiveControl {
+  clearLive: () => void
+  getLiveValue: () => string
+}
+
 interface TextInputProps {
   /** Hex color for typed text (theme text); terminal default when omitted. */
   color?: string
   columns?: number
   focus?: boolean
+  liveControlRef?: MutableRefObject<null | TextInputLiveControl>
   mask?: string
   mouseApiRef?: MutableRefObject<null | TextInputMouseApi>
   onChange: (v: string) => void

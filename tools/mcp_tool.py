@@ -3290,21 +3290,78 @@ class MCPServerTask:
         registry-owned before its first successful session, so ownership also
         authorizes its first publication.
         """
-        if self._registered_tool_names:
-            return
         if not self._ready.is_set():
             with _lock:
                 if _servers.get(self.name) is not self:
                     return
-        self._registered_tool_names = _register_server_tools(
-            self.name, self, self._config
-        )
-        # A retained initial-failure server that just published tools has
-        # recovered: drop its stale connect error so status surfaces stop
-        # reporting it as failed.
+
+        config = self._config or {}
+        old_tool_names = set(self._registered_tool_names or ())
+
+        if old_tool_names:
+            tools_filter = config.get("tools") or {}
+            include_set = _normalize_name_filter(
+                tools_filter.get("include"), f"mcp_servers.{self.name}.tools.include"
+            )
+            exclude_set = _normalize_name_filter(
+                tools_filter.get("exclude"), f"mcp_servers.{self.name}.tools.exclude"
+            )
+
+            def _should_register(tool_name: str) -> bool:
+                if include_set:
+                    return matches_name_filter(tool_name, include_set)
+                if exclude_set:
+                    return not matches_name_filter(tool_name, exclude_set)
+                return True
+
+            origins_by_name: Dict[str, set[str]] = {}
+            for mcp_tool in self._tools:
+                if not _should_register(mcp_tool.name):
+                    continue
+                rname = mcp_prefixed_tool_name(self.name, mcp_tool.name)
+                origins_by_name.setdefault(rname, set()).add(
+                    f"tool {mcp_tool.name!r}"
+                )
+            for entry in _select_utility_schemas(self.name, self, config):
+                rname = entry["schema"]["name"]
+                origins_by_name.setdefault(rname, set()).add(
+                    f"generated utility {entry['handler_key']!r}"
+                )
+            expected_names = {
+                rname for rname, origins in origins_by_name.items() if len(origins) == 1
+            }
+
+            if old_tool_names != expected_names:
+                from tools.registry import registry
+
+                toolset_name = f"mcp-{self.name}"
+                for tool_name in old_tool_names - expected_names:
+                    if registry.get_toolset_for_tool(tool_name) != toolset_name:
+                        continue
+                    registry.deregister(tool_name)
+                    _forget_mcp_tool_server(tool_name)
+                registered_names = _register_server_tools(
+                    self.name, self, config
+                )
+                registered_name_set = set(registered_names)
+                for tool_name in old_tool_names - registered_name_set:
+                    if registry.get_toolset_for_tool(tool_name) != toolset_name:
+                        continue
+                    registry.deregister(tool_name)
+                    _forget_mcp_tool_server(tool_name)
+                self._registered_tool_names = registered_names
+        else:
+            self._registered_tool_names = _register_server_tools(
+                self.name, self, config
+            )
+
+        # A retained initial-failure or parked server that just published tools
+        # has recovered: drop its stale connect error and backoff cooldown so
+        # status surfaces and future discoveries treat it as healthy.
         with _lock:
-            if _servers.get(self.name) is self:
+            if _servers.get(self.name) in (self, None):
                 _server_connect_errors.pop(self.name, None)
+                _clear_connect_failure(self.name)
 
     async def run(self, config: dict):
         """Long-lived coroutine: connect, discover tools, wait, disconnect.
@@ -6884,7 +6941,9 @@ def register_mcp_servers(servers: Dict[str, dict]) -> List[str]:
         stale_cached = [
             _servers[k]
             for k in servers
-            if k in _servers and getattr(_servers[k], "session", None) is None
+            if k in _servers
+            and getattr(_servers[k], "session", None) is None
+            and not _connect_cooldown_active(k)
         ]
         _server_connecting.update(new_servers)
         for srv_name in new_servers:

@@ -201,6 +201,7 @@ import {
   revalidatePooledRemoteBackends,
   revalidateRemoteConnection
 } from './remote-liveness'
+import { collectAllowedResourceOriginsFromSources } from './resource-origins'
 import {
   buildSessionWindowUrl,
   chatWindowWebPreferences,
@@ -5103,31 +5104,18 @@ function sniffImageExtFromBuffer(buffer: Buffer): string | null {
 }
 
 function collectAllowedResourceOrigins(): string[] {
-  const origins: string[] = []
-
-  for (const entry of backendPool.values()) {
-    if (entry?.port) {
-      origins.push(`http://127.0.0.1:${entry.port}`)
-    }
-  }
+  let connectionConfig: ReturnType<typeof readDesktopConnectionConfig> | null = null
 
   try {
-    const cfg = readDesktopConnectionConfig()
-    const candidates = [
-      cfg?.remoteUrl,
-      cfg?.profiles && Object.values(cfg.profiles).map((p: any) => p?.remoteUrl)
-    ].flat()
-
-    for (const candidate of candidates) {
-      if (typeof candidate === 'string' && candidate.trim()) {
-        origins.push(candidate.trim())
-      }
-    }
+    connectionConfig = readDesktopConnectionConfig()
   } catch {
     // Best-effort origin allowlist collection.
   }
 
-  return origins
+  return collectAllowedResourceOriginsFromSources({
+    poolEntries: backendPool.values(),
+    connectionConfig
+  })
 }
 
 async function resourceBufferFromUrl(rawUrl) {

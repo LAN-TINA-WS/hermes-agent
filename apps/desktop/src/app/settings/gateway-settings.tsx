@@ -202,6 +202,7 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
   // behavior); a profile name = that profile's per-profile remote override, so
   // each profile can point at its own backend.
   const [scope, setScope] = useState<null | string>(null)
+  const [loadedScope, setLoadedScope] = useState<string | null | undefined>(undefined)
   const profiles = useStore($profiles)
 
   useEffect(() => {
@@ -220,16 +221,26 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
     const desktop = window.hermesDesktop
 
     if (!desktop?.getConnectionConfig) {
+      setLoadedScope(scope)
       setLoading(false)
 
       return () => void (cancelled = true)
     }
 
     setLoading(true)
-    // Clear scope-local entry state so a token from one scope can't leak into
-    // the next when switching profiles.
+    // Clear scope-local entry, saved config, and Cloud panel context so state
+    // from one scope (mode, token, org, discovered agents) cannot leak into the
+    // next when switching profiles.
+    setState(EMPTY_STATE)
+    setConnectedCloudUrl('')
+    setSshCustomHost(false)
     setRemoteToken('')
     setLastTest(null)
+    setCloudAgents([])
+    setCloudOrgs([])
+    setCloudOrg(null)
+    setCloudDiscover('idle')
+    setCloudConnectingId(null)
 
     desktop
       .getConnectionConfig(scope)
@@ -240,9 +251,14 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
 
         acceptSavedConfig(config)
       })
-      .catch(err => notifyError(err, g.failedLoad))
+      .catch(err => {
+        if (!cancelled) {
+          notifyError(err, g.failedLoad)
+        }
+      })
       .finally(() => {
         if (!cancelled) {
+          setLoadedScope(scope)
           setLoading(false)
         }
       })
@@ -418,6 +434,7 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
   }, [
     scope,
     state.mode,
+    state.cloudOrg,
     state.sshHost,
     state.sshUser,
     state.sshPort,
@@ -690,7 +707,7 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
   // On entering cloud mode (or scope change), read the portal session status and
   // auto-discover when already signed in, so the picker is populated on open.
   useEffect(() => {
-    if (state.mode !== 'cloud') {
+    if (loading || loadedScope !== scope || state.mode !== 'cloud') {
       return
     }
 
@@ -736,8 +753,8 @@ export function GatewaySettings({ embedded = false }: { embedded?: boolean } = {
       })
 
     return () => void (cancelled = true)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload on mode/scope change only
-  }, [state.mode, scope])
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- reload on mode/scope/org change once scope config finishes loading
+  }, [state.mode, scope, loading, loadedScope, state.cloudOrg])
 
   const cloudSignIn = async () => {
     const desktop = window.hermesDesktop

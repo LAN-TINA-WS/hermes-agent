@@ -253,9 +253,16 @@ class A2ARequestHandler(BaseHTTPRequestHandler):
 
         try:
             length = int(self.headers.get("Content-Length", 0))
-            if length > _MAX_BODY:
-                self._json(413, protocol.jsonrpc_error(None, protocol.ERR_PARSE, "payload too large"))
-                return
+        except Exception:
+            self._json(400, protocol.jsonrpc_error(None, protocol.ERR_PARSE, "parse error"))
+            return
+        if length < 0:
+            self._json(400, protocol.jsonrpc_error(None, protocol.ERR_PARSE, "invalid content-length"))
+            return
+        if length > _MAX_BODY:
+            self._json(413, protocol.jsonrpc_error(None, protocol.ERR_PARSE, "payload too large"))
+            return
+        try:
             raw = self.rfile.read(length) if length else b"{}"
             req = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -450,20 +457,26 @@ class A2AAdapter(BasePlatformAdapter):
     async def disconnect(self) -> None:
         self._mark_disconnected()
         self._watchdog_stop.set()
-        if self._httpd is not None:
-            try:
-                self._httpd.shutdown()
-                self._httpd.server_close()
-            except Exception:
-                pass
-            self._httpd = None
-        # Fail any in-flight replies so blocked HTTP threads don't hang.
+        # Fail any in-flight replies BEFORE shutting down the HTTP server so
+        # blocked request threads unblock immediately instead of deadlocking
+        # httpd.shutdown().
         with self._pending_lock:
             for _ctx, fut in self._pending.values():
                 if not fut.done():
                     fut.set_result((protocol.STATE_FAILED, "[agent shutting down]"))
             self._pending.clear()
             self._pending_order.clear()
+        httpd = self._httpd
+        self._httpd = None
+        if httpd is not None:
+            try:
+                await asyncio.to_thread(httpd.shutdown)
+            except Exception:
+                pass
+            try:
+                await asyncio.to_thread(httpd.server_close)
+            except Exception:
+                pass
 
     # ── Orphaned task watchdog ─────────────────────────────────────────────
 

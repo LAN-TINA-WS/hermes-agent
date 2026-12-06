@@ -9,6 +9,8 @@ import contextvars
 import json
 import logging
 import os
+import re
+import sys
 from collections import defaultdict, deque
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -79,6 +81,7 @@ from agent.context_compressor import (
     ContextCompressor,
 )
 from agent.interrupt_compat import request_hard_interrupt
+from hermes_constants import is_wsl, wsl_unc_path_to_posix
 from tools.approval import (
     reset_hermes_interactive_context,
     set_hermes_interactive_context,
@@ -270,12 +273,36 @@ def _image_data_url(data: bytes, mime_type: str) -> str:
 def _path_from_file_uri(uri: str) -> Path | None:
     """Convert local file URIs/paths from ACP clients into a readable Path.
 
-    Zed may send POSIX file URIs from Linux/WSL workspaces or Windows-ish paths
-    when launched through wsl.exe. Translate the common Windows drive form to
-    /mnt/<drive>/... so Hermes running in WSL can read it.
+    On native Windows (``sys.platform == "win32"``), preserve Windows drive
+    paths (``C:\\...`` or ``file:///C:/...``) and UNC paths
+    (``\\\\server\\share\\...`` or ``file://server/share/...``).
+    When running inside WSL (or non-Windows POSIX receiving Windows drive
+    forms), translate Windows drive paths to ``/mnt/<drive>/...``.
     """
     raw = (uri or "").strip()
     if not raw:
+        return None
+
+    is_win32 = sys.platform == "win32"
+
+    # Detect raw Windows UNC and drive-letter paths before urlparse(), which
+    # otherwise treats "C:" as an unknown URI scheme.
+    if raw.startswith("\\\\"):
+        if is_win32:
+            return Path(raw)
+        if is_wsl():
+            posix = wsl_unc_path_to_posix(raw)
+            if posix is not None:
+                return Path(posix)
+        return None
+
+    if re.match(r"^[A-Za-z]:[/\\]", raw):
+        if is_win32:
+            return Path(raw)
+        if is_wsl():
+            drive = raw[0].lower()
+            rest = raw[2:].lstrip("/\\").replace("\\", "/")
+            return Path("/mnt") / drive / rest
         return None
 
     parsed = urlparse(raw)
@@ -283,18 +310,25 @@ def _path_from_file_uri(uri: str) -> Path | None:
         return None
 
     if parsed.scheme == "file":
-        if parsed.netloc and parsed.netloc not in {"", "localhost"}:
+        if parsed.netloc and parsed.netloc.lower() not in {"", "localhost"}:
+            if is_win32:
+                path_text = unquote(parsed.path or "")
+                return Path(f"//{parsed.netloc}{path_text}")
             return None
         path_text = unquote(parsed.path or "")
     else:
         path_text = unquote(raw)
 
-    # file:///C:/Users/... or C:\Users\...
+    # file:///C:/Users/... or /C:/Users/...
     if len(path_text) >= 3 and path_text[0] == "/" and path_text[2] == ":" and path_text[1].isalpha():
+        if is_win32:
+            return Path(path_text[1:])
         drive = path_text[1].lower()
         rest = path_text[3:].lstrip("/\\").replace("\\", "/")
         return Path("/mnt") / drive / rest
     if len(path_text) >= 2 and path_text[1] == ":" and path_text[0].isalpha():
+        if is_win32:
+            return Path(path_text)
         drive = path_text[0].lower()
         rest = path_text[2:].lstrip("/\\").replace("\\", "/")
         return Path("/mnt") / drive / rest
@@ -1543,6 +1577,8 @@ class HermesACPAgent(acp.Agent):
             with state.runtime_lock:
                 if state.is_running and state.current_prompt_text:
                     state.interrupted_prompt_text = state.current_prompt_text
+                state.queued_prompts.clear()
+                state.cancel_generation = getattr(state, "cancel_generation", 0) + 1
                 # Publish cancellation and hard-stop the agent before another
                 # prompt can acquire this lock and mistake the turn for
                 # redirectable work.
@@ -1721,10 +1757,19 @@ class HermesACPAgent(acp.Agent):
         # If the client sends another regular text prompt while this ACP session
         # is running, route it through the core active-turn redirect. Rich media
         # and older runtimes retain the proven next-turn queue fallback.
+        drain_cancel_gen: int | None = kwargs.get("_drain_cancel_gen")
+        drain_cancelled = False
+        turn_cancel_gen = 0
         redirected = False
         queued_depth: int | None = None
         with state.runtime_lock:
-            if state.is_running:
+            if drain_cancel_gen is not None and (
+                (state.cancel_event and state.cancel_event.is_set())
+                or getattr(state, "cancel_generation", 0) != drain_cancel_gen
+            ):
+                state.queued_prompts.clear()
+                drain_cancelled = True
+            elif state.is_running:
                 if (
                     text_only_prompt
                     and isinstance(user_content, str)
@@ -1751,7 +1796,12 @@ class HermesACPAgent(acp.Agent):
             else:
                 state.is_running = True
                 state.current_prompt_text = user_text or "[Image attachment]"
+                if state.cancel_event:
+                    state.cancel_event.clear()
+                turn_cancel_gen = getattr(state, "cancel_generation", 0)
 
+        if drain_cancelled:
+            return PromptResponse(stop_reason="cancelled")
         if redirected:
             if self._conn:
                 update = acp.update_agent_message_text(
@@ -1771,9 +1821,6 @@ class HermesACPAgent(acp.Agent):
 
         conn = self._conn
         loop = asyncio.get_running_loop()
-
-        if state.cancel_event:
-            state.cancel_event.clear()
 
         tool_call_ids: dict[str, Deque[str]] = defaultdict(deque)
         tool_call_meta: dict[str, dict[str, Any]] = {}
@@ -2048,21 +2095,50 @@ class HermesACPAgent(acp.Agent):
         with state.runtime_lock:
             state.is_running = False
             state.current_prompt_text = ""
+            if (
+                cancelled
+                or (state.cancel_event and state.cancel_event.is_set())
+                or getattr(state, "cancel_generation", 0) != turn_cancel_gen
+            ):
+                cancelled = True
+                state.queued_prompts.clear()
 
-        while True:
-            with state.runtime_lock:
-                if not state.queued_prompts:
-                    break
-                next_prompt = state.queued_prompts.pop(0)
-            if conn:
-                await conn.session_update(
-                    session_id,
-                    acp.update_user_message_text(next_prompt),
+        if not cancelled:
+            while True:
+                with state.runtime_lock:
+                    if (
+                        (state.cancel_event and state.cancel_event.is_set())
+                        or getattr(state, "cancel_generation", 0) != turn_cancel_gen
+                    ):
+                        cancelled = True
+                        state.queued_prompts.clear()
+                        break
+                    if not state.queued_prompts:
+                        break
+                    next_prompt = state.queued_prompts.pop(0)
+                if conn:
+                    await conn.session_update(
+                        session_id,
+                        acp.update_user_message_text(next_prompt),
+                    )
+                with state.runtime_lock:
+                    if (
+                        (state.cancel_event and state.cancel_event.is_set())
+                        or getattr(state, "cancel_generation", 0) != turn_cancel_gen
+                    ):
+                        cancelled = True
+                        state.queued_prompts.clear()
+                        break
+                drain_resp = await self.prompt(
+                    prompt=[TextContentBlock(type="text", text=next_prompt)],
+                    session_id=session_id,
+                    _drain_cancel_gen=turn_cancel_gen,
                 )
-            await self.prompt(
-                prompt=[TextContentBlock(type="text", text=next_prompt)],
-                session_id=session_id,
-            )
+                if getattr(drain_resp, "stop_reason", None) == "cancelled":
+                    cancelled = True
+                    with state.runtime_lock:
+                        state.queued_prompts.clear()
+                    break
 
         usage = None
         if any(result.get(key) is not None for key in ("prompt_tokens", "completion_tokens", "total_tokens")):

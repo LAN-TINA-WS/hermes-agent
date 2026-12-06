@@ -496,7 +496,8 @@ class BuzzAdapter(BasePlatformAdapter):
             from gateway.status import acquire_scoped_lock
 
             lock_key = f"{self.relay_url}:{self._self_pubkey}"
-            if not acquire_scoped_lock("buzz", lock_key):
+            acquired, _holder = acquire_scoped_lock("buzz", lock_key)
+            if not acquired:
                 logger.error(
                     "Buzz: identity %s… on %s already in use by another profile",
                     self._self_pubkey[:8],
@@ -510,52 +511,58 @@ class BuzzAdapter(BasePlatformAdapter):
         except ImportError:
             self._lock_key = None  # status module not available (e.g. tests)
 
-        # Map channel ids to names and pick the watch set.
-        code, out, err = await self._run_cli(["channels", "list"])
-        if code != 0:
-            message = _cli_error_message(err, code)
-            logger.error("Buzz: failed to list channels — %s", message)
-            self._set_fatal_error("connect_failed", message, retryable=code == 2)
-            return False
-        listed = _parse_json_list(out)
-        self._channel_names = {
-            str(ch.get("channel_id")): str(ch.get("name") or ch.get("channel_id"))
-            for ch in listed
-            if ch.get("channel_id")
-        }
-        for ch in listed:
-            if ch.get("channel_id"):
-                self._channel_meta[str(ch["channel_id"])] = ch
-        watch = self.channels or list(self._channel_names)
-        if not watch:
-            logger.error("Buzz: no channels to watch (configure BUZZ_CHANNELS or join a channel)")
-            self._set_fatal_error("config_missing", "no Buzz channels to watch", retryable=False)
-            return False
-
-        # Seed high-water marks from the newest events so a (re)start never
-        # replays channel history into the agent.
-        for channel_id in watch:
-            await self._seed_channel(channel_id, chat_type="group")
-        await self._discover_dms(seed=True)
-
-        # Inbound transport: prefer the NIP-42-authenticated WebSocket
-        # subscription (push, near-zero latency); fall back to CLI polling
-        # when the WS can't be established (transport="auto") or when the
-        # user pinned transport="poll".
-        transport_used = "poll"
-        if self.transport in ("auto", "websocket"):
-            if await self._start_websocket():
-                transport_used = "websocket"
-            elif self.transport == "websocket":
-                self._set_fatal_error(
-                    "ws_auth_failed",
-                    "Buzz WebSocket transport did not authenticate (transport=websocket)",
-                    retryable=True,
-                )
-                await self.disconnect()
+        try:
+            # Map channel ids to names and pick the watch set.
+            code, out, err = await self._run_cli(["channels", "list"])
+            if code != 0:
+                message = _cli_error_message(err, code)
+                logger.error("Buzz: failed to list channels — %s", message)
+                self._set_fatal_error("connect_failed", message, retryable=code == 2)
+                self._release_lock()
                 return False
-        if transport_used == "poll":
-            self._poll_task = asyncio.create_task(self._poll_loop())
+            listed = _parse_json_list(out)
+            self._channel_names = {
+                str(ch.get("channel_id")): str(ch.get("name") or ch.get("channel_id"))
+                for ch in listed
+                if ch.get("channel_id")
+            }
+            for ch in listed:
+                if ch.get("channel_id"):
+                    self._channel_meta[str(ch["channel_id"])] = ch
+            watch = self.channels or list(self._channel_names)
+            if not watch:
+                logger.error("Buzz: no channels to watch (configure BUZZ_CHANNELS or join a channel)")
+                self._set_fatal_error("config_missing", "no Buzz channels to watch", retryable=False)
+                self._release_lock()
+                return False
+
+            # Seed high-water marks from the newest events so a (re)start never
+            # replays channel history into the agent.
+            for channel_id in watch:
+                await self._seed_channel(channel_id, chat_type="group")
+            await self._discover_dms(seed=True)
+
+            # Inbound transport: prefer the NIP-42-authenticated WebSocket
+            # subscription (push, near-zero latency); fall back to CLI polling
+            # when the WS can't be established (transport="auto") or when the
+            # user pinned transport="poll".
+            transport_used = "poll"
+            if self.transport in ("auto", "websocket"):
+                if await self._start_websocket():
+                    transport_used = "websocket"
+                elif self.transport == "websocket":
+                    self._set_fatal_error(
+                        "ws_auth_failed",
+                        "Buzz WebSocket transport did not authenticate (transport=websocket)",
+                        retryable=True,
+                    )
+                    await self.disconnect()
+                    return False
+            if transport_used == "poll":
+                self._poll_task = asyncio.create_task(self._poll_loop())
+        except Exception:
+            await self.disconnect()
+            raise
         self._mark_connected()
         logger.info(
             "Buzz: connected to %s as %s, watching %d channel(s) via %s%s",
@@ -567,9 +574,7 @@ class BuzzAdapter(BasePlatformAdapter):
         )
         return True
 
-    async def disconnect(self) -> None:
-        """Stop the inbound transport and drop runtime state."""
-        self._mark_disconnected()
+    def _release_lock(self) -> None:
         lock_key = getattr(self, "_lock_key", None)
         if lock_key:
             try:
@@ -579,6 +584,11 @@ class BuzzAdapter(BasePlatformAdapter):
             except Exception:
                 pass
             self._lock_key = None
+
+    async def disconnect(self) -> None:
+        """Stop the inbound transport and drop runtime state."""
+        self._mark_disconnected()
+        self._release_lock()
         self._ws_active = False
         if self._ws_task and not self._ws_task.done():
             self._ws_task.cancel()

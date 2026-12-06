@@ -2852,16 +2852,7 @@ def _(rid, params: dict) -> dict:
             # were the write-amplification pattern removed in #23254.
             db.append_messages_batch(
                 new_key,
-                [
-                    {
-                        "role": msg.get("role", "user"),
-                        "content": msg.get("content"),
-                        # Preserve the parent's original message timestamps —
-                        # branch copies are history, not new activity (9d73006ad).
-                        "timestamp": msg.get("timestamp"),
-                    }
-                    for msg in history
-                ],
+                _branch_seed_rows(history),
                 chunk_rows=500,
             )
             db.set_session_title(new_key, title)

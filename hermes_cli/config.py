@@ -4918,6 +4918,36 @@ def show_config():
     print()
 
 
+def _split_win32_cmdline(command: str) -> List[str]:
+    """Split a Windows command string preserving backslashes and quoted spans."""
+    tokens: List[str] = []
+    current: List[str] = []
+    in_token = False
+    quote: Optional[str] = None
+    for ch in command:
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            else:
+                current.append(ch)
+            in_token = True
+        else:
+            if ch in ('"', "'"):
+                quote = ch
+                in_token = True
+            elif ch.isspace():
+                if in_token:
+                    tokens.append("".join(current))
+                    current.clear()
+                    in_token = False
+            else:
+                current.append(ch)
+                in_token = True
+    if in_token:
+        tokens.append("".join(current))
+    return tokens
+
+
 def edit_config():
     """Open config file in user's editor."""
     if is_managed():
@@ -4949,13 +4979,28 @@ def edit_config():
                 editor = cmd
                 break
     
-    if not editor:
+    if not editor or not str(editor).strip():
         print("No editor found. Config file is at:")
         print(f"  {config_path}")
         return
-    
+
+    editor = str(editor).strip()
+    if os.path.isfile(editor):
+        cmd = [editor]
+    elif sys.platform == "win32":
+        cmd = _split_win32_cmdline(editor)
+    else:
+        import shlex
+
+        try:
+            cmd = shlex.split(editor)
+        except ValueError:
+            cmd = [editor]
+    if not cmd:
+        cmd = [editor]
+
     print(f"Opening {config_path} in {editor}...")
-    subprocess.run([editor, str(config_path)])
+    subprocess.run([*cmd, str(config_path)])
 
 
 def _cron_model_drift_axis_for_config_key(key: str) -> Optional[str]:

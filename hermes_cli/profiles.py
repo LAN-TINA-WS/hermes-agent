@@ -1972,6 +1972,7 @@ _EXPORT_SENSITIVE_FILE_BASENAMES: frozenset[str] = frozenset({
     "auth.lock",
     "credentials",
     ".anthropic_oauth.json",
+    ".copilot_jwt.json",
     "google_token.json",
     "google_oauth_pending.json",
     "google_oauth.json",
@@ -1979,6 +1980,7 @@ _EXPORT_SENSITIVE_FILE_BASENAMES: frozenset[str] = frozenset({
     "bws_cache.json",
     "bws_cache.enc.json",
     ".git-credentials",
+    ".op.env",
 })
 _EXPORT_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({
     "mcp-tokens",
@@ -1989,7 +1991,13 @@ _EXPORT_SENSITIVE_DIR_NAMES: frozenset[str] = frozenset({
 def _is_sensitive_export_entry(name: str) -> bool:
     """Return True if *name* is a credential file or directory that must never be exported."""
     lowered = name.lower()
-    if lowered == ".env" or lowered.startswith(".env.") or lowered == ".envrc":
+    if (
+        lowered == ".env"
+        or lowered.startswith(".env.")
+        or lowered == ".envrc"
+        or lowered == ".op.env"
+        or lowered.startswith(".op.env.")
+    ):
         return True
     return (
         lowered in _EXPORT_SENSITIVE_FILE_BASENAMES

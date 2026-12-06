@@ -3024,6 +3024,7 @@ class ContextCompressor(ContextEngine):
             if modified:
                 updated_msg = {**msg, "tool_calls": new_tcs}
                 updated_msg.pop("anthropic_content_blocks", None)
+                updated_msg["_thinking_signature_invalidated"] = True
                 result[idx] = updated_msg
             return modified
 
@@ -4778,6 +4779,7 @@ This compaction should PRIORITISE preserving all information related to the focu
                     # blocks so replay cannot resurrect stripped orphan tool_use
                     # blocks (HTTP 400).
                     msg.pop("anthropic_content_blocks", None)
+                    msg["_thinking_signature_invalidated"] = True
                     if kept:
                         msg["tool_calls"] = kept
                     else:

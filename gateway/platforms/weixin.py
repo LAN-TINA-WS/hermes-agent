@@ -1362,26 +1362,29 @@ class WeixinAdapter(BasePlatformAdapter):
 
         self._running = False
         await self._close_sessions_and_poll_task()
-        self._poll_session = aiohttp.ClientSession(
-            trust_env=True,
-            connector=_make_ssl_connector(force_close=True),
-        )
-        # Disable aiohttp's built-in ClientTimeout (total=None) to prevent
-        # "Timeout context manager should be used inside a task" errors when
-        # send() is invoked via asyncio.run_coroutine_threadsafe() from cron.
-        # Timeout is managed externally via asyncio.wait_for() in _api_post/_api_get.
-        _no_aiohttp_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
         try:
-            self._send_session = aiohttp.ClientSession(trust_env=True, connector=_make_ssl_connector(), timeout=_no_aiohttp_timeout)
+            self._poll_session = aiohttp.ClientSession(
+                trust_env=True,
+                connector=_make_ssl_connector(force_close=True),
+            )
+            # Disable aiohttp's built-in ClientTimeout (total=None) to prevent
+            # "Timeout context manager should be used inside a task" errors when
+            # send() is invoked via asyncio.run_coroutine_threadsafe() from cron.
+            # Timeout is managed externally via asyncio.wait_for() in _api_post/_api_get.
+            _no_aiohttp_timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
+            self._send_session = aiohttp.ClientSession(
+                trust_env=True,
+                connector=_make_ssl_connector(),
+                timeout=_no_aiohttp_timeout,
+            )
+            self._token_store.restore(self._account_id)
+            self._mark_connected()
+            self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
+            _LIVE_ADAPTERS[self._token] = self
         except Exception:
-            if self._poll_session and not self._poll_session.closed:
-                await self._poll_session.close()
-            self._poll_session = None
+            await self._close_sessions_and_poll_task()
+            self._release_platform_lock()
             raise
-        self._token_store.restore(self._account_id)
-        self._mark_connected()
-        self._poll_task = asyncio.create_task(self._poll_loop(), name="weixin-poll")
-        _LIVE_ADAPTERS[self._token] = self
         logger.info("[%s] Connected account=%s base=%s", self.name, _safe_id(self._account_id), self._base_url)
         if self._group_policy != "disabled":
             logger.warning(
@@ -2248,6 +2251,8 @@ class WeixinAdapter(BasePlatformAdapter):
         reply_to: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
     ) -> SendResult:
+        if not self._send_session or not self._token:
+            return SendResult(success=False, error="Weixin adapter is not connected")
         scheme = urlparse(image_url).scheme.lower()
         if scheme in {"http", "https"}:
             file_path = await self._download_remote_media(image_url)
@@ -2361,7 +2366,8 @@ class WeixinAdapter(BasePlatformAdapter):
         if not is_safe_url(url):
             raise ValueError(f"Blocked unsafe URL (SSRF protection): {url}")
 
-        assert self._send_session is not None
+        if self._send_session is None:
+            raise RuntimeError("Weixin adapter is not connected")
         # Use asyncio.wait_for() instead of aiohttp ClientTimeout to avoid
         # "Timeout context manager should be used inside a task" errors.
         # Disable automatic redirects so every redirect hop is re-validated
@@ -2444,7 +2450,8 @@ class WeixinAdapter(BasePlatformAdapter):
         caption: str,
         force_file_attachment: bool = False,
     ) -> str:
-        assert self._send_session is not None and self._token is not None
+        if self._send_session is None or self._token is None:
+            raise RuntimeError("Weixin adapter is not connected")
         plaintext = Path(path).read_bytes()
         media_type, item_builder = self._outbound_media_builder(path, force_file_attachment=force_file_attachment)
         filekey = secrets.token_hex(16)
@@ -2521,53 +2528,90 @@ class WeixinAdapter(BasePlatformAdapter):
                 cap_errcode = caption_resp.get("errcode")
                 if (cap_ret is not None and cap_ret not in {0,}) or (cap_errcode is not None and cap_errcode not in {0,}):
                     cap_errmsg = caption_resp.get("errmsg") or caption_resp.get("msg") or "unknown error"
-                    if (
+                    is_cap_expired = (
                         cap_ret == SESSION_EXPIRED_ERRCODE
                         or cap_errcode == SESSION_EXPIRED_ERRCODE
                         or _is_stale_session_ret(cap_ret, cap_errcode, cap_errmsg)
-                    ):
-                        self._evict_context_token(chat_id)
-                    raise RuntimeError(
-                        f"iLink caption send error: ret={cap_ret} errcode={cap_errcode} errmsg={cap_errmsg}"
                     )
+                    if is_cap_expired:
+                        self._evict_context_token(chat_id)
+                        if context_token:
+                            context_token = None
+                            logger.warning(
+                                "[%s] session expired on caption for %s; retrying without context_token",
+                                self.name, _safe_id(chat_id),
+                            )
+                            caption_resp = await _send_message(
+                                self._send_session,
+                                base_url=self._base_url,
+                                token=self._token,
+                                to=chat_id,
+                                text=self.format_message(caption),
+                                context_token=None,
+                                client_id=last_message_id,
+                            )
+                            if isinstance(caption_resp, dict):
+                                cap_ret = caption_resp.get("ret")
+                                cap_errcode = caption_resp.get("errcode")
+                                if (cap_ret is None or cap_ret == 0) and (cap_errcode is None or cap_errcode == 0):
+                                    cap_ret = None
+                                    cap_errcode = None
+                                else:
+                                    cap_errmsg = caption_resp.get("errmsg") or caption_resp.get("msg") or "unknown error"
+                    if (cap_ret is not None and cap_ret not in {0,}) or (cap_errcode is not None and cap_errcode not in {0,}):
+                        raise RuntimeError(
+                            f"iLink caption send error: ret={cap_ret} errcode={cap_errcode} errmsg={cap_errmsg}"
+                        )
 
         last_message_id = f"hermes-weixin-{uuid.uuid4().hex}"
-        resp = await _api_post(
-            self._send_session,
-            base_url=self._base_url,
-            endpoint=EP_SEND_MESSAGE,
-            payload={
-                "msg": {
-                    "from_user_id": "",
-                    "to_user_id": chat_id,
-                    "client_id": last_message_id,
-                    "message_type": MSG_TYPE_BOT,
-                    "message_state": MSG_STATE_FINISH,
-                    "item_list": [media_item],
-                    **({"context_token": context_token} if context_token else {}),
-                }
-            },
-            token=self._token,
-            timeout_ms=API_TIMEOUT_MS,
-        )
-        logger.info(
-            "[%s] media send result to=%s type=%s: %s",
-            self.name, _safe_id(chat_id), media_type, resp,
-        )
-        if isinstance(resp, dict):
-            ret = resp.get("ret")
-            errcode = resp.get("errcode")
-            if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
-                errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
-                if (
-                    ret == SESSION_EXPIRED_ERRCODE
-                    or errcode == SESSION_EXPIRED_ERRCODE
-                    or _is_stale_session_ret(ret, errcode, errmsg)
-                ):
-                    self._evict_context_token(chat_id)
-                raise RuntimeError(
-                    f"iLink media send error: ret={ret} errcode={errcode} errmsg={errmsg}"
-                )
+        retried_without_token = False
+        while True:
+            resp = await _api_post(
+                self._send_session,
+                base_url=self._base_url,
+                endpoint=EP_SEND_MESSAGE,
+                payload={
+                    "msg": {
+                        "from_user_id": "",
+                        "to_user_id": chat_id,
+                        "client_id": last_message_id,
+                        "message_type": MSG_TYPE_BOT,
+                        "message_state": MSG_STATE_FINISH,
+                        "item_list": [media_item],
+                        **({"context_token": context_token} if context_token else {}),
+                    }
+                },
+                token=self._token,
+                timeout_ms=API_TIMEOUT_MS,
+            )
+            logger.info(
+                "[%s] media send result to=%s type=%s: %s",
+                self.name, _safe_id(chat_id), media_type, resp,
+            )
+            if isinstance(resp, dict):
+                ret = resp.get("ret")
+                errcode = resp.get("errcode")
+                if (ret is not None and ret not in {0,}) or (errcode is not None and errcode not in {0,}):
+                    errmsg = resp.get("errmsg") or resp.get("msg") or "unknown error"
+                    is_session_expired = (
+                        ret == SESSION_EXPIRED_ERRCODE
+                        or errcode == SESSION_EXPIRED_ERRCODE
+                        or _is_stale_session_ret(ret, errcode, errmsg)
+                    )
+                    if is_session_expired:
+                        self._evict_context_token(chat_id)
+                        if not retried_without_token and context_token:
+                            retried_without_token = True
+                            context_token = None
+                            logger.warning(
+                                "[%s] session expired on media send for %s; retrying without context_token",
+                                self.name, _safe_id(chat_id),
+                            )
+                            continue
+                    raise RuntimeError(
+                        f"iLink media send error: ret={ret} errcode={errcode} errmsg={errmsg}"
+                    )
+            break
         return last_message_id
 
     def _outbound_media_builder(self, path: str, force_file_attachment: bool = False):
