@@ -5,6 +5,7 @@ import { memo, type ReactNode, useDeferredValue, useMemo } from 'react'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ConnectorLogo } from '@/components/ui/connector-logo'
+import { localizeConnectorDescription, useI18n } from '@/i18n'
 import { connectorIconUrl } from '@/lib/connector-tools'
 import { cn } from '@/lib/utils'
 
@@ -39,11 +40,13 @@ export const ConnectorAppRow = memo(function ConnectorAppRow({
   onOpen,
   onPrefetch
 }: ConnectorAppRowProps) {
+  const { locale } = useI18n()
   const copy = useConnectionsCopy()
   const kind = cardCtaKind(card)
   const category = categoryOfCard(card)
   const description =
-    card.description?.trim() || (category === 'other' ? copy.sections.other : copy.categories[category].subtitle)
+    localizeConnectorDescription(card.slug, card.description, locale) ||
+    (category === 'other' ? copy.sections.other : copy.categories[category].subtitle)
   const label = busy ? copy.card.waiting : copy.card[kind]
 
   return (

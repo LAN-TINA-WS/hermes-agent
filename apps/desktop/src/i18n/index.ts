@@ -1,5 +1,6 @@
 export { BUNDLED_LOCALES, isBundledLocale, TRANSLATIONS } from './catalog'
 export {
+  localizeConnectorDescription,
   localizeOAuthProvider,
   localizeOAuthProviderLink,
   localizeOAuthProviderMessage,

@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import type { OAuthProvider } from '@/types/hermes'
 
 import {
+  localizeConnectorDescription,
   localizeOAuthProvider,
   localizeOAuthProviderLink,
   localizeOAuthProviderMessage,
@@ -80,5 +81,38 @@ describe('i18n/catalogs Google AI Ultra localization', () => {
       '了解更多'
     )
     expect(localizeOAuthProviders([GOOGLE_ULTRA_PROVIDER], 'zh-hant')[0].disconnect_label).toBe('中斷 Google 帳戶連線')
+  })
+})
+
+describe('i18n/catalogs connector description localization', () => {
+  it('leaves English connector descriptions untouched', () => {
+    expect(localizeConnectorDescription('gmail', 'Read, search, draft, and send email', 'en')).toBe(
+      'Read, search, draft, and send email'
+    )
+  })
+
+  it('localizes Google Workspace and hosted connectors for zh and strips _mcp suffixes', () => {
+    expect(localizeConnectorDescription('gmail', 'Read, search, draft, and send email', 'zh')).toBe(
+      '读取、搜索、起草和发送邮件'
+    )
+    expect(localizeConnectorDescription('google-calendar', 'Read your schedule', 'zh')).toBe(
+      '查看日程安排，创建或修改日历事件'
+    )
+    expect(localizeConnectorDescription('cloudflare_mcp', 'Manage zones, DNS, Workers, and storage', 'zh')).toBe(
+      '管理域名区域、DNS、Workers 与存储服务'
+    )
+    expect(localizeConnectorDescription('vercel_mcp', 'Manage projects and deployments', 'zh')).toBe(
+      '管理项目与部署流程，并查看运行日志'
+    )
+    expect(localizeConnectorDescription('gmail', 'Read, search, draft, and send email', 'zh-hant')).toBe(
+      '讀取、搜尋、起草和傳送郵件'
+    )
+  })
+
+  it('preserves existing Chinese descriptions and unknown local server copy', () => {
+    expect(localizeConnectorDescription('chatgpt', '使用你的 ChatGPT Plus 或 Pro 方案中的模型', 'zh')).toBe(
+      '使用你的 ChatGPT Plus 或 Pro 方案中的模型'
+    )
+    expect(localizeConnectorDescription('custom-local-mcp', 'Custom local server', 'zh')).toBe('Custom local server')
   })
 })

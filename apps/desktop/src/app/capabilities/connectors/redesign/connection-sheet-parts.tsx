@@ -16,7 +16,7 @@ import { SheetCloseButton, SheetTitle } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Tip } from '@/components/ui/tooltip'
 import type { McpToolAnnotations, ProfileScope } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { localizeConnectorDescription, useI18n } from '@/i18n'
 import { connectorIconUrl } from '@/lib/connector-tools'
 import type { McpServerEntry } from '@/lib/mcp-servers'
 import { isToolEnabled } from '@/lib/mcp-tool-filter'
@@ -225,7 +225,9 @@ export interface SheetHeaderProps {
 }
 
 export function SheetHeader({ card, connected, menu, onClose }: SheetHeaderProps) {
+  const { locale } = useI18n()
   const copy = useConnectionsCopy()
+  const description = localizeConnectorDescription(card.slug, card.description, locale)
 
   return (
     <header className="conn-sheet-header shrink-0 px-6 pt-4 pb-5">
@@ -261,7 +263,7 @@ export function SheetHeader({ card, connected, menu, onClose }: SheetHeaderProps
             </SheetTitle>
             {connected ? <StatusLabel tone="ok">{copy.sheet.connected}</StatusLabel> : null}
           </div>
-          {card.description ? <p className="conn-sheet-subtitle">{card.description}</p> : null}
+          {description ? <p className="conn-sheet-subtitle">{description}</p> : null}
         </div>
       </div>
     </header>
