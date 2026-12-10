@@ -17,7 +17,13 @@ from typing import Any, Dict, List, Optional
 
 from agent.image_token_cost import calibrate_from_usage
 from agent.usage_anchor import capture_usage_anchor, set_usage_anchor
-from agent.usage_pricing import estimate_usage_cost, normalize_usage, with_served_service_tier
+from agent.usage_pricing import (
+    compute_effective_cost,
+    estimate_usage_cost,
+    merge_session_cost_status,
+    normalize_usage,
+    with_served_service_tier,
+)
 
 logger = logging.getLogger("agent.conversation_loop")
 
@@ -317,11 +323,30 @@ def record_response_usage(
             _moa_cost = None
         if _moa_cost is not None:
             _cost_delta = (_cost_delta or 0.0) + _moa_cost
-    if _cost_delta is not None:
-        with session_totals_lock(agent):
+    _actual_cost_delta = canonical_usage.actual_cost_usd
+    _effective_cost_delta = compute_effective_cost(_cost_delta, _actual_cost_delta)
+    _call_cost_status = "actual" if _actual_cost_delta is not None else cost_result.status
+    _call_cost_source = "provider_cost_api" if _actual_cost_delta is not None else cost_result.source
+    with session_totals_lock(agent):
+        if _cost_delta is not None:
             agent.session_estimated_cost_usd += _cost_delta
-    agent.session_cost_status = cost_result.status
-    agent.session_cost_source = cost_result.source
+        if _actual_cost_delta is not None:
+            agent.session_actual_cost_usd = (
+                float(getattr(agent, "session_actual_cost_usd", 0.0) or 0.0)
+                + float(_actual_cost_delta)
+            )
+        if _effective_cost_delta is not None:
+            prev_eff = getattr(agent, "session_effective_cost_usd", None)
+            agent.session_effective_cost_usd = (
+                float(prev_eff or 0.0) + float(_effective_cost_delta)
+            )
+    _prev_api_calls = max(0, int(getattr(agent, "session_api_calls", 1) or 1) - 1)
+    agent.session_cost_status = merge_session_cost_status(
+        getattr(agent, "session_cost_status", "unknown"),
+        _call_cost_status,
+        prev_api_calls=_prev_api_calls,
+    )
+    agent.session_cost_source = _call_cost_source
 
     # Persist per-call token deltas for any session_id so non-CLI runs can't lose
     # accounting; gateway/session-store writes use absolute totals and safely overwrite
@@ -341,8 +366,9 @@ def record_response_usage(
                 cache_write_tokens=canonical_usage.cache_write_tokens,
                 reasoning_tokens=canonical_usage.reasoning_tokens,
                 estimated_cost_usd=_cost_delta,
-                cost_status=cost_result.status,
-                cost_source=cost_result.source,
+                actual_cost_usd=_actual_cost_delta,
+                cost_status=_call_cost_status,
+                cost_source=_call_cost_source,
                 billing_provider=agent.provider,
                 billing_base_url=agent.base_url,
                 billing_mode="subscription_included"

@@ -11,10 +11,14 @@ from agent.prompt_caching import (
     _build_marker,
     _can_carry_marker,
     _count_cache_markers,
+    _is_eligible_cache_part,
     apply_anthropic_cache_control,
     build_prompt_cache_plan,
     catalog_cache_markers,
     effective_cache_ttl,
+    is_gemini_4_model,
+    is_openrouter_gemini_4_implicit_only,
+    learned_or_catalog_markers,
     strip_anthropic_cache_control,
     strip_anthropic_tool_cache_control,
 )
@@ -867,3 +871,99 @@ def test_only_a_positive_catalog_cache_write_price_buys_markers(cache_write, mar
     with patch("providers.get_provider_profile", return_value=profile), \
             patch("agent.model_metadata.fetch_endpoint_model_metadata", return_value=rows):
         assert catalog_cache_markers("nous", "https://n.example/v1", "m") is markers
+
+
+class TestMediaPartCacheGuard:
+    """OpenAI-compat media parts must never carry ``cache_control`` markers."""
+
+    @pytest.mark.parametrize("media_type", ["image_url", "video_url", "audio_url", "input_audio", "input_image"])
+    def test_media_parts_are_ineligible_on_both_layouts(self, media_type):
+        part = {"type": media_type, media_type: {"url": "data:application/octet-stream;base64,AA=="}}
+        assert _is_eligible_cache_part(part, native_anthropic=False) is False
+        assert _is_eligible_cache_part(part, native_anthropic=True) is False
+
+    def test_empty_text_part_is_ineligible(self):
+        assert _is_eligible_cache_part({"type": "text", "text": ""}, native_anthropic=False) is False
+        assert _is_eligible_cache_part({"type": "text", "text": ""}, native_anthropic=True) is False
+        assert _is_eligible_cache_part({"type": "text", "text": "hello"}, native_anthropic=False) is True
+
+    def test_native_anthropic_accepts_native_image_and_document_blocks(self):
+        assert _is_eligible_cache_part({"type": "image", "source": {}}, native_anthropic=True) is True
+        assert _is_eligible_cache_part({"type": "document", "source": {}}, native_anthropic=True) is True
+        assert _is_eligible_cache_part({"type": "image", "source": {}}, native_anthropic=False) is False
+
+    @pytest.mark.parametrize("media_part", [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,xx"}},
+        {"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64,xx"}},
+    ])
+    def test_apply_marker_walks_back_past_trailing_media_to_text_part(self, media_part):
+        msg = {
+            "role": "user",
+            "content": [{"type": "text", "text": "Inspect this"}, dict(media_part)],
+        }
+        assert _can_carry_marker(msg, native_anthropic=False) is True
+        _apply_cache_marker(msg, MARKER, native_anthropic=False)
+        assert msg["content"][0]["cache_control"] == MARKER
+        assert "cache_control" not in msg["content"][1]
+
+    @pytest.mark.parametrize("media_part", [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,xx"}},
+        {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,xx"}},
+        {"type": "audio_url", "audio_url": {"url": "data:audio/mpeg;base64,xx"}},
+    ])
+    def test_media_only_message_is_skipped_and_never_receives_marker(self, media_part):
+        msgs = [
+            {"role": "system", "content": "System"},
+            {"role": "user", "content": "Earlier text"},
+            {"role": "user", "content": [dict(media_part)]},
+        ]
+        for native in (False, True):
+            assert _can_carry_marker(msgs[2], native_anthropic=native) is False
+            result = apply_anthropic_cache_control(msgs, native_anthropic=native)
+            assert "cache_control" not in result[2]
+            assert "cache_control" not in result[2]["content"][0]
+            assert result[1]["content"][0]["cache_control"] == MARKER
+
+
+class TestOpenRouterGemini4ImplicitOnlyGuard:
+    """OpenRouter Gemini 4 models use implicit-only caching and must not emit cache_control."""
+
+    @pytest.mark.parametrize("model", [
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-argon",
+        "gemini-4-hydrogen",
+        "google/gemini-4-neon:nitro",
+    ])
+    def test_openrouter_gemini_4_denied_even_if_learned_or_catalog_opts_in(self, model):
+        from agent.agent_runtime_helpers import anthropic_prompt_cache_policy, blank_cache_policy_stub
+
+        assert is_gemini_4_model(model) is True
+        assert is_openrouter_gemini_4_implicit_only("openrouter", "https://openrouter.ai/api/v1", model) is True
+        assert is_openrouter_gemini_4_implicit_only("custom:openrouter-flex", "https://openrouter.ai/api/v1", model) is True
+
+        with patch("agent.prompt_cache_routes.marker_preference", return_value=True):
+            assert learned_or_catalog_markers("openrouter", "https://openrouter.ai/api/v1", model) is False
+            stub = blank_cache_policy_stub(cache_disabled=False)
+            stub._custom_providers = []
+            assert anthropic_prompt_cache_policy(
+                stub,
+                provider="openrouter",
+                base_url="https://openrouter.ai/api/v1",
+                api_mode="chat_completions",
+                model=model,
+            ) == (False, False)
+            assert anthropic_prompt_cache_policy(
+                stub,
+                provider="custom:openrouter-flex",
+                base_url="https://openrouter.ai/api/v1",
+                api_mode="chat_completions",
+                model=model,
+            ) == (False, False)
+
+    def test_non_openrouter_and_non_gemini_4_unaffected(self):
+        assert is_gemini_4_model("google/gemini-3.5-flash") is False
+        assert is_openrouter_gemini_4_implicit_only("gemini", "https://generativelanguage.googleapis.com/v1beta", "gemini-4-hydrogen") is False
+        assert is_openrouter_gemini_4_implicit_only("openrouter", "https://openrouter.ai/api/v1", "anthropic/claude-opus-4-8") is False

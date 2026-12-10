@@ -49,6 +49,49 @@ def is_one_shot_request(messages: list[dict[str, Any]] | None, tools: list[dict[
     return roles.count("user") <= 1 and not any(r in ("assistant", "tool") for r in roles)
 
 
+_NATIVE_ANTHROPIC_CACHEABLE_PART_TYPES = frozenset({
+    "text",
+    "tool_use",
+    "tool_result",
+    "image",
+    "document",
+})
+
+
+def _is_eligible_cache_part(part: Any, *, native_anthropic: bool) -> bool:
+    """Return True if a single content part can legally carry ``cache_control``.
+
+    OpenAI-compatible media parts (``image_url``, ``video_url``, ``audio_url``,
+    ``input_audio``, ``input_image``) must NEVER receive ``cache_control`` —
+    providers either reject them with HTTP 400 or silently drop the breakpoint.
+    On ``native_anthropic=False`` (OpenRouter / OpenAI-wire proxies), only
+    non-empty ``type == "text"`` parts may carry markers. On
+    ``native_anthropic=True``, Anthropic's native cacheable block types
+    (``text``, ``tool_use``, ``tool_result``, ``image``, ``document``) are
+    accepted (with ``text`` still requiring non-empty text).
+    """
+    if not isinstance(part, dict):
+        return False
+    ptype = part.get("type")
+    if native_anthropic:
+        if ptype not in _NATIVE_ANTHROPIC_CACHEABLE_PART_TYPES:
+            return False
+        if ptype == "text":
+            return bool(part.get("text"))
+        return True
+    return ptype == "text" and bool(part.get("text"))
+
+
+def _find_cacheable_part(content: list, *, native_anthropic: bool) -> dict | None:
+    """Walk ``content`` backwards and return the last eligible cacheable part."""
+    if not content or not isinstance(content[-1], dict):
+        return None
+    for part in reversed(content):
+        if _is_eligible_cache_part(part, native_anthropic=native_anthropic):
+            return part
+    return None
+
+
 def _text_part(text: str, cache_marker: dict | None = None) -> dict:
     part: dict = {"type": "text", "text": text}
     if cache_marker is not None:
@@ -75,8 +118,10 @@ def _apply_cache_marker(msg: dict, cache_marker: dict, native_anthropic: bool = 
         # Builder-declared boundary: the scaffold carries the breakpoint and the volatile tail
         # rides unmarked. Request-local only — the stored message stays a string.
         msg["content"] = _scaffold_parts(msg, cache_marker) or [_text_part(content, cache_marker)]
-    elif isinstance(content, list) and content and isinstance(content[-1], dict):
-        content[-1]["cache_control"] = cache_marker
+    elif isinstance(content, list) and content:
+        target = _find_cacheable_part(content, native_anthropic=native_anthropic)
+        if target is not None:
+            target["cache_control"] = cache_marker
 
 
 def _scaffold_parts(msg: dict, cache_marker: dict | None = None) -> list | None:
@@ -106,16 +151,28 @@ def _split_unmarked_scaffolds(messages: list[dict[str, Any]]) -> None:
 def _can_carry_marker(msg: dict, native_anthropic: bool, tool_part_markers: bool = True) -> bool:
     """True if a marker on this message is actually honored by the provider.
 
-    Native Anthropic honors every message; the envelope layout only honors markers inside
-    content parts (empty content wastes a breakpoint) and ``tool_part_markers=False`` excludes
-    role:tool too (400). Must agree with :func:`_apply_cache_marker` (marks the LAST part).
+    Native Anthropic honors ``role="tool"`` and string/empty messages via top-level or text
+    markers, while list content requires at least one eligible Anthropic block (never
+    OpenAI-compat ``image_url``/``video_url``/``audio_url``/``input_audio``/``input_image``).
+    The envelope layout only honors markers inside non-empty ``type == "text"`` content parts
+    (empty content and media-only lists waste a breakpoint or 400) and ``tool_part_markers=False``
+    excludes role:tool too (400). Must agree with :func:`_apply_cache_marker`.
     """
-    if native_anthropic:
-        return True
-    if msg.get("role") == "tool" and not tool_part_markers:
-        return False
+    role = msg.get("role", "")
     content = msg.get("content")
-    return isinstance(content[-1], dict) if isinstance(content, list) and content else isinstance(content, str) and content != ""
+    if native_anthropic:
+        if role == "tool":
+            return True
+        if isinstance(content, list):
+            return _find_cacheable_part(content, native_anthropic=True) is not None
+        return True
+    if role == "tool" and not tool_part_markers:
+        return False
+    if content is None or content == "":
+        return False
+    if isinstance(content, list):
+        return _find_cacheable_part(content, native_anthropic=False) is not None
+    return isinstance(content, str)
 
 
 def _build_marker(ttl: str) -> dict[str, str]:
@@ -146,6 +203,24 @@ def _flat_model(model: str) -> str:
 def is_qwen_model(model: str) -> bool:
     """True when ``model`` names a Qwen-family model (shared with anthropic_prompt_cache_policy)."""
     return "qwen" in (model or "").lower()
+
+
+def is_gemini_4_model(model: str | None) -> bool:
+    """True when ``model`` names a Gemini 4 model (implicit-only caching on OpenRouter)."""
+    return _flat_model(model or "").startswith("gemini-4")
+
+
+def is_openrouter_gemini_4_implicit_only(
+    provider: str | None, base_url: str | None = "", model: str | None = "",
+) -> bool:
+    """OpenRouter Gemini 4 models use implicit-only prefix caching; explicit
+    ``cache_control`` breakpoints must not be emitted for them."""
+    if not is_gemini_4_model(model):
+        return False
+    from utils import base_url_host_matches
+
+    provider_lower = (provider or "").strip().lower()
+    return provider_lower == "openrouter" or base_url_host_matches(base_url or "", "openrouter.ai")
 
 
 # ``prompt_caching.cache_ttl: auto`` picks the tier by who paces the session. The 1h tier
@@ -281,6 +356,8 @@ def catalog_cache_markers(provider: str, base_url: str = "", model: str = "", ap
 def learned_or_catalog_markers(provider: str, base_url: str = "", model: str = "", api_key: str = "") -> bool | None:
     """Whether a Chat Completions request to ``model`` should carry markers: what Hermes learned from
     this route's own usage (``prompt_cache_routes.marker_preference``) first, then its catalog."""
+    if is_openrouter_gemini_4_implicit_only(provider, base_url, model):
+        return False
     from agent.prompt_cache_routes import marker_preference
 
     learned = marker_preference(provider, base_url, model)

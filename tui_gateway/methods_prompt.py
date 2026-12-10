@@ -708,7 +708,7 @@ def _run_after_agent_ready(
         with session["history_lock"]:
             session["running"] = False
             session["last_active"] = time.time()
-        _emit("session.info", sid, _session_info(session.get("agent"), session))
+        _emit("session.info", sid, _fallback_session_info(session))
         return
     with session["history_lock"]:
         if session.get("_turn_cancel_requested") or not session.get("running"):

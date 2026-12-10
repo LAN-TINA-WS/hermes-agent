@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import re
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timezone, UTC
@@ -76,6 +77,8 @@ class CanonicalUsage:
     # Messages wire) ``cache_creation.ephemeral_5m/1h_input_tokens``, OpenAI Responses
     # ``cache_write_tokens_details.ttl_30m/12h_tokens``. ``(("1h", 4096),)``; empty = not reported.
     cache_write_by_ttl: tuple[tuple[str, int], ...] = ()
+    # Provider-reported billed cost for this response (e.g. OpenRouter ``usage.cost``).
+    actual_cost_usd: Optional[float] = None
 
     @property
     def prompt_tokens(self) -> int:
@@ -88,16 +91,23 @@ class CanonicalUsage:
     def __add__(self, other: CanonicalUsage) -> CanonicalUsage:
         """Sum two usage buckets. ``raw_usage`` and ``cache_write_by_ttl`` (single-response
         detail) are dropped; ``request_count`` adds so callers see how many API calls a
-        combined figure covers."""
+        combined figure covers. ``actual_cost_usd`` sums when either side carries a billed cost."""
         if not isinstance(other, CanonicalUsage):
             return NotImplemented
-        return CanonicalUsage(**{
-            f.name: getattr(self, f.name) + getattr(other, f.name)
-            for f in fields(CanonicalUsage) if f.name not in _PER_RESPONSE_FIELDS
-        })
+        if self.actual_cost_usd is None and other.actual_cost_usd is None:
+            merged_actual_cost = None
+        else:
+            merged_actual_cost = (self.actual_cost_usd or 0.0) + (other.actual_cost_usd or 0.0)
+        return CanonicalUsage(
+            **{
+                f.name: getattr(self, f.name) + getattr(other, f.name)
+                for f in fields(CanonicalUsage) if f.name not in _PER_RESPONSE_FIELDS
+            },
+            actual_cost_usd=merged_actual_cost,
+        )
 
 
-_PER_RESPONSE_FIELDS = frozenset({"raw_usage", "cache_write_by_ttl"})
+_PER_RESPONSE_FIELDS = frozenset({"raw_usage", "cache_write_by_ttl", "actual_cost_usd"})
 
 
 @dataclass(frozen=True)
@@ -410,8 +420,10 @@ del _provider, _alias, _canonical
 
 
 def _to_decimal(value: Any) -> Optional[Decimal]:
+    if value is None or isinstance(value, bool):
+        return None
     try:
-        return None if value is None else Decimal(str(value))
+        return Decimal(str(value))
     except Exception:
         return None
 
@@ -574,24 +586,55 @@ def _openrouter_pricing_entry(route: BillingRoute) -> Optional[PricingEntry]:
     )
 
 
+_OPENROUTER_VARIANT_SUFFIXES = (
+    ":nitro",
+    ":floor",
+    ":exacto",
+    ":online",
+    ":thinking",
+)
+
+
+def _strip_openrouter_variant_suffix(model_id: str) -> str:
+    """Strip OpenRouter routing/variant suffixes (:nitro, :floor, etc.) from a model ID."""
+    stripped = model_id
+    changed = True
+    while changed:
+        changed = False
+        lower = stripped.lower()
+        for suffix in _OPENROUTER_VARIANT_SUFFIXES:
+            if lower.endswith(suffix):
+                stripped = stripped[: -len(suffix)]
+                changed = True
+                break
+    return stripped
+
+
 def _pricing_entry_from_metadata(
     metadata: dict[str, dict[str, Any]], model_id: str, *, source_url: str, pricing_version: str
 ) -> Optional[PricingEntry]:
-    if model_id not in metadata:
-        return None
-    pricing = metadata[model_id].get("pricing") or {}
+    resolved_id = model_id
+    if resolved_id not in metadata:
+        base_id = _strip_openrouter_variant_suffix(model_id)
+        if base_id != model_id and base_id in metadata:
+            resolved_id = base_id
+        else:
+            return None
+    pricing = metadata[resolved_id].get("pricing") or {}
     rejected: set[str] = set()
 
     def rate(key: str, *aliases: str) -> Optional[Decimal]:
         raw = pricing.get(key)
-        for alias in aliases:  # alias chain is truthiness-based (``a or b or c``)
-            raw = raw or pricing.get(alias)
+        for alias in aliases:
+            # Preserve explicit numeric 0 / 0.0 instead of falling through via truthiness (H-10).
+            if raw is None or raw == "":
+                raw = pricing.get(alias)
         value = _to_decimal(raw)
         # A negative rate is a "pricing varies" sentinel (OpenRouter publishes "-1" for
         # openrouter/auto), not a price: priced through, it books huge negative session costs.
         # NaN raises in the cost sum and Infinity books an infinite cost, so neither is a price.
         if value is not None and (not value.is_finite() or value < 0):
-            logger.debug("Ignoring unusable %s rate %s for %s (variable-pricing sentinel)", key, raw, model_id)
+            logger.debug("Ignoring unusable %s rate %s for %s (variable-pricing sentinel)", key, raw, resolved_id)
             rejected.add(key)
             return None
         return value
@@ -707,6 +750,66 @@ def cache_write_tiers(response_usage: Any) -> tuple[tuple[str, int], ...]:
     return tuple((tier, n) for tier, path in _CACHE_WRITE_TIER_PATHS if (n := _usage_field(response_usage, *path)))
 
 
+def _usage_raw_field(obj: Any, key: str) -> Any:
+    """Read a raw field from a dict, SDK usage object attribute, or pydantic ``model_extra``."""
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return obj.get(key)
+    val = getattr(obj, key, None)
+    if val is not None:
+        return val
+    extra = getattr(obj, "model_extra", None)
+    if isinstance(extra, dict):
+        return extra.get(key)
+    return None
+
+
+def _extract_actual_cost_usd(response_usage: Any) -> Optional[float]:
+    """Extract provider-reported actual USD cost (e.g. OpenRouter ``usage.cost``)."""
+    raw_cost = _usage_raw_field(response_usage, "cost")
+    if raw_cost is None or isinstance(raw_cost, bool):
+        return None
+    try:
+        parsed = float(raw_cost)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= 0.0 else None
+
+
+def compute_effective_cost(
+    estimated_cost_usd: Optional[float], actual_cost_usd: Optional[float]
+) -> Optional[float]:
+    """Effective USD cost for one API call: actual billed cost when reported, else estimate (R2-06)."""
+    if actual_cost_usd is not None:
+        return float(actual_cost_usd)
+    if estimated_cost_usd is not None:
+        return float(estimated_cost_usd)
+    return None
+
+
+def merge_session_cost_status(
+    prev_status: Optional[str], call_status: str, *, prev_api_calls: int = 0
+) -> str:
+    """Merge a per-call cost status into the running session cost status (R2-06).
+
+    Sessions combining provider-billed ``actual`` calls with estimated/included/unknown
+    calls transition to ``"mixed"`` so neither billed nor estimated spend masks the other.
+    """
+    prev = (prev_status or "unknown").strip().lower()
+    curr = (call_status or "unknown").strip().lower()
+    if prev == "mixed":
+        return "mixed"
+    if prev == "actual" and curr != "actual":
+        return "mixed"
+    if curr == "actual" and (
+        prev in ("estimated", "included")
+        or (prev_api_calls > 0 and prev != "actual")
+    ):
+        return "mixed"
+    return curr
+
+
 def normalize_usage(
     response_usage: Any, *, provider: Optional[str] = None, api_mode: Optional[str] = None
 ) -> CanonicalUsage:
@@ -719,7 +822,20 @@ def normalize_usage(
     mode = (api_mode or "").strip().lower()
     u = response_usage
 
-    if mode == "anthropic_messages" or provider_name == "anthropic":
+    has_anthropic_fields = (
+        _usage_raw_field(u, "input_tokens") is not None
+        or _usage_raw_field(u, "output_tokens") is not None
+    )
+    has_openai_fields = (
+        _usage_raw_field(u, "prompt_tokens") is not None
+        or _usage_raw_field(u, "completion_tokens") is not None
+    )
+
+    if mode == "anthropic_messages" or (
+        provider_name == "anthropic"
+        and mode != "chat_completions"
+        and (not has_openai_fields or has_anthropic_fields)
+    ):
         shape = _ANTHROPIC_USAGE_SHAPE
     elif mode == "codex_responses":
         shape = _CODEX_USAGE_SHAPE
@@ -763,6 +879,7 @@ def normalize_usage(
         cache_write_tokens=cache_write_tokens, reasoning_tokens=reasoning_tokens,
         raw_usage=dict(u) if isinstance(u, dict) else (u.model_dump() if callable(getattr(u, 'model_dump', None)) else None),
         cache_write_by_ttl=cache_write_tiers(u),
+        actual_cost_usd=_extract_actual_cost_usd(u),
     )
 
 

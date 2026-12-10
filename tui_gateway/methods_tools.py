@@ -261,12 +261,32 @@ def _(rid, params: dict) -> dict:
         return _ok(rid, {"available": False, "percent": None, "plugged": None, "category": "dim"})
 
 
+def _reload_env_and_recover_sessions(params: dict) -> dict:
+    """Re-read ``~/.hermes/.env`` and unblock tombstoned sessions whose build failed on missing creds (C14)."""
+    count = int(_tools_mod("hermes_cli.config").reload_env())
+    with _sessions_lock:
+        live_sessions = list(_sessions.items())
+    for sid, sess in live_sessions:
+        if not isinstance(sess, dict) or sess.get("agent") is not None:
+            continue
+        ready = sess.get("agent_ready")
+        if sess.get("agent_error") or (ready is not None and ready.is_set()):
+            if _reset_failed_agent_build(sess):
+                is_running_lazy_watch = bool(
+                    sess.get("lazy")
+                    and _child_run_active(str(sess.get("session_key") or ""), sess.get("profile_home") or None)
+                )
+                if not is_running_lazy_watch:
+                    _schedule_agent_build(sid, delay=0.0)
+    return {"updated": count}
+
+
 # One-expression handlers: name → (fail_code, payload builder(params)).
 _SIMPLE_RPCS = {
     # Session-scoped view of the background process registry (desktop status stack).
     "process.stop": (5010, lambda params: {"killed": _tools_mod("terminal_backends.process_registry").process_registry.kill_all(source="process.stop")}),
-    # Re-read ``~/.hermes/.env`` (CLI ``/reload`` parity); built agents keep their pool, ``/new`` resolves fresh.
-    "reload.env": (5015, lambda params: {"updated": int(_tools_mod("hermes_cli.config").reload_env())}),
+    # Re-read ``~/.hermes/.env`` (CLI ``/reload`` parity); built agents keep their pool, tombstoned sessions recover.
+    "reload.env": (5015, _reload_env_and_recover_sessions),
     "plugins.list": (5032, lambda params: {"plugins": [
         {"name": n, "version": getattr(i, "version", "?"), "enabled": getattr(i, "enabled", True)}
         for n, i in _tools_mod("hermes_cli.plugins").get_plugin_manager()._plugins.items()]}),

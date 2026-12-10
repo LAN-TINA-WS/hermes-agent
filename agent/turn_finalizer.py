@@ -38,6 +38,18 @@ _SESSION_TOKEN_KEYS = (
 _SESSION_COST_KEYS = ("estimated_cost_usd", "cost_status", "cost_source")
 
 
+def _resolve_session_effective_cost_usd(agent: Any) -> float:
+    """Blended session USD spend (R2-06): per-call effective sum when tracked, else actual or estimate."""
+    eff = getattr(agent, "session_effective_cost_usd", None)
+    if eff is not None:
+        return float(eff)
+    if getattr(agent, "session_cost_status", None) == "actual":
+        actual = getattr(agent, "session_actual_cost_usd", None)
+        if actual is not None:
+            return float(actual)
+    return float(getattr(agent, "session_estimated_cost_usd", 0.0) or 0.0)
+
+
 def _assistant_row_missing_visible_text(msg: dict) -> bool:
     """True when an assistant row has no visible text (blank final or tool-only)."""
     if not isinstance(msg, dict) or msg.get("role") != "assistant":
@@ -865,6 +877,8 @@ def finalize_turn(
             else getattr(agent.context_compressor, "last_prompt_tokens", 0)
         ) or 0,
         **{key: getattr(agent, f"session_{key}") for key in _SESSION_COST_KEYS},
+        "actual_cost_usd": getattr(agent, "session_actual_cost_usd", 0.0),
+        "effective_cost_usd": _resolve_session_effective_cost_usd(agent),
         # Requested service tier, for billing audits (`hermes -z --usage-file`).
         "service_tier": (
             (getattr(agent, "request_overrides", {}) or {}).get("extra_body") or {}

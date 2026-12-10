@@ -526,6 +526,36 @@ class _Resume:
         self.omit_messages, self.eager_build = _flag(params, "omit_messages"), _flag(params, "eager_build")
         # inline_images=False renders image parts as "[image]" (#116511); default keeps data URIs.
         self.inline_images = "inline_images" not in params or _flag(params, "inline_images")
+        # Optional explicit model/provider overrides on session.resume (C14 dead-provider recovery).
+        self.explicit_model = _str_param(params, "model")
+        self.explicit_provider = _str_param(params, "provider")
+
+    def apply_explicit_runtime_override(self, overrides: dict | None) -> tuple[dict, bool]:
+        """Merge optional ``model`` / ``provider`` params from ``session.resume`` over stored overrides."""
+        merged = dict(overrides or {})
+        if self.explicit_model:
+            merged["model_override"] = {
+                "model": self.explicit_model,
+                "provider": self.explicit_provider or None,
+            }
+            if self.explicit_provider:
+                merged["provider_override"] = self.explicit_provider
+            else:
+                merged.pop("provider_override", None)
+            merged["_explicit_resume_override"] = True
+            return merged, True
+        if self.explicit_provider:
+            merged["provider_override"] = self.explicit_provider
+            prev_mo = merged.get("model_override")
+            if isinstance(prev_mo, dict) and prev_mo.get("model"):
+                # Drop stale base_url/api_mode from the stored provider so a dead endpoint cannot leak.
+                merged["model_override"] = {
+                    "model": prev_mo["model"],
+                    "provider": self.explicit_provider,
+                }
+            merged["_explicit_resume_override"] = True
+            return merged, True
+        return merged, False
 
     def mint(self, prompts: bool = True) -> tuple:
         """``(runtime sid, source, cwd)`` for the live record this resume registers (+ gateway prompts on)."""
@@ -537,6 +567,7 @@ class _Resume:
     def record(self, source: str, cwd: str, history: list, overrides: dict | None = None, **extra) -> dict:
         """``_deferred_session_record`` with this resume's common fields (lease claimed lazily on turn 1);
         ``overrides`` restores the stored model/provider/reasoning/tier so the deferred build matches eager."""
+        explicit_model_override = bool(extra.pop("explicit_model_override", False))
         if overrides is not None:
             extra.update(model_override=overrides.get("model_override"), resume_runtime_overrides=overrides or None)
             model_config = _parse_model_config((self.found or {}).get("model_config"), quiet=True)
@@ -547,6 +578,8 @@ class _Resume:
             self.target, cols=self.cols, cwd=cwd, history=history, lease=None, source=source,
             close_on_disconnect=_flag(self.params, "close_on_disconnect"),
             profile_home=self.profile_home, explicit_cwd=bool(self.profile_resume_cwd), **extra)
+        if explicit_model_override:
+            record["_explicit_model_override"] = True
         if follows_profile:
             record.update(follow_profile_config=True, composer_override_profile=(
                 model_config.get("composer_override_profile") if overrides and overrides.get("model_override") else None))
@@ -817,7 +850,16 @@ def _resume_lazy(ctx: _Resume) -> dict:
         history = _resume_read_with_retry(read)
     except Exception as e:
         return _err(ctx.rid, 5000, resume_failed_message(e))
-    record = ctx.record(source, cwd, history, lazy=True, todo_state=_todo_state_from_history(history))
+    lazy_model_override = (
+        {"model": ctx.explicit_model, "provider": ctx.explicit_provider or None}
+        if ctx.explicit_model
+        else None
+    )
+    record = ctx.record(
+        source, cwd, history, lazy=True, model_override=lazy_model_override,
+        explicit_model_override=bool(lazy_model_override),
+        todo_state=_todo_state_from_history(history),
+    )
     if (reused := ctx.claim(sid, record)) is not None:
         return reused
     # A child mid-run emits no session events — liveness comes from the relay registry.
@@ -829,8 +871,17 @@ def _resume_lazy(ctx: _Resume) -> dict:
         display = ctx.child_history(repair=False)
     except Exception:
         logger.debug("child-watch display projection read failed", exc_info=True)
-    return _resume_response(ctx, sid, record, info=_lazy_resume_info(cwd, profile=ctx.profile), display=display,
-                            count_source=display, running=running, status="streaming" if running else "idle")
+    return _resume_response(
+        ctx, sid, record,
+        info=_lazy_resume_info(
+            cwd,
+            model=ctx.explicit_model,
+            provider=ctx.explicit_provider,
+            profile=ctx.profile,
+        ),
+        display=display, count_source=display, running=running,
+        status="streaming" if running else "idle",
+    )
 
 
 def _resume_deferred(ctx: _Resume) -> dict:
@@ -838,7 +889,9 @@ def _resume_deferred(ctx: _Resume) -> dict:
     sid, source, cwd = ctx.mint()
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
+    overrides, explicit_override = ctx.apply_explicit_runtime_override(overrides)
     record = ctx.record(source, cwd, [], overrides,
+                        explicit_model_override=explicit_override,
                         todo_state=_todo_state_from_db(ctx.db, ctx.target))
     record.update(resume_history_ready=threading.Event(), resume_hydrating=True,
                   resume_message_count=int(ctx.found.get("message_count") or 0))
@@ -865,7 +918,9 @@ def _resume_cold(ctx: _Resume) -> dict:
         return _err(ctx.rid, 5000, resume_failed_message(e))
     with _profile_build_scope(ctx.profile_home):
         overrides = _stored_session_runtime_overrides(ctx.found)
+    overrides, explicit_override = ctx.apply_explicit_runtime_override(overrides)
     record = ctx.record(source, cwd, history, overrides, display_history_prefix=display_prefix,
+                        explicit_model_override=explicit_override,
                         todo_state=_todo_state_from_history(history))
     if (reused := ctx.claim(sid, record)) is not None:
         return reused
@@ -885,12 +940,20 @@ def _resume_eager(ctx: _Resume) -> dict:
             # Profile db so turns persist to the right state.db; stored runtime identity so switching chats does
             # not inherit another chat's global model.
             stored_runtime_overrides = _stored_session_runtime_overrides(ctx.found)
+            stored_runtime_overrides, explicit_override = ctx.apply_explicit_runtime_override(
+                stored_runtime_overrides
+            )
+            make_agent_kw = {
+                k: v for k, v in stored_runtime_overrides.items() if not str(k).startswith("_")
+            }
+            if stored_runtime_overrides and not explicit_override:
+                make_agent_kw["fallback_to_startup_default"] = True
             agent = _make_agent_in_context(
                 sid, ctx.target, session_db=ctx.db, persistence=ctx.persistence,
                 platform_override=source,
                 cwd_override=ctx.profile_resume_cwd or None,
                 context_cwd_is_launch_artifact=(source in _LAUNCH_CWD_NOT_A_WORKSPACE and not ctx.profile_resume_cwd),
-                auth_user_id=_transport_auth_user_id(current_transport()), **stored_runtime_overrides)
+                auth_user_id=_transport_auth_user_id(current_transport()), **make_agent_kw)
         except Exception as e:
             return _err(ctx.rid, 5000, resume_failed_message(e))
     with _session_resume_lock:
@@ -911,8 +974,13 @@ def _resume_eager(ctx: _Resume) -> dict:
                     _transfer_db_to_agent(agent, ctx.db)
                 ctx.owns_db, ctx.persistence = False, None
             if (session := _sessions.get(sid)) is not None:
-                if stored_runtime_overrides.get("model_override") is not None:
+                if (
+                    stored_runtime_overrides.get("model_override") is not None
+                    and getattr(agent, "_stale_provider_fallback_info", None) is None
+                ):
                     session["model_override"] = stored_runtime_overrides["model_override"]
+                if explicit_override:
+                    session["_explicit_model_override"] = True
                 model_config = _parse_model_config(ctx.found.get("model_config"), quiet=True)
                 if _row_follows_profile(ctx.found):
                     session["follow_profile_config"] = True
@@ -931,6 +999,10 @@ def _resume_eager(ctx: _Resume) -> dict:
                     _sessions.pop(sid, None)
             return _err(ctx.rid, 5000, resume_failed_message(e))
         session = _sessions.get(sid) or {}
+    if session:
+        fb_recovered = _finalize_stale_provider_fallback(sid, session, agent)
+        if fb_recovered is None and explicit_override:
+            _sync_and_persist_resolved_agent_runtime(session, agent)
     return _resume_response(
         ctx, sid, session, info=_session_info(agent, session), display=display_history, count_source=raw_history,
         started_at=float(session.get("created_at") or time.time()),
@@ -955,9 +1027,46 @@ def _(rid, params: dict) -> dict:
             return resp
         ctx.profile_resume_cwd = (_resumable_stored_cwd(_str_param(ctx.found, "cwd"), ctx.profile_home)
                                   or _profile_default_cwd(ctx.profile_home))
+        live_switch_target = None
         with _session_resume_lock:  # fast path: reuse a session live IN THIS PROFILE, never another's
             live = _find_live_session_by_key(ctx.target, ctx.profile_home)
+            if live is not None:
+                live_sid, live_session = live
+                if ctx.explicit_model and not live_session.get("running"):
+                    cur_agent = live_session.get("agent")
+                    cur_ov = live_session.get("model_override")
+                    cur_model = str(
+                        (getattr(cur_agent, "model", None) if cur_agent is not None else None)
+                        or (cur_ov.get("model") if isinstance(cur_ov, dict) else "")
+                        or ""
+                    ).strip()
+                    cur_provider = str(
+                        (getattr(cur_agent, "provider", None) if cur_agent is not None else None)
+                        or (cur_ov.get("provider") if isinstance(cur_ov, dict) else "")
+                        or ""
+                    ).strip()
+                    if (
+                        cur_model != ctx.explicit_model
+                        or (bool(ctx.explicit_provider) and cur_provider != ctx.explicit_provider)
+                        or (cur_agent is None and bool(live_session.get("agent_error")))
+                    ):
+                        live_switch_target = (live_sid, live_session)
         if live is not None:
+            if live_switch_target is not None:
+                live_sid, live_session = live_switch_target
+                raw_switch = (
+                    f"{ctx.explicit_model} --provider {ctx.explicit_provider} --session"
+                    if ctx.explicit_provider
+                    else f"{ctx.explicit_model} --session"
+                )
+                try:
+                    with _session_profile_runtime_scope(live_session):
+                        _apply_model_switch(live_sid, live_session, raw_switch)
+                except Exception:
+                    logger.debug(
+                        "session.resume explicit model override on live session failed",
+                        exc_info=True,
+                    )
             return _resume_reuse_live(ctx, *live)
         from persistence.conversation.sessions import session_yolo_enabled
         from approval.yolo import restore_session_yolo  # a fresh backend starts with an empty set

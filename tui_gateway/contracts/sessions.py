@@ -184,6 +184,8 @@ class SessionResumeParams(SessionParams):
 
     cols: int | None = None
     source: str | None = None
+    model: str | None = None
+    provider: str | None = None
     lazy: bool = False
     defer_history: bool = False
     omit_messages: bool = False

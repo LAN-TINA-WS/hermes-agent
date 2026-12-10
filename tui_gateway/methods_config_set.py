@@ -201,17 +201,28 @@ def _set_model(rid, params, key, value, session):
         failed_agent_init = (
             failed_agent_init and session.get("agent") is None and session.get("agent_error") is not None
             and session.get("agent_ready") is failed_ready and failed_ready.is_set())
-        if session.get("agent") is None and not explicit_provider.strip() and not failed_agent_init:
+        if (
+            session.get("agent") is None
+            and not explicit_provider.strip()
+            and not failed_agent_init
+            and not session.get("agent_build_started")
+            and not (session.get("agent_ready") is not None and session["agent_ready"].is_set())
+            and not session.get("resume_runtime_overrides")
+        ):
             _start_agent_build(sid, session)
-            if init_err := _cfgset_await_agent(session, rid):
-                return init_err
+            # Do not let a broken existing/default provider block switching away from it: if the
+            # pre-build fails, fall through to _apply_model_switch with agent=None so it clears
+            # the tombstone and rebuilds on the new model (C14).
+            _wait_agent(session, rid)
         with _session_profile_runtime_scope(session):
             result = _apply_model_switch(sid, session, value, confirm_expensive_model=confirmed,
                                          parsed_flags=parsed_flags)
         if failed_agent_init and not result.get("confirm_required"):
             _restart_completed_failed_agent_build(sid, session, failed_ready)
-            if init_err := _cfgset_await_agent(session, rid):
-                return init_err
+            if session.get("agent") is None:
+                _start_agent_build(sid, session)
+                if init_err := _cfgset_await_agent(session, rid):
+                    return init_err
             with _session_profile_runtime_scope(session):
                 _persist_live_session_runtime(session)
     else:

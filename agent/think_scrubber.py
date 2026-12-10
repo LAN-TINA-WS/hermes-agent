@@ -11,9 +11,23 @@ boundary (stream start / after a newline / whitespace-only line so far), so pros
 from __future__ import annotations
 
 import re
+import string
 from typing import Tuple
 
 __all__ = ["THINK_CLOSE_TAGS", "THINK_OPEN_TAGS", "THINK_TAG_NAMES", "StreamingThinkScrubber"]
+
+# Length-preserving ASCII case-folding table. Python's ``str.lower()`` can change
+# string length for Unicode characters such as ``İ`` (U+0130 -> "i\u0307"), which
+# shifts indices computed on the lowered string relative to the original buffer
+# and corrupts slicing. All case-sensitive reasoning tag names are pure ASCII
+# (CJK tags are caseless), so folding only ASCII A-Z guarantees 1-to-1 index
+# correspondence for all Unicode inputs (R2-07).
+_ASCII_LOWER_TABLE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
+def _ascii_lower(text: str) -> str:
+    """Lowercase ASCII A-Z only, strictly preserving string length."""
+    return text.translate(_ASCII_LOWER_TABLE)
 
 # The one list of model reasoning tag names. Every surface that hides reasoning (this scrubber,
 # the CLI stream filter, the gateway stream filter, the final-response regex stripper) binds to
@@ -132,15 +146,20 @@ class StreamingThinkScrubber:
     # ── internal helpers ───────────────────────────────────────────────
 
     @staticmethod
+    def _ascii_lower(text: str) -> str:
+        """Lowercase ASCII A-Z only, strictly preserving string length."""
+        return _ascii_lower(text)
+
+    @staticmethod
     def _find_first_tag(buf: str, tags: tuple[str, ...]) -> tuple[int, int]:
-        """Return (earliest_index, tag_length) over *tags* (case-insensitive), or (-1, 0)."""
-        buf_lower = buf.lower()
-        hits = [(idx, len(tag)) for tag in tags if (idx := buf_lower.find(tag)) != -1]
+        """Return (earliest_index, tag_length) over *tags* (case-insensitive ASCII), or (-1, 0)."""
+        buf_lower = _ascii_lower(buf)
+        hits = [(idx, len(tag)) for tag in tags if (idx := buf_lower.find(_ascii_lower(tag))) != -1]
         return min(hits) if hits else (-1, 0)
 
     def _find_earliest_closed_pair(self, buf: str):
         """(start_idx, end_idx) of the earliest ``<tag>...</tag>`` pair (non-greedy, case-insensitive), else None."""
-        buf_lower = buf.lower()
+        buf_lower = _ascii_lower(buf)
         pairs = []
         for open_tag, close_tag in zip(self._OPEN_TAGS, self._CLOSE_TAGS):
             open_idx = buf_lower.find(open_tag)
@@ -151,7 +170,7 @@ class StreamingThinkScrubber:
 
     def _find_open_at_boundary(self, buf: str, already_emitted: list[str]) -> tuple[int, int]:
         """Return the earliest block-boundary open-tag (idx, len), or (-1, 0)."""
-        buf_lower = buf.lower()
+        buf_lower = _ascii_lower(buf)
         hits = []
         for tag in self._OPEN_TAGS:
             idx = buf_lower.find(tag)
@@ -175,10 +194,11 @@ class StreamingThinkScrubber:
     @classmethod
     def _max_partial_suffix(cls, buf: str, tags: tuple[str, ...]) -> int:
         """Longest buf-suffix that is a strict prefix of any tag (full matches are real tags, handled elsewhere)."""
-        buf_lower = buf.lower()
+        buf_lower = _ascii_lower(buf)
+        tags_lower = tags if tags in (cls._OPEN_TAGS, cls._CLOSE_TAGS, cls._ALL_TAGS) else tuple(_ascii_lower(t) for t in tags)
         for i in range(min(len(buf_lower), cls._MAX_TAG_LEN - 1), 0, -1):
             suffix = buf_lower[-i:]
-            if any(len(tag) > i and tag.startswith(suffix) for tag in tags):
+            if any(len(tag) > i and tag.startswith(suffix) for tag in tags_lower):
                 return i
         return 0
 

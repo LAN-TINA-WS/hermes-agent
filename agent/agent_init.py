@@ -2006,6 +2006,8 @@ _USAGE_STATE: dict[str, Any] = {
     "session_cache_write_tokens": 0,
     "session_reasoning_tokens": 0,
     "session_estimated_cost_usd": 0.0,
+    "session_actual_cost_usd": 0.0,
+    "session_effective_cost_usd": None,
     "session_cost_status": "unknown",
     "session_cost_source": "none",
     # Status-bar latency/velocity history (last 10 calls), shared by loop + codex_runtime.

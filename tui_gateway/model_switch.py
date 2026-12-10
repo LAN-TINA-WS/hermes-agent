@@ -142,23 +142,25 @@ def _restart_completed_failed_agent_build(sid: str, session: dict, failed_ready:
     if failed_ready is None:
         return False
     with session.setdefault("agent_build_lock", threading.Lock()):
-        if (session.get("agent") is not None or session.get("agent_error") is None
-                or session.get("agent_ready") is not failed_ready or not failed_ready.is_set()):
-            return False
-        model_override = session.get("model_override")
-        resume_overrides = session.get("resume_runtime_overrides")
-        if isinstance(model_override, dict) and isinstance(resume_overrides, dict):
-            resume_overrides = {**resume_overrides, "model_override": model_override}
-            if provider := model_override.get("provider"):
-                resume_overrides["provider_override"] = provider
-            else:
-                resume_overrides.pop("provider_override", None)
-            session["resume_runtime_overrides"] = resume_overrides
-        session["agent_error"] = None
-        session["agent_error_surface"] = None
-        session["agent_ready"] = threading.Event()
-        session.pop("agent_build_started", None)
-        session.pop("_agent_build_thread", None)
+        with _sessions_lock:
+            if (session.get("agent") is not None or session.get("agent_error") is None
+                    or session.get("agent_ready") is not failed_ready or not failed_ready.is_set()):
+                return False
+            model_override = session.get("model_override")
+            resume_overrides = session.get("resume_runtime_overrides")
+            if isinstance(model_override, dict) and isinstance(resume_overrides, dict):
+                resume_overrides = {**resume_overrides, "model_override": model_override}
+                if provider := model_override.get("provider"):
+                    resume_overrides["provider_override"] = provider
+                else:
+                    resume_overrides.pop("provider_override", None)
+                session["resume_runtime_overrides"] = resume_overrides
+            session["_agent_build_gen"] = int(session.get("_agent_build_gen", 0) or 0) + 1
+            session["agent_error"] = None
+            session["agent_error_surface"] = None
+            session["agent_ready"] = threading.Event()
+            session.pop("agent_build_started", None)
+            session.pop("_agent_build_thread", None)
     _start_agent_build(sid, session)
     return True
 
@@ -193,8 +195,18 @@ def _current_model_runtime(agent, explicit_provider: str) -> tuple:
     current_model = _resolve_model()
     if explicit_provider:
         return explicit_provider.strip(), current_model, "", ""
+    from hermes_cli.auth import AuthError
     from hermes_cli.runtime_provider import resolve_runtime_provider
-    runtime = resolve_runtime_provider(requested=None, target_model=current_model or None)
+    try:
+        runtime = resolve_runtime_provider(requested=None, target_model=current_model or None)
+    except (AuthError, ValueError) as exc:
+        # Switching away from a broken/unauthenticated/removed default provider must still reach
+        # switch_model() so it can resolve the target via configured providers / model detection (C14).
+        logger.debug(
+            "default provider resolution failed during model switch (%s); continuing with target-model resolution",
+            exc,
+        )
+        runtime = {}
     # Keep a callable api_key (Azure Entra bearer) unchanged: ``str()`` would
     # yield "<function ...>" and poison switch_model validation.
     key = runtime.get("api_key", "")
@@ -352,9 +364,53 @@ def _apply_model_switch(
     # Deliberately NOT written to process-global env (HERMES_MODEL & co.): the desktop hosts
     # every same-profile session in one process, so os.environ would leak the switch to all.
     if pin_session_override and isinstance(session, dict) and not one_turn:
-        session["model_override"] = {
+        new_override = {
             "model": result.new_model, "provider": result.target_provider,
             "base_url": result.base_url, "api_key": result.api_key, "api_mode": result.api_mode}
+        live_agent_appeared = None
+        with _sessions_lock:
+            session["model_override"] = new_override
+            session["_model_override_version"] = int(session.get("_model_override_version", 0) or 0) + 1
+            session["_explicit_model_override"] = True
+            # Keep cold-resume overrides in sync so a deferred _start_agent_build never resurrects
+            # the stale DB model/provider after a switch while agent is still None (C14).
+            resume_ov = session.get("resume_runtime_overrides")
+            if isinstance(resume_ov, dict):
+                updated_resume_ov = dict(resume_ov)
+                updated_resume_ov["model_override"] = dict(new_override)
+                updated_resume_ov["_explicit_resume_override"] = True
+                if new_override.get("provider"):
+                    updated_resume_ov["provider_override"] = new_override["provider"]
+                else:
+                    updated_resume_ov.pop("provider_override", None)
+                session["resume_runtime_overrides"] = updated_resume_ov
+            if agent is None:
+                live_agent_appeared = session.get("agent")
+        if agent is None:
+            if live_agent_appeared is not None:
+                try:
+                    _commit_agent_switch(sid, session, live_agent_appeared, result, current_model, restore_snapshot)
+                    _persist_session_runtime_override(session, new_override)
+                    agent = live_agent_appeared
+                except Exception:
+                    logger.debug("post-switch reconcile against newly published agent failed", exc_info=True)
+                    _persist_session_runtime_override(session, new_override)
+            else:
+                # Persist the switch to state.db even while agent is None so dead-provider
+                # recovery survives Desktop restarts, then clear any failed build tombstone
+                # and trigger a fresh build immediately (C14).
+                _persist_session_runtime_override(session, new_override)
+                _reset_failed_agent_build(session)
+                with _sessions_lock:
+                    is_live = bool(sid) and _sessions.get(sid) is session
+                is_running_lazy_watch = bool(
+                    session.get("lazy")
+                    and _child_run_active(str(session.get("session_key") or ""), session.get("profile_home") or None)
+                )
+                if is_live and not is_running_lazy_watch and session.get("agent_ready") is not None:
+                    _schedule_agent_build(sid, delay=0.0)
+    if not agent and sid and isinstance(session, dict):
+        _emit("session.info", sid, _fallback_session_info(session))
     if persist_global:
         from hermes_cli.model_switch import persist_model_selection
         persist_model_selection(result)

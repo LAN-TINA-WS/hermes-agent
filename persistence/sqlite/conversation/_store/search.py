@@ -580,42 +580,168 @@ def _like_rows(holder: StoreHolder, where: list[str], params: list, *, order_by:
     return [dict(row) for row in holder._read_all(sql, params)]
 
 
-def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str]]:
-    """Compile the supported FTS boolean subset into LIKE predicates: terms within an OR
-    group are ANDed (FTS5's implicit conjunction) and ``NOT`` negates the next term."""
-    groups: list[list[tuple[str, bool]]] = [[]]
-    negate_next = False
-    for raw_token in _LIKE_TOKEN_RE.findall(query):
-        operator = raw_token.upper()
-        if operator == "OR":
-            if groups[-1]:
-                groups.append([])
-            negate_next = False
-            continue
-        if operator in {"AND", "NEAR"}:
-            continue
-        if operator == "NOT":
-            negate_next = True
-            continue
-        term = raw_token.strip('"').strip("*").strip()
-        if term:
-            groups[-1].append((term, negate_next))
-            negate_next = False
+def _tokenize_search_query(query: str) -> list[tuple[str, str]]:
+    """Tokenize a sanitized FTS5 query into ``("TERM", text)`` and ``("OP", op)``.
 
-    compiled_groups: list[str] = []
+    - Double-quoted phrases ``"..."`` are preserved verbatim as ``TERM``
+      (even if the quoted text is ``"AND"`` / ``"OR"`` / ``"NOT"``).
+    - Unquoted uppercase ``AND`` / ``OR`` / ``NOT`` emit ``("OP", tok)``,
+      matching SQLite FTS5's case-sensitive boolean operators; ``NEAR`` is
+      skipped (treated as conjunction).
+    - Trailing unquoted FTS5 prefix wildcards (``*``) are stripped from
+      ``TERM`` tokens because LIKE ``%term%`` matches prefixes natively.
+    """
+    tokens: list[tuple[str, str]] = []
+    for raw_tok in re.findall(r'"[^"]*"|\S+', (query or "").strip()):
+        if raw_tok.startswith('"') and raw_tok.endswith('"') and len(raw_tok) >= 2:
+            inner = raw_tok[1:-1].strip()
+            if inner:
+                tokens.append(("TERM", inner))
+        elif raw_tok in _FTS_OPERATORS:
+            tokens.append(("OP", raw_tok))
+        elif raw_tok == "NEAR":
+            continue
+        else:
+            cleaned = raw_tok.rstrip("*").strip()
+            if cleaned:
+                tokens.append(("TERM", cleaned))
+    return tokens
+
+
+def _compile_like_boolean_query(query: str) -> tuple[str, list[Any], Optional[str]]:
+    """Compile the supported FTS5 boolean subset into LIKE predicates.
+
+    Matches SQLite FTS5 boolean semantics and precedence (highest to lowest):
+      1. Implicit whitespace adjacency (``A B`` => ``A AND B``; binds
+         tighter than ``NOT``, so ``A NOT B C`` == ``A AND NOT (B AND C)``)
+      2. ``NOT`` (binary ``A NOT B`` => ``A AND NOT B``, left-associative;
+         also accepts ``A AND NOT B`` / unary ``NOT B``)
+      3. Explicit ``AND`` (``A NOT B AND C`` => ``(A AND NOT B) AND C``,
+         left-associative)
+      4. ``OR`` (lowest precedence, left-associative)
+
+    Each term checks ``COALESCE(m.content, '')``, ``COALESCE(m.tool_name, '')``,
+    and ``COALESCE(m.tool_calls, '')`` with ``ESCAPE '\\'`` so ``NOT (...)``
+    never collapses to SQL ``NULL`` when ``tool_name``/``tool_calls`` are NULL.
+    Top-level OR branches without any positive term are dropped so malformed
+    pure-negation branches never devolve into full-table scans.
+    """
+    tokens = _tokenize_search_query(query)
+    if not tokens:
+        return "", [], None
+
+    pos = 0
+    n = len(tokens)
+
+    def _parse_implicit_and():
+        nonlocal pos
+        terms = []
+        while pos < n and tokens[pos][0] == "TERM":
+            terms.append(("TERM", tokens[pos][1]))
+            pos += 1
+        if not terms:
+            return None
+        return terms[0] if len(terms) == 1 else ("AND", terms)
+
+    def _parse_unary_or_implicit():
+        nonlocal pos
+        while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
+            pos += 1
+        negated = False
+        while pos < n and tokens[pos] == ("OP", "NOT"):
+            pos += 1
+            negated = not negated
+            while pos < n and tokens[pos][0] == "OP" and tokens[pos][1] in {"AND", "OR"}:
+                pos += 1
+        node = _parse_implicit_and()
+        if node is None:
+            return None
+        return ("NOT", node) if negated else node
+
+    def _parse_not():
+        nonlocal pos
+        first = _parse_unary_or_implicit()
+        if first is None:
+            return None
+        factors = [first]
+        while pos < n and tokens[pos] == ("OP", "NOT"):
+            pos += 1
+            rhs = _parse_unary_or_implicit()
+            if rhs is None:
+                break
+            if rhs[0] == "NOT":
+                factors.append(rhs[1])
+            else:
+                factors.append(("NOT", rhs))
+        return factors[0] if len(factors) == 1 else ("AND", factors)
+
+    def _parse_and():
+        nonlocal pos
+        first = _parse_not()
+        if first is None:
+            return None
+        factors = [first]
+        while pos < n and tokens[pos] == ("OP", "AND"):
+            pos += 1
+            rhs = _parse_not()
+            if rhs is None:
+                break
+            factors.append(rhs)
+        return factors[0] if len(factors) == 1 else ("AND", factors)
+
+    def _parse_or():
+        nonlocal pos
+        first = _parse_and()
+        if first is None:
+            return None
+        branches = [first]
+        while pos < n and tokens[pos] == ("OP", "OR"):
+            pos += 1
+            rhs = _parse_and()
+            if rhs is None:
+                break
+            branches.append(rhs)
+        return branches[0] if len(branches) == 1 else ("OR", branches)
+
+    ast = _parse_or()
+    if ast is None:
+        return "", [], None
+
+    def _has_positive(node, negated: bool = False) -> bool:
+        tag = node[0]
+        if tag == "TERM":
+            return not negated
+        if tag == "NOT":
+            return _has_positive(node[1], not negated)
+        return any(_has_positive(child, negated) for child in node[1])
+
+    top_branches = ast[1] if ast[0] == "OR" else [ast]
+    kept_branches = [branch for branch in top_branches if _has_positive(branch)]
+    if not kept_branches:
+        return "", [], None
+    filtered_ast = kept_branches[0] if len(kept_branches) == 1 else ("OR", kept_branches)
+
     params: list[Any] = []
     snippet_term: Optional[str] = None
-    for group in groups:
-        if not group or not any(not negated for _, negated in group):
-            continue
-        clauses: list[str] = []
-        for term, negated in group:
-            clauses.append(f"NOT {_LIKE_COALESCED_COLUMN_SQL}" if negated else _LIKE_COALESCED_COLUMN_SQL)
-            params.extend(_like_params(term))
+
+    def _emit(node, negated: bool = False) -> str:
+        nonlocal snippet_term
+        tag = node[0]
+        if tag == "TERM":
+            term = node[1]
             if snippet_term is None and not negated:
                 snippet_term = term
-        compiled_groups.append(f"({' AND '.join(clauses)})")
-    return " OR ".join(compiled_groups), params, snippet_term
+            params.extend(_like_params(term))
+            return _LIKE_COALESCED_COLUMN_SQL
+        if tag == "NOT":
+            return f"(NOT {_emit(node[1], negated=not negated)})"
+        if tag in {"AND", "OR"}:
+            parts = [_emit(child, negated=negated) for child in node[1]]
+            return f"({f' {tag} '.join(parts)})"
+        raise ValueError(f"Unexpected LIKE AST node: {node!r}")
+
+    predicate = _emit(filtered_ast)
+    return predicate, params, snippet_term
 
 
 def _search_messages_like_fallback(

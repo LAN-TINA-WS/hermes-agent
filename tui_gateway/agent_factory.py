@@ -257,6 +257,253 @@ def _persist_live_session_runtime(session: dict | None) -> None:
     except Exception:
         logger.debug("failed to persist live session runtime", exc_info=True)
 
+
+def _persist_session_runtime_override(session: dict | None, override: dict | None = None) -> None:
+    """Persist a session's model/provider override to state.db even when ``agent`` is None.
+
+    Only updates an ALREADY-EXISTING session row (never creates a phantom row for a brand-new
+    unsubmitted draft). Updates both ``model_config``/``model`` and ``billing_provider``/
+    ``billing_base_url`` so switching away from a dead provider (or recovering via fallback)
+    survives Desktop restarts (C14).
+    """
+    if not isinstance(session, dict):
+        return
+    session_key = str(session.get("session_key") or "").strip()
+    if not session_key:
+        return
+    ov = override if isinstance(override, dict) else session.get("model_override")
+    if not isinstance(ov, dict):
+        return
+
+    model = str(ov.get("model") or "").strip()
+    provider = str(ov.get("provider") or "").strip()
+    base_url = str(ov.get("base_url") or "").strip()
+    api_mode = str(ov.get("api_mode") or "").strip()
+    if override is None:
+        live_agent = session.get("agent")
+        if live_agent is not None:
+            if not model:
+                model = str(getattr(live_agent, "model", "") or "").strip()
+            if not provider:
+                raw_agent_provider = str(getattr(live_agent, "provider", "") or "").strip()
+                if raw_agent_provider.lower() == "custom":
+                    raw_agent_provider = (
+                        str(getattr(live_agent, "requested_provider", "") or "").strip()
+                        or raw_agent_provider
+                    )
+                provider = raw_agent_provider
+            if not base_url:
+                base_url = str(getattr(live_agent, "base_url", "") or "").strip()
+            if not api_mode:
+                api_mode = str(getattr(live_agent, "api_mode", "") or "").strip()
+    if not model and not provider:
+        return
+
+    if provider.lower() == "custom":
+        try:
+            from hermes_cli.runtime_provider import canonical_custom_identity
+
+            provider = (
+                canonical_custom_identity(base_url=base_url or None, model=model or None)
+                or provider
+            )
+        except Exception:
+            logger.debug("custom provider identity lookup failed", exc_info=True)
+
+    def _build_updated_config(existing_raw) -> dict:
+        existing_config = _parse_model_config(existing_raw, quiet=True)
+        model_config = dict(existing_config)
+        if model:
+            model_config["model"] = model
+        if provider:
+            model_config["provider"] = provider
+        else:
+            model_config.pop("provider", None)
+        model_config.pop("billing_provider", None)
+        if base_url:
+            model_config["base_url"] = base_url
+        else:
+            model_config.pop("base_url", None)
+        if api_mode:
+            model_config["api_mode"] = api_mode
+        else:
+            model_config.pop("api_mode", None)
+        if isinstance(nested := model_config.get("gateway_runtime"), dict) and nested.get("provider"):
+            model_config["gateway_runtime"] = {
+                k: v
+                for k, v in (
+                    ("provider", provider),
+                    ("base_url", base_url),
+                    ("api_mode", api_mode),
+                    ("model", model),
+                )
+                if v
+            }
+        reasoning_override = session.get("create_reasoning_override")
+        if isinstance(reasoning_override, dict):
+            model_config["reasoning_config"] = reasoning_override
+        tier_override = session.get("create_service_tier_override")
+        if tier_override is not None:
+            model_config["service_tier"] = tier_override or "normal"
+        return model_config
+
+    def _write_to_db(db) -> None:
+        if db is None:
+            return
+        from persistence.conversation.sessions import ReplaceSessionConfig
+        with _persistence_for(db) as persistence:
+            if persistence is not None:
+                row = persistence.sessions.get(session_key)
+                if row is None:
+                    return
+                model_config = _build_updated_config(row.model_config)
+                persistence.sessions.replace_session_config(
+                    session_key, ReplaceSessionConfig(model_config, model or None)
+                )
+                persistence.usage.set_billing_route(
+                    session_key, provider=provider, base_url=base_url
+                )
+                return
+        # Fallback for test doubles exposing legacy SessionDB methods directly.
+        if hasattr(db, "get_session"):
+            row = db.get_session(session_key)
+            if not row:
+                return
+            model_config = _build_updated_config(row.get("model_config"))
+            if hasattr(db, "update_session_meta"):
+                db.update_session_meta(session_key, json.dumps(model_config), model or None)
+            elif model and hasattr(db, "update_session_model"):
+                db.update_session_model(session_key, model)
+            if hasattr(db, "update_session_billing_route"):
+                db.update_session_billing_route(session_key, provider=provider, base_url=base_url)
+
+    try:
+        agent = session.get("agent")
+        agent_db = getattr(agent, "_session_db", None) if agent is not None else None
+        if agent_db is not None:
+            _write_to_db(agent_db)
+        else:
+            with _session_db(session) as scoped_db:
+                _write_to_db(scoped_db)
+    except Exception:
+        logger.debug("failed to persist session runtime override", exc_info=True)
+
+
+def _sync_and_persist_resolved_agent_runtime(session: dict | None, agent: Any) -> dict | None:
+    """Refresh session overrides from a built agent's resolved runtime and persist to state.db.
+
+    Used after an explicit ``session.resume(model=..., provider=...)`` builds its agent so the
+    resolved ``provider``, ``base_url``, and ``api_mode`` (not just bare input params) are
+    recorded on the live session and persisted to ``model_config`` + ``billing_provider``/
+    ``billing_base_url``.
+    """
+    if not isinstance(session, dict) or agent is None:
+        return None
+    resolved_model = str(getattr(agent, "model", "") or "").strip()
+    resolved_base_url = str(getattr(agent, "base_url", "") or "").strip()
+    resolved_api_mode = str(getattr(agent, "api_mode", "") or "").strip()
+    resolved_provider = str(getattr(agent, "provider", "") or "").strip()
+    if resolved_provider.lower() == "custom":
+        req_provider = str(getattr(agent, "requested_provider", "") or "").strip()
+        if req_provider and req_provider.lower() not in {"custom", "auto"}:
+            resolved_provider = req_provider
+        else:
+            try:
+                from hermes_cli.runtime_provider import canonical_custom_identity
+
+                resolved_provider = (
+                    canonical_custom_identity(
+                        base_url=resolved_base_url or None,
+                        model=resolved_model or None,
+                    )
+                    or resolved_provider
+                )
+            except Exception:
+                logger.debug("custom provider identity lookup failed", exc_info=True)
+    if not resolved_provider:
+        resolved_provider = str(getattr(agent, "requested_provider", "") or "").strip()
+
+    resolved_override = {
+        "model": resolved_model,
+        "provider": resolved_provider or None,
+        "base_url": resolved_base_url or None,
+        "api_mode": resolved_api_mode or None,
+    }
+    with _sessions_lock:
+        session["model_override"] = resolved_override
+        resume_ov = session.get("resume_runtime_overrides")
+        if isinstance(resume_ov, dict):
+            updated_resume_ov = dict(resume_ov)
+            updated_resume_ov["model_override"] = dict(resolved_override)
+            if resolved_provider:
+                updated_resume_ov["provider_override"] = resolved_provider
+            else:
+                updated_resume_ov.pop("provider_override", None)
+            session["resume_runtime_overrides"] = updated_resume_ov
+
+    _persist_live_session_runtime(session)
+    _persist_session_runtime_override(session, resolved_override)
+    return resolved_override
+
+
+def _finalize_stale_provider_fallback(sid: str, session: dict | None, agent: Any) -> dict | None:
+    """Apply session/DB updates and visible warning notice after a stale-provider resume fallback."""
+    if not isinstance(session, dict) or agent is None:
+        return None
+    fb_info = getattr(agent, "_stale_provider_fallback_info", None)
+    if not isinstance(fb_info, dict):
+        return None
+
+    old_provider = str(fb_info.get("old_provider") or "unknown").strip()
+    new_model = str(getattr(agent, "model", "") or fb_info.get("new_model") or "").strip()
+    new_provider = str(fb_info.get("new_provider") or getattr(agent, "provider", "") or "").strip()
+    new_base_url = str(getattr(agent, "base_url", "") or "").strip()
+    new_api_mode = str(getattr(agent, "api_mode", "") or "").strip()
+    recovered_override = {
+        "model": new_model,
+        "provider": new_provider or None,
+        "base_url": new_base_url or None,
+        "api_mode": new_api_mode or None,
+    }
+    with _sessions_lock:
+        session["model_override"] = recovered_override
+        resume_ov = session.get("resume_runtime_overrides")
+        if isinstance(resume_ov, dict):
+            updated_resume_ov = dict(resume_ov)
+            updated_resume_ov["model_override"] = dict(recovered_override)
+            updated_resume_ov.pop("_explicit_resume_override", None)
+            if new_provider:
+                updated_resume_ov["provider_override"] = new_provider
+            else:
+                updated_resume_ov.pop("provider_override", None)
+            session["resume_runtime_overrides"] = updated_resume_ov
+
+    _persist_live_session_runtime(session)
+    _persist_session_runtime_override(session, recovered_override)
+
+    notice_target = (
+        f"{new_model} ({new_provider})"
+        if new_provider
+        else (new_model or "active default")
+    )
+    if sid:
+        _emit(
+            "notification.show",
+            sid,
+            {
+                "text": (
+                    f"Saved provider '{old_provider}' has no usable credentials — "
+                    f"switched this session to {notice_target}."
+                ),
+                "level": "warn",
+                "kind": "ttl",
+                "ttl_ms": 10000,
+                "key": f"resume-provider-fallback:{sid}",
+                "id": f"resume-provider-fallback:{sid}",
+            },
+        )
+    return fb_info
+
 def _load_approval_mode() -> str:
     """Effective ``approvals.mode`` via the gate's own ``_get_approval_mode`` (a raw re-read missed the
     managed overlay and ``${VAR}`` expansion)."""
@@ -556,12 +803,22 @@ def _resolve_runtime_with_fallback(resolve_kwargs: dict | None = None) -> _Runti
         raise
 
 
-def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str, dict]:
+def _resolve_agent_model_runtime(
+    model_override, provider_override, *, fallback_to_startup_default: bool = False,
+) -> tuple[str, dict]:
     """(model, runtime) for a new agent; a per-session override (/model switch or a resumed row's persisted
     runtime) wins over global config/env. Older rows stored the resolved provider "custom" (no named entry
     matches) — recover the identity from the persisted base_url or the rebuild fails "No LLM provider
-    configured". Persisted base_url/api_key/api_mode are honored only for the original runtime, never a fallback."""
-    if isinstance(model_override, dict) and model_override.get("model"):
+    configured". Persisted base_url/api_key/api_mode are honored only for the original runtime, never a fallback.
+
+    When ``fallback_to_startup_default`` is True (stored-session resume) and the saved provider was
+    removed or lacks credentials, gracefully fall back to the active configured startup default runtime
+    and attach ``_stale_provider_fallback_info`` on the returned runtime dict (C14)."""
+    from hermes_cli.auth import AuthError
+
+    stale_provider_fallback_info: dict | None = None
+    is_dict_override = isinstance(model_override, dict) and bool(model_override.get("model"))
+    if is_dict_override:
         model = str(model_override.get("model") or "")
         requested_provider = model_override.get("provider") or provider_override or None
         override_base_url = model_override.get("base_url")
@@ -584,14 +841,50 @@ def _resolve_agent_model_runtime(model_override, provider_override) -> tuple[str
             # The healed entry supplies its own endpoint and wire; the row's may be stamps from misrouted turns.
             overrides["base_url"] = overrides["api_mode"] = None
     else:
-        model, requested_provider = _resolve_startup_runtime()
+        default_model, default_provider = _resolve_startup_runtime()
+        model, requested_provider = default_model, default_provider
         if isinstance(model_override, str) and model_override:
             model = model_override
         if provider_override:
             requested_provider = provider_override
         resolve_kwargs = {"requested": requested_provider, "target_model": model or None}
         overrides = {}
-    resolution = _resolve_runtime_with_fallback(resolve_kwargs)
+
+    try:
+        resolution = _resolve_runtime_with_fallback(resolve_kwargs)
+    except (AuthError, ValueError) as stale_exc:
+        can_fallback = fallback_to_startup_default and (is_dict_override or bool(provider_override))
+        if not can_fallback:
+            raise
+        default_model, default_provider = _resolve_startup_runtime()
+        try:
+            default_resolution = _resolve_runtime_with_fallback(
+                {"requested": default_provider, "target_model": default_model or None}
+            )
+        except (AuthError, ValueError):
+            raise stale_exc
+        old_provider_label = str(requested_provider or "unknown").strip()
+        old_model_label = str(model or "").strip()
+        runtime = default_resolution.runtime
+        if default_resolution.used_fallback:
+            if not default_resolution.selected_model:
+                raise RuntimeError("Auth fallback resolved without a model")
+            model = default_resolution.selected_model
+        else:
+            model = default_model or str(runtime.get("model") or "")
+        effective_new_provider = (
+            runtime.get("requested_provider") or default_provider or runtime.get("provider") or ""
+        )
+        stale_provider_fallback_info = {
+            "old_provider": old_provider_label,
+            "old_model": old_model_label,
+            "reason": str(stale_exc),
+            "new_model": str(model or ""),
+            "new_provider": str(effective_new_provider or ""),
+        }
+        runtime["_stale_provider_fallback_info"] = stale_provider_fallback_info
+        return model, runtime
+
     if resolution.used_fallback:
         if not resolution.selected_model:
             raise RuntimeError("Auth fallback resolved without a model")
@@ -661,7 +954,8 @@ def _make_agent(
     model_override: dict | str | None = None, provider_override: str | None = None,
     reasoning_config_override: dict | None = None, service_tier_override: str | None = None,
     platform_override: str | None = None, context_cwd_is_launch_artifact: bool | None = None,
-    cwd_override: str | None = None, auth_user_id: str | None = None, persistence=None):
+    cwd_override: str | None = None, auth_user_id: str | None = None, persistence=None,
+    fallback_to_startup_default: bool = False):
     # AC-4 test seam: dead unless armed by the isolated certify harness.
     from tui_gateway.synthetic_turn import maybe_build_synthetic_agent
     synthetic = maybe_build_synthetic_agent(session_id or key, model_override)
@@ -679,8 +973,22 @@ def _make_agent(
     from agent.shell_hooks import register_from_config
     register_from_config(cfg)
     system_prompt = _startup_system_prompt(cfg, session_id or key)
-    model, runtime = _resolve_agent_model_runtime(model_override, provider_override)
+    model, runtime = _resolve_agent_model_runtime(
+        model_override, provider_override, fallback_to_startup_default=fallback_to_startup_default
+    )
     fallback_notice = runtime.pop("_fallback_notice", None)
+    stale_provider_fallback_info = runtime.pop("_stale_provider_fallback_info", None)
+    if stale_provider_fallback_info is not None:
+        logger.warning(
+            "Stored session %s provider '%s' (%s) has no usable credentials (%s); "
+            "falling back to active default %s (%s)",
+            session_id or key,
+            stale_provider_fallback_info.get("old_provider") or "unknown",
+            stale_provider_fallback_info.get("old_model") or "unknown",
+            stale_provider_fallback_info.get("reason") or "",
+            stale_provider_fallback_info.get("new_model") or "unknown",
+            stale_provider_fallback_info.get("new_provider") or "default",
+        )
     _pr = _load_provider_routing()
     platform = _resolve_agent_platform(platform_override)
     ignore_rules = is_truthy_value(os.environ.get("HERMES_IGNORE_RULES"))
@@ -725,6 +1033,9 @@ def _make_agent(
     if fallback_notice:
         # Emitted once at the start of the next turn via _emit_pending_fallback_notice -> status_callback.
         agent._pending_fallback_notice = fallback_notice
+    if stale_provider_fallback_info is not None:
+        with contextlib.suppress(Exception):
+            agent._stale_provider_fallback_info = stale_provider_fallback_info
     return agent
 
 

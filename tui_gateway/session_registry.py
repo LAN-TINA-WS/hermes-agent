@@ -8,9 +8,17 @@ from .method_ctx import bind_module
 from .resume import read_with_retry as _resume_read_with_retry
 
 def _wait_agent(session: dict, rid: str, timeout: float = 30.0) -> dict | None:
-    ready = session.get("agent_ready")
-    if ready is not None and not ready.wait(timeout=timeout):
-        return _err(rid, 5032, AGENT_STILL_STARTING)
+    deadline = time.monotonic() + timeout
+    while True:
+        ready = session.get("agent_ready")
+        if ready is None:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not ready.wait(timeout=remaining):
+            return _err(rid, 5032, AGENT_STILL_STARTING)
+        # Follow a freshly installed Event if a failed/superseded build was reset mid-wait.
+        if session.get("agent_ready") is ready:
+            break
     return _err(rid, 5032, err) if (err := session.get("agent_error")) else None
 
 
@@ -49,7 +57,17 @@ def _wait_agent_for_prompt(session: dict, rid: str, sid: str) -> dict | None:
     if ready is None:
         return None
     start, cap, notified_slow = time.monotonic(), _agent_build_wait_cap(), False
-    while not ready.wait(timeout=_AGENT_BUILD_WAIT_SLICE):
+    while True:
+        if ready.wait(timeout=_AGENT_BUILD_WAIT_SLICE):
+            latest_ready = session.get("agent_ready")
+            if latest_ready is not None and latest_ready is not ready:
+                ready = latest_ready
+                continue
+            break
+        latest_ready = session.get("agent_ready")
+        if latest_ready is not None and latest_ready is not ready:
+            ready = latest_ready
+            continue
         with session["history_lock"]:
             cancelled = session.get("_turn_cancel_requested") or not session.get("running")
         if cancelled:
@@ -96,6 +114,39 @@ def _release_build_profile_scopes(scopes) -> None:
         _release_profile_runtime_scope_tokens(scopes)
 
 
+def _reset_failed_agent_build(session: dict | None) -> bool:
+    """Clear a failed or superseded pre-agent build so the session can rebuild (C14).
+
+    Lock order is strictly ``agent_build_lock`` -> ``_sessions_lock`` (matching
+    ``_start_agent_build``). Advances ``_agent_build_gen`` and installs a fresh unset
+    ``agent_ready`` Event so any superseded build thread still winding down cannot
+    overwrite ``agent_error`` / ``agent`` or prematurely signal the replacement Event.
+    """
+    if not isinstance(session, dict):
+        return False
+    with session.setdefault("agent_build_lock", threading.Lock()):
+        with _sessions_lock:
+            if session.get("agent") is not None:
+                return False
+            old_ready = session.get("agent_ready")
+            needs_reset = bool(
+                session.get("agent_error")
+                or session.get("agent_build_started")
+                or (old_ready is not None and old_ready.is_set())
+            )
+            if not needs_reset:
+                return False
+            session["_agent_build_gen"] = int(session.get("_agent_build_gen", 0) or 0) + 1
+            session["agent_error"] = None
+            session["agent_error_surface"] = None
+            session["agent_build_started"] = False
+            session["_agent_build_thread"] = None
+            session["agent_ready"] = threading.Event()
+            if old_ready is not None:
+                old_ready.set()
+            return True
+
+
 def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     """_make_agent kwargs for a deferred (first-prompt) build. A lazy-resumed (watch) session carries the
     stored conversation id so the upgrade continues it; a cold deferred resume restores the full persisted
@@ -106,14 +157,31 @@ def _deferred_build_agent_kwargs(current: dict, session_db) -> dict:
     if resume_sid := current.get("resume_session_id"):
         kw["session_id"] = resume_sid
     resume_overrides = current.get("resume_runtime_overrides")
+    has_stored_resume_overrides = False
     if isinstance(resume_overrides, dict) and resume_overrides and _overrides_have_routable_provider(resume_overrides):
-        kw.update(resume_overrides)
-    else:
-        if override := current.get("model_override"):
-            kw["model_override"] = override
-        kw.update({k: v for k, v in (("reasoning_config_override", current.get("create_reasoning_override")),
-                                     ("service_tier_override", current.get("create_service_tier_override")))
-                   if v is not None})
+        has_stored_resume_overrides = not bool(resume_overrides.get("_explicit_resume_override"))
+        kw.update({k: v for k, v in resume_overrides.items() if not str(k).startswith("_")})
+    # Pre-build reasoning/fast overrides apply AFTER resume_overrides so toggling effort or fast
+    # mode on a resumed session before build isn't shadowed by stale DB values (C14).
+    if (reasoning := current.get("create_reasoning_override")) is not None:
+        kw["reasoning_config_override"] = reasoning
+    if (tier := current.get("create_service_tier_override")) is not None:
+        kw["service_tier_override"] = tier
+    # A live session model_override (user /model switch on a cold-resumed/lazy session) ALWAYS
+    # wins over stale DB resume_runtime_overrides.
+    if override := current.get("model_override"):
+        kw["model_override"] = dict(override) if isinstance(override, dict) else override
+        if isinstance(override, dict):
+            if override.get("provider"):
+                kw["provider_override"] = override["provider"]
+            else:
+                kw.pop("provider_override", None)
+    if (
+        has_stored_resume_overrides
+        and int(current.get("_model_override_version", 0) or 0) == 0
+        and not bool(current.get("_explicit_model_override"))
+    ):
+        kw["fallback_to_startup_default"] = True
     return kw
 
 
@@ -160,10 +228,10 @@ def _await_resume_history(sid: str, current: dict) -> bool:
         return _sessions.get(sid) is current
 
 
-def _attach_built_agent(sid: str, current: dict, agent) -> bool:
+def _attach_built_agent(sid: str, current: dict, agent, *, expected_gen: int | None = None) -> bool:
     """Attach a freshly built agent to its live record (session DB row deferred to first run_conversation()).
-    False when ``session.close`` popped this record mid-build: teardown saw ``agent=None`` and closed
-    nothing, so the caller owns closing the orphan (#49852)."""
+    False when ``session.close`` popped this record mid-build or a newer build generation superseded it:
+    teardown saw ``agent=None`` and closed nothing, so the caller owns closing the orphan (#49852, C14)."""
     # Bot Mode gate hint: the DB title lands post-first-turn but the system prompt builds at turn START.
     if _title_hint := str(current.get("pending_title") or "").strip():
         agent._session_title_hint = _title_hint
@@ -171,7 +239,10 @@ def _attach_built_agent(sid: str, current: dict, agent) -> bool:
     with _sessions_lock:
         if _sessions.get(sid) is not current:
             return False
+        if expected_gen is not None and int(current.get("_agent_build_gen", 0) or 0) != expected_gen:
+            return False
         current["agent"] = agent
+        current["agent_error"] = None
         current["agent_error_surface"] = None
     # A workspace move can land while construction is still in flight.
     _register_session_cwd(current)
@@ -197,7 +268,7 @@ def _announce_built_agent(sid: str, key: str, current: dict, agent) -> None:
 
 
 def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered: bool, scopes, session_db,
-                        persistence=None) -> None:
+                        persistence=None, expected_gen: int | None = None) -> None:
     """Release build scopes and settle ownership of the late notify registration + dedicated db handle (and the
     storage interface handle beside it)."""
     if scopes is not None:
@@ -205,7 +276,10 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
     # Reaped after the agent was attached: _attach_worker closed the worker; only a late notify
     # registration can still leak (session.close unregistered before _build registered).
     with _sessions_lock:
-        replaced = _sessions.get(sid) is not current
+        replaced = (
+            _sessions.get(sid) is not current
+            or (expected_gen is not None and int(current.get("_agent_build_gen", 0) or 0) != expected_gen)
+        )
     if replaced and notify_registered:
         with contextlib.suppress(Exception):
             from approval.gate import unregister_gateway_notify
@@ -219,32 +293,36 @@ def _finish_agent_build(sid: str, key: str, current: dict, *, notify_registered:
 
 
 def _start_agent_build(sid: str, session: dict) -> None:
-    """Start building the real AIAgent for a TUI session, once. Deferred until the first prompt (or any
-    command needing the agent) so the composer isn't blocked on tool discovery / model metadata;
-    the ready/error event contract is unchanged."""
-    ready = session.get("agent_ready")
-    if ready is None:
-        return
+    """Start building the real AIAgent for a TUI session, once per generation. Deferred until the first
+    prompt (or any command needing the agent) so the composer isn't blocked on tool discovery / model
+    metadata; the ready/error event contract is unchanged."""
     # A lazy watch session spectating an in-flight child must stay lazy so the subagent live-mirror keeps
     # flowing (it bails once agent is set); incidental RPCs via _sess() would upgrade it mid-stream.
     if session.get("lazy") and _child_run_active(
             str(session.get("session_key") or ""), session.get("profile_home") or None):
         return
-    with session.setdefault("agent_build_lock", threading.Lock()):
-        if ready.is_set() or session.get("agent_build_started"):
-            return
-        session["agent_build_started"] = True
-        session.pop("lazy", None)  # now genuinely mid-construction: restore the "still starting" eviction exemption
+    lock = session.setdefault("agent_build_lock", threading.Lock())
+    with lock:
+        with _sessions_lock:
+            ready = session.get("agent_ready")
+            if ready is None or ready.is_set() or session.get("agent_build_started"):
+                return
+            session["agent_build_started"] = True
+            my_gen = int(session.get("_agent_build_gen", 0) or 0) + 1
+            session["_agent_build_gen"] = my_gen
+            session.pop("lazy", None)  # now genuinely mid-construction: restore the "still starting" eviction exemption
     key = session["session_key"]
 
     def _build() -> None:
         with _sessions_lock:
             current = _sessions.get(sid)
-        if current is None:
-            # Closed/reaped before the build started: nothing will ever attach an agent to this
-            # record, yet ``agent_ready`` must be set so a prompt waiting on it fails instead of hanging.
-            session["agent_error"] = AGENT_BUILD_ABANDONED
-            session["agent_error_surface"] = None
+            stale_gen = current is None or int(current.get("_agent_build_gen", 0) or 0) != my_gen
+        if stale_gen:
+            if current is None:
+                # Closed/reaped before the build started: nothing will ever attach an agent to this
+                # record, yet ``agent_ready`` must be set so a prompt waiting on it fails instead of hanging.
+                session["agent_error"] = AGENT_BUILD_ABANDONED
+                session["agent_error_surface"] = None
             ready.set()
             return
         notify_registered, scopes, session_db, persistence = False, None, None, None
@@ -273,50 +351,119 @@ def _start_agent_build(sid: str, session: dict) -> None:
                 ensure_mcp_discovery_started()
             except Exception:
                 logger.warning("MCP discovery startup failed", exc_info=True)
+            agent = None
             try:
-                agent = _make_agent(sid, key, persistence=persistence, **_deferred_build_agent_kwargs(current, session_db))
+                max_build_attempts = 4  # initial build + up to 3 retries on concurrent model switch (C14)
+                for _build_attempt in range(max_build_attempts):
+                    with _sessions_lock:
+                        if (
+                            _sessions.get(sid) is not current
+                            or int(current.get("_agent_build_gen", 0) or 0) != my_gen
+                        ):
+                            return
+                        built_version = int(current.get("_model_override_version", 0) or 0)
+                        attempt_kw = _deferred_build_agent_kwargs(current, session_db)
+                    try:
+                        agent = _make_agent(sid, key, persistence=persistence, **attempt_kw)
+                        # Re-check whether a newer model_override arrived while _make_agent was running.
+                        with _sessions_lock:
+                            latest_version = int(current.get("_model_override_version", 0) or 0)
+                            latest_override = current.get("model_override")
+                        if (
+                            latest_version != built_version
+                            and isinstance(latest_override, dict)
+                            and latest_override.get("model")
+                            and _build_attempt + 1 < max_build_attempts
+                        ):
+                            with contextlib.suppress(Exception):
+                                if hasattr(agent, "close"):
+                                    agent.close()
+                            continue
+                        break
+                    except Exception:
+                        with _sessions_lock:
+                            if (
+                                _sessions.get(sid) is not current
+                                or int(current.get("_agent_build_gen", 0) or 0) != my_gen
+                            ):
+                                return
+                            latest_version = int(current.get("_model_override_version", 0) or 0)
+                            latest_override = current.get("model_override")
+                        if (
+                            latest_version != built_version
+                            and isinstance(latest_override, dict)
+                            and latest_override.get("model")
+                            and _build_attempt + 1 < max_build_attempts
+                        ):
+                            logger.info(
+                                "deferred agent build failed on superseded model override "
+                                "(v%s -> v%s) for sid=%s; retrying with newer model=%s",
+                                built_version, latest_version, sid, latest_override.get("model"),
+                            )
+                            continue
+                        raise
             finally:
                 _clear_session_context(tokens)
             # Attach atomically against session teardown: ``session.close`` may have popped this
             # session while the expensive build was in flight, in which case teardown could not close
             # an agent that did not exist yet. Release the orphan immediately and do not keep wiring
             # workers/callbacks for a dead session (#49852).
-            if not _attach_built_agent(sid, current, agent):
+            if agent is None or not _attach_built_agent(sid, current, agent, expected_gen=my_gen):
                 # Same contract as the replaced-before-attach exit above: a turn admitted against
                 # this record must refuse with the real reason rather than a generic missing agent.
-                current["agent_error"] = AGENT_BUILD_ABANDONED
-                current["agent_error_surface"] = None
+                with _sessions_lock:
+                    if int(current.get("_agent_build_gen", 0) or 0) == my_gen:
+                        current["agent_error"] = AGENT_BUILD_ABANDONED
+                        current["agent_error_surface"] = None
                 with contextlib.suppress(Exception):
-                    if hasattr(agent, "close"):
+                    if agent is not None and hasattr(agent, "close"):
                         agent.close()
                 return
             # No eager slash-worker pre-warm (slash.exec spawns on demand): each worker forks the full stdio
             # MCP fleet, and live-transport sessions are never reaped, so fleets would accumulate.
             notify_registered = _wire_session_agent(sid, key, agent)
+            fb_recovered = _finalize_stale_provider_fallback(sid, current, agent)
+            if (
+                fb_recovered is None
+                and current.get("_explicit_model_override")
+                and current.get("resume_session_id")
+            ):
+                _sync_and_persist_resolved_agent_runtime(current, agent)
             _announce_built_agent(sid, key, current, agent)
         except (Exception, ConfigBackendUnavailable) as e:  # health: allow BLE001 -- reported as agent_error + error event
+            logger.warning("deferred agent build failed for sid=%s key=%s: %s", sid, key, e, exc_info=True)
             from agent.auxiliary_unavailable import ProviderNotConfiguredError
             from agent.error_surface import build_error_surface_from_exception
-            current["agent_error"] = str(e)
             surface = None if isinstance(e, ProviderNotConfiguredError) else build_error_surface_from_exception(e)
             auth_or_provider_surface = surface if isinstance(surface, dict) and surface.get("layer") in ("auth", "provider") else None
-            current["agent_error_surface"] = auth_or_provider_surface
-            # A client can route "no provider is set up" to its setup flow instead of a dead-end
-            # error toast — but only if it can tell. The sentence is for the reader, the code is
-            # for the client; older clients keep matching the text.
-            _emit("error", sid, {
-                "message": agent_init_failed_message(e),
-                **({"code": "provider_not_configured"} if isinstance(e, ProviderNotConfiguredError) else {}),
-                **({"error_surface": auth_or_provider_surface} if auth_or_provider_surface is not None else {})})
+            with _sessions_lock:
+                still_live = (
+                    _sessions.get(sid) is current
+                    and int(current.get("_agent_build_gen", 0) or 0) == my_gen
+                )
+                if still_live:
+                    current["agent_error"] = str(e)
+                    current["agent_error_surface"] = auth_or_provider_surface
+            if still_live:
+                # A client can route "no provider is set up" to its setup flow instead of a dead-end
+                # error toast — but only if it can tell. The sentence is for the reader, the code is
+                # for the client; older clients keep matching the text.
+                _emit("error", sid, {
+                    "message": agent_init_failed_message(e),
+                    **({"code": "provider_not_configured"} if isinstance(e, ProviderNotConfiguredError) else {}),
+                    **({"error_surface": auth_or_provider_surface} if auth_or_provider_surface is not None else {})})
         finally:
             _finish_agent_build(
                 sid, key, current, notify_registered=notify_registered, scopes=scopes, session_db=session_db,
-                persistence=persistence)
+                persistence=persistence, expected_gen=my_gen)
             ready.set()
 
     build_thread = threading.Thread(target=_build, daemon=True)
     # _wait_agent_for_prompt handle: dead thread + unset agent_ready = died hard; waiters must not sit out the cap.
-    session["_agent_build_thread"] = build_thread
+    with lock:
+        with _sessions_lock:
+            if int(session.get("_agent_build_gen", 0) or 0) == my_gen:
+                session["_agent_build_thread"] = build_thread
     build_thread.start()
 
 
@@ -728,9 +875,16 @@ def _fallback_session_info(session: dict) -> dict:
     # so a client can clear a stale label instead of retaining it — the same contract `_lazy_session_info`
     # above already follows.
     cwd = _session_cwd(session)
+    override = session.get("model_override")
+    if not isinstance(override, dict) or not override.get("model"):
+        resume_ov = session.get("resume_runtime_overrides")
+        if isinstance(resume_ov, dict) and isinstance(resume_ov.get("model_override"), dict):
+            override = resume_ov["model_override"]
+        else:
+            override = {}
     return {
         "cwd": cwd, "branch": git_probe.branch(cwd), "project": _project_info_for_cwd(cwd), "lazy": True,
-        **_lazy_info_route(session, {}), "skills": {}, "tools": {}, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
+        **_lazy_info_route(session, override), "skills": {}, "tools": {}, "desktop_contract": DESKTOP_BACKEND_CONTRACT,
     }
 
 
