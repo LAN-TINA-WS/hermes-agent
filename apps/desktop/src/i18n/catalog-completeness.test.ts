@@ -5,12 +5,13 @@ import { deOverrides } from './de'
 import { esOverrides } from './es'
 import { frOverrides } from './fr'
 import type { BundledLocale } from './types'
+import { zhOverrides } from './zh'
 
 // Locales that shipped fully translated. They are `defineLocale` overlays like
 // ja/ru, so an English key added later falls back to English instead of
 // failing typecheck; these checks keep the translated copy structurally sound.
-const COMPLETE_LOCALES = ['fr', 'de', 'es'] as const satisfies readonly BundledLocale[]
-const completeOverrides = { fr: frOverrides, de: deOverrides, es: esOverrides }
+const COMPLETE_LOCALES = ['fr', 'de', 'es', 'zh'] as const satisfies readonly BundledLocale[]
+const completeOverrides = { fr: frOverrides, de: deOverrides, es: esOverrides, zh: zhOverrides }
 
 type Leaf = { path: string; value: unknown }
 
@@ -31,11 +32,13 @@ const IDENTIFIER_ARGS: Record<string, number[]> = {
 const kindOf = (value: unknown) => (Array.isArray(value) ? 'array' : typeof value)
 
 // `intro` is display-only: English lives in intro-copy.jsonl, so its catalog
-// entry is an empty shell. intro.test.tsx covers the translated rotation.
+// entry is an empty shell. `messaging.platformIntro` is likewise `{}` in en.ts
+// because English intros live in app/messaging/platform-copy.ts while locales
+// populate per-platform overrides here.
 const catalogLeaves = (locale: BundledLocale) =>
   new Map(
     leaves(TRANSLATIONS[locale])
-      .filter(leaf => !leaf.path.startsWith('intro.'))
+      .filter(leaf => !leaf.path.startsWith('intro.') && !leaf.path.startsWith('messaging.platformIntro.'))
       .map(leaf => [leaf.path, leaf.value])
   )
 

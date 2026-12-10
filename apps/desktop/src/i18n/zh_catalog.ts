@@ -66,7 +66,72 @@ export const zhCatalog = {
   snapshotHint: '内容来自 Hermes 目录。浏览时不会连接来源代码仓库。',
   installHint: '安装前请检查源代码。更改将在新会话中生效。',
   results: (count: number) => `${count.toLocaleString('zh')} 个结果`,
-  back: '返回结果'
+  back: '返回结果',
+  filtersActive: (count: number) => `筛选（已启用 ${count} 项）`,
+  sortedBy: (label: string) => `排序：${label}`,
+  updatesFilter: (count: number) => `可更新 ${count}`,
+  updateAllCount: (count: number) => `全部更新（${count}）`,
+  tier: '等级',
+  previousSlide: '上一个精选',
+  nextSlide: '下一个精选',
+  slideOf: (index: number, count: number) => `第 ${index} / ${count} 项`,
+  tierLabels: {
+    official: '官方',
+    verified: '已认证',
+    community: '社区'
+  },
+  tiers: {
+    official: {
+      title: '官方插件',
+      blurb: '由 Nous Research 开发并维护。'
+    },
+    verified: {
+      title: '认证插件',
+      blurb: '由集成服务官方团队提供，经 Nous 审核认证。'
+    }
+  },
+  moreToExplore: '更多探索',
+  moreToExploreBlurb: '集中浏览目录中的更多小众与特色分类。',
+  skillsFor: (category: string) => `适用于 ${category} 的技能。`,
+  discoverKind: (kind: string) => `探索 ${kind}`,
+  developer: {
+    heading: '开发者模式',
+    title: '为 Hermes 构建扩展',
+    pitch: '开发了工具、连接器、插件或 Mod？',
+    pitchFollowUp: '想尝试但不知道如何开始？',
+    submit: '提交 Mod',
+    docs: '开发者文档'
+  },
+  toolsets: {
+    mostUsed: '最常使用',
+    mostUsedBlurb: '此配置档案中 Hermes 最常调用的工具集。',
+    essentials: '核心必备',
+    essentialsBlurb: '大多数 Hermes 日常任务依赖的基础工具集。',
+    toolCount: (count: number) => `${count} 个工具`,
+    callCount: (count: string, _calls: number) => `${count} 次调用`,
+    themes: {
+      work: {
+        label: '浏览、办公与自动化',
+        blurb: '操控浏览器与桌面、编辑文件、运行代码及安排定时任务。'
+      },
+      create: {
+        label: '视觉、听觉与创作',
+        blurb: '理解图片与视频、语音转文字以及生成多媒体内容。'
+      },
+      recall: {
+        label: '记忆与知识',
+        blurb: '管理 Hermes 记住的内容，以及可检索的技能与对话历史。'
+      },
+      connect: {
+        label: '连接与外部交互',
+        blurb: '连接账号、其他 Agent、智能家居以及网页之外的搜索服务。'
+      },
+      more: {
+        label: '更多工具',
+        blurb: '此配置档案中可开启的其他全部工具。'
+      }
+    }
+  }
 } satisfies TranslationOverrides['catalog']
 
 export const zhSkillDeepLink = {

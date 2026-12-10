@@ -2,7 +2,11 @@ import type { ApprovalCopy } from './types_approval'
 
 export const zhApproval: Partial<ApprovalCopy> = {
   gatewayDisconnected: 'Hermes 网关未连接',
+  reconnect: '重新连接',
   sendFailed: '无法发送审批响应',
+  timedOutSystemLine: '审批已超时——命令未执行。请让 Hermes 重试，或在 设置 → 安全 → 审批超时 中延长等待时间。',
+  openSafetySettings: '打开安全设置',
+  commandDetails: '命令详情',
   run: '运行',
   command: '命令',
   moreOptions: '更多审批选项',

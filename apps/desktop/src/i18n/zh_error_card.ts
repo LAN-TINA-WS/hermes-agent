@@ -27,6 +27,11 @@ export const zhErrorCard: Pick<ThreadCopy, keyof DataPolicyErrorCopy> & {
     streaming: '流式连接错误'
   },
   errorLayerBodies: {
+    auth: 'AI 服务拒绝了你的登录认证。请检查该服务商的凭证，然后重新发送消息。',
+    billing: '你在该服务商的账户已无可用额度。请充值或切换服务商后再发送。',
+    disk: '磁盘空间已满，Hermes 无法保存此对话。请释放部分空间后重试。',
+    gateway: 'Hermes 在启动此次回复时遇到内部问题。请重新发送消息；若持续出现，请发送诊断信息。',
+    runtime: 'Hermes 在启动此次回复时遇到内部问题。请重新发送消息；若持续出现，请发送诊断信息。',
     generic: 'Hermes 回复时出现问题。请重试；若问题持续，请复制错误详情。',
     provider: 'AI 服务无法完成此请求。请稍后重试或切换服务商。',
     endpoint: 'Hermes 无法连接到你的自定义模型服务器。请确认它正在运行，然后重新发送消息。',

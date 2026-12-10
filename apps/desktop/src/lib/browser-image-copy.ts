@@ -1,6 +1,63 @@
 import { translateNow } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { fetchBrowserImage } from '@/lib/browser-image-download'
 import { notifyError } from '@/store/notifications'
+
+function browserImageCopyError(
+  key: 'noDimensions' | 'noCanvas' | 'encodeFailed' | 'decodeFailed' | 'secureContext' | 'fetchFailed',
+  status?: number
+): string {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    switch (key) {
+      case 'noDimensions':
+        return '图片尺寸无效，无法复制'
+      case 'noCanvas':
+        return 'Canvas 2D 渲染上下文不可用'
+      case 'encodeFailed':
+        return '无法将图片编码为 PNG'
+      case 'decodeFailed':
+        return '无法解码图片以复制到剪贴板'
+      case 'secureContext':
+        return '将图片复制到剪贴板需要安全上下文（HTTPS）'
+      case 'fetchFailed':
+        return `获取图片失败（${status ?? ''}）`
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    switch (key) {
+      case 'noDimensions':
+        return '圖片尺寸無效，無法複製'
+      case 'noCanvas':
+        return 'Canvas 2D 繪圖環境不可用'
+      case 'encodeFailed':
+        return '無法將圖片編碼為 PNG'
+      case 'decodeFailed':
+        return '無法解碼圖片以複製到剪貼簿'
+      case 'secureContext':
+        return '將圖片複製到剪貼簿需要安全連線（HTTPS）'
+      case 'fetchFailed':
+        return `擷取圖片失敗（${status ?? ''}）`
+    }
+  }
+
+  switch (key) {
+    case 'noDimensions':
+      return 'Image has no dimensions to copy'
+    case 'noCanvas':
+      return 'Canvas 2D context is unavailable'
+    case 'encodeFailed':
+      return 'Failed to encode image as PNG'
+    case 'decodeFailed':
+      return 'Failed to decode image for clipboard copy'
+    case 'secureContext':
+      return 'Copying images to the clipboard requires a secure context (HTTPS)'
+    case 'fetchFailed':
+      return `Image fetch failed (${status ?? ''})`
+  }
+}
 
 function blobToPng(blob: Blob): Promise<Blob> {
   const objectUrl = URL.createObjectURL(blob)
@@ -17,7 +74,7 @@ function blobToPng(blob: Blob): Promise<Blob> {
         const height = image.naturalHeight || image.height || (isSvg ? 600 : 0)
 
         if (!width || !height) {
-          reject(new Error('Image has no dimensions to copy'))
+          reject(new Error(browserImageCopyError('noDimensions')))
 
           return
         }
@@ -29,7 +86,7 @@ function blobToPng(blob: Blob): Promise<Blob> {
         const context = canvas.getContext('2d')
 
         if (!context) {
-          reject(new Error('Canvas 2D context is unavailable'))
+          reject(new Error(browserImageCopyError('noCanvas')))
 
           return
         }
@@ -39,7 +96,7 @@ function blobToPng(blob: Blob): Promise<Blob> {
           if (png) {
             resolve(png)
           } else {
-            reject(new Error('Failed to encode image as PNG'))
+            reject(new Error(browserImageCopyError('encodeFailed')))
           }
         }, 'image/png')
       } catch (error) {
@@ -49,7 +106,7 @@ function blobToPng(blob: Blob): Promise<Blob> {
 
     image.onerror = () => {
       URL.revokeObjectURL(objectUrl)
-      reject(new Error('Failed to decode image for clipboard copy'))
+      reject(new Error(browserImageCopyError('decodeFailed')))
     }
 
     image.src = objectUrl
@@ -66,7 +123,7 @@ async function fetchImageAsPngBlob(url: string): Promise<Blob> {
     const response = await fetch(target.href)
 
     if (!response.ok) {
-      throw new Error(`Image fetch failed (${response.status})`)
+      throw new Error(browserImageCopyError('fetchFailed', response.status))
     }
 
     blob = await response.blob()
@@ -82,10 +139,7 @@ export async function copyImageFromUrl(url: string): Promise<boolean> {
   }
 
   if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
-    notifyError(
-      new Error('Copying images to the clipboard requires a secure context (HTTPS)'),
-      translateNow('common.copyFailed')
-    )
+    notifyError(new Error(browserImageCopyError('secureContext')), translateNow('common.copyFailed'))
 
     return false
   }

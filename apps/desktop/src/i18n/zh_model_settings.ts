@@ -26,6 +26,8 @@ export const zhModelSettings: TranslationOverride<ModelSettingsTranslations> = {
   provider: '提供方',
   model: '模型',
   applying: '应用中...',
+  mainAppliedTitle: '主模型已更新',
+  mainAppliedMessage: model => `新会话将使用 ${model}。`,
   defaultsLabel: '默认值',
   reasoning: '推理',
   reasoningOff: '关闭',

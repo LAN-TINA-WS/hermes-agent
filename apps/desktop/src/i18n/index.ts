@@ -1,5 +1,11 @@
 export { BUNDLED_LOCALES, isBundledLocale, TRANSLATIONS } from './catalog'
 export {
+  localizeOAuthProvider,
+  localizeOAuthProviderLink,
+  localizeOAuthProviderMessage,
+  localizeOAuthProviders
+} from './catalogs'
+export {
   getConfigDisplayLanguage,
   type I18nConfigClient,
   type I18nContextValue,

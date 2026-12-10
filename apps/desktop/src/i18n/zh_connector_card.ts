@@ -2,6 +2,7 @@ import type { TranslationOverrides } from './define-locale'
 
 export const zhConnectorCard: TranslationOverrides['connectors'] = {
   title: '连接你的应用',
+  checking: '正在检查你的应用…',
   connect: '连接',
   skip: '暂不连接',
   cancel: '停止等待',

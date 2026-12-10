@@ -117,5 +117,10 @@ export const zhLocalModels: TranslationOverride<Translations['settings']['localM
   deleteAction: '删除模型',
   deleteConfirm: model => `从磁盘删除 ${model}？`,
   deleted: model => `已删除 ${model}。`,
-  deleteFailed: '删除失败'
+  deleteFailed: '删除失败',
+  downloadEtaSeconds: count => `${count} 秒`,
+  downloadEtaMinutes: count => `${count} 分钟`,
+  downloadEtaHours: (hours, minutes) => (minutes ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`),
+  downloadPauseFailed: model => `无法暂停 ${model} 的下载`,
+  downloadResumeFailed: model => `无法恢复 ${model} 的下载`
 }

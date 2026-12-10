@@ -52,6 +52,18 @@ export const zhErrorCodes: Partial<ThreadCopy['errorCodes']> = {
     title: '聊天已在别处打开',
     body: '此聊天已在另一个 Hermes 窗口或终端中打开。请在这里新建聊天，或先在那边关闭它。'
   },
+  SESSION_OWNER_BUSY: {
+    title: 'Hermes 正在此对话中处理任务',
+    body: '当前有另一轮回复正在进行，你的消息未能加入队列，未实际发送。请等待当前回复结束后重试。'
+  },
+  SESSION_OWNER_UNCONFIRMED: {
+    title: '你的消息可能已加入队列',
+    body: '网关未能及时确认你的消息。若已加入队列，它将在上一轮回复结束或处理完成后自动运行。重新发送前请先查看对话。'
+  },
+  stream_drop: {
+    title: '回复被中断',
+    body: '连接在回复完成前断开，请点击重试重新发送。'
+  },
   disk_full: {
     title: '磁盘已满',
     body: 'Hermes 无法保存此对话。请释放空间后重试。'
