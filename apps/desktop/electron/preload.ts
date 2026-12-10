@@ -526,6 +526,7 @@ contextBridge.exposeInMainWorld('hermesDesktop', {
       return () => ipcRenderer.removeListener('hermes:zoom:changed', listener)
     }
   },
+  setLocale: (locale: string) => ipcRenderer.send('hermes:locale', locale),
   revealLogs: () => ipcRenderer.invoke('hermes:logs:reveal'),
   getRecentLogs: () => ipcRenderer.invoke('hermes:logs:recent'),
   // Fire-and-forget: persists a renderer error-boundary catch (with component

@@ -27,7 +27,7 @@ import './store/keep-awake'
 import '@/debug/dev-only'
 
 import { QueryClientProvider } from '@tanstack/react-query'
-import { StrictMode } from 'react'
+import { StrictMode, useEffect } from 'react'
 import { createRoot } from 'react-dom/client'
 import { HashRouter } from 'react-router'
 
@@ -38,6 +38,7 @@ import { installTitlebarBandProperty } from './app/shell/use-touch-titlebar'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
+import { useI18n } from './i18n'
 import { ProfileI18nProvider as I18nProvider } from './i18n/profile-provider'
 import { installClipboardShim } from './lib/clipboard'
 import { listenForCloudSignIn } from './lib/cloud-signin'
@@ -120,6 +121,16 @@ if (isTransparentWindow()) {
   document.head.appendChild(transparent)
 }
 
+function ElectronLocaleBridge() {
+  const { locale } = useI18n()
+
+  useEffect(() => {
+    window.hermesDesktop?.setLocale?.(locale)
+  }, [locale])
+
+  return null
+}
+
 if (winParam === 'overlay') {
   void import('./app/pet-overlay/overlay-root').then(({ mountPetOverlay }) => mountPetOverlay())
 } else if (winParam === 'quick') {
@@ -139,6 +150,7 @@ if (winParam === 'overlay') {
       <RootErrorBoundary>
         <QueryClientProvider client={queryClient}>
           <I18nProvider>
+            <ElectronLocaleBridge />
             <ThemeProvider>
               <HapticsProvider>
                 {/* ONE tooltip provider for the whole app. Every `Tip` used to

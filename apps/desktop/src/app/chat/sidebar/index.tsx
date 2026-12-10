@@ -1378,18 +1378,6 @@ export function ChatSidebar({
     [agentProjectTree]
   )
 
-  // Mirror the section's own virtualization inputs (the props it receives),
-  // not the raw tree cache: agentProjectTree persists after leaving Project
-  // grouping, and keying on it here while the section keys on projectOverview
-  // (which is nulled the moment grouping changes) left the two disagreeing —
-  // wrapper classes built for a virtualized list around a non-virtual one.
-  // Entered-project content is the third prop that suppresses virtualization.
-  const recentsVirtualizes =
-    !displayAgentGroups?.length &&
-    !projectOverview?.length &&
-    !(inProject && enteredProjectContent) &&
-    displayAgentSessions.length >= VIRTUALIZE_THRESHOLD
-
   // Keep the persisted parent + worktree orders reconciled with what's on screen:
   // freshly-seen repos/worktrees surface at the top, vanished ones drop out of
   // the saved order.
@@ -1421,6 +1409,27 @@ export function ChatSidebar({
   // off the filtered one, a filter that matches nothing showed skeletons on
   // every background refresh instead of the empty state.
   const showSessionSkeletons = sessionsLoading && scopedSessions.length === 0
+
+  // Mirror the section's own virtualization inputs (the props it receives),
+  // not the raw tree cache: agentProjectTree persists after leaving Project
+  // grouping, and keying on it here while the section keys on projectOverview
+  // (which is nulled the moment grouping changes) left the two disagreeing —
+  // wrapper classes built for a virtualized list around a non-virtual one.
+  // Entered-project content is the third prop that suppresses virtualization.
+  const recentsVirtualizes =
+    !showSessionSkeletons &&
+    !(worktreeGroupingActive && projectTreeLoading) &&
+    !displayAgentGroups?.length &&
+    !projectOverview?.length &&
+    !(inProject && enteredProjectContent) &&
+    displayAgentSessions.length >= VIRTUALIZE_THRESHOLD
+
+  // Keep Pinned inside the single sidebar scroll container so scrolling
+  // Projects or Sessions reclaims the Pinned area's vertical space instead of
+  // locking it fixed above an inner scroller. When Recents virtualizes (25+
+  // flat sessions), Pinned rides inside VirtualSessionList's scrollHeader;
+  // otherwise the outer SCROLL_Y container scrolls Pinned + Sessions together.
+  const pinnedInVirtualScroller = !trimmedQuery && recentsVirtualizes && agentsOpen
 
   const showSessionSections = hasSessionArea({
     cronJobs: showsAdvancedChrome ? cronJobs.length : 0,
@@ -1659,7 +1668,7 @@ export function ChatSidebar({
               />
             )}
 
-            {!trimmedQuery && (
+            {!trimmedQuery && !pinnedInVirtualScroller && (
               <SidebarSessionsSection
                 activeSessionId={activeSidebarSessionId}
                 // Inbox style rides whichever view is active — pinned rows
@@ -1698,18 +1707,9 @@ export function ChatSidebar({
                 card={cardRows}
                 collapsible={!inProject}
                 contentClassName={cn(
-                  'flex min-h-0 flex-1 flex-col gap-px pb-1.75',
-                  // The section is the ONE authority on whether the virtual
-                  // list owns scrolling: it neutralizes this wrapper scroller
-                  // itself (overflow-visible) when it virtualizes. Gating
-                  // SCROLL_Y here on index's own parallel guess desynced the
-                  // two — a cached project tree flipped this side but not the
-                  // section's, leaving the list with no scroller at all and
-                  // the recents pane rendering blank under Updated grouping.
-                  SCROLL_Y,
-                  // Flatten into the single scroll when compact — unless this is the
-                  // virtualized long list, which must keep its own scroller.
-                  !recentsVirtualizes && COMPACT_FLAT
+                  pinnedInVirtualScroller
+                    ? cn('flex min-h-0 flex-1 flex-col gap-px pb-1.75', SCROLL_Y)
+                    : 'flex flex-col gap-px pb-1.75'
                 )}
                 dndSensors={dndSensors}
                 emptyState={
@@ -1877,10 +1877,33 @@ export function ChatSidebar({
                 projectRepoWorktrees={inProject ? scopedRepoWorktrees : undefined}
                 projectsLoading={worktreeGroupingActive ? projectTreeLoading : false}
                 removedSessionIds={inProject ? removedSessionIds : undefined}
-                rootClassName={cn(
-                  'min-h-32 flex-1 overflow-hidden p-0',
-                  !recentsVirtualizes && 'compact:min-h-0 compact:flex-none compact:overflow-visible'
-                )}
+                rootClassName={pinnedInVirtualScroller ? 'min-h-32 flex-1 overflow-hidden p-0' : 'shrink-0 p-0'}
+                scrollHeader={
+                  pinnedInVirtualScroller ? (
+                    <SidebarSessionsSection
+                      activeSessionId={activeSidebarSessionId}
+                      card={cardRows}
+                      contentClassName="flex flex-col gap-px rounded-lg pb-2 pt-1"
+                      dndSensors={dndSensors}
+                      emptyState={<SidebarPinnedEmptyState archived={showArchived} filtered={filtersNarrow} />}
+                      label={s.pinned}
+                      onArchiveSession={onArchiveSession}
+                      onBranchSession={onBranchSession}
+                      onDeleteSession={onDeleteSession}
+                      onReorderSessions={reorderPinned}
+                      onResumeSession={onResumeSession}
+                      onToggle={() => setSidebarPinsOpen(!pinsOpen)}
+                      onTogglePin={unpinSession}
+                      onToggleUnread={toggleUnread}
+                      open={pinsOpen}
+                      pinned
+                      rootClassName="shrink-0 p-0 pb-1"
+                      sessions={pinnedSessions}
+                      showProfileTags={showAllProfiles}
+                      sortable={pinnedSessions.length > 1}
+                    />
+                  ) : undefined
+                }
                 sessions={displayAgentSessions}
                 sortable={!showAllProfiles && agentSessions.length > 1}
               />

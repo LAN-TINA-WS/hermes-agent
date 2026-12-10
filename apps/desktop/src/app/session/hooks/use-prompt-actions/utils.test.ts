@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { ChatMessage } from '@/lib/chat-messages'
 import { errorCardActions } from '@/lib/error-surface'
+import { clearAllPendingSessionModels, getPendingSessionModel, setPendingSessionModel } from '@/store/pending-session-model'
 
 import {
   acquireSubmitInFlight,
@@ -31,6 +32,7 @@ import {
   RECENT_INTERRUPT_COOLDOWN_MS,
   releaseSubmitInFlight,
   renderRpcResult,
+  SessionModelSyncConfirmError,
   SessionRecoveryAborted,
   shouldInterruptBeforeRewind,
   slashStatusText,
@@ -41,6 +43,7 @@ import {
 } from './utils'
 
 afterEach(() => {
+  clearAllPendingSessionModels()
   clearSessionRecentlyInterrupted()
   clearSubmitInFlight()
 })
@@ -349,6 +352,98 @@ describe('withSessionNotFoundResume', () => {
     await expect(withSessionNotFoundResume(DEAD, STORED, call, d)).rejects.toThrow('session not found')
     expect(call).toHaveBeenCalledTimes(2)
     expect(d.requestGateway).toHaveBeenCalledTimes(1)
+  })
+
+  it('preserves desired model across stale-runtime recovery and replays config.set when resumed info disagrees', async () => {
+    const calls: { method: string; params?: Record<string, unknown> }[] = []
+    const requestGateway = vi.fn(async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: FRESH }
+      }
+
+      return {}
+    }) as unknown as GatewayRequest
+
+    let attempts = 0
+    const call = vi.fn(async (sid: string) => {
+      attempts += 1
+
+      if (attempts === 1) {
+        throw new Error('session not found')
+      }
+
+      return `ok:${sid}`
+    })
+
+    const onRecovered = vi.fn()
+
+    const outcome = await withSessionNotFoundResume(DEAD, STORED, call, {
+      desiredModel: { model: 'grok-4.7', provider: 'yeta' },
+      onRecovered,
+      requestGateway,
+      resolveProfile: vi.fn(async () => undefined)
+    })
+
+    expect(outcome).toEqual({ recovered: true, result: `ok:${FRESH}`, sessionId: FRESH })
+    expect(calls).toEqual([
+      {
+        method: 'session.resume',
+        params: {
+          session_id: STORED,
+          source: 'desktop',
+          omit_messages: true,
+          model: 'grok-4.7',
+          provider: 'yeta'
+        }
+      },
+      {
+        method: 'config.set',
+        params: {
+          session_id: FRESH,
+          key: 'model',
+          value: 'grok-4.7 --provider yeta --session'
+        }
+      }
+    ])
+    expect(onRecovered).toHaveBeenCalledWith(FRESH, {
+      desiredModel: { model: 'grok-4.7', provider: 'yeta' },
+      resumedInfo: { model: 'step-5', provider: 'stepfun' }
+    })
+  })
+
+  it('aborts retry and invokes onModelSyncReverted when config.set returns confirm_required', async () => {
+    setPendingSessionModel(STORED, { model: 'opus-ultra', provider: 'anthropic' })
+
+    const requestGateway = vi.fn(async (method: string) => {
+      if (method === 'session.resume') {
+        return { info: { model: 'step-5', provider: 'stepfun' }, session_id: FRESH }
+      }
+
+      if (method === 'config.set') {
+        return { confirm_required: true, confirm_message: 'Expensive model requires confirmation' }
+      }
+
+      return {}
+    }) as unknown as GatewayRequest
+
+    const onModelSyncReverted = vi.fn()
+    const call = vi.fn(async () => {
+      throw new Error('session not found')
+    })
+
+    await expect(
+      withSessionNotFoundResume(DEAD, STORED, call, {
+        onModelSyncReverted,
+        requestGateway,
+        resolveProfile: vi.fn(async () => undefined)
+      })
+    ).rejects.toBeInstanceOf(SessionModelSyncConfirmError)
+
+    expect(call).toHaveBeenCalledTimes(1)
+    expect(onModelSyncReverted).toHaveBeenCalledWith(FRESH, { model: 'step-5', provider: 'stepfun' })
+    expect(getPendingSessionModel(STORED)).toBeUndefined()
   })
 })
 

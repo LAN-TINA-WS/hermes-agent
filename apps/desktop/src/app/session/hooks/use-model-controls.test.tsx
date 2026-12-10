@@ -6,12 +6,14 @@ import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import type { ClientSessionState } from '@/app/types'
 import { getGlobalModelInfo } from '@/hermes'
 import { modelOptionsQueryKey } from '@/lib/model-options'
+import { clearAllPendingSessionModels, getPendingSessionModel } from '@/store/pending-session-model'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $activeSessionId,
   $currentModel,
   $currentProvider,
   $currentReasoningEffortWire,
+  $selectedStoredSessionId,
   getCurrentModelSource,
   setComposerSelectionOwner,
   setConnection,
@@ -1333,5 +1335,45 @@ describe('useModelControls', () => {
     // A provider-class pick can never be shadowed by a custom:<key> default, so
     // the sticky path must not pay for a /api/model/info round trip.
     expect(getGlobalModelInfo).not.toHaveBeenCalled()
+  })
+
+  it('records a pending per-stored-session override when liveSessionId is null on a selected stored session', async () => {
+    clearAllPendingSessionModels()
+    $activeSessionId.set(null)
+    $selectedStoredSessionId.set('stored-dead-provider')
+    const requestGateway = vi.fn()
+    const { result } = renderHook(() => useModelControls({ queryClient: new QueryClient(), requestGateway }))
+
+    await expect(
+      result.current.selectModel({
+        model: 'grok-4.7',
+        provider: 'yeta',
+        sessionId: null
+      })
+    ).resolves.toBe(true)
+
+    expect(requestGateway).not.toHaveBeenCalled()
+    expect($currentModel.get()).toBe('grok-4.7')
+    expect($currentProvider.get()).toBe('yeta')
+    expect(getPendingSessionModel('stored-dead-provider')).toEqual({
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+
+    // Fresh draft (no selected stored session) must NOT register a stored override.
+    $selectedStoredSessionId.set(null)
+    await expect(
+      result.current.selectModel({
+        model: 'claude-sonnet-4.6',
+        provider: 'anthropic',
+        sessionId: null
+      })
+    ).resolves.toBe(true)
+
+    expect(getPendingSessionModel('stored-dead-provider')).toEqual({
+      model: 'grok-4.7',
+      provider: 'yeta'
+    })
+    clearAllPendingSessionModels()
   })
 })

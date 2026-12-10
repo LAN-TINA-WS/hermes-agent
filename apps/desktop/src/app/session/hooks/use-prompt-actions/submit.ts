@@ -6,6 +6,7 @@ import { translateNow, type Translations } from '@/i18n'
 import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/chat-messages'
 import { optimisticAttachmentRef } from '@/lib/chat-runtime'
 import { sanitizeComposerInput } from '@/lib/composer-input-sanitize'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { setMutableRef } from '@/lib/mutable-ref'
 import {
   isVoicePlaybackActive,
@@ -28,15 +29,25 @@ import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
 import { consumePendingCredentialWarning, requestDesktopOnboarding } from '@/store/onboarding'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  type PendingSessionModelOverride,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import { trackPendingSubmission } from '@/store/pending-submissions'
 import { isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import {
   $activeSessionId,
+  $messages,
   $sessions,
   resolveComposerSessionKey,
   setActiveSessionId,
   setAwaitingResponse,
   setBusy,
+  setCurrentModelTransient,
+  setCurrentProviderTransient,
   setMessages,
   touchSessionActivity
 } from '@/store/session'
@@ -44,7 +55,7 @@ import { recordSessionSubmitScope } from '@/store/session-live-source'
 import { profileScopeForSessionOwner } from '@/store/session-request-router'
 import { $sessionStates, $sessionTiles } from '@/store/session-states'
 import { $failedSendRollsBack } from '@/store/shell-policy'
-import type { SessionInfo } from '@/types/hermes'
+import type { SessionInfo, SessionRuntimeInfo } from '@/types/hermes'
 
 import { cronRunWriteGateApplies, refreshCronRunWriteGate } from '../../../cron/open-cron-run'
 import type { ClientSessionState } from '../../../types'
@@ -76,6 +87,8 @@ import {
   ownershipErrorSurface,
   refusalDroppedImages,
   releaseSubmitInFlight,
+  SessionModelSyncConfirmError,
+  type SessionRecoveredMeta,
   SessionRecoveryAborted,
   type SubmitTextOptions,
   withSessionBusyRetry,
@@ -90,7 +103,7 @@ interface SubmitPromptDeps {
   getRoutedStoredSessionId: () => null | string
   getRuntimeIdForStoredSession: (storedSessionId: string) => null | string
   getRouteToken: () => string
-  onRuntimeRecovered?: (runtimeId: string) => void
+  onRuntimeRecovered?: (runtimeId: string, meta?: SessionRecoveredMeta) => void
   requestGateway: GatewayRequest
   runtimeIdByStoredSessionIdRef: MutableRefObject<Map<string, string>>
   resumeStoredSession: (storedSessionId: string) => Promise<void> | void
@@ -989,24 +1002,28 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
       // Resolves to the rebound runtime id, or false when the submit must stop.
       const resumeTargetStoredSession = async (storedId: string): Promise<false | string> => {
         let resumedSessionId: null | string = null
+        let resumedInfoForSeed: SessionRuntimeInfo | undefined
+        let appliedPendingModel: PendingSessionModelOverride | undefined
 
         try {
           // Re-register on the session's OWNING profile — resuming on whichever
           // profile is live would fork the conversation into the wrong DB (#67603).
           // A runtime a previous drift-aborted recovery already minted for this
           // exact stored session is reused instead of resuming again.
+          const pendingOverride = getPendingSessionModel(storedId)
           const cachedRuntimeId = takeRecoveredRuntime(storedId)
 
-          const resumed = cachedRuntimeId
+          const resumed: { info?: SessionRuntimeInfo; session_id?: string } = cachedRuntimeId
             ? { session_id: cachedRuntimeId }
             : await singleFlightSessionResume(storedId, async () => {
                 const resumeProfile = await resolveSessionProfile(storedId)
 
-                return requestGateway<{ session_id: string }>('session.resume', {
+                return requestGateway<{ info?: SessionRuntimeInfo; session_id: string }>('session.resume', {
                   session_id: storedId,
                   source: 'desktop',
                   omit_messages: true,
-                  ...(resumeProfile ? { profile: resumeProfile } : {})
+                  ...(resumeProfile ? { profile: resumeProfile } : {}),
+                  ...resumeModelOverrideParams(pendingOverride)
                 })
               })
 
@@ -1026,22 +1043,92 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
           if (resumed?.session_id) {
             resumedSessionId = resumed.session_id
+            resumedInfoForSeed = resumed.info
 
-            if (targetIsCurrentView()) {
-              const paneRuntimeId: string | null = $activeSessionId.get()
+            const latestPending = getPendingSessionModel(storedId) ?? pendingOverride
 
-              // ChatView renders the state slice named by `$activeSessionId`,
-              // while the resumed turn lands in a new runtime slice. Carry
-              // only a lineage-matched transcript before moving the pane.
-              rebindPaneToResumedRuntime({
-                activeSessionIdRef,
-                paneState:
-                  paneRuntimeId && paneRuntimeId !== resumedSessionId ? $sessionStates.get()[paneRuntimeId] : undefined,
-                resumedRuntimeId: resumedSessionId,
-                sessions: $sessions.get(),
-                storedSessionId: storedId,
-                updateSessionState
-              })
+            if (latestPending) {
+              const abortAfterModelSyncFailure = (recoveredRuntimeId: string): false => {
+                if (targetIsCurrentView()) {
+                  const preservedMessages = $messages.get().filter(m => m.id !== optimisticId)
+                  scope.setMessages(current => current.filter(m => m.id !== optimisticId))
+
+                  const fallbackModel = resumedInfoForSeed?.model?.trim() || ''
+                  const fallbackProvider = resumedInfoForSeed?.provider?.trim() || ''
+
+                  if (fallbackModel) {
+                    setCurrentModelTransient(fallbackModel)
+                  }
+
+                  if (fallbackProvider) {
+                    setCurrentProviderTransient(fallbackProvider)
+                  }
+
+                  if (fallbackModel || fallbackProvider || $sessionStates.get()[recoveredRuntimeId]) {
+                    activeSessionIdRef.current = recoveredRuntimeId
+                    setActiveSessionId(recoveredRuntimeId)
+                    onRuntimeRecovered?.(recoveredRuntimeId, { resumedInfo: resumedInfoForSeed })
+                    updateSessionState(
+                      recoveredRuntimeId,
+                      state => ({
+                        ...state,
+                        messages:
+                          state.messages.length > 0
+                            ? state.messages.filter(m => m.id !== optimisticId)
+                            : preservedMessages,
+                        ...(fallbackModel ? { model: fallbackModel } : {}),
+                        ...(fallbackProvider ? { provider: fallbackProvider } : {}),
+                        busy: false,
+                        awaitingResponse: false,
+                        pendingBranchGroup: null
+                      }),
+                      storedId
+                    )
+                  }
+                }
+
+                releaseBusy()
+
+                return false
+              }
+
+              try {
+                const sync = await syncResumedSessionModel({
+                  desired: latestPending,
+                  requestGateway,
+                  resumedInfo: resumed.info,
+                  runtimeSessionId: resumedSessionId,
+                  storedSessionIds: [storedId]
+                })
+
+                if (sync.confirmRequired) {
+                  if (targetIsCurrentView()) {
+                    notify({
+                      kind: 'warning',
+                      title: copy.modelSwitchFailed,
+                      message: sync.confirmMessage || copy.modelSwitchFailed
+                    })
+                  }
+
+                  return abortAfterModelSyncFailure(resumedSessionId)
+                }
+
+                if (sync.applied) {
+                  appliedPendingModel = latestPending
+                }
+              } catch (syncErr) {
+                clearPendingSessionModelIfMatches(latestPending, storedId)
+
+                if (isBusySessionModelSwitch(syncErr)) {
+                  appliedPendingModel = latestPending
+                } else {
+                  if (targetIsCurrentView()) {
+                    notifyError(syncErr, copy.modelSwitchFailed)
+                  }
+
+                  return abortAfterModelSyncFailure(resumedSessionId)
+                }
+              }
             }
           }
         } catch {
@@ -1058,14 +1145,50 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         if (resumeSettleDrift) {
           console.warn('[submit-drift-abort]', resumeSettleDrift, { phase: 'post-resume-settle' })
 
-          return abortForSessionSwitch(resumedSessionId)
+          return abortForSessionSwitch(null)
         }
 
         if (!resumedSessionId) {
           return abortForSessionSwitch(null)
         }
 
+        if (targetIsCurrentView()) {
+          const paneRuntimeId: string | null = $activeSessionId.get()
+
+          // ChatView renders the state slice named by `$activeSessionId`,
+          // while the resumed turn lands in a new runtime slice. Carry
+          // only a lineage-matched transcript before moving the pane.
+          rebindPaneToResumedRuntime({
+            activeSessionIdRef,
+            paneState:
+              paneRuntimeId && paneRuntimeId !== resumedSessionId ? $sessionStates.get()[paneRuntimeId] : undefined,
+            resumedRuntimeId: resumedSessionId,
+            sessions: $sessions.get(),
+            storedSessionId: storedId,
+            updateSessionState
+          })
+          onRuntimeRecovered?.(resumedSessionId, {
+            desiredModel: appliedPendingModel,
+            resumedInfo: resumedInfoForSeed
+          })
+        }
+
         seedOptimistic(resumedSessionId)
+
+        const syncedModel = appliedPendingModel?.model || resumedInfoForSeed?.model?.trim()
+        const syncedProvider = appliedPendingModel?.provider || resumedInfoForSeed?.provider?.trim()
+
+        if (syncedModel || syncedProvider) {
+          updateSessionState(
+            resumedSessionId,
+            state => ({
+              ...state,
+              ...(syncedModel ? { model: syncedModel } : {}),
+              ...(syncedProvider ? { provider: syncedProvider } : {})
+            }),
+            storedId
+          )
+        }
 
         return resumedSessionId
       }
@@ -1284,6 +1407,16 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         // the durable session even when no recovery was needed. The explicit
         // target only: a drain must never recover into the chat on screen.
         const recoverStoredSessionId = targetStoredSessionId
+        const previousRuntimeId = sessionId
+        const previousRuntimeState = $sessionStates.get()[previousRuntimeId]
+        const recoverDesiredModel: PendingSessionModelOverride | undefined =
+          getPendingSessionModel(recoverStoredSessionId) ??
+          (previousRuntimeState?.model?.trim()
+            ? {
+                model: previousRuntimeState.model.trim(),
+                provider: previousRuntimeState.provider?.trim() ?? ''
+              }
+            : undefined)
 
         try {
           const { result, sessionId: receiptSessionId } = await withSessionNotFoundResume<SubmitReceipt>(
@@ -1347,23 +1480,68 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
                 }
               }),
             {
+              desiredModel: recoverDesiredModel,
               requestGateway,
               driftReason: sessionDriftReason,
-              onRecovered: recoveredId => {
+              onRecovered: (recoveredId, meta) => {
                 if (onRuntimeRecovered) {
-                  onRuntimeRecovered(recoveredId)
+                  if (meta !== undefined) {
+                    onRuntimeRecovered(recoveredId, meta)
+                  } else {
+                    onRuntimeRecovered(recoveredId)
+                  }
                 } else {
+                  const desired = meta?.desiredModel
+
                   // Publish stored-to-runtime ownership before retrying the
                   // session-scoped request. The window router needs this
                   // binding to keep a recovered remote runtime on the gateway
                   // that owns its durable session.
                   if (recoverStoredSessionId) {
-                    updateSessionState(recoveredId, state => state, recoverStoredSessionId)
+                    updateSessionState(
+                      recoveredId,
+                      state => ({
+                        ...state,
+                        ...(desired
+                          ? {
+                              model: desired.model,
+                              ...(desired.provider ? { provider: desired.provider } : {})
+                            }
+                          : {})
+                      }),
+                      recoverStoredSessionId
+                    )
                   }
 
                   if (targetIsCurrentView()) {
                     activeSessionIdRef.current = recoveredId
                     setActiveSessionId(recoveredId)
+                  }
+                }
+              },
+              onModelSyncReverted: (recoveredId, resumedInfo) => {
+                const fallbackModel = resumedInfo?.model?.trim()
+                const fallbackProvider = resumedInfo?.provider?.trim()
+
+                if (fallbackModel || fallbackProvider) {
+                  updateSessionState(
+                    recoveredId,
+                    state => ({
+                      ...state,
+                      ...(fallbackModel ? { model: fallbackModel } : {}),
+                      ...(fallbackProvider ? { provider: fallbackProvider } : {})
+                    }),
+                    recoverStoredSessionId
+                  )
+
+                  if (targetIsCurrentView()) {
+                    if (fallbackModel) {
+                      setCurrentModelTransient(fallbackModel)
+                    }
+
+                    if (fallbackProvider) {
+                      setCurrentProviderTransient(fallbackProvider)
+                    }
                   }
                 }
               }
@@ -1481,6 +1659,18 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             console.warn('[submit-drift-abort]', firstErr.reason, { phase: 'post-resume-retry' })
 
             return abortForSessionSwitch(sessionId)
+          }
+
+          if (firstErr instanceof SessionModelSyncConfirmError) {
+            if (targetIsCurrentView()) {
+              notify({
+                kind: 'warning',
+                title: copy.modelSwitchFailed,
+                message: firstErr.confirmMessage || copy.modelSwitchFailed
+              })
+            }
+
+            return abortForSessionSwitch(firstErr.recoveredSessionId)
           }
 
           submitErr = firstErr

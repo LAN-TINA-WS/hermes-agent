@@ -21,10 +21,17 @@ import {
   toChatMessages
 } from '@/lib/chat-messages'
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { type GuardedModelSwitchResult, surfaceModelSwitchConfirm } from '@/lib/guarded-model-switch'
 import { noteSentMessage } from '@/store/ia-first-result'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { notify } from '@/store/notifications'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import {
   isReadOnlyRuntimeId,
   isStoredTranscriptReadOnly,
@@ -612,6 +619,7 @@ export function useSessionTileDelegate({
         }
 
         const statesAtResumeStart = new Map(sessionStateByRuntimeIdRef.current)
+        const pendingOverride = getPendingSessionModel(storedSessionId)
 
         // #94724 no-owner recovery: dispatching the resume through the same
         // fail-closed gate as the window's RPC dispatcher keeps an unknown
@@ -630,7 +638,8 @@ export function useSessionTileDelegate({
                   session_id: storedSessionId,
                   cols: 96,
                   omit_messages: !authoritativeSnapshot,
-                  ...(owner ? { profile: typeof owner === 'string' ? owner : owner.profile } : {})
+                  ...(owner ? { profile: typeof owner === 'string' ? owner : owner.profile } : {}),
+                  ...resumeModelOverrideParams(pendingOverride)
                 }),
               { requiresMessages: authoritativeSnapshot, scope: owner }
             )
@@ -682,6 +691,43 @@ export function useSessionTileDelegate({
           throw new Error('resume returned no session id')
         }
 
+        const effectiveStoredId = resumed?.session_key || resumed?.resumed || storedSessionId
+        const latestPending =
+          getPendingSessionModel(storedSessionId) ?? getPendingSessionModel(effectiveStoredId) ?? pendingOverride
+
+        let effectiveInfo = resumed?.info
+
+        if (latestPending) {
+          try {
+            const sync = await syncResumedSessionModel({
+              desired: latestPending,
+              requestGateway: <T = unknown>(method: string, params?: Record<string, unknown>) =>
+                requestForSessionProfile<T>(owner, requestGateway, method, params ?? {}),
+              resumedInfo: resumed?.info,
+              runtimeSessionId: runtimeId,
+              storedSessionIds: [storedSessionId, effectiveStoredId]
+            })
+
+            if (sync.applied) {
+              effectiveInfo = {
+                ...(resumed?.info ?? {}),
+                model: latestPending.model,
+                ...(latestPending.provider ? { provider: latestPending.provider } : {})
+              }
+            }
+          } catch (syncErr) {
+            clearPendingSessionModelIfMatches(latestPending, storedSessionId, effectiveStoredId)
+
+            if (isBusySessionModelSwitch(syncErr)) {
+              effectiveInfo = {
+                ...(resumed?.info ?? {}),
+                model: latestPending.model,
+                ...(latestPending.provider ? { provider: latestPending.provider } : {})
+              }
+            }
+          }
+        }
+
         const refreshedTranscript = await refreshedTileTranscript(
           resumed,
           prefetch,
@@ -699,7 +745,7 @@ export function useSessionTileDelegate({
           return currentBinding
         }
 
-        const info = resumed?.info
+        const info = effectiveInfo
 
         updateSessionState(
           runtimeId,

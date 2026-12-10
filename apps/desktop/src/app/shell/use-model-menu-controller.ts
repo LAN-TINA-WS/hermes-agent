@@ -48,6 +48,8 @@ export interface ModelSelection {
   /** Runtime id of the surface that opened the menu. When set, the switch
    *  targets that session (a tile) instead of the primary `$activeSessionId`. */
   sessionId?: null | string
+  /** Optional durable stored id for an unresumed non-primary surface. */
+  storedSessionId?: null | string
 }
 
 export interface ModelMenuHostProps {
@@ -296,7 +298,12 @@ export function useModelMenuController({
     // switch never hits the primary (busy) session by accident.
     select: (model, provider, pickToken) => {
       const beforeEpoch = currentModelPickEpoch(pickLedgerKey)
-      const pending = onSelectModel({ model, provider, sessionId: activeSessionId || null })
+      const pending = onSelectModel({
+        model,
+        provider,
+        sessionId: activeSessionId || null,
+        ...(!activeSessionId && !touchesPrimary && storedSessionId ? { storedSessionId } : {})
+      })
       const afterEpoch = currentModelPickEpoch(pickLedgerKey)
       const epoch = afterEpoch !== beforeEpoch ? afterEpoch : bumpModelPickEpoch(pickLedgerKey)
 

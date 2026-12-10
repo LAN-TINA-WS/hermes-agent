@@ -65,6 +65,34 @@ describe('readOsc52Clipboard', () => {
     const flush = vi.fn().mockResolvedValue(undefined)
     await expect(readOsc52Clipboard({ flush, send })).resolves.toBeNull()
   })
+
+  it('clears timeout and never hangs when flush rejects or throws synchronously', async () => {
+    vi.useFakeTimers()
+
+    try {
+      const rejectQuerier = {
+        flush: vi.fn().mockRejectedValue(new Error('stream closed')),
+        send: vi.fn().mockReturnValue(new Promise(() => {}))
+      }
+
+      const pending = readOsc52Clipboard(rejectQuerier, 100)
+      await vi.advanceTimersByTimeAsync(100)
+      await expect(pending).resolves.toBeNull()
+      expect(vi.getTimerCount()).toBe(0)
+
+      const syncThrowQuerier = {
+        flush: vi.fn(() => {
+          throw new Error('sync flush failure')
+        }),
+        send: vi.fn().mockReturnValue(new Promise(() => {}))
+      }
+
+      await expect(readOsc52Clipboard(syncThrowQuerier, 100)).resolves.toBeNull()
+      expect(vi.getTimerCount()).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('writeOsc52Clipboard', () => {

@@ -28,6 +28,8 @@ import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
 import type { ComposerAttachment } from '@/store/composer'
 import { serverOwnsComposerQueue } from '@/store/composer-queue'
 import type { ConfirmRequest } from '@/store/confirm'
+import type { PendingSessionModelOverride } from '@/store/pending-session-model'
+import type { SessionRuntimeInfo } from '@/types/hermes'
 
 import { captureSubmissionDestination } from './submission-destination'
 import { uploadServerOwnedImage } from './upload-server-image'
@@ -39,6 +41,7 @@ import {
   isSessionNotFoundError,
   isVisibleUserMessage,
   readImageForRemoteAttach,
+  type SessionRecoveredMeta,
   visibleUserIndexAtOrdinal,
   visibleUserMessageIndices,
   visibleUserOrdinal,
@@ -428,7 +431,12 @@ export async function runRewindSubmit(
   truncateOrdinal: number | undefined,
   truncateMessageId: string | undefined,
   interruptFirst: boolean,
-  recovery?: { storedSessionId?: null | string; onSessionRecovered?: (sessionId: string) => void },
+  recovery?: {
+    desiredModel?: PendingSessionModelOverride
+    onModelSyncReverted?: (sessionId: string, resumedInfo?: SessionRuntimeInfo) => void
+    onSessionRecovered?: (sessionId: string, meta?: SessionRecoveredMeta) => void
+    storedSessionId?: null | string
+  },
   truncateRowId?: number,
   sourceText?: string,
   rebindRowIds?: readonly number[],
@@ -605,10 +613,17 @@ export async function runRewindSubmit(
       recovery?.storedSessionId,
       submitTo,
       {
+        desiredModel: recovery?.desiredModel,
         requestGateway,
-        onRecovered: recoveredId => {
+        onModelSyncReverted: recovery?.onModelSyncReverted,
+        onRecovered: (recoveredId, meta) => {
           liveSessionId = recoveredId
-          recovery?.onSessionRecovered?.(recoveredId)
+
+          if (meta !== undefined) {
+            recovery?.onSessionRecovered?.(recoveredId, meta)
+          } else {
+            recovery?.onSessionRecovered?.(recoveredId)
+          }
         }
       }
     )

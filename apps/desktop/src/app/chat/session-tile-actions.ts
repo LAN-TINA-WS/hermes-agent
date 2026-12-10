@@ -23,6 +23,7 @@ import type { ComposerAttachment } from '@/store/composer'
 import { resetSessionBackground } from '@/store/composer-status'
 import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
+import { getPendingSessionModel, type PendingSessionModelOverride } from '@/store/pending-session-model'
 import { clearPreviewArtifacts } from '@/store/preview-status'
 import { isReadOnlyRuntimeId, isStoredTranscriptReadOnly } from '@/store/read-only-transcript'
 import { $sessions, knownSessionOwner, ownerLookupSessionRows, sessionMatchesStoredId } from '@/store/session'
@@ -42,7 +43,7 @@ import {
 import { broadcastSessionsChanged } from '@/store/session-sync'
 import { flushStreamDeltas } from '@/store/stream-delta-flush'
 import { clearSessionTodos } from '@/store/todos'
-import type { SessionInfo } from '@/types/hermes'
+import type { SessionInfo, SessionRuntimeInfo } from '@/types/hermes'
 
 import type { GatewayRequester } from '../contrib/types'
 import { uploadComposerAttachment } from '../session/hooks/use-prompt-actions'
@@ -75,6 +76,7 @@ import { useSubmitPrompt } from '../session/hooks/use-prompt-actions/submit'
 import {
   isDeepTruncateRefusal,
   markSessionRecentlyInterrupted,
+  type SessionRecoveredMeta,
   shouldInterruptBeforeRewind,
   type SubmitTextOptions,
   withSessionNotFoundResume
@@ -161,12 +163,41 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
   const runtimeIdByStoredSessionIdRef = useRef(new Map([[storedSessionId, runtimeId]]))
   runtimeIdByStoredSessionIdRef.current.set(storedSessionId, runtimeId)
 
-  const bindRecoveredRuntime = useCallback((recoveredId: string) => {
+  const bindRecoveredRuntime = useCallback((recoveredId: string, meta?: SessionRecoveredMeta) => {
     const storedId = storedIdRef.current
+    const previousId = runtimeIdRef.current
+    const snapshot = previousId !== recoveredId ? $sessionStates.get()[previousId] : undefined
 
     runtimeIdRef.current = recoveredId
     runtimeIdByStoredSessionIdRef.current.set(storedId, recoveredId)
     patchSessionTile(storedId, { error: undefined, runtimeId: recoveredId })
+
+    if (snapshot) {
+      const desired = meta?.desiredModel
+      sessionTileDelegate()?.updateSession(recoveredId, state => ({
+        ...snapshot,
+        ...(desired
+          ? {
+              model: desired.model,
+              ...(desired.provider ? { provider: desired.provider } : {})
+            }
+          : {}),
+        storedSessionId: storedId ?? snapshot.storedSessionId ?? state.storedSessionId
+      }))
+    }
+  }, [])
+
+  const restoreRevertedModel = useCallback((recoveredId: string, resumedInfo?: SessionRuntimeInfo) => {
+    const fallbackModel = resumedInfo?.model?.trim()
+    const fallbackProvider = resumedInfo?.provider?.trim()
+
+    if (fallbackModel || fallbackProvider) {
+      sessionTileDelegate()?.updateSession(recoveredId, state => ({
+        ...state,
+        ...(fallbackModel ? { model: fallbackModel } : {}),
+        ...(fallbackProvider ? { provider: fallbackProvider } : {})
+      }))
+    }
   }, [])
 
   // Tile busy tracks the SESSION state, never the global $busy — and it must
@@ -556,8 +587,18 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
       confirmDeepTruncate?: boolean,
       submissionId?: string,
       attachmentRefs?: readonly string[]
-    ) =>
-      runRewindSubmit(
+    ) => {
+      const currentState = readState()
+      const desiredModel: PendingSessionModelOverride | undefined =
+        getPendingSessionModel(storedIdRef.current) ??
+        (currentState?.model?.trim()
+          ? {
+              model: currentState.model.trim(),
+              provider: currentState.provider?.trim() ?? ''
+            }
+          : undefined)
+
+      return runRewindSubmit(
         requestSessionGateway,
         runtimeIdRef.current,
         text,
@@ -565,8 +606,10 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         truncateMessageId,
         interruptFirst,
         {
-          storedSessionId: storedIdRef.current,
-          onSessionRecovered: bindRecoveredRuntime
+          desiredModel,
+          onModelSyncReverted: restoreRevertedModel,
+          onSessionRecovered: bindRecoveredRuntime,
+          storedSessionId: storedIdRef.current
         },
         truncateRowId,
         sourceText,
@@ -574,8 +617,9 @@ export function useSessionTileActions({ requestGateway, runtimeId, scope, stored
         confirmDeepTruncate,
         submissionId,
         attachmentRefs
-      ),
-    [bindRecoveredRuntime, requestSessionGateway]
+      )
+    },
+    [bindRecoveredRuntime, readState, requestSessionGateway, restoreRevertedModel]
   )
 
   // After a durable rewind the surviving bubbles' cached rowIds are stale (the

@@ -221,6 +221,8 @@ export function threadScrollTargetTop(
 export type ThreadScrollRestoreResizeMetrics = {
   clearanceHeight: number
   clientHeight: number
+  clientWidth?: number
+  contentWidth?: number
   scrollHeight: number
 }
 
@@ -230,11 +232,14 @@ export const COMPOSER_CLEARANCE_SLOT = 'aui_composer-clearance'
 /** Viewport metrics with the composer clearance spacer measured separately. */
 export function readThreadScrollResizeMetrics(
   viewport: HTMLElement,
-  clearance: HTMLElement | null
+  clearance: HTMLElement | null,
+  content?: HTMLElement | null
 ): ThreadScrollRestoreResizeMetrics {
   return {
     clearanceHeight: clearance?.clientHeight ?? 0,
     clientHeight: viewport.clientHeight,
+    clientWidth: viewport.clientWidth,
+    contentWidth: content?.clientWidth,
     scrollHeight: viewport.scrollHeight
   }
 }

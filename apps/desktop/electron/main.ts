@@ -322,6 +322,7 @@ import { snapHudBounds } from './hud-snap'
 import { createHudSnapShortcut } from './hud-snap-shortcut'
 import { buildHudWindowUrl } from './hud-url'
 import { linuxOzoneBackend, resolveHudWindowing } from './hud-windowing'
+import { getElectronLocale, normalizeElectronLocale, setElectronLocale, tElectron } from './i18n'
 import { INSTALL_STAMP, installShape } from './install-stamp'
 import type { InstallStamp } from './install-stamp'
 import { createKeepAwakeController } from './keep-awake-controller'
@@ -1351,10 +1352,10 @@ const { readManagedSshRecoveryRecords, persistManagedSshRecovery, markManagedSsh
 // Mirrors hermes_cli.profiles._PROFILE_ID_RE so we never hand the backend a
 // value its profile resolver would reject and exit on.
 const PROFILE_NAME_RE = DESKTOP_PROFILE_NAME_RE
-// Branch we track for self-update. The GUI work has merged to main, so this
-// tracks main. User can also override at runtime via
-// hermesDesktop.updates.setBranch().
-const DEFAULT_UPDATE_BRANCH = 'main'
+// Branch we track for self-update. Points at this fork's default branch
+// (hermesv20 on origin) so updates never fall back to upstream main.
+// User can still override at runtime via hermesDesktop.updates.setBranch().
+const DEFAULT_UPDATE_BRANCH = 'hermesv20'
 // desktop.log lives under HERMES_HOME/logs/ so it sits next to agent.log,
 // errors.log, gateway.log produced by hermes_logging.setup_logging — one log
 // directory per user, regardless of which UI surface produced the line.
@@ -3329,20 +3330,74 @@ const schedulePersistWindowState = debounce(persistWindowState, 250)
 // can move or recreate — wiping the zoom setting exactly when the user just
 // recovered from a crash (#56726). JSON survives; localStorage is kept as a
 // secondary mirror so pre-JSON installs migrate transparently on first read.
+// Cache the loaded level in memory so frequent SPA `did-navigate-in-page` and
+// `focus` zoom re-assertions never incur synchronous main-thread disk I/O.
 const DESKTOP_ZOOM_STATE_PATH = path.join(app.getPath('userData'), 'zoom-state.json')
+const DESKTOP_LOCALE_STATE_PATH = path.join(app.getPath('userData'), 'locale.json')
+let cachedZoomState: number | undefined
+let legacyZoomMigrationInFlight = false
+
+function readPersistedLocaleFromDisk(): string | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(DESKTOP_LOCALE_STATE_PATH, 'utf8'))
+
+    return typeof raw?.locale === 'string' && raw.locale.trim() ? raw.locale.trim() : null
+  } catch {
+    return null
+  }
+}
+
+function writePersistedLocale(locale: string) {
+  try {
+    fs.mkdirSync(path.dirname(DESKTOP_LOCALE_STATE_PATH), { recursive: true })
+    writeFileAtomic(DESKTOP_LOCALE_STATE_PATH, JSON.stringify({ locale }, null, 2))
+  } catch (error) {
+    rememberLog(`[i18n] locale persist failed: ${errorMessage(error)}`)
+  }
+}
+
+function initElectronLocale() {
+  const persisted = readPersistedLocaleFromDisk()
+
+  if (persisted) {
+    setElectronLocale(persisted)
+
+    return
+  }
+
+  try {
+    setElectronLocale(app.getLocale?.() || 'en')
+  } catch {
+    setElectronLocale('en')
+  }
+}
 
 function readZoomState() {
+  if (cachedZoomState !== undefined) {
+    return cachedZoomState
+  }
+
   try {
     const raw = JSON.parse(fs.readFileSync(DESKTOP_ZOOM_STATE_PATH, 'utf8'))
     const level = Number(raw?.zoomLevel)
 
-    return Number.isFinite(level) ? level : null
+    if (Number.isFinite(level)) {
+      cachedZoomState = level
+
+      return level
+    }
+
+    return null
   } catch {
     return null
   }
 }
 
 function writeZoomState(zoomLevel) {
+  if (Number.isFinite(zoomLevel)) {
+    cachedZoomState = zoomLevel
+  }
+
   try {
     fs.mkdirSync(path.dirname(DESKTOP_ZOOM_STATE_PATH), { recursive: true })
     writeFileAtomic(DESKTOP_ZOOM_STATE_PATH, JSON.stringify({ zoomLevel }, null, 2))
@@ -6206,7 +6261,7 @@ function buildApplicationMenu() {
   const template: MenuItemConstructorOptions[] = []
 
   const checkForUpdatesItem = {
-    label: 'Check for Updates…',
+    label: tElectron('menu.checkForUpdates'),
     click: () => sendOpenUpdatesRequested()
   }
 
@@ -6214,7 +6269,7 @@ function buildApplicationMenu() {
     template.push({
       label: APP_NAME,
       submenu: [
-        { label: `About ${APP_NAME}`, click: () => showAboutPanelFresh() },
+        { label: tElectron('menu.about', { appName: APP_NAME }), click: () => showAboutPanelFresh() },
         checkForUpdatesItem,
         { type: 'separator' },
         { role: 'services' },
@@ -6229,16 +6284,16 @@ function buildApplicationMenu() {
   }
 
   template.push({
-    label: 'File',
+    label: tElectron('menu.file'),
     submenu: [
       // No accelerator: ⌘⇧N is a rebindable renderer keybind (session.newWindow);
       // a menu accelerator would fight the rebind panel and (on macOS) be
       // swallowed before the renderer sees it. Here purely for discoverability.
-      { click: () => createInstanceWindow(), label: 'New Window' },
+      { click: () => createInstanceWindow(), label: tElectron('menu.newWindow') },
       // Same no-accelerator rationale: ⌘O is the rebindable renderer keybind
       // (workspace.openFolder). Clicking runs the same open-folder-as-project
       // flow through the renderer.
-      { click: () => sendOpenFolderRequested(), label: 'Open Folder…' },
+      { click: () => sendOpenFolderRequested(), label: tElectron('menu.openFolder') },
       { type: 'separator' },
       IS_MAC
         ? {
@@ -6249,13 +6304,13 @@ function buildApplicationMenu() {
             // renderer's close-active-tab. Clicking the item still closes the tab
             // (or window) via the same request.
             click: () => sendClosePreviewRequested(),
-            label: 'Close'
+            label: tElectron('menu.close')
           }
         : { role: 'quit' }
     ]
   })
   template.push({
-    label: 'Edit',
+    label: tElectron('menu.edit'),
     submenu: [
       { role: 'undo' },
       { role: 'redo' },
@@ -6283,7 +6338,7 @@ function buildApplicationMenu() {
     ]
   })
   template.push({
-    label: 'View',
+    label: tElectron('menu.view'),
     submenu: [
       // Not `role: 'reload'`: that hard-reloads the RENDERER (every pane, the
       // whole shell) and a focused in-app browser needs ⌘R to mean "reload
@@ -6293,23 +6348,23 @@ function buildApplicationMenu() {
       // No accelerator: ⌘R is claimed in `installPreviewShortcut`, which works
       // on every platform (this menu exists only on macOS). Declaring it here
       // too would fire the item and the input hook for one keypress.
-      { click: () => sendPreviewNavCommand('reload'), label: 'Reload' },
+      { click: () => sendPreviewNavCommand('reload'), label: tElectron('menu.reload') },
       { role: 'forceReload' },
       {
-        label: 'Toggle Developer Tools',
+        label: tElectron('menu.toggleDevTools'),
         accelerator: process.platform === 'darwin' ? 'Alt+Cmd+I' : 'Ctrl+Shift+I',
         click: (_menuItem, browserWindow) => toggleDevTools(browserWindow || mainWindow)
       },
       { type: 'separator' },
       {
-        label: 'Actual Size',
+        label: tElectron('menu.actualSize'),
         accelerator: 'CommandOrControl+0',
         click: () => {
           setAndPersistZoomLevel(mainWindow, DEFAULT_ZOOM_LEVEL)
         }
       },
       {
-        label: 'Zoom In',
+        label: tElectron('menu.zoomIn'),
         accelerator: 'CommandOrControl+Plus',
         click: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -6318,7 +6373,7 @@ function buildApplicationMenu() {
         }
       },
       {
-        label: 'Zoom Out',
+        label: tElectron('menu.zoomOut'),
         accelerator: 'CommandOrControl+-',
         click: () => {
           if (mainWindow && !mainWindow.isDestroyed()) {
@@ -6332,7 +6387,7 @@ function buildApplicationMenu() {
   })
   template.push(windowMenuTemplate(IS_MAC))
   template.push({
-    label: 'Help',
+    label: tElectron('menu.help'),
     role: 'help',
     submenu: [checkForUpdatesItem]
   })
@@ -6464,6 +6519,7 @@ function installPreviewShortcut(window) {
 import {
   applyZoomLevel,
   DEFAULT_ZOOM_LEVEL,
+  installZoomReassertOnDisplayMetricsChanged,
   installZoomReassertOnNavigation,
   installZoomReassertOnWindowEvents,
   percentToZoomLevel,
@@ -6474,7 +6530,7 @@ import {
 } from './zoom'
 
 function setAndPersistZoomLevel(window, zoomLevel) {
-  if (!window || window.isDestroyed()) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
     return
   }
 
@@ -6496,7 +6552,7 @@ function setAndPersistZoomLevel(window, zoomLevel) {
 }
 
 function restorePersistedZoomLevel(window) {
-  if (!window || window.isDestroyed()) {
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed()) {
     return
   }
 
@@ -6528,12 +6584,19 @@ function restorePersistedZoomLevel(window) {
   applyZoomLevel(window.webContents, DEFAULT_ZOOM_LEVEL)
   syncZoomChrome(window)
 
+  if (legacyZoomMigrationInFlight) {
+    return
+  }
+
+  legacyZoomMigrationInFlight = true
   window.webContents
     .executeJavaScript(
       `(() => { try { return localStorage.getItem(${JSON.stringify(ZOOM_STORAGE_KEY)}) } catch { return null } })()`
     )
     .then(stored => {
-      if (!window || window.isDestroyed()) {
+      legacyZoomMigrationInFlight = false
+
+      if (cachedZoomState !== undefined || !window || window.isDestroyed() || window.webContents.isDestroyed()) {
         return
       }
 
@@ -6541,7 +6604,10 @@ function restorePersistedZoomLevel(window) {
       writeZoomState(applied)
       syncZoomChrome(window)
     })
-    .catch(error => rememberLog(`[zoom] restore failed: ${error?.message || error}`))
+    .catch(error => {
+      legacyZoomMigrationInFlight = false
+      rememberLog(`[zoom] restore failed: ${error?.message || error}`)
+    })
 }
 
 function syncZoomChrome(window) {
@@ -11427,6 +11493,7 @@ function wireCommonWindowHandlers(win, { zoom = true }: { zoom?: boolean } = {})
 
     installZoomReassertOnWindowEvents(win, reassertZoom)
     installZoomReassertOnNavigation(win.webContents, reassertZoom)
+    installZoomReassertOnDisplayMetricsChanged(win, screen, reassertZoom)
   }
 
   installContextMenuBridge(win)
@@ -13610,6 +13677,20 @@ ipcMain.on('hermes:zoom:set-percent', (event, percent) => {
   }
 
   setAndPersistZoomLevel(window, percentToZoomLevel(Number(percent)))
+})
+
+// Sync renderer UI language to Electron main process for native menus, context
+// menus, dialogs, boot progress, and OAuth windows. Rebuilds macOS menu live.
+ipcMain.on('hermes:locale', (_event, rawLocale) => {
+  const next = normalizeElectronLocale(rawLocale)
+  const changed = getElectronLocale() !== next
+
+  setElectronLocale(next)
+  writePersistedLocale(next)
+
+  if (changed && IS_MAC && app.isReady()) {
+    Menu.setApplicationMenu(buildApplicationMenu())
+  }
 })
 
 // --- Pet overlay (pop-out mascot) — see pet-overlay-ipc.ts. ---------------
@@ -17079,6 +17160,7 @@ app.whenReady().then(async () => {
   installPreviewGuestPreload()
 
   ensureWslWindowsFonts()
+  initElectronLocale()
   configureSpellChecker()
   registerPowerResumeListeners()
   keepAwake.restore()

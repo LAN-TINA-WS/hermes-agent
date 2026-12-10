@@ -212,9 +212,29 @@ function sameRect(a: Rect | null, b: Rect | null) {
 // chrome — republishing once on release is visually identical.
 let sashDragDepth = 0
 let onSashDragEnd: null | (() => void) = null
+let layoutTransitionDepth = 0
+const layoutTransitionStartListeners = new Set<() => void>()
+const layoutTransitionEndListeners = new Set<() => void>()
+
+function notifyLayoutTransitionStart() {
+  layoutTransitionStartListeners.forEach(cb => cb())
+}
+
+function flushLayoutTransitionEnd() {
+  if (sashDragDepth > 0 || layoutTransitionDepth > 0) {
+    return
+  }
+
+  layoutTransitionEndListeners.forEach(cb => cb())
+}
 
 export function beginSashDrag() {
+  const wasIdle = sashDragDepth === 0 && layoutTransitionDepth === 0
   sashDragDepth += 1
+
+  if (wasIdle) {
+    notifyLayoutTransitionStart()
+  }
 }
 
 export function endSashDrag() {
@@ -222,6 +242,49 @@ export function endSashDrag() {
 
   if (sashDragDepth === 0) {
     onSashDragEnd?.()
+    flushLayoutTransitionEnd()
+  }
+}
+
+/**
+ * Bracket a pane layout animation (collapse/expand) so overlays and scroll pins
+ * can track frames continuously and settle once every in-flight animation or
+ * sash drag finishes.
+ */
+export function beginLayoutTransition() {
+  const wasIdle = sashDragDepth === 0 && layoutTransitionDepth === 0
+  layoutTransitionDepth += 1
+
+  if (wasIdle) {
+    notifyLayoutTransitionStart()
+  }
+}
+
+export function endLayoutTransition() {
+  layoutTransitionDepth = Math.max(0, layoutTransitionDepth - 1)
+
+  if (layoutTransitionDepth === 0) {
+    flushLayoutTransitionEnd()
+  }
+}
+
+export function isLayoutTransitioning(): boolean {
+  return layoutTransitionDepth > 0 || sashDragDepth > 0
+}
+
+export function subscribeLayoutTransitionStart(cb: () => void): () => void {
+  layoutTransitionStartListeners.add(cb)
+
+  return () => {
+    layoutTransitionStartListeners.delete(cb)
+  }
+}
+
+export function subscribeLayoutTransitionEnd(cb: () => void): () => void {
+  layoutTransitionEndListeners.add(cb)
+
+  return () => {
+    layoutTransitionEndListeners.delete(cb)
   }
 }
 

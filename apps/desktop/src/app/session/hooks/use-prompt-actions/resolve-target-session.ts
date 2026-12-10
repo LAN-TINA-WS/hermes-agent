@@ -1,3 +1,10 @@
+import {
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
+import type { SessionRuntimeInfo } from '@/types/hermes'
+
 import { resolveSessionProfile } from '../use-session-actions/utils'
 
 import { singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
@@ -90,31 +97,52 @@ export async function resolveTargetSessionId(deps: ResolveTargetSessionDeps): Pr
 
   if (storedTarget) {
     try {
+      const pendingOverride = getPendingSessionModel(storedTarget)
+
       // Reuse a runtime an aborted recovery already minted for this stored
       // session; otherwise resume once, shared across concurrent callers.
       const cachedRuntimeId = takeRecoveredRuntime(storedTarget)
 
-      if (cachedRuntimeId) {
-        return cachedRuntimeId
+      let recoveredId: null | string = cachedRuntimeId ?? null
+      let resumedInfo: SessionRuntimeInfo | undefined
+
+      if (!recoveredId) {
+        const resumed = await singleFlightSessionResume(storedTarget, async () => {
+          const profile = await resolveSessionProfile(storedTarget)
+
+          return requestGateway<{ info?: SessionRuntimeInfo; session_id?: string }>('session.resume', {
+            session_id: storedTarget,
+            source: 'desktop',
+            // Same contract as every other desktop resume: the response must
+            // not inline a full compression lineage (deep ones exceed
+            // max_resume_messages and fail assert_resume_safe). Only the
+            // resolved tip session_id is consumed here; the gateway follows
+            // mid → tip itself (#125041).
+            omit_messages: true,
+            ...(profile ? { profile } : {}),
+            ...resumeModelOverrideParams(pendingOverride)
+          })
+        })
+
+        recoveredId = resumed?.session_id || null
+        resumedInfo = resumed?.info
       }
 
-      const resumed = await singleFlightSessionResume(storedTarget, async () => {
-        const profile = await resolveSessionProfile(storedTarget)
+      if (recoveredId) {
+        const latestPending = getPendingSessionModel(storedTarget) ?? pendingOverride
 
-        return requestGateway<{ session_id?: string }>('session.resume', {
-          session_id: storedTarget,
-          source: 'desktop',
-          // Same contract as every other desktop resume: the response must
-          // not inline a full compression lineage (deep ones exceed
-          // max_resume_messages and fail assert_resume_safe). Only the
-          // resolved tip session_id is consumed here; the gateway follows
-          // mid → tip itself (#125041).
-          omit_messages: true,
-          ...(profile ? { profile } : {})
-        })
-      })
+        if (latestPending) {
+          await syncResumedSessionModel({
+            desired: latestPending,
+            requestGateway,
+            resumedInfo,
+            runtimeSessionId: recoveredId,
+            storedSessionIds: [storedTarget]
+          }).catch(() => undefined)
+        }
+      }
 
-      return resumed?.session_id || null
+      return recoveredId
     } catch {
       // A targeted durable conversation whose runtime cannot be rebound must
       // NOT fall through to createSession() — that is precisely the fork this

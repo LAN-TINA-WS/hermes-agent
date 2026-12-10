@@ -3,7 +3,7 @@ import { CSS } from '@dnd-kit/utilities'
 import { useStore } from '@nanostores/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import type * as React from 'react'
-import { type FC, useEffect, useRef } from 'react'
+import { type FC, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
@@ -56,8 +56,12 @@ export interface VirtualSessionListProps {
   onTogglePin: (sessionId: string) => void
   onToggleUnread: (sessionId: string) => void
   pinned: boolean
+  /** Leading sections (e.g. Pinned + section header) that scroll INSIDE the same scroller above virtualized rows. */
+  scrollHeader?: React.ReactNode
   showProfileTags?: boolean
   sortable: boolean
+  /** Optional wrapper around ONLY the virtualized rows block (keeps sibling DndContexts in scrollHeader un-nested). */
+  wrapRows?: (content: React.ReactNode) => React.ReactNode
 }
 
 // Matches the card's typical rendered height (four lines when a preview
@@ -81,13 +85,43 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   onTogglePin,
   onToggleUnread,
   pinned,
+  scrollHeader,
   showProfileTags = false,
-  sortable
+  sortable,
+  wrapRows
 }) => {
   const { t } = useI18n()
   const dividerLabels = t.sidebar.dateDivider
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const headerRef = useRef<HTMLDivElement | null>(null)
+  const [scrollMargin, setScrollMargin] = useState(0)
   const density = useStore($sessionListDensity)
+
+  useLayoutEffect(() => {
+    const header = headerRef.current
+
+    if (!header || !scrollHeader) {
+      setScrollMargin(0)
+
+      return
+    }
+
+    const syncHeight = () => {
+      const next = Math.round(header.getBoundingClientRect().height || header.offsetHeight)
+      setScrollMargin(prev => (prev === next ? prev : next))
+    }
+
+    syncHeight()
+
+    if (typeof ResizeObserver === 'undefined') {
+      return
+    }
+
+    const ro = new ResizeObserver(syncHeight)
+    ro.observe(header)
+
+    return () => ro.disconnect()
+  }, [scrollHeader])
 
   const virtualizer = useVirtualizer({
     count: listRows.length,
@@ -108,16 +142,18 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.
     initialRect: { height: 600, width: 240 },
-    overscan: OVERSCAN_ROWS
+    overscan: OVERSCAN_ROWS,
+    scrollMargin
   })
 
   // Rows are measured after paint, so changing density OR toggling Inbox
   // cards must invalidate cached measurements from the previous mode before
   // off-screen rows re-enter (#88473).
-  useEffect(() => virtualizer.measure(), [card, density, virtualizer])
+  useEffect(() => virtualizer.measure(), [card, density, scrollMargin, virtualizer])
 
   const virtualItems = virtualizer.getVirtualItems()
   const totalSize = virtualizer.getTotalSize()
+  const appliedMargin = virtualizer.options?.scrollMargin ?? scrollMargin
 
   const rows = virtualItems.map(virtualItem => {
     const row = listRows[virtualItem.index]
@@ -130,7 +166,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       left: 0,
       position: 'absolute',
       top: 0,
-      transform: `translateY(${virtualItem.start}px)`,
+      transform: `translateY(${Math.max(0, virtualItem.start - appliedMargin)}px)`,
       width: '100%'
     }
 
@@ -195,6 +231,12 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   // When sortable, the caller wraps this in a ReorderableList that owns the
   // DndContext + SortableContext (keyed on the same ids); the virtualized rows
   // just consume that context via useSortable.
+  const rowsContent = (
+    <div className="relative" style={{ height: `${totalSize}px` }}>
+      {rows}
+    </div>
+  )
+
   return (
     <div
       // scrollbar-fade, NOT scrollbar-overlay: overlay opts out of the themed
@@ -215,9 +257,8 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       className={cn('scrollbar-fade relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto', className)}
       ref={scrollerRef}
     >
-      <div className="relative" style={{ height: `${totalSize}px` }}>
-        {rows}
-      </div>
+      {scrollHeader ? <div ref={headerRef}>{scrollHeader}</div> : null}
+      {wrapRows ? wrapRows(rowsContent) : rowsContent}
     </div>
   )
 }

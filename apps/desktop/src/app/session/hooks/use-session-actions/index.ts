@@ -30,7 +30,7 @@ import {
   toChatMessages
 } from '@/lib/chat-messages'
 import { markReasoningEffortPending } from '@/lib/chat-runtime'
-import { isMissingRpcMethod } from '@/lib/gateway-rpc'
+import { isBusySessionModelSwitch, isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { recoverInFlightTurnJournal } from '@/lib/inflight-turn-journal'
 import { latestSessionTodoSnapshot } from '@/lib/todos'
 import { setSessionYolo } from '@/lib/yolo-session'
@@ -44,6 +44,13 @@ import { $pinnedSessionIds } from '@/store/layout'
 import { noteDesktopChatSession } from '@/store/native-notifications'
 import { setNewSessionTitle } from '@/store/new-session-title'
 import { clearNotifications, notify, notifyError } from '@/store/notifications'
+import {
+  clearPendingSessionModel,
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
 import {
   $activeGatewayProfile,
   $gatewaySwapTarget,
@@ -84,6 +91,8 @@ import {
   setCurrentCwd,
   setCurrentCwdExplicit,
   setCurrentCwdTransient,
+  setCurrentModelTransient,
+  setCurrentProviderTransient,
   setCurrentUsage,
   setFreshDraftReady,
   setIntroSeed,
@@ -1480,7 +1489,59 @@ export function useSessionActions({
                 ? Boolean(settlePendingClarifyToolCall(cachedViewState.messages, {}, false).streamId)
                 : false
 
-              const runtimeInfo = applyRuntimeInfo(activated.info, { owner: sessionOwner, sessionId: cachedRuntimeId })
+              const activatedStoredId = activated.session_key || activated.resumed || storedSessionId
+              const pendingWarmOverride =
+                getPendingSessionModel(storedSessionId) ?? getPendingSessionModel(activatedStoredId)
+
+              let activatedInfo = activated.info
+
+              if (pendingWarmOverride) {
+                try {
+                  const sync = await syncResumedSessionModel({
+                    desired: pendingWarmOverride,
+                    requestGateway: requestForSession,
+                    resumedInfo: activated.info,
+                    runtimeSessionId: cachedRuntimeId,
+                    storedSessionIds: [storedSessionId, activatedStoredId]
+                  })
+
+                  if (!isCurrentResume()) {
+                    return
+                  }
+
+                  if (sync.confirmRequired) {
+                    notify({
+                      kind: 'warning',
+                      title: copy.modelSwitchFailed,
+                      message: sync.confirmMessage || copy.modelSwitchFailed
+                    })
+                  } else if (sync.applied) {
+                    activatedInfo = {
+                      ...(activated.info ?? {}),
+                      model: pendingWarmOverride.model,
+                      ...(pendingWarmOverride.provider ? { provider: pendingWarmOverride.provider } : {})
+                    }
+                  }
+                } catch (syncErr) {
+                  if (!isCurrentResume()) {
+                    return
+                  }
+
+                  clearPendingSessionModelIfMatches(pendingWarmOverride, storedSessionId, activatedStoredId)
+
+                  if (isBusySessionModelSwitch(syncErr)) {
+                    activatedInfo = {
+                      ...(activated.info ?? {}),
+                      model: pendingWarmOverride.model,
+                      ...(pendingWarmOverride.provider ? { provider: pendingWarmOverride.provider } : {})
+                    }
+                  } else {
+                    notifyError(syncErr, copy.modelSwitchFailed)
+                  }
+                }
+              }
+
+              const runtimeInfo = applyRuntimeInfo(activatedInfo, { owner: sessionOwner, sessionId: cachedRuntimeId })
 
               // `omit_messages` means the response carries NO transcript, not
               // an empty one — the cache is the base and the live projection is
@@ -1872,8 +1933,14 @@ export function useSessionActions({
       setSessionStartedAt(runtimeStartedAt)
 
       const stored = findListedSession(storedSessionId)?.session ?? storedForProfile
+      const pendingModelOverride = getPendingSessionModel(storedSessionId)
 
       applyStoredSessionPreviewRuntimeInfo(stored, storedSessionId, { sameSession: resumedSameSelectedSession })
+
+      if (pendingModelOverride) {
+        setCurrentModelTransient(pendingModelOverride.model)
+        setCurrentProviderTransient(pendingModelOverride.provider)
+      }
 
       if (stored) {
         applyStoredUsage(stored)
@@ -1920,10 +1987,10 @@ export function useSessionActions({
         const resumePromise = singleFlightSessionResume(
           storedSessionId,
           () =>
-            requestForSession<SessionResumeResult>(
-              'session.resume',
-              primaryResumeParams(storedSessionId, watchWindow, options?.authoritativeSnapshot, sessionProfile)
-            ),
+            requestForSession<SessionResumeResult>('session.resume', {
+              ...primaryResumeParams(storedSessionId, watchWindow, options?.authoritativeSnapshot, sessionProfile),
+              ...resumeModelOverrideParams(pendingModelOverride)
+            }),
           { requiresMessages: options?.authoritativeSnapshot, scope: sessionOwner }
         ).then(resumed => {
           resumeRuntimeBaselineMessages =
@@ -2159,6 +2226,60 @@ export function useSessionActions({
           return
         }
 
+        const effectiveStoredSessionId = resumed.session_key || resumed.resumed || storedSessionId
+        const latestPendingOverride =
+          getPendingSessionModel(storedSessionId) ??
+          getPendingSessionModel(effectiveStoredSessionId) ??
+          pendingModelOverride
+
+        let effectiveResumedInfo = resumed.info
+
+        if (latestPendingOverride) {
+          try {
+            const sync = await syncResumedSessionModel({
+              desired: latestPendingOverride,
+              requestGateway: requestForSession,
+              resumedInfo: resumed.info,
+              runtimeSessionId: resumed.session_id,
+              storedSessionIds: [storedSessionId, effectiveStoredSessionId]
+            })
+
+            if (!isCurrentResume()) {
+              return
+            }
+
+            if (sync.confirmRequired) {
+              notify({
+                kind: 'warning',
+                title: copy.modelSwitchFailed,
+                message: sync.confirmMessage || copy.modelSwitchFailed
+              })
+            } else if (sync.applied) {
+              effectiveResumedInfo = {
+                ...(resumed.info ?? {}),
+                model: latestPendingOverride.model,
+                ...(latestPendingOverride.provider ? { provider: latestPendingOverride.provider } : {})
+              }
+            }
+          } catch (syncErr) {
+            if (!isCurrentResume()) {
+              return
+            }
+
+            clearPendingSessionModelIfMatches(latestPendingOverride, storedSessionId, effectiveStoredSessionId)
+
+            if (isBusySessionModelSwitch(syncErr)) {
+              effectiveResumedInfo = {
+                ...(resumed.info ?? {}),
+                model: latestPendingOverride.model,
+                ...(latestPendingOverride.provider ? { provider: latestPendingOverride.provider } : {})
+              }
+            } else {
+              notifyError(syncErr, copy.modelSwitchFailed)
+            }
+          }
+        }
+
         setActiveSessionId(resumed.session_id)
         activeSessionIdRef.current = resumed.session_id
         // A live resume proves the owner routed — retire any read-only latch
@@ -2178,7 +2299,7 @@ export function useSessionActions({
         const clarifyAuthoritativelyAbsent =
           pendingClarifyState.authoritativeAbsent && !$clarifyRequests.get()[resumed.session_id]
 
-        const runtimeInfo = applyRuntimeInfo(resumed.info, { owner: sessionOwner, sessionId: resumed.session_id })
+        const runtimeInfo = applyRuntimeInfo(effectiveResumedInfo, { owner: sessionOwner, sessionId: resumed.session_id })
 
         patchSessionWorkspace(storedSessionId, runtimeInfo?.cwd)
 
@@ -3089,6 +3210,7 @@ export function useSessionActions({
           runtimeByStoredId: runtimeIdByStoredSessionIdRef.current,
           statesByRuntimeId: sessionStateByRuntimeIdRef.current
         })
+        clearPendingSessionModel(storedSessionId, ...removedIds)
       } catch (err) {
         const stored = removal.rollback()
 
@@ -3186,6 +3308,8 @@ export function useSessionActions({
           sessionStateByRuntimeIdRef.current.delete(tiledRuntimeId)
           dropSessionState(tiledRuntimeId)
         }
+
+        clearPendingSessionModel(...archivedIds, archivedPinId)
 
         notify({ durationMs: 2_000, kind: 'success', message: copy.archived })
       } catch (err) {

@@ -189,11 +189,52 @@ export function installZoomReassertOnNavigation(webContents, reassert) {
   }
 
   webContents.on('did-finish-load', reassertIfAlive)
+  webContents.on('did-navigate', reassertIfAlive)
   webContents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
     if (isMainFrame) {
       reassertIfAlive()
     }
   })
+}
+
+/**
+ * Mixed-DPI / multi-monitor changes (e.g. changing Windows display scaling,
+ * plugging/unplugging a monitor, or virtual display updates) can cause
+ * Chromium to re-sync visual properties and drop webContents zoom. Re-assert
+ * for every live chat window and clean up on window close to prevent leaks.
+ */
+export function installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, reassert) {
+  if (!win || !screenEmitter?.on) {
+    return () => {}
+  }
+
+  const onDisplayMetricsChanged = () => {
+    if (win.isDestroyed?.()) {
+      return
+    }
+
+    reassert()
+  }
+
+  screenEmitter.on('display-metrics-changed', onDisplayMetricsChanged)
+
+  let cleanedUp = false
+  const cleanup = () => {
+    if (cleanedUp) {
+      return
+    }
+
+    cleanedUp = true
+    screenEmitter.removeListener?.('display-metrics-changed', onDisplayMetricsChanged)
+  }
+
+  if (win.once) {
+    win.once('closed', cleanup)
+  } else {
+    win.on?.('closed', cleanup)
+  }
+
+  return cleanup
 }
 
 /**

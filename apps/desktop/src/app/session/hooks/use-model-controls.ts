@@ -16,12 +16,14 @@ import {
 import { isTimeoutError } from '@/lib/with-timeout'
 import { noteQueuedLaunchPick } from '@/store/composer-queued-pick'
 import { notify, notifyError } from '@/store/notifications'
+import { clearPendingSessionModel, setPendingSessionModel } from '@/store/pending-session-model'
 import { $activeGatewayProfile } from '@/store/profile'
 import {
   $activeSessionId,
   $currentModel,
   $currentProvider,
   $currentReasoningEffortWire,
+  $selectedStoredSessionId,
   getComposerModelSelection,
   getComposerSelectionGeneration,
   getComposerSelectionScope,
@@ -525,9 +527,22 @@ export function useModelControls({
       paintSelection()
       cacheSelection(selection.provider, selection.model)
 
-      // No live session yet: session.create snapshots the persisted composer pick
-      // (not the runtime display) and applies it as that session's override.
+      // No live session yet:
+      // - For a fresh draft (`$selectedStoredSessionId` is null), `session.create`
+      //   snapshots the persisted composer pick and applies it as that session's override.
+      // - For an unresumed / REST-fallback stored session, record a pending
+      //   per-stored-session override so the next `session.resume` applies it
+      //   instead of silently falling back to a stale DB provider/model.
       if (!liveSessionId) {
+        const selectedStoredId = selection.storedSessionId ?? (touchesPrimary ? $selectedStoredSessionId.get() : null)
+
+        if (selectedStoredId) {
+          setPendingSessionModel(selectedStoredId, {
+            model: selection.model,
+            provider: selection.provider
+          })
+        }
+
         bumpModelPickEpoch(modelPickKey('draft', cacheOwnerConnectionId, liveGatewayProfile))
 
         return true
@@ -538,6 +553,12 @@ export function useModelControls({
       const pickToken = beginModelPick(pickKey, before, readSnapshot(), baseRevision)
 
       const handleApplied = (token: number, result?: ModelSwitchResponse) => {
+        clearPendingSessionModel(
+          selection.storedSessionId,
+          $sessionStates.get()[liveSessionId]?.storedSessionId,
+          touchesPrimary ? $selectedStoredSessionId.get() : null
+        )
+
         const receipt = receiptFromSwitchResult(selection, result)
 
         const settlement = settleModelPick(pickKey, token, true, {

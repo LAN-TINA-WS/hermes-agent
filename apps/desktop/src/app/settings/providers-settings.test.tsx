@@ -833,4 +833,47 @@ describe('ProvidersSettings', () => {
       expect(classes).not.toContain('py-0')
     }
   })
+
+  it('localizes Google AI Ultra ACCOUNT_CARD labels and links in zh locale while preserving English in en', async () => {
+    const { I18nProvider } = await import('@/i18n')
+    const ultra = provider('google-ai-ultra', true, {
+      connections_label: 'Google Account Connections',
+      connections_url: 'https://myaccount.google.com/connections',
+      disconnect_confirm: 'Revoke Hermes access to your Google Account and remove local credentials.',
+      disconnect_label: 'Disconnect Google Account',
+      flow: 'pkce',
+      links: [
+        { label: 'Google AI plans', url: 'https://one.google.com/about/google-ai-plans/' },
+        { label: 'Unpaid Services Terms', url: 'https://ai.google.dev/gemini-api/terms' }
+      ],
+      name: 'Google AI Ultra',
+      sign_out_confirm: 'Your Google Account connection remains active on other devices.',
+      sign_out_label: 'Sign out on this device',
+      split_sign_out: true,
+      subtitle: 'Using your Google AI Ultra plan'
+    })
+
+    listOAuthProviders.mockResolvedValue({ providers: [ultra] })
+
+    await act(async () => {
+      render(
+        <I18nProvider configClient={null} initialLocale="zh">
+          <MemoryRouter>
+            <ProvidersSettings onClose={vi.fn()} onViewChange={vi.fn()} view="accounts" />
+            <ConfirmHost />
+          </MemoryRouter>
+        </I18nProvider>
+      )
+    })
+
+    expect(await screen.findByRole('button', { name: '仅在此设备退出登录' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '断开 Google 账号连接' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: 'Google AI 方案' })).toBeTruthy()
+    expect(screen.getByRole('link', { name: '免费服务条款' })).toBeTruthy()
+    expect(screen.getByText('正在使用您的 Google AI Ultra 方案')).toBeTruthy()
+
+    // Confirm dialog also uses the localized confirm copy.
+    fireEvent.click(screen.getByRole('button', { name: '断开 Google 账号连接' }))
+    expect(await screen.findByText('此操作将撤销 Hermes 对您 Google 账号的访问权限，并移除本机凭证。')).toBeTruthy()
+  })
 })

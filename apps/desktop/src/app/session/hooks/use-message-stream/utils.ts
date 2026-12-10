@@ -95,17 +95,25 @@ export function sessionInfoStatePatch(payload: GatewayEventPayload | undefined):
   const patch: SessionRuntimeStatePatch = {}
 
   if (typeof payload?.model === 'string') {
-    patch.model = payload.model || ''
+    const model = payload.model.trim()
+
+    if (model) {
+      patch.model = model
+    }
   }
 
   if (typeof payload?.provider === 'string') {
-    patch.provider = payload.provider || ''
+    const provider = payload.provider.trim()
+
+    if (provider) {
+      patch.provider = provider
+    }
   }
 
   if (typeof payload?.revision === 'number') {
     patch.revision = payload.revision
 
-    if (typeof payload?.model === 'string' || typeof payload?.provider === 'string') {
+    if (patch.model !== undefined || patch.provider !== undefined) {
       patch.modelRevision = payload.revision
     }
   }

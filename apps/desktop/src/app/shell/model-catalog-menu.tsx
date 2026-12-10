@@ -557,7 +557,7 @@ export function ModelCatalogMenu({
       return
     }
 
-    if (!rowIsCurrent(row)) {
+    if (!rowIsCurrent(row) || Boolean(q) || kbOverride !== null) {
       void selectFamily(row.family, row.provider)
     }
 
@@ -1135,11 +1135,10 @@ function ModelFamilyRow({
   // the click dismissing everything. The trailing caret is what advertises
   // that submenu — without it the row's effort badge reads as a fixed
   // model+effort combo rather than an editable setting (#86966).
+  // Always invoke `onSelect` — even when `isCurrent` — so clicking the active
+  // row forces a re-sync to the gateway if the pill and backend ever desynced.
   const activate = () => {
-    if (!isCurrent) {
-      void onSelect(family, provider)
-    }
-
+    void onSelect(family, provider)
     closeMenu()
   }
 

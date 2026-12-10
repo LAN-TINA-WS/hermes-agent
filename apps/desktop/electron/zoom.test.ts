@@ -12,6 +12,7 @@ import {
   applyZoomLevel,
   clampZoomLevel,
   DEFAULT_ZOOM_LEVEL,
+  installZoomReassertOnDisplayMetricsChanged,
   installZoomReassertOnNavigation,
   installZoomReassertOnWindowEvents,
   isDebouncedReassertEvent,
@@ -288,16 +289,68 @@ test('installZoomReassertOnNavigation covers full loads and main-frame in-page r
     calls += 1
   })
 
-  assert.deepEqual([...handlers.keys()], ['did-finish-load', 'did-navigate-in-page'])
+  assert.deepEqual([...handlers.keys()], ['did-finish-load', 'did-navigate', 'did-navigate-in-page'])
 
   handlers.get('did-finish-load')()
+  handlers.get('did-navigate')({}, 'file:///app/index.html')
   handlers.get('did-navigate-in-page')({}, 'file:///app/index.html#/new', true)
   handlers.get('did-navigate-in-page')({}, 'file:///app/frame.html#anchor', false)
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
 
   destroyed = true
+  handlers.get('did-navigate')({}, 'file:///app/index.html')
   handlers.get('did-navigate-in-page')({}, 'file:///app/index.html#/session/next', true)
-  assert.equal(calls, 2)
+  assert.equal(calls, 3)
+})
+
+test('installZoomReassertOnDisplayMetricsChanged re-asserts on DPI/display changes and cleans up on close', () => {
+  const screenHandlers = new Set<() => void>()
+  let closedListener: (() => void) | null = null
+  let destroyed = false
+
+  const screenEmitter = {
+    on(event: string, listener: () => void) {
+      assert.equal(event, 'display-metrics-changed')
+      screenHandlers.add(listener)
+    },
+    removeListener(event: string, listener: () => void) {
+      assert.equal(event, 'display-metrics-changed')
+      screenHandlers.delete(listener)
+    }
+  }
+
+  const win = {
+    isDestroyed: () => destroyed,
+    once(event: string, listener: () => void) {
+      assert.equal(event, 'closed')
+      closedListener = listener
+    }
+  }
+
+  let calls = 0
+  installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, () => {
+    calls += 1
+  })
+
+  assert.equal(screenHandlers.size, 1)
+
+  for (const listener of screenHandlers) {
+    listener()
+  }
+
+  assert.equal(calls, 1)
+
+  destroyed = true
+
+  for (const listener of screenHandlers) {
+    listener()
+  }
+
+  assert.equal(calls, 1)
+
+  assert.ok(closedListener)
+  ;(closedListener as () => void)()
+  assert.equal(screenHandlers.size, 0)
 })
 
 // Zoom-wiring contract: chat windows keep global UI zoom while fixed-size

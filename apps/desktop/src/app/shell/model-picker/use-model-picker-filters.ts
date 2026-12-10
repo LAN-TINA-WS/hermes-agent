@@ -191,7 +191,7 @@ export function useModelPickerSearchTelemetry({
 
 type ModelSelectController = Pick<
   ModelMenuController,
-  'allowSpeed' | 'applyPreset' | 'beginSelect' | 'presetFor' | 'select'
+  'allowSpeed' | 'applyPreset' | 'beginSelect' | 'current' | 'presetFor' | 'select'
 >
 
 /** One row's commit: variant-fast expansion, remembered presets, telemetry. */
@@ -210,12 +210,21 @@ export function useSelectModelFamily({
     async (family, provider) => {
       const caps = provider.capabilities?.[family.id]
       const preset = controller.presetFor(provider.slug, family.id)
+      const current = controller.current
+      const isCurrentFamily =
+        catalogProviderMatches(provider, current.provider) &&
+        (current.model === family.id || current.model === family.fastId)
 
       // Variant-fast models (no speed param) express "fast" as a separate `-fast`
       // id, so honor the remembered preset by selecting that sibling. Param-fast
-      // is applied through setOptions below instead.
+      // is applied through setOptions below instead. When re-selecting an already
+      // active family (e.g. forcing a gateway re-sync), preserve the live
+      // variant/effort/speed when no saved preset overrides them.
       const variantFast = !(caps?.fast ?? false) && !!family.fastId
-      const targetId = variantFast && preset.fast === true ? family.fastId! : family.id
+      const useFastVariant =
+        variantFast &&
+        (preset.fast === true || (preset.fast === undefined && isCurrentFamily && current.model === family.fastId))
+      const targetId = useFastVariant ? family.fastId! : family.id
       const pickToken = controller.beginSelect?.()
 
       trackSelection('attempt')
@@ -226,7 +235,16 @@ export function useSelectModelFamily({
         return false
       }
 
-      const rememberedTier = preset.serviceTier ?? (preset.fast ? 'priority' : 'normal')
+      const effectiveEffort = preset.effort ?? (isCurrentFamily && current.effort ? current.effort : undefined)
+      const rememberedTier =
+        preset.serviceTier ??
+        (preset.fast !== undefined
+          ? preset.fast
+            ? 'priority'
+            : 'normal'
+          : isCurrentFamily
+            ? current.serviceTier || (current.fast ? 'priority' : 'normal')
+            : 'normal')
 
       const tier =
         rememberedTier === 'ultrafast'
@@ -239,7 +257,7 @@ export function useSelectModelFamily({
 
       controller.applyPreset(
         {
-          effort: (caps?.reasoning ?? true) ? (preset.effort ?? defaultEffort) : undefined,
+          effort: (caps?.reasoning ?? true) ? (effectiveEffort ?? defaultEffort) : undefined,
           ...(controller.allowSpeed !== false ? { serviceTier: tier, fast: tier !== 'normal' } : {})
         },
         { model: family.id, provider: provider.slug },

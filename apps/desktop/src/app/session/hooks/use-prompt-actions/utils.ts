@@ -6,9 +6,18 @@ import type { ChatMessage } from '@/lib/chat-messages'
 import { isReadFileErrorResult } from '@/lib/desktop-fs'
 import { type CommandsCatalogLike, filterDesktopCommandsCatalog } from '@/lib/desktop-slash-commands'
 import type { ErrorSurface } from '@/lib/error-surface'
+import { isBusySessionModelSwitch } from '@/lib/gateway-rpc'
 import { isProviderSetupErrorMessage } from '@/lib/provider-setup-errors'
 import { shellCopy } from '@/lib/shell-copy'
 import type { ComposerAttachment } from '@/store/composer'
+import {
+  clearPendingSessionModelIfMatches,
+  getPendingSessionModel,
+  type PendingSessionModelOverride,
+  resumeModelOverrideParams,
+  syncResumedSessionModel
+} from '@/store/pending-session-model'
+import type { SessionRuntimeInfo } from '@/types/hermes'
 
 import { registerRecoveredRuntime, singleFlightSessionResume, takeRecoveredRuntime } from './single-flight-resume'
 import type { SubmissionDestination } from './submission-destination'
@@ -76,6 +85,27 @@ export class SessionRecoveryAborted extends Error {
   }
 }
 
+/**
+ * Thrown when stale-runtime recovery resumed a session whose backend refused
+ * the desired model replay pending expensive-model confirmation. Callers must
+ * abort the retried send cleanly instead of running it on the wrong model.
+ */
+export class SessionModelSyncConfirmError extends Error {
+  constructor(
+    readonly confirmMessage: string | undefined,
+    readonly recoveredSessionId: string,
+    readonly resumedInfo?: SessionRuntimeInfo
+  ) {
+    super(confirmMessage || translateNow('desktop.modelSwitchFailed'))
+    this.name = 'SessionModelSyncConfirmError'
+  }
+}
+
+export interface SessionRecoveredMeta {
+  desiredModel?: PendingSessionModelOverride
+  resumedInfo?: SessionRuntimeInfo
+}
+
 export interface SessionRecoveryDeps {
   requestGateway: GatewayRequest
   /**
@@ -90,12 +120,24 @@ export interface SessionRecoveryDeps {
    */
   resolveProfile?: (storedSessionId: string) => Promise<string | undefined>
   /**
+   * Desired model/provider to preserve across stale-runtime recovery (e.g.
+   * carried from the dead runtime's state slice). A pending per-stored-session
+   * override recorded in `@/store/pending-session-model` always takes priority.
+   */
+  desiredModel?: PendingSessionModelOverride
+  /**
    * Publish the fresh live id. Implementations must update BOTH the hot ref
    * and the `$activeSessionId` atom — a ref-only write leaves the atom
    * pointing at the dead runtime and every atom-reading surface desyncs
    * (#62471).
    */
-  onRecovered?: (liveSessionId: string) => void
+  onRecovered?: (liveSessionId: string, meta?: SessionRecoveredMeta) => void
+  /**
+   * Invoked when post-resume model replay fails or requires confirmation, so
+   * the caller can restore `resumedInfo`'s authoritative model/provider on the
+   * recovered runtime slice before surfacing the refusal.
+   */
+  onModelSyncReverted?: (liveSessionId: string, resumedInfo?: SessionRuntimeInfo) => void
   /**
    * Non-null reason ⇒ abort instead of retrying. Evaluated AFTER the resume
    * and BEFORE the retry, because the resume is the slow await during which a
@@ -111,6 +153,80 @@ async function defaultResolveProfile(storedSessionId: string): Promise<string | 
   return resolveSessionProfile(storedSessionId)
 }
 
+async function resumeStoredRuntimeWithInfo(
+  storedSessionId: string,
+  deps: SessionRecoveryDeps,
+  desiredModel?: PendingSessionModelOverride
+): Promise<{ info?: SessionRuntimeInfo; sessionId: string } | null> {
+  const desired = getPendingSessionModel(storedSessionId) ?? desiredModel
+
+  // Single-flight per stored id: after a reconnect many surfaces discover the
+  // same dead runtime at once, and each independent session.resume mints a new
+  // runtime — every loser is an orphan for the reaper. Sharing one in-flight
+  // promise makes concurrent recoveries converge on ONE runtime.
+  const resumed = await singleFlightSessionResume(storedSessionId, async () => {
+    const resolveProfile = deps.resolveProfile ?? defaultResolveProfile
+    const profile = await resolveProfile(storedSessionId)
+
+    return deps.requestGateway<{ info?: SessionRuntimeInfo; session_id: string }>('session.resume', {
+      session_id: storedSessionId,
+      source: 'desktop',
+      omit_messages: true,
+      ...(profile ? { profile } : {}),
+      ...resumeModelOverrideParams(desired)
+    })
+  })
+
+  return resumed?.session_id ? { info: resumed.info, sessionId: resumed.session_id } : null
+}
+
+async function syncRecoveredSessionModel(
+  storedSessionId: string,
+  recoveredSessionId: string,
+  resumedInfo: SessionRuntimeInfo | undefined,
+  initialDesired: PendingSessionModelOverride | undefined,
+  deps: SessionRecoveryDeps
+): Promise<void> {
+  const latestDesired = getPendingSessionModel(storedSessionId) ?? initialDesired
+
+  if (!latestDesired) {
+    return
+  }
+
+  try {
+    const sync = await syncResumedSessionModel({
+      desired: latestDesired,
+      requestGateway: deps.requestGateway,
+      resumedInfo,
+      runtimeSessionId: recoveredSessionId,
+      storedSessionIds: [storedSessionId]
+    })
+
+    if (sync.confirmRequired) {
+      deps.onModelSyncReverted?.(recoveredSessionId, resumedInfo)
+      throw new SessionModelSyncConfirmError(sync.confirmMessage, recoveredSessionId, resumedInfo)
+    }
+  } catch (syncErr) {
+    if (syncErr instanceof SessionModelSyncConfirmError) {
+      throw syncErr
+    }
+
+    clearPendingSessionModelIfMatches(latestDesired, storedSessionId)
+
+    if (!isBusySessionModelSwitch(syncErr)) {
+      deps.onModelSyncReverted?.(recoveredSessionId, resumedInfo)
+      throw syncErr
+    }
+  }
+
+  const postModelSyncDrift = deps.driftReason?.()
+
+  if (postModelSyncDrift) {
+    registerRecoveredRuntime(storedSessionId, recoveredSessionId)
+    throw new SessionRecoveryAborted(postModelSyncDrift, recoveredSessionId)
+  }
+}
+
 /**
  * Re-register a durable stored session after the gateway dropped its
  * in-memory runtime id (sleep/wake, remote backend restart, long idle).
@@ -120,23 +236,9 @@ export async function resumeStoredRuntimeSession(
   storedSessionId: string,
   deps: SessionRecoveryDeps
 ): Promise<null | string> {
-  // Single-flight per stored id: after a reconnect many surfaces discover the
-  // same dead runtime at once, and each independent session.resume mints a new
-  // runtime — every loser is an orphan for the reaper. Sharing one in-flight
-  // promise makes concurrent recoveries converge on ONE runtime.
-  const resumed = await singleFlightSessionResume(storedSessionId, async () => {
-    const resolveProfile = deps.resolveProfile ?? defaultResolveProfile
-    const profile = await resolveProfile(storedSessionId)
+  const resumed = await resumeStoredRuntimeWithInfo(storedSessionId, deps, deps.desiredModel)
 
-    return deps.requestGateway<{ session_id: string }>('session.resume', {
-      session_id: storedSessionId,
-      source: 'desktop',
-      omit_messages: true,
-      ...(profile ? { profile } : {})
-    })
-  })
-
-  return resumed?.session_id ?? null
+  return resumed?.sessionId ?? null
 }
 
 /**
@@ -176,6 +278,8 @@ export async function withSessionNotFoundResume<T>(
       throw err
     }
 
+    const initialDesired = getPendingSessionModel(storedSessionId) ?? deps.desiredModel
+
     // A previous recovery for this stored session already minted a runtime
     // that its caller drift-aborted away from. Reuse it before resuming
     // again — re-minting would strand yet another runtime for the reaper.
@@ -191,7 +295,13 @@ export async function withSessionNotFoundResume<T>(
       }
 
       try {
-        deps.onRecovered?.(cachedRecoveredId)
+        const latestDesired = getPendingSessionModel(storedSessionId) ?? initialDesired
+        if (latestDesired !== undefined) {
+          deps.onRecovered?.(cachedRecoveredId, { desiredModel: latestDesired })
+        } else {
+          deps.onRecovered?.(cachedRecoveredId)
+        }
+        await syncRecoveredSessionModel(storedSessionId, cachedRecoveredId, undefined, latestDesired, deps)
 
         return { recovered: true, result: await call(cachedRecoveredId), sessionId: cachedRecoveredId }
       } catch (cachedErr) {
@@ -203,15 +313,15 @@ export async function withSessionNotFoundResume<T>(
       }
     }
 
-    let recoveredId: null | string
+    let recovered: { info?: SessionRuntimeInfo; sessionId: string } | null
 
     try {
-      recoveredId = await resumeStoredRuntimeSession(storedSessionId, deps)
+      recovered = await resumeStoredRuntimeWithInfo(storedSessionId, deps, initialDesired)
     } catch {
       throw err
     }
 
-    if (!recoveredId) {
+    if (!recovered) {
       throw err
     }
 
@@ -222,13 +332,19 @@ export async function withSessionNotFoundResume<T>(
       // (the user moved on), so record it in the stored->runtime recovery
       // cache. The next action targeting this stored session reuses it
       // instead of minting another orphan (#91276).
-      registerRecoveredRuntime(storedSessionId, recoveredId)
-      throw new SessionRecoveryAborted(drift, recoveredId)
+      registerRecoveredRuntime(storedSessionId, recovered.sessionId)
+      throw new SessionRecoveryAborted(drift, recovered.sessionId)
     }
 
-    deps.onRecovered?.(recoveredId)
+    const latestDesired = getPendingSessionModel(storedSessionId) ?? initialDesired
+    if (latestDesired !== undefined || recovered.info !== undefined) {
+      deps.onRecovered?.(recovered.sessionId, { desiredModel: latestDesired, resumedInfo: recovered.info })
+    } else {
+      deps.onRecovered?.(recovered.sessionId)
+    }
+    await syncRecoveredSessionModel(storedSessionId, recovered.sessionId, recovered.info, latestDesired, deps)
 
-    return { recovered: true, result: await call(recoveredId), sessionId: recoveredId }
+    return { recovered: true, result: await call(recovered.sessionId), sessionId: recovered.sessionId }
   }
 }
 

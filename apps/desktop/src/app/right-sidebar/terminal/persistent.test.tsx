@@ -1,7 +1,9 @@
 import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { beginLayoutTransition, endLayoutTransition, isLayoutTransitioning } from '@/components/pane-shell/geometry'
 import { hiddenPaneProps, PANE_HIDDEN_ATTR } from '@/components/pane-shell/pane-visibility'
+import { $collapsedTreeSides, $hiddenTreePanes } from '@/components/pane-shell/tree/store'
 import { $paneStates } from '@/store/panes'
 import { reactRoot } from '@/test/react-root'
 
@@ -156,6 +158,11 @@ describe('PersistentTerminal rect tracking', () => {
 
   afterEach(() => {
     mount.unmount()
+    while (isLayoutTransitioning()) {
+      endLayoutTransition()
+    }
+    $collapsedTreeSides.set(new Set())
+    $hiddenTreePanes.set(new Set())
     $terminalTakeover.set(false)
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
@@ -576,5 +583,165 @@ describe('PersistentTerminal rect tracking', () => {
     } finally {
       window.document.documentElement.style.removeProperty('--browser-ui-scale')
     }
+  })
+
+  it('tracks, clips, fades, and hides in lockstep during right-sidebar collapse without unmounting the terminal', () => {
+    const raf = installRaf()
+    $terminalTakeover.set(true)
+
+    let wrapperRect = rect(36, 720, 280, 560)
+    let slotRect = rect(68, 720, 240, 480)
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-split-child-id')) {
+        return wrapperRect
+      }
+
+      if (this.hasAttribute('data-terminal-slot')) {
+        return slotRect
+      }
+
+      return rect(0, 0, 1000, 768)
+    })
+
+    mount.render(
+      <>
+        <div
+          data-split-child-id="spl-right"
+          style={{ display: 'flex', opacity: '1', overflow: 'hidden', pointerEvents: 'auto' }}
+        >
+          <div data-tree-group="grp-terminal" style={{ overflow: 'hidden' }}>
+            <div data-pane-id="terminal">
+              <TerminalSlot className="slot" />
+            </div>
+          </div>
+        </div>
+        <PersistentTerminal onAddSelectionToChat={() => undefined} />
+      </>
+    )
+
+    const wrapper = mount.container!.querySelector<HTMLElement>('[data-split-child-id="spl-right"]')!
+    const overlay = mount.container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+
+    expect(
+      mutationObserveCalls.every(
+        call => call.target !== window.document.body && call.target !== window.document.documentElement
+      )
+    ).toBe(true)
+    expect(mutationObserveCalls.every(call => call.options?.subtree === false && call.options?.childList === false)).toBe(
+      true
+    )
+
+    act(() => raf.runNext())
+    expect(raf.pending()).toBe(0)
+    expect(overlay.style.left).toBe('720px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('')
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.getAttribute('aria-hidden')).toBe('false')
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+
+    wrapper.setAttribute('data-pane-anim', 'row')
+    wrapper.style.pointerEvents = 'none'
+    act(() => {
+      beginLayoutTransition()
+    })
+    expect(raf.pending()).toBe(1)
+
+    act(() => raf.runNext())
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(raf.pending()).toBe(1)
+
+    wrapperRect = rect(36, 860, 140, 560)
+    slotRect = rect(68, 860, 240, 480)
+    wrapper.style.opacity = '0.45'
+    act(() => raf.runNext())
+
+    expect(overlay.style.left).toBe('860px')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.clipPath).toBe('inset(0px 100px 0px 0px)')
+    expect(overlay.style.opacity).toBe('0.45')
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(raf.pending()).toBe(1)
+
+    wrapperRect = rect(36, 1000, 0, 560)
+    slotRect = rect(68, 1000, 240, 480)
+    wrapper.style.opacity = '0'
+    act(() => raf.runNext())
+
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.style.opacity).toBe('0')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+
+    wrapper.style.display = 'none'
+    wrapper.removeAttribute('data-pane-anim')
+    act(() => {
+      endLayoutTransition()
+    })
+
+    while (raf.pending() > 0) {
+      act(() => raf.runNext())
+    }
+
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+    expect(overlay.style.width).toBe('240px')
+    expect(overlay.style.height).toBe('480px')
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+  })
+
+  it('clips a left-docked collapsing sidebar and ignores zero-width ghosts', () => {
+    const raf = installRaf()
+    $terminalTakeover.set(true)
+    let wrapperRect = rect(36, 0, 280.4, 560)
+    let slotRect = rect(68.2, 0.3, 240.1, 480.3)
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute('data-split-child-id')) {
+        return wrapperRect
+      }
+
+      if (this.hasAttribute('data-terminal-slot')) {
+        return slotRect
+      }
+
+      return rect(0, 0, 1000, 768)
+    })
+
+    mount.render(
+      <>
+        <div data-split-child-id="spl-left" style={{ display: 'flex', overflow: 'hidden' }}>
+          <TerminalSlot className="slot" />
+        </div>
+        <PersistentTerminal onAddSelectionToChat={() => undefined} />
+      </>
+    )
+
+    const overlay = mount.container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.clipPath).toBe('')
+
+    wrapperRect = rect(36, 0, 140.4, 560)
+    act(() => {
+      $collapsedTreeSides.set(new Set(['left']))
+    })
+    expect(raf.pending()).toBe(1)
+
+    act(() => raf.runNext())
+    expect(overlay.style.left).toBe('0px')
+    expect(overlay.style.width).toBe('241px')
+    expect(overlay.style.clipPath).toBe('inset(0px 101px 0px 0px)')
+
+    wrapperRect = rect(36, 0.4, 0, 560)
+    act(() => {
+      $hiddenTreePanes.set(new Set(['terminal']))
+    })
+    act(() => raf.runNext())
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.getAttribute('aria-hidden')).toBe('true')
   })
 })

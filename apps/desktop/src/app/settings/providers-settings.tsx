@@ -19,7 +19,7 @@ import { RowButton } from '@/components/ui/row-button'
 import { SearchField } from '@/components/ui/search-field'
 import { Tip } from '@/components/ui/tooltip'
 import { disconnectOAuthProvider, listOAuthProviders, type ProfileScope } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { localizeOAuthProvider, localizeOAuthProviderMessage, localizeOAuthProviders, useI18n } from '@/i18n'
 import { Check, ChevronDown, ChevronRight, KeyRound, Loader2, Terminal, Trash2 } from '@/lib/icons'
 import { queryClient } from '@/lib/query-client'
 import { normalize } from '@/lib/text'
@@ -748,7 +748,7 @@ export function ProvidersSettings({
   showViewSwitcher = false,
   view
 }: ProvidersSettingsProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const redesign = usePortalShell()
   const scopeProfile = useStore($settingsRequestProfile)
   const requestScope = useSettingsRequestScope(scopeProfile)
@@ -762,7 +762,7 @@ export function ProvidersSettings({
   // they launched from this page — otherwise the cards keep their stale status.
   const onboardingActive = useStore($desktopOnboarding).manual
   const oauth = useOAuthProviders(requestScope, onboardingActive)
-  const oauthProviders = oauth.providers
+  const oauthProviders = useMemo(() => localizeOAuthProviders(oauth.providers, locale), [locale, oauth.providers])
 
   const keyGroupByEnv = useMemo(() => {
     const byEnv = new Map<string, string>()
@@ -826,10 +826,11 @@ export function ProvidersSettings({
   }
 
   function notifyAccountRemoved(
-    provider: OAuthProvider,
+    rawProvider: OAuthProvider,
     name: string,
     result: Awaited<ReturnType<typeof disconnectOAuthProvider>>
   ) {
+    const provider = localizeOAuthProvider(rawProvider, locale)
     const copy = t.settings.providers
 
     // A remote revocation failure only applies to a real disconnect; a
@@ -851,6 +852,7 @@ export function ProvidersSettings({
     }
 
     const connectionsUrl = result.connections_url || provider.connections_url || ''
+    const revokeDetail = result.revoke_error ? localizeOAuthProviderMessage(result.revoke_error, locale) : undefined
 
     notify({
       action: connectionsUrl
@@ -859,7 +861,7 @@ export function ProvidersSettings({
             onClick: () => window.open(connectionsUrl, '_blank', 'noopener,noreferrer')
           }
         : undefined,
-      detail: result.revoke_error || undefined,
+      detail: revokeDetail,
       durationMs: 10_000,
       kind: 'warning',
       message: connectionsUrl ? copy.revokeFailedMessageWithUrl(name, connectionsUrl) : copy.revokeFailedMessage(name),
@@ -867,7 +869,8 @@ export function ProvidersSettings({
     })
   }
 
-  async function handleRemoveAccount(provider: OAuthProvider, mode?: RemoveMode) {
+  async function handleRemoveAccount(rawProvider: OAuthProvider, mode?: RemoveMode) {
+    const provider = localizeOAuthProvider(rawProvider, locale)
     const name = providerTitle(provider)
     const copy = t.settings.providers
     const signOut = mode === 'sign_out'
