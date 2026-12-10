@@ -164,8 +164,15 @@ def _resolve_source_target(channel: str, git_cmd=None, cwd=None, *, repository=N
     if channel == "main":
         # main IS the git branch. No R2 record is read: none was ever published, and a
         # network that answers it with 403 instead of 404 (regional WAFs) must not stop
-        # an install from following the branch it is on.
-        return SourceTarget(channel, channel, repository, branch="main")
+        # an install from following the branch it is on. Forks whose origin/HEAD names a
+        # custom default branch (e.g. ``hermesv20``) track that branch instead of ``main``.
+        branch = "main"
+        if cwd is not None:
+            from pathlib import Path
+            from hermes_cli.banner import _resolve_origin_branch
+
+            branch = _resolve_origin_branch(Path(cwd))
+        return SourceTarget(channel, channel, repository, branch=branch)
     resolved = _resolve_channel(channel, repository)
     terminal = resolved.terminal
     if terminal["repository"].lower() != repository.lower():

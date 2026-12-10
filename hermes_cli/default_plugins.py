@@ -53,6 +53,57 @@ _INSTALLED_KEY = "_default_plugins_installed"
 _BACKOFF = "default-plugins"  # memory_provider_migration failure-stamp name, in the default home
 
 
+_PROXY_ENV_KEYS = (
+    "HTTPS_PROXY", "https_proxy",
+    "HTTP_PROXY", "http_proxy",
+    "ALL_PROXY", "all_proxy",
+    "NO_PROXY", "no_proxy",
+)
+
+
+def _apply_dotenv_proxy_env(root: Path, environ: Optional[dict[str, str]] = None) -> list[str]:
+    """Forward proxy variables from ``<root>/.env`` into *environ* without clobbering explicit env.
+
+    Default-plugin ``ensure`` and its detached installer child run before the full agent dotenv
+    load (#166635). On restricted networks where the user configured ``HTTPS_PROXY`` / ``HTTP_PROXY``
+    in ``$HERMES_HOME/.env`` (rather than system env), forwarding only proxy keys lets catalog
+    fetches and ``git clone`` reach GitHub cleanly while keeping explicit process/Desktop proxy
+    env higher priority and never touching or logging secret keys.
+    """
+    env = os.environ if environ is None else environ
+    dotenv_path = Path(root) / ".env"
+    if not dotenv_path.is_file():
+        return []
+    try:
+        raw_lines = dotenv_path.read_text(encoding="utf-8-sig", errors="replace").splitlines()
+    except OSError:
+        return []
+    existing_lower = {k.lower() for k, v in env.items() if str(v or "").strip()}
+    allowed_lower = {k.lower() for k in _PROXY_ENV_KEYS}
+    applied: list[str] = []
+    for raw in raw_lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        if key.lower() not in allowed_lower or key.lower() in existing_lower:
+            continue
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            val = val[1:-1].strip()
+        if not val:
+            continue
+        env[key] = val
+        existing_lower.add(key.lower())
+        applied.append(key)
+    return applied
+
+
 def _is_remote_config_backend(home: Optional[Path] = None) -> bool:
     """Whether the configured config backend is remote, checked without network I/O."""
     from hermes_cli.env_loader import selected_config_backend_name

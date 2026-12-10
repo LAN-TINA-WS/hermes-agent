@@ -754,8 +754,13 @@ def pkce_refresh_credential(cfg: OAuthPKCEConfig) -> Callable[[Any], Mapping[str
             on_disk = next((row for row in read_credential_pool(provider)
                             if isinstance(row, dict) and row.get("id") == entry.id), None) or {}
             disk_refresh = str(on_disk.get("refresh_token") or "").strip()
-            if disk_refresh and disk_refresh != (entry.refresh_token or "") and _is_usable(
-                    on_disk.get("access_token"), on_disk.get("expires_at_ms"), int(time.time() * 1000)):
+            disk_access = str(on_disk.get("access_token") or "").strip()
+            peer_rotated = (
+                (disk_refresh and disk_refresh != (entry.refresh_token or ""))
+                or (disk_access and disk_access != (entry.access_token or ""))
+            )
+            if peer_rotated and _is_usable(
+                    disk_access, on_disk.get("expires_at_ms"), int(time.time() * 1000)):
                 logger.debug("%s entry %s: adopting a peer's rotation, refresh token not spent", provider, entry.id)
                 return {k: on_disk.get(k) for k in ("access_token", "refresh_token", "expires_at_ms", "last_refresh")}
             refresh_token = disk_refresh or str(entry.refresh_token or "").strip()

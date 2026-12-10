@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import urllib.parse
 from contextlib import contextmanager
@@ -216,6 +217,34 @@ def _restrict_checkout_to_subdir(repo: Path, git_exe: str, subdir: str) -> None:
     pattern_file.write_text(f"/{escaped}/\n", encoding="utf-8")
 
 
+def _normalize_windows_file_clone_url(
+    git_url: str, *, is_windows: Optional[bool] = None,
+) -> tuple[str, bool]:
+    """Decode a Windows drive-letter ``file://`` URI to a native path for Git for Windows (#167242).
+
+    When ``MSYS_NO_PATHCONV=1`` and ``MSYS2_ARG_CONV_EXCL=*`` are set (Git Bash / Hermes terminal
+    sessions), Git for Windows treats ``file:///C:/...`` as ``/C:/...`` and fails the clone. Passing
+    the decoded native path with ``--no-local`` keeps shallow-clone semantics and records a
+    reachable ``origin`` for pinned-revision fetches and later updates. Non-Windows hosts, UNC
+    ``file://server/share`` URIs, and all other schemes are returned unchanged with ``False``.
+    """
+    windows = (sys.platform == "win32") if is_windows is None else bool(is_windows)
+    if not windows:
+        return git_url, False
+    parsed = urllib.parse.urlsplit(git_url)
+    if parsed.scheme.lower() != "file":
+        return git_url, False
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        return git_url, False
+    decoded = urllib.parse.unquote(parsed.path or "")
+    # Drive-letter URI forms: /C:/path, /c:/path, or C:/path.
+    if len(decoded) >= 3 and decoded[0] == "/" and decoded[1].isalpha() and decoded[2] == ":":
+        decoded = decoded[1:]
+    if len(decoded) >= 2 and decoded[0].isalpha() and decoded[1] == ":":
+        return decoded.replace("/", "\\"), True
+    return git_url, False
+
+
 def _clone_plugin_repo(tmp_clone: Path, git_url: str, revision: Optional[str],
                        subdir: Optional[str] = None) -> str:
     """Shallow-clone *git_url* into *tmp_clone* (detached at *revision* when given), scrub any
@@ -228,9 +257,11 @@ def _clone_plugin_repo(tmp_clone: Path, git_url: str, revision: Optional[str],
     if not git_exe:
         raise _pc().PluginOperationError("git is not installed or not in PATH.", failure_class="git_missing")
     clone_timeout = _pc()._clone_timeout_seconds()
+    clone_source, use_no_local = _normalize_windows_file_clone_url(git_url)
+    no_local = ["--no-local"] if use_no_local else []
     partial = ["--filter=blob:none"] if subdir else []
     no_checkout = ["--no-checkout"] if revision or subdir else []
-    clone_args = ["clone", "--depth", "1", *partial, *no_checkout, git_url, str(tmp_clone)]
+    clone_args = ["clone", *no_local, "--depth", "1", *partial, *no_checkout, clone_source, str(tmp_clone)]
     try:
         result = _pc()._run_plugin_git(git_exe, tmp_clone.parent, *clone_args, auth_url=git_url,
                                  timeout=clone_timeout)
@@ -242,7 +273,7 @@ def _clone_plugin_repo(tmp_clone: Path, git_url: str, revision: Optional[str],
     if result.returncode != 0:
         raise _pc().PluginOperationError(_pc()._clone_failure_message(git_url, _safe_git_error(result, git_url)),
                                          failure_class="clone_failed")
-    _scrub_cloned_origin(tmp_clone, git_exe, git_url)
+    _scrub_cloned_origin(tmp_clone, git_exe, clone_source)
     if subdir:
         _restrict_checkout_to_subdir(tmp_clone, git_exe, subdir)
     if revision:

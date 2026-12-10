@@ -193,7 +193,10 @@ def _payload_manifest(root: Path) -> tuple[dict, Path] | None:
     checkout, or one with a mistyped field, must read as "not a payload", never as an
     error. Readers then take each field with ``.get`` and treat an absent one as unset.
     """
-    for path in (root.parent / "manifest.json", root / "manifest.json"):
+    # A git checkout (e.g. a standard install under $HERMES_HOME/hermes-agent) is never a
+    # sealed payload bundle, and probing root.parent/manifest.json would touch $HERMES_HOME.
+    candidates = (root / "manifest.json",) if (root / ".git").exists() else (root.parent / "manifest.json", root / "manifest.json")
+    for path in candidates:
         try:
             manifest = json.loads(path.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):

@@ -176,30 +176,163 @@ def _baked_banner_state() -> Optional[dict]:
     return {"upstream": baked, "local": baked, "ahead": 0} if baked else None
 
 
+def _resolve_git_dirs(repo_dir: Path) -> tuple[Path, Path]:
+    """Return ``(git_dir, common_dir)`` for a standard checkout or linked worktree.
+
+    In a linked worktree, ``<repo>/.git`` is a file containing ``gitdir: <path>`` pointing to
+    ``.git/worktrees/<name>``, and shared refs (including ``refs/remotes/origin/HEAD`` and
+    ``packed-refs``) live under the directory referenced by ``<git_dir>/commondir``.
+    """
+    dot_git = repo_dir / ".git"
+    git_dir = dot_git
+    if dot_git.is_file():
+        text = dot_git.read_text(encoding="utf-8", errors="replace")
+        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if first_line.startswith("gitdir:"):
+            raw_gitdir = first_line[len("gitdir:"):].strip()
+            if raw_gitdir:
+                resolved = Path(raw_gitdir)
+                git_dir = (resolved if resolved.is_absolute() else (repo_dir / resolved)).resolve()
+
+    common_dir = git_dir
+    commondir_file = git_dir / "commondir"
+    if commondir_file.is_file():
+        text = commondir_file.read_text(encoding="utf-8", errors="replace")
+        raw_common = next((line.strip() for line in text.splitlines() if line.strip()), "")
+        if raw_common:
+            resolved_common = Path(raw_common)
+            common_dir = (
+                resolved_common
+                if resolved_common.is_absolute()
+                else (git_dir / resolved_common)
+            ).resolve()
+
+    return git_dir, common_dir
+
+
+def _resolve_origin_branch_from_packed_refs(
+    common_dir: Path,
+    *,
+    head_sha: Optional[str] = None,
+) -> Optional[str]:
+    """Best-effort fallback to resolve ``origin/HEAD`` via ``packed-refs``."""
+    packed_refs = common_dir / "packed-refs"
+    if not packed_refs.is_file():
+        return None
+    target_sha = head_sha
+    branches_by_sha: dict[str, list[str]] = {}
+    prefix = "refs/remotes/origin/"
+    for raw_line in packed_refs.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("^"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        sha, refname = parts
+        if refname == "refs/remotes/origin/HEAD":
+            if not target_sha:
+                target_sha = sha
+        elif refname.startswith(prefix):
+            branch = refname[len(prefix):].strip()
+            if branch:
+                branches_by_sha.setdefault(sha, []).append(branch)
+    if target_sha and target_sha in branches_by_sha:
+        matches = branches_by_sha[target_sha]
+        if len(matches) == 1:
+            return matches[0]
+        if "main" in matches:
+            return "main"
+    return None
+
+
+def _resolve_origin_branch(repo_dir: Path) -> str:
+    """Resolve the default branch on ``origin`` without spawning git.
+
+    Reads ``refs/remotes/origin/HEAD`` directly from the checkout's git dir or shared worktree
+    ``commondir`` (with a safe ``packed-refs`` fallback) so forks whose default branch is not
+    ``main`` (e.g. ``hermesv20``) compare against ``origin/<branch>`` cleanly in both standard
+    checkouts and linked worktrees while preserving ``"main"`` when no ``origin/HEAD`` exists.
+    """
+    try:
+        git_dir, common_dir = _resolve_git_dirs(repo_dir)
+        candidate_dirs = [git_dir] if common_dir == git_dir else [git_dir, common_dir]
+        prefix = "ref: refs/remotes/origin/"
+        detached_sha: Optional[str] = None
+        for base_dir in candidate_dirs:
+            origin_head = base_dir / "refs" / "remotes" / "origin" / "HEAD"
+            if origin_head.is_file():
+                ref = origin_head.read_text(encoding="utf-8", errors="replace").strip()
+                if ref.startswith(prefix):
+                    branch = ref[len(prefix):].strip()
+                    if branch:
+                        return branch
+                elif ref and not ref.startswith("ref:"):
+                    detached_sha = ref
+
+        packed_branch = _resolve_origin_branch_from_packed_refs(
+            common_dir,
+            head_sha=detached_sha,
+        )
+        if packed_branch:
+            return packed_branch
+    except Exception:
+        pass
+    return "main"
+
+
 def _compute_git_banner_state(repo_dir: Optional[Path] = None) -> Optional[dict]:
     repo_dir = repo_dir or _resolve_repo_dir()
     if repo_dir is None:
         return _baked_banner_state()
-    upstream, local = (source_check._git_stdout(["rev-parse", "--short=8", rev], cwd=repo_dir) for rev in ("origin/main", "HEAD"))
+    target_ref = f"origin/{_resolve_origin_branch(repo_dir)}"
+    local = source_check._git_stdout(["rev-parse", "--short=8", "HEAD"], cwd=repo_dir)
+    compare_ref = target_ref
+    upstream = source_check._git_stdout(["rev-parse", "--short=8", compare_ref], cwd=repo_dir)
+    if not upstream:
+        # Single-branch or stale-ref clones may populate FETCH_HEAD without a tracking ref.
+        compare_ref = "FETCH_HEAD"
+        upstream = source_check._git_stdout(["rev-parse", "--short=8", compare_ref], cwd=repo_dir)
     if not upstream or not local:
-        # Live-git lookup failed (e.g. shallow clone without origin/main).
+        # Live-git lookup failed (e.g. shallow clone without origin/<branch> or FETCH_HEAD).
         return _baked_banner_state()
-    ahead = source_check._git_count(["rev-list", "--count", "origin/main..HEAD"], cwd=repo_dir) or 0
+    ahead = source_check._git_count(["rev-list", "--count", f"{compare_ref}..HEAD"], cwd=repo_dir) or 0
     return {"upstream": upstream, "local": local, "ahead": max(ahead, 0)}
 
 
 _RELEASE_URL_BASE = "https://github.com/NousResearch/hermes-agent/releases/tag"
 
 
+def _resolve_release_url_base(repo_dir: Optional[Path]) -> str:
+    """Resolve the GitHub releases base URL from ``origin`` (preserving fork links when present)."""
+    if repo_dir is None:
+        return _RELEASE_URL_BASE
+    try:
+        from hermes_cli.source_releases import _GITHUB_ORIGIN
+
+        origin_url = source_check._git_stdout(["config", "--get", "remote.origin.url"], cwd=repo_dir, timeout=3)
+        if origin_url:
+            match = _GITHUB_ORIGIN.fullmatch(origin_url.strip())
+            if match:
+                return f"https://github.com/{match[1]}/releases/tag"
+    except Exception:
+        pass
+    return _RELEASE_URL_BASE
+
+
 def get_latest_release_tag(repo_dir: Optional[Path] = None) -> Optional[tuple]:
     """Return ``(tag, release_url)`` for the latest local git tag, or None (a miss is cached too).
 
-    Release URL always points at the canonical NousResearch/hermes-agent repo (forks get no link).
+    Uses the checkout's GitHub ``origin`` repository when available, falling back to the
+    canonical NousResearch/hermes-agent releases URL.
     """
     def _compute():
         rd = repo_dir or _resolve_repo_dir()
         tag = source_check._git_stdout(["describe", "--tags", "--abbrev=0"], cwd=rd, timeout=3) if rd else None
-        return (tag, f"{_RELEASE_URL_BASE}/{tag}") if tag else None
+        if not tag:
+            return None
+        base = _resolve_release_url_base(rd)
+        return (tag, f"{base}/{tag}")
     return _memo("_latest_release_cache", _compute)
 
 

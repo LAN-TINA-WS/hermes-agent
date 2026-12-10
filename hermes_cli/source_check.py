@@ -548,20 +548,20 @@ def _branch_remote(co: _Checkout, selected_branch: str) -> str:
             if co.embedded or (official_ssh and selected_branch != "main") else "origin")
 
 
-def _heal_deleted_branch(branch_config_path: Path, desktop_config: dict) -> None:
-    """Point the Desktop branch setting back at main after its branch was deleted upstream."""
+def _heal_deleted_branch(branch_config_path: Path, desktop_config: dict, default_branch: str = "main") -> None:
+    """Point the Desktop branch setting back at ``default_branch`` after its branch was deleted upstream."""
     # Do not overwrite a concurrent choice made while the network probe ran.
     if _read_json(branch_config_path) == desktop_config:
         from utils import atomic_json_write
-        atomic_json_write(branch_config_path, {**desktop_config, "branch": "main"})
+        atomic_json_write(branch_config_path, {**desktop_config, "branch": default_branch})
 
 
-def _unhealable_reason(co: _Checkout, branch: str) -> Optional[str]:
+def _unhealable_reason(co: _Checkout, branch: str, default_branch: str = "main") -> Optional[str]:
     """Why a branch the remote does not advertise must keep its pin; None when healing loses nothing.
 
     An empty ref advertisement cannot tell "merged and deleted upstream" from "never pushed":
     only a branch that was once published (remote-tracking ref or configured upstream, which
-    survives ``fetch --prune``) and whose commits are all in main may be re-pinned to main.
+    survives ``fetch --prune``) and whose commits are all in ``default_branch`` may be re-pinned.
     """
     if co.embedded:
         return None
@@ -571,7 +571,10 @@ def _unhealable_reason(co: _Checkout, branch: str) -> Optional[str]:
     if not (_git_ok(["rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}"], cwd=co.root, git=co.git)
             or _git_ok(["config", "--get", f"branch.{branch}.merge"], cwd=co.root, git=co.git)):
         return "never-pushed"
-    for base in ("refs/remotes/origin/main", "refs/heads/main"):
+    candidates = (f"refs/remotes/origin/{default_branch}", f"refs/heads/{default_branch}")
+    if default_branch != "main":
+        candidates = (*candidates, "refs/remotes/origin/main", "refs/heads/main")
+    for base in candidates:
         # `git cherry` also treats rebase-merged commits (same patch, new SHA) as merged.
         cherry = _git_run(["cherry", base, local], cwd=co.root, git=co.git, timeout=10)
         if cherry is not None and cherry.returncode == 0:
@@ -593,23 +596,26 @@ def _behind_count(co: _Checkout, target: str) -> tuple[int, list[dict]]:
 
 
 def _check_branch(result: dict, co: _Checkout, selected_branch: str, *,
-                  heal: Optional[tuple[Path, dict]]) -> None:
-    """Compare the checkout with ``selected_branch``'s remote tip, falling back to main if it was deleted."""
+                  heal: Optional[tuple[Path, dict]], default_branch: Optional[str] = None) -> None:
+    """Compare the checkout with ``selected_branch``'s remote tip, falling back to ``default_branch`` if deleted."""
+    from hermes_cli.banner import _resolve_origin_branch
+
+    fallback_branch = default_branch or (_resolve_origin_branch(co.root) if not co.embedded else "main")
     result["branch"] = selected_branch
     remote = _branch_remote(co, selected_branch)
     target, missing, failure = _branch_tip(co.repository, selected_branch, co.root, co.git, remote)
-    reason = _unhealable_reason(co, selected_branch) if missing and selected_branch != "main" else None
+    reason = _unhealable_reason(co, selected_branch, fallback_branch) if missing and selected_branch != fallback_branch else None
     if reason:
         detail = ("has never been pushed" if reason == "never-pushed"
-                  else "is gone from the remote but has commits that are not in main")
+                  else f"is gone from the remote but has commits that are not in {fallback_branch}")
         result.update(error="branch-local-only", localOnly=True,
-                      message=f"Branch '{selected_branch}' {detail}; keeping it instead of switching to main.")
+                      message=f"Branch '{selected_branch}' {detail}; keeping it instead of switching to {fallback_branch}.")
         return
-    if missing and selected_branch != "main":
-        result["branch"] = "main"
+    if missing and selected_branch != fallback_branch:
+        result["branch"] = fallback_branch
         if heal:
-            _heal_deleted_branch(*heal)
-        target, _, failure = _branch_tip(co.repository, "main", co.root, co.git, remote if co.embedded else "origin")
+            _heal_deleted_branch(*heal, fallback_branch)
+        target, _, failure = _branch_tip(co.repository, fallback_branch, co.root, co.git, remote if co.embedded else "origin")
     if target is None:
         result.update(error="fetch-failed",
                       message=f"Could not resolve the remote branch tip: {failure}" if failure
@@ -666,7 +672,10 @@ def check_for_updates(*, install_root: Path | None = None, home: Path | None = N
     co = _read_checkout(root, _installed_git(git), embedded)
     desktop_config = _read_json(branch_config_path) if branch_config_path else None
     configured_branch = _configured_branch(desktop_config)
-    selected_branch = branch or configured_branch or _checked_out_branch(co.current_branch, "main")
+    from hermes_cli.banner import _resolve_origin_branch
+
+    default_branch = "main" if co.embedded else _resolve_origin_branch(root)
+    selected_branch = branch or configured_branch or _checked_out_branch(co.current_branch, default_branch)
     result.update(supported=True, currentSha=co.head, currentBranch=co.current_branch, dirty=co.dirty)
     if channel != "main":
         result["channel"] = channel

@@ -196,6 +196,7 @@ def _run_child(*, run_id: str = "", home: Optional[Path] = None) -> int:
     from pm.environments import dependency_home_root
 
     root = Path(dependency_home_root())
+    _dp._apply_dotenv_proxy_env(root)
     (root / "logs").mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s default-plugins %(message)s",
                         filename=str(root / "logs" / "default-plugins.log"))
@@ -405,6 +406,7 @@ def ensure_defaults(
     allowed_homes = [home for home, policy in policies.items() if policy == "allowed"]
     unreadable_homes = [home for home, policy in policies.items() if policy == "unreadable"]
     root = Path(dependency_home_root())
+    _dp._apply_dotenv_proxy_env(root)
 
     # Zero-parse fast path: install identity, fresh live catalog cache, and recorded defaults unchanged.
     if homes is None and not unreadable_homes and _dp._fast_settled_hit(root, allowed_homes):

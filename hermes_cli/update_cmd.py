@@ -603,17 +603,23 @@ def _source_update_channel(args=None, *, channel=None, branch_explicit=False) ->
     return resolve_update_channel(read_channel_config(), _m().PROJECT_ROOT)
 
 
-def _cmd_update_check(branch: str = "main", *, branch_explicit: bool = False, channel=None):
+def _cmd_update_check(branch: str | None = None, *, branch_explicit: bool = False, channel=None):
     """Implement ``hermes update --check``: fetch and report without installing.
 
-    ``branch`` selects which branch the check compares against. Default is
-    "main"; callers can pass another branch to ask "are there new commits
+    ``branch`` selects which branch the check compares against. When omitted or
+    blank, resolves the checkout's ``origin/HEAD`` default branch (falling back
+    to ``"main"``); callers can pass another branch to ask "are there new commits
     on origin/<branch>?" without performing the update.
 
     ``branch_explicit`` is True iff the caller passed --branch on the CLI.
     Installs that can't honor non-default branches (e.g. Docker) surface a
     one-line notice instead of silently dropping the flag.
     """
+    branch = (branch or "").strip()
+    if not branch:
+        from hermes_cli.banner import _resolve_origin_branch
+
+        branch = _resolve_origin_branch(_m().PROJECT_ROOT)
     # Shared admission gate (#91277 Phase 3): same marker-first decision as
     # the apply path, so --check can never report git state for an install
     # whose real update mechanism is an image pull.

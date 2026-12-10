@@ -360,6 +360,17 @@ def _resolve_node_runtime_npm() -> str | None:
     return None if _is_windows_npm_path(npm) else npm
 
 
-def _resolve_update_branch(args) -> str:
-    """Normalize ``args.branch`` to a non-empty name (default ``main``; blank/whitespace = default)."""
-    return (getattr(args, "branch", None) or "main").strip() or "main"
+def _resolve_update_branch(args, repo_dir: Path | None = None) -> str:
+    """Normalize ``args.branch`` to a non-empty name (default: checkout ``origin/HEAD``, else ``main``)."""
+    explicit = (getattr(args, "branch", None) or "").strip()
+    if explicit:
+        return explicit
+    from hermes_cli.banner import _resolve_origin_branch
+
+    if repo_dir is None:
+        try:
+            from hermes_cli.main import PROJECT_ROOT
+            repo_dir = PROJECT_ROOT
+        except Exception:
+            repo_dir = Path(project_root_str())
+    return _resolve_origin_branch(repo_dir)

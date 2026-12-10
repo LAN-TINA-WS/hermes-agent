@@ -1789,7 +1789,7 @@ def status(deep: bool = False) -> None:
         print("\nTo install:\n  hermes gateway install")
 
 
-def start() -> None:
+def start(*, prompt_install: bool = True) -> None:
     """Start the gateway using the canonical detached Windows launch path."""
     _assert_windows()
     _print_start_attestation_warning()   # once: the LAST start's ✓ turned out to be false
@@ -1800,20 +1800,23 @@ def start() -> None:
         return
 
     if not is_task_registered() and not is_startup_entry_installed():
-        # Login persistence is a lasting system change: a bare ``start`` installs it only on an explicit
-        # answer — the HERMES_GATEWAY_INSTALL_START_ON_LOGIN override or a real TTY prompt — never on a
-        # non-TTY default (#113977). Declining still starts the gateway; the command is ``start``.
-        start_on_login = _install_choice_from_env("HERMES_GATEWAY_INSTALL_START_ON_LOGIN")
-        if start_on_login is None:
-            from hermes_cli.setup import prompt_yes_no
-            print("✗ Gateway service is not installed")
-            start_on_login = _console_can_answer() and prompt_yes_no("  Install it now so the gateway starts on login?", True)
-        if start_on_login:
-            # install() starts the gateway itself (start_now) and reports the outcome — including a UAC
-            # hand-off to an elevated child — so there is nothing left to spawn or to warn about here.
-            install(force=False, start_now=True, start_on_login=True)
-            return
-        print("ℹ Login auto-start not installed; add it later with: hermes gateway install")
+        if prompt_install:
+            # Login persistence is a lasting system change: a bare ``start`` installs it only on an explicit
+            # answer — the HERMES_GATEWAY_INSTALL_START_ON_LOGIN override or a real TTY prompt — never on a
+            # non-TTY default (#113977). Declining still starts the gateway; the command is ``start``.
+            start_on_login = _install_choice_from_env("HERMES_GATEWAY_INSTALL_START_ON_LOGIN")
+            if start_on_login is None:
+                from hermes_cli.setup import prompt_yes_no
+                print("✗ Gateway service is not installed")
+                start_on_login = _console_can_answer() and prompt_yes_no("  Install it now so the gateway starts on login?", True)
+            if start_on_login:
+                # install() starts the gateway itself (start_now) and reports the outcome — including a UAC
+                # hand-off to an elevated child — so there is nothing left to spawn or to warn about here.
+                install(force=False, start_now=True, start_on_login=True)
+                return
+            print("ℹ Login auto-start not installed; add it later with: hermes gateway install")
+        else:
+            print("ℹ Starting gateway in detached background (no Windows login auto-start installed).")
     elif is_task_registered():
         reconcile_scheduled_task(get_task_name())   # like systemd's regenerate-on-stale before a start
 
@@ -1990,7 +1993,7 @@ def restart() -> None:
 
     _wait_for_api_server_port_free()
     _mark_planned_restart()
-    start()
+    start(prompt_install=False)
 
     if not _wait_for_gateway_ready(timeout_s=15.0):
         raise RuntimeError(

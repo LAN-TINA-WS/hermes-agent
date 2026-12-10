@@ -593,6 +593,41 @@ def _is_lock_contention(exc: OSError) -> bool:
     return exc.errno in _LOCK_CONTENTION_ERRNOS
 
 
+def _pid_is_live(pid: int) -> bool:
+    """Return True if *pid* refers to a currently alive OS process (POSIX and Windows)."""
+    if pid <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, 0)  # windows-footgun: ok — inside `if os.name == "posix"` gate
+            return True
+        except ProcessLookupError:
+            return False
+        except OSError:
+            return True  # exists but is not signalable (e.g. EPERM)
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                # ERROR_ACCESS_DENIED (5) means the process exists under another privilege level.
+                return ctypes.GetLastError() == 5
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    return True
+
+
 def _lock_holder_hint(lock_path: Path) -> str:
     """Live-holder hint from the pid a holder stamps into the lock file; empty when there is none.
 
@@ -605,13 +640,8 @@ def _lock_holder_hint(lock_path: Path) -> str:
         return ""
     if pid <= 0 or pid == os.getpid():
         return ""
-    if os.name == "posix":
-        try:
-            os.kill(pid, 0)  # windows-footgun: ok — inside `if os.name == "posix"` gate
-        except ProcessLookupError:
-            return ""
-        except OSError:
-            pass  # exists but is not signalable (e.g. EPERM): still a live holder
+    if not _pid_is_live(pid):
+        return ""
     # No example holder: many stores use this lock; the caller's timeout_message names which one.
     return f"another hermes process (pid {pid}) probably still holds it"
 
@@ -619,8 +649,9 @@ def _lock_holder_hint(lock_path: Path) -> str:
 def _stamp_lock_holder_pid(lock_file: Any) -> None:
     """Best-effort pid stamp so a timing-out waiter can name the holder (#124533)."""
     try:
+        lock_file.seek(0)
         lock_file.truncate(0)
-        lock_file.write(f"{os.getpid()}\n")  # "a+" writes land at the (now empty) end
+        lock_file.write(f"{os.getpid()}\n")
         lock_file.flush()
     except OSError:
         pass
@@ -628,6 +659,7 @@ def _stamp_lock_holder_pid(lock_file: Any) -> None:
 
 def _clear_stamped_lock_holder_pid(lock_file: Any) -> None:
     try:
+        lock_file.seek(0)
         lock_file.truncate(0)
         if msvcrt:
             lock_file.write(" ")  # msvcrt.locking needs a non-empty file

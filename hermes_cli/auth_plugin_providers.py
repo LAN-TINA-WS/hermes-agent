@@ -17,9 +17,11 @@ right after ``PROVIDER_REGISTRY`` exists, and by ``agent.credential_pool``.
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 import logging
 import threading
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 logger = logging.getLogger(__name__)
@@ -348,9 +350,85 @@ def plugin_auth_handler(provider: str) -> Optional[Callable[[str, Any], Any]]:
     return _profile_hook(provider, "auth_handler")
 
 
+_PLUGIN_REFRESH_HOLDERS_GUARD = threading.Lock()
+_PLUGIN_REFRESH_HOLDERS: dict[str, threading.local] = {}
+
+
+def _plugin_refresh_lock_holder(lock_path: Path) -> threading.local:
+    from hermes_cli.auth_store_paths import _resolved_key
+
+    key = _resolved_key(lock_path)
+    with _PLUGIN_REFRESH_HOLDERS_GUARD:
+        holder = _PLUGIN_REFRESH_HOLDERS.get(key)
+        if holder is None:
+            holder = threading.local()
+            _PLUGIN_REFRESH_HOLDERS[key] = holder
+        return holder
+
+
+def _plugin_refresh_lock_path(provider: str) -> Path:
+    """Per-provider cross-process lock file for single-use OAuth refresh serialization.
+
+    When a named profile inherits credentials from the default root (no local credentials
+    directory / local credential pool for this provider), locks under the default root so
+    concurrent refreshes from the default profile and inheriting profiles serialize on the
+    exact same lock file.
+    """
+    import re
+    from hermes_constants import get_default_hermes_root, get_hermes_home, named_profile_home
+
+    home = get_hermes_home()
+    root = get_default_hermes_root(home=home)
+    safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(provider or "provider").strip().lower()) or "provider"
+    target_home = home
+    if named_profile_home(home) is not None:
+        local_creds = home / "credentials"
+        local_google = local_creds / "google_accounts.json"
+        if not local_google.exists() and not (home / "auth.json").exists():
+            target_home = root
+    return target_home / "credentials" / f".refresh-{safe}.lock"
+
+
+@contextlib.contextmanager
+def plugin_refresh_lock(provider: str, *, timeout_seconds: Optional[float] = None):
+    """Cross-process exclusive advisory lock around a plugin provider's single-use token refresh.
+
+    Uses :func:`hermes_cli.auth._file_lock` (``msvcrt.locking`` on Windows, ``fcntl.flock`` on
+    POSIX) with per-thread reentrancy tracking and contention retry so concurrent Desktop,
+    gateway, CLI, and cron processes never double-spend a single-use refresh token (e.g.
+    ``google-ai-ultra``, where Google responds ``400 invalid_grant`` and wipes the 7-day login).
+    Lock ordering invariant: always acquired OUTSIDE ``_auth_store_lock``.
+    """
+    from hermes_cli.auth import AUTH_LOCK_TIMEOUT_SECONDS, _file_lock
+
+    lock_path = _plugin_refresh_lock_path(provider)
+    timeout = AUTH_LOCK_TIMEOUT_SECONDS if timeout_seconds is None else float(timeout_seconds)
+    with _file_lock(
+        lock_path,
+        _plugin_refresh_lock_holder(lock_path),
+        timeout,
+        f"Timed out waiting for {provider} refresh lock ({lock_path})",
+    ):
+        yield
+
+
 def plugin_refresh_hook(provider: str) -> Optional[Callable[[Any], Any]]:
-    """The profile's ``refresh_credential`` hook, i.e. whether its pooled OAuth rows are refreshable."""
-    return _profile_hook(provider, "refresh_credential")
+    """The profile's ``refresh_credential`` hook, serialized across processes for single-use grants."""
+    profile = plugin_profile(provider)
+    hook = getattr(profile, "refresh_credential", None)
+    if not callable(hook):
+        return None
+    if not getattr(profile, "single_use_refresh_token", False):
+        return hook
+    canonical = str(getattr(profile, "name", None) or provider).strip().lower() or provider
+
+    def _serialized_refresh(entry: Any) -> Any:
+        with plugin_refresh_lock(canonical):
+            return hook(entry)
+
+    _serialized_refresh.__name__ = getattr(hook, "__name__", "refresh_credential")
+    _serialized_refresh.__wrapped__ = hook
+    return _serialized_refresh
 
 
 def is_refreshable_oauth_provider(provider: str) -> bool:
