@@ -1,13 +1,11 @@
-import { motion } from 'motion/react'
-import { useId } from 'react'
+import type { ReactNode } from 'react'
 
 import type { IconComponent } from '@/lib/icons'
-import { getMotionScale, MOTION_SPRING_SNAPPY } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 export interface SegmentedControlOption<T extends string> {
   id: T
-  label: string
+  label: ReactNode
   icon?: IconComponent
 }
 
@@ -18,6 +16,9 @@ interface SegmentedControlProps<T extends string> {
   className?: string
   /** Dims the whole track and blocks selection (e.g. gated behind a prerequisite). */
   disabled?: boolean
+  /** `equal` (default) gives every option the widest option's width; `content`
+   *  sizes each option to its own label, for filters with uneven labels/counts. */
+  sizing?: 'equal' | 'content'
 }
 
 /**
@@ -30,19 +31,18 @@ export function SegmentedControl<T extends string>({
   disabled = false,
   onChange,
   options,
+  sizing = 'equal',
   value
 }: SegmentedControlProps<T>) {
-  const pillId = useId()
-  const animatePill = getMotionScale() > 0
-
   return (
     <div
       className={cn(
-        'inline-grid w-fit auto-cols-fr grid-flow-col gap-0.5 rounded-md bg-(--ui-bg-tertiary) p-0.5',
+        'inline-grid w-fit grid-flow-col gap-0.5 rounded-[5px] bg-(--ui-bg-tertiary) p-0.5',
+        sizing === 'equal' ? 'auto-cols-fr' : 'auto-cols-max',
         disabled && 'opacity-50',
         className
       )}
-      data-native-motion={animatePill ? 'segmented' : undefined}
+      data-slot="segmented-control"
     >
       {options.map(({ id, label, icon: Icon }) => {
         const active = value === id
@@ -51,31 +51,16 @@ export function SegmentedControl<T extends string>({
           <button
             aria-pressed={active}
             className={cn(
-              'relative flex items-center justify-center gap-1 rounded-sm px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors disabled:cursor-default',
-              active
-                ? animatePill
-                  ? 'text-foreground'
-                  : 'bg-background text-foreground shadow-sm'
-                : 'text-muted-foreground hover:text-foreground'
+              'flex items-center justify-center gap-1 rounded-[3px] px-2.5 py-0.5 text-[0.6875rem] font-medium transition-colors hover:transition-none disabled:cursor-default',
+              active ? 'bg-background text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
             )}
             disabled={disabled}
             key={id}
             onClick={() => onChange(id)}
             type="button"
           >
-            {active && animatePill && (
-              <motion.span
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-0 rounded-sm bg-background shadow-sm"
-                data-slot="segmented-pill"
-                layoutId={pillId}
-                transition={MOTION_SPRING_SNAPPY}
-              />
-            )}
-            <span className="relative z-10 flex items-center justify-center gap-1">
-              {Icon && <Icon className="size-3" />}
-              {label}
-            </span>
+            {Icon && <Icon className="size-3" />}
+            {label}
           </button>
         )
       })}

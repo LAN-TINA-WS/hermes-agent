@@ -13,7 +13,7 @@ import {
   type ThreadMessage,
   useRuntimeAdapters
 } from '@assistant-ui/react'
-import { useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 
 const EMPTY_ARRAY = Object.freeze([])
 
@@ -35,49 +35,6 @@ const shallowEqual = (a: object, b: object): boolean => {
 
 const getThreadListAdapter = (store: ExternalStoreAdapter) => store.adapters?.threadList ?? {}
 
-type RepoItem = { message: ThreadMessage; parentId: string | null }
-
-// Track the last synced incoming array per repository so steady-state tail
-// replaces and tail appends avoid calling `repository.export()` or allocating
-// O(N) Sets/Maps across all messages on every streamed delta.
-const prevIncomingByRepo = new WeakMap<ExternalStoreThreadRuntimeCore['repository'], readonly RepoItem[]>()
-
-function prefixMatches(base: readonly RepoItem[], incoming: readonly RepoItem[], count: number): boolean {
-  for (let i = 0; i < count; i += 1) {
-    if (base[i].message !== incoming[i].message || base[i].parentId !== incoming[i].parentId) {
-      return false
-    }
-  }
-
-  return true
-}
-
-function hasRepoItemId(items: readonly RepoItem[], id: string): boolean {
-  for (let i = 0; i < items.length; i += 1) {
-    if (items[i].message.id === id) {
-      return true
-    }
-  }
-
-  return false
-}
-
-function rememberSyncedIncoming(
-  repository: ExternalStoreThreadRuntimeCore['repository'],
-  incoming: readonly RepoItem[],
-  headId: string | null
-): void {
-  const tailId = incoming.at(-1)?.message.id ?? null
-
-  // A non-tail `resetHead` prunes descendants from `repository`, so only cache
-  // `incoming` when the repository head matches the tail of `incoming`.
-  if (headId === tailId) {
-    prevIncomingByRepo.set(repository, incoming)
-  } else {
-    prevIncomingByRepo.delete(repository)
-  }
-}
-
 /**
  * Write only the items whose (message, parentId) pair actually moved.
  *
@@ -93,8 +50,8 @@ function rememberSyncedIncoming(
  */
 function applyChangedMessages(
   repository: ExternalStoreThreadRuntimeCore['repository'],
-  existing: readonly RepoItem[],
-  incoming: readonly RepoItem[]
+  existing: readonly { message: ThreadMessage; parentId: string | null }[],
+  incoming: readonly { message: ThreadMessage; parentId: string | null }[]
 ): boolean {
   if (existing.length !== incoming.length) {
     return false
@@ -121,106 +78,19 @@ function applyChangedMessages(
 
 export function syncRepositoryIncrementally(
   runtime: ExternalStoreThreadRuntimeCore,
-  messageRepository: NonNullable<ExternalStoreAdapter['messageRepository']>,
-  forceReset = false
+  messageRepository: NonNullable<ExternalStoreAdapter['messageRepository']>
 ): readonly ThreadMessage[] {
   const repository = (runtime as unknown as { repository: ExternalStoreThreadRuntimeCore['repository'] }).repository
   const incoming = messageRepository.messages
+  const existing = repository.export().messages
   const headId = messageRepository.headId ?? incoming.at(-1)?.message.id ?? null
 
-  if (forceReset) {
-    prevIncomingByRepo.delete(repository)
-  }
-
-  const cachedPrev = !forceReset ? prevIncomingByRepo.get(repository) : undefined
-
-  if (!forceReset && cachedPrev === incoming) {
-    if (repository.headId !== headId) {
-      repository.resetHead(headId)
-    }
-
-    rememberSyncedIncoming(repository, incoming, headId)
-
-    return repository.getMessages()
-  }
-
-  let exportedExisting: readonly RepoItem[] | null = null
-  const base = cachedPrev ?? (exportedExisting = repository.export().messages)
-
-  // Fast paths before allocating any Set/Map over the full transcript:
-  // 1) Tail replace (streaming delta on the last message, or unchanged transcript).
-  // 2) Tail append (new message appended, optionally updating the previous tail).
-  if (!forceReset && base.length > 0) {
-    if (base.length === incoming.length && prefixMatches(base, incoming, incoming.length - 1)) {
-      const lastIndex = incoming.length - 1
-      const prevTail = base[lastIndex]
-      const nextTail = incoming[lastIndex]
-
-      if (prevTail.message === nextTail.message && prevTail.parentId === nextTail.parentId) {
-        if (repository.headId !== headId) {
-          repository.resetHead(headId)
-        }
-
-        rememberSyncedIncoming(repository, incoming, headId)
-
-        return repository.getMessages()
-      }
-
-      if (prevTail.message.id === nextTail.message.id) {
-        repository.addOrUpdateMessage(nextTail.parentId, nextTail.message)
-
-        if (repository.headId !== headId) {
-          repository.resetHead(headId)
-        }
-
-        rememberSyncedIncoming(repository, incoming, headId)
-
-        return repository.getMessages()
-      }
-    } else if (
-      incoming.length === base.length + 1 &&
-      prefixMatches(base, incoming, base.length - 1) &&
-      base[base.length - 1].message.id === incoming[base.length - 1].message.id
-    ) {
-      const prevTailIndex = base.length - 1
-      const prevTailOld = base[prevTailIndex]
-      const prevTailNew = incoming[prevTailIndex]
-      const appended = incoming[base.length]
-
-      const parentValid =
-        appended.parentId === null ||
-        appended.parentId === prevTailNew.message.id ||
-        hasRepoItemId(base, appended.parentId)
-
-      if (parentValid && !hasRepoItemId(base, appended.message.id)) {
-        if (prevTailOld.message !== prevTailNew.message || prevTailOld.parentId !== prevTailNew.parentId) {
-          repository.addOrUpdateMessage(prevTailNew.parentId, prevTailNew.message)
-        }
-
-        repository.addOrUpdateMessage(appended.parentId, appended.message)
-
-        if (repository.headId !== headId) {
-          repository.resetHead(headId)
-        }
-
-        rememberSyncedIncoming(repository, incoming, headId)
-
-        return repository.getMessages()
-      }
-    }
-  }
-
-  const existing = exportedExisting ?? repository.export().messages
-
-  // A thread switch swaps in a fully-DISJOINT transcript (no id carries over)
-  // — OR explicitly signals `forceReset` via sessionKey change (e.g. switching
-  // between parent and branched child sessions that might share ids).
+  // A thread switch swaps in a fully-DISJOINT transcript (no id carries over).
   // Reconciling two unrelated trees in place — grafting the new chain onto the
   // old one, then pruning — can strand a stale head/branch, so there's nothing
   // to preserve: clear the tree first (leaves→root), then rebuild clean.
   const incomingIds = new Set(incoming.map(({ message }) => message.id))
-  const disjoint =
-    existing.length > 0 && (forceReset || !existing.some(({ message }) => incomingIds.has(message.id)))
+  const disjoint = existing.length > 0 && !existing.some(({ message }) => incomingIds.has(message.id))
 
   // Steady-state streaming: same message set, one item changed. Skip the
   // whole-transcript rewrite, the prune scan, and the second export. resetHead
@@ -229,8 +99,6 @@ export function syncRepositoryIncrementally(
     if (repository.headId !== headId) {
       repository.resetHead(headId)
     }
-
-    rememberSyncedIncoming(repository, incoming, headId)
 
     return repository.getMessages()
   }
@@ -245,14 +113,13 @@ export function syncRepositoryIncrementally(
     repository.addOrUpdateMessage(parentId, message)
   }
 
-  for (const { message } of [...repository.export().messages].reverse()) {
+  for (const { message } of repository.export().messages) {
     if (!incomingIds.has(message.id)) {
       repository.deleteMessage(message.id)
     }
   }
 
   repository.resetHead(headId)
-  rememberSyncedIncoming(repository, incoming, headId)
 
   return repository.getMessages()
 }
@@ -279,19 +146,32 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
     }
 
     const isRunning = store.isRunning ?? false
-    this.isDisabled = store.isDisabled ?? false
+    const newDisabled = store.isDisabled ?? false
+    const disabledChanged = this.isDisabled !== newDisabled
+    this.isDisabled = newDisabled
 
     const oldStore = self._store
     self._store = store
 
+    // Track whether anything OBSERVABLE changed. ChatRuntimeBoundary passes a
+    // fresh adapter literal on every render, so identity churn of the adapter
+    // object itself is NOT a change — notifying on it lets a subscriber whose
+    // notification re-renders the boundary drive an unbounded feedback loop
+    // (render -> new literal -> setAdapter -> notify -> render), which React
+    // kills with "Maximum update depth exceeded" and takes the session tile
+    // down with its error boundary.
+    let changed = disabledChanged
+
     if (this.extras !== store.extras) {
       this.extras = store.extras
+      changed = true
     }
 
     const newSuggestions = store.suggestions ?? EMPTY_ARRAY
 
     if (!shallowEqual(this.suggestions, newSuggestions)) {
       this.suggestions = newSuggestions
+      changed = true
     }
 
     const newCapabilities = {
@@ -311,10 +191,16 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
 
     if (!shallowEqual(self._capabilities, newCapabilities)) {
       self._capabilities = newCapabilities
+      changed = true
     }
 
     if (oldStore && oldStore.isRunning === store.isRunning && oldStore.messageRepository === store.messageRepository) {
-      self._notifySubscribers()
+      // Same transcript, same run state: notify only if extras/suggestions/
+      // capabilities actually moved. A silent no-op swap here is what breaks
+      // the render feedback loop — see the render-loop guard test.
+      if (changed) {
+        self._notifySubscribers()
+      }
 
       return
     }
@@ -324,11 +210,7 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
       self._assistantOptimisticId = null
     }
 
-    const oldSessionKey = (oldStore?.extras as { sessionKey?: unknown } | undefined)?.sessionKey
-    const nextSessionKey = (store.extras as { sessionKey?: unknown } | undefined)?.sessionKey
-    const sessionKeyChanged = oldSessionKey !== nextSessionKey
-
-    const messages = syncRepositoryIncrementally(this, store.messageRepository, sessionKeyChanged)
+    const messages = syncRepositoryIncrementally(this, store.messageRepository)
 
     if (messages.length > 0) {
       this.ensureInitialized()
@@ -351,18 +233,13 @@ class IncrementalExternalStoreThreadRuntimeCore extends ExternalStoreThreadRunti
       self._assistantOptimisticId = optimisticId
     }
 
-    const nextHeadId = self._assistantOptimisticId ?? messages.at(-1)?.id ?? null
-
-    if (this.repository.headId !== nextHeadId) {
-      this.repository.resetHead(nextHeadId)
-    }
-
+    this.repository.resetHead(self._assistantOptimisticId ?? messages.at(-1)?.id ?? null)
     self._messages = this.repository.getMessages()
     self._notifySubscribers()
   }
 }
 
-class IncrementalExternalStoreRuntimeCore extends BaseAssistantRuntimeCore {
+export class IncrementalExternalStoreRuntimeCore extends BaseAssistantRuntimeCore {
   threads: ExternalStoreThreadListRuntimeCore
 
   constructor(adapter: ExternalStoreAdapter) {
@@ -385,11 +262,11 @@ export function useIncrementalExternalStoreRuntime<T extends ThreadMessage>(
 ): AssistantRuntime {
   const [runtime] = useState(() => new IncrementalExternalStoreRuntimeCore(store as ExternalStoreAdapter))
 
-  // Sync in useLayoutEffect (not passive useEffect) so MessageRepository and
-  // `extras.sessionKey` commit BEFORE paint and before child passive effects
-  // run — preventing a 1-frame session-switch desync where ThreadMessageList
-  // arms its settle loop and backfill anchor against the OUTGOING transcript.
-  useLayoutEffect(() => {
+  // Re-sync the adapter only when it actually changes — a dep-less effect ran
+  // on EVERY render of the chat surface. `__internal_setAdapter` early-exits
+  // when the store is unchanged, so gating on [runtime, store] is behavior-
+  // preserving while skipping the per-render call entirely.
+  useEffect(() => {
     runtime.setAdapter(store as ExternalStoreAdapter)
   }, [runtime, store])
 

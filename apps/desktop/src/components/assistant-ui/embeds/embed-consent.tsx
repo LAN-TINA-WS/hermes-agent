@@ -3,10 +3,10 @@
 import { type CSSProperties, useState } from 'react'
 
 import { SplitButton } from '@/components/ui/split-button'
-import { useI18n } from '@/i18n'
 import { Play } from '@/lib/icons'
 import { allowProvider } from '@/store/embed-consent'
 
+import { EMBED_DEFAULT_H } from './embed-size'
 import type { EmbedDescriptor } from './providers/types'
 
 // Privacy placeholder shown before an embed reaches out to a third party. Sized
@@ -14,16 +14,15 @@ import type { EmbedDescriptor } from './providers/types'
 // commit button: primary "Load" (this embed) with a caret for "Always allow
 // <service>" (persisted). Global off lives in Appearance settings.
 export function EmbedFacade({ descriptor, onLoad }: { descriptor: EmbedDescriptor; onLoad: () => void }) {
-  const { t } = useI18n()
   const [choice, setChoice] = useState('once')
 
   const style: CSSProperties = descriptor.aspectRatio
     ? { aspectRatio: descriptor.aspectRatio }
-    : { height: descriptor.height ?? 320 }
+    : { height: descriptor.height ?? EMBED_DEFAULT_H }
 
   const actions = [
-    { id: 'once', label: t.assistantExtras.embeds.loadEmbed(descriptor.label) },
-    { id: 'always', label: t.assistantExtras.embeds.alwaysAllowEmbed(descriptor.label) }
+    { id: 'once', label: `Load ${descriptor.label}` },
+    { id: 'always', label: `Always allow ${descriptor.label}` }
   ]
 
   return (

@@ -1,159 +1,112 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const STORAGE_KEY = 'hermes.desktop.keybinds'
 
-function readPersisted(): Record<string, string[]> | null {
-  const raw = window.localStorage.getItem(STORAGE_KEY)
-
-  return raw === null ? null : (JSON.parse(raw) as Record<string, string[]>)
+function storedDiff(): Record<string, string[]> {
+  return JSON.parse(window.localStorage.getItem(STORAGE_KEY) ?? '{}')
 }
 
-async function bootSession() {
-  const [{ createPluginContext }, { KEYBINDS_AREA }, keybinds] = await Promise.all([
-    import('@/contrib/plugin'),
-    import('@/lib/keybinds/actions'),
-    import('@/store/keybinds')
-  ])
-
-  const registerKanbanNewTask = () => {
-    const ctx = createPluginContext('kanban')
-
-    return ctx.register({
-      id: 'new-task',
-      area: KEYBINDS_AREA,
-      data: {
-        id: 'kanban.newTask',
-        category: 'view',
-        defaults: ['mod+alt+n'],
-        label: 'Kanban: New task',
-        run: () => undefined
-      }
-    })
-  }
-
-  return { keybinds, registerKanbanNewTask }
+const DEMO_CONTRIBUTION = {
+  data: { id: 'demo.late', label: 'Demo', run: () => undefined },
+  id: 'demo:late',
+  plugin: 'demo'
 }
 
-describe('keybinds persistence for late-registered plugin actions (R2-10)', () => {
-  const disposers: Array<() => void> = []
-
+// #116331: the writer (`persistBindings`) diffs over the action universe at
+// call time, while the reader keeps unknown ids verbatim for plugins that
+// register late. A persist that runs while a contributed action is not (yet /
+// any more) registered must not wipe its stored override.
+describe('keybinds store persist vs late-registered contributed actions', () => {
   beforeEach(() => {
     window.localStorage.clear()
     vi.resetModules()
   })
 
-  afterEach(() => {
-    while (disposers.length) {
-      disposers.pop()?.()
-    }
+  it('keeps stored overrides for plugin actions that register after boot', async () => {
+    // A plugin-action rebind saved by an earlier session. The plugin has not
+    // registered yet at boot, so the id is unknown to `keybindActionCatalog()`.
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ 'demo.late': ['mod+alt+l'] }))
+
+    const { bindingsFor } = await import('./keybinds')
+
+    // The boot-time subscribe persist must carry the unknown id forward
+    // instead of overwriting storage with only the registered actions.
+    expect(storedDiff()).toEqual({ 'demo.late': ['mod+alt+l'] })
+
+    // Once the plugin registers, the saved rebind resolves for its action.
+    const { registry } = await import('@/contrib/registry')
+    const { KEYBINDS_AREA } = await import('@/lib/keybinds/actions')
+    registry.register({ area: KEYBINDS_AREA, ...DEMO_CONTRIBUTION })
+    expect(bindingsFor('demo.late')).toEqual(['mod+alt+l'])
   })
 
-  it('preserves saved overrides across startup, unrelated edits before/after late registration, and reloads', async () => {
-    // Boot 1: user saves a custom binding for a late-registered plugin action.
-    const boot1 = await bootSession()
-    disposers.push(boot1.registerKanbanNewTask())
-    boot1.keybinds.setBinding('kanban.newTask', ['mod+alt+k'])
+  it('keeps an override written after boot when the plugin unloads and another action is rebound', async () => {
+    const { bindingsFor, setBinding } = await import('./keybinds')
+    const { registry } = await import('@/contrib/registry')
+    const { KEYBINDS_AREA } = await import('@/lib/keybinds/actions')
 
-    expect(boot1.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+k'])
-    expect(readPersisted()).toEqual({ 'kanban.newTask': ['mod+alt+k'] })
+    const unload = registry.register({ area: KEYBINDS_AREA, ...DEMO_CONTRIBUTION })
+    setBinding('demo.late', ['mod+alt+l'])
+    expect(storedDiff()).toEqual({ 'demo.late': ['mod+alt+l'] })
 
-    // Boot 2: fresh module load before Kanban registers.
-    while (disposers.length) {
-      disposers.pop()?.()
-    }
+    unload()
+    setBinding('session.new', ['mod+shift+n'])
 
-    vi.resetModules()
-    const boot2 = await bootSession()
-
-    // Startup must NOT wipe stored overrides for not-yet-registered actions.
-    expect(readPersisted()).toEqual({ 'kanban.newTask': ['mod+alt+k'] })
-
-    // Editing an unrelated keybind BEFORE Kanban registers must preserve it too.
-    boot2.keybinds.setBinding('view.toggleSidebar', ['mod+shift+b'])
-    expect(readPersisted()).toEqual({
-      'kanban.newTask': ['mod+alt+k'],
-      'view.toggleSidebar': ['mod+shift+b']
+    expect(storedDiff()).toEqual({
+      'demo.late': ['mod+alt+l'],
+      'session.new': ['mod+shift+n']
     })
-
-    // Kanban registers late; live lookup & combo index both resolve the saved override.
-    disposers.push(boot2.registerKanbanNewTask())
-    expect(boot2.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+k'])
-    expect(boot2.keybinds.$comboIndex.get().get('mod+alt+k')).toBe('kanban.newTask')
-
-    // Editing another unrelated keybind AFTER Kanban registers must NOT overwrite
-    // `kanban.newTask` with `[]`.
-    boot2.keybinds.setBinding('view.toggleReview', ['mod+shift+g'])
-    expect(boot2.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+k'])
-    expect(readPersisted()).toEqual({
-      'kanban.newTask': ['mod+alt+k'],
-      'view.toggleReview': ['mod+shift+g'],
-      'view.toggleSidebar': ['mod+shift+b']
-    })
-
-    // Boot 3: fresh restart + late registration still restores `mod+alt+k`.
-    while (disposers.length) {
-      disposers.pop()?.()
-    }
-
-    vi.resetModules()
-    const boot3 = await bootSession()
-    disposers.push(boot3.registerKanbanNewTask())
-
-    expect(boot3.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+k'])
-    expect(boot3.keybinds.$comboIndex.get().get('mod+alt+k')).toBe('kanban.newTask')
+    expect(bindingsFor('demo.late')).toEqual(['mod+alt+l'])
   })
 
-  it('still allows explicitly clearing a late-registered keybind to [] and persists that across reloads', async () => {
-    const boot1 = await bootSession()
-    disposers.push(boot1.registerKanbanNewTask())
+  it('keeps an explicitly cleared sidebar binding empty so mod+b can be unbound', async () => {
+    const { $comboIndex, bindingsFor, setBinding } = await import('./keybinds')
 
-    boot1.keybinds.setBinding('kanban.newTask', [])
-    expect(boot1.keybinds.bindingsFor('kanban.newTask')).toEqual([])
-    expect(readPersisted()).toEqual({ 'kanban.newTask': [] })
+    setBinding('view.toggleSidebar', [])
 
-    // Unrelated edit keeps the explicit [] override.
-    boot1.keybinds.setBinding('view.toggleSidebar', ['mod+shift+b'])
-    expect(readPersisted()).toEqual({
-      'kanban.newTask': [],
-      'view.toggleSidebar': ['mod+shift+b']
-    })
-
-    while (disposers.length) {
-      disposers.pop()?.()
-    }
+    expect(bindingsFor('view.toggleSidebar')).toEqual([])
+    expect($comboIndex.get().get('mod+b')).toBeUndefined()
+    expect(storedDiff()['view.toggleSidebar']).toEqual([])
 
     vi.resetModules()
-    const boot2 = await bootSession()
-    disposers.push(boot2.registerKanbanNewTask())
+    const reloaded = await import('./keybinds')
 
-    expect(boot2.keybinds.bindingsFor('kanban.newTask')).toEqual([])
-    expect(boot2.keybinds.$comboIndex.get().get('mod+alt+n')).toBeUndefined()
+    expect(reloaded.bindingsFor('view.toggleSidebar')).toEqual([])
+    expect(reloaded.$comboIndex.get().get('mod+b')).toBeUndefined()
   })
 
-  it('clears overrides cleanly on resetBinding and resetAllBindings (even before late registration)', async () => {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ 'kanban.newTask': ['mod+alt+k'] }))
+  it('indexes every action on a shared chord in order, tab slot ahead of profile switch', async () => {
+    const { $comboIndex, conflictsFor, setBinding } = await import('./keybinds')
 
-    const boot1 = await bootSession()
-    const dispose = boot1.registerKanbanNewTask()
-    disposers.push(dispose)
+    const chord = (combo: string) => $comboIndex.get().get(combo) ?? []
 
-    boot1.keybinds.resetBinding('kanban.newTask')
-    expect(boot1.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+n'])
-    expect(readPersisted()).toEqual({})
+    // Off macOS `ctrl+2` (session.slot.2) folds onto the same canonical chord;
+    // the contract is the tab slot leads and the profile switch follows it.
+    expect(chord('mod+2').slice(0, 2)).toEqual(['view.tabSlot.2', 'profile.switch.2'])
 
-    // Unloading Kanban and editing another binding must not resurrect the old override.
-    dispose()
-    boot1.keybinds.setBinding('view.toggleSidebar', ['mod+shift+b'])
-    expect(readPersisted()).toEqual({ 'view.toggleSidebar': ['mod+shift+b'] })
+    // The layered pair is by design — neither side reports the other.
+    expect(conflictsFor('view.tabSlot.2', 'mod+2')).not.toContain('profile.switch.2')
+    expect(conflictsFor('profile.switch.2', 'mod+2')).not.toContain('view.tabSlot.2')
 
-    // resetAllBindings before a plugin registers also clears its stored override.
-    vi.resetModules()
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify({ 'kanban.newTask': ['mod+alt+k'] }))
-    const boot2 = await bootSession()
-    boot2.keybinds.resetAllBindings()
-    expect(readPersisted()).toEqual({})
+    // Rebinding either one changes only that one.
+    setBinding('view.tabSlot.2', ['mod+alt+2'])
+    expect(chord('mod+2')[0]).toBe('profile.switch.2')
+    expect(chord('mod+alt+2').slice(0, 2)).toEqual(['view.tabSlot.2', 'profile.switch.11'])
 
-    disposers.push(boot2.registerKanbanNewTask())
-    expect(boot2.keybinds.bindingsFor('kanban.newTask')).toEqual(['mod+alt+n'])
+    // A non-passthrough action landing on someone else's chord still conflicts.
+    setBinding('session.new', ['mod+2'])
+    expect(conflictsFor('session.new', 'mod+2')).toContain('profile.switch.2')
+    expect(conflictsFor('profile.switch.2', 'mod+2')).toContain('session.new')
+  })
+
+  it('treats Backspace and Delete during capture as a cleared binding', async () => {
+    const keybinds = await import('./keybinds')
+
+    expect(keybinds.captureStep('Backspace', null)).toEqual({ type: 'set', combos: [] })
+    expect(keybinds.captureStep('Delete', 'mod+b')).toEqual({ type: 'set', combos: [] })
+    expect(keybinds.captureStep('Escape', null)).toEqual({ type: 'cancel' })
+    expect(keybinds.captureStep('b', null)).toEqual({ type: 'wait' })
+    expect(keybinds.captureStep('b', 'mod+b')).toEqual({ type: 'set', combos: ['mod+b'] })
   })
 })

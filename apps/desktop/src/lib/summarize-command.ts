@@ -1,5 +1,3 @@
-import { translateNow } from '@/i18n/runtime'
-
 // Adapted from condensed-milk-pi's command dispatcher: split compounds first,
 // strip pipe tails (`| head`, `| tail`, ...), then clean redirects/env prefixes
 // before deciding which segment is meaningful. This is display-only; the full
@@ -214,7 +212,5 @@ export function summarizeShellCommand(raw: string): string {
     return core[0]!
   }
 
-  const extra = core.length - 1
-
-  return translateNow('assistantExtras.tool.moreCommands', core[0], extra)
+  return `${core[0]} + ${core.length - 1} ${core.length === 2 ? 'command' : 'commands'}`
 }

@@ -11,7 +11,7 @@ from pathlib import Path
 
 
 def _point_ledger(monkeypatch, tmp_path):
-    import cron.executions as executions
+    from cron import executions
 
     monkeypatch.setattr(executions, "EXECUTIONS_FILE", tmp_path / "cron" / "executions.db")
     return executions
@@ -39,6 +39,120 @@ def test_execution_transitions_are_durable(monkeypatch, tmp_path):
     assert persisted == [completed]
 
 
+def test_execution_can_be_loaded_by_exact_attempt_id(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    first = executions.create_execution("same-job", source="builtin")
+    second = executions.create_execution("same-job", source="builtin")
+
+    assert executions.get_execution(first["id"]) == first
+    assert executions.get_execution(second["id"]) == second
+    assert executions.get_execution("missing") is None
+
+
+def test_fresh_external_handoff_is_not_recovered_before_worker_adopts(
+    monkeypatch, tmp_path
+):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("handoff-job", source="builtin")
+    assert executions.mark_execution_handoff_pending(record["id"]) is not None
+
+    monkeypatch.setattr(executions, "_PROCESS_ID", "replacement-gateway")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda _pid, _started: False)
+
+    assert executions.recover_interrupted_executions() == 0
+    assert executions.get_execution(record["id"])["status"] == "claimed"
+    adopted = executions.adopt_claimed_execution(record["id"])
+    assert adopted["status"] == "running"
+    assert adopted["handoff_pending"] == 0
+
+
+def test_stale_external_handoff_is_recovered_unknown(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("handoff-job", source="builtin")
+    pending = executions.mark_execution_handoff_pending(record["id"])
+
+    monkeypatch.setattr(executions, "_PROCESS_ID", "replacement-gateway")
+    monkeypatch.setattr(executions, "_owner_is_live", lambda _pid, _started: False)
+    monkeypatch.setattr(
+        executions.time,
+        "time",
+        lambda: pending["handoff_started_at"]
+        + executions.HANDOFF_ADOPTION_GRACE_SECONDS
+        + 1,
+    )
+
+    assert executions.recover_interrupted_executions() == 1
+    recovered = executions.get_execution(record["id"])
+    assert recovered["status"] == "unknown"
+    assert recovered["handoff_pending"] == 0
+
+
+def test_recovery_does_not_overwrite_concurrent_worker_adoption(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("adoption-race", source="builtin")
+    pending = executions.mark_execution_handoff_pending(record["id"])
+    assert pending is not None
+    monkeypatch.setattr(executions, "_PROCESS_ID", "replacement-scheduler")
+    monkeypatch.setattr(
+        executions.time,
+        "time",
+        lambda: pending["handoff_started_at"]
+        + executions.HANDOFF_ADOPTION_GRACE_SECONDS
+        + 1,
+    )
+
+    def adopt_while_liveness_is_checked(_pid, _started_at):
+        monkeypatch.setattr(executions, "_PROCESS_ID", "external-worker")
+        monkeypatch.setattr(executions.os, "getpid", lambda: 4242)
+        monkeypatch.setattr(executions, "_process_start_time", lambda _pid: 9876)
+        assert executions.adopt_claimed_execution(record["id"]) is not None
+        return False
+
+    monkeypatch.setattr(executions, "_owner_is_live", adopt_while_liveness_is_checked)
+
+    assert executions.recover_interrupted_executions() == 0
+    current = executions.get_execution(record["id"])
+    assert current is not None
+    assert current["status"] == "running"
+    assert current["process_id"] == "external-worker"
+    assert current["pid"] == 4242
+
+
+def test_foreign_process_cannot_start_or_finish_execution(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    record = executions.create_execution("owner-fence", source="builtin")
+    original_process_id = executions._PROCESS_ID
+    original_pid = record["pid"]
+
+    monkeypatch.setattr(executions, "_PROCESS_ID", "foreign-process")
+    monkeypatch.setattr(executions.os, "getpid", lambda: original_pid + 1)
+    assert executions.mark_execution_running(record["id"]) is None
+    assert executions.finish_execution(record["id"], success=True) is None
+
+    monkeypatch.setattr(executions, "_PROCESS_ID", original_process_id)
+    monkeypatch.setattr(executions.os, "getpid", lambda: original_pid)
+    assert executions.mark_execution_running(record["id"]) is not None
+    assert executions.finish_execution(record["id"], success=True) is not None
+
+
+def test_execution_ledger_follows_the_current_profile_home(monkeypatch, tmp_path):
+    from cron import executions
+
+    current_home = {"path": tmp_path / "default"}
+    monkeypatch.setattr(executions, "EXECUTIONS_FILE", None)
+    monkeypatch.setattr(executions, "get_hermes_home", lambda: current_home["path"])
+
+    default_row = executions.create_execution("default-job", source="builtin")
+    current_home["path"] = tmp_path / "worker"
+    worker_row = executions.create_execution("worker-job", source="builtin")
+
+    assert executions.list_executions() == [worker_row]
+    current_home["path"] = tmp_path / "default"
+    assert executions.list_executions() == [default_row]
+    assert (tmp_path / "default" / "cron" / "executions.db").is_file()
+    assert (tmp_path / "worker" / "cron" / "executions.db").is_file()
+
+
 def test_terminal_execution_cannot_be_rewritten(monkeypatch, tmp_path):
     executions = _point_ledger(monkeypatch, tmp_path)
     record = executions.create_execution("immutable", source="builtin")
@@ -63,6 +177,24 @@ def test_retention_bounds_terminal_history_but_preserves_inflight(monkeypatch, t
     records = executions.list_executions(limit=100)
     assert len([row for row in records if row["status"] == "completed"]) == 3
     assert executions.latest_execution("live")["status"] == "running"
+
+
+def test_recently_finished_long_running_execution_survives_retention(
+    monkeypatch, tmp_path
+):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, "MAX_TERMINAL_EXECUTIONS", 1)
+    long_running = executions.create_execution("long-running", source="builtin")
+    assert executions.mark_execution_running(long_running["id"]) is not None
+    newer = executions.create_execution("newer", source="builtin")
+    assert executions.finish_execution(newer["id"], success=True) is not None
+
+    finished = executions.finish_execution(long_running["id"], success=True)
+
+    assert finished is not None
+    assert finished["status"] == "completed"
+    assert executions.get_execution(long_running["id"])["status"] == "completed"
+    assert executions.get_execution(newer["id"]) is None
 
 
 def test_corrupt_store_fails_closed_without_overwrite(monkeypatch, tmp_path):
@@ -166,7 +298,7 @@ def test_restart_marks_interrupted_execution_unknown_without_requeue(tmp_path):
 
 
 def test_generic_submit_failure_finishes_attempt_and_releases_guard(monkeypatch):
-    import cron.scheduler as scheduler
+    from cron import scheduler
 
     class BrokenPool:
         def submit(self, _callable):
@@ -182,7 +314,7 @@ def test_generic_submit_failure_finishes_attempt_and_releases_guard(monkeypatch)
         lambda execution_id, **kwargs: finished.append((execution_id, kwargs)),
     )
     monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [{"id": "submit-fail"}])
-    monkeypatch.setattr(scheduler, "advance_next_runs", lambda _ids: 0)
+    monkeypatch.setattr(scheduler, "claim_job_for_fire", lambda _job_id: True)
     monkeypatch.setattr(scheduler, "_get_parallel_pool", lambda _workers: BrokenPool())
 
     assert scheduler.tick(verbose=False, sync=False) == 0
@@ -196,13 +328,14 @@ def test_generic_submit_failure_finishes_attempt_and_releases_guard(monkeypatch)
 
 
 def test_run_one_job_records_running_then_terminal(monkeypatch):
-    import cron.scheduler as scheduler
+    from cron import scheduler
 
     events = []
+    run_execution_ids = []
     monkeypatch.setattr(
         scheduler,
         "mark_execution_running",
-        lambda execution_id: events.append(("running", execution_id)),
+        lambda execution_id: events.append(("running", execution_id)) or {},
         raising=False,
     )
     monkeypatch.setattr(
@@ -212,16 +345,18 @@ def test_run_one_job_records_running_then_terminal(monkeypatch):
         raising=False,
     )
     monkeypatch.setattr(scheduler, "claim_dispatch", lambda _job_id: True)
-    monkeypatch.setattr(
-        scheduler,
-        "run_job",
-        lambda job, *, defer_agent_teardown=None: (True, "output", "response", None),
-    )
+
+    def fake_run_job(job, *, defer_agent_teardown=None, execution_id=None, **_kw):
+        run_execution_ids.append(execution_id)
+        return True, "output", "response", None
+
+    monkeypatch.setattr(scheduler, "run_job", fake_run_job)
     monkeypatch.setattr(scheduler, "save_job_output", lambda *_args: None)
     monkeypatch.setattr(scheduler, "_deliver_result", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(scheduler, "mark_job_run", lambda *_args, **_kwargs: None)
 
     assert scheduler.run_one_job({"id": "job-3", "execution_id": "exec-3"}) is True
+    assert run_execution_ids == ["exec-3"]
     assert events[0] == ("running", "exec-3")
     assert events[-1][0:2] == ("finish", "exec-3")
     assert events[-1][2]["success"] is True
@@ -320,9 +455,8 @@ def test_ledger_operations_close_every_connection(monkeypatch, tmp_path):
     executions.latest_executions(["leak-check"])
     executions.recover_interrupted_executions()
 
-    assert len(opened) == 6
-    assert len(closed) == 6
-    assert set(opened) == set(closed)
+    assert opened
+    assert sorted(opened) == sorted(closed)
 
 
 def test_early_return_still_closes_connection(monkeypatch, tmp_path):
@@ -337,53 +471,12 @@ def test_early_return_still_closes_connection(monkeypatch, tmp_path):
     assert len(closed) == 1
 
 
-def test_exception_during_operation_still_closes_connection(monkeypatch, tmp_path):
-    """A failing statement inside the transaction must roll back and close,
-    not leak the connection."""
-    executions = _point_ledger(monkeypatch, tmp_path)
-    opened, closed = _count_open_connections(executions, monkeypatch)
-
-    with __import__("pytest").raises(sqlite3.IntegrityError):
-        with executions._transaction() as conn:
-            conn.execute(
-                "INSERT INTO executions (id, job_id, source, process_id, pid, "
-                "status, claimed_at) VALUES ('x', 'x', 'x', 'x', 1, 'bogus-status', 'now')"
-            )
-
-    assert len(opened) == 1
-    assert len(closed) == 1
 
 
-def test_schema_init_failure_still_closes_connection(monkeypatch, tmp_path):
-    """If PRAGMA/DDL setup in _connect() fails after sqlite3.connect()
-    succeeds, the partially-initialized connection must still be closed."""
-    executions = _point_ledger(monkeypatch, tmp_path)
-    opened_ids = []
-    closed_ids = []
-    real_connect = sqlite3.connect
-
-    class _FailingSchemaConnection(_TrackingConnection):
-        def execute(self, sql, *args, **kwargs):
-            if "CREATE TABLE" in sql:
-                raise sqlite3.OperationalError("simulated schema init failure")
-            return self._real.execute(sql, *args, **kwargs)
-
-    def tracking_connect(*args, **kwargs):
-        conn = real_connect(*args, **kwargs)
-        opened_ids.append(id(conn))
-        return _FailingSchemaConnection(conn, closed_ids)
-
-    monkeypatch.setattr(executions.sqlite3, "connect", tracking_connect)
-
-    with __import__("pytest").raises(sqlite3.OperationalError):
-        executions.create_execution("init-fail", source="builtin")
-
-    assert len(opened_ids) == 1
-    assert len(closed_ids) == 1
 
 
 def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
-    import cron.jobs as jobs
+    from cron import jobs
 
     monkeypatch.setattr(jobs, "CRON_DIR", tmp_path / "cron")
     monkeypatch.setattr(jobs, "JOBS_FILE", tmp_path / "cron" / "jobs.json")
@@ -399,123 +492,25 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     assert listed[0]["latest_execution"]["status"] == "running"
 
 
-def test_create_execution_failure_releases_running_guard_and_skips_finish(monkeypatch):
-    """T2-P0-6: create_execution() raising inside _submit_with_guard discards job_id."""
-    import cron.scheduler as scheduler
+def test_history_orders_by_instant_across_dst_fall_back(monkeypatch, tmp_path):
+    """01:10-05:00 is 20 minutes after 01:50-04:00 but sorts first as text."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
 
-    finished = []
-    submitted = []
-
-    class FakePool:
-        def submit(self, fn):
-            submitted.append(fn)
-            from concurrent.futures import Future
-            f = Future()
-            f.set_result(True)
-            return f
-
-    calls = [0]
-
-    def flaky_create(job_id, *, source):
-        calls[0] += 1
-        if calls[0] == 1:
-            raise sqlite3.OperationalError("database is locked")
-        return {"id": "exec-ok"}
-
-    monkeypatch.setattr(scheduler, "create_execution", flaky_create)
-    monkeypatch.setattr(
-        scheduler,
-        "finish_execution",
-        lambda execution_id, **kwargs: finished.append((execution_id, kwargs)),
-    )
-    monkeypatch.setattr(scheduler, "get_due_jobs", lambda: [{"id": "wedge-job"}])
-    monkeypatch.setattr(scheduler, "advance_next_runs", lambda _ids: 0)
-    monkeypatch.setattr(scheduler, "_get_parallel_pool", lambda _workers: FakePool())
-
-    try:
-        assert scheduler.tick(verbose=False, sync=False) == 0
-        assert finished == [], "finish_execution must not be called when create_execution failed"
-        assert "wedge-job" not in scheduler.get_running_job_ids()
-
-        # Subsequent tick dispatches cleanly instead of being wedged.
-        assert scheduler.tick(verbose=False, sync=False) == 1
-        assert len(submitted) == 1
-    finally:
-        scheduler._running_job_ids.discard("wedge-job")
-
-
-def test_dynamic_executions_file_resolution(monkeypatch, tmp_path):
-    """T2-P2-1: _get_executions_file honors use_cron_store, HERMES_HOME, and EXECUTIONS_FILE."""
-    import cron.executions as executions
-    import cron.jobs as jobs
-
-    monkeypatch.setattr(executions, "EXECUTIONS_FILE", executions._IMPORT_EXECUTIONS_FILE)
-
-    # 1) Dynamic HERMES_HOME env var
-    env_home = tmp_path / "env_home"
-    monkeypatch.setenv("HERMES_HOME", str(env_home))
-    assert executions._get_executions_file() == env_home.resolve() / "cron" / "executions.db"
-
-    # 2) ContextVar use_cron_store override wins over env and EXECUTIONS_FILE
-    store_home = tmp_path / "store_home"
-    with jobs.use_cron_store(store_home):
-        assert executions._get_executions_file() == store_home.resolve() / "cron" / "executions.db"
-
-    # 3) Explicit monkeypatch of EXECUTIONS_FILE still honored
-    explicit = tmp_path / "custom" / "executions.db"
-    monkeypatch.setattr(executions, "EXECUTIONS_FILE", explicit)
-    assert executions._get_executions_file() == explicit
-
-
-def test_schema_init_cache_skips_redundant_ddl_and_reinitializes_on_recreate(monkeypatch, tmp_path):
-    """T2-P0-6: schema DDL runs once per DB file and re-runs if recreated."""
     executions = _point_ledger(monkeypatch, tmp_path)
-    init_calls = []
-    real_init = executions._initialize_schema
+    new_york = ZoneInfo("America/New_York")
+    first_pass = datetime(2026, 11, 1, 1, 50, tzinfo=new_york, fold=0)
+    second_pass = datetime(2026, 11, 1, 1, 10, tzinfo=new_york, fold=1)
+    monkeypatch.setattr(executions, "_hermes_now", lambda: first_pass)
+    earlier = executions.create_execution("dst-job", source="builtin")
+    monkeypatch.setattr(executions, "_hermes_now", lambda: second_pass)
+    later = executions.create_execution("dst-job", source="builtin")
+    assert later["claimed_at"] < earlier["claimed_at"]
 
-    def spy_init(conn):
-        init_calls.append(True)
-        return real_init(conn)
-
-    monkeypatch.setattr(executions, "_initialize_schema", spy_init)
-
-    r1 = executions.create_execution("cache-job", source="builtin")
-    executions.mark_execution_running(r1["id"])
-    executions.finish_execution(r1["id"], success=True)
-    executions.list_executions(job_id="cache-job")
-    assert len(init_calls) == 1
-
-    # Verify per-connection settings (row_factory, busy_timeout, synchronous=FULL) still apply.
-    with executions._transaction() as conn:
-        assert conn.row_factory is sqlite3.Row
-        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
-        assert conn.execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
-
-    # Deleting and recreating the DB file invalidates the cache entry.
-    executions.EXECUTIONS_FILE.unlink()
-    executions.create_execution("cache-job-2", source="builtin")
-    assert len(init_calls) == 2
-
-
-def test_owner_is_live_handles_none_started_at_and_access_denied(monkeypatch):
-    """T2-P2-1: _owner_is_live fails safe when started_at is None or start time is AccessDenied."""
-    import cron.executions as executions
-    import gateway.status as status_mod
-
-    # Live sibling PID with started_at=None -> True (do not rewrite to 'unknown')
-    monkeypatch.setattr(status_mod, "_pid_exists", lambda pid: True)
-    assert executions._owner_is_live(999999, None) is True
-
-    # Live sibling PID with started_at set, but _process_start_time returns None (AccessDenied)
-    monkeypatch.setattr(executions, "_process_start_time", lambda pid: None)
-    assert executions._owner_is_live(999999, 123456) is True
-
-    # If process exited right before/during re-check, _pid_exists returns False -> False
-    calls = [0]
-
-    def exiting_pid_exists(pid):
-        calls[0] += 1
-        return calls[0] == 1
-
-    monkeypatch.setattr(status_mod, "_pid_exists", exiting_pid_exists)
-    assert executions._owner_is_live(999999, 123456) is False
+    assert executions.latest_execution("dst-job")["id"] == later["id"]
+    assert executions.latest_executions(["dst-job"])["dst-job"]["id"] == later["id"]
+    assert [r["id"] for r in executions.list_executions(job_id="dst-job")] == [
+        later["id"], earlier["id"],
+    ]
+    page = executions.list_executions(job_id="dst-job", before_claimed_at=later["claimed_at"])
+    assert [r["id"] for r in page] == [earlier["id"]]

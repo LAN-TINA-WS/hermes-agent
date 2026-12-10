@@ -1,6 +1,7 @@
+import { randomUuid } from '@hermes/shared'
 import { atom } from 'nanostores'
 
-import { translateNow } from '@/i18n'
+import { isMissingRpcMethod } from '@/lib/gateway-rpc'
 import { persistBoolean, persistString, storedBoolean, storedString } from '@/lib/storage'
 import { capitalize } from '@/lib/text'
 import { $gateway } from '@/store/gateway'
@@ -71,7 +72,7 @@ export function cleanPetName(prompt: string): string {
 
   const name = picked.map(capitalize).join(' ').slice(0, 28).trim()
 
-  return name || translateNow('pet.toasts.fallbackName')
+  return name || 'Pet'
 }
 
 export interface PetDraft {
@@ -182,12 +183,6 @@ export const $petGenInput = atom('')
 export const $petGenRefImage = atom<string | null>(null)
 export const $petGenRefName = atom('')
 
-function isMissingMethod(error: unknown): boolean {
-  const message = error instanceof Error ? error.message : String(error)
-
-  return /method not found|-32601|unknown method|no such method/i.test(message)
-}
-
 /** Clear all generation state (before a fresh run). */
 export function resetPetGen(): void {
   $petGenStatus.set('idle')
@@ -226,7 +221,7 @@ function notifyPetGenDone(title: string, message: string, kind: 'error' | 'succe
     return
   }
 
-  notify({ kind, title, message, action: { label: translateNow('pet.toasts.viewAction'), onClick: openPetGenerate } })
+  notify({ kind, title, message, action: { label: 'View', onClick: openPetGenerate } })
   // Pet generation isn't tied to a chat session — mark it global so the OS
   // notification fires whenever the user is away, even with no active session
   // (the common case: generating from the command center with no conversation).
@@ -367,8 +362,9 @@ export async function generateDrafts(request: GatewayRequest, options: GenerateO
   // Stream drafts in as the backend finishes each one (pet.generate.progress),
   // so the grid fills live instead of sitting on placeholders until all N land.
   const off =
-    $gateway.get()?.on<PetDraft & { token: string; count: number }>('pet.generate.progress', event => {
-      const draft = event.payload
+    $gateway.get()?.on('pet.generate.progress', event => {
+      // Shared map types this payload as an open record; the pet backend's draft shape is desktop-owned.
+      const draft = event.payload as (PetDraft & { count: number; token: string }) | undefined
 
       // Token-only init event (no draft yet): learn the token immediately so an
       // early Stop can still tell the backend to cancel this run.
@@ -423,20 +419,16 @@ export async function generateDrafts(request: GatewayRequest, options: GenerateO
     }
 
     if (!result?.ok || !result.drafts?.length) {
-      throw new Error(translateNow('pet.toasts.noDraftsError'))
+      throw new Error('generation produced no drafts')
     }
 
     $petGenToken.set(result.token)
     // Keep a concept for the hatch row prompts even on an image-only generate.
-    $petGenPrompt.set(prompt || translateNow('pet.toasts.customPetFallback'))
+    $petGenPrompt.set(prompt || 'a custom pet')
     $petGenDrafts.set(result.drafts)
     $petGenSelected.set(result.drafts[0]?.index ?? 0)
     $petGenStatus.set('ready')
-    notifyPetGenDone(
-      translateNow('pet.toasts.draftsReadyTitle'),
-      translateNow('pet.toasts.draftsReadyMessage'),
-      'success'
-    )
+    notifyPetGenDone('Pet drafts ready', 'Your pet looks finished — pick one to hatch.', 'success')
 
     return true
   } catch (e) {
@@ -444,16 +436,12 @@ export async function generateDrafts(request: GatewayRequest, options: GenerateO
       return false
     }
 
-    if (isMissingMethod(e)) {
+    if (isMissingRpcMethod(e)) {
       $petGenStatus.set('stale')
     } else {
       $petGenStatus.set('error')
-      $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.generateFailedError'))
-      notifyPetGenDone(
-        translateNow('pet.toasts.generateFailedTitle'),
-        translateNow('pet.toasts.generateFailedMessage'),
-        'error'
-      )
+      $petGenError.set(e instanceof Error ? e.message : 'Could not generate pet drafts.')
+      notifyPetGenDone('Pet generation failed', 'Reopen to try again.', 'error')
     }
 
     return false
@@ -489,7 +477,7 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
   // Hatch cancellation rides its own token (not the draft token): hatching
   // mid-generation leaves pet.generate releasing that token, which would race
   // the arm. The draft token still locates the staged image server-side.
-  const cancelToken = crypto.randomUUID()
+  const cancelToken = randomUuid()
   const hatchRunId = hatch.begin()
   const controller = new AbortController()
   hatch.arm(() => {
@@ -504,28 +492,26 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
   // Stream the hatch steps (which row is drawing, then compose/save) to the egg
   // screen so a multi-minute hatch shows live progress instead of a black box.
   const offProgress =
-    $gateway
-      .get()
-      ?.on<{ event: string; state?: string; done?: string; total?: string }>('pet.hatch.progress', event => {
-        const p = event.payload
+    $gateway.get()?.on('pet.hatch.progress', event => {
+      const p = event.payload as { done?: string; event: string; state?: string; total?: string } | undefined
 
-        if (!p || !hatch.isCurrent(hatchRunId) || $petGenStatus.get() !== 'hatching') {
-          return
-        }
+      if (!p || !hatch.isCurrent(hatchRunId) || $petGenStatus.get() !== 'hatching') {
+        return
+      }
 
-        if (p.event === 'row' && p.state) {
-          $petGenStage.set({
-            phase: 'row',
-            state: p.state,
-            done: Number(p.done) || undefined,
-            total: Number(p.total) || undefined
-          })
-        } else if (p.event === 'compose') {
-          $petGenStage.set({ phase: 'compose' })
-        } else if (p.event === 'save') {
-          $petGenStage.set({ phase: 'save' })
-        }
-      }) ?? (() => {})
+      if (p.event === 'row' && p.state) {
+        $petGenStage.set({
+          phase: 'row',
+          state: p.state,
+          done: Number(p.done) || undefined,
+          total: Number(p.total) || undefined
+        })
+      } else if (p.event === 'compose') {
+        $petGenStage.set({ phase: 'compose' })
+      } else if (p.event === 'save') {
+        $petGenStage.set({ phase: 'save' })
+      }
+    }) ?? (() => {})
 
   try {
     const result = await request<{ ok: boolean; slug: string; displayName: string; pet?: PetInfo }>(
@@ -554,12 +540,12 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
     }
 
     if (!result?.ok || !result.pet?.spritesheetBase64) {
-      throw new Error(translateNow('pet.toasts.noHatchPreviewError'))
+      throw new Error('hatch produced no preview')
     }
 
     $petGenPreview.set({ ...result.pet, enabled: true })
     $petGenStatus.set('preview')
-    notifyPetGenDone(translateNow('pet.toasts.hatchedTitle'), translateNow('pet.toasts.hatchedMessage'), 'success')
+    notifyPetGenDone('Your pet hatched', 'Reopen to name and adopt it.', 'success')
 
     return true
   } catch (e) {
@@ -568,8 +554,8 @@ export async function hatchSelected(request: GatewayRequest, options: HatchOptio
     }
 
     $petGenStatus.set('error')
-    $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.hatchFailedError'))
-    notifyPetGenDone(translateNow('pet.toasts.hatchFailedTitle'), translateNow('pet.toasts.hatchFailedMessage'), 'error')
+    $petGenError.set(e instanceof Error ? e.message : 'Could not hatch the pet.')
+    notifyPetGenDone('Hatching failed', 'Reopen to try again.', 'error')
 
     return false
   } finally {
@@ -627,7 +613,7 @@ export async function adoptHatched(request: GatewayRequest, name?: string): Prom
     })
 
     if (!result?.ok) {
-      throw new Error(translateNow('pet.toasts.adoptFailedMessage'))
+      throw new Error('adopt failed')
     }
 
     // pet.select already set the active mascot (disk + config). Reflect it
@@ -638,7 +624,7 @@ export async function adoptHatched(request: GatewayRequest, name?: string): Prom
     return { ok: true, slug: result.slug, displayName: result.displayName }
   } catch (e) {
     $petGenStatus.set('preview')
-    $petGenError.set(e instanceof Error ? e.message : translateNow('pet.toasts.adoptFailedError'))
+    $petGenError.set(e instanceof Error ? e.message : 'Could not adopt the pet.')
 
     return { ok: false }
   }

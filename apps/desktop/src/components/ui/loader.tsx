@@ -1,6 +1,5 @@
 import { type ComponentProps, useEffect, useRef } from 'react'
 
-import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 export const LOADER_TYPES = [
@@ -63,9 +62,6 @@ interface BaseCurveOptions extends Pick<
 }
 
 const TWO_PI = Math.PI * 2
-const MIN_FRAME_INTERVAL_MS = 33
-const DEFAULT_PATH_STEPS = 84
-const MAX_PATH_STEPS = 96
 
 const LOADER_CURVES: Record<LoaderType, LoaderCurve> = {
   'original-thinking': thinkingCurve('Original Thinking', 7, {
@@ -321,45 +317,32 @@ const LOADER_CURVES: Record<LoaderType, LoaderCurve> = {
 
 export function Loader({
   className,
-  label,
-  pathSteps = DEFAULT_PATH_STEPS,
+  label = 'Loading',
+  pathSteps = 240,
   role = 'status',
   strokeScale = 1,
   type = 'rose-curve',
   ...props
 }: LoaderProps) {
-  const { t } = useI18n()
-  const resolvedLabel = label ?? t.assistantExtras.uiFallbacks.loading
   const config = LOADER_CURVES[type]
-  const effectivePathSteps = Math.max(24, Math.min(pathSteps, MAX_PATH_STEPS))
   const groupRef = useRef<SVGGElement | null>(null)
   const particleRefs = useRef<Array<SVGCircleElement | null>>([])
   const pathRef = useRef<SVGPathElement | null>(null)
 
   useEffect(() => {
-    let disposed = false
     let animationFrame = 0
-    let lastFrameAt = -Infinity
     const startedAt = performance.now()
     const phaseOffset = Math.random()
     particleRefs.current.length = config.particleCount
 
-    const motionQuery =
-      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-        ? window.matchMedia('(prefers-reduced-motion: reduce)')
-        : null
-
-    const shouldPause = () =>
-      disposed || (typeof document !== 'undefined' && document.visibilityState === 'hidden') || Boolean(motionQuery?.matches)
-
-    const drawFrame = (now: number) => {
+    const render = (now: number) => {
       const time = now - startedAt
       const progress = ((time + phaseOffset * config.durationMs) % config.durationMs) / config.durationMs
       const detailScale = detailScaleFor(time, config, phaseOffset)
       const rotation = rotationFor(time, config, phaseOffset)
 
       groupRef.current?.setAttribute('transform', `rotate(${rotation} 50 50)`)
-      pathRef.current?.setAttribute('d', buildPath(config, detailScale, effectivePathSteps))
+      pathRef.current?.setAttribute('d', buildPath(config, detailScale, pathSteps))
 
       particleRefs.current.forEach((node, index) => {
         if (!node) {
@@ -372,77 +355,19 @@ export function Loader({
         node.setAttribute('r', particle.radius.toFixed(2))
         node.setAttribute('opacity', particle.opacity.toFixed(3))
       })
+
+      animationFrame = window.requestAnimationFrame(render)
     }
 
-    const stopLoop = () => {
-      if (animationFrame) {
-        window.cancelAnimationFrame(animationFrame)
-        animationFrame = 0
-      }
-    }
+    render(performance.now())
 
-    const tick = (now: number) => {
-      animationFrame = 0
-
-      if (shouldPause()) {
-        return
-      }
-
-      if (now - lastFrameAt >= MIN_FRAME_INTERVAL_MS) {
-        lastFrameAt = now
-        drawFrame(now)
-      }
-
-      animationFrame = window.requestAnimationFrame(tick)
-    }
-
-    const syncLoop = () => {
-      if (shouldPause()) {
-        stopLoop()
-
-        return
-      }
-
-      if (!animationFrame) {
-        lastFrameAt = -Infinity
-        animationFrame = window.requestAnimationFrame(tick)
-      }
-    }
-
-    // Always paint one crisp static frame immediately (covers reduced-motion too).
-    drawFrame(startedAt)
-    lastFrameAt = startedAt
-
-    if (!shouldPause()) {
-      animationFrame = window.requestAnimationFrame(tick)
-    }
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', syncLoop)
-    }
-
-    if (motionQuery && typeof motionQuery.addEventListener === 'function') {
-      motionQuery.addEventListener('change', syncLoop)
-    }
-
-    return () => {
-      disposed = true
-      stopLoop()
-
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', syncLoop)
-      }
-
-      if (motionQuery && typeof motionQuery.removeEventListener === 'function') {
-        motionQuery.removeEventListener('change', syncLoop)
-      }
-    }
-  }, [config, effectivePathSteps, strokeScale])
+    return () => window.cancelAnimationFrame(animationFrame)
+  }, [config, pathSteps, strokeScale])
 
   return (
     <div
       {...props}
-      aria-label={props['aria-label'] ?? resolvedLabel}
+      aria-label={props['aria-label'] ?? label}
       className={cn('inline-grid size-10 place-items-center text-primary', className)}
       role={role}
     >
@@ -589,14 +514,11 @@ function cardioidCurve(
 }
 
 function buildPath(config: LoaderCurve, detailScale: number, steps: number) {
-  const segments: string[] = new Array(steps + 1)
-
-  for (let index = 0; index <= steps; index += 1) {
+  return Array.from({ length: steps + 1 }, (_, index) => {
     const point = config.point(index / steps, detailScale)
-    segments[index] = `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`
-  }
 
-  return segments.join(' ')
+    return `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`
+  }).join(' ')
 }
 
 function detailScaleFor(time: number, config: LoaderCurve, phaseOffset: number) {

@@ -1,5 +1,5 @@
-import { TRANSLATIONS, type Translations } from '@/i18n'
-import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import type { Translations } from '@/i18n'
+import { en } from '@/i18n/en'
 
 import type { BillingRefusal } from './api'
 
@@ -9,48 +9,54 @@ export interface BillingRefusalPresentation {
   title: string
 }
 
-type BillingErrorsCopy = Translations['settings']['billing']['errors']
-
-const defaultErrorsCopy = (): BillingErrorsCopy => TRANSLATIONS[getRuntimeI18nLocale()].settings.billing.errors
-
 const portalAction = (url?: string): BillingRefusalPresentation['action'] => ({ type: 'portal', url })
 
-const retrySuffix = (refusal: BillingRefusal, copy: BillingErrorsCopy): string =>
-  refusal.retryAfter ? copy.tryAgainInMins(Math.max(1, Math.round(refusal.retryAfter / 60))) : ''
+const retryMessage = (refusal: BillingRefusal, copy: Translations['settings']['billing']['errors']): string => {
+  const mins = refusal.retryAfter ? Math.max(1, Math.round(refusal.retryAfter / 60)) : 0
+
+  return copy.rateLimited.message(mins)
+}
+
+const stripeRetryMessage = (refusal: BillingRefusal, copy: Translations['settings']['billing']['errors']): string => {
+  const mins = refusal.retryAfter ? Math.max(1, Math.round(refusal.retryAfter / 60)) : 0
+
+  return copy.stripeUnavailable.message(mins)
+}
 
 export const resolveRefusal = (
   refusal: BillingRefusal,
-  copy: BillingErrorsCopy = defaultErrorsCopy()
+  copy: Translations['settings']['billing']['errors'] = en.settings.billing.errors
 ): BillingRefusalPresentation => {
   switch (refusal.kind) {
     case 'consent_required':
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.cardConfirmationBody,
-        title: copy.cardConfirmationTitle
+        message: copy.consentRequired.message,
+        title: copy.consentRequired.title
       }
 
     case 'insufficient_scope':
       return {
         action: { type: 'step_up' },
-        message: copy.remoteSpendingApprovalBody,
-        title: copy.remoteSpendingApprovalTitle
+        message: copy.insufficientScope.message,
+        title: copy.insufficientScope.title
       }
     case 'remote_spending_revoked': {
-      const who = refusal.actor === 'admin' ? copy.adminStoppedRemote : copy.youStoppedRemote
+      const who =
+        refusal.actor === 'admin' ? copy.remoteSpendingRevoked.messageByAdmin : copy.remoteSpendingRevoked.messageBySelf
 
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.remoteStoppedBody(who),
-        title: copy.remoteStoppedTitle
+        message: copy.remoteSpendingReconnect(who),
+        title: copy.remoteSpendingRevoked.title
       }
     }
 
     case 'session_revoked':
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.sessionLoggedOutBody,
-        title: copy.sessionLoggedOutTitle
+        message: copy.sessionRevoked.message,
+        title: copy.sessionRevoked.title
       }
 
     case 'cli_billing_disabled':
@@ -58,44 +64,47 @@ export const resolveRefusal = (
     case 'remote_spending_disabled':
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.remoteSpendingOffBody,
-        title: copy.remoteSpendingOffTitle
+        message: copy.cliBillingDisabled.message,
+        title: copy.cliBillingDisabled.title
       }
 
     case 'role_required':
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.adminRoleRequiredBody,
-        title: copy.adminRoleRequiredTitle
+        message: copy.roleRequired.message,
+        title: copy.roleRequired.title
       }
 
     case 'idempotency_conflict':
       return {
         action: { type: 'none' },
-        message: copy.freshTopUpBody,
-        title: copy.freshTopUpTitle
+        message: copy.idempotencyConflict.message,
+        title: copy.idempotencyConflict.title
       }
 
     case 'no_payment_method':
       return {
         action: portalAction(refusal.portalUrl),
-        message: copy.noSavedCardBody,
-        title: copy.noSavedCardTitle
+        message: copy.noPaymentMethod.message,
+        title: copy.noPaymentMethod.title
       }
 
     case 'org_access_denied':
       return {
         action: { type: 'none' },
-        message: copy.orgAccessDeniedBody,
-        title: copy.orgAccessDeniedTitle
+        message: copy.orgAccessDenied.message,
+        title: copy.orgAccessDenied.title
       }
     case 'monthly_cap_exceeded': {
       const remaining = refusal.payload?.remainingUsd
 
       return {
         action: portalAction(refusal.portalUrl),
-        message: remaining != null ? copy.spendCapReachedWithHeadroom(String(remaining)) : copy.spendCapReachedBody,
-        title: copy.spendCapReachedTitle
+        message:
+          remaining != null
+            ? copy.monthlyCapExceeded.messageHeadroom(remaining)
+            : copy.monthlyCapExceeded.messageReached,
+        title: copy.monthlyCapExceeded.title
       }
     }
 
@@ -104,50 +113,50 @@ export const resolveRefusal = (
     case 'temporarily_unavailable':
       return {
         action: { type: 'retry' },
-        message: copy.tooManyChargesBody(retrySuffix(refusal, copy)),
-        title: copy.tooManyChargesTitle
+        message: retryMessage(refusal, copy),
+        title: copy.rateLimited.title
       }
 
     case 'stripe_unavailable':
       return {
         action: { type: 'retry' },
-        message: copy.stripeTroubleBody(retrySuffix(refusal, copy)),
-        title: copy.stripeTroubleTitle
+        message: stripeRetryMessage(refusal, copy),
+        title: copy.stripeUnavailable.title
       }
 
     case 'upgrade_cap_exceeded':
       return {
         action: { type: 'none' },
-        message: copy.dailyPlanLimitBody,
-        title: copy.dailyPlanLimitTitle
+        message: copy.upgradeCapExceeded.message,
+        title: copy.upgradeCapExceeded.title
       }
 
     case 'endpoint_unavailable':
       return {
         action: { type: 'retry' },
-        message: refusal.message || copy.endpointUnavailableBody,
-        title: copy.endpointUnavailableTitle
+        message: refusal.message || copy.endpointUnavailable.message,
+        title: copy.endpointUnavailable.title
       }
 
     case 'timeout':
       return {
         action: { type: 'retry' },
-        message: refusal.message || copy.timedOutBody,
-        title: copy.timedOutTitle
+        message: refusal.message || copy.timeout.message,
+        title: copy.timeout.title
       }
 
     case 'transport':
       return {
         action: { type: 'retry' },
-        message: refusal.message || copy.connectionFailedBody,
-        title: copy.connectionFailedTitle
+        message: refusal.message || copy.transport.message,
+        title: copy.transport.title
       }
 
     default:
       return {
         action: { type: 'none' },
-        message: refusal.message || copy.requestFailedBody,
-        title: copy.requestFailedTitle
+        message: refusal.message || copy.default.message,
+        title: copy.default.title
       }
   }
 }

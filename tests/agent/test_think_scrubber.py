@@ -113,18 +113,14 @@ class TestResetAndReentry:
     def test_reset_clears_in_block_state(self) -> None:
         s = StreamingThinkScrubber()
         s.feed("<think>hanging")
-        assert s._in_block is True
         s.reset()
-        assert s._in_block is False
         # After reset, a new turn works cleanly
         assert _drive(s, ["Hello world"]) == "Hello world"
 
     def test_reset_clears_buffered_partial_tag(self) -> None:
         s = StreamingThinkScrubber()
         s.feed("word<")
-        assert s._buf == "<"
         s.reset()
-        assert s._buf == ""
         assert _drive(s, ["fresh content"]) == "fresh content"
 
 
@@ -142,9 +138,7 @@ class TestFlushBehaviour:
         """
         s = StreamingThinkScrubber()
         assert s.feed("word") == "word"
-        assert s._last_emitted_ended_newline is False
         assert s.flush() == ""
-        assert s._last_emitted_ended_newline is True
         assert (
             _drive(s, ["<think>", "secret reasoning", "</think>", "Visible answer"])
             == "Visible answer"
@@ -155,7 +149,6 @@ class TestFlushBehaviour:
         s = StreamingThinkScrubber()
         s.feed("word<")
         assert s.flush() == "<"
-        assert s._last_emitted_ended_newline is True
         assert _drive(s, ["<think>hidden</think>Hello"]) == "Hello"
 
 
@@ -191,44 +184,37 @@ class TestRealisticStreaming:
         assert _drive(s, deltas) == "Hello world how are you?"
 
 
-class TestUnicodeCaseFoldingOffsets:
-    """R2-07: characters whose str.lower() expands length (e.g. 'İ' -> 'i\\u0307')
-    must never shift tag offsets or corrupt visible text."""
+class TestChineseReasoningTags:
+    """MiniMax-M3 emits Chinese reasoning tags (#43827); both surfaces must hide them."""
 
-    def test_turkish_capital_i_inside_block_preserves_following_visible_text(self) -> None:
+    def test_split_chinese_tag_scrubbed_in_stream(self) -> None:
         s = StreamingThinkScrubber()
-        assert _drive(s, ["<think>", "İstanbul</think>Visible"]) == "Visible"
+        deltas = ["<思", "考>让我想想", "……</思考>", "\n答案是 42"]
+        assert _drive(s, deltas) == "\n答案是 42"
 
-    def test_multiple_expanding_unicode_chars_inside_block(self) -> None:
-        s = StreamingThinkScrubber()
-        assert _drive(s, ["<think>", "İİİ İstanbul</THINK>Visible"]) == "Visible"
+    def test_final_response_strip_hides_chinese_tags(self) -> None:
+        from agent.agent_runtime_helpers import strip_think_blocks
 
-    def test_expanding_unicode_prefix_before_closed_pair_no_stray_angle_bracket(self) -> None:
-        s = StreamingThinkScrubber()
-        assert _drive(s, ["İ<think>secret</think>Visible"]) == "İVisible"
-        s2 = StreamingThinkScrubber()
-        assert _drive(s2, ["İstanbul <think>İ secret</think>Visible"]) == "İstanbul Visible"
+        out = strip_think_blocks(None, "<反思>内部推理</反思>最终答案\n<推理>未闭合的推理")
+        assert "内部推理" not in out and "未闭合" not in out
+        assert "最终答案" in out
 
-    def test_expanding_unicode_before_boundary_open_tag(self) -> None:
-        s = StreamingThinkScrubber()
-        assert _drive(s, ["İ\n<think>secret", "</think>Visible"]) == "İ\nVisible"
+    def test_cli_replay_strip_hides_chinese_tags(self) -> None:
+        from cli import _strip_reasoning_tags
 
-    def test_expanding_unicode_before_orphan_close_tag(self) -> None:
-        s = StreamingThinkScrubber()
-        assert _drive(s, ["İstanbul</think>Visible"]) == "İstanbulVisible"
-        s2 = StreamingThinkScrubber()
-        assert _drive(s2, ["İstanbul</THINK>   Visible"]) == "İstanbulVisible"
+        assert _strip_reasoning_tags("<思考>secret</思考>答案") == "答案"
 
-    def test_expanding_unicode_with_partial_tag_split_across_deltas(self) -> None:
-        s = StreamingThinkScrubber()
-        assert _drive(s, ["İ<", "think>İstanbul</think>Visible"]) == "İVisible"
-        s2 = StreamingThinkScrubber()
-        assert _drive(s2, ["<think>İstanbul<", "/think>Visible"]) == "Visible"
 
-    def test_char_by_char_with_expanding_unicode(self) -> None:
+class TestNamespacedReasoningTags:
+    """MiniMax-M3 also emits the namespaced ``<mm:think>``; neither surface may deliver it."""
+
+    def test_split_namespaced_tag_scrubbed_in_stream(self) -> None:
         s = StreamingThinkScrubber()
-        text = "İstanbul\n<think>İstanbul</think>Visible"
-        assert _drive(s, list(text)) == "İstanbul\nVisible"
-        # Single-delta inline closed pair with expanding Unicode on both sides.
-        s2 = StreamingThinkScrubber()
-        assert _drive(s2, ["İstanbul<think>İstanbul</think>Visible"]) == "İstanbulVisible"
+        deltas = ["<mm:th", "ink>secret plan", "</mm:think>", "Answer."]
+        assert _drive(s, deltas) == "Answer."
+
+    def test_final_response_strip_hides_block_orphan_and_unterminated(self) -> None:
+        from agent.agent_runtime_helpers import strip_think_blocks
+
+        out = strip_think_blocks(None, "a <mm:think>hidden</mm:think> b. Report.</mm:think>Fixed.\n<mm:think>open")
+        assert out == "a  b. Report.Fixed."

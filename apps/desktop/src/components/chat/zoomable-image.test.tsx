@@ -1,15 +1,445 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { registerFloatingComposer } from '@/app/chat/composer/floating-target'
 import { I18nProvider } from '@/i18n/context'
-import { en } from '@/i18n/en'
-import { $connection } from '@/store/session'
+import { resetTranscriptLightbox } from '@/store/transcript-lightbox'
 
-import { ImageLightbox, resolveLocalImageFilePath } from './zoomable-image'
+import { ZoomableImage } from './zoomable-image'
 
-const DATA_URL = 'data:image/png;base64,iVBORw0KGgoAAAANS'
-const LOCAL_PATH = 'D:\\Deploy\\hermes\\reimu.png'
+const SRC = 'https://example.com/long-detail.png'
+const ALT = 'long detail image'
+
+async function renderImage() {
+  let result!: ReturnType<typeof render>
+  await act(async () => {
+    result = render(
+      <I18nProvider configClient={{ getConfig: async () => ({}), saveConfig: async () => ({ ok: true }) }}>
+        <ZoomableImage alt={ALT} src={SRC} />
+      </I18nProvider>
+    )
+  })
+
+  return result
+}
+
+async function openLightbox() {
+  const trigger = screen.getByAltText(ALT).closest('button')
+  expect(trigger).toBeTruthy()
+  await act(async () => {
+    fireEvent.click(trigger!)
+  })
+}
+
+function lightboxImg(): HTMLImageElement {
+  const dialog = screen.getByRole('dialog')
+
+  return within(dialog).getByRole('img') as HTMLImageElement
+}
+
+function scaleOf(img: HTMLElement): number {
+  const match = img.style.transform.match(/scale\(([0-9.]+)\)/)
+
+  return match ? parseFloat(match[1]) : 1
+}
+
+function translateX(img: HTMLElement): number {
+  const match = img.style.transform.match(/translate\(([-0-9.]+)px/)
+
+  return match ? parseFloat(match[1]) : 0
+}
+
+function percentageText(): string {
+  const node = screen.getByText(/\d+%/)
+
+  return node.textContent ?? ''
+}
+
+describe('ZoomableImage lightbox', () => {
+  let unregisterComposer: (() => void) | undefined
+
+  afterEach(() => {
+    unregisterComposer?.()
+    unregisterComposer = undefined
+    cleanup()
+    resetTranscriptLightbox()
+  })
+
+  it('opens the lightbox when the inline image is activated', async () => {
+    await renderImage()
+    await openLightbox()
+
+    expect(screen.getByRole('dialog')).toBeTruthy()
+    expect(lightboxImg()).toBeTruthy()
+  })
+
+  it('uses a compact-safe image size and a dark overlay in every mode', async () => {
+    await renderImage()
+    await openLightbox()
+
+    const overlay = document.querySelector('[data-slot="dialog-overlay"]')
+
+    expect(overlay?.classList.contains('media-lightbox-overlay')).toBe(true)
+
+    const img = lightboxImg()
+
+    expect(img.className).toContain('max-w-[calc(100vw-2rem)]')
+    expect(img.className).toContain('sm:max-w-[calc(100vw-12rem)]')
+    expect(img.className).toContain('max-h-[calc(100vh-5rem)]')
+    expect(screen.getByRole('dialog').className).toContain('max-w-[calc(100vw-2rem)]')
+  })
+
+  it.each(['Escape', 'image click'] as const)(
+    'returns focus to the transcript opener after closing via %s',
+    async closeWith => {
+      const { container } = await renderImage()
+      container.dataset.chatSurface = ''
+      container.dataset.composerSurfaceId = 'image-chat'
+      const host = globalThis.document.createElement('div')
+      host.dataset.composerOwner = 'image-chat'
+      const editor = globalThis.document.createElement('div')
+      editor.dataset.slot = 'composer-rich-input'
+      editor.tabIndex = -1
+      host.append(editor)
+      container.append(host)
+      unregisterComposer = registerFloatingComposer('image-chat', { groupId: 'image-zone', target: 'main' })
+
+      const trigger = screen.getByRole('button', { name: /open image/i })
+      fireEvent.keyDown(globalThis.document, { key: 'Tab' })
+      trigger.focus()
+      fireEvent.keyUp(trigger, { key: 'Tab' })
+      fireEvent.keyDown(trigger, { key: 'Enter' })
+      await openLightbox()
+
+      await act(async () => {
+        if (closeWith === 'Escape') {
+          fireEvent.keyDown(globalThis.document, { key: 'Escape' })
+        } else {
+          fireEvent.click(lightboxImg())
+        }
+      })
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).toBeNull()
+        expect(globalThis.document.activeElement).toBe(trigger)
+      })
+    }
+  )
+
+  it('wheel zooms toward the cursor and prevents the page from scrolling', async () => {
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    const wheel = new WheelEvent('wheel', { bubbles: true, cancelable: true, clientX: 10, clientY: 10, deltaY: -100 })
+    const preventDefault = vi.spyOn(wheel, 'preventDefault')
+
+    await act(async () => {
+      img.dispatchEvent(wheel)
+    })
+
+    expect(preventDefault).toHaveBeenCalled()
+    expect(scaleOf(img)).toBeGreaterThan(1)
+  })
+
+  it('zoom buttons update the zoom percentage', async () => {
+    await renderImage()
+    await openLightbox()
+
+    const zoomIn = screen.getByRole('button', { name: /zoom in/i })
+    const reset = screen.getByRole('button', { name: /reset/i })
+    const zoomOut = screen.getByRole('button', { name: /zoom out/i })
+
+    await act(async () => {
+      fireEvent.click(zoomIn)
+    })
+    expect(percentageText()).toBe('125%')
+
+    await act(async () => {
+      fireEvent.click(reset)
+    })
+    expect(percentageText()).toBe('100%')
+
+    await act(async () => {
+      fireEvent.click(zoomOut)
+    })
+    // 1 / 1.25 = 0.8 → 80%
+    expect(percentageText()).toBe('80%')
+  })
+
+  it('pans after zoom but does not close the lightbox', async () => {
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /zoom in/i }))
+    })
+    expect(scaleOf(img)).toBeCloseTo(1.25, 5)
+
+    await act(async () => {
+      fireEvent.pointerDown(img, { clientX: 10, clientY: 10, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerMove(img, { clientX: 60, clientY: 10, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerUp(img, { clientX: 60, clientY: 10, pointerId: 1 })
+    })
+
+    expect(translateX(img)).not.toBe(0)
+    // A pan must NOT close the lightbox.
+    expect(screen.getByRole('dialog')).toBeTruthy()
+  })
+
+  it('closes the lightbox on a clean click (no pan/pinch)', async () => {
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    await act(async () => {
+      fireEvent.click(img)
+    })
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('pinch zooms with two pointers', async () => {
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    await act(async () => {
+      fireEvent.pointerDown(img, { clientX: 100, clientY: 100, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerDown(img, { clientX: 200, clientY: 100, pointerId: 2 })
+    })
+    await act(async () => {
+      fireEvent.pointerMove(img, { clientX: 50, clientY: 100, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerMove(img, { clientX: 250, clientY: 100, pointerId: 2 })
+    })
+
+    expect(scaleOf(img)).toBeGreaterThan(1)
+
+    await act(async () => {
+      fireEvent.pointerUp(img, { clientX: 50, clientY: 100, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerUp(img, { clientX: 250, clientY: 100, pointerId: 2 })
+    })
+  })
+
+  it('recovers from pointercancel and treats the next single-pointer gesture as a pan, not a pinch', async () => {
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    // Zoom in so panning engages (pan only applies above scale 1).
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /zoom in/i }))
+    })
+    expect(scaleOf(img)).toBeCloseTo(1.25, 5)
+
+    // Start a gesture with pointer 1, then the browser cancels it (e.g. it
+    // steals the gesture for a scroll). Without cleanup the stale pointer
+    // lingers and the next pointerdown is misread as a pinch.
+    await act(async () => {
+      fireEvent.pointerDown(img, { clientX: 100, clientY: 100, pointerId: 1 })
+    })
+    await act(async () => {
+      fireEvent.pointerCancel(img, { clientX: 100, clientY: 100, pointerId: 1 })
+    })
+
+    // A fresh single pointer (id 2) should pan cleanly by 60px (100 → 160).
+    await act(async () => {
+      fireEvent.pointerDown(img, { clientX: 100, clientY: 100, pointerId: 2 })
+    })
+    await act(async () => {
+      fireEvent.pointerMove(img, { clientX: 160, clientY: 100, pointerId: 2 })
+    })
+    await act(async () => {
+      fireEvent.pointerUp(img, { clientX: 160, clientY: 100, pointerId: 2 })
+    })
+
+    // Scale is unchanged (no pinch zoom), and the image panned the expected 60px.
+    expect(scaleOf(img)).toBeCloseTo(1.25, 5)
+    expect(translateX(img)).toBeCloseTo(60, 5)
+  })
+
+  // The toolbar buttons zoom about the stage centre, and a click on the part of
+  // the image box a zoomed-out image no longer covers closes the viewer.
+  it('keeps the image centred across button zooms and closes on a click beside a zoomed-out image', async () => {
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(new DOMRect(100, 100, 400, 300))
+    await renderImage()
+    await openLightbox()
+    const img = lightboxImg()
+
+    for (const name of [/zoom in/i, /zoom in/i, /zoom out/i, /zoom out/i, /zoom out/i]) {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name }))
+      })
+    }
+
+    expect(scaleOf(img)).toBeCloseTo(0.8, 5)
+    expect(img.style.transform).toMatch(/^translate\(0px, 0px\)/)
+
+    await act(async () => {
+      fireEvent.click(img.parentElement!)
+    })
+
+    expect(screen.queryByRole('dialog')).toBeNull()
+    vi.restoreAllMocks()
+  })
+})
+
+describe('ZoomableImage gallery', () => {
+  afterEach(() => {
+    cleanup()
+    resetTranscriptLightbox()
+  })
+
+  const shown = () => (within(screen.getByRole('dialog')).getByRole('img') as HTMLImageElement).src
+
+  // The viewer owns the sideways arrows while open: a key it uses (or ignores
+  // at the gallery's end, or with no gallery) never reaches the page or dialog
+  // that rendered the thumbnails, where it would page the plugin catalog.
+  it('keeps every sideways arrow inside the viewer', async () => {
+    const outer = vi.fn()
+
+    await renderWithI18n(
+      <div onKeyDown={event => outer(event.key)}>
+        <section data-lightbox-gallery="">
+          <ZoomableImage alt="first" src="https://e.x/a.png" />
+          <ZoomableImage alt="second" src="https://e.x/b.png" />
+        </section>
+        <ZoomableImage alt="alone" src="https://e.x/z.png" />
+      </div>
+    )
+
+    await act(async () => {
+      fireEvent.click(screen.getByAltText('first').closest('button')!)
+    })
+
+    for (const key of ['ArrowLeft', 'ArrowRight', 'ArrowRight']) {
+      await act(async () => {
+        fireEvent.keyDown(screen.getByRole('dialog'), { key })
+      })
+    }
+
+    expect(shown()).toBe('https://e.x/b.png')
+    await act(async () => {
+      fireEvent.keyDown(globalThis.document, { key: 'Escape' })
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByAltText('alone').closest('button')!)
+    })
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' })
+    })
+    expect(shown()).toBe('https://e.x/z.png')
+    expect(outer).not.toHaveBeenCalledWith('ArrowLeft')
+    expect(outer).not.toHaveBeenCalledWith('ArrowRight')
+  })
+
+  // Closing lands on the thumbnail of the image the user stepped to, not on
+  // the page body (the first image's dialog, and the opener it captured, are gone).
+  it.each(['Escape', 'image click'] as const)('returns focus to the stepped-to thumbnail after %s', async closeWith => {
+    await renderWithI18n(
+      <section data-lightbox-gallery="">
+        <ZoomableImage alt="first" src="https://e.x/a.png" />
+        <ZoomableImage alt="second" src="https://e.x/b.png" />
+      </section>
+    )
+
+    const first = screen.getByAltText('first').closest('button')!
+    first.focus()
+    await act(async () => {
+      fireEvent.click(first)
+    })
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' })
+    })
+    expect(shown()).toBe('https://e.x/b.png')
+
+    await act(async () => {
+      if (closeWith === 'Escape') {
+        fireEvent.keyDown(globalThis.document, { key: 'Escape' })
+      } else {
+        fireEvent.click(within(screen.getByRole('dialog')).getByRole('img'))
+      }
+    })
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(globalThis.document.activeElement).toBe(screen.getByAltText('second').closest('button'))
+    })
+  })
+
+  // A plugin's screenshots: the open viewer steps to the neighbouring images
+  // of its own gallery; an image outside any gallery gets no step arrows.
+  it('steps through the images of its gallery with the arrows, keys and a sideways swipe', async () => {
+    await renderWithI18n(
+      <>
+        <section data-lightbox-gallery="">
+          <ZoomableImage alt="first" src="https://e.x/a.png" />
+          <ZoomableImage alt="second" src="https://e.x/b.png" />
+          <ZoomableImage alt="third" src="https://e.x/c.png" />
+        </section>
+        <ZoomableImage alt="alone" src="https://e.x/z.png" />
+      </>
+    )
+
+    await act(async () => {
+      fireEvent.click(screen.getByAltText('first').closest('button')!)
+    })
+    expect(shown()).toBe('https://e.x/a.png')
+    expect((screen.getByRole('button', { name: 'Previous image' }) as HTMLButtonElement).disabled).toBe(true)
+
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'ArrowRight' })
+    })
+    expect(shown()).toBe('https://e.x/b.png')
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Next image' }))
+    })
+    expect(shown()).toBe('https://e.x/c.png')
+    expect((screen.getByRole('button', { name: 'Next image' }) as HTMLButtonElement).disabled).toBe(true)
+
+    const swipeBack = async () => {
+      await act(async () => {
+        within(screen.getByRole('dialog')).getByRole('img').dispatchEvent(
+          new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaX: -120, deltaY: 4 })
+        )
+      })
+    }
+
+    // One swipe steps once, even while it keeps scrolling over the image it
+    // landed on; the next step needs a pause between gestures.
+    await swipeBack()
+    expect(shown()).toBe('https://e.x/b.png')
+    await swipeBack()
+    expect(shown()).toBe('https://e.x/b.png')
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 300))
+    })
+    await swipeBack()
+    expect(shown()).toBe('https://e.x/a.png')
+
+    await act(async () => {
+      fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByAltText('alone').closest('button')!)
+    })
+    expect(shown()).toBe('https://e.x/z.png')
+    expect(screen.queryByRole('button', { name: 'Next image' })).toBeNull()
+  })
+})
 
 async function renderWithI18n(ui: ReactNode) {
   let result: ReturnType<typeof render>
@@ -24,245 +454,88 @@ async function renderWithI18n(ui: ReactNode) {
   return result!
 }
 
-describe('resolveLocalImageFilePath', () => {
-  it('resolves explicit local paths and file/hermes-media URLs while ignoring remote/data URLs', () => {
-    expect(resolveLocalImageFilePath(LOCAL_PATH, DATA_URL)).toBe(LOCAL_PATH)
-    expect(resolveLocalImageFilePath(undefined, 'file:///D:/Deploy/hermes/pic.png')).toBe('D:/Deploy/hermes/pic.png')
-    expect(resolveLocalImageFilePath(undefined, 'hermes-media://stream/D%3A%5Cpic.png')).toBe('D:\\pic.png')
-    expect(resolveLocalImageFilePath(undefined, 'https://example.com/pic.png')).toBeNull()
-    expect(resolveLocalImageFilePath(undefined, DATA_URL)).toBeNull()
-  })
-})
+const THUMB = 'data:image/png;base64,dGh1bWJuYWls'
+const FULL = 'data:image/png;base64,ZnVsbHJlc29sdXRpb24='
 
-describe('ImageLightbox', () => {
-  let originalDesktop: typeof window.hermesDesktop
-  let fullscreenEl: Element | null = null
-  const copyImageFromUrl = vi.fn(async () => true)
-  const revealPath = vi.fn(async () => true)
-  const writeClipboard = vi.fn(async () => true)
-
-  const exitFullscreen = vi.fn(async () => {
-    fullscreenEl = null
-    window.document.dispatchEvent(new Event('fullscreenchange'))
-  })
-
-  beforeEach(() => {
-    fullscreenEl = null
-    copyImageFromUrl.mockClear()
-    revealPath.mockClear()
-    writeClipboard.mockClear()
-    exitFullscreen.mockClear()
-    originalDesktop = window.hermesDesktop
-    Object.defineProperty(window, 'hermesDesktop', {
-      configurable: true,
-      value: { copyImageFromUrl, revealPath, writeClipboard }
-    })
-    Object.defineProperty(window.document, 'fullscreenElement', {
-      configurable: true,
-      get: () => fullscreenEl
-    })
-    Object.defineProperty(window.document, 'exitFullscreen', {
-      configurable: true,
-      value: exitFullscreen
-    })
-    $connection.set({ mode: 'local', profile: 'default' } as never)
-  })
-
+describe('ZoomableImage zoomSrc', () => {
   afterEach(() => {
     cleanup()
-    $connection.set(null)
-    Object.defineProperty(window, 'hermesDesktop', {
-      configurable: true,
-      value: originalDesktop
+    resetTranscriptLightbox()
+  })
+
+  it('paints the bounded src inline but enlarges the full-resolution zoomSrc (#93204)', async () => {
+    await renderWithI18n(<ZoomableImage alt="shot" src={THUMB} zoomSrc={FULL} />)
+
+    // Inline stays the cheap thumbnail — no multi-MB paint.
+    const inline = screen.getByAltText('shot') as HTMLImageElement
+    expect(inline.getAttribute('src')).toBe(THUMB)
+
+    // Click to zoom: the lightbox must show the original, not the thumbnail.
+    fireEvent.click(inline)
+
+    await waitFor(() => {
+      const full = screen.getAllByAltText('shot').find(img => img.getAttribute('src') === FULL)
+      expect(full).toBeDefined()
+    })
+
+    expect(screen.queryAllByAltText('shot').some(img => img.getAttribute('src') === THUMB)).toBe(true)
+  })
+
+  it('falls back to src for the lightbox when no zoomSrc is given', async () => {
+    await renderWithI18n(<ZoomableImage alt="shot" src={THUMB} />)
+
+    fireEvent.click(screen.getByAltText('shot'))
+
+    await waitFor(() => {
+      // Both inline and lightbox use src — backward compatible with callers that
+      // pass a single source.
+      expect(screen.getAllByAltText('shot').every(img => img.getAttribute('src') === THUMB)).toBe(true)
     })
   })
 
-  it('supports button zoom, wheel zoom, double-click zoom, drag panning, and reset', async () => {
-    const onOpenChange = vi.fn()
+  // #123018: transcript rows remount routinely while a turn streams (render-
+  // budget slice recycling, markdown AST re-parse). The open flag lives in a
+  // store keyed by source identity, so a remounted row re-presents its own
+  // open lightbox instead of dropping it.
+  it('re-presents an open lightbox after the row unmounts and remounts (#123018)', async () => {
+    const { unmount } = await renderWithI18n(<ZoomableImage alt="shot" src={THUMB} zoomSrc={FULL} />)
 
-    await renderWithI18n(
-      <ImageLightbox
-        alt="Reimu"
-        copy={en.desktop}
-        filePath={LOCAL_PATH}
-        onClick={vi.fn()}
-        onOpenChange={onOpenChange}
-        open
-        saving={false}
-        src={DATA_URL}
-      />
-    )
+    fireEvent.click(screen.getByAltText('shot'))
 
-    const img = await screen.findByRole('img', { name: 'Reimu' })
-    const stage = window.document.querySelector<HTMLElement>('[data-slot="image-lightbox-stage"]')!
+    await waitFor(() => {
+      expect(screen.getAllByAltText('shot').some(img => img.getAttribute('src') === FULL)).toBe(true)
+    })
 
-    expect(screen.getByText('100%')).toBeDefined()
+    // The row recycles — component-local state dies with it.
+    unmount()
+    await renderWithI18n(<ZoomableImage alt="shot" src={THUMB} zoomSrc={FULL} />)
 
-    // Zoom in via button
-    fireEvent.click(screen.getByRole('button', { name: en.ui.zoom.zoomIn }))
-    expect(screen.getByText('125%')).toBeDefined()
-
-    // Wheel zoom in
-    fireEvent(stage, new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: -120 }))
-    expect(screen.getByText('144%')).toBeDefined()
-
-    // Drag pan while zoomed; releasing drag must not close the lightbox.
-    fireEvent.pointerDown(stage, { button: 0, clientX: 100, clientY: 100, pointerId: 1 })
-    fireEvent.pointerMove(stage, { clientX: 145, clientY: 130, pointerId: 1 })
-    fireEvent.pointerUp(stage, { clientX: 145, clientY: 130, pointerId: 1 })
-    fireEvent.click(stage)
-
-    expect(img.style.transform).toContain('translate3d(45px, 30px, 0)')
-    expect(onOpenChange).not.toHaveBeenCalled()
-
-    // Double-click resets back to 100%, then double-click again zooms to 220%.
-    fireEvent.doubleClick(img)
-    expect(screen.getByText('100%')).toBeDefined()
-
-    fireEvent.doubleClick(img)
-    expect(screen.getByText('220%')).toBeDefined()
-
-    // Reset via keyboard '0'
-    fireEvent.keyDown(window, { key: '0' })
-    expect(screen.getByText('100%')).toBeDefined()
+    await waitFor(() => {
+      expect(screen.getAllByAltText('shot').some(img => img.getAttribute('src') === FULL)).toBe(true)
+    })
   })
 
-  it('toggles native HTML5 fullscreen and exits fullscreen before closing on Escape', async () => {
-    const onOpenChange = vi.fn()
-
+  it('keeps only one preview open at a time and only the owning row can close it', async () => {
     await renderWithI18n(
-      <ImageLightbox
-        alt="Reimu"
-        copy={en.desktop}
-        filePath={LOCAL_PATH}
-        onClick={vi.fn()}
-        onOpenChange={onOpenChange}
-        open
-        saving={false}
-        src={DATA_URL}
-      />
+      <>
+        <ZoomableImage alt="one" src={THUMB} zoomSrc={FULL} />
+        <ZoomableImage alt="two" src={THUMB} zoomSrc={THUMB} />
+      </>
     )
 
-    const stage = window.document.querySelector<HTMLElement>('[data-slot="image-lightbox-stage"]')!
+    fireEvent.click(screen.getAllByAltText('one')[0]!)
 
-    const requestFullscreen = vi.fn(async () => {
-      fullscreenEl = stage
-      window.document.dispatchEvent(new Event('fullscreenchange'))
+    await waitFor(() => {
+      expect(screen.getAllByAltText('one').some(img => img.getAttribute('src') === FULL)).toBe(true)
     })
 
-    Object.defineProperty(stage, 'requestFullscreen', { configurable: true, value: requestFullscreen })
+    // Opening the second preview replaces the first — same one-at-a-time UX
+    // as the component-local flag.
+    fireEvent.click(screen.getAllByAltText('two')[0]!)
 
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: en.desktop.enterFullscreen }))
+    await waitFor(() => {
+      expect(screen.getAllByAltText('two').some(img => img.getAttribute('src') === THUMB)).toBe(true)
+      expect(screen.queryAllByAltText('one').every(img => img.getAttribute('src') !== FULL)).toBe(true)
     })
-
-    expect(requestFullscreen).toHaveBeenCalledTimes(1)
-    expect(stage.getAttribute('data-fullscreen')).toBe('true')
-
-    // First Escape exits fullscreen without closing the dialog.
-    await act(async () => {
-      fireEvent.keyDown(window.document, { key: 'Escape' })
-    })
-
-    expect(exitFullscreen).toHaveBeenCalledTimes(1)
-    expect(onOpenChange).not.toHaveBeenCalled()
-    expect(stage.getAttribute('data-fullscreen')).toBe('false')
-
-    // Second Escape closes the lightbox.
-    await act(async () => {
-      fireEvent.keyDown(window.document, { key: 'Escape' })
-    })
-
-    expect(onOpenChange).toHaveBeenCalledWith(false)
-  })
-
-  it('portals context menu inside the fullscreen stage and runs copy image & reveal location', async () => {
-    const onOpenChange = vi.fn()
-
-    await renderWithI18n(
-      <ImageLightbox
-        alt="Reimu"
-        copy={en.desktop}
-        filePath={LOCAL_PATH}
-        onClick={vi.fn()}
-        onOpenChange={onOpenChange}
-        open
-        saving={false}
-        src={DATA_URL}
-      />
-    )
-
-    const stage = window.document.querySelector<HTMLElement>('[data-slot="image-lightbox-stage"]')!
-    const img = await screen.findByRole('img', { name: 'Reimu' })
-
-    const requestFullscreen = vi.fn(async () => {
-      fullscreenEl = stage
-      window.document.dispatchEvent(new Event('fullscreenchange'))
-    })
-
-    Object.defineProperty(stage, 'requestFullscreen', { configurable: true, value: requestFullscreen })
-
-    // Enter fullscreen first
-    await act(async () => {
-      fireEvent.keyDown(window, { key: 'f' })
-    })
-    expect(stage.getAttribute('data-fullscreen')).toBe('true')
-
-    // Open right-click menu on the image while in fullscreen
-    await act(async () => {
-      fireEvent.contextMenu(img)
-    })
-
-    const copyItem = await screen.findByRole('menuitem', { name: en.desktop.copyImage })
-    const revealItem = screen.getByRole('menuitem', { name: en.desktop.revealImageLocation })
-
-    // Context menu MUST live inside the fullscreen stage so Chromium's Top Layer renders it.
-    expect(stage.contains(copyItem)).toBe(true)
-    expect(stage.contains(revealItem)).toBe(true)
-
-    // Copy image stays in fullscreen and keeps lightbox open.
-    await act(async () => {
-      fireEvent.click(copyItem)
-    })
-
-    await waitFor(() => expect(copyImageFromUrl).toHaveBeenCalledWith(DATA_URL))
-    expect(onOpenChange).not.toHaveBeenCalled()
-
-    // Re-open context menu and click Open image location: exits fullscreen and reveals path.
-    await act(async () => {
-      fireEvent.contextMenu(img)
-    })
-    const revealAgain = await screen.findByRole('menuitem', { name: en.desktop.revealImageLocation })
-    await act(async () => {
-      fireEvent.click(revealAgain)
-    })
-
-    await waitFor(() => expect(revealPath).toHaveBeenCalledWith(LOCAL_PATH))
-    expect(exitFullscreen).toHaveBeenCalledTimes(1)
-  })
-
-  it('hides reveal-location for remote URLs without a local file path', async () => {
-    await renderWithI18n(
-      <ImageLightbox
-        alt="Remote"
-        copy={en.desktop}
-        onClick={vi.fn()}
-        onOpenChange={vi.fn()}
-        open
-        saving={false}
-        src="https://example.com/photo.png"
-      />
-    )
-
-    const img = await screen.findByRole('img', { name: 'Remote' })
-
-    expect(screen.queryByRole('button', { name: en.desktop.revealImageLocation })).toBeNull()
-
-    await act(async () => {
-      fireEvent.contextMenu(img)
-    })
-
-    expect(await screen.findByRole('menuitem', { name: en.desktop.copyImage })).toBeDefined()
-    expect(screen.queryByRole('menuitem', { name: en.desktop.revealImageLocation })).toBeNull()
   })
 })

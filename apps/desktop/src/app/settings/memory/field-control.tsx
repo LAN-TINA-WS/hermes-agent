@@ -3,7 +3,6 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { Tip } from '@/components/ui/tooltip'
-import { type Locale, type Translations, useI18n } from '@/i18n'
 import { Check, Info } from '@/lib/icons'
 import type { MemoryProviderField } from '@/types/hermes'
 
@@ -12,48 +11,8 @@ import { CONTROL_TEXT } from '../constants'
 // Fade the placeholder well below set values so example text never reads as data.
 const FIELD_INPUT = `font-mono ${CONTROL_TEXT} placeholder:text-muted-foreground/45`
 
-type MemoryFieldCopyMap = Translations['settings']['memoryConfig']['fields']
-
-export function localizeMemoryField(
-  provider: string,
-  field: MemoryProviderField,
-  fieldsMap: MemoryFieldCopyMap,
-  locale: Locale = 'zh'
-): MemoryProviderField {
-  if (locale === 'en') {
-    return field
-  }
-
-  const copy = fieldsMap[`${provider}.${field.key}`] ?? fieldsMap[field.key]
-
-  if (!copy) {
-    return field
-  }
-
-  return {
-    ...field,
-    label: copy.label ?? field.label,
-    description: copy.description ?? field.description,
-    ...(copy.info !== undefined ? { info: copy.info } : {}),
-    placeholder: copy.placeholder ?? field.placeholder,
-    options: field.options.map(option => {
-      const optCopy = copy.options?.[option.value]
-
-      return optCopy
-        ? {
-            ...option,
-            label: optCopy.label ?? option.label,
-            description: optCopy.description ?? option.description
-          }
-        : option
-    })
-  }
-}
-
 // Field label with an optional info tooltip, shared by the panel and modal rows.
 export function FieldTitle({ field }: { field: MemoryProviderField }) {
-  const { t } = useI18n()
-
   if (!field.info) {
     return <>{field.label}</>
   }
@@ -62,10 +21,7 @@ export function FieldTitle({ field }: { field: MemoryProviderField }) {
     <span className="inline-flex items-center gap-1.5">
       {field.label}
       <Tip className="max-w-60 font-normal leading-snug whitespace-normal" label={field.info}>
-        <Info
-          aria-label={t.settings.memoryConfig.aboutFieldAria(field.label)}
-          className="size-3.5 text-muted-foreground/70"
-        />
+        <Info aria-label={`About ${field.label}`} className="size-3.5 text-muted-foreground/70" />
       </Tip>
     </span>
   )
@@ -85,9 +41,6 @@ export function FieldControl({
   // controls commit on blur. Absent (the modal), edits stay drafts until Save.
   onCommit?: (value: string) => void
 }) {
-  const { t } = useI18n()
-  const mc = t.settings.memoryConfig
-
   const set = (next: string) => {
     onChange(next)
     onCommit?.(next)
@@ -150,14 +103,14 @@ export function FieldControl({
           className={`w-full ${FIELD_INPUT}`}
           onBlur={commitDraft}
           onChange={event => onChange(event.target.value)}
-          placeholder={field.is_set ? mc.secretKeepPlaceholder : field.placeholder}
+          placeholder={field.is_set ? 'Leave blank to keep current value' : field.placeholder}
           type="password"
           value={value}
         />
         {field.is_set && (
           <span className="inline-flex items-center gap-1 self-start font-mono text-[0.65rem] text-(--ui-text-tertiary)">
             <Check className="size-3 text-(--ui-accent-secondary)" />
-            {mc.secretSetBadge}
+            set
           </span>
         )}
       </div>

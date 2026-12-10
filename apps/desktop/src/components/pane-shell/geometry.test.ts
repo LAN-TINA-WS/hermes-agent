@@ -1,55 +1,65 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+// @vitest-environment jsdom
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import {
-  beginLayoutTransition,
-  beginSashDrag,
-  endLayoutTransition,
-  endSashDrag,
-  isLayoutTransitioning,
-  subscribeLayoutTransitionEnd,
-  subscribeLayoutTransitionStart
-} from './geometry'
+import { publishWorkspaceGeometry } from './geometry'
 
-afterEach(() => {
-  while (isLayoutTransitioning()) {
-    endLayoutTransition()
-    endSashDrag()
-  }
+class TestResizeObserver {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+}
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', TestResizeObserver)
+  window.document.documentElement.style.removeProperty('--browser-ui-scale')
+  window.document.documentElement.style.removeProperty('--workspace-left')
+  window.document.documentElement.style.removeProperty('--workspace-right')
 })
 
-describe('pane-shell layout transition subscriptions', () => {
-  it('brackets nested layout transitions and sash drags with single start and end notifications', () => {
-    const onStart = vi.fn()
-    const onEnd = vi.fn()
+afterEach(() => {
+  window.document.body.innerHTML = ''
+  window.document.documentElement.style.removeProperty('--browser-ui-scale')
+  window.document.documentElement.style.removeProperty('--workspace-left')
+  window.document.documentElement.style.removeProperty('--workspace-right')
+  vi.restoreAllMocks()
+  vi.unstubAllGlobals()
+})
 
-    const unsubStart = subscribeLayoutTransitionStart(onStart)
-    const unsubEnd = subscribeLayoutTransitionEnd(onEnd)
+describe('publishWorkspaceGeometry under Webapp CSS zoom', () => {
+  it.each([
+    { innerWidth: 1250, left: 350, right: 875, scale: 1.25, expectedLeft: '280px', expectedRight: '300px' },
+    { innerWidth: 1000, left: 224, right: 696, scale: 0.8, expectedLeft: '280px', expectedRight: '380px' }
+  ])(
+    'publishes --workspace-left/right in layout CSS px at scale $scale',
+    ({ expectedLeft, expectedRight, innerWidth, left, right, scale }) => {
+      window.document.documentElement.style.setProperty('--browser-ui-scale', String(scale))
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: innerWidth })
 
-    expect(isLayoutTransitioning()).toBe(false)
+      const workspace = window.document.createElement('div')
+      workspace.setAttribute('data-session-anchor', 'workspace')
+      Object.defineProperty(workspace, 'currentCSSZoom', { configurable: true, value: scale })
+      workspace.getBoundingClientRect = () =>
+        ({
+          bottom: 600,
+          height: 600,
+          left,
+          right,
+          toJSON: () => ({}),
+          top: 0,
+          width: right - left,
+          x: left,
+          y: 0
+        }) as DOMRect
+      window.document.body.appendChild(workspace)
 
-    beginLayoutTransition()
-    expect(isLayoutTransitioning()).toBe(true)
-    expect(onStart).toHaveBeenCalledTimes(1)
-    expect(onEnd).not.toHaveBeenCalled()
+      const stop = publishWorkspaceGeometry()
 
-    // Overlapping transition / sash drag must not double-fire start or prematurely fire end.
-    beginSashDrag()
-    expect(onStart).toHaveBeenCalledTimes(1)
-
-    endLayoutTransition()
-    expect(isLayoutTransitioning()).toBe(true)
-    expect(onEnd).not.toHaveBeenCalled()
-
-    endSashDrag()
-    expect(isLayoutTransitioning()).toBe(false)
-    expect(onEnd).toHaveBeenCalledTimes(1)
-
-    unsubStart()
-    unsubEnd()
-
-    beginLayoutTransition()
-    endLayoutTransition()
-    expect(onStart).toHaveBeenCalledTimes(1)
-    expect(onEnd).toHaveBeenCalledTimes(1)
-  })
+      try {
+        expect(window.document.documentElement.style.getPropertyValue('--workspace-left')).toBe(expectedLeft)
+        expect(window.document.documentElement.style.getPropertyValue('--workspace-right')).toBe(expectedRight)
+      } finally {
+        stop()
+      }
+    }
+  )
 })

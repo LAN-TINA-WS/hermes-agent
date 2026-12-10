@@ -1,56 +1,68 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
-import { createClientSessionState } from '@/lib/chat-runtime'
-
-import { $modelPresets, applyModelPreset, getModelPreset, modelPresetKey, setModelPreset } from './model-presets'
-import { clearNotifications } from './notifications'
+import { $modelPresets, applyModelPreset, getModelPreset, setModelPreset } from './model-presets'
 import {
   $currentFastMode,
   $currentReasoningEffort,
-  setActiveSessionId,
+  $currentServiceTier,
   setCurrentFastMode,
-  setCurrentReasoningEffort
+  setCurrentReasoningEffort,
+  setCurrentServiceTier
 } from './session'
-import {
-  $sessionStates,
-  $sessionTileDelegate,
-  clearAllSessionStates,
-  publishSessionState,
-  setSessionTileDelegate
-} from './session-states'
+import { type SessionTileDelegate, setSessionTileDelegate } from './session-states'
 
 describe('model presets', () => {
   beforeEach(() => {
     $modelPresets.set({})
-    setActiveSessionId(null)
     setCurrentFastMode(false)
     setCurrentReasoningEffort('')
-    clearAllSessionStates()
-    clearNotifications()
-    $sessionTileDelegate.set(null)
-  })
-
-  afterEach(() => {
-    setActiveSessionId(null)
-    clearAllSessionStates()
-    clearNotifications()
-    $sessionTileDelegate.set(null)
+    setCurrentServiceTier('')
   })
 
   it('round-trips a preset and merges patches without dropping prior fields', () => {
     setModelPreset('anthropic', 'claude-opus-4-8', { effort: 'high' })
     setModelPreset('anthropic', 'claude-opus-4-8', { fast: true })
 
-    expect(getModelPreset('anthropic', 'claude-opus-4-8')).toEqual({ effort: 'high', fast: true })
+    expect(getModelPreset('anthropic', 'claude-opus-4-8')).toEqual({
+      effort: 'high',
+      fast: true,
+      serviceTier: 'priority'
+    })
   })
 
   it('returns an empty preset for unknown models', () => {
     expect(getModelPreset('x', 'y')).toEqual({})
   })
 
-  it('keys by provider::model', () => {
-    expect(modelPresetKey('openai', 'gpt-5.5')).toBe('openai::gpt-5.5')
+  it('keeps Ultrafast distinct and a later legacy Fast edit selects priority', async () => {
+    const calls: unknown[] = []
+
+    const request = async <T>(method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      return {} as T
+    }
+
+    setModelPreset('openai-codex', 'gpt-6-astra', { serviceTier: 'ultrafast', effort: 'ultra' })
+    await applyModelPreset(getModelPreset('openai-codex', 'gpt-6-astra'), {
+      failMessage: 'failed',
+      request,
+      sessionId: 'session-a'
+    })
+    expect($currentServiceTier.get()).toBe('ultrafast')
+    expect(calls).toContainEqual({
+      method: 'config.set',
+      params: { key: 'fast', session_id: 'session-a', value: 'ultrafast' }
+    })
+    setModelPreset('openai-codex', 'gpt-6-astra', { fast: true })
+    expect(getModelPreset('openai-codex', 'gpt-6-astra')).toEqual({
+      effort: 'ultra',
+      fast: true,
+      serviceTier: 'priority'
+    })
+    await applyModelPreset({ serviceTier: 'normal' }, { failMessage: 'failed', request, sessionId: null })
+    expect($currentServiceTier.get()).toBe('normal')
+    expect($currentFastMode.get()).toBe(false)
   })
 
   it('pushes only the provided dimensions to the gateway', async () => {
@@ -84,103 +96,40 @@ describe('model presets', () => {
     expect(calls).toEqual([])
   })
 
-  it('patches $sessionStates on primary sessions so PRIMARY_SESSION_VIEW updates even without session.info, and rolls back on error', async () => {
-    setActiveSessionId('rt-primary')
-    setCurrentReasoningEffort('medium')
-    setCurrentFastMode(false)
-    publishSessionState('rt-primary', {
-      ...createClientSessionState('stored-primary'),
-      fast: false,
-      reasoningEffort: 'medium'
-    })
+  it('does not paint globals or session slice when isCurrent is already false', async () => {
+    const calls: unknown[] = []
 
-    setSessionTileDelegate({
-      archiveSession: vi.fn(),
-      branchSession: vi.fn(),
-      deleteSession: vi.fn(),
-      executeSlash: vi.fn(),
-      interruptSession: vi.fn(),
-      resumeTile: vi.fn(),
-      submitToSession: vi.fn(),
-      updateSession: (id, updater) => {
-        const current = $sessionStates.get()[id] ?? createClientSessionState('stored-primary')
-        const next = updater(current)
-        publishSessionState(id, next)
+    const request = async <T>(method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
 
-        return next
-      }
-    })
+      return {} as T
+    }
 
-    const request = vi.fn(async () => ({}) as never)
+    const updateSession = vi.fn()
+    setSessionTileDelegate({ updateSession } as unknown as SessionTileDelegate)
 
-    await applyModelPreset(
-      { effort: 'max', fast: true },
-      { failMessage: 'failed', primary: true, request, sessionId: 'rt-primary' }
-    )
+    try {
+      setCurrentReasoningEffort('high')
+      setCurrentFastMode(false)
+      setCurrentServiceTier('normal')
 
-    expect($sessionStates.get()['rt-primary']).toMatchObject({ fast: true, reasoningEffort: 'max' })
-    expect(PRIMARY_SESSION_VIEW.$reasoningEffort.get()).toBe('max')
-    expect(PRIMARY_SESSION_VIEW.$fast.get()).toBe(true)
+      await applyModelPreset(
+        { effort: 'low', fast: true, serviceTier: 'priority' },
+        {
+          failMessage: 'x',
+          isCurrent: () => false,
+          request,
+          sessionId: 's1'
+        }
+      )
 
-    // Failure on reasoning rolls back both primary atoms and $sessionStates[sessionId].
-    request.mockRejectedValueOnce(new Error('gateway rejected'))
-
-    await applyModelPreset(
-      { effort: 'low', fast: false },
-      { failMessage: 'failed', primary: true, request, sessionId: 'rt-primary' }
-    )
-
-    expect($currentReasoningEffort.get()).toBe('max')
-    expect($currentFastMode.get()).toBe(true)
-    expect($sessionStates.get()['rt-primary']).toMatchObject({ fast: true, reasoningEffort: 'max' })
-    expect(PRIMARY_SESSION_VIEW.$reasoningEffort.get()).toBe('max')
-    expect(PRIMARY_SESSION_VIEW.$fast.get()).toBe(true)
-  })
-
-  it('rolls back an optimistically created $sessionStates slice when no prior slice existed', async () => {
-    setActiveSessionId('rt-unseeded')
-    setCurrentReasoningEffort('medium')
-    setCurrentFastMode(false)
-
-    setSessionTileDelegate({
-      archiveSession: vi.fn(),
-      branchSession: vi.fn(),
-      deleteSession: vi.fn(),
-      executeSlash: vi.fn(),
-      interruptSession: vi.fn(),
-      resumeTile: vi.fn(),
-      submitToSession: vi.fn(),
-      updateSession: (id, updater) => {
-        const current = $sessionStates.get()[id] ?? createClientSessionState('stored-unseeded')
-        const next = updater(current)
-        publishSessionState(id, next)
-
-        return next
-      }
-    })
-
-    const request = vi.fn(async () => {
-      throw new Error('gateway rejected')
-    })
-
-    // Primary with no prior $sessionStates entry falls back to prev primary atoms on rollback.
-    await applyModelPreset(
-      { effort: 'high', fast: true },
-      { failMessage: 'failed', primary: true, request, sessionId: 'rt-unseeded' }
-    )
-
-    expect($currentReasoningEffort.get()).toBe('medium')
-    expect($currentFastMode.get()).toBe(false)
-    expect($sessionStates.get()['rt-unseeded']).toMatchObject({ fast: false, reasoningEffort: 'medium' })
-    expect(PRIMARY_SESSION_VIEW.$reasoningEffort.get()).toBe('medium')
-    expect(PRIMARY_SESSION_VIEW.$fast.get()).toBe(false)
-
-    // Tile with no prior $sessionStates entry falls back to '' / false on rollback.
-    await applyModelPreset(
-      { effort: 'max', fast: true },
-      { failMessage: 'failed', primary: false, request, sessionId: 'rt-tile-unseeded' }
-    )
-
-    expect($sessionStates.get()['rt-tile-unseeded']).toMatchObject({ fast: false, reasoningEffort: '' })
+      expect($currentReasoningEffort.get()).toBe('high')
+      expect($currentFastMode.get()).toBe(false)
+      expect($currentServiceTier.get()).toBe('normal')
+      expect(updateSession).not.toHaveBeenCalled()
+      expect(calls).toEqual([])
+    } finally {
+      setSessionTileDelegate(null as unknown as SessionTileDelegate)
+    }
   })
 })

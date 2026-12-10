@@ -18,25 +18,23 @@ import { type RefObject, useLayoutEffect, useRef } from 'react'
  * common ancestor resizes, and each of those is a separate trip through the
  * observer machinery. A single shared observer batches the same work into one
  * delivery carrying many entries.
+ *
+ * Measured on a sash drag with five mounted session tiles (~100 user bubbles):
+ * 2,600 callbacks across 40 pointermoves — 65 separate callbacks per frame,
+ * each carrying exactly one entry — and 977ms of script time attributed to
+ * this file. Batching collapses that to one callback per frame.
  */
 
 type Handler = (entries: readonly ResizeObserverEntry[]) => void
-type ObservedTarget = Element | null | RefObject<Element | null>
 
 /** Live target → handler routing for the shared observer. */
 const handlers = new WeakMap<Element, Set<Handler>>()
-/** Latest ResizeObserverEntry seen per observed element (for co-observers). */
-const lastEntries = new WeakMap<Element, ResizeObserverEntry>()
 
 let shared: null | ResizeObserver = null
 
 function sharedObserver(): null | ResizeObserver {
   if (typeof ResizeObserver === 'undefined') {
     return null
-  }
-
-  if (shared && !(shared instanceof ResizeObserver)) {
-    shared = null
   }
 
   if (!shared) {
@@ -47,7 +45,6 @@ function sharedObserver(): null | ResizeObserver {
       const byHandler = new Map<Handler, ResizeObserverEntry[]>()
 
       for (const entry of entries) {
-        lastEntries.set(entry.target, entry)
         const targets = handlers.get(entry.target)
 
         if (!targets) {
@@ -74,161 +71,64 @@ function sharedObserver(): null | ResizeObserver {
   return shared
 }
 
-function resolveElement(target: ObservedTarget): Element | null {
-  if (!target) {
-    return null
-  }
-
-  return 'current' in target ? target.current : target
-}
-
-function sameElements(a: readonly Element[], b: readonly Element[]): boolean {
-  if (a.length !== b.length) {
-    return false
-  }
-
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) {
-      return false
-    }
-  }
-
-  return true
-}
-
 export function useResizeObserver(
   onResize: (entries: readonly ResizeObserverEntry[]) => void,
-  ...refs: readonly ObservedTarget[]
+  ...refs: readonly RefObject<Element | null>[]
 ) {
-  const activeRef = useRef<{ elements: Element[]; handler: Handler | null; raf: number }>({
-    elements: [],
-    handler: null,
-    raf: 0
-  })
+  const refsRef = useRef(refs)
+  refsRef.current = refs
 
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- diffs resolved elements so conditional mounts are picked up without churning unchanged targets
   useLayoutEffect(() => {
     const observer = sharedObserver()
-    const nextElements: Element[] = []
-
-    for (const ref of refs) {
-      const el = resolveElement(ref)
-
-      if (el && !nextElements.includes(el)) {
-        nextElements.push(el)
-      }
-    }
 
     if (!observer) {
-      if (activeRef.current.handler !== onResize || !sameElements(activeRef.current.elements, nextElements)) {
-        activeRef.current.handler = onResize
-        activeRef.current.elements = nextElements
-        onResize([])
+      onResize([])
+
+      return
+    }
+
+    const observed: Element[] = []
+
+    for (const ref of refsRef.current) {
+      const element = ref.current
+
+      if (!element) {
+        continue
       }
 
-      return
-    }
-
-    if (activeRef.current.handler === onResize && sameElements(activeRef.current.elements, nextElements)) {
-      return
-    }
-
-    // Tear down prior registrations for this hook instance.
-    if (activeRef.current.raf) {
-      cancelAnimationFrame(activeRef.current.raf)
-      activeRef.current.raf = 0
-    }
-
-    if (activeRef.current.handler) {
-      for (const element of activeRef.current.elements) {
-        const set = handlers.get(element)
-
-        if (!set) {
-          continue
-        }
-
-        set.delete(activeRef.current.handler)
-
-        if (set.size === 0) {
-          handlers.delete(element)
-          lastEntries.delete(element)
-          observer.unobserve(element)
-        }
-      }
-    }
-
-    activeRef.current.handler = onResize
-    activeRef.current.elements = nextElements
-
-    if (nextElements.length === 0) {
-      return
-    }
-
-    const coObservedEntries: ResizeObserverEntry[] = []
-
-    for (const element of nextElements) {
       const existing = handlers.get(element)
 
       if (existing) {
         existing.add(onResize)
-        const cached = lastEntries.get(element)
-
-        if (cached) {
-          coObservedEntries.push(cached)
-        }
       } else {
         handlers.set(element, new Set([onResize]))
         // Only the first handler for an element needs to register it; the
         // observer fires once per element regardless of how many care.
         observer.observe(element)
       }
+
+      observed.push(element)
     }
 
-    // Co-observers joining an already-observed element do not trigger a native
-    // ResizeObserver initial delivery if the element already fired; deliver its
-    // latest observed entry on the next animation frame.
-    if (coObservedEntries.length > 0) {
-      activeRef.current.raf = requestAnimationFrame(() => {
-        activeRef.current.raf = 0
-
-        if (activeRef.current.handler === onResize) {
-          onResize(coObservedEntries)
-        }
-      })
+    if (observed.length === 0) {
+      return
     }
-  })
-
-  useLayoutEffect(() => {
-    const state = activeRef.current
 
     return () => {
-      if (state.raf) {
-        cancelAnimationFrame(state.raf)
-        state.raf = 0
-      }
+      for (const element of observed) {
+        const set = handlers.get(element)
 
-      const observer = sharedObserver()
+        if (!set) {
+          continue
+        }
 
-      if (observer && state.handler) {
-        for (const element of state.elements) {
-          const set = handlers.get(element)
+        set.delete(onResize)
 
-          if (!set) {
-            continue
-          }
-
-          set.delete(state.handler)
-
-          if (set.size === 0) {
-            handlers.delete(element)
-            lastEntries.delete(element)
-            observer.unobserve(element)
-          }
+        if (set.size === 0) {
+          handlers.delete(element)
+          observer.unobserve(element)
         }
       }
-
-      state.elements = []
-      state.handler = null
     }
-  }, [])
+  }, [onResize])
 }

@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 
 import { SessionPickerDialog } from '@/components/session-picker'
+import { completeFlow } from '@/store/desktop-metrics'
 import { $gatewayState, $selectedStoredSessionId, $sessionPickerOpen, setSessionPickerOpen } from '@/store/session'
 
 interface SessionPickerOverlayProps {
@@ -14,15 +15,6 @@ interface SessionPickerOverlayProps {
  */
 export function SessionPickerOverlay({ onResume }: SessionPickerOverlayProps) {
   const open = useStore($sessionPickerOpen)
-
-  if (!open) {
-    return null
-  }
-
-  return <SessionPickerOverlayInner onResume={onResume} />
-}
-
-function SessionPickerOverlayInner({ onResume }: SessionPickerOverlayProps) {
   const gatewayOpen = useStore($gatewayState) === 'open'
   const activeStoredSessionId = useStore($selectedStoredSessionId)
 
@@ -34,8 +26,12 @@ function SessionPickerOverlayInner({ onResume }: SessionPickerOverlayProps) {
     <SessionPickerDialog
       activeStoredSessionId={activeStoredSessionId}
       onOpenChange={setSessionPickerOpen}
-      onResume={onResume}
-      open
+      onResume={(...args: Parameters<typeof onResume>) => {
+        completeFlow('session_picker')
+
+        return onResume(...args)
+      }}
+      open={open}
     />
   )
 }

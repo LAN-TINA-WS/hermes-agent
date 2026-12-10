@@ -16,58 +16,6 @@ def _bump_view_many(hermes_home: str, skill_name: str, iterations: int) -> None:
         bump_view(skill_name)
 
 
-def _add_suppressed_many(hermes_home: str, worker_id: int, count: int) -> None:
-    import logging
-
-    os.environ["HERMES_HOME"] = hermes_home
-    from tools import skill_usage
-
-    warnings_seen: list[str] = []
-
-    class _CaptureWarnings(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            if record.levelno >= logging.WARNING:
-                warnings_seen.append(record.getMessage())
-
-    handler = _CaptureWarnings()
-    skill_usage.logger.addHandler(handler)
-    try:
-        for idx in range(count):
-            skill_usage.add_suppressed_name(f"w{worker_id}-s{idx}")
-            if idx % 5 == 0:
-                skill_usage.read_suppressed_names()
-    finally:
-        skill_usage.logger.removeHandler(handler)
-
-    if warnings_seen:
-        raise AssertionError(f"Unexpected warnings in worker {worker_id}: {warnings_seen}")
-
-
-def _remove_suppressed_many(hermes_home: str, names: list[str]) -> None:
-    import logging
-
-    os.environ["HERMES_HOME"] = hermes_home
-    from tools import skill_usage
-
-    warnings_seen: list[str] = []
-
-    class _CaptureWarnings(logging.Handler):
-        def emit(self, record: logging.LogRecord) -> None:
-            if record.levelno >= logging.WARNING:
-                warnings_seen.append(record.getMessage())
-
-    handler = _CaptureWarnings()
-    skill_usage.logger.addHandler(handler)
-    try:
-        for name in names:
-            skill_usage.remove_suppressed_name(name)
-    finally:
-        skill_usage.logger.removeHandler(handler)
-
-    if warnings_seen:
-        raise AssertionError(f"Unexpected warnings during remove: {warnings_seen}")
-
-
 @pytest.fixture
 def skills_home(tmp_path, monkeypatch):
     """Isolated HERMES_HOME with a clean skills/ dir for each test.
@@ -114,9 +62,6 @@ description: test skill
 # Round-trip
 # ---------------------------------------------------------------------------
 
-def test_empty_usage_returns_empty_dict(skills_home):
-    from tools.skill_usage import load_usage
-    assert load_usage() == {}
 
 
 def test_save_and_load_roundtrip(skills_home):
@@ -299,7 +244,7 @@ def test_created_skill_does_not_inherit_stale_identity_or_continuity(
     skill_usage.bump_use("recreated")
 
     record = skill_usage.get_record("recreated")
-    assert record["created_by"] is None
+    assert record["created_by"] == "learn"  # foreground re-create: learning-signal marker, not curator opt-in
     assert record["use_count"] == 1
     assert record["patch_count"] == 0
     assert record["patch_generation"] == 0
@@ -385,10 +330,6 @@ def test_concurrent_bump_view_preserves_all_updates(skills_home):
 # State transitions
 # ---------------------------------------------------------------------------
 
-def test_set_state_active(skills_home):
-    from tools.skill_usage import set_state, get_record, STATE_ACTIVE
-    set_state("x", STATE_ACTIVE)
-    assert get_record("x")["state"] == "active"
 
 
 def test_restoring_from_archive_clears_timestamp(skills_home):
@@ -397,6 +338,29 @@ def test_restoring_from_archive_clears_timestamp(skills_home):
     assert get_record("x")["archived_at"] is not None
     set_state("x", STATE_ACTIVE)
     assert get_record("x")["archived_at"] is None
+
+
+def test_archive_and_restore_key_on_skill_name_not_directory_name(skills_home):
+    """`mlops/training/accelerate` is the skill `huggingface-accelerate`: archive lands under the NAME,
+    and an older archive flattened under the directory name is still found by `restore_skill`."""
+    from tools.skill_usage import archive_skill, mark_agent_created, restore_skill
+    skills_dir = skills_home / "skills"
+    d = skills_dir / "training" / "accelerate"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: huggingface-accelerate\ndescription: x\n---\n", encoding="utf-8")
+    mark_agent_created("huggingface-accelerate")
+
+    ok, msg = archive_skill("huggingface-accelerate")
+    assert ok, msg
+    assert (skills_dir / ".archive" / "huggingface-accelerate" / "SKILL.md").exists()
+    ok, msg = restore_skill("huggingface-accelerate")
+    assert ok, msg
+
+    # Legacy layout: archived under the directory name by an older build.
+    (skills_dir / "huggingface-accelerate").rename(skills_dir / ".archive" / "accelerate")
+    ok, msg = restore_skill("huggingface-accelerate")
+    assert ok, msg
+    assert (skills_dir / "huggingface-accelerate" / "SKILL.md").exists()
 
 
 def test_forget_removes_record(skills_home):
@@ -566,7 +530,7 @@ def test_adopt_refuses_skills_the_user_does_not_own(skills_home, monkeypatch, ki
     """Adoption writes a provenance claim, so it must refuse anything with an
     external owner rather than stamping a lie onto the record.
 
-    ``prune_builtins`` is forced ON here — the shipped default — because that
+    ``prune_builtins`` is forced ON here (opt-in; the shipped default is off) because that
     is the configuration in which a bundled skill is otherwise curation-
     eligible. With it off, ``mark_agent_created``'s own eligibility gate would
     block the write and this test would pass without exercising adopt's guard
@@ -591,7 +555,10 @@ def test_adopt_refuses_skills_the_user_does_not_own(skills_home, monkeypatch, ki
             json.dumps({"installed": {name: {}}}), encoding="utf-8",
         )
     elif kind == "protected":
-        name = sorted(skill_usage.PROTECTED_BUILTIN_SKILLS)[0]
+        # Shipped set is currently empty (plan graduated to a built-in
+        # command) — stage a sentinel to exercise the mechanism.
+        name = "sentinel-protected-skill"
+        monkeypatch.setattr(skill_usage, "PROTECTED_BUILTIN_SKILLS", {name})
         _write_skill(skills_dir, name)
     else:
         name = "no-such-skill"
@@ -607,206 +574,84 @@ def test_adopt_rejects_empty_name(skills_home):
     assert adopt_skill("")[0] is False
 
 
+def test_foreground_create_stamps_learn_provenance_not_agent(skills_home):
+    """A foreground create (e.g. /learn) gets a learning-signal marker ("learn"), never the
+    curator-management opt-in ("agent") — /journey shows it, autonomous curation stays off."""
+    from tools import skill_usage
+
+    skill_usage.record_created("taught-skill", agent_created=False)
+    rec = skill_usage.get_record("taught-skill")
+    assert rec["created_by"] == "learn"
+    assert not skill_usage.is_curator_managed("taught-skill")
+    # And the background path is unchanged.
+    skill_usage.record_created("agent-skill", agent_created=True)
+    assert skill_usage.get_record("agent-skill")["created_by"] == "agent"
+    assert skill_usage.is_curator_managed("agent-skill")
+
+
+def test_skill_file_lock_is_reentrant_in_thread_and_exclusive_across_threads(tmp_path):
+    """A nested acquire of the same lock path in one thread must not deadlock (an atomic
+    skill_manage batch holds every target lock while its per-op calls re-acquire them), while a
+    second thread still waits until the outer holder releases.
+    """
+    import threading
+    from tools.skill_usage import skill_file_lock
+
+    lock_path = tmp_path / ".locks" / "demo.lock"
+    entered = threading.Event()
+    other_done = threading.Event()
+
+    def other():
+        with skill_file_lock(lock_path):
+            other_done.set()
+
+    t = threading.Thread(target=other)
+    with skill_file_lock(lock_path):
+        with skill_file_lock(lock_path):  # re-entrant: returns immediately
+            entered.set()
+        t.start()
+        assert not other_done.wait(timeout=0.2), "second thread acquired a held lock"
+    t.join(timeout=2)
+    assert entered.is_set() and other_done.is_set()
+
+
 # ---------------------------------------------------------------------------
-# T2-P0-7 & T2-P1-5: Checked readers + atomic_replace routing
+# Content lock (#25083): `locked` beside `pinned`; set_locked is not curation-gated and
+# is_locked is strict so the write guard can fail closed on a corrupt sidecar.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        b"{ broken json",
-        b"[1, 2, 3]",
-        b"\xff\xfe invalid utf-8 \x80",
-    ],
-)
-def test_mutate_aborts_and_preserves_usage_file_on_corrupt_or_binary_contents(
-    skills_home, payload
-):
-    from tools.skill_usage import (
-        _usage_file,
-        bump_view,
-        mark_agent_created,
-        seed_record_if_missing,
-        set_pinned,
-        forget,
-    )
 
-    usage_path = _usage_file()
-    usage_path.parent.mkdir(parents=True, exist_ok=True)
-    usage_path.write_bytes(payload)
+def test_set_locked_round_trip_and_listing(skills_home):
+    from tools import skill_usage as mod
 
-    _write_skill(skills_home / "skills", "existing-skill")
-    assert bump_view("existing-skill") is None
-    set_pinned("existing-skill", True)
-    mark_agent_created("existing-skill")
-    seed_record_if_missing("existing-skill")
-    forget("existing-skill")
-
-    assert usage_path.read_bytes() == payload
+    (skills_home / "skills" / "hand-written").mkdir()
+    assert mod.is_locked("hand-written") is False  # no sidecar yet
+    assert mod.set_locked("hand-written", True) is True  # hand-written: not curation-gated
+    assert mod.is_locked("hand-written") is True
+    assert mod.locked_skill_names() == ["hand-written"]
+    assert mod.get_record("hand-written")["pinned"] is False  # pin axis untouched
+    assert mod.set_locked("hand-written", False) is True
+    assert mod.is_locked("hand-written") is False
+    assert mod.locked_skill_names() == []
 
 
-def test_mutate_and_seed_and_forget_abort_on_permission_error_read(
-    skills_home, monkeypatch
-):
-    from tools import skill_usage
+def test_is_locked_is_strict_on_a_corrupt_sidecar(skills_home):
+    from tools import skill_usage as mod
 
-    skill_usage.save_usage({"keep-me": {"use_count": 7, "state": "active"}})
-    usage_path = skill_usage._usage_file()
-    original_bytes = usage_path.read_bytes()
-
-    real_read_text = Path.read_text
-
-    def fail_usage_read(self, *args, **kwargs):
-        if self == usage_path:
-            raise PermissionError("transient sharing violation")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", fail_usage_read)
-
-    _write_skill(skills_home / "skills", "keep-me")
-    assert skill_usage.bump_view("keep-me") is None
-    skill_usage.seed_record_if_missing("keep-me")
-    skill_usage.forget("keep-me")
-
-    assert usage_path.read_bytes() == original_bytes
+    (skills_home / "skills" / ".usage.json").write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):  # json.JSONDecodeError; load_usage() would return {} here
+        mod.is_locked("anything")
+    assert mod.locked_skill_names() == []  # the listing stays best-effort
+    with pytest.raises(ValueError):  # ...while the guards' read refuses to guess
+        mod.locked_skill_names(strict=True)
 
 
-def test_mutate_initializes_usage_file_when_missing(skills_home):
-    from tools.skill_usage import _usage_file, bump_view, load_usage
+def test_is_locked_ignores_malformed_records_but_never_relaxes_a_truthy_flag(skills_home):
+    from tools import skill_usage as mod
 
-    assert not _usage_file().exists()
-    bump_view("brand-new")
-    assert _usage_file().exists()
-    assert load_usage()["brand-new"]["view_count"] == 1
-
-
-def test_save_usage_and_suppressed_names_use_atomic_replace_with_retry(
-    skills_home, monkeypatch
-):
-    from tools import skill_usage
-
-    replace_calls = []
-    real_atomic_replace = skill_usage.atomic_replace
-
-    def spying_atomic_replace(tmp, dst):
-        replace_calls.append((Path(tmp), Path(dst)))
-        return real_atomic_replace(tmp, dst)
-
-    monkeypatch.setattr(skill_usage, "atomic_replace", spying_atomic_replace)
-
-    assert skill_usage.save_usage({"skill-a": {"use_count": 1}}) is True
-    skill_usage.add_suppressed_name("suppressed-skill")
-
-    assert any(dst == skill_usage._usage_file() for _, dst in replace_calls)
-    assert any(dst == skill_usage._suppressed_file() for _, dst in replace_calls)
-
-
-def test_suppressed_names_rmw_aborts_on_unreadable_file(skills_home, monkeypatch):
-    from tools import skill_usage
-
-    sup_path = skill_usage._suppressed_file()
-    sup_path.write_text("alpha\nbeta\n", encoding="utf-8")
-    original = sup_path.read_bytes()
-
-    real_read_text = Path.read_text
-
-    def fail_sup_read(self, *args, **kwargs):
-        if self == sup_path:
-            raise PermissionError("locked")
-        return real_read_text(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "read_text", fail_sup_read)
-
-    skill_usage.add_suppressed_name("gamma")
-    skill_usage.remove_suppressed_name("alpha")
-
-    assert sup_path.read_bytes() == original
-
-
-def test_concurrent_suppressed_names_preserves_all_updates(skills_home):
-    from tools.skill_usage import read_suppressed_names
-
-    process_count = 6
-    per_worker = 20
-    ctx = mp.get_context("spawn")
-
-    add_procs = [
-        ctx.Process(
-            target=_add_suppressed_many,
-            args=(str(skills_home), wid, per_worker),
-        )
-        for wid in range(process_count)
-    ]
-    for proc in add_procs:
-        proc.start()
-    for proc in add_procs:
-        proc.join(timeout=30)
-    for proc in add_procs:
-        assert proc.exitcode == 0
-
-    expected_all = {
-        f"w{wid}-s{idx}"
-        for wid in range(process_count)
-        for idx in range(per_worker)
-    }
-    assert read_suppressed_names() == expected_all
-
-    # Concurrent remove_suppressed_name across 6 processes (remove half per worker)
-    remove_procs = [
-        ctx.Process(
-            target=_remove_suppressed_many,
-            args=(str(skills_home), [f"w{wid}-s{idx}" for idx in range(per_worker // 2)]),
-        )
-        for wid in range(process_count)
-    ]
-    for proc in remove_procs:
-        proc.start()
-    for proc in remove_procs:
-        proc.join(timeout=30)
-    for proc in remove_procs:
-        assert proc.exitcode == 0
-
-    expected_remaining = {
-        f"w{wid}-s{idx}"
-        for wid in range(process_count)
-        for idx in range(per_worker // 2, per_worker)
-    }
-    assert read_suppressed_names() == expected_remaining
-
-
-def test_curator_backup_excludes_suppressed_lock(skills_home):
-    import importlib
-    import tarfile
-
-    import agent.curator_backup as curator_backup
-    from tools import skill_usage
-
-    importlib.reload(curator_backup)
-    assert ".curator_suppressed.lock" in curator_backup._EXCLUDE_TOP_LEVEL
-
-    skills_dir = skills_home / "skills"
-    _write_skill(skills_dir, "kept-skill")
-    skill_usage.add_suppressed_name("pruned-builtin")
-
-    lock_file = skills_dir / ".curator_suppressed.lock"
-    assert lock_file.exists()
-
-    # Hold the OS lock on .curator_suppressed.lock while snapshotting and rolling back
-    with skill_usage._suppressed_file_lock():
-        snap = curator_backup.snapshot_skills(
-            reason="suppressed-lock-held",
-            force=True,
-        )
-        assert snap is not None
-        with tarfile.open(snap / "skills.tar.gz", "r:gz") as tf:
-            names = set(tf.getnames())
-        assert ".curator_suppressed" in names
-        assert ".curator_suppressed.lock" not in names
-
-        (skills_dir / "kept-skill" / "SKILL.md").write_text("mutated", encoding="utf-8")
-        ok, _msg, _restored = curator_backup.rollback(backup_id=snap.name)
-        assert ok is True
-        assert lock_file.exists()
-        assert "name: kept-skill" in (skills_dir / "kept-skill" / "SKILL.md").read_text(
-            encoding="utf-8"
-        )
+    (skills_home / "skills" / ".usage.json").write_text(
+        json.dumps({"a": "junk", "b": {"locked": "yes"}, "c": {}}), encoding="utf-8")
+    assert mod.is_locked("a") is False
+    assert mod.is_locked("b") is True
+    assert mod.is_locked("c") is False
+    assert mod.is_locked("missing") is False

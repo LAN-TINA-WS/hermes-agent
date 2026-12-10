@@ -1,4 +1,15 @@
-import { type ChatMessage, type ChatMessagePart, chatMessageText } from '@/lib/chat-messages'
+import {
+  type ChatMessage,
+  type ChatMessagePart,
+  chatMessageText,
+  normalizeWs as normalizedText
+} from '@/lib/chat-messages'
+import {
+  withoutCoveredAssistantPrefix,
+  withoutPageTruncatedCoveredPrefix
+} from '@/lib/chat-messages/coverage'
+import { isLiveTailReplyId } from '@/lib/spoken-reply'
+import { scheduleStreamWork } from '@/lib/stream-work-clock'
 
 /**
  * Crash-survivable in-flight turn journal.
@@ -16,18 +27,39 @@ import { type ChatMessage, type ChatMessagePart, chatMessageText } from '@/lib/c
  * Best-effort by design: storage failures must never break chat streaming.
  */
 
-const STORAGE_KEY = 'hermes.desktop.inflightTurnJournal.v1'
+const LEGACY_STORAGE_KEY = 'hermes.desktop.inflightTurnJournal.v1'
+const STORAGE_PREFIX = 'hermes.desktop.inflightTurnJournal.v2:'
+const LEGACY_MIGRATION_KEY = 'hermes.desktop.inflightTurnJournal.v2.migrated'
+const DISCARDED_SNAPSHOT_RAW = '0'
 const STORE_VERSION = 1
-const MAX_ENTRIES = 24
+const MAX_SESSION_STORE_CHARS = 4 * 1024 * 1024
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
-/** Streaming repaints arrive every ~33ms; localStorage writes are synchronous.
- *  Trailing-edge throttle updates the in-memory journal snapshot, while actual
- *  localStorage serialization is further rate-limited to STORAGE_FLUSH_INTERVAL_MS
- *  (plus immediate flush on beforeunload/visibilitychange). */
+// Keep the worst-case v2 namespace below a conservative localStorage budget
+// while retaining the 24 newest session slots for ordinary small snapshots.
+const MAX_ENTRY_CHARS = 160 * 1024
+const MAX_ENTRIES = Math.min(24, Math.floor(MAX_SESSION_STORE_CHARS / MAX_ENTRY_CHARS))
+const MAX_LEGACY_STORE_CHARS = 2 * 1024 * 1024
+const MAX_SESSION_KEY_CHARS = 512
+const MAX_JOURNALED_MESSAGES = 24
+const MAX_TEXT_PART_CHARS = 64 * 1024
+const MAX_METADATA_CHARS = 2 * 1024
+const MAX_USER_ATTACHMENT_REFS = 256
+const MAX_USER_ATTACHMENT_REF_CHARS = 64 * 1024
+/** Streaming commits arrive every ~40ms; localStorage writes are synchronous.
+ *  Coalesce writes for 400ms, with incoming commits draining overdue timers.
+ *  A native fallback keeps quiet tails independent of hidden paint/timer throttling;
+ *  blocked event loops and OS sleep still prevent a hard crash-loss bound. */
 const PERSIST_THROTTLE_MS = 400
-const STORAGE_FLUSH_INTERVAL_MS = 1_500
+
+// A renderer can accumulate one entry per session over its lifetime. Sweep the
+// bounded v2 namespace once on first journal access; never scan it on the
+// 400ms streaming write path.
+let sessionStoreSwept = false
 
 export interface InFlightTurnSnapshot {
+  /** The owner admission whose execution streamed this tail (`turnAdmissionId`); absent from older entries and from
+   *  owners that stamp no execution. */
+  admissionId?: string
   messages: ChatMessage[]
   streamId: null | string
   turnStartedAt: null | number
@@ -40,6 +72,7 @@ export interface JournalableSessionState {
   messages: ChatMessage[]
   storedSessionId: null | string
   streamId: null | string
+  turnAdmissionId?: null | string
   turnStartedAt: null | number
 }
 
@@ -50,12 +83,115 @@ interface JournalStore {
 
 export interface InFlightRecoveryResult {
   applied: boolean
-  /** The base transcript already contains the journaled turn's completed
-   *  reply — the journal entry is stale and has been cleared. */
+  /** The journaled turn is finished (the base holds its completed reply, or the
+   *  owner no longer lists it): the journal entry is stale and has been cleared. */
   caughtUp: boolean
   messages: ChatMessage[]
   streamId: null | string
   turnStartedAt: null | number
+  /** The recovered turn's admission when it may still be pending on the owner: the session's live turn now runs it. */
+  admissionId?: null | string
+}
+
+/** What a session's owner has not finished, from its reopen snapshot's pending
+ *  list (`pending`): every admission still queued, running, or lost in a crash
+ *  (`unknown`), by the owner's admission id and the client's submission id. */
+export interface OwnerPendingTurns {
+  admissionIds: ReadonlySet<string>
+  submissionIds: ReadonlySet<string>
+  /** The owner's currently executing non-steering admission (`status === 'started' && !steering`), if any. */
+  runningAdmissionId?: null | string
+  /** The input/submission id of the owner's currently executing non-steering admission, if any. */
+  runningSubmissionId?: null | string
+  /** The owner listed any admission at all. */
+  listed: boolean
+  /** The page beside this list could not be read after the owner answered, so it may lack a finished turn's reply:
+   *  that turn's journal folds as settled output instead of being retired. */
+  replyUnread?: boolean
+}
+
+/** The owner's pending list, or undefined when the snapshot carries none (an
+ *  owner without an admission ledger): then only the transcript can judge. */
+export function ownerPendingTurns(pendingSubmissions: unknown): OwnerPendingTurns | undefined {
+  if (!Array.isArray(pendingSubmissions)) {
+    return undefined
+  }
+
+  const ids = (field: 'admission_id' | 'input_id') =>
+    new Set(pendingSubmissions.flatMap(raw => (typeof raw?.[field] === 'string' ? [raw[field] as string] : [])))
+
+  const running = pendingSubmissions.find(raw => raw?.status === 'started' && raw?.steering !== true)
+
+  return {
+    admissionIds: ids('admission_id'),
+    submissionIds: ids('input_id'),
+    runningAdmissionId: typeof running?.admission_id === 'string' ? running.admission_id : null,
+    runningSubmissionId: typeof running?.input_id === 'string' ? running.input_id : null,
+    listed: pendingSubmissions.length > 0
+  }
+}
+
+/** The admission the owner executes now: its pending list's `started` row (a queued row in transfer to that
+ *  execution also reads `started`, flagged `steering`). Null when it lists none. */
+export function runningAdmission(pendingSubmissions: unknown): null | string {
+  const row = Array.isArray(pendingSubmissions)
+    ? pendingSubmissions.find(raw => raw?.status === 'started' && raw?.steering !== true)
+    : undefined
+
+  return typeof row?.admission_id === 'string' ? row.admission_id : null
+}
+
+// An entry that names no execution (an older build's) falls back to its prompts: a send's optimistic prompt is
+// `user-<submission id>` (use-prompt-actions/submit.ts). That is the id of the prompt's FIRST send only: a
+// regenerate keeps the bubble and a queue drain adds none, which is why entries now carry `admissionId`.
+const SUBMITTED_PROMPT_ID = /^user-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i
+
+/** A journaled turn the owner no longer lists has finished: its stored rows are
+ *  the transcript, wherever the loaded page ends, so the journal is stale. A
+ *  listed turn is still running (folded live) or was lost in a crash (`unknown`:
+ *  recovered, which is what the journal is for). An entry that names neither its
+ *  execution nor a sent prompt can only be judged finished when the owner lists nothing. */
+function ownerFinishedJournaledTurn(snapshot: InFlightTurnSnapshot, owner: OwnerPendingTurns): boolean {
+  if (typeof snapshot.admissionId === 'string') {
+    return !owner.admissionIds.has(snapshot.admissionId)
+  }
+
+  const submissions = snapshot.messages.flatMap(message =>
+    message.role === 'user' ? (SUBMITTED_PROMPT_ID.exec(message.id)?.slice(1, 2) ?? []) : []
+  )
+
+  return submissions.length > 0 ? !submissions.some(id => owner.submissionIds.has(id)) : !owner.listed
+}
+
+function snapshotMatchesRunningTurn(snapshot: InFlightTurnSnapshot, owner: OwnerPendingTurns | undefined): boolean {
+  if (!owner) {
+    return false
+  }
+
+  if (typeof snapshot.admissionId === 'string') {
+    return owner.runningAdmissionId !== undefined
+      ? owner.runningAdmissionId === snapshot.admissionId
+      : owner.admissionIds.has(snapshot.admissionId)
+  }
+
+  const submissions = snapshot.messages.flatMap(message =>
+    message.role === 'user' ? (SUBMITTED_PROMPT_ID.exec(message.id)?.slice(1, 2) ?? []) : []
+  )
+
+  if (submissions.length === 0) {
+    return false
+  }
+
+  return owner.runningSubmissionId !== undefined
+    ? Boolean(owner.runningSubmissionId && submissions.includes(owner.runningSubmissionId))
+    : submissions.some(id => owner.submissionIds.has(id))
+}
+
+/** Whether the session's journal holds a turn its owner has finished (see `ownerFinishedJournaledTurn`). */
+export function journaledTurnFinished(storedSessionId: null | string, owner: OwnerPendingTurns | undefined): boolean {
+  const snapshot = owner ? readInFlightTurnJournal(storedSessionId) : null
+
+  return Boolean(owner && snapshot && ownerFinishedJournaledTurn(snapshot, owner))
 }
 
 function storage(): Storage | null {
@@ -66,215 +202,493 @@ function storage(): Storage | null {
   }
 }
 
-function emptyStore(): JournalStore {
-  return { entries: {}, version: STORE_VERSION }
+function sessionStorageKey(storedSessionId: string): null | string {
+  try {
+    const encoded = encodeURIComponent(storedSessionId)
+
+    return encoded.length > 0 && encoded.length <= MAX_SESSION_KEY_CHARS ? `${STORAGE_PREFIX}${encoded}` : null
+  } catch {
+    return null
+  }
 }
 
-let cachedStore: JournalStore | null = null
-let lastSavedRaw: string | null = null
-let storageFlushTimer: ReturnType<typeof setTimeout> | null = null
-let storageFlushDirty = false
-let lastStorageFlushAt = 0
-let flushListenersBound = false
+function readRaw(store: Storage, key: string): null | string {
+  try {
+    return store.getItem(key)
+  } catch {
+    return null
+  }
+}
 
-function parseStoreRaw(raw: string | null): JournalStore {
-  if (!raw) {
-    return emptyStore()
+function removeRaw(store: Storage, key: string): void {
+  try {
+    store.removeItem(key)
+  } catch {
+    // Best-effort recovery state must not interrupt chat streaming.
+  }
+}
+
+function writeRaw(store: Storage, key: string, value: string): boolean {
+  try {
+    store.setItem(key, value)
+
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isOptionalFiniteNumber(value: unknown): boolean {
+  return value === undefined || (typeof value === 'number' && Number.isFinite(value))
+}
+
+function isValidSnapshotPart(part: unknown): boolean {
+  if (!part || typeof part !== 'object') {
+    return false
+  }
+
+  const candidate = part as Record<string, unknown>
+
+  if (
+    typeof candidate.type !== 'string' ||
+    !isOptionalFiniteNumber(candidate.sourceRowId) ||
+    !isOptionalFiniteNumber(candidate.timestamp) ||
+    !isOptionalFiniteNumber(candidate.completedAt)
+  ) {
+    return false
+  }
+
+  if (candidate.type === 'text' || candidate.type === 'reasoning') {
+    return (
+      typeof candidate.text === 'string' &&
+      (candidate.parentId === undefined || typeof candidate.parentId === 'string')
+    )
+  }
+
+  if (candidate.type === 'tool-call') {
+    return (
+      typeof candidate.toolName === 'string' &&
+      (candidate.toolCallId === undefined || typeof candidate.toolCallId === 'string') &&
+      (candidate.isError === undefined || typeof candidate.isError === 'boolean')
+    )
+  }
+
+  return true
+}
+
+function isSnapshot(value: unknown): value is InFlightTurnSnapshot {
+  if (!value || typeof value !== 'object') {
+    return false
+  }
+
+  const snapshot = value as Partial<InFlightTurnSnapshot>
+
+  return (
+    Array.isArray(snapshot.messages) &&
+    snapshot.messages.every(
+      message =>
+        Boolean(message) &&
+        typeof message === 'object' &&
+        typeof message.id === 'string' &&
+        ['assistant', 'system', 'tool', 'user'].includes(message.role) &&
+        Array.isArray(message.parts) &&
+        message.parts.every(isValidSnapshotPart) &&
+        isOptionalFiniteNumber(message.timestamp) &&
+        (message.pending === undefined || typeof message.pending === 'boolean') &&
+        (message.error === undefined || typeof message.error === 'string') &&
+        (message.branchGroupId === undefined || typeof message.branchGroupId === 'string') &&
+        (message.hidden === undefined || typeof message.hidden === 'boolean') &&
+        (message.interim === undefined || typeof message.interim === 'boolean') &&
+        (message.recovered === undefined || typeof message.recovered === 'boolean') &&
+        (message.durableComplete === undefined || typeof message.durableComplete === 'boolean') &&
+        (message.attachmentRefs === undefined ||
+          (Array.isArray(message.attachmentRefs) && message.attachmentRefs.every(ref => typeof ref === 'string'))) &&
+        isOptionalFiniteNumber(message.rowId)
+    ) &&
+    (snapshot.streamId === null || typeof snapshot.streamId === 'string') &&
+    (snapshot.turnStartedAt === null || typeof snapshot.turnStartedAt === 'number') &&
+    typeof snapshot.updatedAt === 'number' &&
+    Number.isFinite(snapshot.updatedAt)
+  )
+}
+
+function parseSnapshot(raw: string): InFlightTurnSnapshot | null {
+  if (raw.length > MAX_ENTRY_CHARS) {
+    return null
   }
 
   try {
     const parsed = JSON.parse(raw)
 
+    return isSnapshot(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function serializeSnapshot(snapshot: InFlightTurnSnapshot): string | null {
+  let messages = snapshot.messages
+
+  while (messages.length > 0) {
+    try {
+      const raw = JSON.stringify({ ...snapshot, messages })
+
+      if (raw.length <= MAX_ENTRY_CHARS) {
+        return raw
+      }
+    } catch {
+      return null
+    }
+
+    // Keep the join-key row and newest assistant progress while dropping the
+    // oldest sealed rows. If those two rows alone do not fit, the caller must
+    // avoid replacing an older recoverable snapshot with a tombstone.
+    if (messages.length <= 2) {
+      return null
+    }
+
+    messages = [messages[0], ...messages.slice(2)]
+  }
+
+  return null
+}
+
+function sweepSessionStore(store: Storage, reserveSlot = false): void {
+  if (sessionStoreSwept) {
+    return
+  }
+
+  sessionStoreSwept = true
+
+  try {
+    const sessionKeys: string[] = []
+
+    for (let index = 0; index < store.length; index += 1) {
+      const key = store.key(index)
+
+      if (key?.startsWith(STORAGE_PREFIX)) {
+        sessionKeys.push(key)
+      }
+    }
+
+    const liveEntries: Array<{ key: string; snapshot: InFlightTurnSnapshot }> = []
+    const migrated = readRaw(store, LEGACY_MIGRATION_KEY) !== null
+
+    for (const key of sessionKeys) {
+      const raw = readRaw(store, key)
+
+      // A tombstone is intentional state. It suppresses the stale v1
+      // predecessor until the one-shot migration removes the aggregate.
+      if (raw === DISCARDED_SNAPSHOT_RAW) {
+        if (migrated) {
+          removeRaw(store, key)
+        }
+
+        continue
+      }
+
+      const snapshot = raw ? parseSnapshot(raw) : null
+
+      if (!snapshot || isExpired(snapshot)) {
+        removeRaw(store, key)
+
+        continue
+      }
+
+      liveEntries.push({ key, snapshot })
+    }
+
+    liveEntries
+      .sort((left, right) => right.snapshot.updatedAt - left.snapshot.updatedAt)
+      .slice(reserveSlot ? MAX_ENTRIES - 1 : MAX_ENTRIES)
+      .forEach(entry => removeRaw(store, entry.key))
+  } catch {
+    // The journal is best effort; a storage enumeration failure must not
+    // interrupt renderer work or turn persistence.
+  }
+}
+
+function boundedString(value: string, maxChars: number): string {
+  return value.length <= maxChars ? value : value.slice(0, maxChars)
+}
+
+function boundedPart(part: ChatMessagePart): ChatMessagePart | null {
+  const timestamp =
+    'timestamp' in part && typeof part.timestamp === 'number' && Number.isFinite(part.timestamp)
+      ? { timestamp: part.timestamp }
+      : {}
+
+  if (part.type === 'text') {
+    return {
+      type: 'text',
+      text: boundedString(part.text, MAX_TEXT_PART_CHARS),
+      ...timestamp,
+      ...(part.sourceRowId === undefined ? {} : { sourceRowId: part.sourceRowId }),
+      ...(part.parentId === undefined ? {} : { parentId: boundedString(part.parentId, MAX_METADATA_CHARS) })
+    }
+  }
+
+  if (part.type === 'reasoning') {
+    return {
+      type: 'reasoning',
+      text: boundedString(part.text, MAX_TEXT_PART_CHARS),
+      ...timestamp,
+      ...(part.parentId === undefined ? {} : { parentId: boundedString(part.parentId, MAX_METADATA_CHARS) })
+    }
+  }
+
+  if (part.type === 'tool-call') {
+    const completedAt =
+      typeof part.completedAt === 'number' && Number.isFinite(part.completedAt)
+        ? { completedAt: part.completedAt }
+        : {}
+
+    // Tool payloads can contain multi-megabyte command output. Recovery only
+    // needs invocation identity, timing, and failure state; args/results are
+    // available from the backend transcript when it survives.
+    return {
+      type: 'tool-call',
+      toolName: boundedString(part.toolName, MAX_METADATA_CHARS),
+      args: {},
+      ...timestamp,
+      ...completedAt,
+      ...(part.toolCallId === undefined ? {} : { toolCallId: boundedString(part.toolCallId, MAX_METADATA_CHARS) }),
+      ...(part.result === undefined ? {} : { result: {} }),
+      ...(part.isError === undefined ? {} : { isError: part.isError })
+    }
+  }
+
+  // Rich file/image/data/source parts can embed large payloads. They are not
+  // required for in-flight text/tool recovery and remain backend-owned.
+  return null
+}
+
+function boundedMessages(messages: ChatMessage[]): ChatMessage[] | null {
+  const bounded =
+    messages.length <= MAX_JOURNALED_MESSAGES
+      ? messages
+      : [messages[0], ...messages.slice(-(MAX_JOURNALED_MESSAGES - 1))]
+
+  // User text and attachment refs are the recovery join key. Truncating either
+  // could attach a journal tail to the wrong transcript row, so pathological
+  // prompts skip journaling instead of weakening the match.
+  if (
+    bounded.some(message => {
+      if (message.role !== 'user') {
+        return false
+      }
+
+      if (
+        message.parts.some(
+          part => (part.type === 'text' || part.type === 'reasoning') && part.text.length > MAX_TEXT_PART_CHARS
+        )
+      ) {
+        return true
+      }
+
+      const refs = message.attachmentRefs
+
+      if (!refs) {
+        return false
+      }
+
+      if (refs.length > MAX_USER_ATTACHMENT_REFS) {
+        return true
+      }
+
+      let chars = 0
+
+      for (const ref of refs) {
+        chars += ref.length
+
+        if (chars > MAX_USER_ATTACHMENT_REF_CHARS) {
+          return true
+        }
+      }
+
+      return false
+    })
+  ) {
+    return null
+  }
+
+  return bounded.map(message => ({
+    id: boundedString(message.id, MAX_METADATA_CHARS),
+    role: message.role,
+    parts: message.parts.map(boundedPart).filter((part): part is ChatMessagePart => part !== null),
+    ...(message.timestamp === undefined ? {} : { timestamp: message.timestamp }),
+    ...(message.pending === undefined ? {} : { pending: message.pending }),
+    ...(message.error === undefined ? {} : { error: boundedString(message.error, MAX_METADATA_CHARS) }),
+    ...(message.branchGroupId === undefined
+      ? {}
+      : { branchGroupId: boundedString(message.branchGroupId, MAX_METADATA_CHARS) }),
+    ...(message.hidden === undefined ? {} : { hidden: message.hidden }),
+    ...(message.interim === undefined ? {} : { interim: message.interim }),
+    ...(message.recovered === undefined ? {} : { recovered: message.recovered }),
+    ...(message.durableComplete === undefined ? {} : { durableComplete: message.durableComplete }),
+    ...(message.attachmentRefs === undefined
+      ? {}
+      : {
+          attachmentRefs:
+            message.role === 'user'
+              ? [...message.attachmentRefs]
+              : message.attachmentRefs
+                  .slice(0, MAX_USER_ATTACHMENT_REFS)
+                  .map(ref => boundedString(ref, MAX_METADATA_CHARS))
+        }),
+    ...(message.rowId === undefined ? {} : { rowId: message.rowId })
+  }))
+}
+
+function migrateLegacyStore(store: Storage): void {
+  if (readRaw(store, LEGACY_MIGRATION_KEY) !== null) {
+    return
+  }
+
+  const raw = readRaw(store, LEGACY_STORAGE_KEY)
+
+  if (raw === null) {
+    return
+  }
+
+  // Claim the migration before touching the aggregate. If storage is failing,
+  // skip legacy recovery rather than retrying an expensive parse on every read.
+  if (!writeRaw(store, LEGACY_MIGRATION_KEY, '1')) {
+    return
+  }
+
+  // Release the multi-megabyte aggregate before allocating per-session v2
+  // entries. The captured string remains available for this one migration.
+  removeRaw(store, LEGACY_STORAGE_KEY)
+
+  if (!raw) {
+    return
+  }
+
+  if (raw.length > MAX_LEGACY_STORE_CHARS) {
+    return
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as Partial<JournalStore>
+
     if (
-      !parsed ||
       parsed.version !== STORE_VERSION ||
+      !parsed.entries ||
       typeof parsed.entries !== 'object' ||
       Array.isArray(parsed.entries)
     ) {
-      return emptyStore()
-    }
-
-    return {
-      entries: parsed.entries as Record<string, InFlightTurnSnapshot>,
-      version: STORE_VERSION
-    }
-  } catch {
-    return emptyStore()
-  }
-}
-
-function flushAllPending(): void {
-  flushPendingPersists()
-  flushDirtyStore()
-}
-
-function bindFlushListeners(): void {
-  if (flushListenersBound || typeof window === 'undefined') {
-    return
-  }
-
-  flushListenersBound = true
-  window.addEventListener('beforeunload', flushAllPending)
-
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'hidden') {
-        flushAllPending()
-      }
-    })
-  }
-
-  window.addEventListener('storage', event => {
-    if ((event.key === null || event.key === STORAGE_KEY) && !storageFlushDirty) {
-      cachedStore = null
-      lastSavedRaw = null
-    }
-  })
-}
-
-function ensureCachedStore(forceSyncCheck = false): JournalStore {
-  bindFlushListeners()
-
-  if (cachedStore !== null && !forceSyncCheck) {
-    return cachedStore
-  }
-
-  const store = storage()
-
-  if (!store) {
-    cachedStore ??= emptyStore()
-
-    return cachedStore
-  }
-
-  try {
-    const raw = store.getItem(STORAGE_KEY)
-
-    if (cachedStore !== null && raw === lastSavedRaw) {
-      return cachedStore
-    }
-
-    lastSavedRaw = raw
-    cachedStore = parseStoreRaw(raw)
-
-    return cachedStore
-  } catch {
-    cachedStore ??= emptyStore()
-
-    return cachedStore
-  }
-}
-
-function saveStoreNow(journal: JournalStore): void {
-  const store = storage()
-
-  if (!store) {
-    return
-  }
-
-  try {
-    const entries = Object.fromEntries(
-      Object.entries(journal.entries)
-        .filter(([, entry]) => !isExpired(entry))
-        .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
-        .slice(0, MAX_ENTRIES)
-    )
-
-    journal.entries = entries
-
-    if (Object.keys(entries).length === 0) {
-      store.removeItem(STORAGE_KEY)
-      lastSavedRaw = null
-      lastStorageFlushAt = 0
-
       return
     }
 
-    const raw = JSON.stringify({ entries, version: STORE_VERSION })
-    store.setItem(STORAGE_KEY, raw)
-    lastSavedRaw = raw
-    lastStorageFlushAt = Date.now()
+    const existingV2Keys = new Set<string>()
+
+    for (let index = 0; index < store.length; index += 1) {
+      const key = store.key(index)
+
+      if (key?.startsWith(STORAGE_PREFIX)) {
+        existingV2Keys.add(key)
+      }
+    }
+
+    const entries = Object.entries(parsed.entries)
+      .filter((entry): entry is [string, InFlightTurnSnapshot] => isSnapshot(entry[1]) && !isExpired(entry[1]))
+      .sort((a, b) => b[1].updatedAt - a[1].updatedAt)
+      .slice(0, Math.max(0, MAX_ENTRIES - existingV2Keys.size))
+
+    for (const [storedSessionId, snapshot] of entries) {
+      const key = sessionStorageKey(storedSessionId)
+      const messages = boundedMessages(snapshot.messages)
+      const value = messages ? serializeSnapshot({ ...snapshot, messages }) : null
+
+      // A v2 snapshot may have been written before the one-shot migration ran.
+      // Never replace newer per-session state with its stale v1 predecessor.
+      if (key && value && readRaw(store, key) === null) {
+        if (writeRaw(store, key, value)) {
+          existingV2Keys.add(key)
+        }
+      }
+    }
   } catch {
-    // Quota/private-mode failures: the journal is a recovery aid, not truth.
+    // Malformed legacy data is discarded below.
   }
 }
 
-function flushDirtyStore(): void {
-  if (storageFlushTimer !== null) {
-    clearTimeout(storageFlushTimer)
-    storageFlushTimer = null
-  }
-
-  if (!storageFlushDirty || !cachedStore) {
-    return
-  }
-
-  storageFlushDirty = false
-  saveStoreNow(cachedStore)
+function discardSnapshot(store: Storage, key: string): void {
+  // Migrate first so an existing v2 key suppresses its stale v1 predecessor,
+  // then remove the current session. This keeps every discard path from
+  // resurrecting legacy state on a later read.
+  migrateLegacyStore(store)
+  removeRaw(store, key)
 }
 
-function scheduleStorageFlush(immediate = false): void {
-  storageFlushDirty = true
+function readSnapshot(storedSessionId: string): InFlightTurnSnapshot | null {
+  const store = storage()
+  const key = sessionStorageKey(storedSessionId)
 
-  if (immediate) {
-    flushDirtyStore()
-
-    return
+  if (!store || !key) {
+    return null
   }
 
-  const now = Date.now()
-  const elapsed = now - lastStorageFlushAt
+  sweepSessionStore(store)
 
-  if (lastStorageFlushAt === 0 || elapsed >= STORAGE_FLUSH_INTERVAL_MS) {
-    flushDirtyStore()
+  let raw = readRaw(store, key)
 
-    return
+  if (!raw) {
+    migrateLegacyStore(store)
+    raw = readRaw(store, key)
   }
 
-  if (storageFlushTimer !== null) {
-    return
+  if (!raw) {
+    return null
   }
 
-  storageFlushTimer = setTimeout(() => {
-    storageFlushTimer = null
-    flushDirtyStore()
-  }, STORAGE_FLUSH_INTERVAL_MS - elapsed)
+  const snapshot = parseSnapshot(raw)
+
+  if (!snapshot || isExpired(snapshot)) {
+    discardSnapshot(store, key)
+
+    return null
+  }
+
+  return snapshot
+}
+
+function removeSnapshot(storedSessionId: string): void {
+  const store = storage()
+  const key = sessionStorageKey(storedSessionId)
+
+  if (store && key) {
+    sweepSessionStore(store)
+
+    // Settling a session before the one-shot migration must clear its legacy
+    // entry too; otherwise a later read can migrate and resurrect stale state.
+    // This aggregate parse is terminal-transition work, never a stream write.
+    discardSnapshot(store, key)
+  }
 }
 
 function isExpired(entry: InFlightTurnSnapshot, now = Date.now()): boolean {
   return now - entry.updatedAt > MAX_AGE_MS
 }
 
-function snapshotMessages(messages: ChatMessage[]): ChatMessage[] {
-  return messages.map(message => ({
-    ...message,
-    parts: message.parts.map(part => ({ ...part })),
-    ...(message.attachmentRefs ? { attachmentRefs: [...message.attachmentRefs] } : {})
-  }))
-}
-
-function normalizedText(value: string): string {
-  return value.replace(/\s+/g, ' ').trim()
-}
-
-function normalizeAttachmentRef(ref: string): string {
-  const trimmed = ref.trim()
-
-  if (trimmed.startsWith('data:image/') || trimmed.startsWith('@image:')) {
-    return '@image-slot'
+function cloneMessages(messages: ChatMessage[]): ChatMessage[] {
+  try {
+    return JSON.parse(JSON.stringify(messages)) as ChatMessage[]
+  } catch {
+    return []
   }
-
-  return trimmed
 }
 
 function attachmentSignature(message: ChatMessage): string {
-  return (message.attachmentRefs ?? []).map(normalizeAttachmentRef).join('\n')
+  return (message.attachmentRefs ?? []).join('\n')
 }
 
 function userMessagesMatch(left: ChatMessage, right: ChatMessage): boolean {
   return (
     left.role === 'user' &&
     right.role === 'user' &&
+    (left.rowId === undefined || right.rowId === undefined || left.rowId === right.rowId) &&
     normalizedText(chatMessageText(left)) === normalizedText(chatMessageText(right)) &&
     attachmentSignature(left) === attachmentSignature(right)
   )
@@ -295,11 +709,13 @@ function assistantHasRecoverableContent(message: ChatMessage): boolean {
 /** A live-turn projection row (backend `inflight` via appendLiveSessionProjection,
  *  or a still-streaming local bubble) — as opposed to a completed transcript row. */
 function isLiveProjectionRow(message: ChatMessage): boolean {
-  return (
-    Boolean(message.pending) ||
-    message.id.startsWith('assistant-stream-') ||
-    message.id.startsWith('inflight-assistant-')
-  )
+  return Boolean(message.pending) || isLiveTailReplyId(message.id)
+}
+
+/** A row the transcript actually holds: neither a live projection nor a
+ *  journal recovery that is still waiting for its durable counterpart. */
+function isCommittedRow(message: ChatMessage): boolean {
+  return !isLiveProjectionRow(message) && !message.recovered
 }
 
 /** Visible tail of the running turn: the streaming assistant row (plus any
@@ -350,15 +766,16 @@ function recoverableTail(messages: ChatMessage[], streamId: null | string): Chat
     }
   }
 
-  return snapshotMessages(visible.slice(start))
+  return visible.slice(start)
 }
 
 function normalizeRecoveredTail(tail: ChatMessage[], keepPending: boolean): ChatMessage[] {
-  return snapshotMessages(tail).map(message =>
+  return cloneMessages(tail).map(message =>
     message.role === 'assistant'
       ? {
           ...message,
-          pending: keepPending ? (message.pending ?? true) : false
+          pending: keepPending ? (message.pending ?? true) : false,
+          ...(keepPending ? {} : { recovered: true })
         }
       : { ...message, pending: false }
   )
@@ -440,10 +857,484 @@ function withoutBaseIds(rows: ChatMessage[], baseMessages: ChatMessage[]): ChatM
   return rows.filter(row => !baseIds.has(row.id))
 }
 
+/** Without a matched user interval, a journal can only be stale relative to
+ *  the turn that most recently committed. A live row (no durable id yet) is
+ *  covered by an equal reply in that last turn; a durable row needs identity.
+ *  An older turn saying the same thing does not retire this journal. */
+function journalTailAlreadyCommitted(tailAssistants: ChatMessage[], baseMessages: ChatMessage[]): boolean {
+  const recoverable = tailAssistants.filter(assistantHasRecoverableContent)
+
+  if (recoverable.length === 0) {
+    return false
+  }
+
+  // Hidden prompts (bots mode, slash commands) start turns too.
+  const lastTurnStart = baseMessages.findLastIndex(message => message.role === 'user')
+
+  const identityCovers = (base: ChatMessage, index: number, journaled: ChatMessage) =>
+    base.id === journaled.id || (journaled.rowId === undefined ? index > lastTurnStart : base.rowId === journaled.rowId)
+
+  return recoverable.every(message =>
+    baseMessages.some(
+      (base, index) =>
+        base.role === 'assistant' &&
+        !base.hidden &&
+        isCommittedRow(base) &&
+        identityCovers(base, index, message) &&
+        base.error === message.error &&
+        normalizedText(chatMessageText(base)) === normalizedText(chatMessageText(message)) &&
+        message.parts.every(part => {
+          if (part.type === 'tool-call') {
+            return base.parts.some(
+              candidate =>
+                candidate.type === 'tool-call' && Boolean(part.toolCallId) && candidate.toolCallId === part.toolCallId
+            )
+          }
+
+          return (
+            part.type !== 'reasoning' ||
+            base.parts.some(
+              candidate =>
+                candidate.type === 'reasoning' && normalizedText(candidate.text) === normalizedText(part.text)
+            )
+          )
+        })
+    )
+  )
+}
+
+function isCommittedPromptRow(message: ChatMessage): boolean {
+  return (
+    message.role === 'user' &&
+    !message.recovered &&
+    !message.id.startsWith('user-inflight-') &&
+    !message.id.startsWith('user-queued-') &&
+    !chatMessageText(message).trimStart().startsWith('[System:')
+  )
+}
+
+function hasCommittedPromptRow(messages: ChatMessage[]): boolean {
+  return messages.some(isCommittedPromptRow)
+}
+
+function hasCompletedCommittedReply(messages: ChatMessage[]): boolean {
+  return messages.some(
+    message =>
+      assistantHasRecoverableContent(message) &&
+      isCommittedRow(message) &&
+      (message.durableComplete === true ||
+        (message.durableComplete === undefined &&
+          !message.interim &&
+          !message.parts.some(part => part.type === 'tool-call')))
+  )
+}
+
+interface TailSliceMergeInput {
+  baseMessages: ChatMessage[]
+  remainder: ChatMessage[]
+  start: number
+  end: number
+  keepPending: boolean
+  emptyResult: InFlightRecoveryResult
+}
+
+function mergeTailIntoSlice(input: TailSliceMergeInput): InFlightRecoveryResult {
+  const { baseMessages, remainder, start, end, keepPending, emptyResult } = input
+  const lastJournalRow = remainder.findLast(assistantHasRecoverableContent) ?? null
+
+  const projectionIndex = baseMessages.findLastIndex(
+    (message, index) =>
+      index >= start &&
+      index < end &&
+      message.role === 'assistant' &&
+      !message.interim &&
+      isLiveProjectionRow(message)
+  )
+
+  if (projectionIndex < 0) {
+    if (remainder.length === 0) {
+      return emptyResult
+    }
+
+    return {
+      applied: true,
+      caughtUp: false,
+      messages: [
+        ...baseMessages.slice(0, end),
+        ...withoutBaseIds(remainder, baseMessages),
+        ...baseMessages.slice(end)
+      ],
+      // Only a running turn keeps a stream target; recovered metadata retains
+      // the journal independently until durable completion is observed.
+      streamId: keepPending ? (lastJournalRow?.id ?? null) : null,
+      turnStartedAt: null
+    }
+  }
+
+  // Backend projection row present (text-only): overlay the journal's
+  // structure onto it instead of treating it as "caught up" — that is how
+  // locally recorded tool progress used to get dropped.
+  const projection = baseMessages[projectionIndex]
+  const merged = lastJournalRow ? overlayProjectionRow(projection, lastJournalRow) : projection
+  const sealedRows = remainder.filter(message => message !== lastJournalRow && assistantHasRecoverableContent(message))
+
+  return {
+    applied: true,
+    caughtUp: false,
+    messages: [
+      ...baseMessages.slice(0, projectionIndex),
+      ...withoutBaseIds(sealedRows, baseMessages),
+      merged,
+      ...baseMessages.slice(projectionIndex + 1)
+    ],
+    // Idle recovered output must not reopen a streaming bubble.
+    streamId: keepPending ? merged.id : null,
+    turnStartedAt: null
+  }
+}
+
+interface UnmatchedTailOptions {
+  keepPending: boolean
+  promptPredatesPage?: boolean
+  sameActiveTurn?: boolean
+  turnStartedAt?: null | number
+}
+
+function isStalePageTruncatedPrefix(
+  baseMessages: ChatMessage[],
+  tail: ChatMessage[],
+  options: UnmatchedTailOptions
+): boolean {
+  const committed = baseMessages.filter(isCommittedRow)
+
+  if (committed.length === 0) {
+    return false
+  }
+
+  if (options.promptPredatesPage) {
+    return true
+  }
+
+  const tailUser = tail.findLast(message => message.role === 'user')
+  const storedRowIds = committed.flatMap(message => (message.rowId !== undefined ? [message.rowId] : []))
+
+  if (tailUser?.rowId !== undefined && storedRowIds.length > 0 && tailUser.rowId < Math.min(...storedRowIds)) {
+    return true
+  }
+
+  if (options.sameActiveTurn && typeof options.turnStartedAt === 'number') {
+    const turnStartedAt = options.turnStartedAt
+
+    return committed.some(message => typeof message.timestamp === 'number' && message.timestamp >= turnStartedAt)
+  }
+
+  return false
+}
+
+function maxCommittedTimestamp(baseMessages: ChatMessage[]): number | undefined {
+  let newest: number | undefined
+
+  for (const message of baseMessages) {
+    if (!isCommittedRow(message)) {
+      continue
+    }
+
+    const candidates = [
+      message.timestamp,
+      message.completedAt,
+      ...message.parts.flatMap(part => [part.timestamp, part.completedAt])
+    ]
+
+    for (const value of candidates) {
+      if (typeof value === 'number' && Number.isFinite(value) && (newest === undefined || value > newest)) {
+        newest = value
+      }
+    }
+  }
+
+  return newest
+}
+
+function partOwnTimestamp(part: ChatMessagePart): number | undefined {
+  const partTimes: number[] = []
+
+  if ('timestamp' in part && typeof part.timestamp === 'number' && Number.isFinite(part.timestamp)) {
+    partTimes.push(part.timestamp)
+  }
+
+  if ('completedAt' in part && typeof part.completedAt === 'number' && Number.isFinite(part.completedAt)) {
+    partTimes.push(part.completedAt)
+  }
+
+  return partTimes.length > 0 ? Math.max(...partTimes) : undefined
+}
+
+function earliestPartTimestamp(parts: ChatMessagePart[], fallback?: number): number | undefined {
+  const partTimes = parts.flatMap(part => {
+    const value =
+      'timestamp' in part && typeof part.timestamp === 'number' && Number.isFinite(part.timestamp)
+        ? part.timestamp
+        : 'completedAt' in part && typeof part.completedAt === 'number' && Number.isFinite(part.completedAt)
+          ? part.completedAt
+          : undefined
+
+    return value === undefined ? [] : [value]
+  })
+
+  return partTimes.length > 0 ? Math.min(...partTimes) : fallback
+}
+
+function isNewerUncoveredTool(
+  part: Extract<ChatMessagePart, { type: 'tool-call' }>,
+  newestCommittedTimestamp: number | undefined,
+  committedToolCallIds: ReadonlySet<string>,
+  messageTime?: number
+): boolean {
+  const ownTime = partOwnTimestamp(part) ?? messageTime
+  const alreadyCommitted = Boolean(part.toolCallId && committedToolCallIds.has(part.toolCallId))
+
+  return !alreadyCommitted && newestCommittedTimestamp !== undefined && ownTime !== undefined && ownTime >= newestCommittedTimestamp
+}
+
+function isPartStale(
+  part: ChatMessagePart,
+  newestCommittedTimestamp: number | undefined,
+  committedToolCallIds: ReadonlySet<string>,
+  messageTime?: number
+): boolean {
+  if (part.type === 'tool-call') {
+    return !isNewerUncoveredTool(part, newestCommittedTimestamp, committedToolCallIds, messageTime)
+  }
+
+  const ownTime = partOwnTimestamp(part)
+
+  return newestCommittedTimestamp !== undefined && ownTime !== undefined && ownTime < newestCommittedTimestamp
+}
+
+function uncoveredPartsOnStalePrompt(
+  message: ChatMessage,
+  newestCommittedTimestamp: number | undefined,
+  committedToolCallIds: ReadonlySet<string>,
+  allowUntimedContent: boolean
+): ChatMessagePart[] {
+  const messageTime =
+    typeof message.timestamp === 'number' && Number.isFinite(message.timestamp) ? message.timestamp : undefined
+  const firstToolIndex = message.parts.findIndex(part => part.type === 'tool-call')
+  const lastStalePartIndex = message.parts.findLastIndex(part =>
+    isPartStale(part, newestCommittedTimestamp, committedToolCallIds, messageTime)
+  )
+
+  return message.parts.filter((part, index) => {
+    if (part.type === 'tool-call') {
+      return isNewerUncoveredTool(part, newestCommittedTimestamp, committedToolCallIds, messageTime)
+    }
+
+    const ownTime = partOwnTimestamp(part)
+
+    if (ownTime !== undefined) {
+      return newestCommittedTimestamp === undefined || ownTime >= newestCommittedTimestamp
+    }
+
+    if (index <= lastStalePartIndex) {
+      return false
+    }
+
+    // Reserve the post-tool exception for untimed text that actually follows a
+    // tool call; untimed text before the first tool uses the bubble's timestamp.
+    if (firstToolIndex >= 0 && index > firstToolIndex) {
+      return allowUntimedContent
+    }
+
+    return (
+      newestCommittedTimestamp === undefined ||
+      (messageTime !== undefined ? messageTime >= newestCommittedTimestamp : allowUntimedContent)
+    )
+  })
+}
+
+function messageMarksStaleBoundary(
+  message: ChatMessage,
+  newestCommittedTimestamp: number | undefined,
+  committedToolCallIds: ReadonlySet<string>
+): boolean {
+  if (newestCommittedTimestamp === undefined) {
+    return false
+  }
+
+  const messageTime =
+    typeof message.timestamp === 'number' && Number.isFinite(message.timestamp) ? message.timestamp : undefined
+
+  if (messageTime !== undefined && messageTime < newestCommittedTimestamp) {
+    return true
+  }
+
+  return message.parts.some(part => isPartStale(part, newestCommittedTimestamp, committedToolCallIds, messageTime))
+}
+
+function uncoveredSuffixOnStalePrompt(baseMessages: ChatMessage[], tailAssistants: ChatMessage[]): ChatMessage[] {
+  const newestCommittedTimestamp = maxCommittedTimestamp(baseMessages)
+  const committedToolCallIds = new Set(
+    baseMessages.flatMap(message =>
+      message.role === 'assistant' && isCommittedRow(message)
+        ? message.parts.flatMap(part => (part.type === 'tool-call' && part.toolCallId ? [part.toolCallId] : []))
+        : []
+    )
+  )
+
+  // The journaled prompt predates the loaded page and had no overlapping tool
+  // anchor on REST. Retain any uncovered suffix: tool calls whose timing (own
+  // part timing, or bubble timestamp for legacy untimed parts) places them
+  // at/after the page's latest row (even when parallel tools finish out of part
+  // order), newer or post-tool text/reasoning, and newer error-only assistant
+  // rows, while carrying stale boundaries across rows for untimed content and
+  // dropping older pre-page or untimed-bubble tool calls.
+  const trailing: ChatMessage[] = []
+  let seenStaleBoundary = false
+
+  for (let index = tailAssistants.length - 1; index >= 0; index -= 1) {
+    const message = tailAssistants[index]
+
+    if (!assistantHasRecoverableContent(message)) {
+      continue
+    }
+
+    const allowUntimedContent = !seenStaleBoundary
+    const messageTime =
+      typeof message.timestamp === 'number' && Number.isFinite(message.timestamp) ? message.timestamp : undefined
+    const errorPassesAge =
+      newestCommittedTimestamp === undefined ||
+      (messageTime !== undefined ? messageTime >= newestCommittedTimestamp : allowUntimedContent)
+
+    if (message.parts.length === 0) {
+      if (errorPassesAge && !journalTailAlreadyCommitted([message], baseMessages)) {
+        trailing.unshift(message)
+      }
+    } else {
+      const keptParts = uncoveredPartsOnStalePrompt(
+        message,
+        newestCommittedTimestamp,
+        committedToolCallIds,
+        allowUntimedContent
+      )
+
+      if (keptParts.length > 0) {
+        const candidate: ChatMessage =
+          keptParts.length === message.parts.length
+            ? message
+            : { ...message, parts: keptParts, timestamp: earliestPartTimestamp(keptParts) }
+
+        if (assistantHasRecoverableContent(candidate) && !journalTailAlreadyCommitted([candidate], baseMessages)) {
+          trailing.unshift(candidate)
+        }
+      } else if (Boolean(message.error?.trim()) && errorPassesAge) {
+        const candidate: ChatMessage = { ...message, parts: [] }
+
+        if (!journalTailAlreadyCommitted([candidate], baseMessages)) {
+          trailing.unshift(candidate)
+        }
+      }
+    }
+
+    if (messageMarksStaleBoundary(message, newestCommittedTimestamp, committedToolCallIds)) {
+      seenStaleBoundary = true
+    }
+  }
+
+  return trailing
+}
+
+function mergePageTruncatedTurn(
+  baseMessages: ChatMessage[],
+  tail: ChatMessage[],
+  tailAssistants: ChatMessage[],
+  options: UnmatchedTailOptions,
+  noop: InFlightRecoveryResult
+): InFlightRecoveryResult | null {
+  const committedAssistants = baseMessages.filter(message => message.role === 'assistant' && isCommittedRow(message))
+
+  if (!hasCommittedPromptRow(baseMessages)) {
+    const remainder = withoutPageTruncatedCoveredPrefix(committedAssistants, tailAssistants)
+
+    if (remainder !== null) {
+      if (hasCompletedCommittedReply(committedAssistants)) {
+        return { ...noop, caughtUp: true }
+      }
+
+      return mergeTailIntoSlice({
+        baseMessages,
+        remainder,
+        start: 0,
+        end: baseMessages.length,
+        keepPending: options.keepPending,
+        emptyResult: options.keepPending ? noop : { ...noop, caughtUp: true }
+      })
+    }
+  }
+
+  if (!isStalePageTruncatedPrefix(baseMessages, tail, options)) {
+    return null
+  }
+
+  const lastPromptIndex = baseMessages.findLastIndex(isCommittedPromptRow)
+  const turnAssistants =
+    lastPromptIndex < 0
+      ? committedAssistants
+      : baseMessages.slice(lastPromptIndex + 1).filter(message => message.role === 'assistant' && isCommittedRow(message))
+
+  if (hasCompletedCommittedReply(turnAssistants)) {
+    return { ...noop, caughtUp: true }
+  }
+
+  const uncoveredSuffix = uncoveredSuffixOnStalePrompt(baseMessages, tailAssistants)
+
+  if (uncoveredSuffix.length === 0) {
+    return options.keepPending ? noop : { ...noop, caughtUp: true }
+  }
+
+  return mergeTailIntoSlice({
+    baseMessages,
+    remainder: uncoveredSuffix,
+    start: lastPromptIndex + 1,
+    end: baseMessages.length,
+    keepPending: options.keepPending,
+    emptyResult: options.keepPending ? noop : { ...noop, caughtUp: true }
+  })
+}
+
+function mergeUnmatchedTail(
+  baseMessages: ChatMessage[],
+  tail: ChatMessage[],
+  tailAssistants: ChatMessage[],
+  lastJournalRow: ChatMessage | null,
+  options: UnmatchedTailOptions,
+  noop: InFlightRecoveryResult
+): InFlightRecoveryResult {
+  const truncated = mergePageTruncatedTurn(baseMessages, tail, tailAssistants, options, noop)
+
+  if (truncated) {
+    return truncated
+  }
+
+  if (journalTailAlreadyCommitted(tailAssistants, baseMessages)) {
+    return { ...noop, caughtUp: true }
+  }
+
+  const streamId = lastJournalRow?.id ?? null
+
+  return {
+    applied: true,
+    caughtUp: false,
+    messages: [...baseMessages, ...withoutBaseIds(tail, baseMessages)],
+    // Recovered output stays journaled without pretending the backend is busy.
+    streamId: options.keepPending ? streamId : null,
+    turnStartedAt: null
+  }
+}
+
 export function mergeInFlightMessages(
   baseMessages: ChatMessage[],
   tailMessages: ChatMessage[],
-  options: { keepPending?: boolean } = {}
+  options: { keepPending?: boolean; promptPredatesPage?: boolean; sameActiveTurn?: boolean; turnStartedAt?: null | number } = {}
 ): InFlightRecoveryResult {
   const noop: InFlightRecoveryResult = {
     applied: false,
@@ -459,141 +1350,81 @@ export function mergeInFlightMessages(
     return noop
   }
 
-  const tailUserIndex = tail.findIndex(message => message.role === 'user')
-  const tailLastUserIndex = tail.findLastIndex(message => message.role === 'user')
+  // Anchor on the latest tail user the base already holds. A steer typed
+  // before the first token rides in the tail behind its prompt; when only the
+  // prompt persisted, the prompt is the anchor and the steer is recovered
+  // output, not a reason to append the prompt a second time.
+  let tailUserIndex = tail.findLastIndex(message => message.role === 'user')
+  let matchingUserIndex = -1
 
-  const tailUsers =
-    tailUserIndex >= 0 ? tail.slice(tailUserIndex, tailLastUserIndex + 1).filter(message => message.role === 'user') : []
+  for (let index = tailUserIndex; index >= 0; index -= 1) {
+    const tailUser = tail[index]
 
-  const tailUser = tailUsers[0] ?? null
-  const tailAssistants = tail.slice(tailLastUserIndex + 1).filter(message => message.role !== 'user')
-  const lastJournalRow = tailAssistants.findLast(assistantHasRecoverableContent) ?? null
-  const matchingUserIndex = tailUser ? baseMessages.findLastIndex(message => userMessagesMatch(message, tailUser)) : -1
-
-  if (matchingUserIndex < 0) {
-    // Base doesn't know this turn at all (user row was never persisted):
-    // append the whole tail.
-    const streamId = lastJournalRow?.id ?? null
-
-    return {
-      applied: true,
-      caughtUp: false,
-      messages: [...baseMessages, ...withoutBaseIds(tail, baseMessages)],
-      streamId,
-      turnStartedAt: null
-    }
-  }
-
-  // A redirected turn can open with a run of user messages (the initial prompt
-  // plus mid-turn steering/corrections). Advance across all consecutive visible
-  // user rows in `baseMessages` that match `tailUsers` so persisted redirect
-  // rows are not mistaken for a newer turn, while any unpersisted redirect user
-  // rows are preserved in front of the recovered assistants.
-  let matchedUserCount = 1
-  let lastMatchedUserIndex = matchingUserIndex
-
-  for (let index = matchingUserIndex + 1; index < baseMessages.length && matchedUserCount < tailUsers.length; index += 1) {
-    const candidate = baseMessages[index]
-
-    if (candidate.hidden) {
+    if (tailUser.role !== 'user') {
       continue
     }
 
-    if (candidate.role === 'user' && userMessagesMatch(candidate, tailUsers[matchedUserCount])) {
-      matchedUserCount += 1
-      lastMatchedUserIndex = index
-    } else {
+    matchingUserIndex = baseMessages.findLastIndex(message => userMessagesMatch(message, tailUser))
+
+    if (matchingUserIndex >= 0) {
+      tailUserIndex = index
+
       break
     }
   }
 
-  const missingTailUsers = tailUsers.slice(matchedUserCount)
-  const afterUser = baseMessages.slice(lastMatchedUserIndex + 1)
+  const tailAssistants = tail.slice(tailUserIndex + 1)
+  const lastJournalRow = tailAssistants.findLast(assistantHasRecoverableContent) ?? null
 
-  const completedReply = afterUser.find(
-    message => assistantHasRecoverableContent(message) && !isLiveProjectionRow(message)
-  )
+  if (matchingUserIndex < 0) {
+    return mergeUnmatchedTail(
+      baseMessages,
+      tail,
+      tailAssistants,
+      lastJournalRow,
+      {
+        keepPending: Boolean(options.keepPending),
+        promptPredatesPage: options.promptPredatesPage,
+        sameActiveTurn: options.sameActiveTurn,
+        turnStartedAt: options.turnStartedAt
+      },
+      noop
+    )
+  }
 
-  if (completedReply) {
-    // The transcript already holds this turn's committed reply — the journal
-    // entry is stale.
+  const nextUserIndex = baseMessages.findIndex((message, index) => index > matchingUserIndex && message.role === 'user')
+  const end = nextUserIndex < 0 ? baseMessages.length : nextUserIndex
+  const afterUser = baseMessages.slice(matchingUserIndex + 1, end)
+
+  if (hasCompletedCommittedReply(afterUser)) {
+    // A final reply, not merely a persisted tool round, supersedes this tail.
     return { ...noop, caughtUp: true }
   }
 
-  // If newer user prompts already followed this journaled turn in the
-  // authoritative transcript (and we aren't actively streaming it), do not
-  // re-append an older turn's assistants after those newer user prompts.
-  if (!options.keepPending && afterUser.some(message => message.role === 'user' && !message.hidden)) {
-    return { ...noop, caughtUp: true }
-  }
+  const remainder = withoutCoveredAssistantPrefix(afterUser.filter(isCommittedRow), tailAssistants)
 
-  const projectionIndex = baseMessages.findIndex(
-    (message, index) => index > lastMatchedUserIndex && message.role === 'assistant' && isLiveProjectionRow(message)
-  )
-
-  if (projectionIndex < 0) {
-    if (tailAssistants.length === 0) {
-      return noop
-    }
-
-    const streamId = lastJournalRow?.id ?? null
-
-    return {
-      applied: true,
-      caughtUp: false,
-      messages: [
-        ...baseMessages,
-        ...withoutBaseIds(missingTailUsers, baseMessages),
-        ...withoutBaseIds(tailAssistants, baseMessages)
-      ],
-      streamId,
-      turnStartedAt: null
-    }
-  }
-
-  // Backend projection row present (text-only): overlay the journal's
-  // structure onto it instead of treating it as "caught up" — that is how
-  // locally recorded tool progress used to get dropped.
-  const projection = baseMessages[projectionIndex]
-  const merged = lastJournalRow ? overlayProjectionRow(projection, lastJournalRow) : projection
-
-  const sealedRows = withoutBaseIds(
-    tailAssistants.filter(message => message !== lastJournalRow && assistantHasRecoverableContent(message)),
-    baseMessages
-  )
-
-  const messages = [
-    ...baseMessages.slice(0, projectionIndex),
-    ...withoutBaseIds(missingTailUsers, baseMessages),
-    ...sealedRows,
-    merged,
-    ...baseMessages.slice(projectionIndex + 1)
-  ]
-
-  return { applied: true, caughtUp: false, messages, streamId: merged.id, turnStartedAt: null }
+  return mergeTailIntoSlice({
+    baseMessages,
+    remainder,
+    start: matchingUserIndex + 1,
+    end,
+    keepPending: Boolean(options.keepPending),
+    emptyResult: noop
+  })
 }
 
-const persistTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const persistTimers = new Map<string, { cancel: () => void; dueAt: number }>()
 const persistLatest = new Map<string, JournalableSessionState>()
 
-function flushPendingPersists(): void {
-  if (persistLatest.size === 0 && persistTimers.size === 0) {
-    return
-  }
-
+/** @internal Test-only reset for module-scoped throttles and sweep state. */
+export function resetInFlightTurnJournalStateForTests(): void {
   for (const timer of persistTimers.values()) {
-    clearTimeout(timer)
+    timer.cancel()
   }
 
   persistTimers.clear()
-
-  const pending = [...persistLatest.entries()]
-
   persistLatest.clear()
-
-  for (const [storedSessionId, state] of pending) {
-    writeSnapshot(storedSessionId, state)
-  }
+  sessionStoreSwept = false
 }
 
 function writeSnapshot(storedSessionId: string, state: JournalableSessionState): void {
@@ -603,15 +1434,64 @@ function writeSnapshot(storedSessionId: string, state: JournalableSessionState):
     return
   }
 
-  const journal = ensureCachedStore()
+  const store = storage()
+  const key = sessionStorageKey(storedSessionId)
 
-  journal.entries[storedSessionId] = {
-    messages: tail,
+  if (!store || !key) {
+    return
+  }
+
+  sweepSessionStore(store, true)
+
+  const messages = boundedMessages(tail)
+
+  if (!messages) {
+    // Keep the timer write path free of aggregate migration. This tiny invalid
+    // v2 value suppresses the stale v1 predecessor until read/settle performs
+    // the one-shot migration and removes it.
+    tombstoneUnlessRecoverable(store, key)
+
+    return
+  }
+
+  const raw = serializeSnapshot({
+    ...(state.turnAdmissionId ? { admissionId: state.turnAdmissionId } : {}),
+    messages,
     streamId: state.streamId,
     turnStartedAt: state.turnStartedAt,
     updatedAt: Date.now()
+  })
+
+  if (!raw) {
+    // Preserve an older bounded snapshot if the newest assistant row alone is
+    // too large. A tombstone is only needed when there is no recoverable v2
+    // value, so stale v1 state cannot be resurrected on a later read.
+    tombstoneUnlessRecoverable(store, key)
+
+    return
   }
-  scheduleStorageFlush()
+
+  if (!writeRaw(store, key, raw)) {
+    // A quota failure must not leave an older, misleading snapshot behind, or
+    // let the stale v1 predecessor be resurrected on a later read.
+    tombstoneUnlessRecoverable(store, key)
+  }
+}
+
+function tombstoneUnlessRecoverable(store: Storage, key: string): void {
+  const previous = readRaw(store, key)
+
+  if (previous) {
+    const snapshot = parseSnapshot(previous)
+
+    if (snapshot && !isExpired(snapshot)) {
+      return
+    }
+  }
+
+  if (!writeRaw(store, key, DISCARDED_SNAPSHOT_RAW)) {
+    removeRaw(store, key)
+  }
 }
 
 /** Persist the running turn's visible tail (throttled), or clear the entry the
@@ -623,7 +1503,17 @@ export function persistInFlightTurnState(state: JournalableSessionState): void {
     return
   }
 
-  if (!state.busy && !state.awaitingResponse && !state.streamId) {
+  // `some(recovered)` is a cheap pre-check: this runs on every idle commit of
+  // every cached session, and recovered rows are rare.
+  if (
+    !state.busy &&
+    !state.awaitingResponse &&
+    !state.streamId &&
+    !(
+      state.messages.some(message => message.recovered) &&
+      recoverableTail(state.messages, null).some(message => message.recovered)
+    )
+  ) {
     clearInFlightTurnJournal(storedSessionId)
 
     return
@@ -631,13 +1521,22 @@ export function persistInFlightTurnState(state: JournalableSessionState): void {
 
   persistLatest.set(storedSessionId, state)
 
-  if (persistTimers.has(storedSessionId)) {
+  const pending = persistTimers.get(storedSessionId)
+
+  if (pending) {
+    if (performance.now() >= pending.dueAt) {
+      pending.cancel()
+      persistTimers.delete(storedSessionId)
+      persistLatest.delete(storedSessionId)
+      writeSnapshot(storedSessionId, state)
+    }
+
     return
   }
 
-  persistTimers.set(
-    storedSessionId,
-    setTimeout(() => {
+  persistTimers.set(storedSessionId, {
+    dueAt: performance.now() + PERSIST_THROTTLE_MS,
+    cancel: scheduleStreamWork(() => {
       persistTimers.delete(storedSessionId)
       const latest = persistLatest.get(storedSessionId)
 
@@ -647,7 +1546,7 @@ export function persistInFlightTurnState(state: JournalableSessionState): void {
         writeSnapshot(storedSessionId, latest)
       }
     }, PERSIST_THROTTLE_MS)
-  )
+  })
 }
 
 export function readInFlightTurnJournal(storedSessionId: null | string): InFlightTurnSnapshot | null {
@@ -655,23 +1554,77 @@ export function readInFlightTurnJournal(storedSessionId: null | string): InFligh
     return null
   }
 
-  // Only check storage for external modifications when we have no pending
-  // in-memory writes; otherwise memory is strictly newer.
-  const journal = ensureCachedStore(!storageFlushDirty)
-  const entry = journal.entries[storedSessionId]
+  return readSnapshot(storedSessionId)
+}
 
-  if (!entry) {
-    return null
+export interface JournalFallbackAnchors {
+  submissionIds: ReadonlySet<string>
+  /** Populated only when no submissionId is available; maps toolCallId -> toolName. */
+  toolCalls: ReadonlyMap<string, string>
+}
+
+/** Submission (or tool-call fallback) identifiers from an unmatched journal
+ *  snapshot that need older-page verification during a resume-failed REST
+ *  fallback. Empty when no journal exists or the newest page already resolves
+ *  the prompt directly. */
+export function journalFallbackAnchors(
+  storedSessionId: null | string,
+  baseMessages: ChatMessage[]
+): JournalFallbackAnchors {
+  const empty: JournalFallbackAnchors = { submissionIds: new Set<string>(), toolCalls: new Map<string, string>() }
+  const snapshot = readInFlightTurnJournal(storedSessionId)
+
+  if (!snapshot) {
+    return empty
   }
 
-  if (isExpired(entry)) {
-    delete journal.entries[storedSessionId]
-    scheduleStorageFlush(true)
+  const tail = normalizeRecoveredTail(snapshot.messages, false)
 
-    return null
+  if (!tail.some(assistantHasRecoverableContent)) {
+    return empty
   }
 
-  return entry
+  const tailUsers = tail.filter(message => message.role === 'user')
+
+  if (tailUsers.some(tailUser => baseMessages.some(message => userMessagesMatch(message, tailUser)))) {
+    return empty
+  }
+
+  if (isStalePageTruncatedPrefix(baseMessages, tail, { keepPending: false })) {
+    return empty
+  }
+
+  const tailUserIndex = tail.findLastIndex(message => message.role === 'user')
+  const tailAssistants = tail.slice(tailUserIndex + 1)
+  const committedAssistants = baseMessages.filter(message => message.role === 'assistant' && isCommittedRow(message))
+
+  if (!hasCommittedPromptRow(baseMessages) && withoutPageTruncatedCoveredPrefix(committedAssistants, tailAssistants) !== null) {
+    return empty
+  }
+
+  const submissionIds = new Set(
+    tailUsers.flatMap(message => {
+      if (message.submissionId) {
+        return [message.submissionId]
+      }
+
+      return SUBMITTED_PROMPT_ID.exec(message.id)?.slice(1, 2) ?? []
+    })
+  )
+
+  const toolCalls = new Map<string, string>()
+
+  if (submissionIds.size === 0) {
+    for (const message of tailAssistants) {
+      for (const part of message.parts) {
+        if (part.type === 'tool-call' && part.toolCallId) {
+          toolCalls.set(part.toolCallId, part.toolName ?? '')
+        }
+      }
+    }
+  }
+
+  return { submissionIds, toolCalls }
 }
 
 /** Fold a journaled in-flight tail back onto a restored transcript. A no-op
@@ -679,7 +1632,12 @@ export function readInFlightTurnJournal(storedSessionId: null | string): InFligh
 export function recoverInFlightTurnJournal(
   storedSessionId: null | string,
   baseMessages: ChatMessage[],
-  options: { keepPending?: boolean } = {}
+  options: {
+    keepPending?: boolean
+    owner?: OwnerPendingTurns
+    promptPredatesPage?: boolean
+    turnStartedAt?: null | number
+  } = {}
 ): InFlightRecoveryResult {
   const snapshot = readInFlightTurnJournal(storedSessionId)
 
@@ -689,11 +1647,38 @@ export function recoverInFlightTurnJournal(
       caughtUp: false,
       messages: baseMessages,
       streamId: null,
-      turnStartedAt: null
+      turnStartedAt: null,
+      admissionId: null
     }
   }
 
-  const recovered = mergeInFlightMessages(baseMessages, snapshot.messages, options)
+  // The owner's ledger answers directly whether the journaled turn finished,
+  // wherever the loaded page ends; the transcript match below can only infer it.
+  const finished = Boolean(options.owner && ownerFinishedJournaledTurn(snapshot, options.owner))
+
+  if (finished && !options.owner?.replyUnread) {
+    clearInFlightTurnJournal(storedSessionId)
+
+    return {
+      applied: false,
+      caughtUp: true,
+      messages: baseMessages,
+      streamId: null,
+      turnStartedAt: null,
+      admissionId: null
+    }
+  }
+
+  // A finished turn is never the one running now, so it folds without a stream target or turn clock.
+  const keepPending = Boolean(options.keepPending) && !finished
+  const sameActiveTurn = keepPending && snapshotMatchesRunningTurn(snapshot, options.owner)
+
+  const recovered = mergeInFlightMessages(baseMessages, snapshot.messages, {
+    keepPending,
+    promptPredatesPage: options.promptPredatesPage,
+    sameActiveTurn,
+    turnStartedAt: options.turnStartedAt
+  })
 
   if (recovered.caughtUp) {
     clearInFlightTurnJournal(storedSessionId)
@@ -701,8 +1686,15 @@ export function recoverInFlightTurnJournal(
 
   return {
     ...recovered,
-    streamId: recovered.applied ? (recovered.streamId ?? snapshot.streamId) : null,
-    turnStartedAt: recovered.applied ? snapshot.turnStartedAt : null
+    // Never resurrect a stale stream target on an idle resume: with
+    // keepPending=false the session is not running, so the recovered rows are
+    // settled history and the journal must clear on the next state update —
+    // otherwise the same stale tail is folded again on every open.
+    streamId: recovered.applied ? (recovered.streamId ?? (keepPending ? snapshot.streamId : null)) : null,
+    turnStartedAt: recovered.applied && !finished ? snapshot.turnStartedAt : null,
+    // A turn the owner finished is not the one the session runs now.
+    admissionId:
+      recovered.applied && !finished && typeof snapshot.admissionId === 'string' ? snapshot.admissionId : null
   }
 }
 
@@ -714,18 +1706,96 @@ export function clearInFlightTurnJournal(storedSessionId: null | string): void {
   const timer = persistTimers.get(storedSessionId)
 
   if (timer) {
-    clearTimeout(timer)
+    timer.cancel()
     persistTimers.delete(storedSessionId)
   }
 
   persistLatest.delete(storedSessionId)
 
-  const journal = ensureCachedStore()
+  removeSnapshot(storedSessionId)
+}
 
-  if (!(storedSessionId in journal.entries)) {
+/** Purge journaled in-flight tails for a deleted session.
+ *
+ *  Deleting a session removes its authoritative history, but the journal
+ *  kept the deleted turn's user prompt and tool calls in localStorage until
+ *  the entry aged out — the delete gesture did not reach the local copy (the
+ *  sibling `composer-queue` store was already cleared on delete; this one
+ *  was missed, which is the #77486 journal requirement).
+ *
+ *  A session has more than one id, so callers pass every id they hold: the
+ *  stored tip, the durable lineage root, and (the sidebar delete) the closing
+ *  runtime id. The store keys on the stored id, so each id drains its own key
+ *  in a single pass; entries under a stored id NO live path can still name
+ *  are NOT reachable this way — those age out under `MAX_AGE_MS`, which is
+ *  the retention floor this file already documents. Rotation closes that gap:
+ *  `migrateInFlightTurnJournal` re-keys an entry the moment its stored id
+ *  rotates, so a mid-lineage tip cannot strand its journal key. */
+function migrateSnapshot(store: Storage, oldKey: string, newKey: string, raw: string): void {
+  // Copy first, delete second. A crash between the two writes leaves BOTH
+  // keys holding the same recoverable tail — resume folds either one — and
+  // the old key is still reachable by the id the deleter holds (tip, lineage
+  // root, runtime id), so nothing escapes the delete gesture. Deleting first
+  // would instead trade recovery for a crash window.
+  if (readRaw(store, newKey) === null && !writeRaw(store, newKey, raw)) {
     return
   }
 
-  delete journal.entries[storedSessionId]
-  scheduleStorageFlush(true)
+  removeRaw(store, oldKey)
+}
+
+/** Re-key a journaled in-flight tail when its session's stored id rotates
+ *  (e.g. auto-compression forks a continuation: tip A -> tip B).
+ *
+ *  The old stored id leaves every live index (`runtimeIdByStoredSessionId`,
+ *  tiles, lineage resolution to the tip), so the key under it would otherwise
+ *  be unreachable by a later permanent delete and simply age out after
+ *  MAX_AGE_MS — a sensitive prompt tail surviving its session's delete.
+ *  Move the entry to the new id so recovery keeps working and deletion by
+ *  the new id reaches it. A null/cleared new id is a detach, not a rotation —
+ *  the old id remains the session's live tip, so its key stays reachable and
+ *  is left alone. */
+export function migrateInFlightTurnJournal(oldStoredSessionId: string, newStoredSessionId: null | string): void {
+  if (!oldStoredSessionId || !newStoredSessionId || oldStoredSessionId === newStoredSessionId) {
+    return
+  }
+
+  const store = storage()
+  const oldKey = sessionStorageKey(oldStoredSessionId)
+  const newKey = sessionStorageKey(newStoredSessionId)
+
+  if (!store || !oldKey || !newKey) {
+    return
+  }
+
+  const raw = readRaw(store, oldKey)
+
+  if (raw === null) {
+    return
+  }
+
+  // A tombstone or expired entry carries nothing recoverable — retire it.
+  const snapshot = raw === DISCARDED_SNAPSHOT_RAW ? null : parseSnapshot(raw)
+
+  if (!snapshot || isExpired(snapshot)) {
+    removeRaw(store, oldKey)
+
+    return
+  }
+
+  migrateSnapshot(store, oldKey, newKey, raw)
+}
+
+export function purgeInFlightTurnJournals(sessionIds: readonly (null | string | undefined)[]): void {
+  const store = storage()
+
+  if (!store) {
+    return
+  }
+
+  for (const storedSessionId of sessionIds) {
+    if (storedSessionId) {
+      clearInFlightTurnJournal(storedSessionId)
+    }
+  }
 }

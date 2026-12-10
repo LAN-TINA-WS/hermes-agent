@@ -1,36 +1,11 @@
+import { DEFAULT_REASONING_EFFORT, isReasoningEffort, type ReasoningEffort } from '@hermes/shared'
+
 import { normalize } from '@/lib/text'
-
-/** Hermes' reasoning levels, in ascending order — mirrors the backend's
- *  VALID_REASONING_EFFORTS (hermes_constants.py). `none` is not a level: it's
- *  thinking disabled, owned by the Thinking toggle rather than the scale. */
-export const REASONING_EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const
-
-export type ReasoningEffort = (typeof REASONING_EFFORTS)[number]
-
-/** The scale plus the off state — the full set a config value may hold. */
-export const REASONING_EFFORT_VALUES = ['none', ...REASONING_EFFORTS] as const
-
-/** Hermes' built-in level when neither the surface nor the profile config
- *  specifies one (mirrors the backend's own fallback). */
-export const DEFAULT_REASONING_EFFORT: ReasoningEffort = 'medium'
 
 /** Compact labels for chrome where space is tight (pill, picker rows). Menus
  *  and settings use the translated `shell.modelOptions` strings instead. */
-export type ReasoningEffortLabelKey = 'high' | 'low' | 'max' | 'medium' | 'minimal' | 'off' | 'ultra' | 'xhigh'
-
-const EFFORT_LABEL_KEYS: Record<string, ReasoningEffortLabelKey> = {
-  none: 'off',
-  minimal: 'minimal',
-  low: 'low',
-  medium: 'medium',
-  high: 'high',
-  xhigh: 'xhigh',
-  max: 'max',
-  ultra: 'ultra'
-}
-
-const DEFAULT_EFFORT_LABELS: Record<ReasoningEffortLabelKey, string> = {
-  off: 'Off',
+const SHORT_LABELS: Record<string, string> = {
+  none: 'Off',
   minimal: 'Min',
   low: 'Low',
   medium: 'Med',
@@ -40,35 +15,41 @@ const DEFAULT_EFFORT_LABELS: Record<ReasoningEffortLabelKey, string> = {
   ultra: 'Ultra'
 }
 
-type EffortLabelLookup = (key: ReasoningEffortLabelKey) => string
+/**
+ * A pick the route does not send verbatim: `ultra` is a Hermes-internal step
+ * that routes clamp to their strongest level (`max` on OpenAI-compatible wires; the Codex
+ * app-server sends it verbatim as codex's own mode), and the
+ * CLI's `/reasoning` says so ("ultra (sends max on this route)"). The wire
+ * level comes from the gateway's `session.info.reasoning_effort_wire`; nothing
+ * is inferred client-side, so an unknown ('' — not yet stamped, or an
+ * optimistic pick) or verbatim wire reads as "no clamp".
+ */
+export function reasoningEffortClamp(
+  effort: string,
+  wire: string | undefined
+): { effort: ReasoningEffort; wire: ReasoningEffort } | null {
+  const picked = normalize(effort)
+  const sent = normalize(wire ?? '')
 
-let effortLabelLookup: EffortLabelLookup | null = null
+  if (!sent || sent === picked || !isReasoningEffort(picked) || !isReasoningEffort(sent)) {
+    return null
+  }
 
-// Registered by `model-status-label.ts` so this leaf module never imports
-// `@/i18n/catalog` statically (which pulls in `settings/constants.ts` and
-// spreads `REASONING_EFFORTS` during module evaluation).
-export function registerReasoningEffortLabelLookup(lookup: EffortLabelLookup | null) {
-  effortLabelLookup = lookup
+  return { effort: picked, wire: sent }
 }
 
-export function reasoningEffortLabel(effort: string): string {
+/** Compact label; a clamped pick shows both ends ("Ultra→Max") so the pill
+ *  never presents a Hermes step as a wire level the route does not have. */
+export function reasoningEffortLabel(effort: string, wire?: string): string {
   const key = normalize(effort)
+  const clamp = reasoningEffortClamp(effort, wire)
 
-  if (!key) {
-    return ''
+  if (clamp) {
+    return `${SHORT_LABELS[clamp.effort]}→${SHORT_LABELS[clamp.wire]}`
   }
 
-  const labelKey = EFFORT_LABEL_KEYS[key]
-
-  if (!labelKey) {
-    return effort
-  }
-
-  return effortLabelLookup ? effortLabelLookup(labelKey) : DEFAULT_EFFORT_LABELS[labelKey]
+  return key ? (SHORT_LABELS[key] ?? effort) : ''
 }
-
-export const isReasoningEffort = (value: string): value is ReasoningEffort =>
-  REASONING_EFFORTS.includes(normalize(value) as ReasoningEffort)
 
 /** Thinking is on unless a level explicitly says otherwise; an empty value
  *  means "inherit", so it resolves through `fallback` first. */

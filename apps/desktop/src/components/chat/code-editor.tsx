@@ -5,7 +5,6 @@ import { Compartment, EditorState } from '@codemirror/state'
 import { Decoration, drawSelection, EditorView, keymap, lineNumbers } from '@codemirror/view'
 import { type RefObject, useEffect, useRef } from 'react'
 
-import { translateNow } from '@/i18n/runtime'
 import { tryFormatJson } from '@/lib/json-format'
 import { cn } from '@/lib/utils'
 import { useTheme } from '@/themes/context'
@@ -34,6 +33,7 @@ function applyFormatJson(view: EditorView, onError?: (error: string) => void): F
 /** Imperative surface for callers that drive selection from outside (e.g. a
  *  config list focusing its block in the document). */
 export interface CodeEditorApi {
+  focus: () => void
   formatJson: () => FormatOutcome
   setCursor: (pos: number) => void
 }
@@ -210,7 +210,7 @@ export function CodeEditor({
   onSaveRef.current = onSave
   formatJsonRef.current = formatJson
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const host = hostRef.current
 
@@ -291,11 +291,12 @@ export function CodeEditor({
 
     if (apiRef) {
       apiRef.current = {
+        focus: () => viewRef.current?.focus(),
         formatJson: () => {
           const view = viewRef.current
 
           if (!view || !formatJsonRef.current) {
-            return { ok: false, error: translateNow('chatExtras.previewErrors.jsonFormattingDisabled') }
+            return { ok: false, error: 'JSON formatting is not enabled for this editor' }
           }
 
           return applyFormatJson(view)

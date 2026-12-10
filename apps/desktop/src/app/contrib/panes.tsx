@@ -2,7 +2,7 @@
  * Real-data panes + composable bar items for the contrib root:
  *
  *  - `PreviewRailPane` — the REAL ChatPreviewRail; files-pane clicks feed it.
- *  - `FilesPane` — real file browser; activating a file/folder inserts an inline ref into the active composer.
+ *  - `FilesPane` — real file browser; activating a file opens it in preview.
  *  - Core statusbar items with LIVE store-backed labels, registered as DATA
  *    contributions (`area: 'statusBar.left' / 'statusBar.right'`, payload =
  *    StatusbarItem) — plugins add theirs through the identical call.
@@ -11,22 +11,24 @@
 import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
 import { atom } from 'nanostores'
+import { lazy, Suspense, useEffect, useMemo, useRef } from 'react'
 
-import { requestComposerFocus, requestComposerInsertRefs } from '@/app/chat/composer/focus'
-import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
+import { useChatItemsCopy } from '@/app/chat/items/chat-items-copy'
 import { RightSidebarPane } from '@/app/right-sidebar'
 import { ReviewPane } from '@/app/right-sidebar/review'
 import type { GroupSetter } from '@/app/shell/group-setter'
 import type { StatusbarItem } from '@/app/shell/statusbar-controls'
 import type { TitlebarTool } from '@/app/shell/titlebar-controls'
+import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { DecodeText } from '@/components/ui/decode-text'
-import { ContribBoundary } from '@/contrib/react/boundary'
+import { ContribBoundary, ContribRender } from '@/contrib/react/boundary'
 import { useContributions } from '@/contrib/react/use-contributions'
 import { registry } from '@/contrib/registry'
 import { getLogs } from '@/hermes'
-import { useI18n } from '@/i18n'
+import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import { cn } from '@/lib/utils'
-import { $currentCwd } from '@/store/session'
+import { openPreview } from '@/store/preview'
+import { $focusedWorkspaceCwd } from '@/store/session-states'
 
 // ---------------------------------------------------------------------------
 // Logs — live agent-log tail. ⌘K-only chrome: the pane contribution exists
@@ -34,31 +36,53 @@ import { $currentCwd } from '@/store/session'
 // the controller) — never in a default layout, never a standing tab.
 // ---------------------------------------------------------------------------
 
-export function LogsPane() {
-  const { t } = useI18n()
-  const copy = t.shellExtras.logsPane
+const LOGS_BOTTOM_THRESHOLD = 48
 
+export function LogsPane() {
+  const visible = usePaneVisible()
   const { data, error } = useQuery({
     queryKey: ['contrib-logs-tail'],
     queryFn: () => getLogs({ lines: 300 }),
-    refetchInterval: 5000
+    refetchInterval: visible ? 5000 : false
   })
 
+  const preRef = useRef<HTMLPreElement>(null)
+  const shouldStickRef = useRef(true)
+
+  // Stick-to-bottom: auto-scroll when the user is already near the bottom.
+  useEffect(() => {
+    const el = preRef.current
+
+    if (!el || !shouldStickRef.current) {
+      return
+    }
+
+    const raf = requestAnimationFrame(() => {
+      el.scrollTo({ top: el.scrollHeight })
+    })
+
+    return () => cancelAnimationFrame(raf)
+  }, [data])
+
+  function handleScroll() {
+    const el = preRef.current
+
+    if (!el) {
+      return
+    }
+
+    shouldStickRef.current = el.scrollHeight - el.scrollTop - el.clientHeight <= LOGS_BOTTOM_THRESHOLD
+  }
+
   if (error) {
-    return <div className="p-3 text-xs text-(--ui-red)">{copy.unavailable(String(error))}</div>
+    return <div className="p-3 text-xs text-(--ui-text-quaternary)">log unavailable: {String(error)}</div>
   }
 
   if (!data) {
     return (
       <div className="grid h-full place-items-center">
-        <DecodeText className="text-(--ui-text-quaternary)" cursor prefix={1} text={copy.heading} />
+        <DecodeText className="text-(--ui-text-quaternary)" cursor prefix={1} text="LOGS" />
       </div>
-    )
-  }
-
-  if (data.lines.length === 0) {
-    return (
-      <div className="grid h-full place-items-center p-3 text-xs text-(--ui-text-quaternary)">{copy.empty}</div>
     )
   }
 
@@ -68,6 +92,8 @@ export function LogsPane() {
     <pre
       className="h-full min-h-0 overflow-auto whitespace-pre-wrap break-words p-2.5 font-mono text-[0.66rem] leading-relaxed text-(--ui-text-secondary)"
       data-selectable-text="true"
+      onScroll={handleScroll}
+      ref={preRef}
     >
       {data.lines.join('\n')}
     </pre>
@@ -82,16 +108,15 @@ export function LogsPane() {
  *  Atom-bridged: this module can't import contrib-wiring (it imports us). */
 export const $restartPreviewServer = atom<((url: string, context?: string) => Promise<string>) | null>(null)
 
-/** Insert an `@file:` / `@folder:` inline ref from the file tree into the active composer. */
-function attachPathToComposer(path: string, isDirectory: boolean) {
-  const ref = droppedFileInlineRef({ isDirectory, path }, $currentCwd.get())
-
-  if (!ref) {
-    return
-  }
-
-  requestComposerInsertRefs([ref], { target: 'active' })
-  requestComposerFocus('active')
+/** Open a file from the tree in the real preview pipeline. */
+function previewFile(path: string) {
+  void normalizeOrLocalPreviewTarget(path, $focusedWorkspaceCwd.get() || undefined)
+    .then(target => {
+      if (target) {
+        openPreview(target)
+      }
+    })
+    .catch(() => undefined)
 }
 
 // Layout fit for wrapped asides. Edge chrome (borders/shadows) is neutralized
@@ -102,12 +127,31 @@ const ZONE_CONTENT = 'h-full [&>aside]:h-full [&>aside]:w-full [&>aside]:pt-0'
 export function FilesPane() {
   return (
     <div className={ZONE_CONTENT}>
-      <RightSidebarPane
-        onActivateFile={path => attachPathToComposer(path, false)}
-        onActivateFolder={path => attachPathToComposer(path, true)}
-      />
+      <RightSidebarPane onActivateFile={previewFile} onActivateFolder={previewFile} />
     </div>
   )
+}
+
+// ---------------------------------------------------------------------------
+// Chat items — the focused chat's artifacts, files and links (redesign)
+// ---------------------------------------------------------------------------
+
+const ChatItemsPaneBody = lazy(async () => ({
+  default: (await import('@/app/chat/items/chat-items-pane')).ChatItemsPane
+}))
+
+export function ChatItemsPane() {
+  return (
+    <div className={ZONE_CONTENT}>
+      <Suspense fallback={null}>
+        <ChatItemsPaneBody />
+      </Suspense>
+    </div>
+  )
+}
+
+export function ChatItemsTabTitle() {
+  return <>{useChatItemsCopy().pane}</>
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +159,7 @@ export function FilesPane() {
 // ---------------------------------------------------------------------------
 
 export function ReviewPaneContent() {
-  const cwd = useStore($currentCwd)
+  const cwd = useStore($focusedWorkspaceCwd)
 
   // Keyed by cwd like DesktopController so switching projects rebuilds the
   // diff state instead of showing the previous repo's files.
@@ -135,24 +179,35 @@ export function ReviewPaneContent() {
 
 /** Collect statusbar contributions for one side. A `render()` contribution
  *  becomes a render-item (arbitrary stateful node); otherwise the declarative
- *  `data` payload is the StatusbarItem. */
+ *  `data` payload is the StatusbarItem.
+ *
+ *  Memoized on `items` (a stable reference from `useContributions` until the
+ *  area actually changes — see `registry.getArea`'s snapshot cache): without
+ *  this, every render-item's `render` wrapper was a brand-new arrow function,
+ *  so `ContribRender`'s `createElement(render)` saw a different component
+ *  TYPE on every statusbar re-render and remounted the whole contributed
+ *  subtree — dropping any state it held (e.g. an open Dialog). See #91603. */
 export function useStatusbarContributions(side: 'left' | 'right'): StatusbarItem[] {
   const items = useContributions(`statusBar.${side}`)
 
-  return items
-    .map(c =>
-      c.render
-        ? ({
-            id: c.id,
-            render: () => (
-              <ContribBoundary id={c.id} variant="chip">
-                {c.render!()}
-              </ContribBoundary>
-            )
-          } satisfies StatusbarItem)
-        : (c.data as StatusbarItem)
-    )
-    .filter(Boolean)
+  return useMemo(
+    () =>
+      items
+        .map(c =>
+          c.render
+            ? ({
+                id: c.id,
+                render: () => (
+                  <ContribBoundary id={c.id} variant="chip">
+                    <ContribRender render={c.render!} />
+                  </ContribBoundary>
+                )
+              } satisfies StatusbarItem)
+            : (c.data as StatusbarItem)
+        )
+        .filter(Boolean),
+    [items]
+  )
 }
 
 /** Collect TitlebarTool data contributions for one side of the titlebar. */
@@ -163,7 +218,7 @@ export function useTitlebarToolContributions(side: 'left' | 'right'): TitlebarTo
 }
 
 /**
- * Bridge a page's `GroupSetter` extension point (SkillsView, MessagingView,
+ * Bridge a page's `GroupSetter` extension point (CapabilitiesView, MessagingView,
  * ChatPreviewRail, …) into the registry: each call replaces the group's items
  * as DATA contributions in `<prefix>.<side>`, so page-owned items flow through
  * the same pipe plugins use. Setting an empty list clears the group.

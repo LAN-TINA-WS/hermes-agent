@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { Link } from "react-router";
 import {
   Brain,
   ChevronDown,
@@ -15,6 +14,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "@/lib/api";
+import { auxTaskLabel, auxTaskRows } from "@/lib/aux-tasks";
 import type {
   AuxiliaryModelsResponse,
   AuxiliaryTaskAssignment,
@@ -29,7 +29,7 @@ import {
   DASHBOARD_MODAL_PANEL,
   shouldCloseOuterModalOnEscape,
 } from "@/lib/dashboard-modal-shell";
-import { formatTokenCount } from "@/lib/format";
+import { compactNumber } from "@hermes/shared";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { Spinner } from "@nous-research/ui/ui/components/spinner";
 import { Stats } from "@nous-research/ui/ui/components/stats";
@@ -43,6 +43,8 @@ import { useI18n } from "@/i18n";
 import { PluginSlot } from "@/plugins";
 import { ModelPickerDialog } from "@/components/ModelPickerDialog";
 import { ModelReloadConfirm } from "@/components/ModelReloadConfirm";
+import { errorMessage } from "@/lib/api-error";
+import { assignmentToPickerCurrent } from "@/lib/model-picker-current";
 
 const PERIODS = [
   { label: "7d", days: 7 },
@@ -50,29 +52,7 @@ const PERIODS = [
   { label: "90d", days: 90 },
 ] as const;
 
-// Must match _AUX_TASK_SLOTS in hermes_cli/web_server.py.
-const AUX_TASKS: readonly { key: string; label: string; hint: string }[] = [
-  { key: "vision", label: "Vision", hint: "Image analysis" },
-  { key: "web_extract", label: "Web Extract", hint: "Page summarization" },
-  { key: "compression", label: "Compression", hint: "Context compaction" },
-  { key: "skills_hub", label: "Skills Hub", hint: "Skill search" },
-  { key: "approval", label: "Approval", hint: "Smart auto-approve" },
-  { key: "mcp", label: "MCP", hint: "MCP tool routing" },
-  { key: "title_generation", label: "Title Gen", hint: "Session titles" },
-  { key: "triage_specifier", label: "Triage Specifier", hint: "Kanban spec fleshing" },
-  { key: "kanban_decomposer", label: "Kanban Decomposer", hint: "Task decomposition" },
-  { key: "profile_describer", label: "Profile Describer", hint: "Auto profile descriptions" },
-  { key: "curator", label: "Curator", hint: "Skill-usage review" },
-] as const;
-
 function formatTokens(n: number): string {
-  if (n >= 999_950_000) {
-    const billions = n / 1_000_000_000;
-    const formatted = (billions < 10 ? billions.toFixed(2) : billions.toFixed(1))
-      .replace(/\.0+$/, "")
-      .replace(/(\.\d*[1-9])0+$/, "$1");
-    return `${formatted}B`;
-  }
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
   if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
   return String(n);
@@ -103,21 +83,14 @@ function TokenBar({
   input,
   output,
   cacheRead,
-  cacheWrite = 0,
   reasoning,
 }: {
   input: number;
   output: number;
   cacheRead: number;
-  cacheWrite?: number;
   reasoning: number;
 }) {
-  // output_tokens already includes reasoning_tokens; avoid double-counting
-  // reasoning on top of output in the stacked bar denominator and segments.
-  const clampedReasoning = Math.max(0, reasoning);
-  const clampedCacheWrite = Math.max(0, cacheWrite);
-  const nonReasoningOutput = Math.max(0, output - clampedReasoning);
-  const total = input + cacheRead + clampedCacheWrite + Math.max(output, clampedReasoning);
+  const total = input + output + cacheRead + reasoning;
   if (total === 0) return null;
 
   // Segments carry a CSS color value (hex or `var(--token)`) rather than
@@ -128,10 +101,9 @@ function TokenBar({
   // separate hex literals.
   const segments: Array<{ color: string; label: string; value: number }> = [
     { value: cacheRead, color: "#60a5fa", label: "Cache Read" }, // tailwind blue-400
-    { value: clampedCacheWrite, color: "#38bdf8", label: "Cache Write" }, // tailwind sky-400
-    { value: clampedReasoning, color: "#c084fc", label: "Reasoning" }, // tailwind purple-400
+    { value: reasoning, color: "#c084fc", label: "Reasoning" }, // tailwind purple-400
     { value: input, color: "var(--series-input-token)", label: "Input" },
-    { value: nonReasoningOutput, color: "var(--series-output-token)", label: "Output" },
+    { value: output, color: "var(--series-output-token)", label: "Output" },
   ].filter((s) => s.value > 0);
 
   return (
@@ -222,6 +194,7 @@ function UseAsMenu({
   model,
   isMain,
   mainAuxTask,
+  auxTasks,
   onAssigned,
 }: {
   provider: string;
@@ -230,6 +203,8 @@ function UseAsMenu({
   isMain: boolean;
   /** If this model is assigned to a specific aux task, that task's key. */
   mainAuxTask: string | null;
+  /** Auxiliary rows as served (built-ins + plugin tasks); see auxTaskRows. */
+  auxTasks: AuxiliaryTaskAssignment[];
   onAssigned(): void;
 }) {
   const [open, setOpen] = useState(false);
@@ -273,7 +248,7 @@ function UseAsMenu({
       onAssigned();
       setOpen(false);
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -334,7 +309,7 @@ function UseAsMenu({
             <span>All auxiliary tasks</span>
           </button>
 
-          {AUX_TASKS.map((t) => (
+          {auxTaskRows(auxTasks).map((t) => (
             <button
               key={t.key}
               type="button"
@@ -399,10 +374,7 @@ function ModelCard({
 }) {
   const { t } = useI18n();
   const provider = entry.provider || modelVendor(entry.model);
-  const cacheWrite = entry.cache_write_tokens ?? 0;
-  const promptTokens =
-    entry.prompt_tokens ?? entry.input_tokens + (entry.cache_read_tokens ?? 0) + cacheWrite;
-  const totalTokens = entry.total_tokens ?? promptTokens + entry.output_tokens;
+  const totalTokens = entry.input_tokens + entry.output_tokens;
   const caps = entry.capabilities;
 
   const isMain =
@@ -449,12 +421,12 @@ function ModelCard({
               )}
               {caps.context_window && caps.context_window > 0 && (
                 <span className="text-xs text-text-secondary">
-                  {formatTokenCount(caps.context_window)} ctx
+                  {compactNumber(caps.context_window)} ctx
                 </span>
               )}
               {caps.max_output_tokens && caps.max_output_tokens > 0 && (
                 <span className="text-xs text-text-secondary">
-                  {formatTokenCount(caps.max_output_tokens)} out
+                  {compactNumber(caps.max_output_tokens)} out
                 </span>
               )}
             </div>
@@ -486,6 +458,7 @@ function ModelCard({
               model={entry.model}
               isMain={isMain}
               mainAuxTask={mainAuxTask}
+              auxTasks={aux}
               onAssigned={onAssigned}
             />
           </div>
@@ -498,7 +471,6 @@ function ModelCard({
               input={entry.input_tokens}
               output={entry.output_tokens}
               cacheRead={entry.cache_read_tokens}
-              cacheWrite={cacheWrite}
               reasoning={entry.reasoning_tokens}
             />
 
@@ -544,7 +516,7 @@ function ModelCard({
               </span>
             )}
           </div>
-          {entry.last_used_at != null && entry.last_used_at > 0 && (
+          {entry.last_used_at > 0 && (
             <span>{timeAgo(entry.last_used_at)}</span>
           )}
         </div>
@@ -647,10 +619,15 @@ function AuxiliaryTasksModal({
         </header>
 
         <div className="flex-1 overflow-y-auto p-5 space-y-1">
-          {AUX_TASKS.map((t) => {
+          {auxTaskRows(aux?.tasks).map((t) => {
             const cur = aux?.tasks.find((a) => a.task === t.key);
             const isAuto =
               !cur || cur.provider === "auto" || !cur.provider;
+            const eff = cur?.effective;
+            const effRoute =
+              eff?.provider && eff.provider !== "auto"
+                ? `${eff.provider} · ${eff.model || "(provider default)"}`
+                : "auto (use main model)";
             return (
               <div
                 key={t.key}
@@ -664,11 +641,31 @@ function AuxiliaryTasksModal({
                     </span>
                   </div>
                   <div className="text-xs font-mono text-text-secondary truncate">
-                    {isAuto
-                      ? "auto (use main model)"
-                      : `${cur?.provider} · ${cur?.model || "(provider default)"}`}
+                    {isAuto && t.inheritFrom
+                      ? `inherits ${auxTaskLabel(aux?.tasks, t.inheritFrom)} · ${effRoute}`
+                      : isAuto
+                        ? "auto (use main model)"
+                        : `${cur?.provider} · ${cur?.model || "(provider default)"}`}
                   </div>
                 </div>
+                {t.inheritFrom && !isAuto && (
+                  <Button
+                    size="sm"
+                    outlined
+                    onClick={async () => {
+                      await api.setModelAssignment({
+                        scope: "auxiliary",
+                        task: t.key,
+                        provider: "auto",
+                        model: "",
+                      });
+                      onSaved();
+                    }}
+                    className="h-6 text-xs uppercase"
+                  >
+                    Follow {auxTaskLabel(aux?.tasks, t.inheritFrom)}
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   outlined
@@ -687,10 +684,10 @@ function AuxiliaryTasksModal({
             key={`picker-${refreshKey}`}
             loader={api.getModelOptions}
             alwaysGlobal
-            title={`Set Auxiliary: ${
-              AUX_TASKS.find((t) => t.key === picker.task)?.label ??
-              picker.task
-            }`}
+            currentAssignment={assignmentToPickerCurrent(
+              aux?.tasks.find((a) => a.task === picker.task),
+            )}
+            title={`Set Auxiliary: ${auxTaskLabel(aux?.tasks, picker.task)}`}
             onApply={async ({ provider, model, confirmExpensiveModel }) => {
               const result = await api.setModelAssignment({
                 confirm_expensive_model: confirmExpensiveModel,
@@ -771,7 +768,7 @@ function MoaModelsModal({
       onSaved(saved);
       onClose();
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      setError(errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -787,7 +784,7 @@ function MoaModelsModal({
       aggregator_temperature: draft.aggregator_temperature,
       reference_timeout: draft.reference_timeout,
       degraded_reference_policy: draft.degraded_reference_policy,
-      max_tokens: draft.max_tokens,
+
       enabled: draft.enabled,
     };
     setDraft((prev) => ({
@@ -924,6 +921,11 @@ function MoaModelsModal({
           key={`moa-picker-${refreshKey}-${selected}-${picker.kind}-${picker.kind === "reference" ? picker.index : "agg"}`}
           loader={api.getModelOptions}
           alwaysGlobal
+          currentAssignment={
+            picker.kind === "aggregator"
+              ? preset.aggregator
+              : preset.reference_models[picker.index]
+          }
           title="Select MoA Model"
           onApply={async ({ provider, model }) => {
             if ((provider || "").toLowerCase() === "moa") {
@@ -999,6 +1001,7 @@ function ModelSettingsPanel({
   const auxOverrideCount = aux?.tasks.filter(
     (a) => a.provider && a.provider !== "auto",
   ).length ?? 0;
+  const auxTaskCount = auxTaskRows(aux?.tasks).length;
 
   return (
     <Card className="min-w-0 max-w-full overflow-hidden">
@@ -1048,8 +1051,8 @@ function ModelSettingsPanel({
             </div>
             <div className="text-xs font-mono text-text-secondary truncate">
               {auxOverrideCount > 0
-                ? `${auxOverrideCount} override${auxOverrideCount > 1 ? "s" : ""} · ${AUX_TASKS.length - auxOverrideCount} auto`
-                : `${AUX_TASKS.length} tasks · all auto`}
+                ? `${auxOverrideCount} override${auxOverrideCount > 1 ? "s" : ""} · ${auxTaskCount - auxOverrideCount} auto`
+                : `${auxTaskCount} tasks · all auto`}
             </div>
           </div>
           <Button
@@ -1181,7 +1184,7 @@ export default function ModelsPage() {
         setData(models);
         setAux(auxData);
       })
-      .catch((err) => setError(String(err)))
+      .catch((err) => setError(errorMessage(err)))
       .finally(() => setLoading(false));
   }, [days]);
 
@@ -1270,17 +1273,7 @@ export default function ModelsPage() {
           onSaved={onAssigned}
         />
 
-        {data && (() => {
-          const totalCache =
-            (data.totals.total_cache_read ?? 0) +
-            (data.totals.total_cache_write ?? 0);
-          const totalPrompt =
-            data.totals.total_prompt ??
-            (data.totals.total_input ?? 0) + totalCache;
-          const totalOutput = data.totals.total_output ?? 0;
-          const totalTokens =
-            data.totals.total_tokens ?? totalPrompt + totalOutput;
-          return (
+        {data && (
           <Card className="min-w-0 max-w-full overflow-hidden">
             <CardContent className="min-w-0 py-6">
               <div className="min-w-0 max-w-full [&_div.grid]:grid-cols-[auto_minmax(0,1fr)_auto]">
@@ -1295,15 +1288,17 @@ export default function ModelsPage() {
                         },
                         {
                           label: t.analytics.totalTokens,
-                          value: formatTokens(totalTokens),
+                          value: formatTokens(
+                            data.totals.total_input + data.totals.total_output,
+                          ),
                         },
                         {
                           label: t.analytics.input,
-                          value: formatTokens(totalPrompt),
+                          value: formatTokens(data.totals.total_input),
                         },
                         {
                           label: t.analytics.output,
-                          value: formatTokens(totalOutput),
+                          value: formatTokens(data.totals.total_output),
                         },
                         {
                           label: t.models.estimatedCost,
@@ -1334,14 +1329,13 @@ export default function ModelsPage() {
                   …) and provider retries, so they diverge from your provider
                   bill. Enable{" "}
                   <span className="font-mono">dashboard.show_token_analytics</span>{" "}
-                  in <Link to="/config" className="underline">Config</Link> to
+                  in <a href="/config" className="underline">Config</a> to
                   show the local debug estimate anyway.
                 </p>
               )}
             </CardContent>
           </Card>
-          );
-        })()}
+        )}
       </div>
 
       {loading && !data && (

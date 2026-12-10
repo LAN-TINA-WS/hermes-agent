@@ -3,29 +3,62 @@ import { useEffect, useState } from 'react'
 // Theme repaints (themes/context.tsx) toggle `.dark` + rewrite inline custom
 // props/data-hermes-* on <html>. Canvas/probe consumers that rasterize the
 // *computed* color-mix()/oklch tokens must re-resolve AFTER the paint — useTheme()
-// can't, since a child's effect runs before the provider's applyTheme.
-//
-// `applyTheme()` calls `notifyThemeRepaint()` once its DOM writes finish, and
-// the MutationObserver watches only theme class/data-hermes-* attributes (NEVER
-// `style`) so arbitrary inline style updates on <html> (font size, layout vars,
-// scroll locks) never wake every chart/canvas/terminal.
-const ATTRS = ['class', 'data-hermes-mode', 'data-hermes-theme']
+// can't, since a child's effect runs before the provider's applyTheme. A
+// MutationObserver fires post-mutation, so the next getComputedStyle is fresh.
+// One observer, fanned out to every listener.
+const ATTRS = ['class', 'style', 'data-hermes-mode', 'data-hermes-theme']
 const listeners = new Set<() => void>()
 let observer: MutationObserver | null = null
 
-/** Called by `applyTheme()` after painting theme tokens onto `:root`. */
-export function notifyThemeRepaint(): void {
-  // Drain attribute mutations produced by the exact `applyTheme()` call that
-  // just ran so the MutationObserver doesn't fire a duplicate notification.
-  observer?.takeRecords()
-  listeners.forEach(l => l())
+// These root vars position chrome, not palette/font tokens. Keep every other
+// inline declaration (including arbitrary skin vars and !important) observable.
+const GEOMETRY_VARS = new Set(['--workspace-left', '--workspace-right', '--glass-rail-edge', '--toast-floor-height'])
+
+// Authored CSS can derive colours/fonts from geometry, but only by naming the variable. A skin
+// whose customCSS never does (the redesign's default Portal skin) must not turn every pane-resize
+// frame into a repaint.
+const derivesFromGeometry = (css: null | string | undefined): boolean =>
+  Boolean(css && [...GEOMETRY_VARS].some(name => css.includes(name)))
+
+function themeStyle(style: CSSStyleDeclaration): string {
+  let snapshot = ''
+
+  for (let i = 0; i < style.length; i += 1) {
+    const name = style.item(i)
+
+    if (GEOMETRY_VARS.has(name)) {
+      continue
+    }
+
+    snapshot += `${name}:${style.getPropertyValue(name)}${style.getPropertyPriority(name) ? ' !important' : ''};`
+  }
+
+  return snapshot
 }
 
 /** Subscribe to theme repaints imperatively (ref/canvas, no re-render). */
 export function onThemeRepaint(fn: () => void): () => void {
   if (!observer && typeof document !== 'undefined') {
-    observer = new MutationObserver(() => listeners.forEach(l => l()))
-    observer.observe(document.documentElement, { attributeFilter: ATTRS, attributes: true })
+    const root = document.documentElement
+    let previousStyle = themeStyle(root.style)
+    observer = new MutationObserver(records => {
+      const nextStyle = themeStyle(root.style)
+      // applyTheme also writes these attributes when only customCSS changes.
+      // Even same-value attribute writes must still publish that repaint.
+      const customCSS = document.getElementById('hermes-desktop-custom-css')?.textContent
+
+      const repaint =
+        derivesFromGeometry(customCSS) ||
+        nextStyle !== previousStyle ||
+        records.some(record => record.attributeName !== 'style')
+
+      previousStyle = nextStyle
+
+      if (repaint) {
+        listeners.forEach(l => l())
+      }
+    })
+    observer.observe(root, { attributeFilter: ATTRS, attributes: true })
   }
 
   listeners.add(fn)
@@ -33,8 +66,8 @@ export function onThemeRepaint(fn: () => void): () => void {
   return () => {
     listeners.delete(fn)
 
-    if (listeners.size === 0 && observer) {
-      observer.disconnect()
+    if (listeners.size === 0) {
+      observer?.disconnect()
       observer = null
     }
   }

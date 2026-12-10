@@ -1,5 +1,3 @@
-import { isLayoutTransitioning, subscribeLayoutTransitionEnd } from '@/components/pane-shell/geometry'
-
 interface ActiveTerminalResizeOptions {
   fitOnActivate?: boolean
   onActivate: () => void
@@ -12,9 +10,7 @@ interface ActiveTerminalResizeOptions {
  * Inactive terminals never call this helper, so their preserved DOM/PTY stays
  * mounted without paying for ResizeObserver delivery or FitAddon work. The
  * first frame owns activation and ignores the observer's initial delivery;
- * later resize bursts are coalesced to one fit per animation frame (and
- * deferred until a pane slide transition finishes so xterm never flickers
- * or floods the PTY with SIGWINCH mid-animation).
+ * later resize bursts are coalesced to one fit per animation frame.
  */
 export function observeActiveTerminalResize(
   host: HTMLElement,
@@ -23,22 +19,10 @@ export function observeActiveTerminalResize(
   let activated = false
   let frame = 0
   let initialResizeDelivered = false
-  let deferredDuringTransition = false
-  let pendingFit = fitOnActivate
   let stopped = false
 
   const scheduleFit = () => {
-    if (stopped) {
-      return
-    }
-
-    if (!activated) {
-      pendingFit = true
-
-      return
-    }
-
-    if (frame !== 0) {
+    if (!activated || stopped || frame !== 0) {
       return
     }
 
@@ -51,25 +35,12 @@ export function observeActiveTerminalResize(
     })
   }
 
-  const unsubscribeTransition = subscribeLayoutTransitionEnd(() => {
-    if (deferredDuringTransition && !stopped) {
-      deferredDuringTransition = false
-      scheduleFit()
-    }
-  })
-
   const observer = new ResizeObserver(() => {
     // ResizeObserver's initial delivery is asynchronous in browsers and may
     // arrive before OR after the activation rAF. Activation already fits the
     // current box, so absorb that first delivery in either ordering.
     if (!initialResizeDelivered) {
       initialResizeDelivered = true
-
-      return
-    }
-
-    if (isLayoutTransitioning()) {
-      deferredDuringTransition = true
 
       return
     }
@@ -88,14 +59,8 @@ export function observeActiveTerminalResize(
 
     activated = true
 
-    if (pendingFit) {
-      pendingFit = false
-
-      if (isLayoutTransitioning()) {
-        deferredDuringTransition = true
-      } else {
-        onFit()
-      }
+    if (fitOnActivate) {
+      onFit()
     }
 
     onActivate()
@@ -103,7 +68,6 @@ export function observeActiveTerminalResize(
 
   return () => {
     stopped = true
-    unsubscribeTransition()
     observer.disconnect()
 
     if (frame !== 0) {

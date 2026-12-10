@@ -64,130 +64,65 @@ describe('JsonRpcGatewayClient connect() URL guard', () => {
   })
 })
 
-class ManualSocket {
-  static OPEN = 1
-  readyState = 0
-  private listeners = new Map<string, Set<(event?: unknown) => void>>()
+describe('JsonRpcGatewayClient structured errors', () => {
+  it('rejects with JsonRpcGatewayError including code and data', async () => {
+    class RespondingSocket {
+      static OPEN = 1
+      readyState = 0
+      private messageHandler: ((event: { data: string }) => void) | null = null
 
-  addEventListener = vi.fn((type: string, handler: (event?: unknown) => void) => {
-    const set = this.listeners.get(type) ?? new Set()
-    set.add(handler)
-    this.listeners.set(type, set)
-  })
+      addEventListener = vi.fn((type: string, handler: (event?: { data: string }) => void) => {
+        if (type === 'open') {
+          setTimeout(() => {
+            this.readyState = RespondingSocket.OPEN
+            handler()
+          }, 0)
+        }
 
-  removeEventListener = vi.fn((type: string, handler: (event?: unknown) => void) => {
-    this.listeners.get(type)?.delete(handler)
-  })
-
-  close = vi.fn(() => {
-    this.readyState = 3
-  })
-
-  send = vi.fn()
-
-  emit(type: string, event?: unknown) {
-    if (type === 'open') {
-      this.readyState = ManualSocket.OPEN
+        if (type === 'message') {
+          this.messageHandler = handler as (event: { data: string }) => void
+        }
+      })
+      removeEventListener = vi.fn()
+      close = vi.fn()
+      send = vi.fn((raw: string) => {
+        const req = JSON.parse(raw) as { id: string }
+        queueMicrotask(() => {
+          this.messageHandler?.({
+            data: JSON.stringify({
+              jsonrpc: '2.0',
+              id: req.id,
+              error: {
+                code: 4018,
+                message: 'target user message is no longer in session history',
+                data: { user_turn_count: 2, ordinal: 5, segment_ordinal: 3 }
+              }
+            })
+          })
+        })
+      })
     }
 
-    for (const handler of [...(this.listeners.get(type) ?? [])]) {
-      handler(event)
+    vi.stubGlobal('WebSocket', RespondingSocket)
+
+    try {
+      const client = new JsonRpcGatewayClient({
+        requestTimeoutMs: 5_000,
+        socketFactory: () => new RespondingSocket() as unknown as WebSocket
+      })
+
+      await client.connect('ws://127.0.0.1:1234/api/ws?token=t')
+
+      await expect(client.request('prompt.submit', { session_id: 's' })).rejects.toEqual(
+        expect.objectContaining({
+          name: 'JsonRpcGatewayError',
+          code: 4018,
+          message: 'target user message is no longer in session history',
+          data: { user_turn_count: 2, ordinal: 5, segment_ordinal: 3 }
+        })
+      )
+    } finally {
+      vi.unstubAllGlobals()
     }
-  }
-}
-
-describe('JsonRpcGatewayClient connect() timeout and concurrency guards', () => {
-  beforeEach(() => {
-    vi.useFakeTimers()
-    vi.stubGlobal('WebSocket', ManualSocket)
-  })
-
-  afterEach(() => {
-    vi.useRealTimers()
-    vi.unstubAllGlobals()
-  })
-
-  it('close() cancels a superseded connect timeout so a healthy reconnect never wedges in error', async () => {
-    const sockets: ManualSocket[] = []
-
-    const client = new JsonRpcGatewayClient({
-      connectTimeoutMs: 5_000,
-      socketFactory: () => {
-        const sock = new ManualSocket()
-        sockets.push(sock)
-
-        return sock as unknown as WebSocket
-      }
-    })
-
-    const firstAttempt = client.connect('ws://127.0.0.1:1111/api/ws')
-    expect(client.connectionState).toBe('connecting')
-    expect(sockets).toHaveLength(1)
-
-    // Supersede the first attempt before its timeout elapses.
-    client.close()
-    await expect(firstAttempt).rejects.toThrow(/WebSocket closed/)
-    expect(client.connectionState).toBe('closed')
-
-    // Reconnect succeeds on socket 2.
-    const secondAttempt = client.connect('ws://127.0.0.1:2222/api/ws')
-    expect(sockets).toHaveLength(2)
-    sockets[1]!.emit('open')
-    await secondAttempt
-    expect(client.connectionState).toBe('open')
-
-    // Advance well past the first attempt's 5s timeout — state MUST stay 'open'.
-    await vi.advanceTimersByTimeAsync(10_000)
-    expect(client.connectionState).toBe('open')
-  })
-
-  it('concurrent connect() while connecting awaits the active handshake instead of returning early', async () => {
-    const sockets: ManualSocket[] = []
-
-    const client = new JsonRpcGatewayClient({
-      connectTimeoutMs: 5_000,
-      socketFactory: () => {
-        const sock = new ManualSocket()
-        sockets.push(sock)
-
-        return sock as unknown as WebSocket
-      }
-    })
-
-    const p1 = client.connect('ws://127.0.0.1:1111/api/ws')
-    let secondResolved = false
-
-    const p2 = client.connect('ws://127.0.0.1:1111/api/ws').then(() => {
-      secondResolved = true
-    })
-
-    await Promise.resolve()
-    expect(sockets).toHaveLength(1)
-    expect(secondResolved).toBe(false)
-
-    sockets[0]!.emit('open')
-    await Promise.all([p1, p2])
-    expect(secondResolved).toBe(true)
-    expect(client.connectionState).toBe('open')
-  })
-
-  it('syncs state back to open if socket is already OPEN when connect() is called', async () => {
-    const sock = new ManualSocket()
-
-    const client = new JsonRpcGatewayClient({
-      connectTimeoutMs: 5_000,
-      socketFactory: () => sock as unknown as WebSocket
-    })
-
-    const p = client.connect('ws://127.0.0.1:1111/api/ws')
-    sock.emit('open')
-    await p
-
-    // Simulate drifted internal state while the underlying socket stayed OPEN.
-    ;(client as unknown as { state: string }).state = 'error'
-    expect(client.connectionState).toBe('error')
-
-    await client.connect('ws://127.0.0.1:1111/api/ws')
-    expect(client.connectionState).toBe('open')
   })
 })

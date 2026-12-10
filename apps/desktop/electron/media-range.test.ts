@@ -1,160 +1,105 @@
-import fs from 'node:fs'
-import os from 'node:os'
+import { mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 
 import { describe, expect, it } from 'vitest'
 
-import {
-  createMediaStreamResponse,
-  createMediaThumbnailResponse,
-  mediaMimeTypeForPath,
-  parseByteRange
-} from './media-range'
+import { buildLocalMediaResponse, mediaMimeFor, parseByteRange } from './media-range'
 
-describe('media-range', () => {
-  it('parses open, bounded, clamped, suffix, and invalid byte ranges', () => {
-    expect(parseByteRange(null, 100)).toBeNull()
-    expect(parseByteRange('bytes=0-', 100)).toEqual({ start: 0, end: 99 })
-    expect(parseByteRange('bytes=10-25', 100)).toEqual({ start: 10, end: 25 })
-    expect(parseByteRange('bytes=80-999', 100)).toEqual({ start: 80, end: 99 })
-    expect(parseByteRange('bytes=-10', 100)).toEqual({ start: 90, end: 99 })
-    expect(parseByteRange('bytes=100-120', 100)).toBe('unsatisfiable')
-    expect(parseByteRange('bytes=50-20', 100)).toBe('unsatisfiable')
+describe('media-range: parseByteRange', () => {
+  it('parses open, closed and suffix ranges', () => {
+    expect(parseByteRange('bytes=0-99', 1000)).toEqual({ start: 0, end: 99 })
+    expect(parseByteRange('bytes=500-', 1000)).toEqual({ start: 500, end: 999 })
+    expect(parseByteRange('bytes=-100', 1000)).toEqual({ start: 900, end: 999 })
+    // An end past EOF is clamped (Chromium commonly sends bytes=0-).
+    expect(parseByteRange('bytes=990-5000', 1000)).toEqual({ start: 990, end: 999 })
+  })
+
+  it('ignores multi-range requests as a whole (RFC 7233 allows answering 200 instead of multipart)', () => {
+    expect(parseByteRange('bytes=0-99,500-599', 1000)).toBeNull()
+  })
+
+  it('returns null without a usable Range and unsatisfiable when out of bounds', () => {
+    expect(parseByteRange(null, 1000)).toBeNull()
+    expect(parseByteRange('', 1000)).toBeNull()
+    expect(parseByteRange('items=0-1', 1000)).toBeNull()
+    expect(parseByteRange('bytes=1000-', 1000)).toBe('unsatisfiable')
+    expect(parseByteRange('bytes=50-10', 1000)).toBe('unsatisfiable')
     expect(parseByteRange('bytes=0-', 0)).toBe('unsatisfiable')
   })
 
-  it('serves 206 Partial Content with Accept-Ranges and Content-Range', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-media-range-'))
-    const filePath = path.join(tmpDir, 'sample.mp4')
-    const payload = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz')
-    fs.writeFileSync(filePath, payload)
+  it('maps media extensions to mime types', () => {
+    expect(mediaMimeFor('/x/a.MP4')).toBe('video/mp4')
+    expect(mediaMimeFor('/x/a.mp3')).toBe('audio/mpeg')
+    expect(mediaMimeFor('/x/a.bin')).toBe('application/octet-stream')
+  })
+})
 
-    try {
-      // Full 200 response advertises Accept-Ranges: bytes
-      const fullRes = await createMediaStreamResponse(filePath, new Request('hermes-media://local/sample.mp4'))
-      expect(fullRes.status).toBe(200)
-      expect(fullRes.headers.get('accept-ranges')).toBe('bytes')
-      expect(fullRes.headers.get('content-type')).toBe('video/mp4')
-      expect(fullRes.headers.get('content-length')).toBe(String(payload.length))
-      expect(Buffer.from(await fullRes.arrayBuffer()).toString('utf8')).toBe(payload.toString('utf8'))
+describe('media-range: buildLocalMediaResponse', () => {
+  async function fixture() {
+    const dir = await mkdtemp(path.join(tmpdir(), 'media-range-'))
+    const file = path.join(dir, 'clip.mp4')
+    const bytes = Buffer.from(Array.from({ length: 1000 }, (_, i) => i % 256))
 
-      // Range request returns 206 Partial Content with exact slice
-      const rangeRes = await createMediaStreamResponse(
-        filePath,
-        new Request('hermes-media://local/sample.mp4', { headers: { Range: 'bytes=10-19' } })
-      )
+    await writeFile(file, bytes)
 
-      expect(rangeRes.status).toBe(206)
-      expect(rangeRes.headers.get('accept-ranges')).toBe('bytes')
-      expect(rangeRes.headers.get('content-range')).toBe(`bytes 10-19/${payload.length}`)
-      expect(rangeRes.headers.get('content-length')).toBe('10')
-      expect(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8')).toBe('abcdefghij')
+    return { bytes, file }
+  }
 
-      // Out-of-bounds range returns 416
-      const badRes = await createMediaStreamResponse(
-        filePath,
-        new Request('hermes-media://local/sample.mp4', { headers: { Range: 'bytes=500-600' } })
-      )
+  it('serves the whole file with Accept-Ranges when no Range is given', async () => {
+    const { bytes, file } = await fixture()
+    const res = await buildLocalMediaResponse(file)
 
-      expect(badRes.status).toBe(416)
-      expect(badRes.headers.get('content-range')).toBe(`bytes */${payload.length}`)
-
-      // HEAD returns headers without body
-      const headRes = await createMediaStreamResponse(
-        filePath,
-        new Request('hermes-media://local/sample.mp4', { method: 'HEAD' })
-      )
-
-      expect(headRes.status).toBe(200)
-      expect(headRes.headers.get('accept-ranges')).toBe('bytes')
-      expect(headRes.headers.get('content-length')).toBe(String(payload.length))
-      expect(mediaMimeTypeForPath('clip.webm')).toBe('video/webm')
-      expect(mediaMimeTypeForPath('voice.opus')).toBe('audio/ogg; codecs=opus')
-
-      // HEAD with Range returns 206 headers without body
-      const headRangeRes = await createMediaStreamResponse(
-        filePath,
-        new Request('hermes-media://local/sample.mp4', { method: 'HEAD', headers: { Range: 'bytes=0-9' } })
-      )
-
-      expect(headRangeRes.status).toBe(206)
-      expect(headRangeRes.headers.get('content-range')).toBe(`bytes 0-9/${payload.length}`)
-      expect(headRangeRes.headers.get('content-length')).toBe('10')
-
-      // Mid-stream cancellation (rapid scrubber drag) tears down cleanly
-      const largePath = path.join(tmpDir, 'large.mp4')
-      fs.writeFileSync(largePath, Buffer.alloc(256 * 1024, 0x61))
-
-      const streamRes = await createMediaStreamResponse(
-        largePath,
-        new Request('hermes-media://local/large.mp4', { headers: { Range: 'bytes=0-' } })
-      )
-
-      expect(streamRes.status).toBe(206)
-      const reader = streamRes.body?.getReader()
-      expect(reader).toBeDefined()
-      const firstChunk = await reader!.read()
-      expect(firstChunk.done).toBe(false)
-      await reader!.cancel()
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
-    }
+    expect(res.status).toBe(200)
+    expect(res.headers.get('accept-ranges')).toBe('bytes')
+    expect(res.headers.get('content-length')).toBe('1000')
+    expect(res.headers.get('content-type')).toBe('video/mp4')
+    expect(Buffer.from(await res.arrayBuffer()).equals(bytes)).toBe(true)
   })
 
-  it('returns 304 for passthrough ETags and clamps tall narrow thumbnails by maxHeight', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-media-thumb-'))
-    const filePath = path.join(tmpDir, 'tall.png')
-    fs.writeFileSync(filePath, Buffer.alloc(64, 0x42))
-    const stat = fs.statSync(filePath)
-    const mtimeMs = Math.trunc(stat.mtimeMs)
-    const passthroughEtag = `"${stat.size}-${mtimeMs}"`
+  it('serves a 206 slice with Content-Range for a Range request (seeking)', async () => {
+    const { bytes, file } = await fixture()
+    const res = await buildLocalMediaResponse(file, { rangeHeader: 'bytes=100-199' })
 
-    const resizeCalls: Array<{ width?: number; height?: number; quality?: string }> = []
-    const fakeFactory = {
-      createFromPath: () => ({
-        getBitmap: () => Buffer.from([255, 255, 255, 255]),
-        getSize: () => ({ width: 200, height: 1200 }),
-        isEmpty: () => false,
-        resize: (opts: { width?: number; height?: number; quality?: string }) => {
-          resizeCalls.push(opts)
+    expect(res.status).toBe(206)
+    expect(res.headers.get('content-range')).toBe('bytes 100-199/1000')
+    expect(res.headers.get('content-length')).toBe('100')
+    expect(Buffer.from(await res.arrayBuffer()).equals(bytes.subarray(100, 200))).toBe(true)
+  })
 
-          return {
-            getBitmap: () => Buffer.from([255, 255, 255, 255]),
-            getSize: () => ({ width: 107, height: 640 }),
-            isEmpty: () => false,
-            resize: () => {
-              throw new Error('unexpected nested resize')
-            },
-            toJPEG: () => Buffer.from('jpeg-thumb'),
-            toPNG: () => Buffer.from('png-thumb')
-          }
-        },
-        toJPEG: () => Buffer.from('jpeg-raw'),
-        toPNG: () => Buffer.from('png-raw')
-      })
-    }
+  it('serves the tail for an open-ended range and 416 when unsatisfiable', async () => {
+    const { file } = await fixture()
+    const tail = await buildLocalMediaResponse(file, { rangeHeader: 'bytes=900-' })
 
-    try {
-      const notModified = await createMediaThumbnailResponse(
-        filePath,
-        new Request('hermes-media://local/tall.png?thumb=320', {
-          headers: { 'If-None-Match': passthroughEtag }
-        }),
-        320,
-        fakeFactory
-      )
-      expect(notModified?.status).toBe(304)
+    expect(tail.status).toBe(206)
+    expect(tail.headers.get('content-range')).toBe('bytes 900-999/1000')
+    expect((await tail.arrayBuffer()).byteLength).toBe(100)
 
-      const res = await createMediaThumbnailResponse(
-        filePath,
-        new Request('hermes-media://local/tall.png?thumb=320'),
-        320,
-        fakeFactory
-      )
-      expect(res?.status).toBe(200)
-      expect(resizeCalls).toEqual([{ height: 640, quality: 'good' }])
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true })
-    }
+    const bad = await buildLocalMediaResponse(file, { rangeHeader: 'bytes=5000-' })
+
+    expect(bad.status).toBe(416)
+    expect(bad.headers.get('content-range')).toBe('bytes */1000')
+  })
+
+  it('serves the whole file (200) for a multi-range request and 404 for a missing file', async () => {
+    const { file } = await fixture()
+    const multi = await buildLocalMediaResponse(file, { rangeHeader: 'bytes=0-99,500-599' })
+
+    expect(multi.status).toBe(200)
+    expect(multi.headers.get('content-length')).toBe('1000')
+    expect((await multi.arrayBuffer()).byteLength).toBe(1000)
+
+    const missing = await buildLocalMediaResponse(path.join(path.dirname(file), 'nope.mp4'))
+
+    expect(missing.status).toBe(404)
+  })
+
+  it('answers HEAD with headers only', async () => {
+    const { file } = await fixture()
+    const res = await buildLocalMediaResponse(file, { method: 'HEAD', rangeHeader: 'bytes=0-9' })
+
+    expect(res.status).toBe(206)
+    expect(res.headers.get('content-length')).toBe('10')
+    expect(res.body).toBeNull()
   })
 })

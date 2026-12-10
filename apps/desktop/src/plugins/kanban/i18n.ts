@@ -29,7 +29,7 @@ type KanbanMessages = {
   noMatch: string
   noTasks: string
   open: string
-  select: string
+  select: (modifier: string) => string
   deselect: string
   moveTo: (label: string) => string
   delete: string
@@ -123,6 +123,14 @@ type KanbanMessages = {
   metaCreatedBy: string
   metaCreated: string
   metaWorkerPid: string
+  /** #124391 — blocked-card detail: why it blocked and what it cost. */
+  blockKindTip: (kind: string) => string
+  blockReason: string
+  blockRecurrences: string
+  blockRecurrencesTip: string
+  consecutiveFailures: string
+  lastFailureError: string
+  unblockedMessage: (id: string) => string
   readyUnassignedTitle: string
   readyUnassignedBody: string
   diagnosticsN: (n: number) => string
@@ -158,15 +166,36 @@ type KanbanMessages = {
   copyTitle: string
   copiedId: (id: string) => string
   copiedTitle: string
-  archiveTask: string
-  deleteTask: string
   close: string
   working: string
   // board switcher
   board: string
   newBoard: string
+  /** Tooltip on the page-header trigger — names the ACTION, since the visible
+   *  text is the board's own name and reads as a static label otherwise. */
+  switchBoard: string
+  pinBoard: string
+  unpinBoard: string
+  /** Accessible name of the pinned-tab strip. */
+  pinnedBoards: string
+  pinnedBoardsHint: string
   newBoardDots: string
-  boardSettings: string
+  // Menu labels are bare verbs — the board they act on is the one named in the
+  // switcher's trigger. The nouns come back for the native file-dialog and
+  // in-app dialog titles, which stand alone.
+  exportDots: string
+  importDots: string
+  renameDots: string
+  settingsDots: string
+  exportBoardTitle: string
+  importBoardTitle: string
+  boardExported: (path: string) => string
+  boardImported: (name: string) => string
+  boardImportedAs: (slug: string) => string
+  renameBoardTitle: string
+  deleteBoardTitle: (name: string) => string
+  deleteBoardConfirm: string
+  boardArchived: (path: string) => string
   boardSettingsFor: (name: string) => string
   name: string
   boardNamePlaceholder: string
@@ -185,22 +214,22 @@ type KanbanMessages = {
   profileDescriptionsHint: string
   profileGoodAt: string
   auto: string
-  // workspace kinds, lanes, commands, run outcomes & error fallbacks
-  openBoardCommand: string
-  unassignedLane: string
-  defaultAssigneeFallback: string
-  workspaceKinds: Record<'dir' | 'scratch' | 'worktree', string>
-  runOutcomes: Record<
-    'blocked' | 'cancelled' | 'completed' | 'crashed' | 'failed' | 'gave_up' | 'running' | 'succeeded' | 'timed_out',
-    string
-  >
-  elapsedSuffix: Record<'day' | 'hour' | 'minute' | 'second', string>
-  pidLabel: (pid: number | string) => string
-  autoDescribeFailed: string
-  apiNotReady: string
+  // native/toast notifications for terminal worker events (completion-notify)
+  notify: {
+    completedTitle: string
+    blockedTitle: string
+    blockLoopTitle: string
+    gaveUpTitle: string
+    /** Body for gave_up — the raw worker error rides in the toast `detail`. */
+    gaveUpBody: string
+    crashedTitle: string
+    timedOutTitle: string
+    openKanban: string
+    artifacts: (n: number) => string
+  }
 }
 
-const en: KanbanMessages = {
+export const en: KanbanMessages = {
   nav: 'Kanban',
   openBoard: 'Kanban: Open board',
   newTaskCommand: 'Kanban: New task',
@@ -230,7 +259,7 @@ const en: KanbanMessages = {
   noMatch: 'No tasks match the filters',
   noTasks: 'No tasks on this board',
   open: 'Open',
-  select: 'Select (⌘-click)',
+  select: modifier => `Select (${modifier}-click)`,
   deselect: 'Deselect',
   moveTo: label => `Move to ${label}`,
   delete: 'Delete',
@@ -325,6 +354,20 @@ const en: KanbanMessages = {
   metaCreatedBy: 'Created by',
   metaCreated: 'Created',
   metaWorkerPid: 'Worker pid',
+  blockKindTip: kind =>
+    kind === 'needs_input'
+      ? 'The worker asked for human input.'
+      : kind === 'capability'
+        ? 'The worker hit a capability wall it cannot get past.'
+        : kind === 'transient'
+          ? 'The worker failed on a transient error.'
+          : 'The worker reported a dependency it must wait on.',
+  blockReason: 'Block kind',
+  blockRecurrences: 'Block recurrences',
+  blockRecurrencesTip: 'Times this task re-blocked for the same reason after a human unblock.',
+  consecutiveFailures: 'Consecutive failures',
+  lastFailureError: 'Last failure',
+  unblockedMessage: id => `Unblocked ${id}. Task is ready for the next tick.`,
   readyUnassignedTitle: 'Ready, but unassigned — this card will never run.',
   readyUnassignedBody:
     'The dispatcher only claims Ready cards that have an assignee. Pick a profile in the Assignee field above (or set a default assignee in the orchestration settings) and it runs within a minute.',
@@ -363,14 +406,29 @@ const en: KanbanMessages = {
   copyTitle: 'Copy title',
   copiedId: id => `Copied ${id}`,
   copiedTitle: 'Copied title',
-  archiveTask: 'Archive task',
-  deleteTask: 'Delete task',
   close: 'Close',
   working: 'working',
   board: 'Board',
   newBoard: 'New board',
+  switchBoard: 'Switch board',
+  pinBoard: 'Pin board',
+  unpinBoard: 'Unpin board',
+  pinnedBoards: 'Pinned boards',
+  pinnedBoardsHint: 'Drag to reorder, or press Alt + Left/Right',
   newBoardDots: 'New board…',
-  boardSettings: 'Board settings…',
+  exportDots: 'Export…',
+  importDots: 'Import…',
+  renameDots: 'Rename…',
+  settingsDots: 'Settings…',
+  exportBoardTitle: 'Export board…',
+  importBoardTitle: 'Import board…',
+  boardExported: path => `Board exported to ${path}`,
+  boardImported: name => `Imported ${name}`,
+  boardImportedAs: slug => `That name was taken — imported as ${slug}`,
+  renameBoardTitle: 'Rename board',
+  deleteBoardTitle: name => `Delete "${name}"?`,
+  deleteBoardConfirm: 'The board is archived, not erased — its tasks and attachments stay on disk and can be restored.',
+  boardArchived: path => `Board archived to ${path}`,
   boardSettingsFor: name => `Board settings — ${name}`,
   name: 'Name',
   boardNamePlaceholder: 'Board name',
@@ -390,34 +448,17 @@ const en: KanbanMessages = {
     'Descriptions guide the decomposer’s routing. Auto-generate with the auxiliary model, or write your own.',
   profileGoodAt: 'What is this profile good at?',
   auto: 'Auto',
-  openBoardCommand: 'Kanban: Open board',
-  unassignedLane: 'Unassigned',
-  defaultAssigneeFallback: 'default',
-  workspaceKinds: {
-    scratch: 'Scratch',
-    worktree: 'Worktree',
-    dir: 'Directory'
-  },
-  runOutcomes: {
-    completed: 'Completed',
-    succeeded: 'Succeeded',
-    running: 'Running',
-    blocked: 'Blocked',
-    failed: 'Failed',
-    crashed: 'Crashed',
-    timed_out: 'Timed out',
-    gave_up: 'Gave up',
-    cancelled: 'Cancelled'
-  },
-  elapsedSuffix: {
-    day: 'd',
-    hour: 'h',
-    minute: 'm',
-    second: 's'
-  },
-  pidLabel: pid => `pid ${pid}`,
-  autoDescribeFailed: 'Auto-describe failed',
-  apiNotReady: 'Kanban API is not ready'
+  notify: {
+    completedTitle: 'Task completed',
+    blockedTitle: 'Task blocked — needs your input',
+    blockLoopTitle: 'Task routed to triage — needs a decision',
+    gaveUpTitle: 'Task stopped',
+    gaveUpBody: 'Hermes couldn’t finish this task. Open Kanban to see why and reassign it.',
+    crashedTitle: 'Task hit a problem — Hermes will retry it automatically',
+    timedOutTitle: 'Task took too long — Hermes will retry it automatically',
+    openKanban: 'Open Kanban',
+    artifacts: (n: number) => `${n} artifacts`
+  }
 }
 
 const ja: KanbanMessages = {
@@ -450,7 +491,7 @@ const ja: KanbanMessages = {
   noMatch: 'フィルタに一致するタスクはありません',
   noTasks: 'このボードにタスクはありません',
   open: '開く',
-  select: '選択（⌘クリック）',
+  select: modifier => `選択（${modifier}クリック）`,
   deselect: '選択解除',
   moveTo: label => `${label} へ移動`,
   delete: '削除',
@@ -544,6 +585,20 @@ const ja: KanbanMessages = {
   metaCreatedBy: '作成者',
   metaCreated: '作成',
   metaWorkerPid: 'ワーカー PID',
+  blockKindTip: kind =>
+    kind === 'needs_input'
+      ? 'ワーカーが人間の入力を求めています。'
+      : kind === 'capability'
+        ? 'ワーカーが越えられない能力の壁に当たりました。'
+        : kind === 'transient'
+          ? 'ワーカーが一時的なエラーで失敗しました。'
+          : 'ワーカーが待機すべき依存関係を報告しました。',
+  blockReason: 'ブロック種別',
+  blockRecurrences: 'ブロック回数',
+  blockRecurrencesTip: '人間がブロック解除した後、同じ理由で再ブロックされた回数。',
+  consecutiveFailures: '連続失敗',
+  lastFailureError: '直近の失敗',
+  unblockedMessage: id => `${id} をブロック解除しました。次のティックで実行できます。`,
   readyUnassignedTitle: 'Ready ですが未割り当て — このカードは実行されません。',
   readyUnassignedBody:
     'ディスパッチャは担当のある Ready カードのみ取得します。上の担当フィールドでプロフィールを選ぶ（またはオーケストレーション設定でデフォルトの担当を設定する）と、1分以内に実行されます。',
@@ -582,14 +637,29 @@ const ja: KanbanMessages = {
   copyTitle: 'タイトルをコピー',
   copiedId: id => `${id} をコピーしました`,
   copiedTitle: 'タイトルをコピーしました',
-  archiveTask: 'タスクをアーカイブ',
-  deleteTask: 'タスクを削除',
   close: '閉じる',
   working: '作業中',
   board: 'ボード',
   newBoard: '新しいボード',
+  switchBoard: 'ボードを切り替え',
+  pinBoard: 'ボードを固定',
+  unpinBoard: 'ボードの固定を解除',
+  pinnedBoards: '固定したボード',
+  pinnedBoardsHint: 'ドラッグ、または Alt + 左右キーで並べ替え',
   newBoardDots: '新しいボード…',
-  boardSettings: 'ボード設定…',
+  exportDots: 'エクスポート…',
+  importDots: 'インポート…',
+  renameDots: '名前を変更…',
+  settingsDots: '設定…',
+  exportBoardTitle: 'ボードをエクスポート…',
+  importBoardTitle: 'ボードをインポート…',
+  boardExported: path => `ボードを ${path} にエクスポートしました`,
+  boardImported: name => `${name} をインポートしました`,
+  boardImportedAs: slug => `その名前は使用中のため ${slug} としてインポートしました`,
+  renameBoardTitle: 'ボード名を変更',
+  deleteBoardTitle: name => `「${name}」を削除しますか？`,
+  deleteBoardConfirm: 'ボードは消去されずアーカイブされます。タスクと添付ファイルはディスクに残り、復元できます。',
+  boardArchived: path => `ボードを ${path} にアーカイブしました`,
   boardSettingsFor: name => `ボード設定 — ${name}`,
   name: '名前',
   boardNamePlaceholder: 'ボード名',
@@ -609,34 +679,17 @@ const ja: KanbanMessages = {
     '説明はデコンポーザーのルーティングを導きます。補助モデルで自動生成するか、自分で書いてください。',
   profileGoodAt: 'このプロフィールの得意分野は？',
   auto: '自動',
-  openBoardCommand: 'カンバン: ボードを開く',
-  unassignedLane: '未割り当て',
-  defaultAssigneeFallback: 'デフォルト',
-  workspaceKinds: {
-    scratch: 'スクラッチ',
-    worktree: 'ワークツリー',
-    dir: 'ディレクトリ'
-  },
-  runOutcomes: {
-    completed: '完了',
-    succeeded: '成功',
-    running: '実行中',
-    blocked: 'ブロック',
-    failed: '失敗',
-    crashed: 'クラッシュ',
-    timed_out: 'タイムアウト',
-    gave_up: '中断',
-    cancelled: 'キャンセル'
-  },
-  elapsedSuffix: {
-    day: '日',
-    hour: '時間',
-    minute: '分',
-    second: '秒'
-  },
-  pidLabel: pid => `PID ${pid}`,
-  autoDescribeFailed: '自動説明の生成に失敗しました',
-  apiNotReady: 'カンバン API の準備ができていません'
+  notify: {
+    completedTitle: 'タスク完了',
+    blockedTitle: 'タスクがブロック中 — 入力が必要です',
+    blockLoopTitle: 'タスクをトリアージへ移動 — 判断が必要です',
+    gaveUpTitle: 'タスクが停止しました',
+    gaveUpBody: 'Hermes はこのタスクを完了できませんでした。かんばんを開いて原因を確認し、再割り当てしてください。',
+    crashedTitle: 'タスクで問題が発生 — Hermes が自動で再試行します',
+    timedOutTitle: 'タスクに時間がかかりすぎました — Hermes が自動で再試行します',
+    openKanban: 'かんばんを開く',
+    artifacts: (n: number) => `成果物 ${n} 件`
+  }
 }
 
 const zh: KanbanMessages = {
@@ -669,7 +722,7 @@ const zh: KanbanMessages = {
   noMatch: '没有符合筛选条件的任务',
   noTasks: '此面板暂无任务',
   open: '打开',
-  select: '选择（⌘点击）',
+  select: modifier => `选择（${modifier}点击）`,
   deselect: '取消选择',
   moveTo: label => `移动到 ${label}`,
   delete: '删除',
@@ -762,6 +815,20 @@ const zh: KanbanMessages = {
   metaCreatedBy: '创建者',
   metaCreated: '创建于',
   metaWorkerPid: '工作单元 PID',
+  blockKindTip: kind =>
+    kind === 'needs_input'
+      ? '工作单元正在等待人工输入。'
+      : kind === 'capability'
+        ? '工作单元遇到了无法逾越的能力限制。'
+        : kind === 'transient'
+          ? '工作单元因临时性错误失败。'
+          : '工作单元报告了需要等待的依赖。',
+  blockReason: '阻塞类型',
+  blockRecurrences: '阻塞次数',
+  blockRecurrencesTip: '人工解除阻塞后，该任务因同一原因再次阻塞的次数。',
+  consecutiveFailures: '连续失败',
+  lastFailureError: '最近失败',
+  unblockedMessage: id => `已解除 ${id} 的阻塞。任务将在下一轮调度中就绪。`,
   readyUnassignedTitle: '就绪但未分配 — 这张卡片永远不会运行。',
   readyUnassignedBody:
     '调度器只领取有负责人的就绪卡片。在上面的负责人字段选择一个配置档（或在编排设置中设置默认负责人），它会在一分钟内运行。',
@@ -799,22 +866,37 @@ const zh: KanbanMessages = {
   copyTitle: '复制标题',
   copiedId: id => `已复制 ${id}`,
   copiedTitle: '已复制标题',
-  archiveTask: '归档任务',
-  deleteTask: '删除任务',
   close: '关闭',
   working: '进行中',
   board: '面板',
   newBoard: '新建面板',
+  switchBoard: '切换面板',
+  pinBoard: '固定面板',
+  unpinBoard: '取消固定面板',
+  pinnedBoards: '已固定面板',
+  pinnedBoardsHint: '拖动或按 Alt + 左/右方向键重新排序',
   newBoardDots: '新建面板…',
-  boardSettings: '面板设置…',
+  exportDots: '导出…',
+  importDots: '导入…',
+  renameDots: '重命名…',
+  settingsDots: '设置…',
+  exportBoardTitle: '导出面板…',
+  importBoardTitle: '导入面板…',
+  boardExported: path => `面板已导出至 ${path}`,
+  boardImported: name => `已导入 ${name}`,
+  boardImportedAs: slug => `该名称已被占用，已导入为 ${slug}`,
+  renameBoardTitle: '重命名面板',
+  deleteBoardTitle: name => `确定删除“${name}”？`,
+  deleteBoardConfirm: '面板会被归档而非清除，其任务和附件仍保留在磁盘上，可以恢复。',
+  boardArchived: path => `面板已归档至 ${path}`,
   boardSettingsFor: name => `面板设置 — ${name}`,
   name: '名称',
   boardNamePlaceholder: '面板名称',
-  slug: slug => `标识：${slug}`,
+  slug: slug => `slug: ${slug}`,
   project: '项目',
   noProject: '无项目（临时沙箱）',
   projectHintPre:
-    '新任务将在项目的仓库中运行（每个任务一个工作树）；每个任务在创建时仍可覆盖其工作区。管理项目请使用 ',
+    '新任务将在项目的仓库中运行（每个任务一个 worktree）；每个任务在创建时仍可覆盖其工作区。管理项目请使用 ',
   projectHintCmd: 'hermes project',
   createBoard: '创建面板',
   orchestratorProfile: '编排者配置档',
@@ -825,34 +907,17 @@ const zh: KanbanMessages = {
   profileDescriptionsHint: '说明用于引导分解器的路由。可用辅助模型自动生成，或自行填写。',
   profileGoodAt: '这个配置档擅长什么？',
   auto: '自动',
-  openBoardCommand: '看板：打开面板',
-  unassignedLane: '未分配',
-  defaultAssigneeFallback: '默认',
-  workspaceKinds: {
-    scratch: '临时沙箱',
-    worktree: '工作树',
-    dir: '目录'
-  },
-  runOutcomes: {
-    completed: '已完成',
-    succeeded: '已成功',
-    running: '运行中',
-    blocked: '受阻',
-    failed: '失败',
-    crashed: '已崩溃',
-    timed_out: '已超时',
-    gave_up: '已放弃',
-    cancelled: '已取消'
-  },
-  elapsedSuffix: {
-    day: '天',
-    hour: '时',
-    minute: '分',
-    second: '秒'
-  },
-  pidLabel: pid => `进程 ${pid}`,
-  autoDescribeFailed: '自动生成说明失败',
-  apiNotReady: '看板 API 尚未就绪'
+  notify: {
+    completedTitle: '任务已完成',
+    blockedTitle: '任务受阻 — 需要你的输入',
+    blockLoopTitle: '任务已转入分类 — 需要人工决定',
+    gaveUpTitle: '任务已停止',
+    gaveUpBody: 'Hermes 无法完成这个任务。打开看板查看原因并重新分配。',
+    crashedTitle: '任务遇到问题 — Hermes 将自动重试',
+    timedOutTitle: '任务耗时过长 — Hermes 将自动重试',
+    openKanban: '打开看板',
+    artifacts: (n: number) => `${n} 个产物`
+  }
 }
 
 const zhHant: KanbanMessages = {
@@ -885,7 +950,7 @@ const zhHant: KanbanMessages = {
   noMatch: '沒有符合篩選條件的任務',
   noTasks: '此面板尚無任務',
   open: '開啟',
-  select: '選取（⌘點擊）',
+  select: modifier => `選取（${modifier}點擊）`,
   deselect: '取消選取',
   moveTo: label => `移至 ${label}`,
   delete: '刪除',
@@ -978,6 +1043,20 @@ const zhHant: KanbanMessages = {
   metaCreatedBy: '建立者',
   metaCreated: '建立於',
   metaWorkerPid: '工作單元 PID',
+  blockKindTip: kind =>
+    kind === 'needs_input'
+      ? '工作單元正在等待人工輸入。'
+      : kind === 'capability'
+        ? '工作單元遇到了無法跨越的能力限制。'
+        : kind === 'transient'
+          ? '工作單元因暫時性錯誤失敗。'
+          : '工作單元回報了需要等待的相依關係。',
+  blockReason: '封鎖類型',
+  blockRecurrences: '封鎖次數',
+  blockRecurrencesTip: '人工解除封鎖後，該任務因同一原因再次封鎖的次數。',
+  consecutiveFailures: '連續失敗',
+  lastFailureError: '最近失敗',
+  unblockedMessage: id => `已解除 ${id} 的封鎖。任務將在下一輪排程中就緒。`,
   readyUnassignedTitle: '就緒但未指派 — 這張卡片永遠不會執行。',
   readyUnassignedBody:
     '排程器只領取有負責人的就緒卡片。在上方的負責人欄位選擇一個設定檔（或在編排設定中設定預設負責人），它會在一分鐘內執行。',
@@ -1015,22 +1094,37 @@ const zhHant: KanbanMessages = {
   copyTitle: '複製標題',
   copiedId: id => `已複製 ${id}`,
   copiedTitle: '已複製標題',
-  archiveTask: '封存任務',
-  deleteTask: '刪除任務',
   close: '關閉',
   working: '進行中',
   board: '面板',
   newBoard: '新增面板',
+  switchBoard: '切換面板',
+  pinBoard: '釘選面板',
+  unpinBoard: '取消釘選面板',
+  pinnedBoards: '已釘選面板',
+  pinnedBoardsHint: '拖曳或按 Alt + 左/右方向鍵重新排序',
   newBoardDots: '新增面板…',
-  boardSettings: '面板設定…',
+  exportDots: '匯出…',
+  importDots: '匯入…',
+  renameDots: '重新命名…',
+  settingsDots: '設定…',
+  exportBoardTitle: '匯出面板…',
+  importBoardTitle: '匯入面板…',
+  boardExported: path => `面板已匯出至 ${path}`,
+  boardImported: name => `已匯入 ${name}`,
+  boardImportedAs: slug => `該名稱已被使用，已匯入為 ${slug}`,
+  renameBoardTitle: '重新命名面板',
+  deleteBoardTitle: name => `確定刪除「${name}」？`,
+  deleteBoardConfirm: '面板會被封存而非清除，其任務和附件仍保留在磁碟上，可以還原。',
+  boardArchived: path => `面板已封存至 ${path}`,
   boardSettingsFor: name => `面板設定 — ${name}`,
   name: '名稱',
   boardNamePlaceholder: '面板名稱',
-  slug: slug => `識別碼：${slug}`,
+  slug: slug => `slug: ${slug}`,
   project: '專案',
   noProject: '無專案（暫存沙箱）',
   projectHintPre:
-    '新任務將在專案的儲存庫中執行（每個任務一個工作樹）；每個任務在建立時仍可覆寫其工作區。管理專案請使用 ',
+    '新任務將在專案的儲存庫中執行（每個任務一個 worktree）；每個任務在建立時仍可覆寫其工作區。管理專案請使用 ',
   projectHintCmd: 'hermes project',
   createBoard: '建立面板',
   orchestratorProfile: '編排者設定檔',
@@ -1041,34 +1135,17 @@ const zhHant: KanbanMessages = {
   profileDescriptionsHint: '說明用於引導分解器的路由。可用輔助模型自動產生，或自行填寫。',
   profileGoodAt: '這個設定檔擅長什麼？',
   auto: '自動',
-  openBoardCommand: '看板：開啟面板',
-  unassignedLane: '未指派',
-  defaultAssigneeFallback: '預設',
-  workspaceKinds: {
-    scratch: '暫存沙箱',
-    worktree: '工作樹',
-    dir: '目錄'
-  },
-  runOutcomes: {
-    completed: '已完成',
-    succeeded: '已成功',
-    running: '執行中',
-    blocked: '受阻',
-    failed: '失敗',
-    crashed: '已崩潰',
-    timed_out: '已逾時',
-    gave_up: '已放棄',
-    cancelled: '已取消'
-  },
-  elapsedSuffix: {
-    day: '天',
-    hour: '時',
-    minute: '分',
-    second: '秒'
-  },
-  pidLabel: pid => `程序 ${pid}`,
-  autoDescribeFailed: '自動產生說明失敗',
-  apiNotReady: '看板 API 尚未就緒'
+  notify: {
+    completedTitle: '任務已完成',
+    blockedTitle: '任務受阻 — 需要你的輸入',
+    blockLoopTitle: '任務已轉入分類 — 需要人工決定',
+    gaveUpTitle: '任務已停止',
+    gaveUpBody: 'Hermes 無法完成這個任務。開啟看板查看原因並重新指派。',
+    crashedTitle: '任務遇到問題 — Hermes 將自動重試',
+    timedOutTitle: '任務耗時過長 — Hermes 將自動重試',
+    openKanban: '開啟看板',
+    artifacts: (n: number) => `${n} 個產物`
+  }
 }
 
 /** Registered via `ctx.i18n.register` at plugin load (disposer tracked). */
@@ -1114,7 +1191,3 @@ export function useKanban(): KanbanText {
 export const columnLabel = (k: KanbanText, name: string) => k.col[name as keyof KanbanText['col']]?.label ?? name
 export const columnHelp = (k: KanbanText, name: string) => k.col[name as keyof KanbanText['col']]?.help ?? ''
 export const lockedReason = (k: KanbanText, name: string) => k.locked[name as keyof KanbanText['locked']] ?? ''
-export const workspaceKindLabel = (k: KanbanText, kind: string) =>
-  k.workspaceKinds[kind as keyof KanbanText['workspaceKinds']] ?? kind
-export const runOutcomeLabel = (k: KanbanText, outcome: string) =>
-  k.runOutcomes[outcome as keyof KanbanText['runOutcomes']] ?? outcome

@@ -2,8 +2,6 @@
 
 import { type CSSProperties } from 'react'
 
-import { useI18n } from '@/i18n'
-
 import type { FrameEmbed } from './providers/types'
 import { ScrollGate } from './scroll-gate'
 import { useIsDark } from './use-is-dark'
@@ -14,10 +12,8 @@ const ALLOW = 'autoplay; encrypted-media; picture-in-picture; clipboard-write; f
 // wheel chain to the transcript instead of capturing it. Maps are the one
 // exception — they're interactive, so a ScrollGate blocks them until ⌘ is held.
 export default function FrameEmbedRenderer({ descriptor }: { descriptor: FrameEmbed }) {
-  const { t } = useI18n()
   const isDark = useIsDark()
   const isMap = descriptor.provider === 'googlemaps' || descriptor.provider === 'openstreetmap'
-  const frameTitle = t.assistantExtras.embeds.embedFrameTitle(descriptor.label)
   // color-scheme makes the iframe's default (unpainted) backdrop follow the
   // theme instead of flashing white at the corners / during load.
   const colorScheme = isDark ? 'dark' : 'light'
@@ -36,7 +32,7 @@ export default function FrameEmbedRenderer({ descriptor }: { descriptor: FrameEm
           referrerPolicy="strict-origin-when-cross-origin"
           src={descriptor.embedUrl}
           style={{ colorScheme }}
-          title={frameTitle}
+          title={`${descriptor.label} embed`}
         />
         <ScrollGate />
       </div>
@@ -53,7 +49,7 @@ export default function FrameEmbedRenderer({ descriptor }: { descriptor: FrameEm
       scrolling="no"
       src={descriptor.embedUrl}
       style={style}
-      title={frameTitle}
+      title={`${descriptor.label} embed`}
     />
   )
 }

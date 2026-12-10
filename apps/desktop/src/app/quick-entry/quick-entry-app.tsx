@@ -1,19 +1,23 @@
 import { useEffect, useReducer, useRef } from 'react'
 
-import { useI18n } from '@/i18n'
+import { isSubmitEnter } from '@/lib/ime'
 import {
   initialQuickComposerState,
   QUICK_TARGET_CURRENT,
   QUICK_TARGET_NEW,
   type QuickComposerEvent,
   quickComposerReducer,
-  type QuickComposerState
+  type QuickComposerState,
+  quickEntryResultEvent
 } from '@/store/quick-entry'
 
-const SELECT_OPTION_STYLE = {
-  background: 'var(--ui-bg-elevated, var(--dt-popover))',
-  color: 'var(--foreground, #eee)'
-} as const
+// Native select popups do not reliably inherit the closed control's colors.
+// Paint both sides of the contrast pair on every option so Chromium cannot
+// combine a dark-theme foreground with an OS-provided light popup surface.
+const QUICK_TARGET_OPTION_STYLE = {
+  backgroundColor: 'var(--ui-bg-elevated, var(--background))',
+  color: 'var(--ui-text-primary, var(--foreground))'
+}
 
 /**
  * The Quick Entry composer — the whole renderer surface of the global-hotkey
@@ -32,9 +36,8 @@ const SELECT_OPTION_STYLE = {
  * the primary renderer's normal prompt-submit path.
  */
 export function QuickEntryApp() {
-  const { t } = useI18n()
-  const q = t.quickEntry
   const inputRef = useRef<HTMLInputElement>(null)
+  const submitIdRef = useRef(0)
 
   // The reducer returns { send, state }; this wrapper performs the side effect
   // (hand the payload to the shell, ask to hide) and stores the next state, so
@@ -44,7 +47,14 @@ export function QuickEntryApp() {
     const api = window.hermesDesktop?.quickEntry
 
     if (send) {
-      api?.submit(send)
+      const submitId = submitIdRef.current
+      void api?.submit(send).then(result => {
+        dispatch(quickEntryResultEvent(result, submitId))
+
+        if (!result.ok) {
+          requestAnimationFrame(() => inputRef.current?.focus())
+        }
+      })
     } else if (!next.visible && current.visible) {
       api?.dismiss()
     }
@@ -71,11 +81,20 @@ export function QuickEntryApp() {
       })
     })
 
+    const offLateResult = api?.onLateResult(payload => {
+      dispatch({
+        message: payload?.result?.message ?? 'Hermes could not deliver the prompt.',
+        ok: payload?.result?.ok === true,
+        type: 'late-result'
+      })
+    })
+
     inputRef.current?.focus()
 
     return () => {
       offShown?.()
       offState?.()
+      offLateResult?.()
     }
   }, [])
 
@@ -96,7 +115,11 @@ export function QuickEntryApp() {
           background: 'var(--ui-bg-elevated, var(--background))',
           border: '1px solid var(--ui-stroke-secondary, rgba(127,127,127,0.35))',
           borderRadius: 12,
-          boxShadow: '0 18px 48px rgba(0,0,0,0.38)',
+          // Shadow budget is capped by the 12px transparent padding around the
+          // card: extent (offset + blur) beyond 12px gets clipped by the fixed
+          // 640x168 window bounds, slicing the gradient into a hard edge.
+          // 2 + 8 = 10px stays inside the padding and fades out cleanly.
+          boxShadow: '0 2px 8px rgba(0,0,0,0.22)',
           display: 'flex',
           flexDirection: 'column',
           gap: 8,
@@ -118,7 +141,7 @@ export function QuickEntryApp() {
             ›
           </span>
           <input
-            aria-label={q.ariaLabel}
+            aria-label="Quick Entry"
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
@@ -131,19 +154,15 @@ export function QuickEntryApp() {
             }}
             onChange={event => dispatch({ draft: event.target.value, type: 'edit' })}
             onKeyDown={event => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                return
-              }
-
-              if (event.key === 'Enter' && !event.shiftKey) {
+              if (isSubmitEnter(event) && !event.shiftKey) {
                 event.preventDefault()
-                dispatch({ type: 'submit' })
+                dispatch({ submitId: ++submitIdRef.current, type: 'submit' })
               } else if (event.key === 'Escape') {
                 event.preventDefault()
                 dispatch({ type: 'dismiss' })
               }
             }}
-            placeholder={state.connected ? q.placeholder : q.disconnectedPlaceholder}
+            placeholder={state.connected ? 'Ask Hermes…' : 'Not connected — open Hermes to reconnect'}
             ref={inputRef}
             spellCheck={false}
             style={{
@@ -154,8 +173,7 @@ export function QuickEntryApp() {
               fontFamily: 'inherit',
               fontSize: 15,
               minWidth: 0,
-              opacity: state.connected ? 1 : 0.55,
-              outline: 'none'
+              opacity: state.connected ? 1 : 0.55
             }}
             value={state.draft}
           />
@@ -170,46 +188,48 @@ export function QuickEntryApp() {
               userSelect: 'none'
             }}
           >
-            {q.sendTo}
+            Send to
           </label>
           <select
-            aria-label={q.targetSessionAria}
+            aria-label="Target session"
             disabled={!state.connected}
             id="quick-entry-target"
             onChange={event => dispatch({ target: event.target.value, type: 'target' })}
             onKeyDown={event => {
-              if (event.nativeEvent.isComposing || event.keyCode === 229) {
-                return
-              }
-
               if (event.key === 'Escape') {
                 event.preventDefault()
                 dispatch({ type: 'dismiss' })
               }
             }}
             style={{
-              ...SELECT_OPTION_STYLE,
+              background: 'transparent',
               border: '1px solid var(--ui-stroke-secondary, rgba(127,127,127,0.35))',
               borderRadius: 6,
+              color: 'var(--foreground, #eee)',
               fontSize: 11,
               maxWidth: 320,
               padding: '2px 6px'
             }}
             value={state.target}
           >
-            <option style={SELECT_OPTION_STYLE} value={QUICK_TARGET_CURRENT}>
-              {q.currentChat}
+            <option style={QUICK_TARGET_OPTION_STYLE} value={QUICK_TARGET_CURRENT}>
+              Current chat
             </option>
-            <option style={SELECT_OPTION_STYLE} value={QUICK_TARGET_NEW}>
-              {q.newSession}
+            <option style={QUICK_TARGET_OPTION_STYLE} value={QUICK_TARGET_NEW}>
+              New session
             </option>
             {state.sessions.map(session => (
-              <option key={session.id} style={SELECT_OPTION_STYLE} value={session.id}>
+              <option key={session.id} style={QUICK_TARGET_OPTION_STYLE} value={session.id}>
                 {session.title}
               </option>
             ))}
           </select>
         </div>
+        {state.error ? (
+          <div role="alert" style={{ color: 'var(--destructive, #ef4444)', fontSize: 11 }}>
+            {state.error}
+          </div>
+        ) : null}
       </div>
     </div>
   )

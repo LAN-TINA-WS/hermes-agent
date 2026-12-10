@@ -35,14 +35,10 @@ export interface ComposerUndoHistory {
   /** Redo one step. `current` is the live state, banked for a subsequent undo. */
   redo: (current: ComposerSnapshot) => ComposerSnapshot | null
   /** Bank the state that existed *before* an edit. `coalesce` merges this into
-   *  the previous entry when it lands inside the typing window. Accepts a lazy
-   *  snapshot thunk so coalesced keystrokes skip DOM serialization altogether. */
-  record: (previous: ComposerSnapshot | (() => ComposerSnapshot), options?: { coalesce?: boolean }) => void
+   *  the previous entry when it lands inside the typing window. */
+  record: (previous: ComposerSnapshot, options?: { coalesce?: boolean }) => void
   /** Undo one step. `current` is the live state, banked for a subsequent redo. */
   undo: (current: ComposerSnapshot) => ComposerSnapshot | null
-  /** True when a record call at `at` with `coalesce` will fold into the active
-   *  typing burst without pushing a new snapshot. */
-  willCoalesce: (coalesce?: boolean, at?: number) => boolean
 }
 
 export function createComposerUndoHistory(
@@ -54,13 +50,10 @@ export function createComposerUndoHistory(
   let lastRecordedAt = 0
   let lastWasCoalescable = false
 
-  const willCoalesce: ComposerUndoHistory['willCoalesce'] = (coalesce = false, at = now()) =>
-    coalesce && lastWasCoalescable && past.length > 0 && at - lastRecordedAt < COALESCE_WINDOW_MS
-
   const record: ComposerUndoHistory['record'] = (previous, options) => {
     const coalesce = options?.coalesce ?? false
     const at = now()
-    const merges = willCoalesce(coalesce, at)
+    const merges = coalesce && lastWasCoalescable && past.length > 0 && at - lastRecordedAt < COALESCE_WINDOW_MS
 
     lastRecordedAt = at
     lastWasCoalescable = coalesce
@@ -73,14 +66,12 @@ export function createComposerUndoHistory(
       return
     }
 
-    const resolved = typeof previous === 'function' ? previous() : previous
-
     // A no-op edit (same text) would make ⌘Z look broken for one press.
-    if (past[past.length - 1]?.text === resolved.text) {
+    if (past[past.length - 1]?.text === previous.text) {
       return
     }
 
-    past.push(resolved)
+    past.push(previous)
 
     if (past.length > limit) {
       past = past.slice(past.length - limit)
@@ -110,8 +101,7 @@ export function createComposerUndoHistory(
       lastRecordedAt = 0
       lastWasCoalescable = false
     },
-    undo: current => step(past, future, current),
-    willCoalesce
+    undo: current => step(past, future, current)
   }
 }
 

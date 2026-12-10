@@ -1,4 +1,4 @@
-import { cleanup, render } from '@testing-library/react'
+import { cleanup, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { referenceRe, WIRE_REFERENCE_KINDS } from '@/components/assistant-ui/reference-kinds'
@@ -18,12 +18,7 @@ describe('a sent reference renders as the chip the composer showed', () => {
       <UserMessageText text="@url:`https://github.com/NousResearch/hermes-agent/pull/74790` urls lose formatting" />
     )
 
-    const chip = document.querySelector(
-      '[data-directive-id="https://github.com/NousResearch/hermes-agent/pull/74790"]'
-    )
-
-    expect(chip).not.toBeNull()
-    expect(chip?.getAttribute('title')).toBeNull()
+    expect(screen.queryByTitle('https://github.com/NousResearch/hermes-agent/pull/74790')).not.toBeNull()
     // The whole reference is one node — no bare `@url:` text left behind.
     expect(document.body.textContent).not.toContain('@url:')
   })
@@ -31,11 +26,16 @@ describe('a sent reference renders as the chip the composer showed', () => {
   it('chips a backtick-quoted @file: path with spaces', () => {
     render(<UserMessageText text="see @file:`apps/desktop/my notes.md` please" />)
 
-    const chip = document.querySelector('[data-directive-id="apps/desktop/my notes.md"]')
-
-    expect(chip).not.toBeNull()
-    expect(chip?.getAttribute('title')).toBeNull()
+    expect(screen.queryByTitle('apps/desktop/my notes.md')).not.toBeNull()
     expect(document.body.textContent).not.toContain('@file:')
+  })
+
+  it('labels a large-paste file as pasted content, keeping its path on hover', () => {
+    const path = '/home/u/.hermes/attachments/pasted_content_2026-09-27_21-33-42-827_55e028-2.txt'
+
+    render(<UserMessageText text={`@file:${path}`} />)
+
+    expect(screen.getByTitle(path).textContent).toBe('Pasted content')
   })
 
   it('chips every kind that travels in message text', () => {
@@ -58,15 +58,19 @@ describe('a sent reference renders as the chip the composer showed', () => {
     render(<UserMessageText text="run `npm test` on @file:`apps/desktop/a b.ts` now" />)
 
     expect(document.querySelector('[data-slot="aui_user-inline-code"]')?.textContent).toBe('npm test')
-    const chip = document.querySelector('[data-directive-id="apps/desktop/a b.ts"]')
-
-    expect(chip).not.toBeNull()
-    expect(chip?.getAttribute('title')).toBeNull()
+    expect(screen.queryByTitle('apps/desktop/a b.ts')).not.toBeNull()
   })
 
   it('leaves a fenced block alone', () => {
     render(<UserMessageText text={'before\n```ts\nconst x = 1\n```\nafter'} />)
 
-    expect(document.querySelector('[data-slot="aui_user-fence"]')?.textContent).toBe('const x = 1\n')
+    const fence = document.querySelector('[data-slot="aui_user-fence"]')
+
+    expect(fence?.textContent).toBe('const x = 1\n')
+    // #70451: a wide user fence wraps inside the bubble instead of growing a
+    // horizontal scrollbar under the transcript.
+    expect(fence?.className).toContain('overflow-x-hidden')
+    expect(fence?.className).toContain('whitespace-pre-wrap')
+    expect(fence?.className).not.toContain('overflow-x-auto')
   })
 })

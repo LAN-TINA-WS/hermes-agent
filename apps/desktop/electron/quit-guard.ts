@@ -3,8 +3,12 @@
 // Renderers publish what they're running; the main process asks before it lets
 // that go. The decision + copy live here (pure, testable) so main.ts only owns
 // the IPC and the dialog call.
-
-import { type ElectronLocale, tElectron } from './i18n'
+//
+// That's only true for a backend the app owns: an SSH-managed server the app
+// starts and stops. The local profile gateway is attached, not owned (`hermes
+// gateway ensure`): it keeps cron, messaging adapters and the in-flight turn
+// running after the app quits, exactly like a remote URL or Hermes Cloud
+// backend, so those prompts say so instead of warning about lost work (#79579).
 
 const MAX_LISTED = 4
 
@@ -56,8 +60,32 @@ export function mergeActiveWork(reports: Iterable<ActiveWork>): ActiveWork {
 }
 
 export interface QuitPrompt {
+  /** [cancel, confirm]: index 0 keeps the app open, index 1 quits. */
+  buttons: readonly [string, string]
   detail: string
   message: string
+}
+
+export interface BackendOwnershipInput {
+  /**
+   * Backends this app stops when it quits: spawned local children plus
+   * SSH-managed servers, across the primary and every pooled profile.
+   */
+  ownedBackendCount: number
+  /** What the primary profile resolves to; null means the local profile gateway (attached, not owned). */
+  primaryRouteKind: 'cloud' | 'remote' | 'ssh' | null
+  /** The primary SSH route is attached to its host's own gateway, which outlives the app. */
+  primarySshAttached?: boolean
+}
+
+/**
+ * Whether quitting takes the agent down with the app. Only SSH backends are
+ * started and stopped by the app, and not one attached to its host's own gateway. The local gateway, a remote URL and a cloud
+ * backend all outlive it; but any server the app itself manages (another
+ * window's SSH connection) might be where the turn is running, so it counts.
+ */
+export function backendOwnedByApp({ ownedBackendCount, primaryRouteKind, primarySshAttached = false }: BackendOwnershipInput): boolean {
+  return (primaryRouteKind === 'ssh' && !primarySshAttached) || ownedBackendCount > 0
 }
 
 /**
@@ -66,11 +94,14 @@ export interface QuitPrompt {
  * `quittingForHandoff` covers the update / swap / uninstall relaunches: those
  * are the app replacing itself, not the user walking away, and a modal there
  * would strand the detached script waiting on a PID that never exits.
+ *
+ * `backendOwned` (see backendOwnedByApp) picks the copy: an owned backend dies
+ * with the app, a remote/cloud one keeps working after it closes.
  */
 export function quitPromptFor(
   work: ActiveWork,
   quittingForHandoff: boolean,
-  locale?: ElectronLocale
+  backendOwned: boolean = true
 ): null | QuitPrompt {
   if (quittingForHandoff || work.count < 1) {
     return null
@@ -81,161 +112,49 @@ export function quitPromptFor(
   const lines = listed.map(title => `• ${title}`)
 
   if (remaining > 0) {
-    lines.push(
-      remaining === 1
-        ? tElectron('quitGuard.moreOne', undefined, locale)
-        : tElectron('quitGuard.moreMany', { count: remaining }, locale)
-    )
+    lines.push(remaining === 1 ? '• 1 more' : `• ${remaining} more`)
   }
 
   return {
-    detail: [lines.join('\n'), lines.length > 0 ? '' : null, tElectron('quitGuard.detail', undefined, locale)]
+    buttons: backendOwned ? ['Keep Running', 'Quit Anyway'] : ['Cancel', 'Quit'],
+    detail: [
+      lines.join('\n'),
+      lines.length > 0 ? '' : null,
+      backendOwned
+        ? 'Quitting stops the agent mid-turn. Any work it has not finished writing is lost.'
+        : 'The agent keeps running on the gateway. Quitting only closes Hermes on this computer; reconnect later to see the results.'
+    ]
       .filter(line => line !== null)
       .join('\n')
       .trim(),
-    message:
-      work.count === 1
-        ? tElectron('quitGuard.workingOne', undefined, locale)
-        : tElectron('quitGuard.workingMany', { count: work.count }, locale)
+    message: work.count === 1 ? 'Hermes is still working on 1 chat.' : `Hermes is still working on ${work.count} chats.`
   }
 }
 
-export interface QuitEventLike {
-  preventDefault: () => void
-}
-
-export interface QuitParentWindowLike {
-  isDestroyed: () => boolean
-  isVisible?: () => boolean
-}
-
-export interface BeforeQuitControllerDeps<TParent extends QuitParentWindowLike = QuitParentWindowLike> {
-  skipQuitConfirm?: boolean
-  getActiveWork: () => ActiveWork
-  isQuittingForHandoff: () => boolean
-  getParentWindow: () => TParent | null | undefined
-  showPrompt: (parent: TParent | null, prompt: QuitPrompt) => Promise<{ response: number }>
-  hasPendingSsh: () => boolean
-  runSshTeardown: () => Promise<void>
-  runSyncTeardown: () => void
-  retriggerQuit: () => void
-}
-
-export interface BeforeQuitController<TParent extends QuitParentWindowLike = QuitParentWindowLike> {
-  heldQuitForActiveWork: (event: QuitEventLike, preferredParent?: TParent | null) => boolean
-  handleBeforeQuit: (event: QuitEventLike) => void
-  getState: () => {
-    quitPromptOpen: boolean
-    quitConfirmedWithActiveWork: boolean
-    sshQuitTeardownDone: boolean
-    sshQuitTeardownInFlight: boolean
-  }
-}
-
-function usableParentWindow<TParent extends QuitParentWindowLike>(
-  candidate: TParent | null | undefined
-): TParent | null {
-  if (!candidate || candidate.isDestroyed()) {
-    return null
+/**
+ * Whether a window's 'close' event should be intercepted to show the
+ * active-work confirmation.
+ *
+ * On Windows and Linux, closing the last window triggers app.quit() →
+ * before-quit, but by then the renderer's webContents is already destroyed
+ * and its entry has been removed from the active-work map — so the existing
+ * before-quit guard finds nothing and the app exits silently. Intercepting
+ * 'close' instead catches the guard while the work data is still live.
+ *
+ * macOS is excluded: closing the primary window there is the standard
+ * "window stays in Dock" gesture, not a quit, and prompting on it would
+ * block a normal workflow. Chat windows other than the final one are also
+ * excluded because closing them does not stop the application or its work.
+ */
+export function shouldGuardWindowClose(
+  work: ActiveWork,
+  quittingForHandoff: boolean,
+  isMac: boolean,
+  hasOtherChatWindows: boolean
+): boolean {
+  if (isMac || quittingForHandoff || hasOtherChatWindows || work.count < 1) {
+    return false
   }
 
-  if (typeof candidate.isVisible === 'function' && !candidate.isVisible()) {
-    return null
-  }
-
-  return candidate
-}
-
-export function createBeforeQuitController<TParent extends QuitParentWindowLike = QuitParentWindowLike>(
-  deps: BeforeQuitControllerDeps<TParent>
-): BeforeQuitController<TParent> {
-  let quitPromptOpen = false
-  let quitConfirmedWithActiveWork = false
-  let sshQuitTeardownDone = false
-  let sshQuitTeardownInFlight = false
-
-  const heldQuitForActiveWork = (event: QuitEventLike, preferredParent?: TParent | null): boolean => {
-    if (deps.skipQuitConfirm || quitConfirmedWithActiveWork) {
-      return false
-    }
-
-    if (quitPromptOpen) {
-      event.preventDefault()
-
-      return true
-    }
-
-    const prompt = quitPromptFor(deps.getActiveWork(), deps.isQuittingForHandoff())
-
-    if (!prompt) {
-      return false
-    }
-
-    // Prefer a visible non-destroyed chat window, falling back to a parentless
-    // dialog (null) rather than binding to a hidden auxiliary window (modal deadlock)
-    // or silently bypassing confirmation on Windows close-button exit.
-    const parent = usableParentWindow(preferredParent) ?? usableParentWindow(deps.getParentWindow())
-
-    event.preventDefault()
-    quitPromptOpen = true
-
-    void deps
-      .showPrompt(parent, prompt)
-      .then(({ response }) => {
-        quitPromptOpen = false
-
-        if (response === 1) {
-          quitConfirmedWithActiveWork = true
-          deps.retriggerQuit()
-        }
-      })
-      .catch(() => {
-        quitPromptOpen = false
-        quitConfirmedWithActiveWork = true
-        deps.retriggerQuit()
-      })
-
-    return true
-  }
-
-  return {
-    getState() {
-      return {
-        quitConfirmedWithActiveWork,
-        quitPromptOpen,
-        sshQuitTeardownDone,
-        sshQuitTeardownInFlight
-      }
-    },
-
-    handleBeforeQuit(event: QuitEventLike): void {
-      if (heldQuitForActiveWork(event)) {
-        return
-      }
-
-      if (deps.hasPendingSsh() && !sshQuitTeardownDone) {
-        event.preventDefault()
-
-        if (sshQuitTeardownInFlight) {
-          return
-        }
-
-        sshQuitTeardownInFlight = true
-        void deps
-          .runSshTeardown()
-          .catch(() => {})
-          .finally(() => {
-            sshQuitTeardownInFlight = false
-            sshQuitTeardownDone = true
-            deps.retriggerQuit()
-          })
-
-        return
-      }
-
-      deps.runSyncTeardown()
-    },
-
-    heldQuitForActiveWork
-  }
+  return true
 }

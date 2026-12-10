@@ -1,17 +1,17 @@
 import { useStore } from '@nanostores/react'
-import { AnimatePresence, motion } from 'motion/react'
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import { CardStack, type CardStackAction } from '@/components/ui/card-stack'
 import { Codicon } from '@/components/ui/codicon'
 import { CopyButton } from '@/components/ui/copy-button'
 import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import { AlertCircle, AlertTriangle, CheckCircle2, type IconComponent, Info } from '@/lib/icons'
-import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
+import { noticeIdForToast, recordFriction } from '@/store/desktop-metrics'
 import {
   $notifications,
   type AppNotification,
@@ -19,17 +19,31 @@ import {
   dismissNotification,
   type NotificationKind
 } from '@/store/notifications'
+import { usePortalShell } from '@/store/shell-variant'
 
 type ToneVariant = 'default' | 'destructive' | 'warning' | 'success'
 
+/** A user dismissal (✕, swipe, clear all) is friction, counted by the toast's code-defined id only.
+ *  Timers, action buttons and programmatic clears are not dismissals and go straight to the store. */
+function noteUserDismissed(id: string) {
+  recordFriction('notice_dismissed', noticeIdForToast(id))
+}
+
+function userDismiss(id: string) {
+  noteUserDismissed(id)
+  dismissNotification(id)
+}
+
 const tone: Record<NotificationKind, { icon: IconComponent; iconClass: string; variant: ToneVariant }> = {
   error: { icon: AlertCircle, iconClass: 'text-destructive', variant: 'destructive' },
-  warning: { icon: AlertTriangle, iconClass: 'text-(--ui-yellow)', variant: 'warning' },
+  warning: { icon: AlertTriangle, iconClass: 'text-primary', variant: 'warning' },
   info: { icon: Info, iconClass: 'text-muted-foreground', variant: 'default' },
   success: { icon: CheckCircle2, iconClass: 'text-primary', variant: 'success' }
 }
 
-const STACK_SURFACE = 'pointer-events-auto border border-(--stroke-nous) bg-popover/95 shadow-nous backdrop-blur-md'
+// `hermes-toast-surface` is a hook for the redesign's floating language (portal-floating.css).
+const STACK_SURFACE =
+  'hermes-toast-surface pointer-events-auto border border-(--stroke-nous) bg-popover/95 shadow-nous backdrop-blur-md'
 
 function partitionNotifications(notifications: AppNotification[]) {
   const defaultStack: AppNotification[] = []
@@ -53,6 +67,7 @@ export function NotificationStack() {
   const lastNotificationIdRef = useRef<string | null>(null)
   const [expanded, setExpanded] = useState(false)
   const copy = t.notifications
+  const redesign = usePortalShell()
 
   useEffect(() => {
     if (defaultStack.length <= 1) {
@@ -60,7 +75,7 @@ export function NotificationStack() {
     }
   }, [defaultStack.length])
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const latest = notifications[0]
 
@@ -78,6 +93,12 @@ export function NotificationStack() {
       triggerHaptic('warning')
     }
   }, [notifications])
+
+  // The redesign has one place for every kind (portal-shell.css): the stage's end corner, clear of
+  // page headers and resting above a docked composer.
+  if (redesign) {
+    return <BottomRightStack anchored copy={copy} notifications={notifications} />
+  }
 
   return (
     <>
@@ -112,121 +133,117 @@ function TopCenterStack({
   notifications: AppNotification[]
   onToggleExpanded: () => void
 }) {
-  const [latest, ...older] = notifications
-  const enterSec = motionSec(0.18)
-  const exitSec = motionSec(0.13)
-
-  if (enterSec === 0 && notifications.length === 0) {
-    return null
-  }
+  const older = notifications.slice(1)
 
   return createPortal(
-    <AnimatePresence>
-      {notifications.length > 0 && latest && (
-        <motion.div
-          animate={{ opacity: 1, y: 0 }}
-          aria-label={copy.region}
-          className={cn(
-            REGION_BASE,
-            'left-1/2 top-[calc(var(--titlebar-height,34px)+0.75rem)] w-[min(32rem,calc(100%-2rem))] -translate-x-1/2 flex-col'
-          )}
-          data-native-motion="toast"
-          exit={{ opacity: 0, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -10 }}
-          initial={{ opacity: 0, y: -12 }}
-          key="top-center-stack"
-          role="region"
-          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-        >
-          <AnimatePresence initial={false} mode="popLayout">
-            <motion.div
-              animate={{ opacity: 1, scale: 1, y: 0 }}
-              exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -8 }}
-              initial={{ opacity: 0, scale: 0.97, y: -10 }}
-              key={latest.id}
-              layout={enterSec > 0 ? 'position' : false}
-              transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-            >
-              <NotificationItem notification={latest} />
-            </motion.div>
-            {expanded &&
-              older.map(n => (
-                <motion.div
-                  animate={{ opacity: 1, scale: 1, y: 0 }}
-                  exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -6 }}
-                  initial={{ opacity: 0, scale: 0.98, y: -6 }}
-                  key={n.id}
-                  layout={enterSec > 0 ? 'position' : false}
-                  transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-                >
-                  <NotificationItem notification={n} />
-                </motion.div>
-              ))}
-          </AnimatePresence>
-          {older.length > 0 && (
-            <div className={cn(STACK_SURFACE, 'flex min-h-8 items-center justify-between rounded-lg px-3 text-xs')}>
-              <Button className="-ml-2" onClick={onToggleExpanded} size="xs" type="button" variant="text">
-                {expanded ? copy.hide : copy.show} {copy.more(older.length)}
-              </Button>
-              <Button className="-mr-2" onClick={clearNotifications} size="xs" type="button" variant="text">
-                {copy.clearAll}
-              </Button>
-            </div>
-          )}
-        </motion.div>
+    <div
+      aria-label={copy.region}
+      className={cn(
+        REGION_BASE,
+        'left-1/2 top-[calc(var(--titlebar-band-height)+0.75rem)] w-[min(28rem,calc(100%-2rem))] -translate-x-1/2 flex-col p-1',
+        expanded && 'max-h-[70vh] overflow-y-auto overscroll-contain'
       )}
-    </AnimatePresence>,
+      role="region"
+    >
+      <NotificationDeck expanded={expanded} notifications={notifications} />
+      {older.length > 0 && (
+        <div className="hermes-toast-controls pointer-events-auto flex min-h-8 items-center justify-between px-3 text-xs">
+          <Button className="-ml-2" onClick={onToggleExpanded} size="xs" type="button" variant="text">
+            {expanded ? copy.hide : copy.show} {copy.more(older.length)}
+          </Button>
+          <Button
+            className="-mr-2"
+            onClick={() => {
+              notifications.forEach(notification => noteUserDismissed(notification.id))
+              // Clears every transient toast, as before; persistent cards in
+              // this stack go too, since Clear all is the explicit dismissal.
+              clearNotifications()
+              notifications.filter(notification => notification.persistent).forEach(notification => dismissNotification(notification.id))
+            }}
+            size="xs"
+            type="button"
+            variant="text"
+          >
+            {copy.clearAll}
+          </Button>
+        </div>
+      )}
+    </div>,
     document.body
   )
 }
 
-// Ambient stack: bottom-right, every toast shown at once (routine confirmations
-// rarely queue up), newest on top, no expand/clear-all chrome.
+// Ambient confirmations use the same bounded depth, rising from the corner.
 function BottomRightStack({
+  anchored = false,
   copy,
   notifications
 }: {
+  /** Placed by the redesign's stylesheet (`hermes-toast-region`) instead of the corner utilities. */
+  anchored?: boolean
   copy: ReturnType<typeof useI18n>['t']['notifications']
   notifications: AppNotification[]
 }) {
-  const enterSec = motionSec(0.18)
-  const exitSec = motionSec(0.13)
+  const [expanded, setExpanded] = useState(false)
+  const older = notifications.slice(1)
 
-  if (enterSec === 0 && notifications.length === 0) {
-    return null
-  }
+  useEffect(() => {
+    if (!older.length) {
+      setExpanded(false)
+    }
+  }, [older.length])
 
   return createPortal(
-    <AnimatePresence>
-      {notifications.length > 0 && (
-        <motion.div
-          animate={{ opacity: 1 }}
-          aria-label={copy.region}
-          className={cn(REGION_BASE, 'right-4 bottom-4 w-[min(24rem,calc(100%-2rem))] flex-col-reverse')}
-          data-native-motion="toast"
-          exit={{ opacity: 0, transition: { duration: exitSec, ease: MOTION_EASE_IN } }}
-          initial={{ opacity: 0 }}
-          key="bottom-right-stack"
-          role="region"
-          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-        >
-          <AnimatePresence initial={false} mode="popLayout">
-            {notifications.map(n => (
-              <motion.div
-                animate={{ opacity: 1, scale: 1, x: 0 }}
-                exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, x: 20 }}
-                initial={{ opacity: 0, scale: 0.97, x: 22 }}
-                key={n.id}
-                layout={enterSec > 0 ? 'position' : false}
-                transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-              >
-                <NotificationItem notification={n} />
-              </motion.div>
-            ))}
-          </AnimatePresence>
-        </motion.div>
+    <div
+      aria-label={copy.region}
+      className={cn(
+        REGION_BASE,
+        anchored ? 'hermes-toast-region' : 'right-4 bottom-4',
+        'w-[min(24rem,calc(100%-2rem))] flex-col-reverse p-1',
+        expanded && 'max-h-[70vh] overflow-y-auto overscroll-contain'
       )}
-    </AnimatePresence>,
+      role="region"
+    >
+      {older.length > 0 && (
+        <div className="hermes-toast-controls pointer-events-auto flex items-center justify-between px-2 text-xs">
+          <Button onClick={() => setExpanded(value => !value)} size="xs" variant="text">
+            {expanded ? copy.hide : copy.show} {copy.more(older.length)}
+          </Button>
+          <Button
+            onClick={() => notifications.forEach(notification => userDismiss(notification.id))}
+            size="xs"
+            variant="text"
+          >
+            {copy.clearAll}
+          </Button>
+        </div>
+      )}
+      <NotificationDeck expanded={expanded} notifications={notifications} />
+    </div>,
     document.body
+  )
+}
+
+export function NotificationDeck({
+  notifications,
+  expanded = false
+}: {
+  notifications: AppNotification[]
+  expanded?: boolean
+}) {
+  return (
+    <CardStack
+      expanded={expanded}
+      getKey={notification => notification.id}
+      items={notifications}
+      onSwipe={(notification, _side, action) => {
+        void action.depart(() => userDismiss(notification.id))
+      }}
+      surfaceClassName={cn(STACK_SURFACE, 'rounded-lg')}
+      swipeDirections={['left', 'right']}
+    >
+      {(notification, action) => <NotificationItem notification={notification} stack={action} />}
+    </CardStack>
   )
 }
 
@@ -254,12 +271,17 @@ function renderMessage(message: string, accent?: string): ReactNode {
   )
 }
 
-function NotificationItem({ notification }: { notification: AppNotification }) {
+// AlertTitle defaults to a single-line clamp. Toast errors are often a full
+// sentence, so the toast wraps — then caps height and scrolls instead of
+// growing down the chat or clipping with an ellipsis.
+export function toastTitleClassName() {
+  return 'col-start-auto line-clamp-none max-h-[4.5em] overflow-y-auto overscroll-contain whitespace-normal wrap-break-word'
+}
+
+function NotificationItem({ notification, stack }: { notification: AppNotification; stack: CardStackAction }) {
   const styles = tone[notification.kind]
   const Icon = styles.icon
-  const hasMessage = Boolean(notification.message)
   const hasDetail = Boolean(notification.detail && notification.detail !== notification.message)
-  const hasBody = hasMessage || Boolean(notification.meta) || hasDetail || Boolean(notification.action)
   const { t } = useI18n()
   const copy = t.notifications
 
@@ -271,8 +293,8 @@ function NotificationItem({ notification }: { notification: AppNotification }) {
 
   return (
     <Alert
-      aria-live={notification.kind === 'error' ? 'assertive' : 'polite'}
-      className={cn(STACK_SURFACE, 'grid-cols-[auto_minmax(0,1fr)_auto] pr-2.5')}
+      aria-live={!stack.active ? 'off' : notification.kind === 'error' ? 'assertive' : 'polite'}
+      className="grid-cols-[auto_minmax(0,1fr)_auto] border-0 bg-transparent pr-2.5 text-xs shadow-none"
       role={notification.kind === 'error' ? 'alert' : 'status'}
       variant={styles.variant}
     >
@@ -282,33 +304,60 @@ function NotificationItem({ notification }: { notification: AppNotification }) {
         <Icon className={styles.iconClass} style={iconStyle} />
       )}
       <div className="col-start-2 min-w-0">
-        {notification.title && <AlertTitle className="col-start-auto">{notification.title}</AlertTitle>}
-        {hasBody && (
-          <AlertDescription className="col-start-auto">
-            {hasMessage && <p className="m-0">{renderMessage(notification.message, accent)}</p>}
-            {notification.meta && <p className="m-0 text-xs text-muted-foreground tabular-nums">{notification.meta}</p>}
-            {hasDetail && <NotificationDetail detail={notification.detail || ''} />}
-            {notification.action && (
-              <Button
-                className="mt-1.5"
-                onClick={() => {
-                  notification.action?.onClick()
-                  dismissNotification(notification.id)
-                }}
-                size="xs"
-                type="button"
-                variant="textStrong"
-              >
-                {notification.action.label}
-              </Button>
-            )}
-          </AlertDescription>
+        {notification.title && (
+          <AlertTitle className={toastTitleClassName()} title={notification.title}>
+            {notification.title}
+          </AlertTitle>
         )}
+        <AlertDescription className="col-start-auto">
+          <p className="m-0 wrap-break-word">{renderMessage(notification.message, accent)}</p>
+          {notification.meta && <p className="m-0 text-xs text-muted-foreground tabular-nums">{notification.meta}</p>}
+          {hasDetail && <NotificationDetail detail={notification.detail || ''} />}
+          {(notification.action || notification.secondaryAction) && (
+            <div className="mt-1.5 flex flex-wrap gap-1.5">
+              {notification.action && (
+                <Button
+                  disabled={stack.busy || !stack.active}
+                  onClick={() => {
+                    void stack.depart(() => {
+                      notification.action?.onClick()
+                      dismissNotification(notification.id)
+                    })
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="default"
+                >
+                  {notification.action.label}
+                </Button>
+              )}
+              {notification.secondaryAction && (
+                <Button
+                  disabled={stack.busy || !stack.active}
+                  onClick={() => {
+                    void stack.depart(() => {
+                      notification.secondaryAction?.onClick()
+                      dismissNotification(notification.id)
+                    })
+                  }}
+                  size="sm"
+                  type="button"
+                  variant="outline"
+                >
+                  {notification.secondaryAction.label}
+                </Button>
+              )}
+            </div>
+          )}
+        </AlertDescription>
       </div>
       <Button
         aria-label={copy.dismiss}
         className="col-start-3 -mr-1 text-muted-foreground"
-        onClick={() => dismissNotification(notification.id)}
+        disabled={stack.busy || !stack.active}
+        onClick={() => {
+          void stack.depart(() => userDismiss(notification.id))
+        }}
         size="icon-xs"
         type="button"
         variant="ghost"
@@ -328,7 +377,7 @@ function NotificationDetail({ detail }: { detail: string }) {
       <summary className="select-none font-medium text-muted-foreground hover:text-foreground">{copy.details}</summary>
       <div className="mt-1 rounded-md bg-background/65 p-2">
         <pre
-          className="max-h-32 whitespace-pre-wrap wrap-break-word font-mono text-[0.6875rem] leading-relaxed"
+          className="max-h-32 overflow-y-auto overscroll-contain whitespace-pre-wrap wrap-break-word font-mono text-[0.6875rem] leading-relaxed"
           data-selectable-text="true"
         >
           {detail}

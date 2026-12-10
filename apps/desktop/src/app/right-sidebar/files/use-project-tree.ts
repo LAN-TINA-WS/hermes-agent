@@ -1,13 +1,13 @@
 import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
-import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 
-import { translateNow } from '@/i18n'
-import { normalizePathKey } from '@/lib/path-url'
+import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { $connection } from '@/store/session'
 import { $workspaceChangeTick, consumeWorkspaceChange } from '@/store/workspace-events'
 
 import { clearProjectDirCache, type ProjectTreeEntry, readProjectDir } from './ipc'
+import { $showIgnoredRoots, setShowIgnoredFiles, showsIgnoredFiles } from './prefs'
 
 export interface TreeNode {
   /** Absolute filesystem path. Doubles as react-arborist node id. */
@@ -37,10 +37,8 @@ function patchNode(nodes: TreeNode[] | undefined | null, id: string, patch: (n: 
     return []
   }
 
-  const targetKey = normalizePathKey(id)
-
   return nodes.map(n => {
-    if (normalizePathKey(n.id) === targetKey) {
+    if (n.id === id) {
       return patch(n)
     }
 
@@ -53,10 +51,8 @@ function patchNode(nodes: TreeNode[] | undefined | null, id: string, patch: (n: 
 }
 
 function findNode(nodes: TreeNode[], id: string): null | TreeNode {
-  const targetKey = normalizePathKey(id)
-
   for (const node of nodes) {
-    if (normalizePathKey(node.id) === targetKey) {
+    if (node.id === id) {
       return node
     }
 
@@ -73,42 +69,29 @@ function findNode(nodes: TreeNode[], id: string): null | TreeNode {
 }
 
 // Merge a freshly-read dir's entries into its existing children: keep surviving
-// nodes (subtrees intact), replace entries whose file/dir kind flipped, add new,
-// and drop deleted. Non-recursive — a grandchild dir only re-reads when it's
-// itself in the change set.
+// nodes (subtrees intact), add new, drop deleted. Non-recursive — a grandchild
+// dir only re-reads when it's itself in the change set.
 function mergeChildren(existing: TreeNode[], entries: ProjectTreeEntry[]): TreeNode[] {
   const byId = new Map(existing.filter(node => !node.placeholder).map(node => [node.id, node]))
 
-  return entries.map(entry => {
-    const prev = byId.get(entry.path)
-
-    if (!prev || prev.isDirectory !== entry.isDirectory) {
-      return makeNode(entry.path, entry.name, entry.isDirectory)
-    }
-
-    return prev.name === entry.name ? prev : { ...prev, name: entry.name }
-  })
+  return entries.map(entry => byId.get(entry.path) ?? makeNode(entry.path, entry.name, entry.isDirectory))
 }
 
 function placeholderChild(parentId: string): TreeNode {
-  return {
-    id: `${parentId}::${PLACEHOLDER_ID}`,
-    isDirectory: false,
-    name: translateNow('rightSidebarExtras.loadingTree'),
-    placeholder: 'loading'
-  }
+  return { id: `${parentId}::${PLACEHOLDER_ID}`, isDirectory: false, name: 'Loading…', placeholder: 'loading' }
 }
 
 function errorChild(parentId: string, error: string | undefined): TreeNode {
   return {
     id: `${parentId}::${ERROR_PLACEHOLDER_ID}`,
     isDirectory: false,
-    name: translateNow(
-      'rightSidebarExtras.unableToRead',
-      error || translateNow('rightSidebarExtras.readErrorFallback')
-    ),
+    name: `Unable to read (${error || 'read-error'})`,
     placeholder: 'error'
   }
+}
+
+function readError(cause: unknown): string {
+  return cause instanceof Error && cause.message ? cause.message : 'read-error'
 }
 
 export interface UseProjectTreeResult {
@@ -122,10 +105,13 @@ export interface UseProjectTreeResult {
   openState: Record<string, boolean>
   rootError: string | null
   rootLoading: boolean
+  /** True while this project's gitignored entries are displayed. */
+  showIgnored: boolean
   collapseAll: () => void
   loadChildren: (id: string) => Promise<void>
   refreshRoot: () => Promise<void>
   setNodeOpen: (id: string, open: boolean) => void
+  setShowIgnored: (show: boolean) => void
 }
 
 interface ProjectTreeState {
@@ -158,11 +144,10 @@ const $projectTree = atom<ProjectTreeState>(initialState)
 let nextRootRequestId = 0
 let lastConnectionKey = ''
 
-// While the root is errored or showing a fallback (ENOENT during a session's
-// cwd race, a folder that reappears after a checkout, a remote that wasn't
-// ready), back off 3s → 10s → 30s and pause completely while the window is
-// hidden so missing directories never hammer IPC in the background.
-const ROOT_ERROR_RETRY_DELAYS_MS = [3_000, 10_000, 30_000] as const
+// While the root is errored (ENOENT during a session's cwd race, a folder that
+// reappears after a checkout, a remote that wasn't ready), keep retrying on a
+// slow cadence so the tree self-heals instead of staying "UNREADABLE" forever.
+const ROOT_ERROR_RETRY_MS = 3_000
 
 function setProjectTree(updater: (current: ProjectTreeState) => ProjectTreeState) {
   $projectTree.set(updater($projectTree.get()))
@@ -179,8 +164,8 @@ function clearProjectTree() {
  *  than bricking the tree, display the sanitized workspace fallback (main
  *  prefers the configured default project dir). Local connections only —
  *  remote trees are read through the remote bridge. */
-async function fallbackRootFor(cwd: string): Promise<string | null> {
-  if ($connection.get()?.mode === 'remote') {
+async function fallbackRootFor(cwd: string, sourceIsRemote: boolean): Promise<string | null> {
+  if (sourceIsRemote) {
     return null
   }
 
@@ -201,7 +186,11 @@ async function fallbackRootFor(cwd: string): Promise<string | null> {
 
 async function loadRoot(
   cwd: string,
-  { force = false, preserveError = false }: { force?: boolean; preserveError?: boolean } = {}
+  {
+    connectionKey = desktopFsCacheKey(),
+    force = false,
+    reset = false
+  }: { connectionKey?: string; force?: boolean; reset?: boolean } = {}
 ) {
   if (!cwd) {
     clearProjectTree()
@@ -223,39 +212,55 @@ async function loadRoot(
     clearProjectDirCache(cwd)
   }
 
-  const keepError = preserveError && current.cwd === cwd && Boolean(current.rootError)
+  // Re-reading the SAME root — the error retry below, the refresh button, a
+  // workspace revalidation — must probe underneath what is on screen rather
+  // than blanking it first. Clearing here meant an unreadable root strobed
+  // "unreadable" → blank → "unreadable" every retry, forever, while the app
+  // just sat there; the header's project name flickered with it as
+  // `resolvedCwd` dropped back to the raw cwd and returned. Only a different
+  // root (or a different backend, via `reset`) may clear, where the previous
+  // project's tree would otherwise linger under the new one.
+  const keepVisible = current.cwd === cwd && !reset
 
   $projectTree.set({
     collapseNonce: current.collapseNonce,
     cwd,
-    data: keepError ? current.data : [],
-    loaded: keepError ? current.loaded : false,
-    openState: current.cwd === cwd ? current.openState : {},
+    data: keepVisible ? current.data : [],
+    loaded: false,
+    openState: keepVisible ? current.openState : {},
     requestId,
-    resolvedCwd: keepError ? current.resolvedCwd : '',
-    rootError: keepError ? current.rootError : null,
-    rootLoading: !keepError
+    resolvedCwd: keepVisible ? current.resolvedCwd : '',
+    rootError: keepVisible ? current.rootError : null,
+    rootLoading: true
   })
 
+  const sourceIsRemote = $connection.get()?.mode === 'remote'
   let resolvedCwd = cwd
-  let { entries, error } = await readProjectDir(cwd, cwd)
+  let entries: ProjectTreeEntry[] = []
+  let error: string | undefined
 
-  if (error) {
-    const fallback = await fallbackRootFor(cwd)
+  try {
+    ;({ entries, error } = await readProjectDir(cwd, cwd))
 
-    if (fallback) {
-      const retry = await readProjectDir(fallback, fallback)
+    if (error && desktopFsCacheKey() === connectionKey) {
+      const fallback = await fallbackRootFor(cwd, sourceIsRemote)
 
-      if (!retry.error) {
-        resolvedCwd = fallback
-        entries = retry.entries
-        error = undefined
+      if (fallback) {
+        const retry = await readProjectDir(fallback, fallback)
+
+        if (!retry.error) {
+          resolvedCwd = fallback
+          entries = retry.entries
+          error = undefined
+        }
       }
     }
+  } catch (cause) {
+    error = readError(cause)
   }
 
   setProjectTree(latest => {
-    if (latest.cwd !== cwd || latest.requestId !== requestId) {
+    if (latest.cwd !== cwd || latest.requestId !== requestId || desktopFsCacheKey() !== connectionKey) {
       return latest
     }
 
@@ -282,40 +287,36 @@ export function resetProjectTreeState() {
 // untouched folders never touch the filesystem or re-render. Falls back to
 // re-reading every loaded dir only when the mutation is opaque (a terminal
 // command / a path we couldn't resolve) — see store/workspace-events.
-async function revalidateTree(cwd: string, change: { dirs: string[]; full: boolean }): Promise<void> {
+async function revalidateTree(
+  cwd: string,
+  change: { dirs: string[]; full: boolean },
+  connectionKey: string
+): Promise<void> {
   const state = $projectTree.get()
 
-  if (!cwd || state.cwd !== cwd || !state.loaded) {
+  // The workspace effect runs before the connection-change root effect. Do
+  // not start a new backend's read using the previous backend's loaded tree.
+  if (
+    !cwd ||
+    state.cwd !== cwd ||
+    !state.loaded ||
+    lastConnectionKey !== connectionKey ||
+    desktopFsCacheKey() !== connectionKey
+  ) {
     return
   }
 
   const rootPath = state.resolvedCwd || cwd
+  // The gitignore filter is user-switchable, so a listing read under the old
+  // preference must not be committed after a toggle flipped it — it would
+  // re-hide entries the toggle just revealed. Snapshot the policy, re-check it
+  // on commit, same shape as the requestId / connectionKey guards.
+  const filterAtRead = showsIgnoredFiles(rootPath)
 
   if (!change.full && change.dirs.length) {
     // Only re-read changed dirs that are actually loaded (root, or an expanded
     // folder); a change inside a collapsed/absent dir isn't visible → skip.
-    // Resolve back to the tree's native node id / rootPath spelling so Windows
-    // separator/casing differences (`D:/repo/src` vs `D:\repo\src`) still match.
-    const rootKey = normalizePathKey(rootPath)
-    const targetByKey = new Map<string, string>()
-
-    for (const dir of change.dirs) {
-      const dirKey = normalizePathKey(dir)
-
-      if (dirKey === rootKey) {
-        targetByKey.set(dirKey, rootPath)
-
-        continue
-      }
-
-      const existing = findNode(state.data, dir)
-
-      if (existing?.children) {
-        targetByKey.set(dirKey, existing.id)
-      }
-    }
-
-    const targets = [...targetByKey.values()]
+    const targets = change.dirs.filter(dir => dir === rootPath || findNode(state.data, dir)?.children)
 
     if (!targets.length) {
       return
@@ -324,7 +325,13 @@ async function revalidateTree(cwd: string, change: { dirs: string[]; full: boole
     const reads = await Promise.all(targets.map(async dir => ({ dir, ...(await readProjectDir(dir, rootPath)) })))
 
     setProjectTree(latest => {
-      if (latest.cwd !== cwd || !latest.loaded) {
+      if (
+        latest.cwd !== cwd ||
+        latest.requestId !== state.requestId ||
+        !latest.loaded ||
+        desktopFsCacheKey() !== connectionKey ||
+        showsIgnoredFiles(rootPath) !== filterAtRead
+      ) {
         return latest
       }
 
@@ -336,10 +343,10 @@ async function revalidateTree(cwd: string, change: { dirs: string[]; full: boole
         }
 
         data =
-          normalizePathKey(dir) === rootKey
+          dir === rootPath
             ? mergeChildren(data, entries)
             : patchNode(data, dir, node =>
-                node.children ? { ...node, children: mergeChildren(node.children, entries), error: undefined } : node
+                node.children ? { ...node, children: mergeChildren(node.children, entries) } : node
               )
       }
 
@@ -351,43 +358,39 @@ async function revalidateTree(cwd: string, change: { dirs: string[]; full: boole
 
   // Opaque fallback: reconcile every loaded dir. Siblings read concurrently
   // (Promise.all keeps order); loaded subfolders recurse.
-  const reconcile = async (dirPath: string, existing: TreeNode[]): Promise<{ nodes: TreeNode[]; ok: boolean }> => {
+  const reconcile = async (dirPath: string, existing: TreeNode[]): Promise<TreeNode[]> => {
     const { entries, error } = await readProjectDir(dirPath, rootPath)
 
     if (error) {
-      return { nodes: existing, ok: false }
+      return existing
     }
 
     const byId = new Map(existing.filter(node => !node.placeholder).map(node => [node.id, node]))
 
-    const nodes = await Promise.all(
+    return Promise.all(
       entries.map(async entry => {
         const prev = byId.get(entry.path)
 
-        if (!prev || prev.isDirectory !== entry.isDirectory) {
-          return makeNode(entry.path, entry.name, entry.isDirectory)
+        if (prev?.isDirectory && prev.children) {
+          return { ...prev, children: await reconcile(prev.id, prev.children) }
         }
 
-        if (prev.isDirectory && prev.children) {
-          const childResult = await reconcile(prev.id, prev.children)
-
-          return childResult.ok
-            ? { ...prev, children: childResult.nodes, error: undefined }
-            : { ...prev, children: childResult.nodes }
-        }
-
-        return prev.name === entry.name ? prev : { ...prev, name: entry.name }
+        return prev ?? makeNode(entry.path, entry.name, entry.isDirectory)
       })
     )
-
-    return { nodes, ok: true }
   }
 
-  const rootResult = await reconcile(rootPath, state.data)
+  const nextData = await reconcile(rootPath, state.data)
 
-  if (rootResult.ok) {
-    setProjectTree(latest => (latest.cwd === cwd && latest.loaded ? { ...latest, data: rootResult.nodes } : latest))
-  }
+  setProjectTree(latest =>
+    latest.cwd === cwd &&
+    latest.requestId === state.requestId &&
+    latest.loaded &&
+    desktopFsCacheKey() === connectionKey &&
+    showsIgnoredFiles(rootPath) === filterAtRead
+      ? { ...latest, data: nextData }
+      : latest
+  )
 }
 
 /**
@@ -401,9 +404,33 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
   const state = useStore($projectTree)
   const connection = useStore($connection)
   const workspaceTick = useStore($workspaceChangeTick)
-  const connectionKey = `${connection?.mode || 'local'}:${connection?.profile || ''}:${connection?.baseUrl || ''}`
+  const connectionKey = desktopFsCacheKey(connection)
+  // Subscribed so a toggle re-renders the header; the roots list itself is read
+  // through showsIgnoredFiles so every caller shares one resolver.
+  useStore($showIgnoredRoots)
 
-  const refreshRoot = useCallback(() => loadRoot(cwd, { force: true }), [cwd])
+  const effectiveCwd = state.cwd === cwd && state.resolvedCwd ? state.resolvedCwd : cwd
+  const showIgnored = showsIgnoredFiles(effectiveCwd)
+
+  const refreshRoot = useCallback(() => loadRoot(cwd, { connectionKey, force: true }), [connectionKey, cwd])
+
+  // Flipping the filter changes what every already-read directory contains, so
+  // every loaded listing is stale by construction. `loadRoot(force)` is the
+  // wrong instrument: it rebuilds `data` from the root listing alone, so an
+  // expanded subtree loses its children while arborist keeps the row open —
+  // the folder renders empty and nothing re-fetches it. The full reconcile
+  // re-reads every loaded dir recursively and merges by path id, so expansion
+  // and the subtrees on screen both survive.
+  const setShowIgnored = useCallback(
+    (show: boolean) => {
+      if (!setShowIgnoredFiles(effectiveCwd, show)) {
+        return
+      }
+
+      void revalidateTree(cwd, { dirs: [], full: true }, connectionKey)
+    },
+    [connectionKey, cwd, effectiveCwd]
+  )
 
   const setNodeOpen = useCallback(
     (id: string, open: boolean) => {
@@ -439,14 +466,19 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
 
   const loadChildren = useCallback(
     async (id: string) => {
-      if (!cwd || inflight.has(id)) {
+      const requestId = $projectTree.get().requestId
+      // A root refresh can start a new read of this same folder. Its pending
+      // entry and result must not be released or replaced by the old read.
+      const inflightKey = `${connectionKey}:${requestId}:${id}`
+
+      if (!cwd || inflight.has(inflightKey)) {
         return
       }
 
-      inflight.add(id)
+      inflight.add(inflightKey)
 
       setProjectTree(current => {
-        if (current.cwd !== cwd) {
+        if (current.cwd !== cwd || desktopFsCacheKey() !== connectionKey) {
           return current
         }
 
@@ -457,12 +489,27 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
       })
 
       const rootPath = $projectTree.get().resolvedCwd || cwd
-      const { entries, error } = await readProjectDir(id, rootPath)
+      const filterAtRead = showsIgnoredFiles(rootPath)
+      let entries: ProjectTreeEntry[] = []
+      let error: string | undefined
 
-      inflight.delete(id)
+      try {
+        ;({ entries, error } = await readProjectDir(id, rootPath))
+      } catch (cause) {
+        error = readError(cause)
+      } finally {
+        inflight.delete(inflightKey)
+      }
 
       setProjectTree(current => {
-        if (current.cwd !== cwd) {
+        // Same filter guard as revalidateTree: a child listing read before a
+        // show-ignored toggle must not land after it.
+        if (
+          current.cwd !== cwd ||
+          current.requestId !== requestId ||
+          desktopFsCacheKey() !== connectionKey ||
+          showsIgnoredFiles(rootPath) !== filterAtRead
+        ) {
           return current
         }
 
@@ -477,23 +524,16 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
         }
       })
     },
-    [cwd]
+    [connectionKey, cwd]
   )
 
-  const lastConsumedTickRef = useRef(0)
-  const rootRetryAttemptRef = useRef(0)
-
   // Live, non-destructive refresh when the agent touches the tree (skip the
-  // very first render: tick 0 is the initial value, not a real change). Only
-  // consume once the workspace tick actually advances and the root has loaded
-  // for `cwd`, so ticks arriving during initial load or cwd switches aren't lost.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // very first render: tick 0 is the initial value, not a real change).
   useEffect(() => {
-    if (workspaceTick > lastConsumedTickRef.current && state.loaded && state.cwd === cwd) {
-      lastConsumedTickRef.current = workspaceTick
-      void revalidateTree(cwd, consumeWorkspaceChange())
+    if (workspaceTick > 0) {
+      void revalidateTree(cwd, consumeWorkspaceChange(), connectionKey)
     }
-  }, [workspaceTick, cwd, state.loaded, state.cwd])
+  }, [connectionKey, cwd, workspaceTick])
 
   useEffect(() => {
     const connectionChanged = lastConnectionKey !== '' && lastConnectionKey !== connectionKey
@@ -501,109 +541,32 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
 
     if (connectionChanged) {
       clearProjectDirCache()
-      void loadRoot(cwd, { force: true })
+      // Same path, different machine: what is on screen was read from the old
+      // backend, so it has to go even though the cwd string is unchanged.
+      void loadRoot(cwd, { connectionKey, force: true, reset: true })
 
       return
     }
 
-    void loadRoot(cwd)
+    void loadRoot(cwd, { connectionKey })
   }, [connectionKey, cwd])
 
-  // Self-heal: an errored root re-probes with exponential backoff (3s → 10s →
-  // 30s) while visible, and pauses while hidden. Retry attempts persist in a
-  // ref (reset only on cwd change, success, or tab visibility restore) and
-  // preserve `rootError` mid-probe so backoff steps up instead of resetting.
-  const hasRootError = Boolean(state.rootError)
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // Self-heal: an errored root re-probes every few seconds while the tree is
+  // mounted. Each attempt bumps requestId, so a persistent error re-arms the
+  // timer; a success clears rootError and stops it.
   useEffect(() => {
-    rootRetryAttemptRef.current = 0
-  }, [cwd])
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    if (!hasRootError) {
-      rootRetryAttemptRef.current = 0
-    }
-  }, [hasRootError])
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    if (!cwd || state.cwd !== cwd || !hasRootError) {
+    if (!cwd || state.cwd !== cwd || !state.rootError) {
       return
     }
 
-    let cancelled = false
-    let inFlight = false
-    let timer: number | null = null
+    const timer = window.setTimeout(() => void loadRoot(cwd, { connectionKey, force: true }), ROOT_ERROR_RETRY_MS)
 
-    const clearTimer = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer)
-        timer = null
-      }
-    }
-
-    const scheduleRetry = () => {
-      clearTimer()
-
-      if (cancelled || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
-        return
-      }
-
-      const delay = ROOT_ERROR_RETRY_DELAYS_MS[Math.min(rootRetryAttemptRef.current, ROOT_ERROR_RETRY_DELAYS_MS.length - 1)]
-
-      timer = window.setTimeout(() => {
-        timer = null
-
-        if (cancelled || inFlight) {
-          return
-        }
-
-        if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-          return
-        }
-
-        inFlight = true
-        void loadRoot(cwd, { force: true, preserveError: true }).finally(() => {
-          inFlight = false
-
-          if (!cancelled) {
-            rootRetryAttemptRef.current += 1
-            scheduleRetry()
-          }
-        })
-      }, delay)
-    }
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        rootRetryAttemptRef.current = 0
-        scheduleRetry()
-      } else {
-        clearTimer()
-      }
-    }
-
-    scheduleRetry()
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
-
-    return () => {
-      cancelled = true
-      clearTimer()
-
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
-      }
-    }
-  }, [cwd, hasRootError, state.cwd])
+    return () => window.clearTimeout(timer)
+  }, [connectionKey, cwd, state.cwd, state.requestId, state.rootError])
 
   // While showing the fallback root, quietly re-probe the session's real cwd
-  // (a worktree re-created, a checkout restored) with exponential backoff
-  // (3s → 10s → 30s) while visible, pausing completely when hidden.
+  // (a worktree re-created, a checkout restored) and switch back when it
+  // reappears. The probe never touches state, so there's no flicker.
   const usingFallback = state.cwd === cwd && Boolean(state.resolvedCwd) && state.resolvedCwd !== cwd
 
   useEffect(() => {
@@ -612,102 +575,51 @@ export function useProjectTree(cwd: string): UseProjectTreeResult {
     }
 
     let cancelled = false
-    let attempt = 0
-    let inFlight = false
-    let timer: number | null = null
 
-    const clearTimer = () => {
-      if (timer !== null) {
-        window.clearTimeout(timer)
-        timer = null
-      }
-    }
-
-    const scheduleProbe = () => {
-      clearTimer()
-
-      if (cancelled || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
-        return
-      }
-
-      const delay = ROOT_ERROR_RETRY_DELAYS_MS[Math.min(attempt, ROOT_ERROR_RETRY_DELAYS_MS.length - 1)]
-
-      timer = window.setTimeout(() => {
-        timer = null
-
-        if (cancelled || inFlight || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) {
-          return
-        }
-
-        inFlight = true
-        void readProjectDir(cwd, cwd)
-          .then(({ error }) => {
-            if (cancelled) {
-              return
-            }
-
-            if (!error) {
-              void loadRoot(cwd, { force: true })
-            } else {
-              attempt += 1
-              scheduleProbe()
-            }
-          })
-          .finally(() => {
-            inFlight = false
-          })
-      }, delay)
-    }
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        attempt = 0
-        scheduleProbe()
-      } else {
-        clearTimer()
-      }
-    }
-
-    scheduleProbe()
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
+    const timer = window.setInterval(() => {
+      void readProjectDir(cwd, cwd)
+        .then(({ error }) => {
+          if (!cancelled && !error && desktopFsCacheKey() === connectionKey) {
+            void loadRoot(cwd, { connectionKey, force: true })
+          }
+        })
+        .catch(() => undefined)
+    }, ROOT_ERROR_RETRY_MS)
 
     return () => {
       cancelled = true
-      clearTimer()
-
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
-      }
+      window.clearInterval(timer)
     }
-  }, [cwd, usingFallback])
+  }, [connectionKey, cwd, usingFallback])
 
   return useMemo(
     () => ({
       collapseAll,
       collapseNonce: state.cwd === cwd ? state.collapseNonce : 0,
       data: state.cwd === cwd ? state.data : [],
-      effectiveCwd: state.cwd === cwd && state.resolvedCwd ? state.resolvedCwd : cwd,
+      effectiveCwd,
       loadChildren,
       openState: state.cwd === cwd ? state.openState : {},
       refreshRoot,
       rootError: state.cwd === cwd ? state.rootError : null,
       rootLoading: state.cwd === cwd ? state.rootLoading : Boolean(cwd),
-      setNodeOpen
+      setNodeOpen,
+      setShowIgnored,
+      showIgnored
     }),
     [
       collapseAll,
       cwd,
+      effectiveCwd,
       loadChildren,
       refreshRoot,
       setNodeOpen,
+      setShowIgnored,
+      showIgnored,
       state.collapseNonce,
       state.cwd,
       state.data,
       state.openState,
-      state.resolvedCwd,
       state.rootError,
       state.rootLoading
     ]

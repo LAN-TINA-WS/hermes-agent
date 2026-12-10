@@ -1,107 +1,118 @@
 'use client'
 
-import { useEffect, useRef } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 
-import type { EmbedDescriptor } from './providers/types'
+import { EMBED_DEFAULT_H } from './embed-size'
+import type { EmbedDescriptor, EmbedProvider } from './providers/types'
 import { useIsDark } from './use-is-dark'
 
-const DEFAULT_EMBED_HEIGHT = 420
-const MIN_EMBED_HEIGHT = 200
-const MAX_EMBED_HEIGHT = 760
+// X and Instagram render in the provider's own cross-origin iframe, like every
+// other embed. Their widget scripts (widgets.js / embed.js) must never run in
+// this document: it is the privileged app window, and any script here can call
+// the preload bridge (window.hermesDesktop: terminal, files, backend API). The
+// sandbox keeps only what the embed pages need (scripts, and their own
+// origin's cookies and storage) and drops top navigation, popups (main's
+// window-open policy denies them anyway), forms and modals. The frame is
+// cross-origin, so allow-same-origin gives it nothing of ours, and Electron
+// injects no preload into subframes.
+const SOCIAL_FRAME_SANDBOX = 'allow-scripts allow-same-origin'
 
-type EmbedWebview = HTMLElement & {
-  executeJavaScript?: (code: string) => Promise<unknown>
+const FRAME_ORIGIN: Partial<Record<EmbedProvider, string>> = {
+  instagram: 'https://www.instagram.com',
+  twitter: 'https://platform.twitter.com'
 }
 
-function resolveSocialEmbedUrl(descriptor: EmbedDescriptor, theme: 'dark' | 'light'): string | null {
-  let candidate: string
-
-  if (descriptor.renderer === 'tweet') {
-    const url = new URL('https://platform.twitter.com/embed/Tweet.html')
-    url.searchParams.set('id', descriptor.tweetId)
-    url.searchParams.set('theme', theme)
-    url.searchParams.set('dnt', 'true')
-    candidate = url.toString()
-  } else {
-    candidate = descriptor.embedUrl
+function socialFrameSrc(descriptor: EmbedDescriptor, theme: 'dark' | 'light'): string {
+  if (descriptor.renderer !== 'tweet') {
+    return descriptor.embedUrl
   }
 
-  try {
-    const parsed = new URL(candidate)
+  const url = new URL('https://platform.twitter.com/embed/Tweet.html')
 
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+  url.searchParams.set('id', descriptor.tweetId)
+  url.searchParams.set('theme', theme)
+  url.searchParams.set('dnt', 'true')
+
+  return url.toString()
+}
+
+interface EmbedMessage {
+  details?: { height?: unknown }
+  type?: unknown
+  'twttr.embed'?: { method?: unknown; params?: { height?: unknown }[] }
+}
+
+// Both embed pages post their rendered height to the parent, the messages their
+// own widget scripts listen for: X sends {"twttr.embed": {method:
+// "twttr.private.resize", params: [{height}]}}, Instagram the JSON string
+// {"type": "MEASURE", "details": {height}}. Only that number is read.
+function reportedHeight(data: unknown): number | null {
+  let message = data
+
+  if (typeof message === 'string') {
+    try {
+      message = JSON.parse(message)
+    } catch {
       return null
     }
+  }
 
-    return parsed.toString()
-  } catch {
+  if (!message || typeof message !== 'object') {
     return null
   }
+
+  const { details, type, 'twttr.embed': tweet } = message as EmbedMessage
+
+  const height =
+    tweet?.method === 'twttr.private.resize'
+      ? tweet.params?.[0]?.height
+      : type === 'MEASURE'
+        ? details?.height
+        : undefined
+
+  return typeof height === 'number' && Number.isFinite(height) && height > 0 ? Math.ceil(height) : null
 }
 
-// Render social embeds (X/Twitter, Instagram, etc.) inside an isolated,
-// sandboxed Electron <webview> with no preload and its own session partition so
-// third-party embed scripts never execute inside the privileged main renderer.
 export default function SocialEmbedRenderer({ descriptor }: { descriptor: EmbedDescriptor }) {
   const isDark = useIsDark()
-  const ref = useRef<HTMLDivElement | null>(null)
-  const theme = isDark ? 'dark' : 'light'
-  const embedSrc = resolveSocialEmbedUrl(descriptor, theme)
-  const initialHeight = descriptor.height ?? DEFAULT_EMBED_HEIGHT
+  const ref = useRef<HTMLIFrameElement | null>(null)
+  const [height, setHeight] = useState(descriptor.height ?? EMBED_DEFAULT_H)
+  const src = useMemo(() => socialFrameSrc(descriptor, isDark ? 'dark' : 'light'), [descriptor, isDark])
 
   useEffect(() => {
-    const container = ref.current
-
-    if (!container || !embedSrc) {
-      return
-    }
-
-    let cancelled = false
-    const webview = document.createElement('webview') as EmbedWebview
-
-    webview.className = 'block w-full border-0 bg-transparent'
-    webview.style.height = `${initialHeight}px`
-    webview.setAttribute('partition', 'persist:hermes-embeds')
-    webview.setAttribute('webpreferences', 'contextIsolation=yes,nodeIntegration=no,sandbox=yes')
-    webview.setAttribute('src', embedSrc)
-
-    const syncHeight = () => {
-      if (cancelled || typeof webview.executeJavaScript !== 'function') {
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== ref.current?.contentWindow || event.origin !== FRAME_ORIGIN[descriptor.provider]) {
         return
       }
 
-      void webview
-        .executeJavaScript(
-          'Math.max(document.body ? document.body.scrollHeight : 0, document.documentElement ? document.documentElement.scrollHeight : 0)'
-        )
-        .then(measured => {
-          if (cancelled || typeof measured !== 'number' || !Number.isFinite(measured) || measured <= 0) {
-            return
-          }
+      const next = reportedHeight(event.data)
 
-          const clamped = Math.min(MAX_EMBED_HEIGHT, Math.max(MIN_EMBED_HEIGHT, Math.ceil(measured)))
-          webview.style.height = `${clamped}px`
-        })
-        .catch(() => undefined)
+      if (next) {
+        setHeight(next)
+      }
     }
 
-    webview.addEventListener('did-finish-load', syncHeight)
-    container.replaceChildren(webview)
+    window.addEventListener('message', onMessage)
 
-    return () => {
-      cancelled = true
-      webview.removeEventListener('did-finish-load', syncHeight)
-      webview.remove()
-      container.replaceChildren()
-    }
-  }, [embedSrc, initialHeight])
+    return () => window.removeEventListener('message', onMessage)
+  }, [descriptor.provider])
 
+  // The white corner/box on tweets is a color-scheme MISMATCH: when the iframe's
+  // resolved scheme differs from ours, the browser paints an opaque (white)
+  // Canvas behind it. The embed pages resolve to `light`, so the iframe is
+  // forced to `light` to match; theme=dark still gives the dark tweet card.
   return (
-    <div
-      className="w-full overflow-hidden rounded-lg bg-transparent"
-      data-slot="aui_social-embed"
+    <iframe
+      allowFullScreen
+      className="block w-full border-0 bg-transparent"
+      loading="lazy"
       ref={ref}
-      style={{ colorScheme: theme }}
+      referrerPolicy="strict-origin-when-cross-origin"
+      sandbox={SOCIAL_FRAME_SANDBOX}
+      scrolling="no"
+      src={src}
+      style={{ colorScheme: 'light', height }}
+      title={`${descriptor.label} embed`}
     />
   )
 }

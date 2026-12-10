@@ -1,6 +1,6 @@
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
-import { deleteLearningNode } from '@/hermes'
-import { translateNow, type Translations, useI18n } from '@/i18n'
+import { deleteLearningNode, type ProfileScope } from '@/hermes'
+import { type Translations, useI18n } from '@/i18n'
 import { notify } from '@/store/notifications'
 
 export const ARCHIVE_SKILL_DESCRIPTION = 'The skill is archived and can be restored with `hermes curator restore`.'
@@ -9,11 +9,11 @@ export function notifySkillArchived(t: Translations): void {
   notify({ kind: 'success', message: t.skills.skillArchivedMessage, title: t.skills.skillArchivedTitle })
 }
 
-export async function archiveLearningSkill(id: string): Promise<void> {
-  const res = await deleteLearningNode(id)
+export async function archiveLearningSkill(id: string, profile?: ProfileScope): Promise<void> {
+  const res = await deleteLearningNode(id, profile)
 
   if (!res.ok) {
-    throw new Error(res.message || translateNow('shellExtras.archiveSkill.failed'))
+    throw new Error(res.message || 'Archive failed')
   }
 }
 
@@ -32,6 +32,9 @@ interface ArchiveSkillConfirmDialogProps {
   onFailure?: (err: unknown, skillName: string) => void
   onSuccess?: () => void
   open: boolean
+  /** Capabilities profile-scope override — archive against THIS profile's
+   *  backend; undefined/null keeps the app-wide active profile. */
+  profile?: ProfileScope
   skillId: string
   skillName: string
 }
@@ -43,16 +46,16 @@ export function ArchiveSkillConfirmDialog({
   onFailure,
   onSuccess,
   open,
+  profile,
   skillId,
   skillName
 }: ArchiveSkillConfirmDialogProps) {
   const { t } = useI18n()
-  const copy = t.shellExtras.archiveSkill
 
   return (
     <ConfirmDialog
-      confirmLabel={copy.confirm}
-      description={copy.description}
+      confirmLabel="Archive"
+      description={ARCHIVE_SKILL_DESCRIPTION}
       destructive
       dismissOnConfirm
       onClose={onClose}
@@ -60,7 +63,7 @@ export function ArchiveSkillConfirmDialog({
         const rollback = onApply()
 
         fireOptimistic(
-          archiveLearningSkill(skillId).then(() => {
+          archiveLearningSkill(skillId, profile).then(() => {
             notifySkillArchived(t)
             onSuccess?.()
           }),
@@ -69,7 +72,7 @@ export function ArchiveSkillConfirmDialog({
         )
       }}
       open={open}
-      title={copy.title(skillName)}
+      title={`Archive ${skillName}?`}
     />
   )
 }

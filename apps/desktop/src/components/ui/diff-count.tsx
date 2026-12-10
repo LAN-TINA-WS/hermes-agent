@@ -1,7 +1,6 @@
 import { motion, useSpring, useTransform } from 'motion/react'
 import { useEffect } from 'react'
 
-import { getMotionScale } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 
 // Snappy spring — fast transitions per the design.
@@ -12,27 +11,15 @@ const SPRING = { stiffness: 320, damping: 30, mass: 0.5 } as const
 // its value, so mounting/navigating shows it instantly — only a real change to
 // the number (a live edit) springs it up/down. Switching threads in the same
 // worktree (same numbers) therefore doesn't animate.
-function AnimatedInt({ value }: { value: number }) {
+export function AnimatedInt({ value }: { value: number }) {
   const spring = useSpring(value, SPRING)
   const text = useTransform(spring, latest => Math.round(latest).toString())
 
   useEffect(() => {
-    if (getMotionScale() > 0) {
-      spring.set(value)
-    } else {
-      spring.jump(value)
-    }
+    spring.set(value)
   }, [value, spring])
 
   return <motion.span>{text}</motion.span>
-}
-
-function DiffNumber({ value }: { value: number }) {
-  if (getMotionScale() <= 0) {
-    return <span>{Math.round(value)}</span>
-  }
-
-  return <AnimatedInt value={value} />
 }
 
 interface DiffCountProps {
@@ -52,12 +39,12 @@ export function DiffCount({ added, removed, className }: DiffCountProps) {
     <span className={cn('flex shrink-0 items-center gap-1 tabular-nums', className)}>
       {added > 0 && (
         <span className="text-(--ui-green)">
-          +<DiffNumber value={added} />
+          +<AnimatedInt value={added} />
         </span>
       )}
       {removed > 0 && (
         <span className="text-(--ui-red)">
-          −<DiffNumber value={removed} />
+          −<AnimatedInt value={removed} />
         </span>
       )}
     </span>

@@ -12,7 +12,7 @@ const alertVariants = cva(
         destructive:
           'border-destructive/35 bg-[color-mix(in_srgb,var(--dt-card)_96%,var(--dt-destructive)_4%)] [&>svg]:text-destructive',
         warning:
-          'border-(--ui-yellow)/35 bg-[color-mix(in_srgb,var(--dt-card)_96%,var(--ui-yellow)_4%)] [&>svg]:text-(--ui-yellow)',
+          'border-primary/30 bg-[color-mix(in_srgb,var(--dt-card)_96%,var(--dt-primary)_4%)] [&>svg]:text-primary',
         success:
           'border-primary/25 bg-[color-mix(in_srgb,var(--dt-card)_97%,var(--dt-primary)_3%)] [&>svg]:text-primary'
       }
@@ -24,7 +24,15 @@ const alertVariants = cva(
 )
 
 function Alert({ className, variant, ...props }: React.ComponentProps<'div'> & VariantProps<typeof alertVariants>) {
-  return <div className={cn(alertVariants({ variant }), className)} data-slot="alert" role="alert" {...props} />
+  return (
+    <div
+      className={cn(alertVariants({ variant }), className)}
+      data-slot="alert"
+      data-variant={variant ?? 'default'}
+      role="alert"
+      {...props}
+    />
+  )
 }
 
 function AlertTitle({ className, ...props }: React.ComponentProps<'div'>) {

@@ -1,8 +1,17 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { describe, expect, it } from 'vitest'
 
-import { setRuntimeI18nLocale } from '@/i18n/runtime'
-
-import { calendarBucket, DAY, formatAgo, HOUR, MINUTE, nominalDayStart, SECOND, sessionBucketLabel } from './time'
+import {
+  calendarBucket,
+  DAY,
+  fmtMonth,
+  fmtMonthYear,
+  formatAgo,
+  HOUR,
+  MINUTE,
+  nominalDayStart,
+  SECOND,
+  sessionBucketLabel
+} from './time'
 
 const labels = {
   ageNow: 'now',
@@ -118,20 +127,25 @@ describe('sessionBucketLabel', () => {
     expect(labelAt(2026, 5, 2)).toBe('Earlier this month')
   })
 
-  afterEach(() => {
-    setRuntimeI18nLocale('en')
-  })
-
   it('formats month (same year) and month + year (prior year) via Intl', () => {
-    // en-US default in the test env: month name, plus year for the prior year.
-    expect(labelAt(2026, 2, 3)).toBe('March')
-    expect(labelAt(2025, 11, 3)).toBe('December 2025')
-  })
+    // Locale-agnostic contract: same-year month buckets render via fmtMonth,
+    // prior-year buckets via fmtMonthYear. Assert against the shared
+    // formatters instead of frozen en-US strings so the test passes under
+    // any host locale (the formatters intentionally use the runtime locale).
+    const monthBucket = calendarBucket(secondsAt(2026, 2, 3), THU_NOON, 1)
 
-  it('switches Intl month formatting when runtime app locale changes to zh', () => {
-    setRuntimeI18nLocale('zh')
-    expect(labelAt(2026, 2, 3)).toMatch(/3月|三月/)
-    expect(labelAt(2025, 11, 3)).toContain('2025')
-    expect(labelAt(2025, 11, 3)).toMatch(/12月|十二月/)
+    if (monthBucket.kind !== 'month') {
+      throw new Error(`expected month bucket, got ${monthBucket.kind}`)
+    }
+
+    expect(sessionBucketLabel(monthBucket, labels)).toBe(fmtMonth.format(monthBucket.at))
+
+    const monthYearBucket = calendarBucket(secondsAt(2025, 11, 3), THU_NOON, 1)
+
+    if (monthYearBucket.kind !== 'monthYear') {
+      throw new Error(`expected monthYear bucket, got ${monthYearBucket.kind}`)
+    }
+
+    expect(sessionBucketLabel(monthYearBucket, labels)).toBe(fmtMonthYear.format(monthYearBucket.at))
   })
 })

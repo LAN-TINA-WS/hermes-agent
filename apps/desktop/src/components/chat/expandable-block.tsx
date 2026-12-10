@@ -1,10 +1,9 @@
 'use client'
 
-import { type CSSProperties, type ReactNode, useCallback, useRef, useState } from 'react'
+import { type ReactNode, useCallback, useRef, useState } from 'react'
 
-import { Tip } from '@/components/ui/tooltip'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
-import { useI18n } from '@/i18n'
+import { hostHas } from '@/lib/host-capabilities'
 import { ChevronDown } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -13,76 +12,110 @@ interface ExpandableBlockProps {
   className?: string
 }
 
-const COLLAPSED_MASK_STYLE: CSSProperties = {
-  WebkitMaskImage: 'linear-gradient(to bottom, #000 0%, #000 calc(100% - 2rem), transparent 100%)',
-  maskImage: 'linear-gradient(to bottom, #000 0%, #000 calc(100% - 2rem), transparent 100%)'
-}
-
 export function ExpandableBlock({ children, className }: ExpandableBlockProps) {
-  const { t } = useI18n()
   const innerRef = useRef<HTMLDivElement>(null)
-  const contentRef = useRef<HTMLDivElement>(null)
   const [expanded, setExpanded] = useState(false)
   const [overflowing, setOverflowing] = useState(false)
+  const [horizontalOverflowing, setHorizontalOverflowing] = useState(false)
+  const [horizontalAtEnd, setHorizontalAtEnd] = useState(false)
 
   // Measure inside ResizeObserver timing only (layout is clean there). A
   // synchronous mount-time scrollHeight read forces a reflow per instance,
   // and a tool-heavy transcript mounts dozens of these on a session switch.
-  // Observe the unclamped inner content wrapper so streaming/async-hydrated
-  // growth still fires after the outer scroller hits `max-h-[7.5rem]`.
   const measure = useCallback(() => {
     const el = innerRef.current
 
     if (el) {
-      setOverflowing(el.scrollHeight > el.clientHeight + 1)
+      setOverflowing(el.scrollHeight > 121)
+      // The sideways cue belongs to the browser host, whose code fences are
+      // sized to their longest line (shiki-highlighter.tsx) and whose touch
+      // screens show no scrollbar. Native Desktop keeps main's block.
+      const hasHorizontalOverflow = hostHas('sidewaysCodeFences') && el.scrollWidth > el.clientWidth + 1
+
+      setHorizontalOverflowing(hasHorizontalOverflow)
+      setHorizontalAtEnd(!hasHorizontalOverflow || el.scrollLeft + el.clientWidth >= el.scrollWidth - 1)
     }
   }, [])
 
-  useResizeObserver(measure, contentRef)
+  const handleScroll = useCallback(() => {
+    const el = innerRef.current
 
-  const toggleLabel = expanded ? t.common.collapse : t.common.expand
+    if (!el || !horizontalOverflowing) {
+      return
+    }
+
+    setHorizontalAtEnd(el.scrollLeft + el.clientWidth >= el.scrollWidth - 1)
+  }, [horizontalOverflowing])
+
+  useResizeObserver(measure, innerRef)
+
+  const toggleLabel = expanded ? 'Collapse' : 'Expand'
 
   return (
-    <div className="relative">
-      <div
-        className={cn(
-          // `scrollbar-overlay` keeps a slim transparent-at-rest track so code
-          // blocks don't draw a permanent gutter or fall back to chunky OS bars.
-          'hermes-expandable-body scrollbar-overlay overflow-y-auto overflow-x-auto',
-          expanded ? 'max-h-[60dvh]' : 'max-h-[22rem]',
-          className
-        )}
-        ref={innerRef}
-      >
-        <div ref={contentRef} style={overflowing && !expanded ? COLLAPSED_MASK_STYLE : undefined}>
+    <>
+      <div className="relative">
+        <div
+          className={cn(
+            // `scrollbar-overlay` opts out of the app-wide classic thin gutters so
+            // this scroller keeps platform overlay bars (no always-on track).
+            // Collapsed is a 7.5rem preview; expanded is natural height so the
+            // block never keeps a wheel-scroll trap inside itself.
+            'scrollbar-overlay overflow-y-auto overflow-x-auto',
+            expanded ? 'max-h-none' : 'max-h-[7.5rem]',
+            className
+          )}
+          data-horizontal-overflow={horizontalOverflowing ? '' : undefined}
+          onScroll={handleScroll}
+          ref={innerRef}
+        >
           {children}
         </div>
-      </div>
-      {overflowing && (
-        // The overflow fade lives on the inner content wrapper's CSS mask so it
-        // works over any surface without fading out the horizontal scrollbar.
-        // Keep this overlay bar transparent and `pointer-events-none`, pinning
-        // only the compact toggle button to the right edge clear of horizontal
-        // scrolling and text selection on the bottom line.
-        <div className="pointer-events-none absolute inset-x-0 bottom-0 flex h-7 justify-end">
-          <Tip label={toggleLabel}>
+        {horizontalOverflowing && !horizontalAtEnd && (
+          <div
+            aria-hidden
+            className="pointer-events-none absolute inset-y-0 right-0 w-5 bg-linear-to-l from-[var(--expandable-fade-from,var(--ui-chat-surface-background))] to-transparent"
+            data-slot="expandable-horizontal-fade"
+          />
+        )}
+        {overflowing && !expanded && (
+          // The fade is a pure overflow cue and must not intercept pointer events:
+          // it spans the full bottom edge (over the horizontal scrollbar of a wide
+          // code block AND the block's last line), so making it clickable killed
+          // both sideways scrolling and text selection. Keep the fade
+          // `pointer-events-none` and pin the only clickable target — a compact
+          // toggle — to the right edge, clear of the draggable scrollbar track.
+          <div
+            className="pointer-events-none absolute inset-x-0 bottom-0 flex h-7 justify-end bg-linear-to-t from-[var(--expandable-fade-from,var(--ui-chat-surface-background))] to-transparent"
+            data-slot="expandable-bottom-fade"
+          >
             <button
               aria-expanded={expanded}
               aria-label={toggleLabel}
-              className={cn(
-                'pointer-events-auto flex h-7 w-9 cursor-pointer items-end justify-center pb-1 text-muted-foreground/70 transition-colors hover:text-foreground',
-                expanded && 'mr-1 mb-0.5 h-6 items-center rounded-md bg-(--ui-bg-editor)/85 pb-0 backdrop-blur-xs'
-              )}
+              className="pointer-events-auto flex h-7 w-9 cursor-pointer items-end justify-center pb-1 text-muted-foreground/70 transition-colors hover:text-foreground"
               onClick={() => setExpanded(v => !v)}
               type="button"
             >
-              <ChevronDown
-                className={cn('size-3.5 transition-transform duration-200 ease-out', expanded && 'rotate-180')}
-              />
+              <ChevronDown className="size-3.5 transition-transform" />
             </button>
-          </Tip>
+          </div>
+        )}
+      </div>
+      {overflowing && expanded && (
+        // Expanded content is at natural height: a bottom overlay or fade would
+        // sit on the final line. The collapse control sits below the relative
+        // wrapper so the sideways fade's `inset-y-0` never stretches over it.
+        <div className="flex justify-end" data-slot="expandable-expanded-toggle">
+          <button
+            aria-expanded={expanded}
+            aria-label={toggleLabel}
+            className="flex h-7 w-9 cursor-pointer items-center justify-center text-muted-foreground/70 transition-colors hover:text-foreground"
+            onClick={() => setExpanded(v => !v)}
+            type="button"
+          >
+            <ChevronDown className="size-3.5 rotate-180 transition-transform" />
+          </button>
         </div>
       )}
-    </div>
+    </>
   )
 }

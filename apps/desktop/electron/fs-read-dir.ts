@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 
 import { resolveDirectoryForIpc } from './hardening'
-import { isWslUncPath, resolveLocalReadPath } from './wsl-path-bridge'
+import { resolveLocalReadPath } from './wsl-path-bridge'
 
 const FS_READDIR_STAT_CONCURRENCY = 16
 
@@ -88,12 +88,13 @@ async function readDirForIpc(dirPath, options: any = {}) {
 
   try {
     ;({ resolvedPath: resolved } = await resolveDirectoryForIpc(readPath, {
-      allowWslUnc: isWslUncPath(readPath),
       fs: fsImpl,
       purpose: 'Directory read'
     }))
   } catch (error) {
-    return { entries: [], error: error?.code || 'read-error' }
+    const code = error instanceof Object && 'code' in error && error.code ? String(error.code) : ''
+
+    return { entries: [], error: code || 'read-error' }
   }
 
   try {
@@ -105,7 +106,9 @@ async function readDirForIpc(dirPath, options: any = {}) {
 
     return { entries }
   } catch (error) {
-    return { entries: [], error: error?.code || 'read-error' }
+    const code = error instanceof Object && 'code' in error && error.code ? String(error.code) : ''
+
+    return { entries: [], error: code || 'read-error' }
   }
 }
 

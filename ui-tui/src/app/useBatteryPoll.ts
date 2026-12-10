@@ -1,16 +1,14 @@
+import type { SystemBatteryResponse } from '@hermes/shared/gateway-types'
 import { useStore } from '@nanostores/react'
-import { computed } from 'nanostores'
 import { useEffect } from 'react'
 
 import type { GatewayClient } from '../gatewayClient.js'
-import type { SystemBatteryResponse } from '../gatewayTypes.js'
 import { asRpcResult } from '../lib/rpc.js'
 
 import type { BatteryCategory, BatteryInfo } from './interfaces.js'
-import { $uiState, getUiState, patchUiState } from './uiStore.js'
+import { $uiState, patchUiState } from './uiStore.js'
 
 const BATTERY_POLL_MS = 30_000
-const $batteryEnabled = computed($uiState, state => state.battery)
 
 const CATEGORIES: ReadonlySet<BatteryCategory> = new Set(['bad', 'critical', 'dim', 'good', 'warn'])
 
@@ -36,15 +34,6 @@ export const toBatteryInfo = (r: null | SystemBatteryResponse): BatteryInfo | nu
   }
 }
 
-export const sameBatteryInfo = (a: BatteryInfo | null, b: BatteryInfo | null): boolean =>
-  a === b ||
-  (a !== null &&
-    b !== null &&
-    a.available === b.available &&
-    a.category === b.category &&
-    a.percent === b.percent &&
-    a.plugged === b.plugged)
-
 /**
  * Poll the host battery while the status-bar indicator is enabled.
  *
@@ -54,38 +43,26 @@ export const sameBatteryInfo = (a: BatteryInfo | null, b: BatteryInfo | null): b
  * indicator is toggled off the cached reading is cleared.
  */
 export function useBatteryPoll(gw: GatewayClient) {
-  const enabled = useStore($batteryEnabled)
+  const enabled = useStore($uiState).battery
 
   useEffect(() => {
     if (!enabled) {
-      if (getUiState().batteryStatus !== null) {
-        patchUiState({ batteryStatus: null })
-      }
+      patchUiState({ batteryStatus: null })
 
       return
     }
 
     let cancelled = false
-    let inFlight = false
 
     const poll = async () => {
-      if (cancelled || inFlight) {
-        return
-      }
-
-      inFlight = true
-
       try {
         const r = asRpcResult<SystemBatteryResponse>(await gw.request<SystemBatteryResponse>('system.battery', {}))
-        const next = toBatteryInfo(r)
 
-        if (!cancelled && !sameBatteryInfo(getUiState().batteryStatus, next)) {
-          patchUiState({ batteryStatus: next })
+        if (!cancelled) {
+          patchUiState({ batteryStatus: toBatteryInfo(r) })
         }
       } catch {
         // Keep the last-good reading on a transient RPC failure.
-      } finally {
-        inFlight = false
       }
     }
 

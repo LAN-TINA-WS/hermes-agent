@@ -6,9 +6,8 @@
  * resolve the running app bundle/exe so a detached cleanup script can remove
  * it after the app quits, and build that cleanup script for each OS.
  *
- * Kept standalone (no ` import 'electron'`) so it can be unit-tested with
- * `node --test` — same pattern as connection-config.ts / backend-probes.ts.
- * main.ts requires these and wires them into the electron-coupled IPC layer.
+ * Kept electron-free so Vitest can exercise the registered IPC handlers.
+ * main.ts supplies the local install stamp and process callbacks.
  *
  * The three modes mirror the CLI's options exactly:
  *   - 'gui'  → remove ONLY the Chat GUI, keep the agent + all user data.
@@ -28,9 +27,211 @@
 
 import path from 'node:path'
 
-import { tElectron } from './i18n'
+import type { InstallStamp } from './install-stamp'
+import { ownAppImage } from './relaunch-target'
 
-const UNINSTALL_MODES = ['gui', 'lite', 'full']
+export interface UninstallSummaryDetails {
+  hermes_home: string
+  agent_installed: boolean
+  gui_installed: boolean
+  source_built_artifacts: string[]
+  packaged_app_paths: string[]
+  userdata_dir: string
+  userdata_exists: boolean
+  platform: string
+  running_app_path?: string | null
+  probe?: string
+}
+
+export interface DesktopUninstallSummary extends UninstallSummaryDetails {
+  code_removal_allowed: boolean
+  /** Set only when the OS or package manager owns removal; the renderer shows it verbatim. */
+  native_removal_instructions: string | null
+}
+
+export interface DesktopUninstallResult {
+  ok: boolean
+  mode?: string
+  willRemoveAppBundle?: boolean
+  scriptPath?: string
+  error?: string
+  message?: string
+}
+
+export interface DesktopUninstallIpcDeps {
+  ipcMain: {
+    handle: (channel: string, handler: (event: unknown, payload?: unknown) => Promise<unknown>) => void
+  }
+  stamp: Readonly<Partial<Pick<InstallStamp, 'distribution' | 'source' | 'payload' | 'updateMechanism'>>> | null
+  fallbackSummary: () => UninstallSummaryDetails
+  probeSummary: () => Promise<UninstallSummaryDetails>
+  runUninstall: (mode: string) => Promise<DesktopUninstallResult>
+  removableAppPath: () => string | null
+  openAppsSettings: () => Promise<void>
+}
+
+export function registerDesktopUninstallIpc({
+  ipcMain,
+  stamp,
+  fallbackSummary,
+  probeSummary,
+  runUninstall,
+  removableAppPath,
+  openAppsSettings
+}: DesktopUninstallIpcDeps): void {
+  const kind: InstallKind = resolveInstallKind(stamp ?? {})
+  const codeRemovalAllowed: boolean = installKindAllowsCodeRemoval(kind)
+
+  ipcMain.handle('hermes:uninstall:summary', async (): Promise<DesktopUninstallSummary> => {
+    const summary: UninstallSummaryDetails = codeRemovalAllowed ? await probeSummary() : fallbackSummary()
+
+    // The local artifact owns this decision, not the Python summary. When
+    // removal belongs to the OS, the main process also supplies the canonical
+    // instructions so the renderer never guesses platform or install kind.
+    return {
+      ...summary,
+      code_removal_allowed: codeRemovalAllowed,
+      native_removal_instructions: codeRemovalAllowed
+        ? null
+        : nativeRemovalInstructions(kind, summary.platform, removableAppPath())
+    }
+  })
+  ipcMain.handle('hermes:uninstall:openAppsSettings', async (): Promise<void> => {
+    // The generic openExternal bridge admits web schemes only; this one
+    // deep link is fixed here so the renderer cannot pass a URL.
+    if (!codeRemovalAllowed && process.platform === 'win32') {
+      await openAppsSettings()
+    }
+  })
+  ipcMain.handle(
+    'hermes:uninstall:run',
+    async (_event: unknown, payload?: unknown): Promise<DesktopUninstallResult> => {
+      // Every cleanup mode can remove the bundle, including a hidden data request.
+      if (!codeRemovalAllowed) {
+        return {
+          ok: false,
+          error: 'externally-managed',
+          message: 'This desktop install must be removed through its installer or package manager.'
+        }
+      }
+
+      const mode: unknown = payload && typeof payload === 'object' && 'mode' in payload ? payload.mode : payload
+      const requestedMode: string = String(mode || '')
+
+      if (!allowedUninstallModes(kind).includes(requestedMode)) {
+        return { ok: false, error: 'invalid-mode', message: `Unknown uninstall mode: ${requestedMode}` }
+      }
+
+      return runUninstall(requestedMode)
+    }
+  )
+}
+
+const UNINSTALL_MODES: string[] = ['gui', 'lite', 'full', 'data']
+
+// The baked install stamp determines who owns removal:
+//   'nix'      — a Nix build (stamp distribution 'nix'). The store is
+//                immutable and the install is owned by Nix tooling, so the
+//                app must not remove any code, its own bundle included.
+//   'bundled'  — a bundled or light artifact. The OS owns app removal.
+//   'external' — another package manager owns updates and removal.
+//   'standard' — everything else: the git-clone install the desktop
+//                installer bootstraps, or a `hermes desktop` source build.
+//                The classic script flow (venv python + rm the bundle) works.
+//
+// Only 'standard' installs may use the desktop cleanup script.
+const INSTALL_KINDS = ['nix', 'bundled', 'external', 'standard'] as const
+type InstallKind = (typeof INSTALL_KINDS)[number]
+
+/**
+ * Classify the install from the stamp. Pure so it can be unit-tested:
+ * callers pass the baked stamp, never the connected backend's install facts.
+ * `distribution` is authoritative; `source` is the schema-1 fallback.
+ * The 'bundled' and 'light' artifact kinds both classify as the managed
+ * 'bundled' flow — neither has agent code the app may remove, and the OS
+ * owns app removal.
+ */
+function resolveInstallKind({
+  distribution,
+  source,
+  payload = 'bootstrap',
+  updateMechanism
+}: NonNullable<DesktopUninstallIpcDeps['stamp']> = {}): InstallKind {
+  if (distribution === 'nix' || source === 'nix') {
+    return 'nix'
+  }
+
+  if (payload === 'bundled' || payload === 'light') {
+    return 'bundled'
+  }
+
+  if (updateMechanism === 'external') {
+    return 'external'
+  }
+
+  return 'standard'
+}
+
+/** True when this install kind lets the app remove code (agent / bundle). */
+function installKindAllowsCodeRemoval(kind: InstallKind): boolean {
+  return kind === 'standard'
+}
+
+/**
+ * Desktop cleanup always removes the bundle. No mode is safe for an install
+ * owned by another installer, including the CLI's data-only mode.
+ */
+function allowedUninstallModes(kind: InstallKind): string[] {
+  return installKindAllowsCodeRemoval(kind) ? ['gui', 'lite', 'full'] : []
+}
+
+/**
+ * Human instructions for removing the app itself the native way. Used when
+ * the install kind forbids code removal: Windows owns the bundled app
+ * through Apps & Features, macOS through the Trash, a Linux AppImage is a
+ * single file the user placed somewhere, and a Nix install belongs to the
+ * flake / profile that made it. `appPath` is the resolveRemovableAppPath()
+ * result (the .app bundle on macOS, the AppImage path on Linux), used only to
+ * name the exact bundle or file.
+ */
+function nativeRemovalInstructions(kind, platform, appPath: string | null = null) {
+  if (kind === 'nix') {
+    return (
+      'This Hermes desktop app was installed by Nix. Uninstall it the same way you installed it: ' +
+      'remove hermes-agent from your flake or profile, then rebuild.'
+    )
+  }
+
+  if (kind === 'external') {
+    // Deleting a package manager's files by hand leaves the package registered with missing files.
+    return (
+      'Another package manager installed this Hermes desktop app. ' +
+      'Uninstall it with that package manager, the same way you installed it.'
+    )
+  }
+
+  if (platform === 'win32') {
+    return 'To uninstall, go to Windows Settings → Apps → Installed apps.'
+  }
+
+  if (platform === 'darwin') {
+    // Name the running bundle: channel builds ship under different .app names.
+    const bundle = appPath ? path.posix.basename(String(appPath)) : 'the Hermes app'
+    const folder = appPath ? path.posix.dirname(String(appPath)) : 'Applications'
+
+    return `Quit the app and drag ${bundle} from ${folder} to the Trash.`
+  }
+
+  if (appPath && /\.appimage$/i.test(String(appPath))) {
+    return `Delete the AppImage file at ${appPath}.`
+  }
+
+  if (appPath) {
+    return `Delete the app directory at ${appPath}.`
+  }
+
+  return 'Delete the Hermes AppImage (or app directory) from wherever you saved it.'
+}
 
 /**
  * Map an uninstall mode to the `python -m hermes_cli.uninstall` argv (after the
@@ -39,7 +240,7 @@ const UNINSTALL_MODES = ['gui', 'lite', 'full']
  * lite/full delete — see the Finding-3 note in buildWindowsCleanupScript.
  * Throws on an unknown mode so a typo can't silently become a full wipe.
  */
-function uninstallArgsForMode(mode) {
+function uninstallArgsForMode(mode: string) {
   if (!UNINSTALL_MODES.includes(mode)) {
     throw new Error(`Unknown uninstall mode: ${mode}`)
   }
@@ -47,14 +248,14 @@ function uninstallArgsForMode(mode) {
   return ['-m', 'hermes_cli.uninstall', '--mode', mode]
 }
 
-/** True when `mode` removes the agent (lite/full), false for gui-only. */
-function modeRemovesAgent(mode) {
+/** True when `mode` removes the agent code (lite/full), false otherwise. */
+function modeRemovesAgent(mode: string) {
   return mode === 'lite' || mode === 'full'
 }
 
-/** True when `mode` removes user data (full only). */
-function modeRemovesUserData(mode) {
-  return mode === 'full'
+/** True when `mode` removes user data (full and data). */
+function modeRemovesUserData(mode: string) {
+  return mode === 'full' || mode === 'data'
 }
 
 /**
@@ -63,7 +264,7 @@ function modeRemovesUserData(mode) {
  *
  *   macOS:   …/Hermes.app/Contents/MacOS/Hermes  → …/Hermes.app
  *   Windows: …\Hermes\Hermes.exe                 → …\Hermes  (install dir)
- *   Linux:   AppImage → the APPIMAGE env path; unpacked → the *-unpacked dir
+ *   Linux:   AppImage → APPIMAGE when we run from it; unpacked → the *-unpacked dir
  *
  * Returns null when we can't confidently identify a removable bundle (e.g.
  * running from a dev checkout, or a system-package install we must not rmtree).
@@ -94,20 +295,22 @@ function resolveRemovableAppPath(execPath, platform, env: any = {}) {
   }
 
   if (platform === 'win32') {
-    // NSIS per-user installs Hermes.exe directly in the install dir; source-built
-    // unpacked releases run from `...\release\win-unpacked\Hermes.exe`.
+    // NSIS per-user installs Hermes.exe directly in the install dir.
     const dir = p.dirname(exe)
 
-    if (/[\\/]Hermes$/i.test(dir) || /[\\/]hermes-desktop$/i.test(dir) || /[\\/]win-unpacked$/i.test(dir)) {
+    if (/[\\/]Hermes$/i.test(dir) || /[\\/]hermes-desktop$/i.test(dir)) {
       return dir
     }
 
     return null
   }
 
-  // Linux: an AppImage exposes its own path via the APPIMAGE env var.
-  if (env.APPIMAGE) {
-    return env.APPIMAGE
+  // Linux: an AppImage exposes its own path via APPIMAGE, but only trust it
+  // when this executable runs from that image (it leaks from AppImage parents).
+  const appImage = ownAppImage(exe, env)
+
+  if (appImage) {
+    return appImage
   }
 
   // Unpacked electron-builder tree: …/linux-unpacked/hermes
@@ -145,7 +348,7 @@ function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot,
   const q = s => `'${String(s).replace(/'/g, `'\\''`)}'`
 
   const lines = [
-    '#!/bin/bash',
+    '#!/usr/bin/env bash',
     'set -u',
     '# Wait (up to ~30s) for the desktop process to exit so the venv python',
     '# and the app bundle are no longer in use.',
@@ -188,9 +391,8 @@ function buildPosixCleanupScript({ desktopPid, pythonExe, pythonPath, agentRoot,
  * either interpreter.
  *
  * Wait-loop: bounded (matches POSIX's ~30s cap) so a never-exiting / mismatched
- * PID can't wedge the cleanup forever. Uses `/FI "PID eq"` with `/FO CSV` and
- * pure cmd.exe `for /f` (no `| find` or `| findstr` pipe, which hangs under a
- * console-less detached `cmd.exe` with `stdio: 'ignore'`).
+ * PID can't wedge the cleanup forever. The `/FI "PID eq"` filter is an EXACT
+ * match, so no redundant `| find` (which would substring-match 99→990).
  *
  * Removal: even after the desktop PID is gone, Windows releases directory
  * handles lazily, so a single `rmdir /s /q` can half-fail — retry up to 10x.
@@ -212,7 +414,6 @@ function buildWindowsCleanupScript({
 
   const lines = [
     '@echo off',
-    'chcp 65001 >nul 2>&1',
     'setlocal enableextensions',
     `set "HERMES_HOME=${String(hermesHome).replace(/"/g, '')}"`,
     `set "PID=${pid}"`
@@ -223,25 +424,20 @@ function buildWindowsCleanupScript({
   }
 
   lines.push(
-    'if %PID% leq 0 goto waited_done',
     'set /a waited=0',
     ':waitloop',
-    'rem /FI "PID eq %PID%" is an EXACT filter — tasklist /NH /FO CSV outputs',
-    'rem quoted CSV columns ("Image Name","PID",...) or "INFO: No tasks..." when',
-    'rem exited. Pure cmd.exe `for /f` avoids external pipes, which hang in a',
-    'rem detached console-less process with stdio: ignore, and extracts token 2',
-    'rem cleanly even when the executable name has spaces.',
-    'set "FOUND="',
-    'for /f "usebackq tokens=2 delims=," %%A in (`tasklist /NH /FO CSV /FI "PID eq %PID%" 2^>nul`) do if "%%~A"=="%PID%" set "FOUND=1"',
-    'if not defined FOUND goto waited_done',
+    'rem /FI "PID eq %PID%" is an EXACT filter — tasklist outputs the one task',
+    'rem row for that PID, or "INFO: No tasks..." otherwise. /NH drops the',
+    'rem header; findstr matches the PID as a whole space-delimited token so',
+    'rem PID 99 cannot match 990 (the substring trap of a bare `find`).',
+    'tasklist /NH /FI "PID eq %PID%" 2>nul | findstr /r /c:" %PID% " >nul',
+    'if %ERRORLEVEL% neq 0 goto waited_done',
     'set /a waited+=1',
     'if %waited% geq 60 goto waited_done',
-    'ping -n 2 127.0.0.1 >nul',
+    'timeout /t 1 /nobreak >nul',
     'goto waitloop',
     ':waited_done',
-    // Never `cd` into `agentRoot` on Windows: an open CWD handle held by cmd.exe
-    // and python.exe blocks `shutil.rmtree(agentRoot)` with WinError 32.
-    'cd /d "%TEMP%"',
+    `cd /d ${q(agentRoot)}`,
     `${q(pythonExe)} ${uninstallArgs.map(q).join(' ')}`
   )
 
@@ -254,7 +450,7 @@ function buildWindowsCleanupScript({
       `if not exist ${q(appPath)} goto rmdone`,
       'set /a tries+=1',
       'if %tries% geq 10 goto rmdone',
-      'ping -n 2 127.0.0.1 >nul',
+      'timeout /t 1 /nobreak >nul',
       'goto rmloop',
       ':rmdone'
     )
@@ -266,209 +462,16 @@ function buildWindowsCleanupScript({
   return lines.join('\r\n')
 }
 
-export interface DesktopUninstallExecutionDeps {
-  isUninstallInFlight: () => boolean
-  setFlags: (flags: {
-    uninstallInFlight: boolean
-    softRehomeInProgress: boolean
-    isQuittingForHandoff: boolean
-  }) => void
-  getVenvPython: () => string
-  fileExists: (targetPath: string) => boolean
-  venvRoot: string
-  findSystemPython: () => string | null
-  activeHermesRoot: string
-  hermesHome: string
-  isWindows: boolean
-  isPackaged: boolean
-  execPath: string
-  platform: NodeJS.Platform | string
-  env: NodeJS.ProcessEnv
-  pid: number
-  tempDir: () => string
-  now?: () => number
-  disposeTerminals: () => void
-  releaseBackendLock: () => Promise<{ unlocked: boolean }>
-  writeScript: (scriptPath: string, content: string, options?: { mode?: number }) => void
-  spawnDetached: (runner: string, args: string[]) => void
-  scheduleQuit: () => void
-  restartBackend: () => void
-  log: (message: string) => void
-}
-
-export type DesktopUninstallResult =
-  | {
-      ok: true
-      mode: string
-      willRemoveAppBundle: boolean
-      scriptPath: string
-    }
-  | {
-      ok: false
-      error: string
-      message: string
-    }
-
-export async function executeDesktopUninstall(
-  mode: string,
-  deps: DesktopUninstallExecutionDeps
-): Promise<DesktopUninstallResult> {
-  if (deps.isUninstallInFlight()) {
-    return {
-      ok: false,
-      error: 'uninstall-in-progress',
-      message: tElectron('uninstall.alreadyInProgress')
-    }
-  }
-
-  let uninstallArgs: string[]
-
-  try {
-    uninstallArgs = uninstallArgsForMode(mode)
-  } catch (error) {
-    return {
-      ok: false,
-      error: 'invalid-mode',
-      message: error instanceof Error ? error.message : String(error)
-    }
-  }
-
-  const venvPy = deps.getVenvPython()
-
-  if (!deps.fileExists(venvPy)) {
-    return {
-      ok: false,
-      error: 'agent-missing',
-      message: tElectron('uninstall.agentMissing', { venvRoot: deps.venvRoot })
-    }
-  }
-
-  let py = venvPy
-  let pythonPath: string | null = deps.isWindows ? deps.activeHermesRoot : null
-
-  if (modeRemovesAgent(mode)) {
-    const sysPy = deps.findSystemPython()
-
-    if (sysPy) {
-      py = sysPy
-      pythonPath = deps.activeHermesRoot
-    } else if (deps.isWindows) {
-      deps.log(
-        '[uninstall] no system Python found for lite/full on Windows; falling back ' +
-          'to the venv python — venv files locked by the running interpreter may ' +
-          'remain and need manual deletion.'
-      )
-    }
-  }
-
-  const appPath = resolveRemovableAppPath(deps.execPath, deps.platform, deps.env)
-  const removeBundle = shouldRemoveAppBundle(deps.isPackaged, appPath) ? appPath : null
-  let handedOff = false
-
-  deps.setFlags({
-    isQuittingForHandoff: true,
-    softRehomeInProgress: true,
-    uninstallInFlight: true
-  })
-
-  try {
-    deps.disposeTerminals()
-
-    let lock: { unlocked: boolean }
-
-    try {
-      lock = await deps.releaseBackendLock()
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-
-      deps.log(`[uninstall] backend teardown failed: ${message}`)
-
-      return {
-        ok: false,
-        error: 'backend-teardown-failed',
-        message: tElectron('uninstall.backendTeardownFailed', { error: message })
-      }
-    }
-
-    if (!lock?.unlocked) {
-      const message = tElectron('uninstall.backendLocked')
-
-      deps.log(`[uninstall] ${message}`)
-
-      return { ok: false, error: 'backend-locked', message }
-    }
-
-    const scriptArgs = {
-      agentRoot: deps.activeHermesRoot,
-      appPath: removeBundle,
-      desktopPid: deps.pid,
-      hermesHome: deps.hermesHome,
-      pythonExe: py,
-      pythonPath,
-      uninstallArgs
-    }
-
-    const stamp = (deps.now ?? Date.now)()
-    const p = deps.isWindows ? path.win32 : path.posix
-    let scriptPath: string
-    let runner: string
-    let runnerArgs: string[]
-
-    try {
-      if (deps.isWindows) {
-        scriptPath = p.join(deps.tempDir(), `hermes-uninstall-${stamp}.cmd`)
-        deps.writeScript(scriptPath, buildWindowsCleanupScript(scriptArgs))
-        runner = deps.env.ComSpec || 'cmd.exe'
-        runnerArgs = ['/c', scriptPath]
-      } else {
-        scriptPath = p.join(deps.tempDir(), `hermes-uninstall-${stamp}.sh`)
-        deps.writeScript(scriptPath, buildPosixCleanupScript(scriptArgs), { mode: 0o755 })
-        runner = '/bin/bash'
-        runnerArgs = [scriptPath]
-      }
-    } catch (error) {
-      return {
-        ok: false,
-        error: 'script-write-failed',
-        message: error instanceof Error ? error.message : String(error)
-      }
-    }
-
-    try {
-      deps.spawnDetached(runner, runnerArgs)
-    } catch (error) {
-      return {
-        ok: false,
-        error: 'spawn-failed',
-        message: error instanceof Error ? error.message : String(error)
-      }
-    }
-
-    handedOff = true
-    deps.log(
-      `[uninstall] launched detached cleanup (${mode}): ${scriptPath} ` +
-        `(removesAgent=${modeRemovesAgent(mode)} removesUserData=${modeRemovesUserData(mode)} bundle=${removeBundle || 'none'})`
-    )
-    deps.scheduleQuit()
-
-    return { ok: true, mode, scriptPath, willRemoveAppBundle: Boolean(removeBundle) }
-  } finally {
-    if (!handedOff) {
-      deps.setFlags({
-        isQuittingForHandoff: false,
-        softRehomeInProgress: false,
-        uninstallInFlight: false
-      })
-      deps.restartBackend()
-    }
-  }
-}
-
 export {
+  allowedUninstallModes,
   buildPosixCleanupScript,
   buildWindowsCleanupScript,
+  INSTALL_KINDS,
+  installKindAllowsCodeRemoval,
   modeRemovesAgent,
   modeRemovesUserData,
+  nativeRemovalInstructions,
+  resolveInstallKind,
   resolveRemovableAppPath,
   shouldRemoveAppBundle,
   UNINSTALL_MODES,

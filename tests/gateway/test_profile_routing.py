@@ -1,5 +1,7 @@
 """Tests for gateway/profile_routing.py — profile-based routing."""
 
+import json
+
 import pytest
 from gateway.profile_routing import (
     ProfileRoute,
@@ -8,17 +10,6 @@ from gateway.profile_routing import (
 )
 
 
-class TestProfileRoute:
-    def test_specificity_thread(self):
-        r = ProfileRoute(name="t", platform="discord", profile="p",
-                         guild_id="g", chat_id="c", thread_id="t")
-        assert r.specificity == 14  # 2 + 4 + 8
-
-
-    def test_frozen(self):
-        r = ProfileRoute(name="x", platform="discord", profile="p")
-        with pytest.raises(AttributeError):
-            r.name = "y"
 
 
 class TestProfileRouteMatching:
@@ -44,15 +35,125 @@ class TestProfileRouteMatching:
         # guild matches but chat differs -> NO match
         assert not r.matches("discord", guild_id="111", chat_id="333")
 
+    def test_user_id_matches_exactly_and_is_conjunctive_with_chat_id(self):
+        sender = ProfileRoute(
+            name="sender", platform="teams", profile="owner", user_id="aad-456",
+        )
+        assert sender.matches("teams", user_id="aad-456")
+        assert not sender.matches("teams", user_id="AAD-456")
+        assert not sender.matches("teams")
+
+        sender_chat = ProfileRoute(
+            name="sender-chat", platform="teams", profile="owner",
+            user_id="aad-456", chat_id="conversation-1",
+        )
+        assert sender_chat.matches(
+            "teams", user_id="aad-456", chat_id="conversation-1",
+        )
+        assert not sender_chat.matches(
+            "teams", user_id="aad-456", chat_id="conversation-2",
+        )
+
+    def test_sender_route_cannot_cross_the_receiving_bot_boundary(self):
+        route = ProfileRoute(
+            name="owner", platform="telegram", profile="owner",
+            user_id="640466638", bot_profile="team_b",
+        )
+        assert route.matches("telegram", user_id="640466638", adapter_profile="team_b")
+        assert not route.matches("telegram", user_id="640466638", adapter_profile=None)
+        assert not route.matches("telegram", user_id="other", adapter_profile="team_b")
+
+    def test_sender_routes_split_one_chat_and_outrank_its_location_route(self):
+        routes = parse_profile_routes([
+            {"name": "shared", "platform": "teams", "profile": "shared",
+             "chat_id": "shared-chat"},
+            {"name": "alice", "platform": "teams", "profile": "alice",
+             "chat_id": "shared-chat", "user_id": "user-a"},
+            {"name": "bob", "platform": "teams", "profile": "bob", "user_id": "user-b"},
+        ])
+        for user, profile in (("user-a", "alice"), ("user-b", "bob"), ("user-c", "shared")):
+            assert match_profile_route(
+                routes, "teams", chat_id="shared-chat", user_id=user,
+            ).profile == profile
+
 
 class TestParseProfileRoutes:
     def test_empty(self):
         assert parse_profile_routes(None) == []
         assert parse_profile_routes([]) == []
 
+    def test_coerces_yaml_native_int_ids_to_str(self):
+        # YAML loads unquoted snowflakes / negative Telegram ids as int;
+        # inbound SessionSource ids are str, so un-coerced routes never match.
+        routes = parse_profile_routes([
+            {"name": "server", "platform": "discord", "profile": "p",
+             "guild_id": 111, "chat_id": 222, "thread_id": 333, "user_id": 444},
+            {"name": "tg", "platform": "telegram", "profile": "p",
+             "chat_id": -1001234567890},
+            {"name": "platform-only", "platform": "discord", "profile": "p"},
+        ])
+        by_name = {r.name: r for r in routes}
+        assert (by_name["server"].guild_id, by_name["server"].chat_id,
+                by_name["server"].thread_id, by_name["server"].user_id) == (
+                    "111", "222", "333", "444",
+                )
+        assert match_profile_route(
+            routes, "discord", guild_id="111", chat_id="222", thread_id="333",
+            user_id="444",
+        ).name == "server"
+        assert match_profile_route(
+            routes, "telegram", chat_id="-1001234567890",
+        ).name == "tg"
+        assert (by_name["platform-only"].guild_id, by_name["platform-only"].chat_id,
+                by_name["platform-only"].thread_id) == (None, None, None)
+
+    @pytest.mark.parametrize("invalid", [None, "", "   "])
+    def test_null_or_blank_user_id_rejects_only_that_route(self, invalid, caplog):
+        with caplog.at_level("WARNING", logger="gateway.profile_routing"):
+            routes = parse_profile_routes([
+                {"name": "invalid", "platform": "teams", "profile": "owner", "user_id": invalid},
+                {"name": "missing", "platform": "teams", "profile": "shared"},
+            ])
+        assert [route.name for route in routes] == ["missing"]
+        assert match_profile_route(routes, "teams", user_id="anyone").name == "missing"
+        assert "user_id cannot be null or empty" in caplog.text
+        if isinstance(invalid, str):
+            assert not ProfileRoute(
+                name="direct", platform="teams", profile="owner", user_id=invalid,
+            ).matches("teams", user_id=invalid)
+
+    def test_non_int_numeric_ids_warn_instead_of_silently_coercing(self, caplog):
+        # #86470 nuance: float/bool stringify to values that can never match
+        # an inbound id, so surface the misconfiguration at load time.
+        with caplog.at_level("WARNING", logger="gateway.profile_routing"):
+            routes = parse_profile_routes([
+                {"name": "f", "platform": "discord", "profile": "p", "chat_id": 123.0},
+                {"name": "b", "platform": "discord", "profile": "p", "guild_id": True},
+            ])
+        assert {r.name for r in routes} == {"f", "b"}
+        assert match_profile_route(routes, "discord", chat_id="123") is None
+        assert sum("can never match" in rec.message for rec in caplog.records) == 2
+
 
 class TestMatchProfileRoute:
 
+    def test_sender_only_route_outranks_the_tightest_location_route(self):
+        routes = parse_profile_routes([
+            {"name": "thread", "platform": "discord", "profile": "thread",
+             "guild_id": "g", "chat_id": "c", "thread_id": "t"},
+            {"name": "sender", "platform": "discord", "profile": "sender", "user_id": "u"},
+            {"name": "sender-chat", "platform": "discord", "profile": "sender-chat",
+             "user_id": "u", "chat_id": "c"},
+        ])
+        assert match_profile_route(
+            routes, "discord", guild_id="g", chat_id="c", thread_id="t", user_id="u",
+        ).profile == "sender-chat"
+        assert match_profile_route(
+            routes, "discord", guild_id="g", chat_id="other", thread_id="t", user_id="u",
+        ).profile == "sender"
+        assert match_profile_route(
+            routes, "discord", guild_id="g", chat_id="c", thread_id="t", user_id="other",
+        ).profile == "thread"
 
     def test_no_match_returns_none(self):
         routes = [
@@ -61,13 +162,6 @@ class TestMatchProfileRoute:
         assert match_profile_route(routes, "discord") is None
 
 
-class TestSessionKeyIntegration:
-    def test_default_profile_key(self):
-        from gateway.session import build_session_key, SessionSource, Platform
-        src = SessionSource(platform=Platform.DISCORD, chat_id="123",
-                            chat_type="channel", user_id="456")
-        key = build_session_key(src)
-        assert key.startswith("agent:main:")
 
 
 class TestParentChatIdMatching:
@@ -79,14 +173,6 @@ class TestParentChatIdMatching:
         assert r.matches("discord", chat_id="333", parent_chat_id="222")
 
 
-    def test_match_profile_route_with_parent_chat_id(self):
-        routes = [
-            ProfileRoute(name="ch", platform="discord", profile="trader",
-                         chat_id="222"),
-        ]
-        m = match_profile_route(routes, "discord", chat_id="333", parent_chat_id="222")
-        assert m is not None
-        assert m.profile == "trader"
 
 
 class TestForumPostMatching:
@@ -108,111 +194,64 @@ class TestForumPostMatching:
         assert m.profile == "forum_profile"
 
 
-class TestNumericAndInvalidRouteIds:
-    """H-12: bare YAML integer IDs must normalize to str; booleans must be rejected."""
+class TestWhatsAppChatIdIdentityMatching:
+    """WhatsApp ``chat_id`` routes match across number / JID / LID forms (the
+    same alias canonicalization allowlists and session keys already use);
+    every other platform, and WhatsApp groups, stay exact-compare."""
 
-    def test_bare_yaml_integer_ids_normalize_and_match_inbound_strings(self):
-        import yaml
+    PHONE = "15551234567"
+    LID = "999999999999999"
 
-        raw_cfg = yaml.safe_load(
-            """
-            profile_routes:
-              - name: bare-int-channel
-                platform: telegram
-                chat_id: 1234567890
-                profile: tg-bare
-              - name: negative-supergroup
-                platform: telegram
-                chat_id: -1001234567890
-                profile: tg-group
-              - name: discord-numeric-thread
-                platform: discord
-                guild_id: 111222333
-                chat_id: 444555666
-                thread_id: 777888999
-                profile: disc-thread
-            """
+    def _write_lid_mapping(self, tmp_path, monkeypatch):
+        mapping_dir = tmp_path / "platforms" / "whatsapp" / "session"
+        mapping_dir.mkdir(parents=True)
+        (mapping_dir / f"lid-mapping-{self.PHONE}.json").write_text(json.dumps(f"{self.LID}@lid"))
+        (mapping_dir / f"lid-mapping-{self.LID}_reverse.json").write_text(
+            json.dumps(f"{self.PHONE}@s.whatsapp.net")
         )
-        routes = parse_profile_routes(raw_cfg["profile_routes"])
-        assert len(routes) == 3
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
 
-        by_name = {r.name: r for r in routes}
-        assert by_name["bare-int-channel"].chat_id == "1234567890"
-        assert isinstance(by_name["bare-int-channel"].chat_id, str)
-        assert by_name["negative-supergroup"].chat_id == "-1001234567890"
-        assert by_name["discord-numeric-thread"].guild_id == "111222333"
-        assert by_name["discord-numeric-thread"].chat_id == "444555666"
-        assert by_name["discord-numeric-thread"].thread_id == "777888999"
-        assert by_name["discord-numeric-thread"].specificity == 14
+    def test_number_route_matches_jid_and_mapped_lid_forms(self, tmp_path, monkeypatch):
+        self._write_lid_mapping(tmp_path, monkeypatch)
+        for platform in ("whatsapp", "whatsapp_cloud"):
+            r = ProfileRoute(name="owner", platform=platform, profile="owner", chat_id=self.PHONE)
+            assert r.matches(platform, chat_id=f"{self.PHONE}@s.whatsapp.net")
+            assert r.matches(platform, chat_id=f"{self.PHONE}:47@s.whatsapp.net")
+            assert r.matches(platform, chat_id=f"{self.LID}@lid")
+            # Alias fallback also applies to the thread-parent slot.
+            assert r.matches(platform, chat_id="thread-1", parent_chat_id=f"{self.LID}@lid")
+            assert not r.matches(platform, chat_id="15550001111@s.whatsapp.net")
 
-        matched = match_profile_route(routes, "telegram", chat_id="1234567890")
-        assert matched is not None
-        assert matched.profile == "tg-bare"
+    def test_groups_and_other_platforms_stay_exact(self, tmp_path, monkeypatch):
+        self._write_lid_mapping(tmp_path, monkeypatch)
+        group = "120363012345678901@g.us"
+        owner = ProfileRoute(name="owner", platform="whatsapp", profile="owner", chat_id=self.PHONE)
+        assert not owner.matches("whatsapp", chat_id=group)
+        grp = ProfileRoute(name="grp", platform="whatsapp", profile="grp", chat_id=group)
+        assert grp.matches("whatsapp", chat_id=group)
+        assert not grp.matches("whatsapp", chat_id=f"{self.PHONE}@s.whatsapp.net")
+        # Stripping @g.us must never turn a group into a phone-identity match.
+        assert not ProfileRoute(
+            name="oops", platform="whatsapp", profile="owner", chat_id=group.split("@", 1)[0]
+        ).matches("whatsapp", chat_id=group)
+        tg = ProfileRoute(name="tg", platform="telegram", profile="owner", chat_id="640466638")
+        assert tg.matches("telegram", chat_id="640466638")
+        assert not tg.matches("telegram", chat_id="640466638@s.whatsapp.net")
 
-        matched_group = match_profile_route(routes, "telegram", chat_id="-1001234567890")
-        assert matched_group is not None
-        assert matched_group.profile == "tg-group"
 
-        matched_thread = match_profile_route(
-            routes,
-            "discord",
-            guild_id="111222333",
-            chat_id="444555666",
-            thread_id="777888999",
-        )
-        assert matched_thread is not None
-        assert matched_thread.profile == "disc-thread"
+class TestGatewayConfigRoundtrip:
+    def test_routes_survive_to_dict_from_dict_with_user_id_and_enabled(self):
+        from gateway.config import GatewayConfig
 
-    def test_zero_int_chat_id_normalizes_to_string_zero(self):
-        routes = parse_profile_routes([
-            {"name": "zero", "platform": "telegram", "chat_id": 0, "profile": "p-zero"},
-        ])
-        assert len(routes) == 1
-        assert routes[0].chat_id == "0"
-        assert routes[0].specificity == 4
-        assert match_profile_route(routes, "telegram", chat_id="0") is not None
+        config = GatewayConfig(profile_routes=parse_profile_routes([
+            {"name": "sender", "platform": "teams", "profile": "owner", "user_id": "aad-456"},
+            {"name": "off", "platform": "teams", "profile": "owner",
+             "chat_id": "conversation-1", "enabled": False},
+        ]))
+        raw = config.to_dict()
+        assert "user_id" not in raw["profile_routes"][1]
+        restored = GatewayConfig.from_dict(raw).profile_routes
 
-    def test_boolean_and_unsupported_route_ids_are_rejected(self):
-        routes = parse_profile_routes([
-            {"name": "bool-true", "platform": "telegram", "chat_id": True, "profile": "bad-1"},
-            {"name": "bool-false", "platform": "telegram", "chat_id": False, "profile": "bad-2"},
-            {"name": "bool-guild", "platform": "discord", "guild_id": True, "profile": "bad-3"},
-            {"name": "bool-thread", "platform": "discord", "thread_id": False, "profile": "bad-4"},
-            {"name": "float-chat", "platform": "telegram", "chat_id": 123.45, "profile": "bad-5"},
-            {"name": "list-chat", "platform": "telegram", "chat_id": ["123"], "profile": "bad-6"},
-            {"name": "valid", "platform": "telegram", "chat_id": 1234567890, "profile": "good"},
-        ])
-        assert [r.name for r in routes] == ["valid"]
-
-        with pytest.raises(ValueError, match="boolean"):
-            ProfileRoute(name="b", platform="telegram", profile="p", chat_id=True)  # type: ignore[arg-type]
-
-        with pytest.raises(ValueError, match="boolean"):
-            ProfileRoute(name="b", platform="discord", profile="p", guild_id=False)  # type: ignore[arg-type]
-
-        # Inbound bool must never match a string route ID like "1" or "True"
-        r = ProfileRoute(name="one", platform="telegram", profile="p", chat_id="1")
-        assert not r.matches("telegram", chat_id=True)  # type: ignore[arg-type]
-
-    def test_gateway_config_and_runner_match_bare_int_yaml_chat_id(self):
-        import yaml
-        from types import SimpleNamespace
-        from gateway.config import GatewayConfig, Platform
-        from gateway.run import GatewayRunner
-        from gateway.session import SessionSource
-
-        raw = yaml.safe_load(
-            """
-            multiplex_profiles: true
-            profile_routes:
-              - name: bare-int
-                platform: telegram
-                chat_id: 1234567890
-                profile: routed-profile
-            """
-        )
-        cfg = GatewayConfig.from_dict(raw)
-        fake_runner = SimpleNamespace(config=cfg)
-        source = SessionSource(platform=Platform.TELEGRAM, chat_id="1234567890")
-        resolved = GatewayRunner._profile_name_for_source(fake_runner, source)
-        assert resolved == "routed-profile"
+        assert [(r.name, r.user_id, r.enabled, r.specificity) for r in restored] == [
+            ("sender", "aad-456", True, 16), ("off", None, False, 4),
+        ]

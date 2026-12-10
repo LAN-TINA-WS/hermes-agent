@@ -1,28 +1,33 @@
 import { useSortable } from '@dnd-kit/sortable'
+import { CSS } from '@dnd-kit/utilities'
 import { useStore } from '@nanostores/react'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { type CSSProperties, type FC, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type * as React from 'react'
+import { type FC, useEffect, useRef } from 'react'
 
 import type { SessionInfo } from '@/hermes'
 import { useI18n } from '@/i18n'
 import { type SidebarListRow } from '@/lib/session-date-groups'
 import { sessionBucketLabel } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { $fontSize } from '@/store/font-size'
 import { sessionPinId } from '@/store/session'
+import { $sessionListDensity } from '@/store/session-list-density'
 
 import { SidebarDateDivider } from './chrome'
 import { SidebarSessionRow } from './session-row'
+import { SESSION_CARD_ROW_ESTIMATE_PX, sessionRowEstimate } from './session-row-details'
 
 interface SessionRowCommonProps {
   branchStem?: string
+  card?: boolean
   isPinned: boolean
   isSelected: boolean
-  isWorking: boolean
+  unread: boolean
   onArchive: () => void
   onBranch?: () => void
   onDelete: () => void
   onPin: () => void
+  onToggleUnread: () => void
   onResume: () => void
   reorderable?: boolean
   showProfile?: boolean
@@ -30,105 +35,71 @@ interface SessionRowCommonProps {
 
 export interface VirtualSessionListProps {
   activeSessionId: null | string
+  /** Render every session row as the three-line inbox card. */
+  card?: boolean
   className?: string
+  /** Hover-revealed control for date dividers (the group-level "+"). */
+  dividerAction?: React.ReactNode
+  /** Collapse/expand the sessions under a date or status divider. */
+  dividerToggle?: {
+    ariaLabel: (label: string, open: boolean) => string
+    onToggle: (key: string) => void
+    open: (key: string) => boolean
+  }
   rows: SidebarListRow[]
-  onArchiveSession: (sessionId: string) => void
-  onBranchSession?: (sessionId: string, profile?: string) => void
-  onDeleteSession: (sessionId: string) => void
-  onResumeSession: (sessionId: string) => void
+  /** `session` is the clicked row: its `archived` flag is what the menu
+   *  showed, so it decides Archive vs Unarchive. */
+  onArchiveSession: (sessionId: string, session?: SessionInfo) => void
+  onBranchSession?: (sessionId: string, profile?: string, session?: SessionInfo) => void
+  onDeleteSession: (sessionId: string, session?: SessionInfo) => void
+  onResumeSession: (sessionId: string, session?: SessionInfo) => void
   onTogglePin: (sessionId: string) => void
+  onToggleUnread: (sessionId: string) => void
   pinned: boolean
-  isSessionPinned?: (session: SessionInfo) => boolean
-  /** Leading sections (e.g. Pinned + section header) that scroll INSIDE the same scroller above virtualized rows. */
-  scrollHeader?: ReactNode
-  scrollFooter?: ReactNode
   showProfileTags?: boolean
   sortable: boolean
-  /** Optional wrapper around ONLY the virtualized rows block (keeps sibling DndContexts in scrollHeader un-nested). */
-  wrapRows?: (content: ReactNode) => ReactNode
-  workingSessionIdSet: Set<string>
 }
 
+// Matches the card's typical rendered height (four lines when a preview
+// exists) so long card lists don't jump under the scroll thumb before
+// self-measurement catches up. Kept at/above the wrapped-title worst case —
+// see SESSION_CARD_ROW_ESTIMATE_PX (#88473).
+const DIVIDER_ESTIMATE_PX = 28
 const OVERSCAN_ROWS = 12
 
 export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   activeSessionId,
+  card = false,
   className,
+  dividerAction,
+  dividerToggle,
   rows: listRows,
   onArchiveSession,
   onBranchSession,
   onDeleteSession,
   onResumeSession,
   onTogglePin,
+  onToggleUnread,
   pinned,
-  isSessionPinned,
-  scrollHeader,
-  scrollFooter,
   showProfileTags = false,
-  sortable,
-  wrapRows,
-  workingSessionIdSet
+  sortable
 }) => {
   const { t } = useI18n()
   const dividerLabels = t.sidebar.dateDivider
-  const fontSize = useStore($fontSize)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
-  const headerRef = useRef<HTMLDivElement | null>(null)
-  const [scrollMargin, setScrollMargin] = useState(0)
-
-  useLayoutEffect(() => {
-    const header = headerRef.current
-
-    if (!header || !scrollHeader) {
-      setScrollMargin(0)
-
-      return
-    }
-
-    const syncHeight = () => {
-      const next = Math.round(header.getBoundingClientRect().height || header.offsetHeight)
-      setScrollMargin(prev => (prev === next ? prev : next))
-    }
-
-    syncHeight()
-
-    if (typeof ResizeObserver === 'undefined') {
-      return
-    }
-
-    const ro = new ResizeObserver(syncHeight)
-    ro.observe(header)
-
-    return () => ro.disconnect()
-  }, [scrollHeader])
-
-  // Toggle data-scrolled-top directly on the DOM node (zero React re-renders on scroll)
-  // so the top scroll feather activates smoothly only once scrolled past 2px.
-  useEffect(() => {
-    const node = scrollerRef.current
-
-    if (!node) {
-      return
-    }
-
-    const syncScrollTop = () => {
-      const next = node.scrollTop > 2 ? 'true' : 'false'
-
-      if (node.dataset.scrolledTop !== next) {
-        node.dataset.scrolledTop = next
-      }
-    }
-
-    syncScrollTop()
-    node.addEventListener('scroll', syncScrollTop, { passive: true })
-
-    return () => node.removeEventListener('scroll', syncScrollTop)
-  }, [])
+  const density = useStore($sessionListDensity)
 
   const virtualizer = useVirtualizer({
     count: listRows.length,
-    estimateSize: () => Math.max(28, Math.ceil(fontSize * 1.375) + 6),
-    gap: 2,
+    estimateSize: (index: number) => {
+      const row = listRows[index]
+
+      if (row?.kind === 'divider') {
+        return DIVIDER_ESTIMATE_PX
+      }
+
+      return card ? SESSION_CARD_ROW_ESTIMATE_PX : sessionRowEstimate(density)
+    },
     getItemKey: index => {
       const row = listRows[index]
 
@@ -137,22 +108,16 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.
     initialRect: { height: 600, width: 240 },
-    overscan: OVERSCAN_ROWS,
-    scrollMargin
+    overscan: OVERSCAN_ROWS
   })
 
-  useEffect(() => $fontSize.listen(() => virtualizer.measure()), [virtualizer])
-  useEffect(() => {
-    virtualizer.measure()
-  }, [scrollMargin, virtualizer])
+  // Rows are measured after paint, so changing density OR toggling Inbox
+  // cards must invalidate cached measurements from the previous mode before
+  // off-screen rows re-enter (#88473).
+  useEffect(() => virtualizer.measure(), [card, density, virtualizer])
 
   const virtualItems = virtualizer.getVirtualItems()
   const totalSize = virtualizer.getTotalSize()
-  const appliedMargin = virtualizer.options.scrollMargin
-  const paddingTop = virtualItems.length > 0 ? Math.max(0, virtualItems[0].start - appliedMargin) : 0
-  const lastRelativeEnd =
-    virtualItems.length > 0 ? Math.max(0, virtualItems[virtualItems.length - 1].end - appliedMargin) : 0
-  const paddingBottom = Math.max(0, totalSize - lastRelativeEnd)
 
   const rows = virtualItems.map(virtualItem => {
     const row = listRows[virtualItem.index]
@@ -161,15 +126,35 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
       return null
     }
 
+    const itemStyle: React.CSSProperties = {
+      left: 0,
+      position: 'absolute',
+      top: 0,
+      transform: `translateY(${virtualItem.start}px)`,
+      width: '100%'
+    }
+
     // Dividers are non-sortable, self-measured rows interleaved with sessions.
     if (row.kind === 'divider') {
+      const label = 'label' in row ? row.label : sessionBucketLabel(row.bucket, dividerLabels)
+      const open = dividerToggle?.open(row.key) ?? true
+
       return (
-        <SidebarDateDivider
-          data-index={virtualItem.index}
-          key={row.key}
-          label={sessionBucketLabel(row.bucket, dividerLabels)}
-          ref={virtualizer.measureElement}
-        />
+        <div data-index={virtualItem.index} key={row.key} ref={virtualizer.measureElement} style={itemStyle}>
+          <SidebarDateDivider
+            action={dividerAction}
+            label={label}
+            toggle={
+              dividerToggle
+                ? {
+                    ariaLabel: dividerToggle.ariaLabel(label, open),
+                    onToggle: () => dividerToggle.onToggle(row.key),
+                    open
+                  }
+                : undefined
+            }
+          />
+        </div>
       )
     }
 
@@ -178,118 +163,82 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
 
     const commonProps: SessionRowCommonProps = {
       branchStem,
-      isPinned: isSessionPinned ? isSessionPinned(session) : pinned,
+      card,
+      isPinned: pinned,
       isSelected: session.id === activeSessionId,
-      isWorking: workingSessionIdSet.has(session.id),
-      onArchive: () => onArchiveSession(session.id),
-      onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile) : undefined,
-      onDelete: () => onDeleteSession(session.id),
+      onArchive: () => onArchiveSession(session.id, session),
+      onBranch: onBranchSession ? () => onBranchSession(session.id, session.profile, session) : undefined,
+      onDelete: () => onDeleteSession(session.id, session),
       onPin: () => onTogglePin(sessionPinId(session)),
-      onResume: () => onResumeSession(session.id),
+      onToggleUnread: () => onToggleUnread(session.id),
+      onResume: () => onResumeSession(session.id, session),
       reorderable,
-      showProfile: showProfileTags
+      showProfile: showProfileTags,
+      unread: session.unread === true
     }
 
+    // Key by (profile, id): twins with the same stored id in two profiles are
+    // distinct rows (#92454) — a bare-id key misattributes rendered state.
+    const rowKey = `${session.profile ?? ''}::${session.id}`
+
     return reorderable ? (
-      <VirtualSortableRow
-        index={virtualItem.index}
-        key={session.id}
-        measureRef={virtualizer.measureElement}
-        rowProps={commonProps}
-        session={session}
-      />
+      <div data-index={virtualItem.index} key={rowKey} ref={virtualizer.measureElement} style={itemStyle}>
+        <VirtualSortableRow rowProps={commonProps} session={session} />
+      </div>
     ) : (
-      <SidebarSessionRow
-        {...commonProps}
-        data-index={virtualItem.index}
-        key={session.id}
-        ref={virtualizer.measureElement}
-        session={session}
-      />
+      <div data-index={virtualItem.index} key={rowKey} ref={virtualizer.measureElement} style={itemStyle}>
+        <SidebarSessionRow {...commonProps} session={session} />
+      </div>
     )
   })
 
-  // Strip compact/overflow/fade/bottom-padding overrides so VirtualSessionList
-  // owns a single scroller, single scroll fade, and single bottom padding.
-  const scrollerClassName = className
-    ?.split(/\s+/)
-    .filter(token => token && !/^(?:compact:|overflow-|overscroll-|sidebar-scroll-fade$|pb-)/.test(token))
-    .join(' ')
-
-  const rowsContent = (
-    <div
-      className="grid gap-0.5 pt-1"
-      style={{
-        paddingBottom: `${paddingBottom + (scrollFooter ? 4 : 20)}px`,
-        paddingTop: paddingTop > 0 ? `${paddingTop + 4}px` : undefined
-      }}
-    >
-      {rows}
-    </div>
-  )
-
+  // When sortable, the caller wraps this in a ReorderableList that owns the
+  // DndContext + SortableContext (keyed on the same ids); the virtualized rows
+  // just consume that context via useSortable.
   return (
     <div
-      className={cn(
-        'sidebar-scroll-fade relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain',
-        scrollerClassName
-      )}
+      // scrollbar-fade, NOT scrollbar-overlay: overlay opts out of the themed
+      // thin scrollbar entirely, and on Windows (no native overlay scrollbars)
+      // Chromium then paints the classic always-visible gutter. The themed
+      // fade bar reserves its 4px on every platform but stays invisible until
+      // hover — and the wrapper no longer stacks a second scroller, so the
+      // double-gutter this class change was reaching for is already gone.
+      //
+      // No `overscroll-contain` here: this scroller is NESTED inside the
+      // sidebar's own scroll container (index.tsx SCROLL_Y). Containing
+      // overscroll on the inner scroller swallowed wheel events at its scroll
+      // boundaries instead of chaining them to the outer sidebar scroller,
+      // which read as a wheel dead-zone mid-list once 25+ sessions
+      // virtualized (#84964) — the scrollbar still dragged, only the wheel
+      // died. The outer sidebar scroller keeps its own overscroll-contain, so
+      // the gesture still never escapes the sidebar.
+      className={cn('scrollbar-fade relative min-h-0 flex-1 overflow-x-hidden overflow-y-auto', className)}
       ref={scrollerRef}
     >
-      {scrollHeader ? <div ref={headerRef}>{scrollHeader}</div> : null}
-      {wrapRows ? wrapRows(rowsContent) : rowsContent}
-      {scrollFooter ? <div className="pb-5">{scrollFooter}</div> : null}
+      <div className="relative" style={{ height: `${totalSize}px` }}>
+        {rows}
+      </div>
     </div>
   )
 }
 
 interface VirtualSortableRowProps {
-  index: number
-  measureRef: (node: Element | null) => void
   rowProps: SessionRowCommonProps
   session: SessionInfo
 }
 
-function VirtualSortableRow({ index, measureRef, rowProps, session }: VirtualSortableRowProps) {
+function VirtualSortableRow({ rowProps, session }: VirtualSortableRowProps) {
   const { attributes, isDragging, listeners, setNodeRef, transform, transition } = useSortable({ id: session.id })
-
-  // Merge dnd-kit's setNodeRef with the virtualizer's measureElement so
-  // the row participates in both DnD hit-testing and TanStack height
-  // measurement.
-  const refMerged = useCallback(
-    (node: HTMLDivElement | null) => {
-      setNodeRef(node)
-      measureRef(node)
-    },
-    [measureRef, setNodeRef]
-  )
-
-  const dragHandleProps = useMemo(() => ({ ...attributes, ...listeners }), [attributes, listeners])
-  const transformY = transform ? Math.round(transform.y) : null
-  const resolvedTransition = isDragging ? undefined : transition
-
-  const style = useMemo<CSSProperties | undefined>(() => {
-    if (transformY === null && !resolvedTransition && !isDragging) {
-      return undefined
-    }
-
-    return {
-      transform: transformY !== null ? `translate3d(0px, ${transformY}px, 0)` : undefined,
-      transition: resolvedTransition,
-      willChange: isDragging ? 'transform' : undefined
-    }
-  }, [isDragging, resolvedTransition, transformY])
 
   return (
     <SidebarSessionRow
       {...rowProps}
-      data-index={index}
       dragging={isDragging}
-      dragHandleProps={dragHandleProps}
-      ref={refMerged}
+      dragHandleProps={{ ...attributes, ...listeners }}
+      ref={setNodeRef}
       reorderable
       session={session}
-      style={style}
+      style={{ transform: CSS.Transform.toString(transform), transition }}
     />
   )
 }

@@ -6,20 +6,26 @@
  * live `screen` displays.
  */
 
-// Defaults mirror the historical hardcoded BrowserWindow size; MIN_* mirror its
-// minWidth/minHeight so a restored size never undershoots what the live window
-// allows. A fresh install (no saved state) is byte-identical to before.
-const DEFAULT_WIDTH = 1220
-const DEFAULT_HEIGHT = 800
+import type { WindowSizeMode } from './window-size-types'
+
 const MIN_WIDTH = 400
 const MIN_HEIGHT = 620
 
 // Keep at least this much of the window over a display work area before we trust
 // a saved position, so the title bar stays grabbable after a monitor unplugs.
 const MIN_VISIBLE = 48
-// Frameless windows paint their drag region & caption buttons in the top 34px.
-const TITLEBAR_STRIP_HEIGHT = 34
-const MIN_TITLEBAR_VISIBLE_Y = 16
+
+// A stale normal-bounds snapshot written while the window was fullscreen has
+// no meaningful restore-down size, so recovery (see staleFullscreenWorkArea)
+// gives the window back a centered, deliberately windowed shape instead.
+const RECOVERED_WINDOW_RATIO = 0.8
+
+// Legacy snapshots (written before boundsCapturedFullScreen existed) have no
+// provenance flag, so stale fullscreen-as-normal bounds can only be told apart
+// from a deliberate near-fullscreen window by an exact geometry match: the
+// bounds equal a display's work area (or its full bounds, where the taskbar is
+// hidden) within this many pixels on every edge.
+const LEGACY_EXACT_MATCH_TOLERANCE = 2
 
 const finite = v => typeof v === 'number' && Number.isFinite(v)
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(v, hi))
@@ -30,6 +36,10 @@ interface SanitizedWindowState {
   isMaximized: boolean
   x?: number
   y?: number
+  // Provenance recorded at save time: the persisted bounds were captured while
+  // the window was fullscreen, the transition known to write fullscreen bounds
+  // as normal ones. Absent on legacy snapshots; strict like isMaximized.
+  boundsCapturedFullScreen?: boolean
 }
 
 // Parse raw JSON → clean state, or null if garbage. width/height are required
@@ -45,6 +55,10 @@ function sanitizeWindowState(raw?: any): SanitizedWindowState | null {
     isMaximized: raw.isMaximized === true
   }
 
+  if (raw.boundsCapturedFullScreen === true) {
+    state.boundsCapturedFullScreen = true
+  }
+
   if (finite(raw.x) && finite(raw.y)) {
     state.x = Math.round(raw.x)
     state.y = Math.round(raw.y)
@@ -53,67 +67,39 @@ function sanitizeWindowState(raw?: any): SanitizedWindowState | null {
   return state
 }
 
-interface WorkAreaLike {
-  x: number
-  y: number
-  width: number
-  height: number
-}
-
-interface DisplayLike {
-  workArea?: WorkAreaLike
-}
-
-function validWorkArea(display?: DisplayLike): WorkAreaLike | null {
-  const a = display?.workArea
-
-  if (!a || !finite(a.x) || !finite(a.y) || !finite(a.width) || !finite(a.height) || a.width <= 0 || a.height <= 0) {
-    return null
-  }
-
-  return a
-}
-
-// Find the display whose work area overlaps the window's top titlebar strip the
-// most, requiring at least MIN_VISIBLE px horizontally and MIN_TITLEBAR_VISIBLE_Y
-// px vertically so frameless titlebars & caption controls stay reachable.
-function findTargetDisplayWorkArea(bounds, displays): WorkAreaLike | null {
+// Return the work area with the largest meaningful overlap with `bounds`.
+// `displays` is Electron's screen.getAllDisplays() shape. A small sliver does
+// not count: the saved position is only trusted when at least `minVisible` is
+// reachable on both axes.
+function matchingWorkArea(bounds, displays, minVisible = MIN_VISIBLE) {
   if (!Array.isArray(displays)) {
     return null
   }
 
-  const titlebarHeight = Math.min(TITLEBAR_STRIP_HEIGHT, Math.max(1, bounds.height))
-  let best: WorkAreaLike | null = null
-  let bestScore = 0
+  let best: { x: number; y: number; width: number; height: number } | null = null
+  let bestArea = 0
 
-  for (const display of displays) {
-    const a = validWorkArea(display)
-
+  for (const { workArea: a } of displays) {
     if (!a) {
       continue
     }
 
-    const overlapX = Math.min(bounds.x + bounds.width, a.x + a.width) - Math.max(bounds.x, a.x)
-    const overlapBodyY = Math.min(bounds.y + bounds.height, a.y + a.height) - Math.max(bounds.y, a.y)
-    const overlapTitleY = Math.min(bounds.y + titlebarHeight, a.y + a.height) - Math.max(bounds.y, a.y)
+    const x = Math.min(bounds.x + bounds.width, a.x + a.width) - Math.max(bounds.x, a.x)
+    const y = Math.min(bounds.y + bounds.height, a.y + a.height) - Math.max(bounds.y, a.y)
 
-    if (overlapX >= MIN_VISIBLE && overlapBodyY >= MIN_VISIBLE && overlapTitleY >= MIN_TITLEBAR_VISIBLE_Y) {
-      const score = overlapX * overlapBodyY
+    if (x < minVisible || y < minVisible) {
+      continue
+    }
 
-      if (score > bestScore) {
-        bestScore = score
-        best = a
-      }
+    const area = x * y
+
+    if (area > bestArea) {
+      best = a
+      bestArea = area
     }
   }
 
   return best
-}
-
-// True when `bounds` (including its top titlebar strip) overlaps some display's
-// work area enough to remain visible and draggable.
-function onScreen(bounds, displays) {
-  return findTargetDisplayWorkArea(bounds, displays) !== null
 }
 
 interface WindowOptions {
@@ -123,81 +109,145 @@ interface WindowOptions {
   y?: number
 }
 
-// Clamp a window's bounds into a target display workArea so cascaded secondary
-// windows or restored multi-monitor windows never overhang off-screen.
-function clampBoundsToWorkArea(
-  bounds: { x: number; y: number; width: number; height: number },
-  workArea: WorkAreaLike | null | undefined
-): { x: number; y: number; width: number; height: number } {
-  if (!workArea) {
-    return bounds
-  }
+interface WorkArea {
+  width: number
+  height: number
+}
 
-  const width = clamp(bounds.width, MIN_WIDTH, Math.max(MIN_WIDTH, workArea.width))
-  const height = clamp(bounds.height, MIN_HEIGHT, Math.max(MIN_HEIGHT, workArea.height))
-  const maxX = workArea.x + Math.max(0, workArea.width - width)
-  const maxY = workArea.y + Math.max(0, workArea.height - height)
-
-  return {
-    width,
-    height,
-    x: clamp(bounds.x, workArea.x, maxX),
-    y: clamp(bounds.y, workArea.y, maxY)
+// Share of the display's work area, clamped. Normal is the working app — the
+// first window and a layout pick in the setup chat. Onboarding is the setup
+// chat alone, before a layout exists; its floor keeps the chat readable at the
+// 110% default zoom.
+const WINDOW_SIZES: Record<WindowSizeMode, { share: WorkArea; min: WorkArea; max: WorkArea }> = {
+  normal: {
+    share: { width: 0.88, height: 0.88 },
+    min: { width: 1280, height: 820 },
+    max: { width: 1760, height: 1100 }
+  },
+  onboarding: {
+    share: { width: 0.5, height: 0.85 },
+    min: { width: 760, height: 760 },
+    max: { width: 960, height: 1000 }
   }
 }
 
-// Sanitized state (or null) → BrowserWindow size/position options. Always sets
-// width/height, capped to the target display's workArea (when x/y is on-screen)
-// or the largest current display otherwise. Sets x/y only when still on-screen.
-function computeWindowOptions(state, displays): WindowOptions {
-  const opts: WindowOptions = {
-    width: finite(state?.width) ? state.width : DEFAULT_WIDTH,
-    height: finite(state?.height) ? state.height : DEFAULT_HEIGHT
+function windowSize(mode: WindowSizeMode, workArea: WorkArea): WindowOptions {
+  const { share, min, max } = WINDOW_SIZES[mode]
+
+  return {
+    width: Math.min(clamp(Math.round(workArea.width * share.width), min.width, max.width), workArea.width),
+    height: Math.min(clamp(Math.round(workArea.height * share.height), min.height, max.height), workArea.height)
+  }
+}
+
+// A stale normal-bounds snapshot written while the window was fullscreen: the
+// broken transition persists fullscreen bounds as normal ones, leaving Windows
+// with no meaningful restore-down size. Provenance is recorded at save time
+// (boundsCapturedFullScreen, see persistWindowState in main.ts), so recovery
+// here never guesses from geometry. Legacy snapshots written before that flag
+// existed recover only on an unambiguous match: bounds that equal a display's
+// work area (or its full bounds, when the taskbar hides) within
+// LEGACY_EXACT_MATCH_TOLERANCE on every edge — a window the user deliberately
+// sized to 90-something percent never matches.
+function staleFullscreenWorkArea(state, displays) {
+  if (
+    !state ||
+    state.isMaximized ||
+    !finite(state.x) ||
+    !finite(state.y) ||
+    !finite(state.width) ||
+    !finite(state.height) ||
+    !Array.isArray(displays)
+  ) {
+    return null
   }
 
-  const list = Array.isArray(displays) ? displays : []
-  const hasPosition = Boolean(state && finite(state.x) && finite(state.y))
-  const targetArea = hasPosition
-    ? findTargetDisplayWorkArea({ x: state.x, y: state.y, width: opts.width, height: opts.height }, list)
-    : null
+  if (state.boundsCapturedFullScreen !== true) {
+    return legacyStaleFullscreenWorkArea(state, displays)
+  }
 
-  if (targetArea) {
-    const origWidth = opts.width
-    const origHeight = opts.height
+  // Flagged at save time: recover to a centered windowed size on the work
+  // area the fullscreen bounds actually covered.
+  return (
+    displays.find(({ workArea: a } = {}) => {
+      if (!a || !finite(a.x) || !finite(a.y) || !finite(a.width) || !finite(a.height)) {
+        return false
+      }
 
-    opts.width = clamp(opts.width, MIN_WIDTH, Math.max(MIN_WIDTH, targetArea.width))
-    opts.height = clamp(opts.height, MIN_HEIGHT, Math.max(MIN_HEIGHT, targetArea.height))
+      const x = Math.min(state.x + state.width, a.x + a.width) - Math.max(state.x, a.x)
+      const y = Math.min(state.y + state.height, a.y + a.height) - Math.max(state.y, a.y)
 
-    if (opts.width !== origWidth || opts.height !== origHeight) {
-      const clamped = clampBoundsToWorkArea(
-        { x: state.x, y: state.y, width: opts.width, height: opts.height },
-        targetArea
-      )
+      return x > 0 && y > 0
+    })?.workArea ?? null
+  )
+}
 
-      opts.x = clamped.x
-      opts.y = clamped.y
-    } else if (
-      onScreen({ x: state.x, y: state.y, width: opts.width, height: opts.height }, [{ workArea: targetArea }])
-    ) {
-      opts.x = state.x
-      opts.y = state.y
+// Exact-match recovery for legacy snapshots with no provenance flag.
+function legacyStaleFullscreenWorkArea(state, displays) {
+  const t = LEGACY_EXACT_MATCH_TOLERANCE
+
+  const exact = ({ x, y, width, height }) =>
+    Math.abs(state.x - x) <= t &&
+    Math.abs(state.y - y) <= t &&
+    Math.abs(state.width - width) <= t &&
+    Math.abs(state.height - height) <= t
+
+  for (const { workArea: a, bounds: b } of displays) {
+    for (const candidate of [a, b]) {
+      if (
+        candidate &&
+        finite(candidate.x) &&
+        finite(candidate.y) &&
+        finite(candidate.width) &&
+        finite(candidate.height) &&
+        exact(candidate)
+      ) {
+        return a
+      }
     }
-
-    return opts
   }
 
-  const cap = list.reduce(
-    (m, display) => {
-      const a = validWorkArea(display)
+  return null
+}
 
-      return a ? { width: Math.max(m.width, a.width), height: Math.max(m.height, a.height) } : m
-    },
+function computeWindowOptions(state: WindowOptions, displays, platform = process.platform): WindowOptions {
+  const opts: WindowOptions = { width: state.width, height: state.height }
+
+  const cap = (Array.isArray(displays) ? displays : []).reduce(
+    (m, { workArea: a } = {}) =>
+      a && finite(a.width) && finite(a.height)
+        ? { width: Math.max(m.width, a.width), height: Math.max(m.height, a.height) }
+        : m,
     { width: 0, height: 0 }
   )
 
   if (cap.width && cap.height) {
-    opts.width = clamp(opts.width, MIN_WIDTH, Math.max(MIN_WIDTH, cap.width))
-    opts.height = clamp(opts.height, MIN_HEIGHT, Math.max(MIN_HEIGHT, cap.height))
+    opts.width = clamp(opts.width, MIN_WIDTH, cap.width)
+    opts.height = clamp(opts.height, MIN_HEIGHT, cap.height)
+  }
+
+  // The motivating restore-down failure is Windows-specific. Keeping the
+  // geometry heuristic there avoids rewriting deliberate near-fullscreen
+  // layouts from tiling WMs or user placement on macOS/Linux. This early return
+  // intentionally omits stale x/y so Electron centers the recovered window.
+  const staleWorkArea = platform === 'win32' ? staleFullscreenWorkArea(state, displays) : null
+
+  if (staleWorkArea) {
+    opts.width = clamp(Math.round(staleWorkArea.width * RECOVERED_WINDOW_RATIO), MIN_WIDTH, staleWorkArea.width)
+    opts.height = clamp(Math.round(staleWorkArea.height * RECOVERED_WINDOW_RATIO), MIN_HEIGHT, staleWorkArea.height)
+
+    return opts
+  }
+
+  if (finite(state.x) && finite(state.y)) {
+    const workArea = matchingWorkArea({ x: state.x, y: state.y, width: opts.width, height: opts.height }, displays)
+
+    if (workArea) {
+      opts.width = clamp(opts.width, MIN_WIDTH, workArea.width)
+      opts.height = clamp(opts.height, MIN_HEIGHT, workArea.height)
+      opts.x = clamp(state.x, workArea.x, workArea.x + workArea.width - opts.width)
+      opts.y = clamp(state.y, workArea.y, workArea.y + workArea.height - opts.height)
+    }
   }
 
   return opts
@@ -207,10 +257,12 @@ function computeWindowOptions(state, displays): WindowOptions {
 // mid-drag) into a single run `delayMs` after the last. `.flush()` runs now and
 // cancels the pending timer — used on close, before the window is gone.
 function debounce(fn, delayMs) {
-  let timer = null
+  let timer: ReturnType<typeof setTimeout> | null = null
 
   const debounced = () => {
-    clearTimeout(timer)
+    if (timer) {
+      clearTimeout(timer)
+    }
     timer = setTimeout(() => {
       timer = null
       fn()
@@ -218,7 +270,9 @@ function debounce(fn, delayMs) {
   }
 
   debounced.flush = () => {
-    clearTimeout(timer)
+    if (timer) {
+      clearTimeout(timer)
+    }
     timer = null
     fn()
   }
@@ -226,16 +280,34 @@ function debounce(fn, delayMs) {
   return debounced
 }
 
+// The geometry events worth persisting from. `moved` and `resized` — the
+// settled-once-per-drag pair — are macOS/Windows only (Electron tags them
+// `@platform darwin,win32`), so a window bound to those alone never saves its
+// place on Linux: the events simply never arrive. `move` and `resize` carry no
+// platform tag and fire everywhere. They also fire continuously mid-drag, which
+// is what the trailing debounce above is for — and once a burst collapses to a
+// single trailing run, the settled events add nothing the debounce hasn't
+// already given us.
+const GEOMETRY_EVENTS = ['move', 'resize']
+
+// Bind `schedule` to every geometry event, on a BrowserWindow or any emitter
+// with `.on`. One call site per window so the platform reasoning above can't be
+// half-applied to one window and not the other.
+function bindGeometryPersistence(win, schedule) {
+  for (const event of GEOMETRY_EVENTS) {
+    win.on(event, schedule)
+  }
+}
+
 export {
-  clampBoundsToWorkArea,
+  bindGeometryPersistence,
   computeWindowOptions,
   debounce,
-  DEFAULT_HEIGHT,
-  DEFAULT_WIDTH,
-  findTargetDisplayWorkArea,
+  GEOMETRY_EVENTS,
+  matchingWorkArea,
   MIN_HEIGHT,
   MIN_VISIBLE,
   MIN_WIDTH,
-  onScreen,
-  sanitizeWindowState
+  sanitizeWindowState,
+  windowSize
 }

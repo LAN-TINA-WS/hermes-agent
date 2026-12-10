@@ -5,4 +5,8 @@
  * and slide the pane over the grid.
  */
 export const PANE_TOGGLE_REVEAL_EVENT = 'hermes:pane-toggle-reveal'
-export { usePaneVisible } from './pane-visibility'
+
+/** Ask the narrow overlays to open, close or (with no mode) flip a collapsed pane. */
+export function togglePaneReveal(id: string, mode?: 'close' | 'open' | 'toggle'): void {
+  window.dispatchEvent(new CustomEvent(PANE_TOGGLE_REVEAL_EVENT, { detail: { id, mode } }))
+}

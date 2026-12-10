@@ -4,9 +4,6 @@
  * through this one clamped scale. Percent is the user-facing unit (100 = the
  * Chromium actual-size baseline); Chromium's internal unit is the zoom level,
  * where factor = 1.2 ^ level.
- *
- * Our shipped default is the Appearance 90% preset — tight enough to feel
- * denser than Chromium 100%, and selected in the UI Scale control on first run.
  */
 
 export const ZOOM_STORAGE_KEY = 'hermes:desktop:zoomLevel'
@@ -18,8 +15,8 @@ const MAX_ZOOM_LEVEL = 9
 /** Half Chromium's default step; matching the shortcuts and View menu. */
 export const ZOOM_STEP = 0.1
 
-/** Appearance 90% preset. Fresh installs + Actual Size / Ctrl+0. */
-export const DEFAULT_ZOOM_LEVEL = Math.log(0.9) / Math.log(ZOOM_FACTOR_BASE)
+/** 100%: Chromium actual size, so View → Actual Size (Ctrl/Cmd+0) means it. */
+export const DEFAULT_ZOOM_LEVEL = 0
 
 export function clampZoomLevel(value) {
   if (!Number.isFinite(value)) {
@@ -57,19 +54,49 @@ export function applyZoomLevel(webContents, level) {
   return clamped
 }
 
-// Chromium can drop webContents zoom when a BrowserWindow is resized,
-// maximized/unmaximized, minimized and restored, refocused after OS occlusion
-// (switching to another maximized app and back only fires blur -> focus, not
-// show/restore), or crosses onto a monitor with different display scaling.
-// macOS and Windows provide trailing `resized`/`moved` events; Linux only
-// provides the noisy `resize`/`move` pair, so debounce those fallbacks before
-// re-applying the persisted level.
+// Chromium can drop webContents zoom when a BrowserWindow is resized, minimized
+// and restored, crosses onto a monitor with different display scaling, or loses
+// and regains focus (alt-tab on Windows high-DPI displays triggers a DPI
+// re-evaluation). macOS and Windows provide trailing `resized`/`moved` events;
+// Linux only provides the noisy `resize`/`move` pair, so debounce those
+// fallbacks before re-applying the persisted level.
 export const ZOOM_RESIZE_REASSERT_DELAY_MS = 100
 
+// Linux settle-verify: a re-assert can land while the compositor is still
+// reconfiguring the window's surface (Cosmic tiled mode fires a resize storm
+// the moment a new session window opens, and the final event can arrive before
+// the new scale is committed), in which case Chromium drops the just-applied
+// zoom and the window stays stuck at the wrong scale until the next
+// transition. After the debounced re-assert we therefore re-check a few times
+// at a settle delay; each re-assert is drift-guarded (see
+// restorePersistedZoomLevel), so a window that already matches the persisted
+// level costs nothing and the chain is bounded.
+export const ZOOM_REASSERT_SETTLE_DELAY_MS = 300
+export const ZOOM_REASSERT_MAX_SETTLE_CHECKS = 3
+
 export function zoomReassertWindowEvents(platform = process.platform) {
-  return platform === 'linux'
-    ? ['show', 'restore', 'focus', 'maximize', 'unmaximize', 'resize', 'move']
-    : ['show', 'restore', 'focus', 'maximize', 'unmaximize', 'resized', 'moved']
+  if (platform === 'linux') {
+    return ['show', 'restore', 'focus', 'resize', 'move']
+  }
+
+  if (platform === 'win32') {
+    return ['show', 'restore', 'focus', 'maximize', 'unmaximize', 'resized', 'moved']
+  }
+
+  return ['show', 'restore', 'focus', 'resized', 'moved']
+}
+
+// Linux/Wayland fires `focus` on intra-app focus shifts (sidebar clicks,
+// Ctrl+Tab session switching, tile activation) — not just the cross-app
+// alt-tab the Windows high-DPI immediate-reassert guard (#50837) targets.
+// An undebounced reassert on every such focus event re-applies the persisted
+// zoom level mid-interaction, producing a visible zoom/DPI jump. Debounce
+// `focus` alongside `resize`/`move` on Linux; Windows alt-tab keeps its
+// immediate path because `platform` is `win32` there.
+const DEBOUNCED_REASSERT_EVENTS = new Set(['resize', 'move'])
+
+export function isDebouncedReassertEvent(event, platform = process.platform) {
+  return DEBOUNCED_REASSERT_EVENTS.has(event) || (platform === 'linux' && event === 'focus')
 }
 
 export function installZoomReassertOnWindowEvents(win, reassert, platform = process.platform) {
@@ -78,6 +105,33 @@ export function installZoomReassertOnWindowEvents(win, reassert, platform = proc
   }
 
   let resizeTimer
+  let settleTimer
+  let settleChecks = 0
+
+  const scheduleSettleCheck = () => {
+    if (platform !== 'linux') {
+      return
+    }
+
+    settleChecks += 1
+
+    if (settleChecks > ZOOM_REASSERT_MAX_SETTLE_CHECKS) {
+      return
+    }
+
+    settleTimer = setTimeout(() => {
+      if (!win.isDestroyed?.()) {
+        reassert()
+        scheduleSettleCheck()
+      }
+    }, ZOOM_REASSERT_SETTLE_DELAY_MS)
+  }
+
+  const reassertWithSettleCheck = () => {
+    settleChecks = 0
+    reassert()
+    scheduleSettleCheck()
+  }
 
   for (const event of zoomReassertWindowEvents(platform)) {
     win.on(event, () => {
@@ -85,8 +139,9 @@ export function installZoomReassertOnWindowEvents(win, reassert, platform = proc
         return
       }
 
-      if (event !== 'resize' && event !== 'move') {
-        reassert()
+      if (!isDebouncedReassertEvent(event, platform)) {
+        clearTimeout(settleTimer)
+        reassertWithSettleCheck()
 
         return
       }
@@ -94,90 +149,58 @@ export function installZoomReassertOnWindowEvents(win, reassert, platform = proc
       clearTimeout(resizeTimer)
       resizeTimer = setTimeout(() => {
         if (!win.isDestroyed?.()) {
-          reassert()
+          clearTimeout(settleTimer)
+          reassertWithSettleCheck()
         }
       }, ZOOM_RESIZE_REASSERT_DELAY_MS)
     })
   }
 }
 
-// Packaged builds load the SPA over `file:///.../dist/index.html#/...` using
-// React HashRouter. Because `file://` URLs have an empty host, Chromium's
-// HostZoomMap keys zoom levels by the full URL spec including `#hash` and
-// `?query` (`Preferences` -> `partition.per_host_zoom_levels`). Every in-page
-// hash navigation therefore switches Chromium's browser-side zoom lookup to
-// that route's entry (missing -> 0.0 / 100%, or a stale zoom from an earlier
-// session), which then flushes to Blink on the next SynchronizeVisualProperties
-// (e.g. un-occlusion when returning from another app, or resize). Re-asserting
-// the persisted zoom on `did-navigate`, main-frame `did-navigate-in-page`, and
-// `did-finish-load` keeps HostZoomMap and Blink locked to the user's scale
-// across every SPA route transition and reload.
-export const ZOOM_REASSERT_WEB_CONTENTS_EVENTS = ['did-navigate', 'did-navigate-in-page', 'did-finish-load'] as const
-
-export function installZoomReassertOnWebContentsEvents(webContents, reassert) {
+/**
+ * Chromium persists zoom PER URL, and a hash route is a distinct URL. Desktop
+ * is a HashRouter over one `file://index.html`, so every session/settings route
+ * carries its own `partition.per_host_zoom_levels` record, and an in-page
+ * navigation applies the target route's record over whatever the window is
+ * showing. A route the user never zoomed on has no record at all, so it
+ * resolves to the host default — level 0, i.e. 100%.
+ *
+ * In-page navigation fires neither `did-finish-load` nor any window event, so
+ * nothing re-asserted the persisted level: opening a fresh session dropped the
+ * window to 100% while the Appearance control kept reading the chosen scale (it
+ * only learns of changes through `hermes:zoom:changed`, which never fired —
+ * which is why touching the setting appeared to fix it). #48658, #38854, #79863.
+ *
+ * Verified on real Electron 40.10.2 / Chromium 144 (win32): at
+ * `did-navigate-in-page` the frame already reports the target route's level, so
+ * restorePersistedZoomLevel's drift-guard sees the drop and re-applies — and
+ * still no-ops when the route's record already matches. Subframe hash changes
+ * must not touch the chat window's UI scale.
+ */
+export function installZoomReassertOnNavigation(webContents, reassert) {
   if (!webContents?.on) {
     return
   }
 
-  const runIfAlive = () => {
+  const reassertIfAlive = () => {
     if (!webContents.isDestroyed?.()) {
       reassert()
     }
   }
 
-  webContents.on('did-navigate', runIfAlive)
+  webContents.on('did-finish-load', reassertIfAlive)
   webContents.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
-    if (isMainFrame === false) {
-      return
+    if (isMainFrame) {
+      reassertIfAlive()
     }
-
-    runIfAlive()
   })
-  webContents.on('did-finish-load', runIfAlive)
-}
-
-// Mixed-DPI / multi-monitor changes (e.g. changing Windows display scaling,
-// plugging/unplugging a monitor, or virtual display updates) can cause
-// Chromium to re-sync visual properties and drop webContents zoom. Re-assert
-// for every live chat window and clean up on window close to prevent leaks.
-export function installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, reassert) {
-  if (!win || !screenEmitter?.on) {
-    return () => {}
-  }
-
-  const onDisplayMetricsChanged = () => {
-    if (win.isDestroyed?.()) {
-      return
-    }
-
-    reassert()
-  }
-
-  screenEmitter.on('display-metrics-changed', onDisplayMetricsChanged)
-
-  let cleanedUp = false
-  const cleanup = () => {
-    if (cleanedUp) {
-      return
-    }
-
-    cleanedUp = true
-    screenEmitter.removeListener?.('display-metrics-changed', onDisplayMetricsChanged)
-  }
-
-  if (win.once) {
-    win.once('closed', cleanup)
-  } else {
-    win.on?.('closed', cleanup)
-  }
-
-  return cleanup
 }
 
 /**
- * Zoom-wiring decision per window kind. Chat windows (main + session) keep
- * global UI zoom; the pet overlay and the Quick Entry composer opt out because
- * they size their own OS window and inheriting zoom would crop/overflow them.
+ * Zoom-wiring decision per window kind. Chat windows (main + session + the HUD)
+ * keep global UI zoom; the pet overlay and the Quick Entry composer opt out
+ * because they size their own OS window and inheriting zoom would crop or
+ * overflow them.
  *
  * Extracted so the "helper windows opt out, everything else opts in" contract is
  * unit-testable without booting a BrowserWindow or reading source.

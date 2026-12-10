@@ -2,38 +2,50 @@
 // fresh worktree the lightest way (`git worktree add -b`), list real worktrees,
 // and remove them. Git is the source of truth; the renderer just drives these.
 
-import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
-import { assertSafeGitBranchRef } from './git-ref-validation'
 import { resolveRequestedPathForIpc } from './hardening'
-import { assertSafeMutatingGitRepoPath, type GitMutationGuardOptions } from './ipc-security'
+import { execGit } from './no-console-git'
 
 function runGit(gitBin, args, cwd): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      gitBin,
-      args,
-      { cwd, windowsHide: true, timeout: 30_000, maxBuffer: 8 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) {
-          err.stderr = String(stderr || '')
-          reject(err)
+  return execGit(gitBin, args, { cwd, timeoutMs: 30_000 }).then(result => {
+    if (result.code !== 0) {
+      const error = new Error(result.stderr || `git exited ${result.code}`) as Error & { stderr?: string }
 
-          return
-        }
+      error.stderr = result.stderr
+      throw error
+    }
 
-        resolve(String(stdout || ''))
-      }
-    )
+    return result.stdout
   })
+}
+
+// Fetch `<remote>/<branch>` by explicit refspec; true when the remote has the
+// branch. A tag-pinned narrow clone maps only the tag in remote.<remote>.fetch,
+// so a by-name fetch writes FETCH_HEAD without creating the tracking ref
+// (#125686). Same refspec as `hermes update`: the `+` matters on a depth-1
+// clone, where the new tip need not descend from the old one.
+async function fetchTrackingRef(gitBin, root, remote, branch): Promise<boolean> {
+  return gitOk(gitBin, ['fetch', remote, `+refs/heads/${branch}:refs/remotes/${remote}/${branch}`], root)
+}
+
+function errorStderr<T>(err: T): string {
+  return err instanceof Object && 'stderr' in err ? String(err.stderr || '') : ''
+}
+
+interface ParsedWorktree {
+  path: string
+  branch: string | null
+  detached: boolean
+  bare: boolean
+  locked: boolean
 }
 
 // Parse `git worktree list --porcelain`. The first record is the main worktree.
 function parseWorktrees(out) {
-  const trees = []
-  let cur = null
+  const trees: ParsedWorktree[] = []
+  let cur: ParsedWorktree | null = null
 
   for (const line of out.split('\n')) {
     if (line.startsWith('worktree ')) {
@@ -66,6 +78,10 @@ function parseWorktrees(out) {
 }
 
 async function listWorktrees(repoPath, gitBin) {
+  if (gitBin === null) {
+    return []
+  }
+
   let resolved
 
   try {
@@ -255,7 +271,29 @@ async function addExistingBranchWorktree(gitBin, root, name) {
   // check out. `git worktree add <dir> origin/feature` detaches HEAD. Make a
   // local branch with the same short name that tracks the remote ref. This is
   // what `git switch feature` does for a branch on exactly one remote.
-  const remote = await remoteOfRef(gitBin, root, requested)
+  let remote = await remoteOfRef(gitBin, root, requested)
+  let fetched = false
+
+  if (
+    !remote &&
+    requested.includes('/') &&
+    !(await gitOk(gitBin, ['show-ref', '--verify', '--quiet', `refs/heads/${requested}`], root))
+  ) {
+    // A tag-pinned narrow clone has no tracking ref for any branch, so the
+    // ref-based reading above misreads "origin/feature" as a local branch. When
+    // no such local branch exists and the remote carries the branch, fetching
+    // it creates the ref; otherwise keep the local-branch reading and its error.
+    const maybeRemote = requested.slice(0, requested.indexOf('/'))
+
+    if (
+      (await gitLine(gitBin, ['remote', 'get-url', maybeRemote], root)) &&
+      (await fetchTrackingRef(gitBin, root, maybeRemote, requested.slice(maybeRemote.length + 1)))
+    ) {
+      remote = maybeRemote
+      fetched = true
+    }
+  }
+
   const branch = remote ? requested.slice(remote.length + 1) : requested
 
   if (!remote && branch === (await defaultBranch(gitBin, root))) {
@@ -267,39 +305,42 @@ async function addExistingBranchWorktree(gitBin, root, name) {
   const dir = uniqueDir(path.join(root, '.worktrees', slugify(branch)))
 
   if (remote) {
-    // The remote-tracking ref is stale if the user did not fetch recently. This
-    // fetch is best effort: after a failure, the last known ref is still there
-    // to branch from.
-    const safeRemote = assertSafeGitBranchRef(remote, 'remote name')
-    const safeBranch = assertSafeGitBranchRef(branch, 'branch name')
-    const safeRequested = assertSafeGitBranchRef(requested, 'remote branch ref')
+    // Best effort freshness: after a failure (offline, branch gone from the
+    // remote) the last known ref is still there to branch from.
+    fetched = fetched || (await fetchTrackingRef(gitBin, root, remote, branch))
 
-    try {
-      await runGit(gitBin, ['fetch', '--', safeRemote, safeBranch], root)
-    } catch {
-      // The user is offline, or the branch is gone from the remote. Use the ref
-      // that the repo already has.
+    if (!(await gitOk(gitBin, ['worktree', 'add', '--track', '-b', branch, dir, requested], root))) {
+      // `--track` needs remote.<remote>.fetch to map the ref back to a remote
+      // branch; a narrow clone maps only its tag. Branch untracked, then
+      // register the branch and wire upstream, but only for a branch the fetch
+      // just proved exists: a configured refspec whose source is gone makes
+      // every later plain `git fetch` fail.
+      await runGit(gitBin, ['worktree', 'add', '-b', branch, dir, requested], root)
+
+      if (fetched) {
+        await gitOk(gitBin, ['remote', 'set-branches', '--add', remote, branch], root)
+        await gitOk(gitBin, ['branch', `--set-upstream-to=${requested}`, branch], root)
+      }
     }
 
-    await runGit(gitBin, ['worktree', 'add', '--track', '-b', safeBranch, '--', dir, safeRequested], root)
-
-    return { path: dir, branch: safeBranch, repoRoot: root }
+    return { path: dir, branch, repoRoot: root }
   }
 
-  const safeBranch = assertSafeGitBranchRef(branch, 'branch name')
-  await runGit(gitBin, ['worktree', 'add', '--', dir, safeBranch], root)
+  await runGit(gitBin, ['worktree', 'add', dir, branch], root)
 
   return { path: dir, branch, repoRoot: root }
 }
 
-async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOptions) {
+async function addWorktree(repoPath, options, gitBin) {
+  if (gitBin === null) {
+    throw new Error('git is not available')
+  }
+
   const resolved = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree add' })
-  await assertSafeMutatingGitRepoPath(resolved, { ...(guard ?? {}), purpose: 'Worktree add' })
   // A new project's folder may not be a git repo yet — init it (with a root
   // commit) so the worktree has something to branch from.
   await ensureGitRepo(gitBin, resolved)
   const root = await mainRoot(gitBin, resolved)
-  await assertSafeMutatingGitRepoPath(root, { ...(guard ?? {}), purpose: 'Worktree add' })
   const opts = options || {}
 
   if (opts.existingBranch) {
@@ -307,28 +348,27 @@ async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOp
   }
 
   const slug = slugify(opts.name || `work-${Date.now().toString(36)}`)
-  const branch = assertSafeGitBranchRef(sanitizeBranch(opts.branch) || `hermes/${slug}`, 'branch name')
+  const branch = sanitizeBranch(opts.branch) || `hermes/${slug}`
   const dir = uniqueDir(path.join(root, '.worktrees', slug))
 
-  const args = ['worktree', 'add', '-b', branch]
-  let baseRefToUse = ''
+  const args = ['worktree', 'add', '-b', branch, dir]
 
   if (opts.base) {
     // Remote-tracking branches may be stale or missing if the user hasn't
     // fetched recently. When the base is an `origin/…` ref, fetch just that
     // branch so `git worktree add -b new origin/main` works against the
     // latest remote commit. Local branches are used as-is.
-    const base = assertSafeGitBranchRef(String(opts.base), 'base branch')
+    const base = String(opts.base)
 
     if (base.startsWith('origin/')) {
-      const remoteBranch = assertSafeGitBranchRef(base.slice('origin/'.length), 'remote branch')
+      const remoteBranch = base.slice('origin/'.length)
 
-      try {
-        await runGit(gitBin, ['fetch', '--', 'origin', remoteBranch], root)
-      } catch {
-        // The fetch isn't mandatory, but it would be nice to do if possible.
-        // If it's not possible, just use the local ref of the remote branch.
-        // If it doesn't exist locally, we'll get an error
+      // `base` comes straight from IPC, and inside a refspec a glob such as
+      // "origin/*" would fetch every branch: only fetch valid branch names.
+      // The fetch is best effort; git uses the local ref or raises a clear
+      // error below if it is entirely missing.
+      if (await gitOk(gitBin, ['check-ref-format', '--branch', remoteBranch], root)) {
+        await fetchTrackingRef(gitBin, root, 'origin', remoteBranch)
       }
 
       // When branching off a remote-tracking ref, git auto-sets up tracking
@@ -339,13 +379,7 @@ async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOp
       args.push('--no-track')
     }
 
-    baseRefToUse = base
-  }
-
-  args.push('--', dir)
-
-  if (baseRefToUse) {
-    args.push(baseRefToUse)
+    args.push(base)
   }
 
   try {
@@ -353,7 +387,9 @@ async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOp
   } catch (err) {
     // Branch name may already exist — retry checking out the existing branch
     // into a fresh worktree dir instead of failing the whole flow.
-    if (/already exists/i.test(err.stderr || '')) {
+    const stderr = errorStderr(err)
+
+    if (/already exists/i.test(stderr)) {
       await runGit(gitBin, ['worktree', 'add', dir, branch], root)
     } else {
       throw err
@@ -363,20 +399,21 @@ async function addWorktree(repoPath, options, gitBin, guard?: GitMutationGuardOp
   return { path: dir, branch, repoRoot: root }
 }
 
-async function removeWorktree(repoPath, worktreePath, options, gitBin, guard?: GitMutationGuardOptions) {
+async function removeWorktree(repoPath, worktreePath, options, gitBin) {
+  if (gitBin === null) {
+    throw new Error('git is not available')
+  }
+
   const resolvedRepo = resolveRequestedPathForIpc(repoPath, { purpose: 'Worktree remove (repo)' })
   const resolvedTree = resolveRequestedPathForIpc(worktreePath, { purpose: 'Worktree remove (tree)' })
-  await assertSafeMutatingGitRepoPath(resolvedRepo, { ...(guard ?? {}), purpose: 'Worktree remove (repo)' })
-  await assertSafeMutatingGitRepoPath(resolvedTree, { ...(guard ?? {}), purpose: 'Worktree remove (tree)' })
   const root = await mainRoot(gitBin, resolvedRepo)
-  await assertSafeMutatingGitRepoPath(root, { ...(guard ?? {}), purpose: 'Worktree remove (repo)' })
   const args = ['worktree', 'remove']
 
   if (options && options.force) {
     args.push('--force')
   }
 
-  args.push('--', resolvedTree)
+  args.push(resolvedTree)
   await runGit(gitBin, args, root)
 
   return { removed: resolvedTree }
@@ -391,6 +428,10 @@ async function removeWorktree(repoPath, worktreePath, options, gitBin, guard?: G
 // worktree. Empty on a non-repo or a remote backend, where the probe cannot
 // run.
 async function listBranches(repoPath, gitBin) {
+  if (gitBin === null) {
+    return []
+  }
+
   let resolved
 
   try {
@@ -400,10 +441,20 @@ async function listBranches(repoPath, gitBin) {
   }
 
   try {
-    const [localOut, remoteOut] = await Promise.all([
+    // Both children own cwd handles: a failed probe must still wait for its
+    // sibling before the caller may remove or switch the repository directory.
+    const probes = await Promise.allSettled([
       runGit(gitBin, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/heads'], resolved),
       runGit(gitBin, ['for-each-ref', '--format=%(refname:short)', '--sort=-committerdate', 'refs/remotes'], resolved)
     ])
+
+    const [local, remote] = probes
+
+    if (local.status === 'rejected' || remote.status === 'rejected') {
+      return []
+    }
+
+    const [localOut, remoteOut] = [local.value, remote.value]
 
     const trees = await listWorktrees(resolved, gitBin)
     const pathByBranch = new Map(trees.filter(tree => tree.branch).map(tree => [tree.branch, tree.path]))
@@ -454,9 +505,31 @@ async function listBranches(repoPath, gitBin) {
   }
 }
 
-async function switchBranch(repoPath, branch, gitBin, guard?: GitMutationGuardOptions) {
+async function switchBranch(repoPath, branch, gitBin) {
+  if (gitBin === null) {
+    return { branch: null }
+  }
+
   const resolved = resolveRequestedPathForIpc(repoPath, { purpose: 'Branch switch' })
-  await assertSafeMutatingGitRepoPath(resolved, { ...(guard ?? {}), purpose: 'Branch switch' })
+
+  // Sidebar lanes exist for plain folders too (non-repo explicit projects),
+  // and their lane label is the folder basename — not a branch. `git switch`
+  // there is meaningless, and sanitizing that label would throw a misleading
+  // "Branch name is required." — so short-circuit for non-repo roots and let
+  // callers (e.g. "+" new session on the project lane) proceed with a plain
+  // session instead of aborting.
+  let inside = 'false'
+
+  try {
+    inside = (await runGit(gitBin, ['rev-parse', '--is-inside-work-tree'], resolved)).trim()
+  } catch {
+    // Not a git repo (or git unavailable): fall through to the short-circuit.
+  }
+
+  if (inside !== 'true') {
+    return { branch: null }
+  }
+
   const target = sanitizeBranch(branch)
 
   if (!target) {
@@ -473,6 +546,10 @@ async function switchBranch(repoPath, branch, gitBin, guard?: GitMutationGuardOp
 // (origin/HEAD) is flagged so the UI can preselect it. Empty on a non-repo /
 // remote backend where the probe can't run.
 async function listBaseBranches(repoPath, gitBin) {
+  if (gitBin === null) {
+    return []
+  }
+
   let resolved
 
   try {

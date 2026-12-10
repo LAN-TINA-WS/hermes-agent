@@ -1,70 +1,139 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  dropThreadScrollScope,
-  getThreadScrollAtoms,
-  notifyThreadEditClose,
-  notifyThreadEditOpen,
+  $threadJumpButtonVisibleBySession,
+  $threadMessagesBelowBySession,
+  $threadScrolledUpBySession,
   onScrollToBottomRequest,
-  onThreadEditClose,
-  onThreadEditOpen,
+  publishThreadAtBottom,
+  publishThreadMessagesBelow,
   requestScrollToBottom,
+  resetPublishedThreadScroll,
   resetThreadScroll,
   setThreadAtBottom
 } from './thread-scroll'
 
-describe('store/thread-scroll T5-P1-4 per-surface isolation', () => {
-  afterEach(() => {
-    resetThreadScroll('main')
-    dropThreadScrollScope('tile:a')
-    dropThreadScrollScope('tile:b')
+afterEach(() => {
+  resetThreadScroll('session-a')
+  resetThreadScroll('session-b')
+})
+
+describe('publishThreadAtBottom', () => {
+  it('lets the visible pane flash the jump pill when the thread leaves the bottom', () => {
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: 'session-a' })
+
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(true)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(true)
   })
 
-  it('isolates scrolledUp, jumpButtonVisible, and resetThreadScroll across main and tiles', () => {
-    const main = getThreadScrollAtoms('main')
-    const tileA = getThreadScrollAtoms('tile:a')
-    const tileB = getThreadScrollAtoms('tile:b')
+  it('lets a stalled reader un-dim the composer while the jump pill stays', () => {
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: 'session-a' }, false)
 
-    setThreadAtBottom(false, 'tile:a')
-
-    expect(tileA.$scrolledUp.get()).toBe(true)
-    expect(tileA.$jumpButtonVisible.get()).toBe(true)
-    expect(main.$scrolledUp.get()).toBe(false)
-    expect(main.$jumpButtonVisible.get()).toBe(false)
-    expect(tileB.$scrolledUp.get()).toBe(false)
-
-    // Unmounting / resetting tile:b must NOT clear tile:a's scrolled state.
-    setThreadAtBottom(false, 'tile:b')
-    resetThreadScroll('tile:b')
-
-    expect(tileB.$jumpButtonVisible.get()).toBe(false)
-    expect(tileA.$jumpButtonVisible.get()).toBe(true)
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(true)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(false)
   })
 
-  it('isolates scroll-to-bottom and edit-hold callbacks per surface', () => {
-    const mainScroll = vi.fn()
-    const tileScroll = vi.fn()
-    const mainEditOpen = vi.fn()
-    const tileEditClose = vi.fn()
+  it('ignores stick-to-bottom misses from a hidden keep-alive pane', () => {
+    setThreadAtBottom(true, 'session-a')
 
-    const off1 = onScrollToBottomRequest(mainScroll, 'main')
-    const off2 = onScrollToBottomRequest(tileScroll, 'tile:a')
-    const off3 = onThreadEditOpen(mainEditOpen, 'main')
-    const off4 = onThreadEditClose(tileEditClose, 'tile:a')
+    publishThreadAtBottom(false, { paneVisible: false, sessionId: 'session-a' })
 
-    requestScrollToBottom('tile:a')
-    expect(tileScroll).toHaveBeenCalledTimes(1)
-    expect(mainScroll).not.toHaveBeenCalled()
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(false)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(false)
+  })
 
-    notifyThreadEditOpen('tile:a')
-    expect(mainEditOpen).not.toHaveBeenCalled()
+  it("keeps the visible pane's scrolled-up chrome when a hidden pane publishes", () => {
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: 'session-a' })
 
-    notifyThreadEditClose('main')
-    expect(tileEditClose).not.toHaveBeenCalled()
+    publishThreadAtBottom(true, { paneVisible: false, sessionId: 'session-a' })
 
-    off1()
-    off2()
-    off3()
-    off4()
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(true)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(true)
+  })
+})
+
+describe('resetPublishedThreadScroll', () => {
+  it('resets only the unmounting session, including its message count', () => {
+    for (const sessionId of ['session-a', 'session-b']) {
+      publishThreadAtBottom(false, { paneVisible: true, sessionId })
+      publishThreadMessagesBelow(7, { paneVisible: true, sessionId })
+    }
+
+    resetPublishedThreadScroll({ paneVisible: true, sessionId: 'session-a' })
+
+    expect($threadJumpButtonVisibleBySession.get()['session-a']).toBeUndefined()
+    expect($threadScrolledUpBySession.get()['session-a']).toBeUndefined()
+    expect($threadMessagesBelowBySession.get()['session-a']).toBeUndefined()
+    expect($threadJumpButtonVisibleBySession.get()['session-b']).toBe(true)
+    expect($threadScrolledUpBySession.get()['session-b']).toBe(true)
+    expect($threadMessagesBelowBySession.get()['session-b']).toBe(7)
+  })
+
+  it('preserves mirror references on no-op ticks, hidden publications, and missing identities', () => {
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: 'session-a' })
+    publishThreadMessagesBelow(7, { paneVisible: true, sessionId: 'session-a' })
+    const flags = $threadScrolledUpBySession.get()
+    const jump = $threadJumpButtonVisibleBySession.get()
+    const counts = $threadMessagesBelowBySession.get()
+
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: 'session-a' })
+    publishThreadMessagesBelow(7, { paneVisible: true, sessionId: 'session-a' })
+    publishThreadMessagesBelow(0, { paneVisible: false, sessionId: 'session-a' })
+    resetPublishedThreadScroll({ paneVisible: false, sessionId: 'session-a' })
+    publishThreadAtBottom(false, { paneVisible: true, sessionId: null })
+    publishThreadMessagesBelow(12, { paneVisible: true, sessionId: null })
+    resetThreadScroll(null)
+
+    expect($threadScrolledUpBySession.get()).toBe(flags)
+    expect($threadJumpButtonVisibleBySession.get()).toBe(jump)
+    expect($threadMessagesBelowBySession.get()).toBe(counts)
+  })
+
+  it('clears the jump pill when the visible pane unmounts', () => {
+    setThreadAtBottom(false, 'session-a')
+
+    resetPublishedThreadScroll({ paneVisible: true, sessionId: 'session-a' })
+
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(false)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(false)
+  })
+
+  it('does not clear the visible pane when a hidden list unmounts', () => {
+    setThreadAtBottom(false, 'session-a')
+
+    resetPublishedThreadScroll({ paneVisible: false, sessionId: 'session-a' })
+
+    expect(Boolean($threadJumpButtonVisibleBySession.get()['session-a'])).toBe(true)
+    expect(Boolean($threadScrolledUpBySession.get()['session-a'])).toBe(true)
+  })
+})
+
+describe('requestScrollToBottom', () => {
+  it('routes a scroll request only to its session', () => {
+    const sessionA = vi.fn()
+    const sessionB = vi.fn()
+    const stopA = onScrollToBottomRequest(sessionA, 'session-a')
+    const stopB = onScrollToBottomRequest(sessionB, 'session-b')
+
+    requestScrollToBottom('session-b')
+
+    expect(sessionA).not.toHaveBeenCalled()
+    expect(sessionB).toHaveBeenCalledOnce()
+    stopA()
+    stopB()
+  })
+
+  it("does not let a late unmount clear a newer session's handler", () => {
+    const first = vi.fn()
+    const second = vi.fn()
+    const stopFirst = onScrollToBottomRequest(first, 'session-a')
+    const stopSecond = onScrollToBottomRequest(second, 'session-a')
+
+    stopFirst()
+    requestScrollToBottom('session-a')
+
+    expect(first).not.toHaveBeenCalled()
+    expect(second).toHaveBeenCalledOnce()
+    stopSecond()
   })
 })

@@ -26,19 +26,14 @@ export function consumeWorkspaceChange(): { dirs: string[]; full: boolean } {
   return change
 }
 
-// Parent dir of an ABSOLUTE path (POSIX, `C:/…`, or `//server/share/…`); null
-// for a relative path we can't anchor to the tree — the caller treats null as
-// "rescan to be safe".
+// Parent dir of an ABSOLUTE path (POSIX or `C:/…`); null for a relative path we
+// can't anchor to the tree — the caller treats null as "rescan to be safe".
 function dirOf(path: string): null | string {
   const p = path.replace(/\\/g, '/').replace(/\/+$/, '')
-  const absolute = p.startsWith('/') || /^[a-z]:\//i.test(p) || p.startsWith('//')
+  const absolute = p.startsWith('/') || /^[a-z]:\//i.test(p)
   const slash = p.lastIndexOf('/')
 
-  if (!absolute || slash < 0) {
-    return null
-  }
-
-  return slash === 2 && /^[a-z]:\//i.test(p) ? p.slice(0, 3) : p.slice(0, slash)
+  return absolute && slash >= 0 ? p.slice(0, slash) : null
 }
 
 // Throttle so a burst of edits in one turn coalesces: fire on the leading edge

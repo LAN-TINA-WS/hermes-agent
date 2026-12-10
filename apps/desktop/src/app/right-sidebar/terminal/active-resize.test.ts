@@ -1,38 +1,34 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { beginLayoutTransition, endLayoutTransition } from '@/components/pane-shell/geometry'
-
 import { observeActiveTerminalResize } from './active-resize'
+import { installManualFrames } from './manual-frames.test-helper'
 
 afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-function installRaf() {
-  let nextId = 1
-  const frames = new Map<number, FrameRequestCallback>()
-
-  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => {
-    const id = nextId++
-    frames.set(id, callback)
-
-    return id
+it('runs one frame at a time and honors cancellation within a frame', () => {
+  const raf = installManualFrames()
+  const calls: string[] = []
+  requestAnimationFrame(() => {
+    calls.push('first')
+    cancelAnimationFrame(cancelled)
+    requestAnimationFrame(() => calls.push('next'))
   })
-  vi.stubGlobal('cancelAnimationFrame', (id: number) => frames.delete(id))
+  const cancelled = requestAnimationFrame(() => calls.push('cancelled'))
 
-  return {
-    flush() {
-      const pending = [...frames.entries()]
-      frames.clear()
-      pending.forEach(([, callback]) => callback(0))
-    },
-    pending: () => frames.size
-  }
-}
+  raf.flush()
+  expect(calls).toEqual(['first'])
+  expect(raf.pending()).toBe(1)
+  raf.flush()
+  expect(calls).toEqual(['first', 'next'])
+  expect(raf.pending()).toBe(0)
+})
 
 describe('observeActiveTerminalResize', () => {
   it('fits once on activation and coalesces later resize bursts', () => {
-    const raf = installRaf()
+    const raf = installManualFrames()
     const resize = { current: null as ResizeObserverCallback | null }
     const disconnect = vi.fn()
 
@@ -74,7 +70,7 @@ describe('observeActiveTerminalResize', () => {
   })
 
   it('cancels activation without fitting when hidden before the first frame', () => {
-    const raf = installRaf()
+    const raf = installManualFrames()
 
     vi.stubGlobal(
       'ResizeObserver',
@@ -99,7 +95,7 @@ describe('observeActiveTerminalResize', () => {
   })
 
   it('absorbs a real browser-style initial resize delivered after activation', () => {
-    const raf = installRaf()
+    const raf = installManualFrames()
     const resize = { current: null as ResizeObserverCallback | null }
 
     vi.stubGlobal(
@@ -133,7 +129,7 @@ describe('observeActiveTerminalResize', () => {
   })
 
   it('reuses a first-mount fit without fitting again on activation', () => {
-    const raf = installRaf()
+    const raf = installManualFrames()
 
     vi.stubGlobal(
       'ResizeObserver',
@@ -157,90 +153,5 @@ describe('observeActiveTerminalResize', () => {
 
     expect(onActivate).toHaveBeenCalledOnce()
     expect(onFit).not.toHaveBeenCalled()
-  })
-
-  it('defers resize fits during pane layout transitions and flushes once on settle', () => {
-    const raf = installRaf()
-    const resize = { current: null as ResizeObserverCallback | null }
-
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        constructor(callback: ResizeObserverCallback) {
-          resize.current = callback
-        }
-
-        disconnect = vi.fn()
-        observe = vi.fn()
-        unobserve = vi.fn()
-      } as unknown as typeof ResizeObserver
-    )
-
-    const onFit = vi.fn()
-
-    const dispose = observeActiveTerminalResize(document.createElement('div'), {
-      onActivate: vi.fn(),
-      onFit
-    })
-
-    raf.flush()
-    expect(onFit).toHaveBeenCalledTimes(1)
-
-    // Absorb initial browser ResizeObserver delivery.
-    resize.current?.([], {} as ResizeObserver)
-    expect(raf.pending()).toBe(0)
-
-    // While a docked pane is animating open/closed, intermediate resize ticks do not fit.
-    beginLayoutTransition()
-    resize.current?.([], {} as ResizeObserver)
-    resize.current?.([], {} as ResizeObserver)
-    expect(raf.pending()).toBe(0)
-    expect(onFit).toHaveBeenCalledTimes(1)
-
-    // Once the transition settles, a single coalesced fit fires.
-    endLayoutTransition()
-    expect(raf.pending()).toBe(1)
-    raf.flush()
-    expect(onFit).toHaveBeenCalledTimes(2)
-
-    dispose()
-  })
-
-  it('retains a resize or transition-end that arrives before the activation frame when fitOnActivate is false', () => {
-    const raf = installRaf()
-    const resize = { current: null as ResizeObserverCallback | null }
-
-    vi.stubGlobal(
-      'ResizeObserver',
-      class {
-        constructor(callback: ResizeObserverCallback) {
-          resize.current = callback
-        }
-
-        disconnect = vi.fn()
-        observe = vi.fn()
-        unobserve = vi.fn()
-      } as unknown as typeof ResizeObserver
-    )
-
-    const onFit = vi.fn()
-    beginLayoutTransition()
-
-    const dispose = observeActiveTerminalResize(document.createElement('div'), {
-      fitOnActivate: false,
-      onActivate: vi.fn(),
-      onFit
-    })
-
-    // Initial delivery absorbed, second delivery deferred while transitioning.
-    resize.current?.([], {} as ResizeObserver)
-    resize.current?.([], {} as ResizeObserver)
-    // Transition finishes BEFORE the activation rAF runs.
-    endLayoutTransition()
-
-    raf.flush()
-    expect(onFit).toHaveBeenCalledTimes(1)
-
-    dispose()
   })
 })

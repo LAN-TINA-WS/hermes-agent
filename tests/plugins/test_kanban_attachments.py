@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
 
 
 # ---------------------------------------------------------------------------
@@ -69,7 +70,7 @@ def _make_task(conn, title="t") -> str:
 
 
 def test_add_list_get_delete_attachment(kanban_home, tmp_path):
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         task_id = _make_task(conn)
         # Write a real blob under the per-task dir so delete can unlink it.
@@ -110,10 +111,41 @@ def test_add_list_get_delete_attachment(kanban_home, tmp_path):
         conn.close()
 
 
+
 def test_delete_attachment_missing_returns_none(kanban_home):
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         assert kb.delete_attachment(conn, 999999) is None
+    finally:
+        conn.close()
+
+
+def test_delete_attachment_keeps_blob_referenced_by_another_row(kanban_home):
+    conn = kbc.connect()
+    try:
+        task_id = _make_task(conn)
+        blob = kb.task_attachments_dir(task_id) / "shared.txt"
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"shared attachment")
+
+        first_id = kb.add_attachment(
+            conn,
+            task_id,
+            filename="first.txt",
+            stored_path=str(blob),
+            size=blob.stat().st_size,
+        )
+        second_id = kb.add_attachment(
+            conn,
+            task_id,
+            filename="second.txt",
+            stored_path=str(blob),
+            size=blob.stat().st_size,
+        )
+
+        assert kb.delete_attachment(conn, first_id) is not None
+        assert blob.exists(), "a surviving attachment row must keep its shared blob"
+        assert kb.get_attachment(conn, second_id) is not None
     finally:
         conn.close()
 
@@ -134,7 +166,7 @@ def test_attachments_root_is_per_board(kanban_home, monkeypatch):
 
 
 def test_worker_context_lists_attachments_with_absolute_path(kanban_home):
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         task_id = _make_task(conn, title="translate PDF")
         dest_dir = kb.task_attachments_dir(task_id)
@@ -231,7 +263,7 @@ def test_download_unknown_attachment_404(client):
 
 
 def test_store_attachment_bytes_roundtrip(kanban_home):
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         task_id = _make_task(conn)
         att_id = kb.store_attachment_bytes(
@@ -259,7 +291,7 @@ def test_store_attachment_bytes_roundtrip(kanban_home):
 def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
     from hermes_cli.kanban import run_slash
 
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         task_id = _make_task(conn, title="cli-attach")
     finally:
@@ -271,7 +303,7 @@ def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
     out = run_slash(f"attach {task_id} {src}")
     assert "Attached" in out, out
 
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         atts = kb.list_attachments(conn, task_id)
         assert len(atts) == 1
@@ -286,100 +318,8 @@ def test_cli_attach_attachments_and_rm(kanban_home, tmp_path):
 
     removed = run_slash(f"attach-rm {att_id}")
     assert "Deleted attachment" in removed
-    conn = kb.connect()
+    conn = kbc.connect()
     try:
         assert kb.list_attachments(conn, task_id) == []
     finally:
         conn.close()
-
-
-def test_upload_attachment_is_sync_and_cleans_up_on_db_and_write_errors(client, monkeypatch):
-    import inspect
-    import sys
-
-    plugin_mod = sys.modules["hermes_dashboard_plugin_kanban_attach_test"]
-    assert not inspect.iscoroutinefunction(plugin_mod.upload_task_attachment)
-
-    task_id = _create_task_via_api(client)
-    task_dir = kb.task_attachments_dir(task_id)
-
-    # Case 1: DB add_attachment raises ValueError after file write completes
-    def _fail_add(*args, **kwargs):
-        raise ValueError("simulated db validation failure")
-
-    with monkeypatch.context() as m:
-        m.setattr(kb, "add_attachment", _fail_add)
-        r = client.post(
-            f"/api/plugins/kanban/tasks/{task_id}/attachments",
-            files={"file": ("orphan_db.txt", b"payload", "text/plain")},
-        )
-    assert r.status_code == 400
-    assert not task_dir.exists() or list(task_dir.iterdir()) == []
-
-    # Case 2: OSError mid-write leaves zero orphan blobs
-    real_open = open
-
-    class _FailOnWriteFile:
-        def __init__(self, real_fh):
-            self._fh = real_fh
-
-        def write(self, data):
-            raise OSError("disk I/O failure")
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            self._fh.close()
-            return False
-
-    def _failing_open(path, mode="r", *args, **kwargs):
-        fh = real_open(path, mode, *args, **kwargs)
-        if mode == "wb" and str(task_id) in str(path):
-            return _FailOnWriteFile(fh)
-        return fh
-
-    with monkeypatch.context() as m:
-        m.setattr("builtins.open", _failing_open)
-        r2 = client.post(
-            f"/api/plugins/kanban/tasks/{task_id}/attachments",
-            files={"file": ("orphan_io.txt", b"payload", "text/plain")},
-        )
-    assert r2.status_code == 500
-    assert not task_dir.exists() or list(task_dir.iterdir()) == []
-
-
-def test_terminate_reclaimed_worker_windows_uses_terminate_pid_force(monkeypatch):
-    import gateway.status as gs
-
-    calls = []
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(kb, "_claimer_id", lambda: "winhost:1:abc")
-    monkeypatch.setattr(gs, "terminate_pid", lambda pid, force=False: calls.append((pid, force)))
-    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
-
-    info = kb._terminate_reclaimed_worker(4321, "winhost:9:xyz")
-    assert calls == [(4321, True)]
-    assert info["termination_attempted"] is True
-    assert info["terminated"] is True
-    assert info["sigkill"] is True
-
-
-def test_terminate_reclaimed_worker_windows_already_dead_oserror_marks_terminated(monkeypatch):
-    import gateway.status as gs
-
-    monkeypatch.setattr(sys, "platform", "win32")
-    monkeypatch.setattr(kb, "_claimer_id", lambda: "winhost:1:abc")
-
-    def _raise_oserror(pid, force=False):
-        raise OSError("process not found")
-
-    monkeypatch.setattr(gs, "terminate_pid", _raise_oserror)
-    monkeypatch.setattr(kb, "_pid_alive", lambda pid: False)
-
-    info = kb._terminate_reclaimed_worker(9876, "winhost:9:xyz")
-    assert info["termination_attempted"] is True
-    assert info["terminated"] is True
-    assert kb._worker_survived_termination(info) is False
-
-

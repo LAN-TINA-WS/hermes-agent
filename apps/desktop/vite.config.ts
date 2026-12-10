@@ -1,9 +1,45 @@
+import babel from '@rolldown/plugin-babel'
+import react, { reactCompilerPreset } from '@vitejs/plugin-react'
+import { defineConfig } from 'vite'
+
+/** React Compiler preset scoped to modules that can actually contain
+ *  components/hooks (JSX syntax or a react-ish import). The preset's default
+ *  code filter matches any PascalCase/use* declaration — effectively every TS
+ *  module — which made the babel pass parse all ~1.5k source files when only
+ *  ~750 are React-bearing. */
+function compilerPreset() {
+  const preset = reactCompilerPreset()
+  preset.rolldown.filter.code = /\/>|<\/|from\s*['"][^'"]*react/
+
+  return preset
+}
+
+/** The production renderer build memoizes this pass on disk (scripts/compiler-cache.mjs); the
+ *  lockfile and this config (the preset and its filter) pin the toolchain it keys on. The
+ *  cache lives under node_modules: ignored, and outside every freshness hash. */
+async function cachedCompilerPass(command: string) {
+  // Babel resolves the compiler preset's plugin from its cwd. Pin it here: the
+  // Webapp build runs Vite from the checkout root, which a fresh clone leaves
+  // without node_modules (its dependencies live in the private workspace).
+  return withCompilerCache(await babel({ cwd: __dirname, presets: [compilerPreset()] }), {
+    command,
+    cacheRoot: path.join(__dirname, 'node_modules/.cache/hermes-react-compiler'),
+    base: __dirname,
+    toolchain: [path.resolve(__dirname, '../../pnpm-lock.yaml'), fileURLToPath(import.meta.url)]
+  })
+}
+
 import fs from 'fs'
+import { createRequire } from 'module'
 import path from 'path'
+import { fileURLToPath } from 'url'
 
 import tailwindcss from '@tailwindcss/vite'
-import react from '@vitejs/plugin-react'
-import { defineConfig } from 'vite'
+
+import { withCompilerCache } from './scripts/compiler-cache.mjs'
+
+// The runner loads this as ESM without the default bundler's CJS globals.
+const __dirname: string = path.dirname(fileURLToPath(import.meta.url))
 
 // `hgui` symlinks a worktree's node_modules to the main checkout. Vite realpaths
 // those before enforcing server.fs.allow, so codicon/font assets resolve outside
@@ -26,6 +62,20 @@ const fsAllow = [
   )
 ]
 
+// React refuses to run when `react` and `react-dom` come from two different
+// installed copies ("Minified React error #527" — a blank window, since it
+// throws before the first paint). Both packages are pinned to one version in
+// this workspace's package.json, but npm hoisted whatever *it* considered
+// compatible to the monorepo root: a root dependency whose react peer is a
+// loose range (e.g. `^18 || ^19`) pulled the newest react up there, while
+// react-dom stayed at the pinned one. `^19.2.7` accepts `19.2.8`, so npm never
+// warned. Resolving from this workspace instead of a hardcoded root path yields
+// the versions declared here — pnpm links exactly those into the workspace,
+// so the pair can only ever match.
+const requireFromApp = createRequire(path.join(__dirname, 'vite.config.ts'))
+const reactDir = path.dirname(requireFromApp.resolve('react/package.json'))
+const reactDomDir = path.dirname(requireFromApp.resolve('react-dom/package.json'))
+
 // The dev-only render/state churn counters (src/debug) must be imported
 // STATICALLY above react-dom — react-dom captures the devtools hook at module
 // init, so a dynamic import lands too late and observes zero commits. A static
@@ -47,203 +97,6 @@ const emojibaseDir =
 
 const EMOJIBASE_PATH = /^[a-z-]+\/(data|messages|shortcodes\/emojibase)\.json$/
 
-// `@tabler/icons-react@3.44.0` declares `"module": "./dist/esm/tabler-icons-react.mjs"`,
-// which does not exist in the published package, forcing bundlers onto the
-// un-tree-shakeable 3.5 MB CJS bundle (all 6,146 icons). Rewrite named imports
-// from `@tabler/icons-react` to per-icon ESM modules — loading the published
-// per-icon `.mjs` when present and falling back to extracting the single icon
-// definition from the CJS bundle otherwise.
-const tablerDir =
-  real(path.resolve(__dirname, 'node_modules/@tabler/icons-react')) ??
-  real(path.resolve(__dirname, '../../node_modules/@tabler/icons-react'))
-
-const TABLER_VIRTUAL_PREFIX = '\0hermes-tabler-icon:'
-const TABLER_IMPORT_RE = /import\s*\{([^}]+)\}\s*from\s*['"]@tabler\/icons-react['"]\s*;?/g
-
-const tablerIconsEsm = () => {
-  let cjsRaw: string | null | undefined
-  const cjsIconCache = new Map<string, { args: string; node: string } | null>()
-
-  const lookupCjsIcon = (iconName: string): { args: string; node: string } | null => {
-    if (cjsIconCache.has(iconName)) {
-      return cjsIconCache.get(iconName) ?? null
-    }
-
-    if (cjsRaw === undefined) {
-      const cjsPath = tablerDir ? path.join(tablerDir, 'dist', 'cjs', 'tabler-icons-react.cjs') : null
-      cjsRaw = cjsPath && fs.existsSync(cjsPath) ? fs.readFileSync(cjsPath, 'utf8') : null
-    }
-
-    if (!cjsRaw) {
-      cjsIconCache.set(iconName, null)
-
-      return null
-    }
-
-    const marker = `const ${iconName} = createReactComponent(`
-    const declPos = cjsRaw.indexOf(marker)
-
-    if (declPos === -1) {
-      cjsIconCache.set(iconName, null)
-
-      return null
-    }
-
-    const declEnd = cjsRaw.indexOf(');', declPos + marker.length)
-
-    if (declEnd === -1) {
-      cjsIconCache.set(iconName, null)
-
-      return null
-    }
-
-    const rawArgs = cjsRaw.slice(declPos + marker.length, declEnd)
-    const nodePos = cjsRaw.lastIndexOf('const __iconNode', declPos)
-
-    if (nodePos === -1) {
-      cjsIconCache.set(iconName, null)
-
-      return null
-    }
-
-    const eqPos = cjsRaw.indexOf(' = ', nodePos)
-    const nodeEnd = cjsRaw.indexOf(';', eqPos)
-
-    if (eqPos === -1 || nodeEnd === -1 || nodeEnd > declPos) {
-      cjsIconCache.set(iconName, null)
-
-      return null
-    }
-
-    const nodeVar = cjsRaw.slice(nodePos + 'const '.length, eqPos).trim()
-    const node = cjsRaw.slice(eqPos + 3, nodeEnd).trim()
-    const entry = { args: rawArgs.replace(nodeVar, '__iconNode'), node }
-    cjsIconCache.set(iconName, entry)
-
-    return entry
-  }
-
-  return {
-    name: 'hermes:tabler-icons-esm',
-    enforce: 'pre' as const,
-    resolveId(source: string) {
-      if (source.startsWith(TABLER_VIRTUAL_PREFIX)) {
-        return source
-      }
-
-      return null
-    },
-    load(id: string) {
-      if (!id.startsWith(TABLER_VIRTUAL_PREFIX) || !tablerDir) {
-        return null
-      }
-
-      const iconName = id.slice(TABLER_VIRTUAL_PREFIX.length)
-      const createComponentPath = path.join(tablerDir, 'dist', 'esm', 'createReactComponent.mjs').replace(/\\/g, '/')
-      const esmIconPath = path.join(tablerDir, 'dist', 'esm', 'icons', `${iconName}.mjs`)
-
-      if (fs.existsSync(esmIconPath)) {
-        const esmSource = fs.readFileSync(esmIconPath, 'utf8')
-
-        return esmSource.replace(
-          /from\s+['"]\.\.\/createReactComponent\.mjs['"]/,
-          `from ${JSON.stringify(createComponentPath)}`
-        )
-      }
-
-      const entry = lookupCjsIcon(iconName)
-
-      if (!entry) {
-        return null
-      }
-
-      return [
-        `import createReactComponent from ${JSON.stringify(createComponentPath)};`,
-        `const __iconNode = ${entry.node};`,
-        `export default /*#__PURE__*/ createReactComponent(${entry.args});`
-      ].join('\n')
-    },
-    transform: {
-      filter: {
-        code: '@tabler/icons-react',
-        id: /\.[cm]?[jt]sx?$/
-      },
-      handler(code: string, id: string) {
-        if (!tablerDir || id.includes('node_modules')) {
-          return null
-        }
-
-        let changed = false
-
-        const rewritten = code.replace(TABLER_IMPORT_RE, (full, body: string) => {
-          const specs = body
-            .split(',')
-            .map(part => part.trim())
-            .filter(Boolean)
-
-          const lines: string[] = []
-          const keptTypes: string[] = []
-
-          for (const spec of specs) {
-            if (spec.startsWith('type ')) {
-              keptTypes.push(spec)
-
-              continue
-            }
-
-            const match = /^([A-Za-z0-9_$]+)(?:\s+as\s+([A-Za-z0-9_$]+))?$/.exec(spec)
-
-            if (!match) {
-              return full
-            }
-
-            const [, imported, local = imported] = match
-
-            if (!imported.startsWith('Icon')) {
-              return full
-            }
-
-            lines.push(`import ${local} from ${JSON.stringify(TABLER_VIRTUAL_PREFIX + imported)};`)
-          }
-
-          if (lines.length === 0) {
-            return full
-          }
-
-          changed = true
-
-          if (keptTypes.length > 0) {
-            lines.unshift(`import { ${keptTypes.join(', ')} } from '@tabler/icons-react';`)
-          }
-
-          return lines.join('\n')
-        })
-
-        return changed ? { code: rewritten, map: null } : null
-      }
-    }
-  }
-}
-
-const assertBootPreloads = () => ({
-  name: 'hermes:assert-boot-preloads',
-  generateBundle(_options: unknown, bundle: Record<string, { type: string; source?: string | Uint8Array }>) {
-    const htmlAsset = bundle['index.html']
-
-    if (!htmlAsset || htmlAsset.type !== 'asset' || typeof htmlAsset.source !== 'string') {
-      return
-    }
-
-    const forbidden = [...htmlAsset.source.matchAll(/(?:href|src)="\.\/assets\/([^"]+)"/g)]
-      .map(match => match[1])
-      .filter(name => /^(mermaid|shiki|katex)-.+\.js$/i.test(name))
-
-    if (forbidden.length > 0) {
-      throw new Error(`Boot bundle regression: dist/index.html eagerly references lazy chunks: ${forbidden.join(', ')}`)
-    }
-  }
-})
-
 const emojibaseAssets = () => ({
   name: 'hermes:emojibase-assets',
   configureServer(server: {
@@ -255,10 +108,12 @@ const emojibaseAssets = () => ({
       if (!emojibaseDir || !EMOJIBASE_PATH.test(rel)) {
         return next()
       }
+
       fs.readFile(path.join(emojibaseDir, rel), (err: unknown, buf: Buffer) => {
         if (err) {
           return next()
         }
+
         res.setHeader('Content-Type', 'application/json')
         res.setHeader('Cache-Control', 'public, max-age=31536000, immutable')
         res.end(buf)
@@ -282,7 +137,7 @@ const emojibaseAssets = () => ({
 
 export default defineConfig(({ command }) => ({
   base: './',
-  plugins: [tablerIconsEsm(), react(), tailwindcss(), emojibaseAssets(), assertBootPreloads()],
+  plugins: [react(), cachedCompilerPass(command), tailwindcss(), emojibaseAssets()],
   css: {
     // Pin an explicit (empty) PostCSS config. Tailwind is handled entirely by
     // `@tailwindcss/vite`, so the renderer needs no PostCSS plugins — and
@@ -297,6 +152,9 @@ export default defineConfig(({ command }) => ({
     postcss: { plugins: [] }
   },
   build: {
+    // Validate the packaged generation with metadata checks at launch, without
+    // reading every lazy vendor chunk (and triggering on-access AV scans).
+    manifest: 'renderer-manifest.json',
     // The renderer intentionally ships FEW chunks (not one, not thousands):
     //   · `codeSplitting: false` (the old setup) inlines every `lazy()` /
     //     dynamic import into the entry, so heavyweight lazy-only deps
@@ -316,10 +174,22 @@ export default defineConfig(({ command }) => ({
             // Shared foundations FIRST (first match wins): an unmatched
             // module shared by the entry and a heavy chunk gets merged INTO
             // the heavy chunk, and the entry then statically imports 19 MB of
-            // shiki or 3 MB of mermaid just to reach react/preload-helper/hast
-            // utils — putting the heavy chunk right back on the boot path.
-            { name: 'vendor-preload', test: /vite[\\/]preload-helper|preload-helper/ },
-            { name: 'vendor-react', test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            // shiki just to reach react/hast utils — putting the heavy chunk
+            // right back on the boot path.
+            //
+            // @tanstack/react-query is here for the same reason react-router
+            // is: it carries MODULE-LEVEL context (QueryClientContext) that
+            // the entry's QueryClientProvider and every lazy chunk's useQuery
+            // must share. Left to rolldown's merge heuristics, an unmatched
+            // shared module can be inlined into a lazy chunk — the packaged
+            // app then runs TWO react-query runtimes, the provider's context
+            // is invisible to the other copy, and useQuery throws "No
+            // QueryClient set, use QueryClientProvider to set one" on the
+            // launch path (#95560). Grouping it forces one shared instance.
+            {
+              name: 'vendor-react',
+              test: /node_modules[\\/](react|react-dom|scheduler|react-router|@tanstack[\\/]react-query)[\\/]/
+            },
             {
               name: 'vendor-md',
               test: /node_modules[\\/](property-information|hast-util-[^\\/]+|mdast-util-[^\\/]+|micromark[^\\/]*|unist-util-[^\\/]+|vfile[^\\/]*|unified|stringify-entities|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|devlop|style-to-js|style-to-object|clsx)[\\/]/
@@ -328,19 +198,16 @@ export default defineConfig(({ command }) => ({
             // heavy groups for the same boot-path reason.
             {
               name: 'vendor-util',
-              test: /node_modules[\\/](lodash-es|es-toolkit|uuid|dayjs|d3-array|d3-color|d3-force|d3-interpolate|d3-time[^\\/]*|dompurify|stylis)[\\/]/
+              test: /node_modules[\\/](lodash-es|es-toolkit|dayjs|d3-array|d3-color|d3-force|d3-interpolate|d3-time[^\\/]*|dompurify)[\\/]/
             },
             // One chunk per heavyweight, lazy-only library family.
-            {
-              name: 'mermaid',
-              test: /node_modules[\\/](mermaid|cytoscape|dagre|khroma|elkjs|d3|d3-[^\\/]+|@mermaid-js)[\\/]/
-            },
-            // Keep `@shikijs/langs/*` out of the core shiki chunk so grammars
-            // stay individually lazy-loaded on first use instead of inflating
-            // the core chunk.
+            // @streamdown/code lives WITH shiki because it statically imports
+            // the full shiki bundle. Pele (mermaid fences) is deliberately not
+            // grouped: `pele/lazy` keeps each diagram type in its own small
+            // chunk, and a group would merge them back into one.
             {
               name: 'shiki',
-              test: /node_modules[\\/](shiki|@shikijs[\\/](?:core|engine-javascript|primitive|vscode-textmate|themes|types)|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
+              test: /node_modules[\\/](shiki|@shikijs|react-shiki|@streamdown[\\/]code|oniguruma-to-es|oniguruma-parser|regex(-[^\\/]+)?)[\\/]/
             },
             { name: 'katex', test: /node_modules[\\/]katex[\\/]/ }
           ]
@@ -348,22 +215,50 @@ export default defineConfig(({ command }) => ({
       }
     }
   },
+  // driver.js only enters the graph through the tour's DYNAMIC import chain
+  // (lib/tour/run-tour.ts), so the dep scanner never sees it at startup. Left
+  // alone, first use registers it as a missing dep at runtime — which (a)
+  // esbuild-prebundles the `?raw` IIFE import as a JS module, breaking the
+  // raw-text transform ("does not provide an export named 'default'"), and
+  // (b) triggers Vite's "new dependencies optimized" full page reload mid-
+  // session. It's pure ESM with no CJS deps, so serving it unoptimized is
+  // free. Query and bare forms all listed — exclusion matches exact ids.
+  optimizeDeps: {
+    exclude: [
+      'driver.js',
+      'driver.js/dist/driver.js.iife.js',
+      'driver.js/dist/driver.js.iife.js?raw',
+      'driver.js/dist/driver.css?raw'
+    ]
+  },
   resolve: {
     alias: {
       '@/debug/dev-only': debugEntry(command, process.env as Record<string, string>),
-      ...(process.env.VITEST
-        ? { '@/i18n/test-locales': path.resolve(__dirname, './src/i18n/test-locales.vitest.ts') }
-        : {}),
       '@': path.resolve(__dirname, './src'),
       '@hermes/plugin-sdk': path.resolve(__dirname, './src/sdk/index.ts'),
       '@hermes/shared/billing': path.resolve(__dirname, '../shared/src/billing-types.ts'),
+      '@hermes/shared/color': path.resolve(__dirname, '../shared/src/color.ts'),
       '@hermes/shared': path.resolve(__dirname, '../shared/src'),
-      react: path.resolve(__dirname, '../../node_modules/react'),
-      'react-dom': path.resolve(__dirname, '../../node_modules/react-dom'),
-      'react/jsx-dev-runtime': path.resolve(__dirname, '../../node_modules/react/jsx-dev-runtime.js'),
-      'react/jsx-runtime': path.resolve(__dirname, '../../node_modules/react/jsx-runtime.js')
+      // The tour tool's preview surface injects driver.js's prebuilt IIFE into
+      // the pane's guest page as raw source; the package's exports map doesn't
+      // expose that dist file (nor ./package.json), so resolve the main entry
+      // (dist/driver.js.cjs) and point at its sibling. Both keys on purpose:
+      // alias matching is exact, and the id reaches it with the `?raw` query
+      // still attached in dev but stripped in some build paths.
+      'driver.js/dist/driver.js.iife.js?raw': `${path.join(
+        path.dirname(requireFromApp.resolve('driver.js')),
+        'driver.js.iife.js'
+      )}?raw`,
+      'driver.js/dist/driver.js.iife.js': path.join(
+        path.dirname(requireFromApp.resolve('driver.js')),
+        'driver.js.iife.js'
+      ),
+      react: reactDir,
+      'react-dom': reactDomDir,
+      'react/jsx-dev-runtime': path.join(reactDir, 'jsx-dev-runtime.js'),
+      'react/jsx-runtime': path.join(reactDir, 'jsx-runtime.js')
     },
-    dedupe: ['react', 'react-dom']
+    dedupe: ['react', 'react-dom', 'react-router', '@tanstack/react-query']
   },
   server: {
     host: '127.0.0.1',

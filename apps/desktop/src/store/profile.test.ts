@@ -6,27 +6,49 @@ import type { ProfileInfo } from '@/types/hermes'
 
 // Keep profile.ts's side-effecting imports inert: the gateway socket layer and
 // the REST query client must not run for real in a unit test.
-const ensureGatewayForProfile = vi.fn(async (_profile?: string) => undefined)
+const ensureGatewayForProfile = vi.fn(async (_profile: string) => undefined)
+const ensureGatewayForAgent = vi.fn(async (_connectionId: string, _profile: string) => undefined)
 const openGatewayForProfile = vi.fn(async (_profile: string) => undefined)
-const $gateway = atom<unknown>({ id: 'live-socket' })
+const openGatewayForAgent = vi.fn(async (_connectionId: null | string, _profile: string) => undefined)
+const activeGatewayConnectionId = vi.fn((): null | string => null)
+const $gateway = atom<unknown>({ id: 'live-socket', connectionState: 'open' })
 const resetStarmapGraph = vi.fn()
 
-vi.mock('@/store/gateway', () => ({ $gateway, ensureGatewayForProfile, openGatewayForProfile }))
+vi.mock('@/store/gateway', () => ({
+  $gateway,
+  activeGateway: () => null,
+  activeGatewayConnectionId,
+  // Activation now verifies the socket's route before publishing the profile.
+  activeGatewayProfileKey: () => ensureGatewayForProfile.mock.lastCall?.[0] ?? $activeGatewayProfile.get(),
+  ensureGatewayForAgent,
+  ensureGatewayForProfile,
+  openGatewayForAgent,
+  openGatewayForProfile
+}))
 vi.mock('@/hermes', () => ({
   getProfiles: vi.fn(async () => ({ profiles: [] })),
   setApiRequestProfile: vi.fn()
 }))
 vi.mock('@/lib/query-client', () => ({ invalidateProfileScopedQueries: vi.fn() }))
-vi.mock('@/store/starmap', () => ({ resetStarmapGraph }))
+vi.mock('@/store/starmap', () => ({ reloadOpenStarmapGraph: vi.fn(), resetStarmapGraph }))
 
 const {
   $activeGatewayProfile,
-  $gatewaySwapTarget,
   $profiles,
   ensureGatewayProfile,
+  invalidateProfileListFetches,
+  newSessionInProfile,
   prewarmProfileBackend,
-  refreshProfiles
+  prewarmProfilePick,
+  profileLabel,
+  refreshProfiles,
+  selectProfile
 } = await import('./profile')
+
+const { $projectScope, ALL_PROJECTS } = await import('./project-scope')
+const { $projectTree, resolveNewSessionCwd } = await import('./projects')
+
+const { $connectionsRegistry } = await import('@/store/connection-registry-state')
 
 const { $connection } = await import('./session')
 const { invalidateProfileScopedQueries } = await import('@/lib/query-client')
@@ -54,7 +76,7 @@ beforeEach(() => {
   getConnection.mockReset()
   ensureGatewayForProfile.mockClear()
   openGatewayForProfile.mockClear()
-  $gateway.set({ id: 'live-socket' })
+  $gateway.set({ id: 'live-socket', connectionState: 'open' })
   $activeGatewayProfile.set('default')
   $connection.set(localConn())
   $profiles.set([])
@@ -66,6 +88,13 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllGlobals()
   $connection.set(null)
+})
+
+it('labels the untouched default profile as Hermes without changing its id', () => {
+  expect(profileLabel({ name: 'default' })).toBe('Hermes')
+  expect(profileLabel({ display_name: '   ', name: 'default' })).toBe('Hermes')
+  expect(profileLabel({ display_name: 'Home', name: 'default' })).toBe('Home')
+  expect(profileLabel({ name: 'research' })).toBe('research')
 })
 
 describe('ensureGatewayProfile → $connection sync (#46651)', () => {
@@ -114,6 +143,17 @@ describe('ensureGatewayProfile → $connection sync (#46651)', () => {
     expect(ensureGatewayForProfile).not.toHaveBeenCalled()
     expect($connection.get()?.mode).toBe('remote')
   })
+
+  it('reconnects when the target profile is active but its gateway socket is closed', async () => {
+    $activeGatewayProfile.set('vps-remote')
+    $connection.set(remoteConn())
+    $gateway.set({ connectionState: 'closed' })
+    getConnection.mockResolvedValue(remoteConn())
+
+    await ensureGatewayProfile('vps-remote')
+
+    expect(ensureGatewayForProfile).toHaveBeenCalledWith('vps-remote')
+  })
 })
 
 describe('profile-scoped cache invalidation', () => {
@@ -142,6 +182,27 @@ describe('prewarmProfileBackend (hover-intent pool spawn)', () => {
     expect(openGatewayForProfile).not.toHaveBeenCalled()
   })
 
+  // #89756: SSH sources are connect-on-demand — a hover-warm on an SSH row
+  // dialed the tunnel and spawned an isolated remote backend per bot.
+  it('never dials an SSH registry source; a same-box Remote gateway still warms', () => {
+    openGatewayForAgent.mockClear()
+    $connectionsRegistry.set({
+      version: 2,
+      primary: 'shell',
+      secureTokenStorage: true,
+      connections: [
+        { id: 'shell', kind: 'ssh', label: 'Shell', host: 'box', tokenSet: false, tokenPreview: '' },
+        { id: 'gateway', kind: 'remote', label: 'Gateway', url: 'http://box:8642', tokenSet: true, tokenPreview: '…' }
+      ]
+    })
+
+    prewarmProfileBackend('dax', 'shell')
+    prewarmProfileBackend('dax', 'gateway')
+
+    expect(openGatewayForAgent.mock.calls).toEqual([['gateway', 'dax']])
+    expect(openGatewayForProfile).not.toHaveBeenCalled()
+  })
+
   it('throttles repeat pre-warms for the same profile within the interval', () => {
     prewarmProfileBackend('warm-throttle-a')
     prewarmProfileBackend('warm-throttle-a')
@@ -157,9 +218,42 @@ describe('prewarmProfileBackend (hover-intent pool spawn)', () => {
 
     expect(() => prewarmProfileBackend('warm-failing')).not.toThrow()
   })
+
+  // A hover-warm on a current-source pick must dial the pair the click will:
+  // the bare name resolved on the legacy door, so hovering a remote source's
+  // `default` spawned This device's default instead (#100098 review).
+  it('warms the same (connection, profile) a current-source pick activates', async () => {
+    activeGatewayConnectionId.mockReturnValue('gateway')
+    $activeGatewayProfile.set('research')
+    openGatewayForAgent.mockClear()
+    ensureGatewayForAgent.mockClear()
+
+    try {
+      prewarmProfilePick('default')
+      selectProfile('default')
+      await vi.waitFor(() => expect(ensureGatewayForAgent).toHaveBeenCalled())
+
+      expect(openGatewayForProfile).not.toHaveBeenCalled()
+      expect(openGatewayForAgent.mock.calls.map(([connection, name]) => [connection, name])).toEqual(
+        ensureGatewayForAgent.mock.calls.map(([connection, name]) => [connection, name])
+      )
+    } finally {
+      activeGatewayConnectionId.mockReturnValue(null)
+    }
+  })
 })
 
 describe('refreshProfiles shared rail list (#49289)', () => {
+  beforeEach(() => {
+    vi.mocked(getProfiles).mockReset()
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    vi.clearAllTimers()
+    vi.useRealTimers()
+  })
+
   it('removes a deleted profile from the shared $profiles cache after Manage Profiles refreshes', async () => {
     $profiles.set([profile('default', true), profile('test1')])
     vi.mocked(getProfiles).mockResolvedValueOnce({ profiles: [profile('default', true)] })
@@ -169,174 +263,163 @@ describe('refreshProfiles shared rail list (#49289)', () => {
     expect($profiles.get().map(profile => profile.name)).toEqual(['default'])
   })
 
-  it('leaves the shared $profiles cache intact when the refresh fails', async () => {
+  it('publishes the unfinished profile deletes the backend lists beside its profiles', async () => {
+    const { $unfinishedProfileDeletes, refreshProfiles } = await import('./profile')
+    const gone = { message: 'Deletion of profile gone did not finish', name: 'gone', path: '/p/gone' }
+    vi.mocked(getProfiles).mockResolvedValueOnce({ profiles: [profile('default', true)], unfinished_deletes: [gone] })
+
+    await refreshProfiles()
+    expect($unfinishedProfileDeletes.get()).toEqual([gone])
+
+    vi.mocked(getProfiles).mockResolvedValueOnce({ profiles: [profile('default', true)] })
+    await refreshProfiles()
+    expect($unfinishedProfileDeletes.get()).toEqual([])
+  })
+
+  it('recovers from transient failures and writes the returned profile list (#70679)', async () => {
+    // Global remote mode: the refresh fires while the remote HTTP proxy is still
+    // routing, so the first attempts fail and a later one succeeds. The retry
+    // backoff is 500ms then 1000ms (refreshProfiles retries twice on failure).
+    $profiles.set([])
+    vi.mocked(getProfiles)
+      .mockRejectedValueOnce(new Error('backend unavailable'))
+      .mockRejectedValueOnce(new Error('backend unavailable'))
+      .mockResolvedValueOnce({ profiles: [profile('default', true), profile('healthops')] })
+
+    const refresh = refreshProfiles()
+    await vi.advanceTimersByTimeAsync(500)
+    await vi.advanceTimersByTimeAsync(1000)
+    await expect(refresh).resolves.toHaveLength(2)
+
+    expect(vi.mocked(getProfiles)).toHaveBeenCalledTimes(3)
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'healthops'])
+  })
+
+  it('shares one retry chain across concurrent callers (single-flight)', async () => {
+    // Gateway open fires both useBackgroundSync and the activeGatewayProfile
+    // effect at once; both callers must ride the same chain, not double it.
+    $profiles.set([])
+    vi.mocked(getProfiles)
+      .mockRejectedValueOnce(new Error('backend unavailable'))
+      .mockResolvedValueOnce({ profiles: [profile('default', true), profile('healthops')] })
+
+    const first = refreshProfiles()
+    const second = refreshProfiles()
+    await vi.advanceTimersByTimeAsync(500)
+    await expect(first).resolves.toHaveLength(2)
+    await expect(second).resolves.toHaveLength(2)
+
+    expect(vi.mocked(getProfiles)).toHaveBeenCalledTimes(2)
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'healthops'])
+  })
+
+  it('leaves the shared $profiles cache intact when every retry fails', async () => {
     $profiles.set([profile('default', true), profile('test1')])
-    vi.mocked(getProfiles).mockRejectedValueOnce(new Error('backend unavailable'))
+    vi.mocked(getProfiles).mockRejectedValue(new Error('backend unavailable'))
 
-    await expect(refreshProfiles()).rejects.toThrow('backend unavailable')
+    const refresh = refreshProfiles()
+    const rejection = expect(refresh).rejects.toThrow('backend unavailable')
+    await vi.advanceTimersByTimeAsync(500)
+    await vi.advanceTimersByTimeAsync(1000)
+    await rejection
 
+    expect(vi.mocked(getProfiles)).toHaveBeenCalledTimes(3)
     expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'test1'])
   })
 })
 
-describe('ensureGatewayProfile concurrency serialization (T5-P1-5)', () => {
-  function deferred<T = void>() {
-    let resolve!: (value: T) => void
-    let reject!: (reason?: unknown) => void
-    const promise = new Promise<T>((res, rej) => {
-      resolve = res
-      reject = rej
-    })
+describe('stale profile-list fetches across a backend switch (#85731)', () => {
+  it('a late response from the previous backend cannot clobber the new backend list', async () => {
+    // The disappearing-rail mechanism: /api/profiles is in flight against
+    // backend A when the user applies a different remote/Cloud connection.
+    // The soft re-home fetches backend B's list, then A's late (often empty /
+    // default-only) response lands LAST and collapses the rail.
+    let resolveOld: (value: { profiles: ProfileInfo[] }) => void = () => undefined
+    vi.mocked(getProfiles).mockImplementationOnce(() => new Promise(resolve => (resolveOld = resolve)))
 
-    return { promise, reject, resolve }
+    const oldFetch = refreshProfiles() // in flight against backend A
+
+    // Connection apply → soft re-home strands in-flight fetches...
+    invalidateProfileListFetches()
+
+    // ...and the new backend's list arrives.
+    vi.mocked(getProfiles).mockResolvedValueOnce({
+      profiles: [profile('default', true), profile('eric'), profile('coder')]
+    })
+    await refreshProfiles()
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'eric', 'coder'])
+
+    // Backend A's stale response finally lands: it must NOT overwrite $profiles.
+    resolveOld({ profiles: [profile('default', true)] })
+    await oldFetch
+
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'eric', 'coder'])
+  })
+
+  it('a normal refresh still writes the cache after prior invalidations', async () => {
+    invalidateProfileListFetches()
+    vi.mocked(getProfiles).mockResolvedValueOnce({ profiles: [profile('default', true), profile('solo')] })
+
+    await refreshProfiles()
+
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'solo'])
+  })
+
+  it('strands in-flight fetches when the active gateway profile swaps backends', async () => {
+    // Sibling site of the same class: a live profile swap moves /api/profiles
+    // routing to another backend mid-fetch. The $activeGatewayProfile
+    // subscriber must bump the epoch exactly like the connection-apply wipe.
+    let resolveOld: (value: { profiles: ProfileInfo[] }) => void = () => undefined
+    vi.mocked(getProfiles).mockImplementationOnce(() => new Promise(resolve => (resolveOld = resolve)))
+
+    const oldFetch = refreshProfiles() // in flight against the old profile's backend
+
+    $activeGatewayProfile.set('coder') // swap → subscriber invalidates
+
+    vi.mocked(getProfiles).mockResolvedValueOnce({
+      profiles: [profile('default', true), profile('coder')]
+    })
+    await refreshProfiles()
+
+    resolveOld({ profiles: [] })
+    await oldFetch
+
+    expect($profiles.get().map(profile => profile.name)).toEqual(['default', 'coder'])
+  })
+})
+
+describe("profile switch leaves the previous profile's project (#54990)", () => {
+  const enterDefaultProfileProject = () => {
+    $projectTree.set([{ id: 'p_app1', label: 'app1', path: '/work/app1', repos: [] } as never])
+    $projectScope.set('p_app1')
   }
 
-  it('serializes 3-way concurrent swaps (A -> B -> C) without overlapping or corrupting $connection', async () => {
-    const events: string[] = []
-    const dA = deferred()
-    const dB = deferred()
-    const dC = deferred()
-
-    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
-      events.push(`start:${profile}`)
-
-      if (profile === 'A') {
-        await dA.promise
-      } else if (profile === 'B') {
-        await dB.promise
-      } else if (profile === 'C') {
-        await dC.promise
-      }
-
-      events.push(`end:${profile}`)
-    })
-
-    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
-
-    const pA = ensureGatewayProfile('A')
-    const pB = ensureGatewayProfile('B')
-    const pC = ensureGatewayProfile('C')
-
-    await Promise.resolve()
-    expect(events).toEqual(['start:A'])
-    expect($gatewaySwapTarget.get()).toBe('A')
-
-    dA.resolve()
-    await pA
-    // B starts only after A completely finishes (including syncConnectionToActiveProfile).
-    await Promise.resolve()
-    expect(events).toEqual(['start:A', 'end:A', 'start:B'])
-    expect($gatewaySwapTarget.get()).toBe('B')
-
-    dB.resolve()
-    await pB
-    await Promise.resolve()
-    expect(events).toEqual(['start:A', 'end:A', 'start:B', 'end:B', 'start:C'])
-    expect($gatewaySwapTarget.get()).toBe('C')
-
-    dC.resolve()
-    await pC
-
-    expect(events).toEqual(['start:A', 'end:A', 'start:B', 'end:B', 'start:C', 'end:C'])
-    expect($activeGatewayProfile.get()).toBe('C')
-    expect($connection.get()?.profile).toBe('C')
-    expect($gatewaySwapTarget.get()).toBeNull()
+  afterEach(() => {
+    $projectScope.set(ALL_PROJECTS)
+    $projectTree.set([])
   })
 
-  it('does not short-circuit switch-back (default -> B -> default) while B is in flight', async () => {
-    const dB = deferred()
-    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
-      if (profile === 'B') {
-        await dB.promise
-      }
-    })
-    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+  it.each([
+    ['selectProfile', selectProfile],
+    ['newSessionInProfile', newSessionInProfile]
+  ])('%s to another profile does not root the fresh draft in the old project', (_name, open) => {
+    enterDefaultProfileProject()
+    expect(resolveNewSessionCwd()).toBe('')
 
-    const pB = ensureGatewayProfile('B')
-    const pBack = ensureGatewayProfile('default')
+    // The gateway swap is async: the old profile's project tree is still loaded
+    // when the fresh draft resolves its cwd.
+    open('sinan')
 
-    await Promise.resolve()
-    dB.resolve()
-    await Promise.all([pB, pBack])
-
-    expect(ensureGatewayForProfile.mock.calls.map(args => args[0])).toEqual(['B', 'default'])
-    expect($activeGatewayProfile.get()).toBe('default')
-    expect($connection.get()?.profile).toBe('default')
+    expect($projectScope.get()).toBe(ALL_PROJECTS)
+    expect(resolveNewSessionCwd()).not.toBe('/work/app1')
   })
 
-  it('deduplicates queued duplicate targets (A -> B -> B)', async () => {
-    const dA = deferred()
-    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
-      if (profile === 'A') {
-        await dA.promise
-      }
-    })
-    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
+  it('keeps the entered project scope, but a new chat still starts in Home', () => {
+    enterDefaultProfileProject()
 
-    const pA = ensureGatewayProfile('A')
-    const pB1 = ensureGatewayProfile('B')
-    const pB2 = ensureGatewayProfile('B')
+    newSessionInProfile('default')
 
-    dA.resolve()
-    await Promise.all([pA, pB1, pB2])
-
-    expect(ensureGatewayForProfile.mock.calls.map(args => args[0])).toEqual(['A', 'B'])
-    expect($activeGatewayProfile.get()).toBe('B')
-  })
-
-  it('isolates errors and guards finally with identity check so queued B proceeds cleanly', async () => {
-    const dA = deferred()
-    const dB = deferred()
-
-    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
-      if (profile === 'A') {
-        await dA.promise
-      } else if (profile === 'B') {
-        await dB.promise
-      }
-    })
-    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
-
-    const pA = ensureGatewayProfile('A')
-    const pB = ensureGatewayProfile('B')
-
-    dA.reject(new Error('spawn A failed'))
-    await expect(pA).rejects.toThrow('spawn A failed')
-
-    await Promise.resolve()
-    expect($gatewaySwapTarget.get()).toBe('B')
-
-    dB.resolve()
-    await pB
-
-    expect($activeGatewayProfile.get()).toBe('B')
-    expect($gatewaySwapTarget.get()).toBeNull()
-  })
-
-  it('null/empty profile waits until all queued multi-step swaps settle', async () => {
-    const dA = deferred()
-    const dB = deferred()
-    let settledOrder: string[] = []
-
-    ensureGatewayForProfile.mockImplementation(async (profile?: string) => {
-      if (profile === 'A') {
-        await dA.promise
-      } else if (profile === 'B') {
-        await dB.promise
-      }
-    })
-    getConnection.mockImplementation(async profile => localConn({ profile: profile ?? 'default' }))
-
-    const pA = ensureGatewayProfile('A').then(() => settledOrder.push('A'))
-    const pB = ensureGatewayProfile('B').then(() => settledOrder.push('B'))
-    const pNull = ensureGatewayProfile(null).then(() => settledOrder.push('null'))
-
-    dA.resolve()
-    await pA
-    expect(settledOrder).toEqual(['A'])
-
-    dB.resolve()
-    await Promise.all([pB, pNull])
-    expect(settledOrder).toEqual(['A', 'B', 'null'])
+    expect($projectScope.get()).toBe('p_app1')
+    expect(resolveNewSessionCwd()).toBe('')
   })
 })

@@ -1,15 +1,23 @@
-import { type Locale, type ToolTitleKey, TRANSLATIONS } from '@/i18n'
-import { getRuntimeI18nLocale, translateFrom } from '@/i18n/runtime'
+import { stripAnsi } from '@hermes/shared/ansi'
+
+import { type ToolTitleKey, translateNow } from '@/i18n'
 import { normalizeExternalUrl } from '@/lib/external-link'
+import { isLocalFilesystemImageTarget, mediaKind } from '@/lib/media'
+import { shellCopy } from '@/lib/shell-copy'
 import { summarizeShellCommand } from '@/lib/summarize-command'
-import { capitalize, normalize } from '@/lib/text'
-import { intlLocaleTag } from '@/lib/time'
+import { capitalize, firstStringField, normalize } from '@/lib/text'
+import { CONNECTION_CARD_KEY, isCardTool, isFileEditTool, isSilentTool } from '@/lib/tool-render-class'
+import { envelopeErrorText, toolResultRecord } from '@/lib/tool-result-metadata'
 import { extractToolErrorMessage, formatToolResultSummary } from '@/lib/tool-result-summary'
 
+import { skillActivityTitle } from '../skill-activity'
+
 import {
+  browserExecStepLabel,
   compactPreview,
   contextValue,
   formatDurationSeconds,
+  isNeutralFailure,
   isRecord,
   numberValue,
   parseMaybeObject,
@@ -33,11 +41,10 @@ export * from './format'
 export * from './targets'
 export * from './types'
 
-const FILE_EDIT_TOOL_NAMES = new Set(['edit_file', 'patch', 'write_file'])
-
-export function isFileEditTool(toolName: string): boolean {
-  return FILE_EDIT_TOOL_NAMES.has(toolName)
-}
+// The transcript's render budget prices a turn by the same classification, so
+// it lives in `@/lib/tool-render-class` where both sides can reach it without
+// pulling this module's formatting/i18n weight into the cost path.
+export { CONNECTION_CARD_KEY, isCardTool, isFileEditTool, isSilentTool }
 
 export interface DiffLineStats {
   added: number
@@ -226,40 +233,7 @@ const BACKTICK_NOISE_RE = /`{3,}/g
 export const selectMessageRunning = (state: MessageRunningStateSlice) =>
   state.thread.isRunning && state.message.status?.type === 'running'
 
-let activeLocaleOverride: Locale | null = null
-
-function activeLocale(): Locale {
-  return activeLocaleOverride ?? getRuntimeI18nLocale()
-}
-
-function withLocale<T>(locale: Locale | undefined, fn: () => T): T {
-  if (!locale) {
-    return fn()
-  }
-
-  const previous = activeLocaleOverride
-  activeLocaleOverride = locale
-
-  try {
-    return fn()
-  } finally {
-    activeLocaleOverride = previous
-  }
-}
-
-function translateNow(key: string, ...args: unknown[]): string {
-  return translateFrom(resolvedLocale => TRANSLATIONS[resolvedLocale], activeLocale(), key, args)
-}
-
-function toolExtras() {
-  return TRANSLATIONS[activeLocale()].assistantExtras.tool
-}
-
 function titleForTool(name: string): string {
-  if (name === 'tool_call') {
-    return toolExtras().toolCall
-  }
-
   const normalized = name.replace(/^browser_/, '').replace(/^web_/, '')
 
   return normalized.split('_').filter(Boolean).map(capitalize).join(' ') || name
@@ -382,6 +356,7 @@ const DEFAULT_COUNT_NOUN_BY_TOOL: Record<string, string> = {
   search_files: 'result',
   session_search_recall: 'result',
   todo: 'todo',
+  todo_list: 'todo',
   web_search: 'result'
 }
 
@@ -442,20 +417,6 @@ function pluralizeNoun(noun: string, count: number): string {
 }
 
 function formatCountLabel(metric: CountMetric): string {
-  if (metric.noun === 'stdout_byte' || metric.noun === 'stdout_bytes') {
-    if (metric.count >= 1024) {
-      return `${(metric.count / 1024).toFixed(1)} KB`
-    }
-
-    return `${metric.count} B`
-  }
-
-  const entry = toolExtras().countNouns[singularizeNoun(metric.noun)]
-
-  if (entry) {
-    return `${metric.count} ${metric.count === 1 ? entry.singular : entry.plural}`
-  }
-
   return `${metric.count} ${pluralizeNoun(metric.noun, metric.count)}`
 }
 
@@ -551,7 +512,7 @@ function toolResultCount(
   argsRecord: Record<string, unknown>,
   resultRecord: Record<string, unknown>
 ): CountMetric | null {
-  if (part.result === undefined || part.toolName === 'terminal' || part.toolName === 'execute_code') {
+  if (part.result === undefined) {
     return null
   }
 
@@ -629,13 +590,11 @@ export function cleanVisibleText(text: string): string {
 
 function summarizeBrowserSnapshot(snapshot: string): string {
   const count = (re: RegExp) => snapshot.match(re)?.length ?? 0
-  const copy = toolExtras()
-  const listSep = TRANSLATIONS[activeLocale()].assistantExtras.runSummary.listSeparator
 
   const stats = [
-    copy.buttonsCount(count(/button\s+"[^"]+"/g)),
-    copy.linksCount(count(/link\s+"[^"]+"/g)),
-    copy.inputsCount(count(/(?:textbox|combobox|searchbox)\s+"[^"]+"/g))
+    `${count(/button\s+"[^"]+"/g)} buttons`,
+    `${count(/link\s+"[^"]+"/g)} links`,
+    `${count(/(?:textbox|combobox|searchbox)\s+"[^"]+"/g)} inputs`
   ].join(' · ')
 
   const labels = Array.from(snapshot.matchAll(/(?:button|link|combobox|textbox)\s+"([^"]+)"/g))
@@ -643,23 +602,7 @@ function summarizeBrowserSnapshot(snapshot: string): string {
     .filter(Boolean)
     .slice(0, 4)
 
-  if (!labels.length) {
-    return stats
-  }
-
-  return copy.topControls(stats, labels.join(listSep))
-}
-
-export function firstStringField(record: Record<string, unknown>, keys: readonly string[]): string {
-  for (const key of keys) {
-    const value = record[key]
-
-    if (typeof value === 'string' && value.trim()) {
-      return value.trim()
-    }
-  }
-
-  return ''
+  return labels.length ? `${stats}\nTop controls: ${labels.join(', ')}` : stats
 }
 
 function collectResultItems(value: unknown): unknown[] {
@@ -720,14 +663,14 @@ function extractSearchResults(result: unknown, limit = 6): SearchResultRow[] {
 
 function toolErrorText(part: ToolPart, result: Record<string, unknown>): string {
   const extractedError = extractToolErrorMessage(part.result)
-  const copy = toolExtras()
 
   if (part.isError) {
-    return extractedError || (typeof part.result === 'string' && part.result.trim()) || copy.returnedError
-  }
-
-  if (typeof result.error === 'string' && result.error.trim()) {
-    return result.error.trim()
+    return (
+      extractedError ||
+      envelopeErrorText(part.toolResultMetadata) ||
+      (typeof part.result === 'string' && part.result.trim()) ||
+      'Tool returned an error.'
+    )
   }
 
   if (extractedError) {
@@ -735,11 +678,11 @@ function toolErrorText(part: ToolPart, result: Record<string, unknown>): string 
   }
 
   if (result.success === false || result.ok === false) {
-    return firstStringField(result, ['message', 'reason', 'detail']) || copy.returnedSuccessFalse
+    return firstStringField(result, ['message', 'reason', 'detail']) || 'Tool returned success=false.'
   }
 
-  if (typeof result.status === 'string' && /\b(error|failed|failure)\b/i.test(result.status)) {
-    return firstStringField(result, ['message', 'reason', 'detail']) || copy.returnedStatus(result.status)
+  if (typeof result.status === 'string' && /^(error|failed|failure|fatal|exception)$/i.test(result.status.trim())) {
+    return firstStringField(result, ['message', 'reason', 'detail']) || `Tool returned status "${result.status}".`
   }
 
   // A non-zero exit code alone is a weak failure signal: grep returns 1 on
@@ -754,19 +697,20 @@ function toolErrorText(part: ToolPart, result: Record<string, unknown>): string 
   if (exit !== null && exit !== 0) {
     const hasOutput = Boolean(firstStringField(result, ['output', 'stdout', 'stderr', 'output_preview'])?.trim())
 
-    if (hasOutput) {
-      return ''
-    }
-
-    return copy.commandFailedExit(exit)
+    return hasOutput ? '' : `Command failed with exit code ${exit}.`
   }
 
   return ''
 }
 
 function toolStatus(part: ToolPart, resultRecord: Record<string, unknown>): ToolStatus {
-  if (part.result === undefined) {
+  if (part.result === undefined && part.completedAt === undefined) {
     return 'running'
+  }
+
+  // A call the user stopped is expected to have no result; don't warn about it.
+  if (part.result === undefined && !part.isError) {
+    return part.interrupted ? 'notice' : 'warning'
   }
 
   // Explicit success wins over isError / nested-error heuristics. Memory writes
@@ -776,8 +720,25 @@ function toolStatus(part: ToolPart, resultRecord: Record<string, unknown>): Tool
     return 'success'
   }
 
-  if (!toolErrorText(part, resultRecord)) {
+  const error = toolErrorText(part, resultRecord)
+
+  if (!error) {
     return 'success'
+  }
+
+  // A guessed read path missing is routine exploration, not a broken tool.
+  // Keep the explanation available without a destructive alarm. Writes and
+  // permission failures deliberately do not take this path.
+  if (part.toolName === 'read_file' && /^File not found:/i.test(error)) {
+    return 'notice'
+  }
+
+  if (part.toolName === 'terminal' && error === 'Command failed with exit code 1.') {
+    return 'notice'
+  }
+
+  if (isNeutralFailure(part.toolName, part.result)) {
+    return 'notice'
   }
 
   // A rejected memory write is a budget negotiation, not a failure: the store
@@ -796,7 +757,30 @@ function durationLabel(resultRecord: Record<string, unknown>): string | undefine
   return formatDurationSeconds(seconds)
 }
 
+const NON_DELIVERABLE_TOOLS = new Set([
+  'annotate_preview',
+  'drive_preview',
+  'gui_tour',
+  'list_files',
+  'read_file',
+  'search_files'
+])
+
 function toolPreviewTarget(toolName: string, args: Record<string, unknown>, result: Record<string, unknown>): string {
+  if (toolName === 'tool_call') {
+    const calls = Array.isArray(args.calls) ? args.calls : [args]
+    const call = parseMaybeObject(calls[0])
+
+    if (calls.length === 1 && typeof call.name === 'string') {
+      return toolPreviewTarget(call.name, parseMaybeObject(call.arguments), result)
+    }
+  }
+
+  // Reading an existing file is not producing a deliverable.
+  if (NON_DELIVERABLE_TOOLS.has(toolName) || (toolName === 'desktop_preview' && args.action !== 'open')) {
+    return ''
+  }
+
   const direct =
     firstStringField(result, ['preview', 'url', 'target']) ||
     firstStringField(args, ['preview', 'url', 'target', 'path', 'file', 'filepath']) ||
@@ -821,25 +805,21 @@ function toolPreviewTarget(toolName: string, args: Record<string, unknown>, resu
 
 function toolImageUrl(args: Record<string, unknown>, result: Record<string, unknown>): string {
   const candidate =
-    firstStringField(result, ['image_url', 'url', 'path', 'image_path']) ||
+    firstStringField(result, ['image_url', 'screenshot_path', 'url', 'path', 'image_path']) ||
     firstStringField(args, ['image_url', 'url', 'path'])
 
   if (!candidate) {
     return ''
   }
 
-  // Only inline-render images the renderer can actually fetch: data URLs or
-  // remote http(s). A bare filesystem path (e.g. vision_analyze's input image)
-  // resolves against the dev-server origin and 404s — fall back to the tool's
-  // codicon instead of a broken <img>.
+  // Filesystem images are resolved by the activity renderer through the
+  // authenticated media pipeline before they reach an <img>. This matters for
+  // vision_analyze, whose input commonly lives on the local or remote gateway.
   const isDataImage = candidate.toLowerCase().startsWith('data:image/')
   const isRemoteImage = /^https?:\/\//i.test(candidate) && /\.(png|jpe?g|gif|webp|bmp|svg)(\?|#|$)/i.test(candidate)
+  const isLocalImage = isLocalFilesystemImageTarget(candidate) && mediaKind(candidate) === 'image'
 
-  return isDataImage || isRemoteImage ? candidate : ''
-}
-
-function stripAnsi(value: string): string {
-  return value.replace(new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, 'g'), '')
+  return isDataImage || isRemoteImage || isLocalImage ? candidate : ''
 }
 
 export function stripInlineDiffChrome(value: string): string {
@@ -942,7 +922,7 @@ function formatCronTime(iso: string): string {
     return iso
   }
 
-  return new Date(ts).toLocaleString(intlLocaleTag(activeLocale()), {
+  return new Date(ts).toLocaleString(undefined, {
     month: 'short',
     day: 'numeric',
     hour: '2-digit',
@@ -951,15 +931,15 @@ function formatCronTime(iso: string): string {
 }
 
 function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
-  const copy = toolExtras()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
-    if (!jobs.length) {
-      return copy.noCronJobs
-    }
-
-    return copy.cronJobCount(jobs.length)
+    return jobs.length
+      ? shellCopy({
+          classic: `${jobs.length} cron job${jobs.length === 1 ? '' : 's'}`,
+          redesign: translateNow('cron.count', jobs.length)
+        })
+      : shellCopy({ classic: 'No cron jobs', redesign: translateNow('cron.emptyTitleNew') })
   }
 
   const message = firstStringField(resultRecord, ['message'])
@@ -968,27 +948,32 @@ function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Reco
     return message
   }
 
-  const action = firstStringField(argsRecord, ['action']) || copy.cronManageFallback
+  const action = firstStringField(argsRecord, ['action']) || 'manage'
   const name = firstStringField(resultRecord, ['name']) || firstStringField(argsRecord, ['name', 'job_id'])
   const label = capitalize(action)
 
-  return name ? `${label} ${name}` : copy.cronAction(action)
+  return name
+    ? `${label} ${name}`
+    : shellCopy({ classic: `Cron ${action}`, redesign: `${translateNow('cron.title')} · ${action}` })
 }
 
 function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
-  const copy = toolExtras()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
     if (!jobs.length) {
-      return copy.noCronJobsScheduled
+      return shellCopy({ classic: 'No cron jobs scheduled', redesign: translateNow('cron.emptyTitleNew') })
     }
 
     return jobs
       .slice(0, 20)
       .map(job => {
         const row = isRecord(job) ? job : {}
-        const name = firstStringField(row, ['name', 'id']) || copy.cronJobFallback
+
+        const name =
+          firstStringField(row, ['name', 'id']) ||
+          shellCopy({ classic: 'job', redesign: translateNow('assistant.tool.titles.cronjob.done') })
+
         const sched = firstStringField(row, ['schedule_display', 'schedule'])
 
         return sched ? `- ${name} · ${sched}` : `- ${name}`
@@ -999,10 +984,10 @@ function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record
   const nextRun = cronScalar(resultRecord.next_run_at)
 
   const rows: [string, string][] = [
-    [copy.cronSchedule, cronScalar(resultRecord.schedule)],
-    [copy.cronRepeat, cronScalar(resultRecord.repeat)],
-    [copy.cronDelivery, cronScalar(resultRecord.deliver)],
-    [copy.cronNextRun, nextRun ? formatCronTime(nextRun) : '']
+    ['Schedule', cronScalar(resultRecord.schedule)],
+    ['Repeat', cronScalar(resultRecord.repeat)],
+    ['Delivery', cronScalar(resultRecord.deliver)],
+    ['Next run', nextRun ? formatCronTime(nextRun) : '']
   ]
 
   const lines = rows.filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`)
@@ -1016,7 +1001,6 @@ function toolSubtitle(
   resultRecord: Record<string, unknown>
 ): string {
   const toolName = part.toolName
-  const copy = toolExtras()
 
   if (toolName === 'browser_navigate') {
     const url =
@@ -1024,27 +1008,23 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : copy.navigatedInBrowser
+    return url ? hostnameOf(url) : 'Navigated in browser'
   }
 
   if (toolName === 'browser_snapshot') {
     const snapshot = firstStringField(resultRecord, ['snapshot'])
 
-    return snapshot ? summarizeBrowserSnapshot(snapshot) : copy.capturedSnapshot
+    return snapshot ? summarizeBrowserSnapshot(snapshot) : 'Captured a browser accessibility snapshot'
   }
 
   if (toolName === 'browser_click') {
     const clicked = firstStringField(resultRecord, ['clicked']) || firstStringField(argsRecord, ['ref', 'target'])
 
     if (!clicked) {
-      return copy.clickedOnPage
+      return 'Clicked on page'
     }
 
-    if (clicked.startsWith('@')) {
-      return copy.clickedInternalRef(clicked)
-    }
-
-    return copy.clickedTarget(clicked)
+    return clicked.startsWith('@') ? `Clicked page element (internal ref ${clicked})` : `Clicked ${clicked}`
   }
 
   if (toolName === 'browser_fill' || toolName === 'browser_type') {
@@ -1052,20 +1032,15 @@ function toolSubtitle(
     const value = firstStringField(argsRecord, ['value', 'text'])
 
     return (
-      [field && copy.fieldLabel(field), value && copy.valueLabel(compactPreview(value, 42))]
-        .filter(Boolean)
-        .join(' · ') || copy.filledPageInput
+      [field && `Field: ${field}`, value && `Value: ${compactPreview(value, 42)}`].filter(Boolean).join(' · ') ||
+      'Filled page input'
     )
   }
 
   if (toolName === 'web_search') {
     const query = firstStringField(argsRecord, ['search_term', 'query']) || contextValue(argsRecord)
 
-    if (query) {
-      return copy.queryLabel(query)
-    }
-
-    return copy.queriedWebSources
+    return query ? `Query: ${query}` : 'Queried web sources'
   }
 
   if (toolName === 'terminal' || toolName === 'execute_code') {
@@ -1090,7 +1065,7 @@ function toolSubtitle(
 
     const command = firstStringField(argsRecord, ['context', 'preview', 'command', 'code']) || contextValue(argsRecord)
 
-    return command ? '' : copy.executedCommand
+    return command ? '' : 'Executed command'
   }
 
   if (toolName === 'read_file' || isFileEditTool(toolName)) {
@@ -1108,7 +1083,7 @@ function toolSubtitle(
       return fallbackDetailText(argsRecord, resultRecord)
     }
 
-    return inlineDiffFromResult(resultRecord) ? copy.changedFile : ''
+    return inlineDiffFromResult(resultRecord) ? 'Changed file' : ''
   }
 
   if (toolName === 'web_extract') {
@@ -1117,7 +1092,7 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : copy.fetchedWebpage
+    return url ? hostnameOf(url) : 'Fetched webpage'
   }
 
   if (toolName === 'memory') {
@@ -1140,14 +1115,12 @@ function toolSubtitle(
 }
 
 function toolDetailLabel(toolName: string): string {
-  const copy = toolExtras()
-
   if (toolName === 'web_search') {
-    return copy.details
+    return 'Details'
   }
 
   if (toolName === 'browser_snapshot') {
-    return copy.snapshotSummary
+    return 'Snapshot summary'
   }
 
   return ''
@@ -1251,11 +1224,9 @@ function toolDetailText(
       return detail
     }
 
-    const copy = toolExtras()
-
     return detail
-      .replace(/^\s*-\s*Duration\s+S\s*:\s*[-+]?[\d.]+(?:e[-+]?\d+)?\s*$/gim, copy.durationLine(duration))
-      .replace(/\bDuration\s+S\s*:/gi, copy.durationPrefix)
+      .replace(/^\s*-\s*Duration\s+S\s*:\s*[-+]?[\d.]+(?:e[-+]?\d+)?\s*$/gim, `- Duration: ${duration}`)
+      .replace(/\bDuration\s+S\s*:/gi, 'Duration:')
   }
 
   if (part.toolName === 'cronjob') {
@@ -1265,11 +1236,7 @@ function toolDetailText(
   return fallbackDetailText(argsRecord, resultRecord)
 }
 
-export function toolCopyPayload(part: ToolPart, view: ToolView, locale?: Locale): { label: string; text: string } {
-  return withLocale(locale, () => toolCopyPayloadResolved(part, view))
-}
-
-function toolCopyPayloadResolved(part: ToolPart, view: ToolView): { label: string; text: string } {
+export function toolCopyPayload(part: ToolPart, view: ToolView): { label: string; text: string } {
   const copy = {
     command: translateNow('assistant.tool.copyCommand'),
     content: translateNow('assistant.tool.copyContent'),
@@ -1390,12 +1357,34 @@ function titlePartsFromAction(title: string, action?: string): ToolTitleParts {
   }
 }
 
+// A model-authored terminal `context`/`preview` sometimes already opens with
+// the verb the title template prepends ("Running grep …"), which renders as a
+// doubled "Running Running grep …". Drop a leading word that matches the action
+// we're about to prefix so the verb appears once.
+function withoutLeadingAction(value: string, action: string): string {
+  const verb = action.trim()
+  const text = value.trimStart()
+  const boundary = text.search(/\s/)
+
+  if (!verb || boundary < 0) {
+    return value
+  }
+
+  return text.slice(0, boundary).toLowerCase() === verb.toLowerCase() ? text.slice(boundary + 1).trimStart() : value
+}
+
 function dynamicTitle(
   part: ToolPart,
   args: Record<string, unknown>,
   result: Record<string, unknown>,
   fallback: ToolTitleParts
 ): ToolTitleParts {
+  const skillTitle = skillActivityTitle(part)
+
+  if (skillTitle) {
+    return { title: skillTitle }
+  }
+
   const verb = (gerund: string, past: string) => (part.result === undefined ? gerund : past)
 
   const titledAction = (action: string, title: string): ToolTitleParts =>
@@ -1473,9 +1462,22 @@ function dynamicTitle(
         translateNow(
           'assistant.tool.titleTemplates.actionCommand',
           action,
-          compactPreview(summarizeShellCommand(command), 160)
+          withoutLeadingAction(compactPreview(summarizeShellCommand(command), 160), action)
         )
       )
+    }
+  }
+
+  if (part.toolName === 'browser_exec') {
+    // The browser_exec schema asks the model to open `code` with a one-line
+    // `# …` comment describing the step in plain language; the CLI/TUI
+    // already surface it (agent/display.py). Mirror that here so desktop
+    // rows read "Searching Amazon for paper towels" instead of the generic
+    // "Browser Exec".
+    const label = browserExecStepLabel(firstStringField(args, ['code']))
+
+    if (label) {
+      return { title: label }
     }
   }
 
@@ -1490,13 +1492,20 @@ function dynamicTitle(
   return fallback
 }
 
-export function buildToolView(part: ToolPart, inlineDiff: string, locale?: Locale): ToolView {
-  return withLocale(locale, () => buildToolViewResolved(part, inlineDiff))
+/** Status + detected preview target only — for feeds that never render the
+ *  row (the live completion handler) and must not pay for titles/details. */
+export function toolPreviewOutcome(part: ToolPart): { previewTarget: string; status: ToolStatus } {
+  const resultRecord = toolResultRecord(part)
+
+  return {
+    previewTarget: toolPreviewTarget(part.toolName, parseMaybeObject(part.args), resultRecord),
+    status: toolStatus(part, resultRecord)
+  }
 }
 
-function buildToolViewResolved(part: ToolPart, inlineDiff: string): ToolView {
+export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
   const argsRecord = parseMaybeObject(part.args)
-  const resultRecord = parseMaybeObject(part.result)
+  const resultRecord = toolResultRecord(part)
   const meta = toolMeta(part.toolName)
   const status = toolStatus(part, resultRecord)
   // Skip residual error-heuristic text once status is success (stale isError
@@ -1519,7 +1528,12 @@ function buildToolViewResolved(part: ToolPart, inlineDiff: string): ToolView {
     titlePartsFromAction(baseTitle, part.result === undefined ? meta.pendingAction : undefined)
   )
 
-  const title = titleParts.title
+  const unavailable = part.result === undefined && part.completedAt !== undefined
+
+  const title = unavailable
+    ? translateNow(part.interrupted ? 'assistant.tool.resultInterrupted' : 'assistant.tool.resultUnavailable')
+    : titleParts.title
+
   const titleEnriched = title !== baseTitle
   const baseSubtitle = error || toolSubtitle(part, argsRecord, resultRecord)
 
@@ -1565,12 +1579,12 @@ function buildToolViewResolved(part: ToolPart, inlineDiff: string): ToolView {
   return {
     countLabel: resultCount ? formatCountLabel(resultCount) : undefined,
     detail,
-    detailLabel: error ? toolExtras().errorDetails : toolDetailLabel(part.toolName),
+    detailLabel: error ? 'Error details' : toolDetailLabel(part.toolName),
     durationLabel: durationLabel(resultRecord),
     icon: meta.icon,
     imageUrl: toolImageUrl(argsRecord, resultRecord),
     inlineDiff,
-    previewTarget: toolPreviewTarget(part.toolName, argsRecord, resultRecord),
+    previewTarget: toolPreviewTarget(part.innerToolName || part.toolName, argsRecord, resultRecord),
     rendersAnsi: rendersAnsi || undefined,
     searchQuery: searchQuery || undefined,
     searchHits: searchHits?.length ? searchHits : undefined,
@@ -1581,7 +1595,7 @@ function buildToolViewResolved(part: ToolPart, inlineDiff: string): ToolView {
     status,
     subtitle,
     title,
-    titleAction: titleParts.action,
+    titleAction: unavailable ? undefined : titleParts.action,
     tone: meta.tone
   }
 }

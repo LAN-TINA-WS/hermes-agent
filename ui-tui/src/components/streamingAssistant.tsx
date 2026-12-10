@@ -3,7 +3,7 @@ import { memo } from 'react'
 
 import type { AppLayoutProgressProps } from '../app/interfaces.js'
 import { toggleTodoCollapsed, useTurnSelector } from '../app/turnStore.js'
-import { $uiTheme } from '../app/uiStore.js'
+import { $uiState } from '../app/uiStore.js'
 import { blockRenders } from '../domain/blockLayout.js'
 import { appendToolShelfMessage } from '../lib/liveProgress.js'
 import type { ActiveTool, DetailsMode, Msg, SectionVisibility } from '../types.js'
@@ -30,7 +30,7 @@ export const StreamingAssistant = memo(function StreamingAssistant({
   progress,
   sections
 }: StreamingAssistantProps) {
-  const theme = useStore($uiTheme)
+  const ui = useStore($uiState)
   const streamSegments = useTurnSelector(state => state.streamSegments)
   const streamPendingTools = useTurnSelector(state => state.streamPendingTools)
   const streaming = useTurnSelector(state => state.streaming)
@@ -76,16 +76,18 @@ export const StreamingAssistant = memo(function StreamingAssistant({
             detailsModeCommandOverride={detailsModeCommandOverride}
             isStreaming={block.isStreaming}
             key={block.key}
+            liveDetails
             msg={block.msg}
             prev={prev}
+            reasoningActive={block.msg.isLiveReasoning === true}
             sections={sections}
-            t={theme}
+            t={ui.theme}
             {...(block.tools ? { tools: block.tools } : {})}
           />
         )
 
         // Advance the grouping predecessor only past blocks that actually
-        // paint, so a trail hidden by /details stays transparent here too
+        // paint, so a trail hidden by /verbose details stays transparent here too
         // (active tools live in the prop, so fold them into the check).
         const checkMsg = block.tools?.length ? { ...block.msg, tools: block.tools.map(tool => tool.name) } : block.msg
 
@@ -100,11 +102,11 @@ export const StreamingAssistant = memo(function StreamingAssistant({
 })
 
 export const LiveTodoPanel = memo(function LiveTodoPanel() {
-  const theme = useStore($uiTheme)
+  const ui = useStore($uiState)
   const todos = useTurnSelector(state => state.todos)
   const collapsed = useTurnSelector(state => state.todoCollapsed)
 
-  return <TodoPanel collapsed={collapsed} onToggle={toggleTodoCollapsed} t={theme} todos={todos} />
+  return <TodoPanel collapsed={collapsed} onToggle={toggleTodoCollapsed} t={ui.theme} todos={todos} />
 })
 
 interface StreamingAssistantProps {

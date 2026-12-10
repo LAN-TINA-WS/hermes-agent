@@ -1,15 +1,24 @@
-import { validateLinkTitleUrl } from './ipc-security'
-
 // Hidden BrowserWindow used by tier-2 link-title resolution: when curl can't
 // read a page <title> (bot walls, JS-rendered pages), we briefly load the URL
 // in an offscreen window and read its title. That window loads arbitrary
-// user-linked pages, so it must never emit sound or trigger real downloads.
+// user-linked pages, so it must never emit sound, trigger real downloads, or
+// become visible — on Windows Desktop a hidden title-fetch window has still
+// painted a blank top-level frame over the chat (#64867), so the invisibility
+// contract is encoded in the launch options, not just show: false.
+
+import { createWindowOpenHandler } from './window-open-policy'
 
 export function linkTitleWindowOptions(partitionSession) {
   return {
     show: false,
     width: 1280,
     height: 800,
+    // Park far off-screen and keep it off the taskbar so a show:false leak can
+    // never cover the chat window or steal focus (#64867).
+    x: -20000,
+    y: -20000,
+    skipTaskbar: true,
+    focusable: false,
     webPreferences: {
       // Deliberately throttled: this hidden window loads arbitrary user-linked
       // pages, and an unthrottled heavy page burns full CPU for the window's
@@ -35,31 +44,23 @@ export function createLinkTitleWindow(BrowserWindow, partitionSession) {
   const window = new BrowserWindow(linkTitleWindowOptions(partitionSession))
 
   try {
+    // Belt-and-suspenders with the off-screen show:false options (#64867):
+    // a zero-opacity hidden window cannot flash a blank frame even if the
+    // platform paints it.
+    window.setOpacity?.(0)
+    window.hide?.()
+  } catch {
+    // best-effort; title fetch still works without hide/opacity
+  }
+
+  try {
     window.webContents.setAudioMuted(true)
+    // Loads arbitrary user-linked pages on render; it only needs the title, so
+    // a popup from that page never has a reason to exist (GHSA-9f4c-93c8-jc8g).
+    window.webContents.setWindowOpenHandler(createWindowOpenHandler())
   } catch {
     // webContents may be unavailable in degraded/headless environments; muting
     // is best-effort and the window is destroyed within a few seconds anyway.
-  }
-
-  try {
-    window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
-  } catch {
-    // Best-effort popup denial for headless/test mocks without setWindowOpenHandler.
-  }
-
-  try {
-    if (typeof window.webContents.on === 'function') {
-      const guardNavigation = (event, url) => {
-        if (!validateLinkTitleUrl(url)) {
-          event.preventDefault()
-        }
-      }
-
-      window.webContents.on('will-navigate', guardNavigation)
-      window.webContents.on('will-redirect', guardNavigation)
-    }
-  } catch {
-    // Best-effort navigation guard for headless/test mocks.
   }
 
   return window

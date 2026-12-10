@@ -5,11 +5,11 @@ import { PetHeartField, playVibeHearts } from '@/components/chat/vibe-hearts'
 import { PetBubble } from '@/components/pet/pet-bubble'
 import { PetSprite } from '@/components/pet/pet-sprite'
 import { type PetZoomAnchor, usePetZoomGesture } from '@/components/pet/use-pet-zoom-gesture'
-import { Tip } from '@/components/ui/tooltip'
-import { useI18n } from '@/i18n'
 import { Mail } from '@/lib/icons'
+import { isSubmitEnter } from '@/lib/ime'
 import { $petActivity, $petInfo, setPetInfo } from '@/store/pet'
 import { overlayWindowSize } from '@/store/pet-overlay'
+import { mirrorPetPluginMessages } from '@/store/pet-plugin-messages'
 import { setAwaitingResponse, setBusy } from '@/store/session'
 
 // Fallbacks mirror pet-sprite's defaults; the gateway normally sends real values.
@@ -63,7 +63,6 @@ interface DragState {
 }
 
 export function PetOverlayApp() {
-  const { t } = useI18n()
   const info = useStore($petInfo)
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState('')
@@ -90,7 +89,7 @@ export function PetOverlayApp() {
   }
 
   // Mirror pushed state into the shared atoms so PetSprite/PetBubble just work.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const off = window.hermesDesktop?.petOverlay?.onState(payload => {
       setPetInfo(payload.info)
@@ -98,6 +97,7 @@ export function PetOverlayApp() {
       setBusy(Boolean(payload.busy))
       setAwaitingResponse(Boolean(payload.awaiting))
       setUnread(Boolean(payload.unread))
+      mirrorPetPluginMessages(payload.pluginMessages)
 
       // Play a reaction on a new id (ignore the first sync, which just primes it).
       const reaction = payload.reaction ?? null
@@ -125,7 +125,6 @@ export function PetOverlayApp() {
   // around the art pass through to whatever's behind. With ignore+forward, the
   // renderer still receives mousemove so we can re-arm the moment the cursor
   // returns to a solid pixel.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     setIgnore(true)
 
@@ -178,33 +177,10 @@ export function PetOverlayApp() {
       setIgnore(!isInteractiveAt(ev.clientX, ev.clientY))
     }
 
-    const onBlur = () => {
-      dragRef.current = null
-      clearTimeout(clickTimerRef.current)
-      clickTimerRef.current = undefined
-
-      if (composerOpenRef.current) {
-        setComposerOpen(false)
-      }
-
-      window.hermesDesktop?.petOverlay?.setFocusable(false)
-      setIgnore(true)
-    }
-
-    const onMouseLeave = () => {
-      if (!dragRef.current && !composerOpenRef.current) {
-        setIgnore(true)
-      }
-    }
-
     window.addEventListener('mousemove', onMove)
-    window.addEventListener('blur', onBlur)
-    document.documentElement.addEventListener('mouseleave', onMouseLeave)
 
     return () => {
       window.removeEventListener('mousemove', onMove)
-      window.removeEventListener('blur', onBlur)
-      document.documentElement.removeEventListener('mouseleave', onMouseLeave)
       clearTimeout(clickTimerRef.current)
     }
   }, [])
@@ -213,7 +189,7 @@ export function PetOverlayApp() {
   // input keeps focus); focus it on open. The overlay is a non-activating panel
   // (so it never steals the app's cmd/alt-tab anchor) — flip it focusable while
   // the composer needs the keyboard, then back to non-activating when it closes.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     composerOpenRef.current = composerOpen
 
@@ -224,28 +200,8 @@ export function PetOverlayApp() {
       // The OS window has to become key first (setFocusable + focus happen in
       // the main process), so focus the input on the next frame.
       requestAnimationFrame(() => inputRef.current?.focus())
-    } else if (!dragRef.current) {
-      setIgnore(true)
     }
   }, [composerOpen])
-
-  // If the pet is disabled or unloaded while the composer or a drag is active,
-  // tear down focus + interactive capture immediately so an invisible window
-  // never stays behind eating clicks.
-  const petVisible = Boolean(info.enabled && info.spritesheetBase64)
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
-  useEffect(() => {
-    if (petVisible) {
-      return
-    }
-
-    dragRef.current = null
-    clearTimeout(clickTimerRef.current)
-    clickTimerRef.current = undefined
-    setComposerOpen(false)
-    window.hermesDesktop?.petOverlay?.setFocusable(false)
-    setIgnore(true)
-  }, [petVisible])
 
   const onPetPointerDown = (e: React.PointerEvent) => {
     if (e.button !== 0) {
@@ -331,26 +287,6 @@ export function PetOverlayApp() {
     }, DOUBLE_CLICK_MS)
   }
 
-  const onPetPointerCancel = (e: React.PointerEvent) => {
-    if (!dragRef.current) {
-      return
-    }
-
-    dragRef.current = null
-    clearTimeout(clickTimerRef.current)
-    clickTimerRef.current = undefined
-
-    try {
-      ;(e.target as Element).releasePointerCapture?.(e.pointerId)
-    } catch {
-      // Already released.
-    }
-
-    if (!composerOpenRef.current) {
-      setIgnore(true)
-    }
-  }
-
   const send = () => {
     const text = draft.trim()
 
@@ -386,7 +322,7 @@ export function PetOverlayApp() {
   // wheel anchor we zoom toward the cursor (keep the pixel under it fixed);
   // otherwise we anchor the bottom-center (the pet's feet stay planted). New
   // bounds are persisted so the pet reopens at the right size.
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     if (!info.enabled || !info.spritesheetBase64) {
       return
@@ -457,18 +393,14 @@ export function PetOverlayApp() {
         <input
           onChange={e => setDraft(e.target.value)}
           onKeyDown={e => {
-            if (e.nativeEvent.isComposing || e.keyCode === 229) {
-              return
-            }
-
-            if (e.key === 'Enter' && !e.shiftKey) {
+            if (isSubmitEnter(e) && !e.shiftKey) {
               e.preventDefault()
               send()
             } else if (e.key === 'Escape') {
               setComposerOpen(false)
             }
           }}
-          placeholder={t.pet.overlay.placeholder}
+          placeholder="Message…"
           ref={inputRef}
           style={{
             background: 'var(--ui-bg-elevated)',
@@ -478,7 +410,6 @@ export function PetOverlayApp() {
             color: 'var(--foreground)',
             fontSize: 12,
             marginBottom: 8,
-            outline: 'none',
             padding: '4px 8px',
             width: 184
           }}
@@ -487,8 +418,6 @@ export function PetOverlayApp() {
       )}
 
       <div
-        onLostPointerCapture={onPetPointerCancel}
-        onPointerCancel={onPetPointerCancel}
         onPointerDown={onPetPointerDown}
         onPointerMove={onPetPointerMove}
         onPointerUp={onPetPointerUp}
@@ -519,34 +448,32 @@ export function PetOverlayApp() {
               its box so the overlay's click-through hit-test still catches it);
               stopPropagation keeps a click from starting a window drag. */}
           {unread && (
-            <Tip label={t.pet.overlay.openInHermes}>
-              <button
-                aria-label={t.pet.overlay.openInHermes}
-                onClick={openApp}
-                onPointerDown={e => e.stopPropagation()}
-                onPointerUp={e => e.stopPropagation()}
-                style={{
-                  alignItems: 'center',
-                  background: 'var(--ui-bg-elevated)',
-                  border: '1px solid var(--ui-stroke-secondary)',
-                  borderRadius: 999,
-                  boxShadow: '0 4px 14px rgba(0,0,0,0.22)',
-                  color: 'var(--foreground)',
-                  cursor: 'pointer',
-                  display: 'inline-flex',
-                  height: 24,
-                  justifyContent: 'center',
-                  padding: 0,
-                  position: 'absolute',
-                  right: 0,
-                  top: 0,
-                  width: 24
-                }}
-                type="button"
-              >
-                <Mail style={{ height: 13, width: 13 }} />
-              </button>
-            </Tip>
+            <button
+              aria-label="Open in Hermes"
+              onClick={openApp}
+              onPointerDown={e => e.stopPropagation()}
+              onPointerUp={e => e.stopPropagation()}
+              style={{
+                alignItems: 'center',
+                background: 'var(--ui-bg-elevated)',
+                border: '1px solid var(--ui-stroke-secondary)',
+                borderRadius: 999,
+                boxShadow: '0 4px 14px rgba(0,0,0,0.22)',
+                color: 'var(--foreground)',
+                cursor: 'pointer',
+                display: 'inline-flex',
+                height: 24,
+                justifyContent: 'center',
+                padding: 0,
+                position: 'absolute',
+                right: 0,
+                top: 0,
+                width: 24
+              }}
+              type="button"
+            >
+              <Mail style={{ height: 13, width: 13 }} />
+            </button>
           )}
         </div>
       </div>

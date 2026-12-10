@@ -4,10 +4,11 @@ import { test } from 'vitest'
 
 import {
   type ActiveWork,
-  createBeforeQuitController,
+  backendOwnedByApp,
   mergeActiveWork,
   normalizeActiveWork,
-  quitPromptFor
+  quitPromptFor,
+  shouldGuardWindowClose
 } from './quit-guard'
 
 test('normalizeActiveWork drops junk and keeps the count at least the title count', () => {
@@ -37,14 +38,16 @@ test('quitPromptFor stays out of the way when nothing is running', () => {
 })
 
 test('quitPromptFor stays out of the way during an update handoff', () => {
-  assert.equal(quitPromptFor({ count: 2, titles: ['Fix login'] }, true), null)
+  const work = mergeActiveWork([normalizeActiveWork({ count: 2, titles: ['Fix login'] })])
+
+  assert.ok(quitPromptFor(work, false))
+  assert.equal(quitPromptFor(work, true), null)
 })
 
 test('quitPromptFor names the running chats', () => {
   const prompt = quitPromptFor({ count: 2, titles: ['Fix login', 'Ship docs'] }, false)
 
   assert.ok(prompt)
-  assert.equal(prompt.message, 'Hermes is still working on 2 chats.')
   assert.ok(prompt.detail.includes('• Fix login'))
   assert.ok(prompt.detail.includes('• Ship docs'))
 })
@@ -53,266 +56,105 @@ test('quitPromptFor summarizes past the list cap and counts untitled work', () =
   const prompt = quitPromptFor({ count: 9, titles: ['a', 'b', 'c', 'd', 'e', 'f'] }, false)
 
   assert.ok(prompt)
-  assert.equal(prompt.message, 'Hermes is still working on 9 chats.')
   assert.ok(prompt.detail.includes('• d'))
   assert.ok(!prompt.detail.includes('• e'))
   assert.ok(prompt.detail.includes('• 5 more'))
 })
 
-test('quitPromptFor speaks singular for one chat', () => {
-  const prompt = quitPromptFor({ count: 1, titles: [] }, false)
+// #79579: only a backend the app owns (started over SSH) dies with it. The
+// local profile gateway is attached (`hermes gateway ensure`), and a remote URL
+// or Hermes Cloud backend is supervised elsewhere: all keep the turn running
+// after the app quits, so the prompt must not claim the work is lost.
+test('backendOwnedByApp: the local gateway is attached, not owned', () => {
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind: null }), false)
+})
+
+test('backendOwnedByApp: an SSH primary is owned (the app starts and stops that server)', () => {
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind: 'ssh' }), true)
+})
+
+test('backendOwnedByApp: an SSH primary attached to its host gateway is not owned, unless another SSH server is', () => {
+  // The host's gateway keeps the turn running after the app quits; a private serve the app owns does not.
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind: 'ssh', primarySshAttached: true }), false)
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 1, primaryRouteKind: 'ssh', primarySshAttached: true }), true)
+  assert.equal(quitPromptFor({ count: 1, titles: ['t'] }, false, false)?.buttons[1], 'Quit')
+})
+
+test('backendOwnedByApp: a remote URL or cloud primary with nothing spawned is not owned', () => {
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind: 'remote' }), false)
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind: 'cloud' }), false)
+})
+
+test('backendOwnedByApp: a remote primary alongside a spawned backend stays owned', () => {
+  // Another window/profile may be running its turn on that local child.
+  assert.equal(backendOwnedByApp({ ownedBackendCount: 1, primaryRouteKind: 'remote' }), true)
+})
+
+test('quitPromptFor warns about lost work when the app owns the backend (SSH)', () => {
+  const owned = backendOwnedByApp({ ownedBackendCount: 1, primaryRouteKind: 'ssh' })
+  const prompt = quitPromptFor({ count: 1, titles: ['Fix login'] }, false, owned)
 
   assert.ok(prompt)
-  assert.equal(prompt.message, 'Hermes is still working on 1 chat.')
-  assert.ok(prompt.detail.includes('mid-turn'))
+  assert.ok(prompt.detail.includes('is lost'))
+  assert.deepEqual(prompt.buttons, ['Keep Running', 'Quit Anyway'])
 })
 
-test('before-quit while quitPromptOpen prevents second quit without stacking dialogs or running sync teardown', async () => {
-  let resolvePrompt!: (result: { response: number }) => void
-  let promptCalls = 0
-  let syncTeardowns = 0
-  let retriggered = 0
+for (const primaryRouteKind of [null, 'remote', 'cloud'] as const) {
+  test(`quitPromptFor says the agent keeps running on a ${primaryRouteKind ?? 'local gateway'} backend`, () => {
+    const owned = backendOwnedByApp({ ownedBackendCount: 0, primaryRouteKind })
+    const prompt = quitPromptFor({ count: 1, titles: ['Fix login'] }, false, owned)
 
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 1, titles: ['Chat A'] }) as ActiveWork,
-    getParentWindow: () => ({ isDestroyed: () => false }),
-    hasPendingSsh: () => false,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {
-      retriggered += 1
-    },
-    runSshTeardown: async () => {},
-    runSyncTeardown: () => {
-      syncTeardowns += 1
-    },
-    showPrompt: () => {
-      promptCalls += 1
-
-      return new Promise(resolve => {
-        resolvePrompt = resolve
-      })
-    }
+    assert.ok(prompt)
+    assert.ok(prompt.detail.includes('• Fix login'))
+    assert.ok(!prompt.detail.includes('lost'), 'a backend that outlives the app loses nothing')
+    assert.ok(prompt.detail.includes('keeps running'))
+    assert.notDeepEqual(prompt.buttons, ['Keep Running', 'Quit Anyway'])
   })
+}
 
-  let prevented1 = false
-  let prevented2 = false
+// -- shouldGuardWindowClose -------------------------------------------------
 
-  controller.handleBeforeQuit({ preventDefault: () => (prevented1 = true) })
-  controller.handleBeforeQuit({ preventDefault: () => (prevented2 = true) })
-
-  assert.equal(prevented1, true)
-  assert.equal(prevented2, true)
-  assert.equal(promptCalls, 1)
-  assert.equal(syncTeardowns, 0)
-  assert.equal(controller.getState().quitPromptOpen, true)
-
-  resolvePrompt({ response: 1 })
-  await Promise.resolve()
-
-  assert.equal(retriggered, 1)
-  assert.equal(controller.getState().quitConfirmedWithActiveWork, true)
-
-  let prevented3 = false
-
-  controller.handleBeforeQuit({ preventDefault: () => (prevented3 = true) })
-  assert.equal(prevented3, false)
-  assert.equal(syncTeardowns, 1)
+test('shouldGuardWindowClose guards active work on the last chat window', () => {
+  assert.equal(shouldGuardWindowClose({ count: 1, titles: ['Fix login'] }, false, false, false), true)
+  assert.equal(shouldGuardWindowClose({ count: 3, titles: ['a', 'b', 'c'] }, false, false, false), true)
 })
 
-test('before-quit async SSH teardown returns early without falling through to sync teardown, then runs sync teardown once on retrigger', async () => {
-  const events: string[] = []
-  let resolveSsh!: () => void
+test('shouldGuardWindowClose does not guard when no work is active', () => {
+  assert.equal(shouldGuardWindowClose({ count: 0, titles: [] }, false, false, false), false)
+})
 
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 0, titles: [] }),
-    getParentWindow: () => ({ isDestroyed: () => false }),
-    hasPendingSsh: () => true,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {
-      events.push('retriggerQuit')
-      let preventedOnRetrigger = false
+test('shouldGuardWindowClose does not guard the macOS close gesture', () => {
+  // Closing the primary window there is a "stay in Dock" gesture, not a quit.
+  assert.equal(shouldGuardWindowClose({ count: 2, titles: ['Fix login'] }, false, true, false), false)
+})
 
-      controller.handleBeforeQuit({ preventDefault: () => (preventedOnRetrigger = true) })
-      events.push(`retriggerPrevented:${preventedOnRetrigger}`)
-    },
-    runSshTeardown: () => {
-      events.push('sshTeardown:start')
+test('shouldGuardWindowClose does not guard during a handoff', () => {
+  // Update / swap / uninstall relaunch: the app is replacing itself.
+  assert.equal(shouldGuardWindowClose({ count: 2, titles: ['Fix login'] }, true, false, false), false)
+})
 
-      return new Promise<void>(resolve => {
-        resolveSsh = () => {
-          events.push('sshTeardown:done')
-          resolve()
-        }
-      })
-    },
-    runSyncTeardown: () => {
-      events.push('syncTeardown')
-    },
-    showPrompt: async () => ({ response: 1 })
-  })
+test('shouldGuardWindowClose does not guard a non-final chat window', () => {
+  assert.equal(shouldGuardWindowClose({ count: 1, titles: ['Fix login'] }, false, false, true), false)
+})
 
-  let prevented = false
+// -- lastActiveWorkSeen fallback semantics (via mergeActiveWork) ---------------
 
-  controller.handleBeforeQuit({ preventDefault: () => (prevented = true) })
-  assert.equal(prevented, true)
-  assert.deepEqual(events, ['sshTeardown:start'])
+test('mergeActiveWork keeps a live count when the per-window map reads empty', () => {
+  // A stream can reload its webContents mid-turn, dropping its map entry
+  // before the guard runs; the cached summary must still count the turn.
+  const mapWork = mergeActiveWork([]) // map reads empty
+  const cached: ActiveWork = { count: 2, titles: ['Fix login'] }
+  const merged = mergeActiveWork([mapWork, cached])
+  assert.equal(merged.count, 2)
+  assert.deepEqual(merged.titles, ['Fix login'])
+})
 
-  resolveSsh()
-  await new Promise(resolve => setTimeout(resolve, 0))
-
-  assert.deepEqual(events, [
-    'sshTeardown:start',
-    'sshTeardown:done',
-    'retriggerQuit',
-    'syncTeardown',
-    'retriggerPrevented:false'
+test('an idle cache does not resurrect finished work', () => {
+  // The cache is only refreshed by real publishes, so count=0 clears it.
+  const merged = mergeActiveWork([
+    { count: 0, titles: [] },
+    { count: 0, titles: [] }
   ])
-})
 
-test('before-quit still sets sshQuitTeardownDone and retriggers quit if SSH teardown rejects', async () => {
-  let syncTeardowns = 0
-
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 0, titles: [] }),
-    getParentWindow: () => ({ isDestroyed: () => false }),
-    hasPendingSsh: () => true,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {
-      controller.handleBeforeQuit({ preventDefault: () => {} })
-    },
-    runSshTeardown: async () => {
-      throw new Error('ssh close failed')
-    },
-    runSyncTeardown: () => {
-      syncTeardowns += 1
-    },
-    showPrompt: async () => ({ response: 1 })
-  })
-
-  controller.handleBeforeQuit({ preventDefault: () => {} })
-  await new Promise(resolve => setTimeout(resolve, 0))
-
-  assert.equal(controller.getState().sshQuitTeardownDone, true)
-  assert.equal(syncTeardowns, 1)
-})
-
-test('before-quit while async SSH teardown is in flight prevents quit without starting duplicate SSH teardown or retriggering twice', async () => {
-  let sshStartCount = 0
-  let retriggered = 0
-  let syncTeardowns = 0
-  let resolveSsh!: () => void
-
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 0, titles: [] }),
-    getParentWindow: () => ({ isDestroyed: () => false }),
-    hasPendingSsh: () => true,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {
-      retriggered += 1
-      controller.handleBeforeQuit({ preventDefault: () => {} })
-    },
-    runSshTeardown: () => {
-      sshStartCount += 1
-
-      return new Promise<void>(resolve => {
-        resolveSsh = resolve
-      })
-    },
-    runSyncTeardown: () => {
-      syncTeardowns += 1
-    },
-    showPrompt: async () => ({ response: 1 })
-  })
-
-  let prevented1 = false
-  let prevented2 = false
-
-  controller.handleBeforeQuit({ preventDefault: () => (prevented1 = true) })
-  controller.handleBeforeQuit({ preventDefault: () => (prevented2 = true) })
-
-  assert.equal(prevented1, true)
-  assert.equal(prevented2, true)
-  assert.equal(sshStartCount, 1)
-  assert.equal(retriggered, 0)
-  assert.equal(syncTeardowns, 0)
-  assert.equal(controller.getState().sshQuitTeardownInFlight, true)
-  assert.equal(controller.getState().sshQuitTeardownDone, false)
-
-  resolveSsh()
-  await new Promise(resolve => setTimeout(resolve, 0))
-
-  assert.equal(sshStartCount, 1)
-  assert.equal(retriggered, 1)
-  assert.equal(syncTeardowns, 1)
-  assert.equal(controller.getState().sshQuitTeardownInFlight, false)
-  assert.equal(controller.getState().sshQuitTeardownDone, true)
-})
-
-test('quitPromptFor localizes copy into Chinese when locale is zh', () => {
-  const prompt = quitPromptFor({ count: 2, titles: ['修复登录', '发布文档'] }, false, 'zh')
-
-  assert.ok(prompt)
-  assert.match(prompt.message, /2 个对话/)
-  assert.ok(prompt.detail.includes('修复登录'))
-  assert.ok(prompt.detail.includes('发布文档'))
-})
-
-test('before-quit falls back to parentless prompt when parent window is hidden or absent', async () => {
-  const seenParents: Array<unknown> = []
-  let retriggered = 0
-
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 1, titles: ['Running Task'] }),
-    getParentWindow: () => ({ isDestroyed: () => false, isVisible: () => false }),
-    hasPendingSsh: () => false,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {
-      retriggered += 1
-    },
-    runSshTeardown: async () => {},
-    runSyncTeardown: () => {},
-    showPrompt: async parent => {
-      seenParents.push(parent)
-
-      return { response: 1 }
-    }
-  })
-
-  let prevented = false
-
-  controller.handleBeforeQuit({ preventDefault: () => (prevented = true) })
-  await Promise.resolve()
-
-  assert.equal(prevented, true)
-  assert.deepEqual(seenParents, [null])
-  assert.equal(retriggered, 1)
-})
-
-test('heldQuitForActiveWork uses visible preferredParent on Windows close interception', async () => {
-  const visibleWin = { id: 'main', isDestroyed: () => false, isVisible: () => true }
-  const seenParents: Array<unknown> = []
-
-  const controller = createBeforeQuitController({
-    getActiveWork: () => ({ count: 1, titles: ['Active chat'] }),
-    getParentWindow: () => null,
-    hasPendingSsh: () => false,
-    isQuittingForHandoff: () => false,
-    retriggerQuit: () => {},
-    runSshTeardown: async () => {},
-    runSyncTeardown: () => {},
-    showPrompt: async parent => {
-      seenParents.push(parent)
-
-      return { response: 0 }
-    }
-  })
-
-  let prevented = false
-  const held = controller.heldQuitForActiveWork({ preventDefault: () => (prevented = true) }, visibleWin)
-
-  await Promise.resolve()
-
-  assert.equal(held, true)
-  assert.equal(prevented, true)
-  assert.deepEqual(seenParents, [visibleWin])
+  assert.equal(merged.count, 0)
 })

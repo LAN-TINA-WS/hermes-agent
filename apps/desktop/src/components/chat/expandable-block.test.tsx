@@ -1,71 +1,33 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { ExpandableBlock } from './expandable-block'
 
 // jsdom has no ResizeObserver and reports scrollHeight === 0, so the block
 // never flips to `overflowing` on its own. Stub RO to fire immediately and
-// force a tall scrollHeight on the scroller (parent of the observed content
-// wrapper) so the toggle mounts.
+// force a tall scrollHeight on the observed node so the toggle mounts.
 class TestResizeObserver {
-  private static targets = new Set<Element>()
-
   constructor(private readonly callback: ResizeObserverCallback) {}
 
   observe(target: Element) {
-    TestResizeObserver.targets.add(target)
-    const scroller = target.parentElement ?? target
-    Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 120 })
-    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 400 })
+    Object.defineProperty(target, 'scrollHeight', { configurable: true, value: 400 })
+    Object.defineProperty(target, 'clientWidth', { configurable: true, value: 200 })
+    Object.defineProperty(target, 'scrollWidth', { configurable: true, value: 400 })
+    Object.defineProperty(target, 'scrollLeft', { configurable: true, writable: true, value: 0 })
     this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver)
   }
 
-  unobserve(target: Element) {
-    TestResizeObserver.targets.delete(target)
-  }
-
-  disconnect() {
-    TestResizeObserver.targets.clear()
-  }
+  unobserve() {}
+  disconnect() {}
 }
 
 afterEach(() => {
   cleanup()
   vi.unstubAllGlobals()
+  delete window.document.documentElement.dataset.hermesDesktopHost
 })
 
 describe('ExpandableBlock', () => {
-  it('lets horizontal scroll through and keeps the last line selectable', () => {
-    vi.stubGlobal('ResizeObserver', TestResizeObserver)
-
-    const { container } = render(
-      <ExpandableBlock>
-        <pre data-testid="content">{'const x = 1\n'.repeat(20)}</pre>
-      </ExpandableBlock>
-    )
-
-    const inner = container.querySelector('.scrollbar-overlay')!
-    const toggle = screen.getByRole('button', { name: /expand|collapse/i })
-    const fade = toggle.parentElement!
-
-    // Inner container allows horizontal scroll so wide code gets a scrollbar:
-    // platform overlay (`scrollbar-overlay`), not the always-on classic gutter.
-    expect(inner.className).toContain('overflow-x-auto')
-    expect(inner.className).toContain('scrollbar-overlay')
-
-    // The full-width fade is a pure cue: it spans the bottom edge but must not
-    // intercept pointer events, so the scrollbar drag and text selection on the
-    // last line pass through to the content underneath.
-    expect(fade.className).toContain('pointer-events-none')
-    expect(fade.className).toContain('inset-x-0')
-
-    // Only the compact toggle is clickable, and it is pinned to the right edge
-    // rather than spanning the full width (the old bug).
-    expect(toggle.className).toContain('pointer-events-auto')
-    expect(toggle.className).toContain('w-9')
-    expect(toggle.className).not.toContain('inset-x-0')
-  })
-
   it('still toggles expanded state when the compact control is clicked', () => {
     vi.stubGlobal('ResizeObserver', TestResizeObserver)
 
@@ -83,49 +45,84 @@ describe('ExpandableBlock', () => {
     expect(screen.getByRole('button', { name: 'Collapse' }).getAttribute('aria-expanded')).toBe('true')
   })
 
-  it('observes the unclamped inner wrapper so streaming growth reveals the expand button', () => {
-    const callbacks = new Set<ResizeObserverCallback>()
-    const observedTargets: Element[] = []
+  it('shows a non-blocking horizontal cue until a wide block reaches its end', () => {
+    window.document.documentElement.dataset.hermesDesktopHost = 'browser'
+    vi.stubGlobal('ResizeObserver', TestResizeObserver)
 
-    class StreamingObserver {
-      constructor(private readonly callback: ResizeObserverCallback) {
-        callbacks.add(callback)
-      }
-
-      observe(target: Element) {
-        observedTargets.push(target)
-        const scroller = target.parentElement!
-        Object.defineProperty(scroller, 'clientHeight', { configurable: true, value: 120 })
-        Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 120 })
-        this.callback([{ target } as ResizeObserverEntry], this as unknown as ResizeObserver)
-      }
-
-      unobserve() {}
-      disconnect() {}
-    }
-
-    vi.stubGlobal('ResizeObserver', StreamingObserver)
-
-    const { container } = render(
+    render(
       <ExpandableBlock>
-        <pre data-testid="content">short</pre>
+        <pre data-testid="content">{'wide line\n'.repeat(2)}</pre>
       </ExpandableBlock>
     )
 
-    const scroller = container.querySelector('.scrollbar-overlay')!
-    const contentWrapper = container.querySelector('[data-testid="content"]')!.parentElement!
-    expect(observedTargets).toContain(contentWrapper)
-    expect(observedTargets).not.toContain(scroller)
-    expect(screen.queryByRole('button', { name: 'Expand' })).toBeNull()
+    const scroller = screen.getByTestId('content').parentElement!
 
-    // Simulate content growing past the clamped 120px outer box.
-    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, value: 240 })
-    act(() => {
-      for (const cb of callbacks) {
-        cb([{ target: contentWrapper } as unknown as ResizeObserverEntry], {} as ResizeObserver)
-      }
-    })
+    expect(scroller.getAttribute('data-horizontal-overflow')).toBe('')
+    expect(
+      screen
+        .getByTestId('content')
+        .parentElement?.parentElement?.querySelector('[data-slot="expandable-horizontal-fade"]')
+    ).not.toBeNull()
 
-    expect(screen.getByRole('button', { name: 'Expand' })).toBeTruthy()
+    scroller.scrollLeft = 200
+    fireEvent.scroll(scroller)
+
+    expect(
+      screen
+        .getByTestId('content')
+        .parentElement?.parentElement?.querySelector('[data-slot="expandable-horizontal-fade"]')
+    ).toBeNull()
+  })
+
+  // Native Desktop draws no sideways cue on a wide block, as on main.
+  it('draws no horizontal cue on a wide block in native Desktop', () => {
+    vi.stubGlobal('ResizeObserver', TestResizeObserver)
+
+    render(
+      <ExpandableBlock>
+        <pre data-testid="content">{'wide line\n'.repeat(2)}</pre>
+      </ExpandableBlock>
+    )
+
+    const block = screen.getByTestId('content').parentElement!
+
+    expect(block.hasAttribute('data-horizontal-overflow')).toBe(false)
+    expect(block.parentElement?.querySelector('[data-slot="expandable-horizontal-fade"]')).toBeNull()
+  })
+
+  // HADESK-575: an expanded block is at natural height, so a bottom fade would
+  // sit over its final line. The control moves below the content instead.
+  it('drops the bottom fade and height cap once expanded', () => {
+    vi.stubGlobal('ResizeObserver', TestResizeObserver)
+
+    const { container } = render(
+      <ExpandableBlock>
+        <pre data-testid="content">{'line\n'.repeat(20)}</pre>
+      </ExpandableBlock>
+    )
+
+    const scroller = screen.getByTestId('content').parentElement!
+
+    expect(container.querySelector('[data-slot="expandable-bottom-fade"]')).not.toBeNull()
+    expect(scroller.className).toContain('max-h-[7.5rem]')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Expand' }))
+
+    expect(scroller.className).toContain('max-h-none')
+    expect(scroller.className).not.toContain('max-h-[7.5rem]')
+    expect(container.querySelector('[data-slot="expandable-bottom-fade"]')).toBeNull()
+    expect(container.querySelector('[data-slot="expandable-expanded-toggle"]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Collapse' }).getAttribute('aria-expanded')).toBe('true')
+
+    // The expanded toggle lives below the relative wrapper (the scroller and its
+    // sideways fade), so the fade's `inset-y-0` can never stretch over it, and
+    // the chevron centers in its 1.75rem row.
+    const relative = scroller.parentElement!
+    const toggleRow = container.querySelector('[data-slot="expandable-expanded-toggle"]')!
+    expect(toggleRow.previousElementSibling).toBe(relative)
+    expect(relative.querySelector('[data-slot="expandable-expanded-toggle"]')).toBeNull()
+    const toggle = screen.getByRole('button', { name: 'Collapse' })
+    expect(toggle.className).toContain('items-center')
+    expect(toggle.className).not.toContain('items-end')
   })
 })

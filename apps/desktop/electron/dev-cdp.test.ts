@@ -1,7 +1,7 @@
 /**
  * Tests for electron/dev-cdp.ts.
  *
- * Run with: npx vitest run --project electron electron/dev-cdp.test.ts
+ * Run with: pnpm exec vitest run --project electron electron/dev-cdp.test.ts
  */
 
 import assert from 'node:assert/strict'
@@ -12,19 +12,11 @@ import { DEFAULT_PORT, describeDevCdpDecision, resolveDevCdpPort } from './dev-c
 
 const DEV_SERVER = 'http://127.0.0.1:5174'
 
-/** The ordinary `npm run dev` / `hgui` run. */
+/** The ordinary `pnpm run dev` / `hgui` run. */
 const devRun = { env: {}, isPackaged: false, devServer: DEV_SERVER }
 
-test('a dev-server run does NOT bind port 9222 unless explicitly requested', () => {
-  assert.deepEqual(resolveDevCdpPort(devRun), { port: null, reason: 'not-requested' })
-  assert.notEqual(DEFAULT_PORT, 9222)
-})
-
-test('explicit HERMES_DESKTOP_CDP_PORT opts into CDP on a dev-server run', () => {
-  assert.deepEqual(resolveDevCdpPort({ ...devRun, env: { HERMES_DESKTOP_CDP_PORT: String(DEFAULT_PORT) } }), {
-    port: DEFAULT_PORT,
-    reason: null
-  })
+test('a dev-server run opens the default port with no opt-in', () => {
+  assert.deepEqual(resolveDevCdpPort(devRun), { port: DEFAULT_PORT, reason: null })
 })
 
 test('a packaged build never opens the port, however loudly the env asks', () => {

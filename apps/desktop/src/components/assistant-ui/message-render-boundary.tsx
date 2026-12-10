@@ -8,9 +8,18 @@ import { Component, type ReactNode } from 'react'
 // queue and reads one slot past the new, shorter array before it can unmount.
 // The throw is transient and self-heals on the next consistent snapshot, but
 // without a local boundary it unwinds to the root and blanks the whole app.
+// Keyed child scopes (Unstable_MessageById) report the same race as
+// `Key "<id>" not found`; `Element has no key` stays structural and re-throws.
 // Upstream-tracked: assistant-ui/assistant-ui#4051, #3652.
 const isTransientLookupError = (error: unknown): boolean =>
-  error instanceof Error && /(useClientLookup|tapClient(Lookup|Resource)).*out of bounds/.test(error.message)
+  error instanceof Error &&
+  /(useClientLookup|tapClient(Lookup|Resource))(.*out of bounds|: Key ".*" not found)/.test(error.message)
+
+// Consecutive transient retries before giving up and waiting for a structural
+// resetKey change (the pre-retry behavior). The race heals on the next
+// consistent store snapshot, so one retry almost always recovers; the cap
+// only bounds a pathological loop where the lookup stays out of bounds.
+const MAX_TRANSIENT_RETRIES = 5
 
 interface Props {
   // Changes whenever the message list mutates STRUCTURALLY (ids/roles/count);
@@ -26,43 +35,58 @@ interface Props {
 
 export class MessageRenderBoundary extends Component<Props, { error: Error | null }> {
   state: { error: Error | null } = { error: null }
-  private recoveryTimer: ReturnType<typeof setTimeout> | null = null
-  private recoveryRetries = 0
+
+  private retryTimer: number | null = null
+
+  private transientRetries = 0
 
   static getDerivedStateFromError(error: Error) {
     return { error }
   }
 
   componentDidCatch(error: Error) {
-    // If a transient out-of-bounds lookup threw on the SAME commit where
-    // `resetKey` already settled to the target session, `componentDidUpdate`
-    // will never observe `prev.resetKey !== this.props.resetKey`. Schedule a
-    // bounded one-shot retry so the turn recovers instead of staying blank.
-    if (isTransientLookupError(error) && this.recoveryRetries < 2) {
-      this.recoveryRetries += 1
-      if (this.recoveryTimer !== null) {
-        clearTimeout(this.recoveryTimer)
-      }
-      this.recoveryTimer = setTimeout(() => {
-        this.recoveryTimer = null
-        this.setState({ error: null })
-      }, 0)
+    // The resetKey path below only recovers on a STRUCTURAL change, but this
+    // race also fires mid-turn while ids/roles/count are stable: without a
+    // self-retry the boundary renders null for the rest of the turn (or
+    // until an unrelated message add/remove). Retry on a timer, not rAF —
+    // a parked renderer never fires frames, and a timer always runs.
+    if (!isTransientLookupError(error) || this.transientRetries >= MAX_TRANSIENT_RETRIES) {
+      return
     }
+
+    if (typeof window === 'undefined') {
+      return
+    }
+
+    this.transientRetries += 1
+    this.retryTimer = window.setTimeout(() => {
+      this.retryTimer = null
+      this.setState({ error: null })
+    }, 0)
   }
 
-  componentDidUpdate(prev: Props) {
-    if (prev.resetKey !== this.props.resetKey) {
-      this.recoveryRetries = 0
-      if (this.state.error) {
-        this.setState({ error: null })
+  componentDidUpdate(prev: Props, prevState: { error: Error | null }) {
+    if (this.state.error && prev.resetKey !== this.props.resetKey) {
+      this.setState({ error: null })
+
+      return
+    }
+
+    if (prevState.error && !this.state.error) {
+      // Recovered (retry or structural reset): reset the retry budget and
+      // drop any retry timer the structural reset just made redundant.
+      this.transientRetries = 0
+
+      if (this.retryTimer !== null) {
+        window.clearTimeout(this.retryTimer)
+        this.retryTimer = null
       }
     }
   }
 
   componentWillUnmount() {
-    if (this.recoveryTimer !== null) {
-      clearTimeout(this.recoveryTimer)
-      this.recoveryTimer = null
+    if (this.retryTimer !== null) {
+      window.clearTimeout(this.retryTimer)
     }
   }
 

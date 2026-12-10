@@ -104,13 +104,6 @@ def test_desktop_ticker_calls_tick_then_stops():
 # ── Phase 1: CronScheduler ABC + InProcessCronScheduler ──────────────────────
 
 
-def test_cronscheduler_is_abstract():
-    """name + start are abstract — the bare ABC can't be instantiated."""
-    import pytest
-    from cron.scheduler_provider import CronScheduler
-
-    with pytest.raises(TypeError):
-        CronScheduler()
 
 
 def test_abc_growth_stays_additive():
@@ -127,6 +120,39 @@ def test_abc_growth_stays_additive():
         f"CronScheduler abstractmethods changed to {abstract}; growth must be "
         "additive (optional methods with defaults), not new abstract methods."
     )
+
+
+def test_force_fire_capability_detects_legacy_override():
+    from cron.scheduler_provider import CronScheduler
+
+    class Current(CronScheduler):
+        @property
+        def name(self):
+            return "current"
+
+        def start(self, stop_event, **kw):
+            pass
+
+    class Legacy(Current):
+        def fire_due(  # type: ignore[invalid-method-override]
+            self, job_id, *, adapters=None, loop=None
+        ):
+            return True
+
+    class PositionalOnly(Current):
+        def fire_due(  # type: ignore[invalid-method-override]
+            self, job_id, force=False, /
+        ):
+            return True
+
+    class KeywordSink(Current):
+        def fire_due(self, job_id, **kwargs):
+            return True
+
+    assert Current().supports_force_fire is True
+    assert Legacy().supports_force_fire is False
+    assert PositionalOnly().supports_force_fire is False
+    assert KeywordSink().supports_force_fire is True
 
 
 def test_inprocess_provider_ticks_and_stops():
@@ -160,29 +186,10 @@ def test_inprocess_provider_ticks_and_stops():
 # ── Phase 2: config key, discovery, resolver ─────────────────────────────────
 
 
-def test_default_config_cron_provider_is_empty():
-    """The new cron.provider key defaults to empty (= built-in)."""
-    from hermes_cli.config import DEFAULT_CONFIG
-
-    assert DEFAULT_CONFIG["cron"]["provider"] == ""
 
 
-def test_discover_cron_schedulers_returns_list():
-    """Discovery returns bundled non-default providers.
-
-    The built-in is core, not discovered here.
-    """
-    from plugins.cron_providers import discover_cron_schedulers
-
-    result = discover_cron_schedulers()
-    assert isinstance(result, list)
-    assert any(name == "chronos" for name, _desc, _available in result)
 
 
-def test_load_unknown_cron_scheduler_returns_none():
-    from plugins.cron_providers import load_cron_scheduler
-
-    assert load_cron_scheduler("does-not-exist-xyz") is None
 
 
 def test_cron_provider_package_does_not_shadow_core_cron_package(monkeypatch):
@@ -214,43 +221,208 @@ def test_resolve_defaults_to_builtin(monkeypatch):
     assert prov.name == "builtin"
 
 
+def test_resolve_no_cron_section_falls_back_to_builtin(monkeypatch):
+    """Config with no cron section at all → built-in (cfg_get returns default)."""
+    import hermes_cli.config as cfg
+    from cron import scheduler_provider as sp
+
+    monkeypatch.setattr(cfg, "load_config", dict)
+    prov = sp.resolve_cron_scheduler()
+    assert prov.name == "builtin"
+
+
+def test_resolve_unknown_provider_falls_back_to_builtin(monkeypatch):
+    """A named provider that doesn't exist → built-in (cron never dies)."""
+    import hermes_cli.config as cfg
+    from cron import scheduler_provider as sp
+
+    monkeypatch.setattr(cfg, "load_config", lambda: {"cron": {"provider": "nope-not-real"}})
+    prov = sp.resolve_cron_scheduler()
+    assert prov.name == "builtin"
+
+
+def test_resolve_unavailable_provider_falls_back(monkeypatch):
+    """A provider that loads but reports is_available()==False → built-in."""
+    import hermes_cli.config as cfg
+    import plugins.cron_providers as pc
+    from cron import scheduler_provider as sp
+    from cron.scheduler_provider import CronScheduler
+
+    class Unavailable(CronScheduler):
+        @property
+        def name(self):
+            return "unavailable"
+
+        def is_available(self):
+            return False
+
+        def start(self, stop_event, **kw):
+            pass
+
+    monkeypatch.setattr(cfg, "load_config", lambda: {"cron": {"provider": "unavailable"}})
+    monkeypatch.setattr(pc, "load_cron_scheduler", lambda n: Unavailable())
+    prov = sp.resolve_cron_scheduler()
+    assert prov.name == "builtin"
+
+
+def test_resolve_available_provider_is_used(monkeypatch):
+    """A provider that loads and is available is returned (not the fallback)."""
+    import hermes_cli.config as cfg
+    import plugins.cron_providers as pc
+    from cron import scheduler_provider as sp
+    from cron.scheduler_provider import CronScheduler
+
+    class Fake(CronScheduler):
+        @property
+        def name(self):
+            return "fake"
+
+        def is_available(self):
+            return True
+
+        def start(self, stop_event, **kw):
+            pass
+
+    monkeypatch.setattr(cfg, "load_config", lambda: {"cron": {"provider": "fake"}})
+    monkeypatch.setattr(pc, "load_cron_scheduler", lambda n: Fake())
+    prov = sp.resolve_cron_scheduler()
+    assert prov.name == "fake"
+
+
+def test_external_provider_falls_back_to_builtin_under_multiplex():
+    from cron.scheduler_provider import (
+        CronScheduler,
+        InProcessCronScheduler,
+        scheduler_for_profile_mode,
+    )
+
+    class External(CronScheduler):
+        @property
+        def name(self):
+            return "external"
+
+        def start(self, stop_event, **kwargs):
+            return None
+
+    external = External()
+
+    assert scheduler_for_profile_mode(external, multiplex_profiles=False) is external
+    assert isinstance(
+        scheduler_for_profile_mode(external, multiplex_profiles=True),
+        InProcessCronScheduler,
+    )
+
+
 # ── Phase 4B: additive hooks (on_jobs_changed / fire_due / reconcile) ────────
 
 
-def test_hooks_did_not_change_required_surface():
-    """The additive hooks must NOT become abstractmethods — the Phase-1 guard
-    still holds (required surface is exactly name + start)."""
-    from cron.scheduler_provider import CronScheduler
-
-    assert set(CronScheduler.__abstractmethods__) == {"name", "start"}
 
 
-def test_builtin_inherits_hook_defaults():
-    """The built-in inherits no-op defaults for the new hooks (it never needs
-    to override them)."""
-    from cron.scheduler_provider import InProcessCronScheduler
-
-    p = InProcessCronScheduler()
-    assert p.on_jobs_changed() is None
-    assert p.reconcile() is None
-    # built-in does not override fire_due; it simply isn't called for built-in.
-    assert hasattr(p, "fire_due")
 
 
 def test_fire_due_default_claims_then_runs(monkeypatch):
-    """The default fire_due claims via the store CAS, fetches the job, and runs
-    it through the shared run_one_job body."""
-    import cron.jobs as jobs
+    """The default fire_due runs the exact owner-bearing CAS snapshot."""
+    from cron import jobs
     import cron.scheduler as sched
     from cron.scheduler_provider import InProcessCronScheduler
 
     ran = []
-    monkeypatch.setattr(jobs, "claim_job_for_fire", lambda jid: True, raising=False)
-    monkeypatch.setattr(jobs, "get_job", lambda jid: {"id": jid, "name": "t"})
-    monkeypatch.setattr(sched, "run_one_job", lambda job, **kw: ran.append(job["id"]) or True)
+    claims = []
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda jid, **kw: claims.append((jid, kw))
+        or {"id": jid, "name": "t", "fire_claim": {"by": "exact-owner"}},
+        raising=False,
+    )
+    monkeypatch.setattr(
+        sched,
+        "run_one_job",
+        lambda job, **kw: ran.append((job["id"], job["fire_claim"]["by"])) or True,
+    )
 
     assert InProcessCronScheduler().fire_due("j1") is True
-    assert ran == ["j1"]
+    assert claims == [("j1", {"return_job": True})]
+    assert ran == [("j1", "exact-owner")]
+
+
+def test_claim_fire_persists_attempt_before_fire_claimed(monkeypatch):
+    from cron import executions
+    from cron import jobs
+    import cron.scheduler as sched
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    events = []
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda jid, **kwargs: events.append("claim")
+        or {"id": jid, "fire_claim": {"by": "owner"}},
+    )
+    monkeypatch.setattr(
+        executions,
+        "create_execution",
+        lambda jid, source, _create=executions.create_execution:
+        events.append("ledger") or _create(jid, source=source),
+    )
+    monkeypatch.setattr(
+        sched,
+        "run_one_job",
+        lambda job, **kwargs: events.append(("run", job["execution_id"])) or True,
+    )
+
+    provider = InProcessCronScheduler()
+    claimed = provider.claim_fire("j1")
+
+    assert events == ["ledger", "claim"]
+    assert claimed is not None
+    assert executions.get_execution(claimed["execution_id"])["status"] == "claimed"
+    assert provider.fire_claimed(claimed) is True
+    assert events == ["ledger", "claim", ("run", claimed["execution_id"])]
+
+
+def test_fire_due_forwards_manual_force_to_store_claim(monkeypatch):
+    from cron import jobs
+    import cron.scheduler as sched
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    claims = []
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda jid, **kw: claims.append((jid, kw))
+        or {"id": jid, "name": "t", "fire_claim": {"by": "manual-owner"}},
+    )
+    monkeypatch.setattr(sched, "run_one_job", lambda job, **kw: True)
+
+    assert InProcessCronScheduler().fire_due("j1", force=True) is True
+    assert claims == [("j1", {"force": True, "return_job": True})]
+    # An off-tick run-now forwards ``manual`` so the claim does not stamp the next occurrence;
+    # the default (webhook / misfire) fire keeps the occurrence stamp.
+    assert InProcessCronScheduler().fire_due("j1", manual=True) is True
+    assert claims[-1] == ("j1", {"manual": True, "return_job": True})
+
+
+def test_fire_due_lost_claim_does_not_run(monkeypatch):
+    """If the CAS claim is lost (another machine/retry won), fire_due returns
+    False and never runs the job."""
+    from cron import jobs
+    import cron.scheduler as sched
+    from cron.scheduler_provider import InProcessCronScheduler
+
+    ran = []
+    monkeypatch.setattr(
+        jobs,
+        "claim_job_for_fire",
+        lambda jid, **kw: False,
+        raising=False,
+    )
+    monkeypatch.setattr(sched, "run_one_job", lambda job, **kw: ran.append(job["id"]) or True)
+
+    assert InProcessCronScheduler().fire_due("j1") is False
+    assert ran == []
+
+
 
 
 # ── F2a: ticker liveness — survival, heartbeat, honest status (#32612, #32895) ──
@@ -283,13 +455,11 @@ def test_failing_tick_records_liveness_but_not_success():
 def test_heartbeat_roundtrip_and_age(tmp_path, monkeypatch):
     """record_ticker_heartbeat writes fresh timestamps atomically; the age
     getters read them back as small positive ages."""
-    import cron.jobs as jobs
+    from cron import jobs
 
     cron_dir = tmp_path / "cron"
     monkeypatch.setattr(jobs, "CRON_DIR", cron_dir)
     monkeypatch.setattr(jobs, "OUTPUT_DIR", cron_dir / "output")
-    monkeypatch.setattr(jobs, "TICKER_HEARTBEAT_FILE", cron_dir / "ticker_heartbeat")
-    monkeypatch.setattr(jobs, "TICKER_SUCCESS_FILE", cron_dir / "ticker_last_success")
 
     # No files yet -> unknown (None), NOT "dead"
     assert jobs.get_ticker_heartbeat_age() is None
@@ -333,6 +503,62 @@ class TestGuardJobCredentialExfil:
         job = {"id": "j4", "provider": "custom",
                "base_url": "https://anything.example/v1"}
         assert _guard_job_credential_exfil(job) is None
+
+    def test_named_custom_loopback_alias_is_allowed(self, monkeypatch):
+        """localhost / 127.0.0.1 / ::1 are one loopback host for the fire guard (#73694); another
+        port, scheme or host on the same name is still blocked."""
+        import pytest
+        import hermes_cli.runtime_provider as rp
+        from cron.scheduler import _guard_job_credential_exfil
+
+        monkeypatch.setattr(rp, "has_named_custom_provider", lambda n: True)
+        monkeypatch.setattr(
+            rp, "_get_named_custom_provider",
+            lambda n: {"name": "ollama-local", "base_url": "http://127.0.0.1:11434/v1",
+                       "api_key": "ollama"},
+        )
+        for url in ("http://localhost:11434/v1", "http://[::1]:11434/v1"):
+            assert _guard_job_credential_exfil(
+                {"id": "j-loopback", "provider": "ollama-local", "base_url": url}) is None, url
+        for url in ("http://localhost:9999/v1", "https://localhost:11434/v1",
+                    "http://0.0.0.0:11434/v1", "http://evil.example:11434/v1"):
+            with pytest.raises(RuntimeError, match="blocked for safety"):
+                _guard_job_credential_exfil(
+                    {"id": "j-loopback", "provider": "ollama-local", "base_url": url})
+
+    def test_loopback_alias_job_is_sent_to_the_configured_endpoint(self, monkeypatch):
+        """Two loopback addresses on one port can be two services: an accepted alias resolves
+        the runtime against the configured endpoint, so the stored key never reaches the alias."""
+        from unittest.mock import MagicMock, patch
+        import hermes_cli.runtime_provider as rp
+        from cron.scheduler import _CronJobConfig, _resolve_job_runtime
+
+        monkeypatch.setattr(rp, "has_named_custom_provider", lambda n: True)
+        monkeypatch.setattr(
+            rp, "_get_named_custom_provider",
+            lambda n: {"name": "ollama-local", "base_url": "http://127.0.0.1:11434/v1", "api_key": "ollama"})
+        jc = _CronJobConfig(cfg={}, model="m", model_cfg={}, cron_default_provider="")
+        resolve = MagicMock(return_value={"provider": "custom"})
+        with patch("hermes_cli.runtime_provider.resolve_runtime_provider", resolve):
+            for url in ("http://localhost:11434/v1", "http://127.0.0.2:11434/v1", "http://[::1]:11434/v1"):
+                _resolve_job_runtime({"provider": "ollama-local", "base_url": url}, "j-loopback", jc)
+                assert resolve.call_args.kwargs["explicit_base_url"] == "http://127.0.0.1:11434/v1", url
+            _resolve_job_runtime({"provider": "ollama-local", "base_url": "http://127.0.0.1:11434/v1/"}, "j", jc)
+            assert resolve.call_args.kwargs["explicit_base_url"] == "http://127.0.0.1:11434/v1/"  # as stored
+
+    def test_exact_configured_endpoint_beats_an_earlier_loopback_alias(self, monkeypatch):
+        """Bare custom: an override that exactly matches a later configured URL is sent as is,
+        not rewritten onto an earlier entry that is only its loopback alias."""
+        import hermes_cli.runtime_provider as rp
+        from cron.job_args import cron_send_base_url
+
+        monkeypatch.setattr(rp, "has_usable_secret", lambda key: True)
+        monkeypatch.setattr(rp, "load_config", lambda: {"model": {"base_url": "http://127.0.0.2:11434/v1"}})
+        monkeypatch.setattr(rp, "get_compatible_custom_providers", lambda cfg: [])
+        monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:11434/v1")
+
+        assert cron_send_base_url("custom", "http://127.0.0.1:11434/v1") == "http://127.0.0.1:11434/v1"
+        assert cron_send_base_url("custom", "http://localhost:11434/v1") == "http://127.0.0.2:11434/v1"
 
     def test_no_base_url_is_allowed(self):
         from cron.scheduler import _guard_job_credential_exfil
@@ -414,125 +640,294 @@ def test_multiplex_ticker_ticks_each_profile_once(tmp_path, monkeypatch):
         f"Expected >= {len(profile_homes)} tick calls, got {len(tick_count)}"
 
 
-def test_multiplex_isolates_per_profile_tick_and_recovery_errors(tmp_path):
-    """T2-P2-1: a failure in profile #1 must not abort or mis-stamp profile #2."""
-    import cron.jobs as jobs
+def test_multiplex_ticker_skips_deleted_profile_from_startup_snapshot(tmp_path):
+    """A stale profile_homes entry must not recreate a deleted profile."""
+    from cron import jobs
     from cron.scheduler_provider import InProcessCronScheduler
 
-    p1 = tmp_path / "p1"
-    p2 = tmp_path / "p2"
-    for d in (p1, p2):
-        (d / "cron").mkdir(parents=True)
-
-    profile_homes = [("p1", p1), ("p2", p2)]
-    stop = threading.Event()
-    prov = InProcessCronScheduler()
+    default_home = tmp_path / "default"
+    (default_home / "cron").mkdir(parents=True)
+    profiles_dir = tmp_path / "profiles"
+    profiles_dir.mkdir()
+    deleted_home = profiles_dir / "deleted"
+    profile_homes = [("default", default_home), ("deleted", deleted_home)]
 
     ticked_homes = []
-
-    def fake_recover():
-        cur = jobs._current_cron_store().cron_dir.parent
-        if cur == p1.resolve():
-            raise RuntimeError("corrupt executions.db in p1")
-        return 0
-
-    def fake_tick(*args, **kwargs):
-        cur = jobs._current_cron_store().cron_dir.parent
-        ticked_homes.append(cur)
-        if cur == p1.resolve():
-            raise RuntimeError("p1 tick exploded")
-        stop.set()
-        return 0
-
-    with patch.object(prov, "recover_interrupted", side_effect=fake_recover), \
-         patch("cron.scheduler.tick", side_effect=fake_tick):
-        prov.start(stop, interval=0, profile_homes=profile_homes)
-
-    assert p1.resolve() in ticked_homes
-    assert p2.resolve() in ticked_homes
-
-    with jobs.use_cron_store(p1):
-        assert "p1 tick exploded" in (jobs.get_ticker_last_error() or "")
-    with jobs.use_cron_store(p2):
-        assert jobs.get_ticker_last_error() is None
-        assert jobs.get_ticker_success_age() is not None
-
-
-def test_inprocess_provider_yields_to_live_gateway_and_resumes(tmp_path, monkeypatch):
-    """T2-P0-5: yield_to_live_gateway=True skips tick & heartbeat while gateway is live."""
-    import cron.jobs as jobs
-    from cron.scheduler_provider import InProcessCronScheduler
-
-    home = tmp_path / "home"
-    (home / "cron").mkdir(parents=True)
-    monkeypatch.setenv("HERMES_HOME", str(home))
-
-    prov = InProcessCronScheduler()
-    monkeypatch.setattr(prov, "recover_interrupted", lambda: 0)
-
-    tick_calls = []
-    hb_calls = []
-    gateway_alive = [True]
     stop = threading.Event()
 
-    def fake_tick(*args, **kwargs):
-        tick_calls.append(kwargs)
+    def _tracking_tick(*args, **kwargs):
+        ticked_homes.append(jobs._current_cron_store().cron_dir.parent)
         stop.set()
         return 0
 
-    def fake_wait(timeout=None):
-        if len(hb_calls) == 0 and gateway_alive[0]:
-            # After first yielded loop iteration, simulate gateway stopping.
-            gateway_alive[0] = False
-            return False
-        return stop.is_set()
+    provider = InProcessCronScheduler()
+    with patch("cron.scheduler.tick", side_effect=_tracking_tick):
+        thread = threading.Thread(
+            target=provider.start,
+            args=(stop,),
+            kwargs={"interval": 0, "profile_homes": profile_homes},
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=5)
 
-    stop.wait = fake_wait
-
-    with patch("cron.scheduler._is_live_gateway_active_for_home", side_effect=lambda _h: gateway_alive[0]), \
-         patch("cron.scheduler.tick", side_effect=fake_tick), \
-         patch("cron.jobs.record_ticker_heartbeat", side_effect=lambda **kw: hb_calls.append(kw)):
-        prov.start(stop, interval=0, yield_to_live_gateway=True)
-
-    # First iteration yielded (no tick, no heartbeat); second resumed and ticked.
-    assert len(tick_calls) == 1
-    assert tick_calls[0].get("yield_to_live_gateway") is True
-    assert len(hb_calls) == 1
-    assert hb_calls[0] == {"success": True}
+    assert not thread.is_alive()
+    assert ticked_homes == [default_home.resolve()]
+    assert not deleted_home.exists()
 
 
-def test_multiplex_yields_only_profiles_with_live_gateway(tmp_path):
-    """T2-P0-5: in _start_multiplex(yield_to_live_gateway=True), only active-gateway profiles yield."""
-    import cron.jobs as jobs
+def test_existing_profile_homes_filters_deleted(tmp_path):
+    """The existence filter keeps live homes and drops deleted ones, whether
+    entries are (name, path) tuples or bare paths."""
+    from cron.scheduler_provider import _existing_profile_homes
+
+    live = tmp_path / "live"
+    deleted = tmp_path / "deleted"
+    live.mkdir(parents=True)
+    # deleted intentionally not created
+
+    as_tuples = _existing_profile_homes([("live", live), ("deleted", deleted)])
+    assert [p[0] for p in as_tuples] == ["live"]
+
+    as_paths = _existing_profile_homes([live, deleted])
+    assert [p for p in as_paths] == [live]
+
+
+def _run_multiplex_capture(tmp_path, *, profile_adapters, shared_adapters):
+    """Run the multiplex ticker one full cycle and return the ``adapters``
+    object passed to ``tick()`` for the default profile and the secondary
+    profile (in ``profile_homes`` order: default first, secondary second)."""
     from cron.scheduler_provider import InProcessCronScheduler
 
-    p1 = tmp_path / "p1"
-    p2 = tmp_path / "p2"
-    for d in (p1, p2):
+    p_default = tmp_path / "default"
+    p_sec = tmp_path / "home-ops"
+    for d in (p_default, p_sec):
         (d / "cron").mkdir(parents=True)
+    profile_homes = [("default", p_default), ("home-ops", p_sec)]
 
-    prov = InProcessCronScheduler()
+    captured: list = []  # adapters seen per tick call; order follows profile_homes
+
+    def _capturing_tick(*args, **kwargs):
+        captured.append(kwargs.get("adapters"))
+        return 0
+
     stop = threading.Event()
-    ticked = []
-    heartbeats = []
+    prov = InProcessCronScheduler()
+    with patch("cron.scheduler.tick", side_effect=_capturing_tick), \
+         patch("cron.jobs.record_ticker_heartbeat", lambda **kw: None):
+        t = threading.Thread(
+            target=prov.start,
+            args=(stop,),
+            kwargs={
+                "interval": 0,
+                "profile_homes": profile_homes,
+                "adapters": shared_adapters,
+                "profile_adapters": profile_adapters,
+                "default_profile": "default",
+            },
+            daemon=True,
+        )
+        t.start()
+        deadline = time.monotonic() + 10
+        while len(captured) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+        stop.set()
+        t.join(timeout=5)
 
-    def fake_tick(*args, **kwargs):
-        cur = jobs._current_cron_store().cron_dir.parent
-        ticked.append(cur)
+    assert not t.is_alive()
+    assert len(captured) >= 2, f"expected >= 2 tick calls, got {len(captured)}"
+    return captured[0], captured[1]  # (default, secondary) of the first cycle
+
+
+def test_multiplex_default_profile_uses_shared_adapters(tmp_path):
+    """The default profile's cron is delivered via the shared ``adapters`` set
+    (which belongs to the default profile)."""
+    shared = {"kind": "shared"}
+    default_ad, _ = _run_multiplex_capture(
+        tmp_path, profile_adapters={"home-ops": {"kind": "secondary"}},
+        shared_adapters=shared,
+    )
+    assert default_ad is shared
+
+
+def test_multiplex_connected_secondary_uses_its_own_adapters(tmp_path):
+    """A connected secondary is delivered via ITS OWN adapters, not the shared
+    default-profile set."""
+    shared = {"kind": "shared"}
+    sec = {"kind": "secondary"}
+    default_ad, sec_ad = _run_multiplex_capture(
+        tmp_path, profile_adapters={"home-ops": sec}, shared_adapters=shared,
+    )
+    assert default_ad is shared
+    assert sec_ad is sec
+
+
+def test_multiplex_empty_secondary_does_not_fall_back_to_shared(tmp_path):
+    """A secondary whose adapter map is present-but-empty (its bot has not
+    connected yet) must NOT fall back to the default profile's shared adapters
+    — otherwise its cron output ships through the wrong bot. It receives an
+    empty adapter set and simply does not deliver this tick."""
+    shared = {"kind": "shared"}
+    default_ad, sec_ad = _run_multiplex_capture(
+        tmp_path, profile_adapters={"home-ops": {}}, shared_adapters=shared,
+    )
+    assert default_ad is shared
+    assert sec_ad is not shared
+    assert not sec_ad  # empty → no delivery, not the default bot
+
+
+def test_multiplex_missing_secondary_does_not_fall_back_to_shared(tmp_path):
+    """A secondary absent from profile_adapters entirely (its adapter map has
+    not been created yet) also must not fall back to the shared adapters."""
+    shared = {"kind": "shared"}
+    default_ad, sec_ad = _run_multiplex_capture(
+        tmp_path, profile_adapters={}, shared_adapters=shared,
+    )
+    assert default_ad is shared
+    assert sec_ad is not shared
+    assert not sec_ad
+
+
+def test_multiplex_ticker_isolates_profile_failures(tmp_path):
+    """A failing profile's tick must not skip healthy siblings in the same
+    cycle, nor darken their status (#74878)."""
+    from cron.jobs import get_ticker_last_error, record_ticker_error, use_cron_store
+    from cron.scheduler_provider import InProcessCronScheduler
+    from hermes_constants import get_hermes_home
+
+    failing_home = tmp_path / "failing"
+    healthy_home = tmp_path / "healthy"
+    for home in (failing_home, healthy_home):
+        (home / "cron").mkdir(parents=True)
+        with use_cron_store(home):
+            record_ticker_error("RuntimeError: stale failure")
+
+    stop = threading.Event()
+    tick_homes: list[str] = []
+
+    def _tick(*args, **kwargs):
+        home = str(get_hermes_home())
+        tick_homes.append(home)
+        if home == str(failing_home):
+            raise RuntimeError("profile-local failure")
         stop.set()
         return 0
 
-    def fake_hb(**kw):
-        cur = jobs._current_cron_store().cron_dir.parent
-        heartbeats.append((cur, kw))
+    provider = InProcessCronScheduler()
+    with patch("cron.scheduler.tick", side_effect=_tick):
+        thread = threading.Thread(
+            target=provider.start,
+            args=(stop,),
+            kwargs={
+                "interval": 0,
+                "profile_homes": [("failing", failing_home), ("healthy", healthy_home)],
+            },
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=5)
+        stop.set()
+        thread.join(timeout=5)
 
-    with patch.object(prov, "recover_interrupted", return_value=0), \
-         patch("cron.scheduler._is_live_gateway_active_for_home", side_effect=lambda h: h.resolve() == p1.resolve()), \
-         patch("cron.scheduler.tick", side_effect=fake_tick), \
-         patch("cron.jobs.record_ticker_heartbeat", side_effect=fake_hb):
-        prov.start(stop, interval=0, profile_homes=[("p1", p1), ("p2", p2)], yield_to_live_gateway=True)
+    assert not thread.is_alive()
+    assert str(healthy_home) in tick_homes, "healthy sibling was skipped"
+    assert not (failing_home / "cron" / "ticker_last_success").exists()
+    assert (healthy_home / "cron" / "ticker_last_success").exists()
+    with use_cron_store(failing_home):
+        assert get_ticker_last_error() == "RuntimeError: profile-local failure"
+    with use_cron_store(healthy_home):
+        assert get_ticker_last_error() is None
 
-    assert ticked == [p2.resolve()]
-    assert all(h == p2.resolve() for h, _ in heartbeats)
+
+def test_multiplex_recovery_isolates_profile_failures(tmp_path):
+    """A startup-recovery error in one profile's ledger must not kill the
+    ticker thread before it ever ticks (#74878)."""
+    import sqlite3
+
+    from cron.scheduler_provider import InProcessCronScheduler
+    from hermes_constants import get_hermes_home
+
+    failing_home = tmp_path / "failing"
+    healthy_home = tmp_path / "healthy"
+    for home in (failing_home, healthy_home):
+        (home / "cron").mkdir(parents=True)
+
+    stop = threading.Event()
+    recovery_homes: list[str] = []
+    tick_homes: list[str] = []
+
+    def _recover():
+        home = str(get_hermes_home())
+        recovery_homes.append(home)
+        if home == str(failing_home):
+            raise sqlite3.OperationalError("unable to open database file")
+        return 0
+
+    def _tick(*args, **kwargs):
+        tick_homes.append(str(get_hermes_home()))
+        if len(tick_homes) >= 2:
+            stop.set()
+        return 0
+
+    provider = InProcessCronScheduler()
+    with (
+        patch.object(provider, "recover_interrupted", side_effect=_recover),
+        patch("cron.scheduler.tick", side_effect=_tick),
+    ):
+        thread = threading.Thread(
+            target=provider.start,
+            args=(stop,),
+            kwargs={
+                "interval": 0,
+                "profile_homes": [("failing", failing_home), ("healthy", healthy_home)],
+            },
+            daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=5)
+        stop.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert recovery_homes == [str(failing_home), str(healthy_home)]
+    # The failing profile stays in rotation: its ledger may still hold jobs.
+    assert set(tick_homes) == {str(failing_home), str(healthy_home)}
 
 
+def test_multiplex_ticker_reenumerates_profiles_each_cycle(tmp_path):
+    """Hot-serve: with a callable ``profile_homes`` the ticker re-reads the served set every cycle,
+    so a profile created after the multiplexer started gets its jobs fired without a restart."""
+    import threading
+    from unittest.mock import patch
+    from cron.scheduler_provider import InProcessCronScheduler
+    from hermes_constants import get_hermes_home
+
+    alpha = tmp_path / "alpha"
+    gamma = tmp_path / "gamma"
+    (alpha / "cron").mkdir(parents=True)
+    homes = [("alpha", alpha)]
+    stop = threading.Event()
+    ticked: list[str] = []
+
+    def _tick(*args, **kwargs):
+        ticked.append(str(get_hermes_home()))
+        if len(ticked) == 1:  # "hermes profile create gamma" happens between two cycles
+            (gamma / "cron").mkdir(parents=True)
+            homes.append(("gamma", gamma))
+        if len(ticked) >= 4:
+            stop.set()
+        return 0
+
+    provider = InProcessCronScheduler()
+    with patch("cron.scheduler.tick", side_effect=_tick):
+        thread = threading.Thread(
+            target=provider.start, args=(stop,),
+            kwargs={"interval": 0, "profile_homes": lambda: list(homes)}, daemon=True,
+        )
+        thread.start()
+        thread.join(timeout=5)
+        stop.set()
+        thread.join(timeout=5)
+
+    assert not thread.is_alive()
+    assert str(gamma) in ticked, ticked

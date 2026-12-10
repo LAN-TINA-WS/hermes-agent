@@ -1,19 +1,59 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { createClientSessionState } from '@/lib/chat-runtime'
-import { setPrimaryGateway } from '@/store/gateway'
-import { applyReaction, QUICK_REACTIONS, toggleMessageReaction } from '@/store/reactions'
-import { $activeSessionId, $messages, setMessages } from '@/store/session'
-import {
-  $sessionStates,
-  $sessionTileDelegate,
-  clearAllSessionStates,
-  publishSessionState,
-  setSessionTileDelegate
-} from '@/store/session-states'
 import type { MessageReaction } from '@/types/hermes'
 
+const reactionTestState = vi.hoisted(() => {
+  const store = <T>(initial: T) => {
+    let value = initial
+
+    return {
+      get: () => value,
+      set: (next: T | ((current: T) => T)) => {
+        value = typeof next === 'function' ? (next as (current: T) => T)(value) : next
+      }
+    }
+  }
+
+  const gateway = { request: vi.fn(async (..._args: any[]) => ({ row_id: 7, reactions: [] })) }
+
+  return {
+    activeSessionId: store<string | null>(null),
+    gateway,
+    gatewayStore: store(gateway),
+    messages: store<any[]>([]),
+    requestForOwnedSession: vi.fn(
+      async <T>(
+        _sessionId: string | null,
+        request: typeof gateway.request,
+        method: string,
+        params: Record<string, unknown>
+      ) => request(method, params) as Promise<T>
+    ),
+    selectedStoredSessionId: store<string | null>(null)
+  }
+})
+
+vi.mock('@/store/gateway', () => ({ $gateway: reactionTestState.gatewayStore }))
+vi.mock('@/store/notifications', () => ({ notifyError: vi.fn() }))
+vi.mock('@/store/session-states', () => ({ requestForOwnedSession: reactionTestState.requestForOwnedSession }))
+vi.mock('@/store/session', () => ({
+  $activeSessionId: reactionTestState.activeSessionId,
+  $messages: reactionTestState.messages,
+  $selectedStoredSessionId: reactionTestState.selectedStoredSessionId,
+  setMessages: (update: (messages: any[]) => any[]) =>
+    reactionTestState.messages.set(update(reactionTestState.messages.get()))
+}))
+
+import { applyReaction, QUICK_REACTIONS, toggleMessageReaction } from '@/store/reactions'
 const at = 1_700_000_000
+
+beforeEach(() => {
+  reactionTestState.activeSessionId.set(null)
+  reactionTestState.selectedStoredSessionId.set(null)
+  reactionTestState.messages.set([])
+  reactionTestState.gateway.request.mockClear()
+  reactionTestState.requestForOwnedSession.mockClear()
+})
 
 function reaction(emoji: string, author: MessageReaction['author']): MessageReaction {
   return { emoji, author, at }
@@ -68,65 +108,25 @@ describe('QUICK_REACTIONS', () => {
   })
 })
 
-describe('toggleMessageReaction T5-P2-2 tile session targeting', () => {
-  afterEach(() => {
-    setPrimaryGateway(null)
-    $activeSessionId.set(null)
-    setMessages([])
-    clearAllSessionStates()
-    $sessionTileDelegate.set(null)
-    vi.restoreAllMocks()
+describe('toggleMessageReaction session binding', () => {
+  it('uses the selected stored session while its runtime id is unset', async () => {
+    reactionTestState.selectedStoredSessionId.set('stored-session')
+
+    await toggleMessageReaction({ id: 'message-1', role: 'assistant', parts: [] }, '❤️')
+
+    expect(reactionTestState.requestForOwnedSession).toHaveBeenCalledWith(
+      'stored-session',
+      expect.any(Function),
+      'message.react',
+      expect.objectContaining({ session_id: 'stored-session', newest_role: 'assistant', emoji: '❤️' })
+    )
+    expect(reactionTestState.gateway.request).toHaveBeenCalledTimes(1)
   })
 
-  it('sends message.react to the explicit tile sessionId and updates tile state without touching main $messages', async () => {
-    const request = vi.fn(async () => ({
-      row_id: 99,
-      reactions: [{ emoji: '❤️', author: 'user' as const, at: 1 }]
-    }))
+  it('still rejects a genuinely new draft with no session identity', async () => {
+    await toggleMessageReaction({ id: 'message-1', role: 'assistant', parts: [] }, '❤️')
 
-    setPrimaryGateway({ request } as never)
-    $activeSessionId.set('rt-main')
-    setMessages([{ id: 'm-main', role: 'assistant', parts: [{ type: 'text', text: 'main msg' }] }])
-
-    publishSessionState('rt-tile', {
-      ...createClientSessionState('stored-tile'),
-      messages: [{ id: 'm-tile', role: 'assistant', parts: [{ type: 'text', text: 'tile msg' }] }]
-    })
-
-    setSessionTileDelegate({
-      archiveSession: async () => undefined,
-      branchSession: async () => undefined,
-      deleteSession: async () => undefined,
-      executeSlash: async () => undefined,
-      interruptSession: async () => undefined,
-      resumeTile: async () => 'rt-tile',
-      submitToSession: async () => undefined,
-      updateSession: (runtimeId, updater) => {
-        const prev = $sessionStates.get()[runtimeId]!
-        const next = updater(prev)
-        publishSessionState(runtimeId, next)
-
-        return next
-      }
-    })
-
-    await toggleMessageReaction(
-      { id: 'm-tile', role: 'assistant', parts: [{ type: 'text', text: 'tile msg' }] },
-      '❤️',
-      'user',
-      'rt-tile'
-    )
-
-    expect(request).toHaveBeenCalledWith('message.react', {
-      session_id: 'rt-tile',
-      newest_role: 'assistant',
-      emoji: '❤️',
-      author: 'user'
-    })
-    expect($sessionStates.get()['rt-tile']?.messages[0]?.reactions).toEqual([
-      { emoji: '❤️', author: 'user', at: 1 }
-    ])
-    expect($sessionStates.get()['rt-tile']?.messages[0]?.rowId).toBe(99)
-    expect($messages.get()[0]?.reactions).toBeUndefined()
+    expect(reactionTestState.requestForOwnedSession).not.toHaveBeenCalled()
+    expect(reactionTestState.gateway.request).not.toHaveBeenCalled()
   })
 })

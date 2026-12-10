@@ -1,26 +1,23 @@
-import { QueryClient, QueryClientContext, useQuery } from '@tanstack/react-query'
-import { useCallback, useContext, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
+import type { ProfileScope } from '@/api/client'
 import { Button } from '@/components/ui/button'
 import { getTerminalBackends, selectTerminalBackend } from '@/hermes'
 import { useI18n } from '@/i18n'
-import { localizeTerminalBackend } from '@/i18n/catalogs'
 import { AlertTriangle, Check, Loader2, RefreshCw } from '@/lib/icons'
 import { cn } from '@/lib/utils'
+import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
 import type { TerminalBackendInfo, TerminalBackendsResponse } from '@/types/hermes'
 
-import { invalidateHermesConfig } from '../hooks/use-config-record'
-
 import { Pill } from './primitives'
-
-const TERMINAL_BACKENDS_QUERY_KEY = ['terminal-backends'] as const
-const TERMINAL_BACKENDS_STALE_TIME_MS = 60_000
 
 interface TerminalBackendPanelProps {
   /** Re-read the parent toolset list after a backend change so any derived
    *  pills stay in sync. */
   onConfiguredChange?: () => void
+  /** Capabilities can edit a profile other than the app-wide active one. */
+  profile?: ProfileScope
 }
 
 function StatusPill({ backend }: { backend: TerminalBackendInfo }) {
@@ -44,77 +41,70 @@ function StatusPill({ backend }: { backend: TerminalBackendInfo }) {
   )
 }
 
+/** A backend whose probe says it cannot run on the machine; the one in use stays clickable. */
+const blocked = (backend: TerminalBackendInfo) => backend.status === 'unavailable' && !backend.active
+
 /**
  * Terminal execution backend picker — the Capabilities-tab counterpart of the
  * `terminal.backend` config enum. Each backend row carries a live health probe
  * (Docker daemon reachable, SSH host configured, Modal/Daytona credentials
  * present) so users see Ready / Needs-setup guidance instead of a bare
- * dropdown. Selecting a needs-setup backend is allowed — the row shows what's
- * missing rather than blocking, matching the CLI configurator.
+ * dropdown. Selecting a needs-setup backend is still allowed (matching the CLI
+ * configurator) but goes through a confirm step first: the write persists
+ * immediately and every later session inherits a backend with no terminal or
+ * file tools, so one ambient click must not do that silently. An `unavailable` backend cannot run
+ * on that machine at all (Docker inside a container with no engine), so its row is dimmed and not
+ * selectable; the probe detail says why.
  */
-export function TerminalBackendPanel({ onConfiguredChange }: TerminalBackendPanelProps) {
-  const { locale, t } = useI18n()
+export function TerminalBackendPanel({ onConfiguredChange, profile }: TerminalBackendPanelProps) {
+  const { t } = useI18n()
   const copy = t.settings.toolsets.terminalBackend
-  const contextClient = useContext(QueryClientContext)
-
-  const [fallbackClient] = useState<QueryClient | null>(() =>
-    contextClient ? null : new QueryClient({ defaultOptions: { queries: { retry: false } } })
-  )
-
-  const activeQueryClient =
-    contextClient ?? fallbackClient ?? new QueryClient({ defaultOptions: { queries: { retry: false } } })
-
+  const [data, setData] = useState<TerminalBackendsResponse | null>(null)
+  const [loading, setLoading] = useState(true)
   const [selecting, setSelecting] = useState<string | null>(null)
 
-  const {
-    data = null,
-    isError,
-    isFetching,
-    isLoading,
-    refetch
-  } = useQuery(
-    {
-      queryFn: async () => {
-        try {
-          return await getTerminalBackends()
-        } catch (err) {
-          notifyError(err, copy.failedLoad)
-          throw err
-        }
-      },
-      queryKey: TERMINAL_BACKENDS_QUERY_KEY,
-      retry: false,
-      staleTime: TERMINAL_BACKENDS_STALE_TIME_MS
-    },
-    activeQueryClient
-  )
-
-  const loading = isLoading || isFetching
-
   const refresh = useCallback(async () => {
-    await refetch()
-  }, [refetch])
+    setLoading(true)
+
+    try {
+      setData(await getTerminalBackends(profile))
+    } catch (err) {
+      notifyError(err, copy.failedLoad)
+    } finally {
+      setLoading(false)
+    }
+  }, [copy.failedLoad, profile])
+
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
 
   async function handleSelect(backend: TerminalBackendInfo) {
-    if (backend.active || selecting) {
+    if (backend.active || selecting || blocked(backend)) {
       return
     }
-
-    const localized = localizeTerminalBackend(
-      backend.name,
-      { label: backend.label, description: backend.description, detail: backend.detail },
-      locale
-    )
 
     setSelecting(backend.name)
 
     try {
-      await selectTerminalBackend(backend.name)
-      // Mirror the backend write locally in the query cache so the active
-      // highlight tracks the new selection without a refetch (probes are
-      // unchanged by a select), and invalidate HERMES_CONFIG_KEY so Settings'
-      // `terminal.backend` stays in sync.
-      activeQueryClient.setQueryData<TerminalBackendsResponse>(TERMINAL_BACKENDS_QUERY_KEY, current =>
+      if (backend.status === 'needs_setup') {
+        const proceed = await confirm({
+          title: copy.needsSetupConfirmTitle(backend.label),
+          description: backend.detail
+            ? copy.needsSetupConfirmDescription(backend.detail)
+            : copy.needsSetupConfirmDescriptionGeneric,
+          confirmLabel: copy.needsSetupConfirmAction
+        })
+
+        if (!proceed) {
+          return
+        }
+      }
+
+      await selectTerminalBackend(backend.name, profile)
+      // Mirror the backend write locally so the active highlight tracks the
+      // new selection without a refetch (probes are unchanged by a select).
+      setData(current =>
         current
           ? {
               ...current,
@@ -123,11 +113,10 @@ export function TerminalBackendPanel({ onConfiguredChange }: TerminalBackendPane
             }
           : current
       )
-      void invalidateHermesConfig()
-      notify({ kind: 'success', title: copy.selectedTitle, message: copy.selectedMessage(localized.label) })
+      notify({ kind: 'success', title: copy.selectedTitle, message: copy.selectedMessage(backend.label) })
       onConfiguredChange?.()
     } catch (err) {
-      notifyError(err, copy.failedSelect(localized.label))
+      notifyError(err, copy.failedSelect(backend.label))
     } finally {
       setSelecting(null)
     }
@@ -143,21 +132,7 @@ export function TerminalBackendPanel({ onConfiguredChange }: TerminalBackendPane
   }
 
   if (!data) {
-    if (!isError) {
-      return null
-    }
-
-    return (
-      <div className="flex items-center justify-between gap-2 rounded-lg bg-background/55 px-2.5 py-2 text-xs text-muted-foreground">
-        <span className="flex items-center gap-1.5">
-          <AlertTriangle className="size-3.5 shrink-0 text-(--ui-yellow)" />
-          {copy.failedLoad}
-        </span>
-        <Button onClick={() => void refresh()} size="sm" variant="text">
-          {t.common.retry}
-        </Button>
-      </div>
-    )
+    return null
   }
 
   return (
@@ -169,49 +144,43 @@ export function TerminalBackendPanel({ onConfiguredChange }: TerminalBackendPane
         </Button>
       </div>
       <div className="grid gap-1">
-        {data.backends.map(backend => {
-          const localized = localizeTerminalBackend(
-            backend.name,
-            { label: backend.label, description: backend.description, detail: backend.detail },
-            locale
-          )
-
-          return (
-            <button
-              aria-pressed={backend.active}
-              className={cn(
-                'grid gap-0.5 rounded-lg border px-2.5 py-2 text-left transition',
-                backend.active
-                  ? 'border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)'
+        {data.backends.map(backend => (
+          <button
+            aria-pressed={backend.active}
+            className={cn(
+              'grid gap-0.5 rounded-lg border px-2.5 py-2 text-left transition',
+              backend.active
+                ? 'border-(--ui-stroke-secondary) bg-(--ui-bg-tertiary)'
+                : blocked(backend)
+                  ? 'cursor-not-allowed border-transparent bg-background/55 opacity-60'
                   : 'border-transparent bg-background/55 hover:bg-accent/40'
+            )}
+            disabled={selecting !== null || blocked(backend)}
+            key={backend.name}
+            onClick={() => void handleSelect(backend)}
+            type="button"
+          >
+            <span className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium">{backend.label}</span>
+              <StatusPill backend={backend} />
+              {backend.active && (
+                <Pill tone="primary">
+                  <Check className="size-3" />
+                  {copy.inUse}
+                </Pill>
               )}
-              disabled={selecting !== null}
-              key={backend.name}
-              onClick={() => void handleSelect(backend)}
-              type="button"
-            >
-              <span className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-medium">{localized.label}</span>
-                <StatusPill backend={backend} />
-                {backend.active && (
-                  <Pill tone="primary">
-                    <Check className="size-3" />
-                    {copy.inUse}
-                  </Pill>
-                )}
-                {selecting === backend.name && <Loader2 className="size-3 animate-spin" />}
+              {selecting === backend.name && <Loader2 className="size-3 animate-spin" />}
+            </span>
+            <span className="text-[0.68rem] text-muted-foreground">{backend.description}</span>
+            {backend.status !== 'ready' && backend.detail && (
+              <span className="flex items-start gap-1 text-[0.68rem] text-ds-warning">
+                <AlertTriangle className="mt-0.5 size-3 shrink-0" />
+                {backend.detail}
+                {backend.active && ` ${copy.needsSetupHint}`}
               </span>
-              <span className="text-[0.68rem] text-muted-foreground">{localized.description}</span>
-              {backend.status !== 'ready' && localized.detail && (
-                <span className="flex items-start gap-1 text-[0.68rem] text-(--ui-yellow)">
-                  <AlertTriangle className="mt-0.5 size-3 shrink-0" />
-                  {localized.detail}
-                  {backend.active && ` ${copy.needsSetupHint}`}
-                </span>
-              )}
-            </button>
-          )
-        })}
+            )}
+          </button>
+        ))}
       </div>
     </div>
   )

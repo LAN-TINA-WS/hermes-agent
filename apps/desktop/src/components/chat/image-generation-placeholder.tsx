@@ -1,8 +1,8 @@
-import { type FC, useCallback, useEffect, useRef, useState } from 'react'
+import { type FC, useCallback, useEffect, useRef } from 'react'
 
-import { usePaneVisible } from '@/components/pane-shell/pane-visibility'
 import { useResizeObserver } from '@/hooks/use-resize-observer'
 import { onThemeRepaint } from '@/hooks/use-theme-epoch'
+import { createBudgetedLoop } from '@/lib/budgeted-loop'
 
 type Rgb = { r: number; g: number; b: number }
 
@@ -249,15 +249,17 @@ const drawAsciiDiffusion = (
   ctx.fillRect(0, 0, width, height)
 }
 
+// Cap concurrent animated instances — each rAF loop redraws the full canvas
+// every frame, so N instances multiply the CPU/GPU cost linearly (#79077).
+// Beyond the cap the canvas still mounts (so layout/layout is unchanged) but
+// the animation loop is skipped, giving a zero-cost static placeholder.
+const MAX_ANIMATED_INSTANCES = 2
+let activeAnimatedCount = 0
+
 export const DiffusionCanvas: FC = () => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   const sizeRef = useRef({ width: 0, height: 0 })
   const themeRef = useRef<Theme>(FALLBACKS)
-  const paneVisible = usePaneVisible()
-  const [docVisible, setDocVisible] = useState(() =>
-    typeof document === 'undefined' ? true : document.visibilityState !== 'hidden'
-  )
-  const [inView, setInView] = useState(true)
 
   const fitToContainer = useCallback(() => {
     const canvas = canvasRef.current
@@ -272,40 +274,7 @@ export const DiffusionCanvas: FC = () => {
 
   useResizeObserver(fitToContainer, canvasRef)
 
-  // Pause the rAF loop when the browser tab/window is hidden or the canvas is
-  // scrolled offscreen so background placeholders don't burn CPU.
-  useEffect(() => {
-    if (typeof document === 'undefined') {
-      return
-    }
-
-    const onVisibilityChange = () => setDocVisible(document.visibilityState !== 'hidden')
-    document.addEventListener('visibilitychange', onVisibilityChange)
-
-    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
-  }, [])
-
-  useEffect(() => {
-    const canvas = canvasRef.current
-
-    if (!canvas || typeof IntersectionObserver === 'undefined') {
-      return
-    }
-
-    const observer = new IntersectionObserver(entries => {
-      const entry = entries[0]
-
-      if (entry) {
-        setInView(entry.isIntersecting)
-      }
-    })
-
-    observer.observe(canvas)
-
-    return () => observer.disconnect()
-  }, [])
-
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const probe = document.createElement('span')
     probe.style.cssText = 'position:absolute;width:0;height:0;visibility:hidden;pointer-events:none'
@@ -327,7 +296,7 @@ export const DiffusionCanvas: FC = () => {
     }
   }, [])
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     const canvas = canvasRef.current
     const ctx = canvas?.getContext('2d')
@@ -338,21 +307,35 @@ export const DiffusionCanvas: FC = () => {
 
     sizeRef.current = fitCanvas(canvas, ctx)
 
-    if (!paneVisible || !docVisible || !inView) {
+    // Over the concurrent cap — draw one static frame, skip the loop so
+    // extra instances are zero-cost (#79077). Each animated instance redraws
+    // its full canvas per frame, so N instances multiply cost linearly.
+    if (activeAnimatedCount >= MAX_ANIMATED_INSTANCES) {
+      const { width, height } = sizeRef.current
+      drawAsciiDiffusion(ctx, themeRef.current, width, height, 0)
+
       return
     }
 
-    let frame = requestAnimationFrame(function draw(now) {
-      const { width, height } = sizeRef.current
-      ctx.clearRect(0, 0, width, height)
-      drawAsciiDiffusion(ctx, themeRef.current, width, height, now / 1000)
-      frame = requestAnimationFrame(draw)
-    })
+    activeAnimatedCount++
+
+    // 15fps is visually equivalent for this placeholder shimmer and does 4x
+    // fewer full-canvas redraws than display cadence (#79077). The loop also
+    // pauses while the window is hidden/minimized/unfocused (#88396).
+    const loop = createBudgetedLoop(
+      now => {
+        const { width, height } = sizeRef.current
+        ctx.clearRect(0, 0, width, height)
+        drawAsciiDiffusion(ctx, themeRef.current, width, height, now / 1000)
+      },
+      { fps: 15 }
+    )
 
     return () => {
-      cancelAnimationFrame(frame)
+      loop.dispose()
+      activeAnimatedCount--
     }
-  }, [docVisible, inView, paneVisible])
+  }, [])
 
   return <canvas className="absolute inset-0 h-full w-full" ref={canvasRef} />
 }

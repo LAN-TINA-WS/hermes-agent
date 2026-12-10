@@ -11,7 +11,6 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger
 } from '@/components/ui/dropdown-menu'
-import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import type { SplitDir } from '@/store/session-states'
 
@@ -39,11 +38,11 @@ export const CONTEXT_SPLIT_KIT: SplitMenuKit = {
 }
 
 // Ordered so the default (right) sits first, one hop away.
-const SPLIT_DIRS: { dir: SplitDir; fallback: string; icon: string; key: 'down' | 'left' | 'right' | 'up' }[] = [
-  { dir: 'right', fallback: 'Right', icon: 'arrow-right', key: 'right' },
-  { dir: 'bottom', fallback: 'Down', icon: 'arrow-down', key: 'down' },
-  { dir: 'left', fallback: 'Left', icon: 'arrow-left', key: 'left' },
-  { dir: 'top', fallback: 'Up', icon: 'arrow-up', key: 'up' }
+const SPLIT_DIRS: { dir: SplitDir; icon: string; label: string }[] = [
+  { dir: 'right', icon: 'arrow-right', label: 'Right' },
+  { dir: 'bottom', icon: 'arrow-down', label: 'Down' },
+  { dir: 'left', icon: 'arrow-left', label: 'Left' },
+  { dir: 'top', icon: 'arrow-up', label: 'Up' }
 ]
 
 interface SplitSubmenuProps {
@@ -61,8 +60,6 @@ interface SplitSubmenuProps {
  * submenu picks any edge. Shared by session rows and page nav rows.
  */
 export function SplitSubmenu({ close, disabled, kit, label, onSplit }: SplitSubmenuProps) {
-  const { t } = useI18n()
-  const dirLabels = t.chatExtras?.splitDirections
   const { Item, Sub, SubContent, SubTrigger } = kit
 
   const split = (dir: SplitDir) => {
@@ -83,10 +80,10 @@ export function SplitSubmenu({ close, disabled, kit, label, onSplit }: SplitSubm
         <span>{label}</span>
       </SubTrigger>
       <SubContent>
-        {SPLIT_DIRS.map(({ dir, fallback, icon, key }) => (
+        {SPLIT_DIRS.map(({ dir, icon, label: dirLabel }) => (
           <Item key={dir} onSelect={() => split(dir)}>
             <Codicon name={icon} size="0.875rem" />
-            <span>{dirLabels?.[key] ?? fallback}</span>
+            <span>{dirLabel}</span>
           </Item>
         ))}
       </SubContent>

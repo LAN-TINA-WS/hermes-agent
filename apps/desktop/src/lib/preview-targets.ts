@@ -1,14 +1,11 @@
-import { translateNow } from '@/i18n/runtime'
-import { fileUrlToPath, hasUrlScheme } from '@/lib/path-url'
+import { fileUrlToNativePath } from '@hermes/shared'
 
-const PREVIEW_MARKDOWN_RE = /\[[^\]\n]+\]\((?<href>#preview[:/][^)]+)\)/gi
+import { isWindowsAbsolutePath } from '@/lib/path-compare'
+
+const PREVIEW_MARKDOWN_RE = /\[Preview:[^\]]+\]\((?<href>#preview[:/][^)]+)\)/gi
 
 export function stripPreviewTargets(text: string): string {
-  return text
-    .replace(PREVIEW_MARKDOWN_RE, '')
-    .replace(/[ \t]+\n/g, '\n')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim()
+  return text.replace(PREVIEW_MARKDOWN_RE, '')
 }
 
 export function extractPreviewTargets(text: string): string[] {
@@ -44,26 +41,64 @@ export function previewTargetFromMarkdownHref(href?: string): string | null {
 }
 
 export function previewName(target: string): string {
-  if (/^file:/i.test(target)) {
-    return fileUrlToPath(target).split(/[\\/]/).filter(Boolean).pop() || target
+  // `new URL('C:\\...')` would read the drive letter as a URL scheme.
+  if (isWindowsAbsolutePath(target)) {
+    return target.split(/[\\/]/).filter(Boolean).pop() || target
   }
 
-  if (hasUrlScheme(target)) {
-    try {
-      const url = new URL(target)
-      const file = url.pathname.split('/').filter(Boolean).pop()
+  try {
+    const url = new URL(target)
 
-      return file || url.host
-    } catch {
-      // Fall through to path segment split.
+    if (url.protocol === 'file:') {
+      // A URL that does not decode, or encodes a separator, is labelled by its raw path.
+      return (fileUrlToNativePath(target) ?? url.pathname).split(/[\\/]/).filter(Boolean).pop() || target
     }
+
+    const file = url.pathname.split('/').filter(Boolean).pop()
+
+    return file || url.host
+  } catch {
+    return target.split(/[\\/]/).filter(Boolean).pop() || target
+  }
+}
+
+/** File identity only: do not resolve symlinks, guess home, or fold path case. */
+export function previewArtifactKey(target: string, cwd: string): string {
+  let path = target.trim()
+
+  if (/^https?:\/\//i.test(path)) {
+    return path
   }
 
-  return target.split(/[\\/]/).filter(Boolean).pop() || target
+  if (/^file:\/\//i.test(path)) {
+    const filePath = fileUrlToNativePath(path)
+
+    if (filePath === null) {
+      return path
+    }
+
+    path = filePath
+  }
+
+  const windows = /^[a-z]:[\\/]/i.test(path) || path.startsWith('\\\\')
+
+  if (windows) {
+    path = path.replace(/\\/g, '/')
+  }
+
+  if (!/^(?:\/|~\/|[a-z]:\/)/i.test(path) && cwd) {
+    path = `${cwd.replace(/\/$/, '')}/${path.replace(/^\.\//, '')}`
+  }
+
+  if (/^[a-z]:[\\/]/i.test(path) || path.startsWith('\\\\')) {
+    path = path.replace(/\\/g, '/')
+  }
+
+  return path.replace(/\/\.\//g, '/')
 }
 
 export function previewDisplayLabel(target: string): string {
   const escaped = previewName(target).replace(/[[\]\\]/g, '\\$&')
 
-  return `${translateNow('chatExtras.mediaPrefixes.preview')}: ${escaped}`
+  return `Preview: ${escaped}`
 }

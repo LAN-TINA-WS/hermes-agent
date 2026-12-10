@@ -1,13 +1,18 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 
 import { ArchiveSkillConfirmDialog, fireOptimistic } from '@/app/learning/archive-skill-confirm-dialog'
 import { CodeEditor } from '@/components/chat/code-editor'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuTrigger
+} from '@/components/ui/dropdown-menu'
 import { deleteLearningNode, editLearningNode, getLearningNode } from '@/hermes'
-import { useI18n } from '@/i18n'
-import { ESCAPE_PRIORITY, isTopEscapeLayer, pushEscapeLayer } from '@/lib/escape-layers'
 import { notifyError } from '@/store/notifications'
 import { evictStarmapNode, loadStarmapGraph } from '@/store/starmap'
 
@@ -30,40 +35,16 @@ interface NodeContextMenuProps {
 interface EditState {
   content: string
   id: string
-  kind: 'memory' | 'skill'
   label: string
-}
-
-const MENU_EDGE_MARGIN = 8
-const MENU_FALLBACK_WIDTH = 168
-const MENU_FALLBACK_HEIGHT = 96
-const CONTEXT_MENU_ESCAPE_PRIORITY = ESCAPE_PRIORITY.overlay + 5
-
-function clampMenuPosition(x: number, y: number, width: number, height: number): { left: number; top: number } {
-  if (typeof window === 'undefined') {
-    return { left: x, top: y }
-  }
-
-  const maxLeft = Math.max(MENU_EDGE_MARGIN, window.innerWidth - width - MENU_EDGE_MARGIN)
-  const maxTop = Math.max(MENU_EDGE_MARGIN, window.innerHeight - height - MENU_EDGE_MARGIN)
-
-  return {
-    left: Math.max(MENU_EDGE_MARGIN, Math.min(x, maxLeft)),
-    top: Math.max(MENU_EDGE_MARGIN, Math.min(y, maxTop))
-  }
 }
 
 /** Right-click actions for a star-map node: edit (modal) or delete (confirm). */
 export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextMenuProps) {
-  const { t } = useI18n()
-  const sm = t.starmap
   const [editing, setEditing] = useState<EditState | null>(null)
   const [deleting, setDeleting] = useState<Omit<NodeMenuTarget, 'x' | 'y'> | null>(null)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<null | string>(null)
-  const menuRef = useRef<HTMLDivElement | null>(null)
-  const [menuPos, setMenuPos] = useState<{ left: number; top: number } | null>(null)
 
   // Bumped on profile switch so an in-flight openEdit fetch from profile A can't
   // reopen the editor with A's node content after switching to B.
@@ -79,35 +60,30 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
     setError(null)
   })
 
-  const noun = target?.kind === 'memory' ? sm.memoryNoun : sm.skill
+  const noun = target?.kind === 'memory' ? 'memory' : 'skill'
 
   const openEdit = async () => {
     if (!target) {
       return
     }
 
-    const captured = { id: target.id, kind: target.kind, label: target.label }
     const epoch = editEpoch.current
     setLoading(true)
     setError(null)
 
     try {
-      const detail = await getLearningNode(captured.id)
+      const detail = await getLearningNode(target.id)
 
       if (editEpoch.current !== epoch) {
         return
       }
 
-      setEditing({ content: detail.content, id: captured.id, kind: captured.kind, label: captured.label })
+      setEditing({ content: detail.content, id: target.id, label: target.label })
       onClose()
     } catch (e) {
-      if (editEpoch.current === epoch) {
-        notifyError(e, captured.label)
-      }
+      setError(e instanceof Error ? e.message : String(e))
     } finally {
-      if (editEpoch.current === epoch) {
-        setLoading(false)
-      }
+      setLoading(false)
     }
   }
 
@@ -135,109 +111,59 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
     }
   }
 
-  const menuOpen = Boolean(target && !editing && !deleting)
-
-  // Clamp the fixed menu within viewport bounds after measuring its real box.
-  useLayoutEffect(() => {
-    if (!menuOpen || !target) {
-      setMenuPos(null)
-
-      return
-    }
-
-    const rect = menuRef.current?.getBoundingClientRect()
-    const width = rect?.width || MENU_FALLBACK_WIDTH
-    const height = rect?.height || MENU_FALLBACK_HEIGHT
-
-    setMenuPos(clampMenuPosition(target.x, target.y, width, height))
-  }, [menuOpen, target])
-
-  // Escape dismisses the context menu instead of leaking to OverlayView underneath.
-  useEffect(() => {
-    if (!menuOpen) {
-      return
-    }
-
-    const unregister = pushEscapeLayer(CONTEXT_MENU_ESCAPE_PRIORITY)
-
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) {
-        return
-      }
-
-      if (!isTopEscapeLayer(CONTEXT_MENU_ESCAPE_PRIORITY)) {
-        return
-      }
-
-      event.preventDefault()
-      event.stopPropagation()
-      onClose()
-    }
-
-    window.addEventListener('keydown', onKeyDown)
-
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      unregister()
-    }
-  }, [menuOpen, onClose])
-
-  const initialPos = target ? clampMenuPosition(target.x, target.y, MENU_FALLBACK_WIDTH, MENU_FALLBACK_HEIGHT) : null
-  const renderedPos = menuPos ?? initialPos
+  const menuOpen = target && !editing && !deleting
 
   return (
     <>
-      {menuOpen && target ? (
-        <>
-          <div
-            className="fixed inset-0 z-(--z-modal-popover)"
-            onClick={onClose}
-            onContextMenu={e => e.preventDefault()}
-          />
-          {/* Styled to DropdownMenuContent/Item scale (rounded-lg card, p-1,
-              text-xs rows) — the hand-rolled fixed positioning stays because
-              the target is a canvas point, not a DOM anchor. */}
-          <div
-            className="fixed z-(--z-modal-popover) min-w-36 rounded-lg border border-(--ui-stroke-secondary) bg-[color-mix(in_srgb,var(--ui-bg-elevated)_96%,transparent)] p-1 shadow-md backdrop-blur-md"
-            data-slot="context-menu-content"
-            ref={menuRef}
-            role="menu"
-            style={renderedPos ? { left: renderedPos.left, top: renderedPos.top } : undefined}
-          >
-            <div className="truncate px-2 py-1 text-[0.68rem] text-muted-foreground">{target.label}</div>
-            <button
-              className="block w-full cursor-pointer rounded-md px-2 py-1 text-left text-xs hover:bg-(--ui-control-active-background) hover:text-foreground disabled:opacity-50"
-              disabled={loading}
-              onClick={() => void openEdit()}
-              role="menuitem"
-              type="button"
-            >
-              {sm.editItem(noun)}
-            </button>
-            <button
-              className="block w-full cursor-pointer rounded-md px-2 py-1 text-left text-xs text-destructive hover:bg-destructive/10"
-              onClick={() => {
-                setDeleting({ id: target.id, kind: target.kind, label: target.label })
-                onClose()
+      {menuOpen ? (
+        <DropdownMenu onOpenChange={open => !open && onClose()} open>
+          <DropdownMenuTrigger asChild>
+            {/* A zero-size anchor at the canvas click point, as AppContextMenu
+                does: Radix positions against it like a real trigger and flips or
+                shifts the menu back inside the viewport near the window edges,
+                so the destructive row can never be clipped off-window. */}
+            <span
+              aria-hidden
+              style={{
+                left: `calc(${target.x}px / var(--browser-ui-scale, 1))`,
+                position: 'fixed',
+                top: `calc(${target.y}px / var(--browser-ui-scale, 1))`
               }}
-              role="menuitem"
-              type="button"
+            />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="start" onCloseAutoFocus={e => e.preventDefault()} side="bottom">
+            <DropdownMenuLabel className="truncate text-[0.68rem] font-normal text-muted-foreground">
+              {target.label}
+            </DropdownMenuLabel>
+            <DropdownMenuItem
+              disabled={loading}
+              onSelect={e => {
+                // Keep the menu up while the node content loads; openEdit closes it.
+                e.preventDefault()
+                void openEdit()
+              }}
             >
-              {target.kind === 'skill' ? sm.archiveSkill : sm.deleteMemory}
-            </button>
-          </div>
-        </>
+              Edit {noun}…
+            </DropdownMenuItem>
+            <DropdownMenuItem
+              onSelect={() => setDeleting({ id: target.id, kind: target.kind, label: target.label })}
+              variant="destructive"
+            >
+              {target.kind === 'skill' ? 'Archive skill' : 'Delete memory'}
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
       ) : null}
 
       <Dialog onOpenChange={value => !value && !saving && setEditing(null)} open={Boolean(editing)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>{sm.editDialogTitle(editing?.label ?? '')}</DialogTitle>
+            <DialogTitle>Edit {editing?.label}</DialogTitle>
           </DialogHeader>
           <div className="h-80">
             {editing && (
               <CodeEditor
-                filePath={editing.kind === 'skill' ? 'SKILL.md' : 'memory.md'}
+                filePath={noun === 'skill' ? 'SKILL.md' : 'memory.md'}
                 framed
                 initialValue={editing.content}
                 key={editing.id}
@@ -250,10 +176,10 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
           {error ? <p className="text-xs text-destructive">{error}</p> : null}
           <DialogFooter>
             <Button disabled={saving} onClick={() => setEditing(null)} type="button" variant="ghost">
-              {sm.cancel}
+              Cancel
             </Button>
             <Button disabled={saving} onClick={() => void save()}>
-              {saving ? sm.saving : sm.save}
+              {saving ? 'Saving…' : 'Save'}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -274,9 +200,8 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
         />
       ) : (
         <ConfirmDialog
-          cancelLabel={sm.cancel}
-          confirmLabel={sm.deleteConfirm}
-          description={sm.deleteMemoryDesc}
+          confirmLabel="Delete"
+          description="This memory is removed permanently."
           destructive
           dismissOnConfirm
           onClose={() => setDeleting(null)}
@@ -300,7 +225,7 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
             )
           }}
           open={Boolean(deleting)}
-          title={sm.deleteDialogTitle(deleting?.label ?? '')}
+          title={`Delete ${deleting?.label ?? ''}?`}
         />
       )}
     </>

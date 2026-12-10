@@ -1,13 +1,24 @@
 import { useAuiState, useMessageRuntime } from '@assistant-ui/react'
+import { registryBackendScopeKey } from '@hermes/shared'
 import { useStore } from '@nanostores/react'
 import { type MouseEvent, useCallback } from 'react'
 
 import { useSessionView } from '@/app/chat/session-view'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { triggerHaptic } from '@/lib/haptics'
+import { isTouchInteraction } from '@/lib/touch-interaction'
+import { activeGatewayConnectionId } from '@/store/gateway'
+import { $activeGatewayProfile } from '@/store/profile'
 import { QUICK_REACTIONS, toggleMessageReaction } from '@/store/reactions'
 import { $reactionsEnabled } from '@/store/reactions-enabled'
-import { $agentReactions, $localReactions, mergeReactions, setLocalReaction } from '@/store/reactions-local'
+import {
+  $agentReactions,
+  $localReactions,
+  agentLiveReactions,
+  mergeReactions,
+  setLocalReaction
+} from '@/store/reactions-local'
+import { sessionEventScopeFor } from '@/store/session-states'
 import type { MessageReaction } from '@/types/hermes'
 
 // Stable empty identity — a fresh [] per render would re-run every consumer.
@@ -43,7 +54,7 @@ function commitReaction(
   rowId: number | undefined,
   reactions: MessageReaction[],
   emoji: null | string,
-  sessionId: string | null
+  sessionId: null | string
 ): void {
   // Flip the UI immediately — a tapback is direct manipulation and must never
   // wait on a round-trip. Persistence follows in the background.
@@ -82,16 +93,33 @@ export function useMessageReactions(
 
   const enabled = useStore($reactionsEnabled)
   const localAll = useStore($localReactions)
-  const agentLive = useStore($agentReactions)
-  const { $runtimeId } = useSessionView()
+  const agentAll = useStore($agentReactions)
+  const sessionView = useSessionView()
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const storedSessionId = useStore(sessionView.$storedId)
+  const sessionId = runtimeSessionId ?? storedSessionId
+
+  // The agent overlay is keyed by bare DB row id, and row ids are only
+  // meaningful within ONE source's database. Resolve the source this
+  // displayed session actually belongs to — the scope its own events
+  // proved, falling back to the actively served source when the runtime's
+  // events arrived untagged (local legacy primary) — so an overlay recorded
+  // on source A can never repaint a coincidental same-numbered row on
+  // source B (a tile from another connection, a cross-source resume).
+  const activeProfile = useStore($activeGatewayProfile)
+
+  const viewScope =
+    sessionEventScopeFor(runtimeSessionId) ?? registryBackendScopeKey(activeGatewayConnectionId(), activeProfile)
+
+  const agentLive = rowId === undefined ? undefined : agentLiveReactions(agentAll, rowId, viewScope)
 
   return {
     enabled,
     react: useCallback(
-      (emoji: null | string) => commitReaction(messageId, role, rowId, reactions, emoji, $runtimeId.get()),
-      [$runtimeId, messageId, reactions, role, rowId]
+      (emoji: null | string) => commitReaction(messageId, role, rowId, reactions, emoji, sessionId),
+      [messageId, reactions, role, rowId, sessionId]
     ),
-    reactions: mergeReactions(reactions, localAll[messageId], rowId === undefined ? undefined : agentLive[rowId])
+    reactions: mergeReactions(reactions, localAll[messageId], agentLive)
   }
 }
 
@@ -110,11 +138,14 @@ export function useTapbackDoubleClick(
 ): ((event: MouseEvent<HTMLElement>) => void) | undefined {
   const enabled = useStore($reactionsEnabled)
   const messageRuntime = useMessageRuntime()
-  const { $runtimeId } = useSessionView()
+  const sessionView = useSessionView()
+  const runtimeSessionId = useStore(sessionView.$runtimeId)
+  const storedSessionId = useStore(sessionView.$storedId)
+  const sessionId = runtimeSessionId ?? storedSessionId
 
   const onDoubleClick = useCallback(
     (event: MouseEvent<HTMLElement>) => {
-      if (!isTapbackDoubleClick(event)) {
+      if (isTouchInteraction(event.nativeEvent) || !isTapbackDoubleClick(event)) {
         return
       }
 
@@ -141,10 +172,10 @@ export function useTapbackDoubleClick(
         custom.rowId,
         reactions,
         mine?.emoji === DOUBLE_CLICK_REACTION ? null : DOUBLE_CLICK_REACTION,
-        $runtimeId.get()
+        sessionId
       )
     },
-    [$runtimeId, messageId, messageRuntime, role]
+    [messageId, messageRuntime, role, sessionId]
   )
 
   return enabled ? onDoubleClick : undefined

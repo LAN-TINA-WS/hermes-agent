@@ -1,16 +1,22 @@
+import { applyDocumentLocale, isRecord } from '@hermes/shared/i18n'
+import { useStore } from '@nanostores/react'
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
-import { invalidateHermesConfig, setHermesConfigCache } from '@/app/hooks/use-config-record'
-import { getHermesConfigRecord, type HermesConfigRecord, saveHermesConfig } from '@/hermes'
+import { getHermesConfigRecord, type HermesConfigRecord, retainConfigReadOrigin, saveHermesConfig } from '@/hermes'
+import { usePortalPresentation } from '@/store/shell-presentation'
 
-import { getLoadedTranslations, isLocaleLoaded, loadLocaleTranslations } from './catalog'
-import { DEFAULT_LOCALE, isSupportedLocaleValue, localeConfigValue, normalizeLocale } from './languages'
-import { setRuntimeI18nLocale } from './runtime'
+import { TRANSLATIONS } from './catalog'
+import {
+  DEFAULT_LOCALE,
+  isRtlLocale,
+  isSupportedLocaleValue,
+  localeConfigValue,
+  normalizeLocale,
+  resolveInitialLocale
+} from './languages'
+import { $appLocaleVersion, normalizeLocaleId, resolveTranslations, shellWordingFor } from './registry'
+import { $requestedLocale, setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
-
-export { LOCALE_META } from './languages'
-
-export const LOCALE_STORAGE_KEY = 'hermes.desktop.locale.v1'
 
 export interface I18nConfigClient {
   getConfig: () => Promise<HermesConfigRecord>
@@ -23,26 +29,20 @@ const defaultConfigClient: I18nConfigClient = {
       return Promise.resolve({})
     }
 
-    return getHermesConfigRecord()
+    // Merged defaults make an unset language indistinguishable from saved English.
+    // Older backends ignore the option and keep returning English as before.
+    return getHermesConfigRecord(undefined, { includeDefaults: false })
   },
-  saveConfig: async config => {
+  saveConfig: config => {
     if (typeof window === 'undefined' || !window.hermesDesktop?.api) {
-      return { ok: true }
+      return Promise.resolve({ ok: true })
     }
 
-    const result = await saveHermesConfig(config)
-
-    if (result.ok) {
-      setHermesConfigCache(config)
-      void invalidateHermesConfig()
-    }
-
-    return result
+    // No explicit scope: saveHermesConfig resolves the record's captured read
+    // origin itself (resolveConfigWriteScope), and withConfigDisplayLanguage
+    // retains that origin onto the derived record.
+    return saveHermesConfig(config, undefined, { preserveLanguage: true })
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export function getConfigDisplayLanguage(config: HermesConfigRecord): unknown {
@@ -52,82 +52,20 @@ export function getConfigDisplayLanguage(config: HermesConfigRecord): unknown {
 export function withConfigDisplayLanguage(config: HermesConfigRecord, locale: Locale): HermesConfigRecord {
   const display = isRecord(config.display) ? config.display : {}
 
-  return {
-    ...config,
-    display: {
-      ...display,
-      language: localeConfigValue(locale)
-    }
-  }
+  return retainConfigReadOrigin(
+    {
+      ...config,
+      display: {
+        ...display,
+        language: localeConfigValue(locale)
+      }
+    },
+    config
+  )
 }
 
 function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error))
-}
-
-const RTL_LOCALES = new Set<Locale>(['ar'])
-
-function applyDocumentLocale(locale: Locale) {
-  if (typeof document === 'undefined') {
-    return
-  }
-
-  document.documentElement.lang = locale
-  document.documentElement.dir = RTL_LOCALES.has(locale) ? 'rtl' : 'ltr'
-}
-
-export function readCachedLocale(): Locale | null {
-  if (typeof window === 'undefined') {
-    return null
-  }
-
-  try {
-    const stored = window.localStorage.getItem(LOCALE_STORAGE_KEY)
-
-    return isSupportedLocaleValue(stored) ? normalizeLocale(stored) : null
-  } catch {
-    return null
-  }
-}
-
-function writeCachedLocale(locale: Locale) {
-  if (typeof window === 'undefined') {
-    return
-  }
-
-  try {
-    window.localStorage.setItem(LOCALE_STORAGE_KEY, locale)
-  } catch {
-    // Ignore storage quota or restricted-storage errors.
-  }
-}
-
-function clearCachedLocale() {
-  if (typeof window === 'undefined') {
-    return
-  }
-
-  try {
-    window.localStorage.removeItem(LOCALE_STORAGE_KEY)
-  } catch {
-    // Ignore storage quota or restricted-storage errors.
-  }
-}
-
-function resolveInitialLocale(initialLocale: unknown, useCache: boolean): { authoritative: boolean; locale: Locale } {
-  if (initialLocale !== undefined) {
-    return { authoritative: true, locale: normalizeLocale(initialLocale) }
-  }
-
-  if (useCache) {
-    const cached = readCachedLocale()
-
-    if (cached) {
-      return { authoritative: true, locale: cached }
-    }
-  }
-
-  return { authoritative: !useCache, locale: DEFAULT_LOCALE }
 }
 
 export interface I18nContextValue {
@@ -147,176 +85,197 @@ const I18nContext = createContext<I18nContextValue>({
   locale: DEFAULT_LOCALE,
   saveError: null,
   setLocale: async () => {},
-  t: getLoadedTranslations(DEFAULT_LOCALE)
+  t: TRANSLATIONS[DEFAULT_LOCALE]
 })
 
 export interface I18nProviderProps {
   children: ReactNode
   configClient?: I18nConfigClient | null
   initialLocale?: unknown
+  /** Reconcile when the window's config owner changes, without remounting its children. */
+  scopeKey?: string
 }
 
-export function I18nProvider({ children, configClient = defaultConfigClient, initialLocale }: I18nProviderProps) {
-  const [{ authoritative: initialAuthoritative, locale: initialResolvedLocale }] = useState(() =>
-    resolveInitialLocale(initialLocale, configClient != null)
-  )
-
-  const [locale, setLocaleState] = useState<Locale>(initialResolvedLocale)
-  const [hasAuthoritativeLocale, setHasAuthoritativeLocale] = useState<boolean>(initialAuthoritative)
+export function I18nProvider({
+  children,
+  configClient = defaultConfigClient,
+  initialLocale,
+  scopeKey
+}: I18nProviderProps) {
+  const [locale, setLocaleState] = useState<Locale>(() => normalizeLocale(initialLocale))
   const [isLoadingConfig, setIsLoadingConfig] = useState(false)
   const [isSavingLocale, setIsSavingLocale] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<Error | null>(null)
   const [saveError, setSaveError] = useState<Error | null>(null)
-  const [bundleVersion, setBundleVersion] = useState(0)
   const localeRef = useRef(locale)
-  const authoritativeRef = useRef(hasAuthoritativeLocale)
-  const localeSeqRef = useRef(0)
+  // An explicit pick beats a late read in its own scope, not in other profiles.
+  const userLocaleRef = useRef(false)
+  const scopeGenerationRef = useRef(0)
+  // Registered languages (plugin packs, backend `.desktop.yaml`) change the
+  // catalog without a locale change; the version keys re-resolution.
+  const registryVersion = useStore($appLocaleVersion)
+  // The shell picks the wording (classic vs the redesign overlay); a toggle flip re-resolves `t`.
+  const shell = shellWordingFor(usePortalPresentation())
+  // The language THIS scope's config asked for (what $requestedLocale was last
+  // set to from here). A ref, not the atom: another provider's or an earlier
+  // scope's ask must never be promoted into this one.
+  const requestedRef = useRef<null | string>(null)
 
-  // Ensure the active locale's lazy bundle is loaded if we mounted before it
-  // arrived (e.g. direct `initialLocale` prop in production).
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
-    if (isLocaleLoaded(locale)) {
+    localeRef.current = locale
+    setRuntimeI18nLocale(locale)
+    applyDocumentLocale(locale, isRtlLocale(locale))
+  }, [locale, registryVersion])
+
+  // A saved `display.language` the app could not render at read time (`pl`
+  // before its pack arrived) is parked in $requestedLocale; the moment a
+  // registration makes it renderable, promote it — unless the user has since
+  // picked something else in this scope.
+  useEffect(() => {
+    const requested = requestedRef.current
+
+    if (!requested || userLocaleRef.current || !isSupportedLocaleValue(requested)) {
       return
     }
 
-    let cancelled = false
+    const next = normalizeLocale(requested)
 
-    void loadLocaleTranslations(locale)
-      .then(() => {
-        if (!cancelled) {
-          setBundleVersion(v => v + 1)
-        }
-      })
-      .catch(() => undefined)
-
-    return () => {
-      cancelled = true
+    if (next !== localeRef.current) {
+      setLocaleState(next)
     }
-  }, [locale])
+  }, [registryVersion])
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- scope-local request generation and user intent, not an atom mirror
   useEffect(() => {
-    localeRef.current = locale
-    authoritativeRef.current = hasAuthoritativeLocale
-    setRuntimeI18nLocale(locale)
-    applyDocumentLocale(locale)
+    scopeGenerationRef.current += 1
+    userLocaleRef.current = false
+    requestedRef.current = null
+    setSaveError(null)
+    setIsSavingLocale(false)
 
-    // Never push the unhydrated cold-start fallback ('en') to Electron before
-    // persisted config hydrates; doing so transiently clobbers main-process
-    // currentLocale and locale.json mid-boot.
-    if (hasAuthoritativeLocale && typeof window !== 'undefined') {
-      ;(window.hermesDesktop as { setLocale?: (l: string) => void } | undefined)?.setLocale?.(locale)
-    }
-  }, [hasAuthoritativeLocale, locale])
-
-  useEffect(() => {
     if (!configClient) {
       return
     }
 
     let cancelled = false
-    const startSeq = localeSeqRef.current
+    let retryTimer: ReturnType<typeof setTimeout> | null = null
+    let retryCount = 0
 
-    setIsLoadingConfig(true)
-    setConfigLoadError(null)
+    // The desktop races its own backend at startup: the renderer mounts before
+    // the backend is ready, so the first /api/config call can time out. We keep
+    // the established permanent-failure contract — a rejected config load
+    // settles on English so the UI stays usable — but bounded retries recover
+    // transient startup failures, applying the persisted display.language once
+    // the backend comes up.
+    const MAX_LOCALE_RETRIES = 10
+    const LOCALE_RETRY_DELAY_MS = 3_000
 
-    configClient
-      .getConfig()
-      .then(async config => {
-        const next = normalizeLocale(getConfigDisplayLanguage(config))
-        await loadLocaleTranslations(next).catch(() => undefined)
+    const loadLocale = () => {
+      setIsLoadingConfig(true)
+      setConfigLoadError(null)
 
-        if (!cancelled && localeSeqRef.current === startSeq) {
-          writeCachedLocale(next)
-          setLocaleState(next)
-          setHasAuthoritativeLocale(true)
-          setBundleVersion(v => v + 1)
-        }
-      })
-      .catch(error => {
-        if (!cancelled && localeSeqRef.current === startSeq) {
+      return configClient
+        .getConfig()
+        .then(async config => {
+          if (cancelled || userLocaleRef.current) {
+            return
+          }
+
+          const saved = getConfigDisplayLanguage(config)
+
+          // Publish the raw ask even when it names a language only a pack
+          // can render; the backend-pack sync fetches that pack by this id.
+          requestedRef.current = typeof saved === 'string' && saved.trim() ? normalizeLocaleId(saved) : null
+          $requestedLocale.set(requestedRef.current)
+
+          // A saved choice needs no machine probe and always takes precedence.
+          if (isSupportedLocaleValue(saved)) {
+            setLocaleState(normalizeLocale(saved))
+
+            return
+          }
+
+          // Keep inference unsaved so OS language changes apply on the next boot
+          // until the user explicitly picks a language. The saved ask is checked
+          // again after the probe: its pack may have arrived in the meantime.
+          const machineProfile = await window.hermesDesktop?.getMachineProfile?.().catch(() => null)
+
+          if (!cancelled && !userLocaleRef.current) {
+            setLocaleState(resolveInitialLocale(requestedRef.current, machineProfile?.locale))
+          }
+        })
+        .catch(error => {
+          if (cancelled || userLocaleRef.current) {
+            return
+          }
+
           setConfigLoadError(toError(error))
-          setHasAuthoritativeLocale(false)
           setLocaleState(DEFAULT_LOCALE)
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setIsLoadingConfig(false)
-        }
-      })
+
+          if (retryCount < MAX_LOCALE_RETRIES) {
+            retryCount += 1
+            retryTimer = setTimeout(() => {
+              loadLocale()
+            }, LOCALE_RETRY_DELAY_MS)
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setIsLoadingConfig(false)
+          }
+        })
+    }
+
+    loadLocale()
 
     return () => {
       cancelled = true
+      scopeGenerationRef.current += 1
+
+      if (retryTimer) {
+        clearTimeout(retryTimer)
+      }
     }
-  }, [configClient, initialLocale])
+  }, [configClient, initialLocale, scopeKey])
 
   const setLocale = useCallback(
     async (next: Locale) => {
-      const seq = (localeSeqRef.current += 1)
       const previousLocale = localeRef.current
-      const previousAuthoritative = authoritativeRef.current
+      const generation = scopeGenerationRef.current
 
+      userLocaleRef.current = true
       setSaveError(null)
-
-      if (!isLocaleLoaded(next)) {
-        await loadLocaleTranslations(next).catch(() => undefined)
-
-        if (seq !== localeSeqRef.current) {
-          return
-        }
-
-        setBundleVersion(v => v + 1)
-      }
-
       setLocaleState(next)
-      setHasAuthoritativeLocale(true)
+      requestedRef.current = next
+      $requestedLocale.set(next)
 
       if (!configClient) {
         return
       }
 
-      writeCachedLocale(next)
       setIsSavingLocale(true)
 
       try {
         const latestConfig = await configClient.getConfig()
-
-        if (seq !== localeSeqRef.current) {
-          return
-        }
-
-        const updatedConfig = withConfigDisplayLanguage(latestConfig, next)
-        const result = await configClient.saveConfig(updatedConfig)
-
-        if (seq !== localeSeqRef.current) {
-          return
-        }
+        const result = await configClient.saveConfig(withConfigDisplayLanguage(latestConfig, next))
 
         if (!result.ok) {
           throw new Error('Failed to save language')
         }
       } catch (error) {
-        if (seq !== localeSeqRef.current) {
-          return
-        }
-
         const nextError = toError(error)
 
-        setLocaleState(previousLocale)
-        setHasAuthoritativeLocale(previousAuthoritative)
-
-        if (previousAuthoritative) {
-          writeCachedLocale(previousLocale)
-        } else {
-          clearCachedLocale()
+        // The write still belongs to the GET's captured origin, but its late
+        // outcome must not roll another profile's chrome back to this one.
+        if (generation === scopeGenerationRef.current) {
+          setLocaleState(previousLocale)
+          setSaveError(nextError)
         }
-
-        setSaveError(nextError)
 
         throw nextError
       } finally {
-        if (seq === localeSeqRef.current) {
+        if (generation === scopeGenerationRef.current) {
           setIsSavingLocale(false)
         }
       }
@@ -332,11 +291,12 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
       locale,
       saveError,
       setLocale,
-      t: getLoadedTranslations(locale)
+      t: resolveTranslations(locale, shell)
     }),
-    // `bundleVersion` forces a fresh context value once a lazy locale bundle lands.
+    // `registryVersion` is the registry's change token: a pack landing after
+    // first paint re-resolves `t` without a locale change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [bundleVersion, configLoadError, isLoadingConfig, isSavingLocale, locale, saveError, setLocale]
+    [configLoadError, isLoadingConfig, isSavingLocale, locale, registryVersion, saveError, setLocale, shell]
   )
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>

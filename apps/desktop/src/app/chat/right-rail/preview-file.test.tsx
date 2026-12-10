@@ -1,136 +1,119 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const { readTextPreview, writeDesktopFileText } = vi.hoisted(() => ({
-  readTextPreview: vi.fn(),
-  writeDesktopFileText: vi.fn()
-}))
+import { setAlwaysExternalLinks } from '@/store/external-links'
+import { $previewTabs } from '@/store/preview'
 
-vi.mock('@/lib/desktop-fs', async importOriginal => {
-  const actual = await importOriginal<typeof import('@/lib/desktop-fs')>()
+import { MarkdownPreview } from './preview-file'
 
-  return {
-    ...actual,
-    desktopFileDiff: vi.fn(async () => ''),
-    desktopGitRoot: vi.fn(async () => null),
-    readDesktopFileText: readTextPreview,
-    writeDesktopFileText
-  }
-})
-
-vi.mock('@/components/chat/code-editor', () => ({
-  CodeEditor: ({
-    initialValue,
-    onChange
-  }: {
-    filePath: string
-    initialValue: string
-    onCancel: () => void
-    onChange: (value: string) => void
-    onSave: () => void
-  }) => (
-    <textarea
-      aria-label="mock-code-editor"
-      defaultValue={initialValue}
-      onChange={e => onChange(e.target.value)}
-    />
-  )
-}))
-
-import type { PreviewTarget } from '@/store/preview'
-
-import { LocalFilePreview } from './preview-file'
-
-const fileTarget: PreviewTarget = {
-  kind: 'file',
-  label: 'notes.txt',
-  language: 'text',
-  path: '/repo/notes.txt',
-  previewKind: 'text',
-  source: '/repo/notes.txt',
-  url: 'file:///repo/notes.txt'
-}
-
-describe('LocalFilePreview (P0-3 & P2-16)', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    window.hermesDesktop = {
-      readFileText: readTextPreview
-    } as never
-    readTextPreview.mockResolvedValue({
-      binary: false,
-      byteSize: 12,
-      language: 'text',
-      text: 'initial text',
-      truncated: false
-    })
-  })
-
+// Behavior tests for the .md file preview renderer: input markdown goes
+// through normalizeFilePreviewMath -> Streamdown (+ KaTeX math plugin) and must
+// come out as real rendered elements, matching what the chat transcript
+// renderer produces. Guards the regression where the preview was a bare
+// Streamdown pass with no math plugin and no table/img/a components.
+describe('MarkdownPreview', () => {
   afterEach(() => {
     cleanup()
   })
 
-  it('keeps CodeEditor open with unsaved edits and sets conflict banner when reloadKey bumps while dirty', async () => {
-    const { rerender } = render(<LocalFilePreview reloadKey={0} target={fileTarget} />)
+  it('renders block and inline math through KaTeX', () => {
+    // KaTeX marks its output; raw "$" delimiters must be gone.
+    const { container } = render(
+      <MarkdownPreview
+        text={'Formula:\n\n$$\nx = \\frac{-b \\pm \\sqrt{b^2-4ac}}{2a}\n$$\n\nInline $a^2 + b^2 = c^2$ too.'}
+      />
+    )
 
-    const editButton = await screen.findByRole('button', { name: /edit/i })
-    fireEvent.click(editButton)
-
-    const editor = await screen.findByLabelText('mock-code-editor')
-    fireEvent.change(editor, { target: { value: 'unsaved local edit' } })
-
-    readTextPreview.mockResolvedValueOnce({
-      binary: false,
-      byteSize: 16,
-      language: 'text',
-      text: 'external change!',
-      truncated: false
-    })
-
-    await act(async () => {
-      rerender(<LocalFilePreview reloadKey={1} target={fileTarget} />)
-    })
-
-    // Editor stays open and keeps the user's draft intact while surfacing conflict.
-    const stillOpen = screen.getByLabelText('mock-code-editor') as HTMLTextAreaElement
-    expect(stillOpen.value).toBe('unsaved local edit')
-    expect(screen.getByRole('button', { name: /overwrite/i })).toBeTruthy()
-    expect(screen.getByRole('button', { name: /discard/i })).toBeTruthy()
+    expect(container.querySelector('.katex')).not.toBeNull()
+    expect(screen.queryByText(/\$\$/)).toBeNull()
   })
 
-  it('resets forcePreview when filePath changes (P2-16)', async () => {
-    const largeTarget: PreviewTarget = {
-      ...fileTarget,
-      binary: true,
-      label: 'bin1.dat',
-      path: '/repo/bin1.dat',
-      url: 'file:///repo/bin1.dat'
-    }
-    const nextLargeTarget: PreviewTarget = {
-      ...fileTarget,
-      binary: true,
-      label: 'bin2.dat',
-      path: '/repo/bin2.dat',
-      url: 'file:///repo/bin2.dat'
-    }
+  it('renders GFM tables with header and body cells', () => {
+    const { container } = render(<MarkdownPreview text={'| h1 | h2 |\n| --- | --- |\n| a | b |'} />)
 
-    const { rerender } = render(<LocalFilePreview reloadKey={0} target={largeTarget} />)
+    const table = container.querySelector('table')
+    expect(table).not.toBeNull()
+    expect(table?.querySelector('thead th')?.textContent).toBe('h1')
+    expect(table?.querySelector('tbody td')?.textContent).toBe('a')
+  })
 
-    const forceBtn = await screen.findByRole('button', { name: /preview anyway/i })
-    fireEvent.click(forceBtn)
+  it('renders images with alt text', () => {
+    const { container } = render(<MarkdownPreview text={'![a chart](https://example.com/chart.png)'} />)
+
+    const img = container.querySelector('img')
+    expect(img?.getAttribute('alt')).toBe('a chart')
+    expect(img?.getAttribute('src')).toBe('https://example.com/chart.png')
+  })
+
+  it('opens an https link in the in-app browser instead of a blank window', async () => {
+    $previewTabs.set([])
+    setAlwaysExternalLinks(false)
+    render(<MarkdownPreview text={'[docs](https://example.com/docs)'} />)
+
+    const anchor = screen.getByRole('link', { name: 'docs' })
+    const click = new MouseEvent('click', { bubbles: true, cancelable: true })
+
+    anchor.dispatchEvent(click)
+    expect(click.defaultPrevented).toBe(true)
 
     await waitFor(() => {
-      expect(readTextPreview).toHaveBeenCalledWith('/repo/bin1.dat')
+      expect(
+        $previewTabs.get().some(tab => tab.target.kind === 'url' && tab.target.url === 'https://example.com/docs')
+      ).toBe(true)
     })
+  })
 
-    readTextPreview.mockClear()
-    await act(async () => {
-      rerender(<LocalFilePreview reloadKey={0} target={nextLargeTarget} />)
+  it('scrolls a table-of-contents link to its heading without changing the app route', () => {
+    $previewTabs.set([])
+
+    const hash = window.location.hash
+    const scroll = vi.fn()
+
+    HTMLElement.prototype.scrollIntoView = scroll
+
+    const { container } = render(
+      <MarkdownPreview text={'## Managed Tiered KV Cache\n\n[jump](#managed-tiered-kv-cache)'} />
+    )
+
+    const heading = container.querySelector('#managed-tiered-kv-cache')
+
+    expect(heading?.tagName).toBe('H2')
+    fireEvent.click(screen.getByRole('link', { name: 'jump' }))
+    expect(scroll).toHaveBeenCalledTimes(1)
+    expect(window.location.hash).toBe(hash)
+    expect($previewTabs.get()).toEqual([])
+  })
+
+  it('scrolls to a heading whose TOC link uses a different Unicode normalization', () => {
+    const scroll = vi.fn()
+
+    HTMLElement.prototype.scrollIntoView = scroll
+
+    render(<MarkdownPreview text={'## \u30D3\n\n[jump](#\u30D2\u3099)'} />)
+
+    fireEvent.click(screen.getByRole('link', { name: 'jump' }))
+    expect(scroll).toHaveBeenCalledTimes(1)
+  })
+
+  it('opens a relative markdown link as the sibling file', async () => {
+    $previewTabs.set([])
+    render(<MarkdownPreview filePath="/vault/notes/index.md" text={'[next](../other.md)'} />)
+
+    fireEvent.click(screen.getByRole('link', { name: 'next' }))
+
+    await waitFor(() => {
+      expect($previewTabs.get().some(tab => tab.target.kind === 'file' && tab.target.path === '/vault/other.md')).toBe(
+        true
+      )
     })
+  })
 
-    // Switching files must re-arm the binary/large-file guard rather than
-    // carrying `forcePreview = true` over to the next file.
-    expect(await screen.findByRole('button', { name: /preview anyway/i })).toBeTruthy()
-    expect(readTextPreview).not.toHaveBeenCalled()
+  it('does not navigate a scriptable link', () => {
+    $previewTabs.set([])
+
+    const { container } = render(<MarkdownPreview text={'[bad](javascript:alert(1))'} />)
+
+    expect(container.querySelector('a[href^="javascript:"]')).toBeNull()
+    expect($previewTabs.get()).toEqual([])
   })
 })

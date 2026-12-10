@@ -1,6 +1,6 @@
-import { translateNow } from '@/i18n/runtime'
 import { $gateway } from '@/store/gateway'
 import { $activeSessionId, setYoloActive } from '@/store/session'
+import { requestForOwnedSession } from '@/store/session-states'
 
 export type GatewayRequester = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
 
@@ -8,13 +8,17 @@ export type GatewayRequester = <T = unknown>(method: string, params?: Record<str
  * Toggle per-session YOLO (approval bypass) via gateway `config.set` — the same
  * session-scoped flag as the TUI's Shift+Tab. It does NOT touch the global
  * `approvals.mode` config, so CLI / TUI / cron behavior is unaffected.
+ *
+ * The flag lives on the session's OWNER, so the write is routed there;
+ * `requestGateway` is only the ambient fallback for a session the ambient
+ * gateway provably owns.
  */
 export async function setSessionYolo(
   requestGateway: GatewayRequester,
   sessionId: string,
   enabled: boolean
 ): Promise<boolean> {
-  const result = await requestGateway<{ value?: string }>('config.set', {
+  const result = await requestForOwnedSession<{ value?: string }>(sessionId, requestGateway, 'config.set', {
     key: 'yolo',
     session_id: sessionId,
     value: enabled ? '1' : '0'
@@ -70,7 +74,7 @@ export async function setYoloEnabled(enabled: boolean): Promise<boolean> {
   const gateway = $gateway.get()
 
   if (!gateway) {
-    throw new Error(translateNow('storeNotices.wakeWord.gatewayUnavailable'))
+    throw new Error('Hermes gateway unavailable')
   }
 
   return setSessionYolo((method, params) => gateway.request(method, params), sessionId, enabled)

@@ -9,7 +9,7 @@ const COMPACT_KEY = /^[\p{L}\p{N}⌘⌥⇧⌃↵⇥⌫↑↓←→@/?]$/u
 const kbdSurface = [
   'border-[color-mix(in_srgb,var(--ui-stroke-secondary)_75%,transparent)]',
   'bg-[color-mix(in_srgb,var(--ui-bg-elevated)_94%,var(--dt-foreground)_6%)]',
-  'text-[color-mix(in_srgb,var(--dt-foreground)_72%,transparent)]',
+  'text-[color-mix(in_srgb,var(--dt-foreground)_58%,transparent)]',
   'shadow-[0_1px_0_0_color-mix(in_srgb,var(--ui-stroke-tertiary)_85%,transparent),0_1px_2px_0_color-mix(in_srgb,var(--dt-foreground)_7%,transparent)]'
 ]
 
@@ -69,6 +69,7 @@ function Kbd({ children, className, size, variant, ...props }: KbdProps) {
     <kbd
       className={cn(kbdVariants({ size, variant }), kbdShapeClass(label, size), className)}
       data-slot="kbd"
+      data-variant={variant ?? 'default'}
       {...props}
     >
       {children}

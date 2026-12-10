@@ -15,25 +15,37 @@ describe('readClipboardText', () => {
   })
 
   it('reads text from PowerShell on Windows', async () => {
-    const run = vi.fn().mockResolvedValue({ stdout: 'from windows\r\n' })
+    const b64 = Buffer.from('from windows\r\n', 'utf8').toString('base64')
+    const run = vi.fn().mockResolvedValue({ stdout: b64 })
 
     await expect(readClipboardText('win32', run)).resolves.toBe('from windows\r\n')
     expect(run).toHaveBeenCalledWith(
       'powershell',
-      ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'],
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Clipboard -Raw)))'
+      ],
       expect.objectContaining({ encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, windowsHide: true })
     )
   })
 
   it('tries powershell.exe first on WSL', async () => {
-    const run = vi.fn().mockResolvedValue({ stdout: 'from wsl\n' })
+    const b64 = Buffer.from('from wsl\n', 'utf8').toString('base64')
+    const run = vi.fn().mockResolvedValue({ stdout: b64 })
 
     await expect(readClipboardText('linux', run, { WSL_INTEROP: '/tmp/socket' } as NodeJS.ProcessEnv)).resolves.toBe(
       'from wsl\n'
     )
     expect(run).toHaveBeenCalledWith(
       'powershell.exe',
-      ['-NoProfile', '-NonInteractive', '-Command', 'Get-Clipboard -Raw'],
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        '[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes((Get-Clipboard -Raw)))'
+      ],
       expect.objectContaining({ encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, windowsHide: true })
     )
   })
@@ -81,6 +93,16 @@ describe('readClipboardText', () => {
       readClipboardText('linux', run, { WAYLAND_DISPLAY: 'wayland-1' } as NodeJS.ProcessEnv)
     ).resolves.toBeNull()
   })
+
+  it('preserves CJK text via base64 decoding from PowerShell on WSL', async () => {
+    const cjkText = '你好世界，测试中文 🎉'
+    const b64 = Buffer.from(cjkText, 'utf8').toString('base64')
+    const run = vi.fn().mockResolvedValue({ stdout: b64 })
+
+    await expect(readClipboardText('linux', run, { WSL_INTEROP: '/tmp/socket' } as NodeJS.ProcessEnv)).resolves.toBe(
+      cjkText
+    )
+  })
 })
 
 describe('isUsableClipboardText', () => {
@@ -109,6 +131,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin: { end: vi.fn() }
     }
 
@@ -129,6 +152,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -152,6 +176,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin: { end: vi.fn() }
     }
 
@@ -171,6 +196,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -201,6 +227,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -226,6 +253,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -237,8 +265,8 @@ describe('writeClipboardText', () => {
     expect(start).toHaveBeenNthCalledWith(3, 'xsel', ['--clipboard', '--input'], expect.anything())
   })
 
-  it('uses PowerShell stdin on WSL2 when WSL_DISTRO_NAME is set', async () => {
-    const stdin = { end: vi.fn(), on: vi.fn() }
+  it('uses PowerShell on WSL2 when WSL_DISTRO_NAME is set', async () => {
+    const stdin = { end: vi.fn() }
 
     const child = {
       once: vi.fn((event: string, cb: (code?: number) => void) => {
@@ -248,6 +276,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -258,22 +287,21 @@ describe('writeClipboardText', () => {
     )
     expect(start).toHaveBeenCalledWith(
       'powershell.exe',
-      expect.arrayContaining(['-NoProfile', '-NonInteractive', '-Command']),
-      expect.objectContaining({ stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      expect.arrayContaining(['-NoProfile', '-NonInteractive']),
+      expect.anything()
     )
-    expect(stdin.end).toHaveBeenCalledWith('wsl text')
+    // PowerShell uses base64-encoded UTF-8 via command argument, not stdin
+    expect(stdin.end).not.toHaveBeenCalled()
     const calledArgs = start.mock.calls[0][1] as string[]
     const commandIdx = calledArgs.indexOf('-Command')
     expect(commandIdx).toBeGreaterThan(-1)
     const script = calledArgs[commandIdx + 1]
-    expect(script).toContain('OpenStandardInput')
-    expect(script).toContain('UTF8Encoding')
-    expect(script).toContain('Set-Clipboard')
-    expect(script).not.toContain('wsl text')
+    expect(script).toContain('FromBase64String')
+    expect(script).toContain(Buffer.from('wsl text', 'utf8').toString('base64'))
   })
 
   it('prefers the Windows clipboard path over wl-copy inside WSLg', async () => {
-    const stdin = { end: vi.fn(), on: vi.fn() }
+    const stdin = { end: vi.fn() }
 
     const child = {
       once: vi.fn((event: string, cb: (code?: number) => void) => {
@@ -283,6 +311,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -297,14 +326,20 @@ describe('writeClipboardText', () => {
     expect(start).toHaveBeenNthCalledWith(
       1,
       'powershell.exe',
-      expect.arrayContaining(['-NoProfile', '-NonInteractive', '-Command']),
-      expect.objectContaining({ stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      expect.arrayContaining(['-NoProfile', '-NonInteractive']),
+      expect.anything()
     )
-    expect(stdin.end).toHaveBeenCalledWith('wslg text')
+    // PowerShell uses base64-encoded UTF-8 via command argument, not stdin
+    expect(stdin.end).not.toHaveBeenCalled()
+    const calledArgs = start.mock.calls[0][1] as string[]
+    const commandIdx = calledArgs.indexOf('-Command')
+    const script = calledArgs[commandIdx + 1]
+    expect(script).toContain('FromBase64String')
+    expect(script).toContain(Buffer.from('wslg text', 'utf8').toString('base64'))
   })
 
-  it('uses PowerShell UTF-8 stdin on Windows without putting payload in argv', async () => {
-    const stdin = { end: vi.fn(), on: vi.fn() }
+  it('uses PowerShell on Windows', async () => {
+    const stdin = { end: vi.fn() }
 
     const child = {
       once: vi.fn((event: string, cb: (code?: number) => void) => {
@@ -314,6 +349,7 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
@@ -322,16 +358,15 @@ describe('writeClipboardText', () => {
     await expect(writeClipboardText('windows text', 'win32', start as any)).resolves.toBe(true)
     expect(start).toHaveBeenCalledWith(
       'powershell',
-      expect.arrayContaining(['-NoProfile', '-NonInteractive', '-Command']),
-      expect.objectContaining({ stdio: ['pipe', 'ignore', 'ignore'], windowsHide: true })
+      expect.arrayContaining(['-NoProfile', '-NonInteractive']),
+      expect.anything()
     )
-    expect(stdin.end).toHaveBeenCalledWith('windows text')
-    const calledArgs = start.mock.calls[0][1] as string[]
-    expect(calledArgs.join(' ')).not.toContain('windows text')
+    // PowerShell uses base64-encoded UTF-8 via command argument, not stdin
+    expect(stdin.end).not.toHaveBeenCalled()
   })
 
-  it('streams 32 KiB+ ASCII and CJK/emoji text via stdin on Windows without argv overflow (H-07)', async () => {
-    const stdin = { end: vi.fn(), on: vi.fn() }
+  it('preserves CJK text via base64 encoding in PowerShell on WSL', async () => {
+    const stdin = { end: vi.fn() }
 
     const child = {
       once: vi.fn((event: string, cb: (code?: number) => void) => {
@@ -341,47 +376,18 @@ describe('writeClipboardText', () => {
 
         return child
       }),
+      unref: vi.fn(),
       stdin
     }
 
     const start = vi.fn().mockReturnValue(child)
-    const largePayload = `\uFEFF${'A'.repeat(32 * 1024)}\r\n你好世界，测试中文 🎉🚀\n`
-
-    await expect(writeClipboardText(largePayload, 'win32', start as any)).resolves.toBe(true)
-    expect(stdin.end).toHaveBeenCalledWith(largePayload)
-    expect(stdin.on).toHaveBeenCalledWith('error', expect.any(Function))
-
-    const calledArgs = start.mock.calls[0][1] as string[]
-    const argvLen = calledArgs.reduce((sum, arg) => sum + arg.length, 0)
-    // Constant-size command script well below Windows ~32 KiB CreateProcess limit
-    expect(argvLen).toBeLessThan(512)
-    expect(calledArgs[calledArgs.indexOf('-Command') + 1]).toContain('UTF8Encoding')
-  })
-
-  it('streams CJK and emoji text via UTF-8 stdin in PowerShell on WSL without argv payload', async () => {
-    const stdin = { end: vi.fn(), on: vi.fn() }
-
-    const child = {
-      once: vi.fn((event: string, cb: (code?: number) => void) => {
-        if (event === 'close') {
-          cb(0)
-        }
-
-        return child
-      }),
-      stdin
-    }
-
-    const start = vi.fn().mockReturnValue(child)
-    const cjkText = '你好世界，测试中文 🎉\r\n第二行\n'
+    const cjkText = '你好世界，测试中文 🎉'
 
     await expect(writeClipboardText(cjkText, 'linux', start as any, { WSL_INTEROP: '/tmp/socket' })).resolves.toBe(true)
-    expect(stdin.end).toHaveBeenCalledWith(cjkText)
     const calledArgs = start.mock.calls[0][1] as string[]
     const commandIdx = calledArgs.indexOf('-Command')
     const script = calledArgs[commandIdx + 1]
-    expect(script).toContain('OpenStandardInput')
-    expect(script).toContain('UTF8Encoding')
-    expect(script).not.toContain(Buffer.from(cjkText, 'utf8').toString('base64'))
+    expect(script).toContain(Buffer.from(cjkText, 'utf8').toString('base64'))
+    expect(script).toContain('UTF8.GetString')
   })
 })

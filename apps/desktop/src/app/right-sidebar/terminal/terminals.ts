@@ -1,13 +1,112 @@
-import { atom, computed } from 'nanostores'
+import { randomUuid } from '@hermes/shared'
+import type { WebglAddon } from '@xterm/addon-webgl'
+import type { Terminal } from '@xterm/xterm'
+import { atom, computed, type ReadableAtom } from 'nanostores'
 
-import { translateNow } from '@/i18n'
-import { normalizePathKey } from '@/lib/path-url'
 import { readKey, writeKey } from '@/lib/storage'
+import { closeTarget, keepOpener, openedFrom, type TabOpener } from '@/lib/tab-opener'
+import { notifyError } from '@/store/notifications'
 import { $currentCwd } from '@/store/session'
 
 import { setTerminalTakeover } from '../store'
 
-import { deleteAgentTerminalStream, seedAgentTerminalCommand } from './agent-terminal-stream'
+import { seedAgentTerminalCommand } from './agent-terminal-stream'
+import type { TerminalGateway } from './terminal-gateway'
+
+// xterm WebGL terminals that share one glyph atlas (same font/theme/DPR) keep
+// per-terminal render models over a SHARED texture. Clearing one terminal's
+// atlas (theme switch, tab activation) wipes the shared texture pages, and
+// xterm 0.19 never tells the sibling renderers to rebuild their models — so
+// their stale cells draw whatever glyphs land in the freed atlas rows: garbled
+// text until a resize forces a full refresh. Upstream fixed this in
+// xtermjs/xterm.js#6055 (atlas clear bumps the shared page-layout version);
+// we stay pinned on 0.19.0, so every terminal that mutates the shared atlas
+// must refresh its siblings itself. Registration is the inverse: each xterm
+// registers its own redraw+atlas-rebuild and unregisters on dispose.
+// Two-phase fan-out: all clears FIRST, then all refreshes. A sequential
+// clear+refresh per terminal would let a later clear wipe the atlas that an
+// earlier terminal just rebuilt, leaving it with dangling glyph references.
+// Splitting the phases guarantees every terminal rebuilds against a clean atlas.
+const webglClearFns = new Map<Terminal, () => void>()
+const webglRefreshFns = new Map<Terminal, () => void>()
+
+/** Register a terminal's atlas-rebuild+redraw so sibling refreshes reach it.
+ *  Returns an unregister function (call on dispose). */
+export function registerWebglRefresh(term: Terminal, getWebgl: () => WebglAddon | null): () => void {
+  webglClearFns.set(term, () => {
+    try {
+      getWebgl()?.clearTextureAtlas()
+    } catch {
+      // WebGL context lost or uninitialized — the DOM fallback has no atlas.
+    }
+  })
+  webglRefreshFns.set(term, () => {
+    term.refresh(0, term.rows - 1)
+  })
+
+  return () => {
+    webglClearFns.delete(term)
+    webglRefreshFns.delete(term)
+  }
+}
+
+let refreshFrame = 0
+
+/** Rebuild the glyph atlas + redraw every live xterm EXCEPT *skipTerm* (when
+ *  given). Callers that are about to mutate the shared atlas (clearTextureAtlas)
+ *  must fan out so the OTHER terminals sharing it don't keep drawing stale
+ *  cells. Coalesced into one frame per tick: a theme switch fires N
+ *  per-terminal effects, and fanning out on each would clear+rebuild the atlas
+ *  N times over.
+ *
+ *  Two-phase execution: all atlas clears run first, then all terminal refreshes.
+ *  This prevents a later clear from invalidating an earlier terminal's rebuilt
+ *  glyph model (GottZ triage, PR #76463).
+ *
+ *  Skip the caller only when it already clears+redraws itself inline (font
+ *  change); theme/activation callers must NOT skip — they need their own atlas
+ *  rebuilt too (the theme colors changed / the frame was stale while hidden).
+ *  Terminals on a different atlas (different font/theme/DPR) are force-cleared
+ *  harmlessly; DOM-fallback terminals aren't registered at all. */
+export function redrawAllTerminals(skipTerm?: Terminal): void {
+  if (refreshFrame) {
+    return
+  }
+
+  refreshFrame = requestAnimationFrame(() => {
+    refreshFrame = 0
+
+    // Phase 1: clear all atlases first.
+    for (const [term, clear] of webglClearFns) {
+      if (skipTerm && term === skipTerm) {
+        continue
+      }
+
+      clear()
+    }
+
+    // Phase 2: rebuild render models against the now-clean atlas.
+    for (const [term, refresh] of webglRefreshFns) {
+      if (skipTerm && term === skipTerm) {
+        continue
+      }
+
+      refresh()
+    }
+  })
+}
+
+// An OS resume can evict the GPU's glyph textures without ever firing
+// 'webglcontextlost' (common on macOS after sleep/wake): every terminal then
+// paints from an empty atlas. The main process broadcasts powerMonitor
+// 'resume'/'unlock-screen' as 'hermes:power-resume'; rebuild every registered
+// terminal's atlas + render model when it arrives. Import-for-side-effect,
+// same pattern as store/power.ts.
+if (typeof window !== 'undefined') {
+  window.hermesDesktop?.onPowerResume?.(() => {
+    redrawAllTerminals()
+  })
+}
 
 /** One in-app terminal tab. `id` is the renderer-side handle (distinct from the
  *  PTY session id the main process mints); each instance owns its own shell. */
@@ -31,18 +130,35 @@ export interface TerminalEntry {
    *  revived — a fresh shell starts beneath the restored buffer. Captured live
    *  for user tabs only; agent mirrors stay runtime-only. */
   reviveBuffer?: string
+  /** A server shell was created for this tab; restoration must never respawn it. */
+  persistent?: boolean
   /** `user` = interactive PTY shell. `agent` = read-only mirror of an agent
    *  background process (`terminal(background=true)`), keyed by `procId`. */
   kind: 'user' | 'agent'
   procId?: string
+  /** The gateway this tab was opened on (`local` = This device). The shell
+   *  runs on that host whichever gateway the window shows later; absent on a
+   *  tab from an older Desktop until its first start reports where it ran. */
+  connectionId?: string
+  /** Gateway profile the SSH tunnel is keyed by (with `connectionId`). */
+  profile?: string
+  /** `connectionId` left the registry. Ids are reusable label slugs, so a
+   *  gateway added later under the same name is another machine: this tab
+   *  never reconnects, even after relaunch. */
+  gatewayRemoved?: boolean
 }
 
 interface PersistedTerminalEntry {
   auto: boolean
+  connectionId?: string
+  gatewayRemoved?: boolean
   cwd: string
   id: string
   restoreCwd?: string
   reviveBuffer?: string
+  /** A server shell was created for this tab; restoration must never respawn it. */
+  persistent?: boolean
+  profile?: string
   title: string
 }
 
@@ -57,6 +173,13 @@ const TERMINALS_STORAGE_KEY = 'hermes.desktop.terminals.v1'
 // localStorage quota. Roughly mirrors VS Code's persistentSessionScrollback
 // default (100 lines) once the serialized escape codes are counted in.
 const MAX_REVIVE_BUFFER_CHARS = 48_000
+
+function persistedGateway(record: Record<string, unknown>): Pick<PersistedTerminalEntry, 'connectionId' | 'profile'> {
+  const connectionId = typeof record.connectionId === 'string' ? record.connectionId.trim() : ''
+  const profile = typeof record.profile === 'string' ? record.profile.trim() : ''
+
+  return connectionId ? { connectionId, ...(profile ? { profile } : {}) } : {}
+}
 
 function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -76,11 +199,14 @@ function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | nul
 
   return {
     auto: typeof record.auto === 'boolean' ? record.auto : true,
+    ...persistedGateway(record),
+    ...(record.gatewayRemoved === true ? { gatewayRemoved: true } : {}),
     cwd,
     id,
     ...(restoreCwd ? { restoreCwd } : {}),
     ...(reviveBuffer ? { reviveBuffer } : {}),
-    title: title || translateNow('rightSidebarExtras.terminalDefaultTitle')
+    ...(record.persistent === true ? { persistent: true } : {}),
+    title: title || 'Terminal'
   }
 }
 
@@ -119,25 +245,21 @@ function loadPersistedTerminals(): PersistedTerminalState {
 // Persist synchronously on every change (the app-wide convention — see panes.ts
 // / layout.ts). Capturing history this way means a snapshot is already on disk
 // well before the renderer tears down, so app quit needs no unload hook.
-// Keep scrollback snapshots out of the reactive `$terminals` atom so updating a
-// terminal's buffer never triggers subscriber re-renders across the workspace.
-const reviveBuffers = new Map<string, string>()
-
 function persistTerminals(list: readonly TerminalEntry[], activeTerminalId: null | string) {
   const terminals = list
     .filter(term => term.kind === 'user')
-    .map(term => {
-      const reviveBuffer = reviveBuffers.get(term.id)
-
-      return {
-        auto: term.auto,
-        cwd: term.cwd,
-        id: term.id,
-        ...(term.restoreCwd ? { restoreCwd: term.restoreCwd } : {}),
-        ...(reviveBuffer ? { reviveBuffer } : {}),
-        title: term.title
-      }
-    })
+    .map(term => ({
+      auto: term.auto,
+      ...(term.connectionId ? { connectionId: term.connectionId } : {}),
+      ...(term.gatewayRemoved ? { gatewayRemoved: true } : {}),
+      cwd: term.cwd,
+      id: term.id,
+      ...(term.profile ? { profile: term.profile } : {}),
+      ...(term.restoreCwd ? { restoreCwd: term.restoreCwd } : {}),
+      ...(term.reviveBuffer ? { reviveBuffer: term.reviveBuffer } : {}),
+      ...(term.persistent ? { persistent: true } : {}),
+      title: term.title
+    }))
 
   if (!terminals.length) {
     writeKey(TERMINALS_STORAGE_KEY, null)
@@ -151,44 +273,81 @@ function persistTerminals(list: readonly TerminalEntry[], activeTerminalId: null
 
 const restored = loadPersistedTerminals()
 
-for (const term of restored.terminals) {
-  if (term.reviveBuffer) {
-    reviveBuffers.set(term.id, term.reviveBuffer)
-  }
-}
-
 export const $terminals = atom<readonly TerminalEntry[]>(
-  restored.terminals.map(({ reviveBuffer: _reviveBuffer, ...term }) => ({ ...term, kind: 'user' as const }))
+  restored.terminals.map(term => ({ ...term, kind: 'user' as const }))
 )
 export const $activeTerminalId = atom<string | null>(restored.activeTerminalId)
 
-export function getTerminalReviveBuffer(id: string): string | undefined {
-  return reviveBuffers.get(id)
-}
-
 $terminals.subscribe(list => persistTerminals(list, $activeTerminalId.get()))
 $activeTerminalId.subscribe(active => persistTerminals($terminals.get(), active))
+
+// Closing a just-opened tab returns to the tab it was opened from (lib/tab-opener.ts); fronting
+// any other tab forgets that.
+let terminalOpener: null | TabOpener = null
+$activeTerminalId.subscribe(active => (terminalOpener = keepOpener(terminalOpener, active)))
+
+/** Front a tab just appended to the strip, remembering the tab it was opened from. */
+function frontNewTerminal(id: string): void {
+  const opener = $activeTerminalId.get()
+  $activeTerminalId.set(id)
+  terminalOpener = openedFrom(id, opener)
+}
 
 export const $activeTerminal = computed(
   [$terminals, $activeTerminalId],
   (list, id) => list.find(term => term.id === id) ?? null
 )
 
-const newId = () =>
-  globalThis.crypto?.randomUUID?.() ?? `term-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
+const newId = () => randomUuid()
+
+// The gateway picked in Sessions, as a shell host. terminal-gateway.ts binds the
+// registry-backed store on load; this module stays free of the connection
+// stores. Unbound (or with no registry, like the Webapp) there is one host.
+let $defaultGateway: ReadableAtom<TerminalGateway | undefined> = atom(undefined)
+
+let unbindDefaultGateway = () => {}
 
 /** Append a fresh terminal and focus it. Captures the current cwd once (its only
- *  tie to session/project state); pass an explicit cwd to override. Returns the id. */
-export function createTerminal(cwd: string = $currentCwd.get()): string {
+ *  tie to session/project state) and the gateway: an explicit one, else the one
+ *  picked in Sessions now, so a failed first start can never retry elsewhere.
+ *  Returns the id. */
+export function createTerminal(cwd: string = $currentCwd.get(), gateway?: TerminalGateway): string {
   const id = newId()
-  $terminals.set([
-    ...$terminals.get(),
-    { id, title: translateNow('rightSidebarExtras.terminalDefaultTitle'), auto: true, cwd, kind: 'user' }
-  ])
-  $activeTerminalId.set(id)
+  const owner = gateway ?? $defaultGateway.get()
+  $terminals.set([...$terminals.get(), { id, title: 'Terminal', auto: true, cwd, kind: 'user', ...owner }])
+  frontNewTerminal(id)
 
   return id
 }
+
+/** Record where a tab that had no gateway first ran. A recorded gateway never
+ *  changes: a later Sessions pick must not move a shell to another host. */
+export function adoptTerminalGateway(id: string, gateway: TerminalGateway): void {
+  $terminals.set(
+    $terminals.get().map(term =>
+      term.id === id && term.kind === 'user' && !term.connectionId ? { ...term, ...gateway } : term
+    )
+  )
+}
+
+/** Mark tabs whose gateway is no longer registered. Sticky: see `gatewayRemoved`. */
+export function forgetRemovedTerminalGateways(registered: ReadonlySet<string>): void {
+  const list = $terminals.get()
+
+  const gone = (term: TerminalEntry) =>
+    term.kind === 'user' && Boolean(term.connectionId) && !term.gatewayRemoved && !registered.has(term.connectionId!)
+
+  if (list.some(gone)) {
+    $terminals.set(list.map(term => (gone(term) ? { ...term, gatewayRemoved: true } : term)))
+  }
+}
+
+/** True once user tabs run on more than one host: only then do This device
+ *  tabs need a label too. */
+export const $terminalHostsMixed = computed(
+  $terminals,
+  list => new Set(list.filter(term => term.kind === 'user' && term.connectionId).map(term => term.connectionId)).size > 1
+)
 
 // Procs we've already surfaced a tab for — so closing an agent tab doesn't
 // resurrect it on the next poll while the process is still running.
@@ -211,17 +370,7 @@ export function ensureAgentTerminal(procId: string, title: string): string | nul
 
   surfacedProcs.add(procId)
   const id = newId()
-  $terminals.set([
-    ...$terminals.get(),
-    {
-      id,
-      title: title || translateNow('rightSidebarExtras.agentTerminalTitle'),
-      auto: false,
-      cwd: '',
-      kind: 'agent',
-      procId
-    }
-  ])
+  $terminals.set([...$terminals.get(), { id, title: title || 'agent', auto: false, cwd: '', kind: 'agent', procId }])
 
   return id
 }
@@ -231,24 +380,16 @@ export function ensureAgentTerminal(procId: string, title: string): string | nul
 export function openAgentTerminal(procId: string, title: string): void {
   surfacedProcs.add(procId)
   seedAgentTerminalCommand(procId, title)
-  let id = findByProc(procId)?.id
+  const id = findByProc(procId)?.id
 
-  if (!id) {
-    id = newId()
-    $terminals.set([
-      ...$terminals.get(),
-      {
-        id,
-        title: title || translateNow('rightSidebarExtras.agentTerminalTitle'),
-        auto: false,
-        cwd: '',
-        kind: 'agent',
-        procId
-      }
-    ])
+  if (id) {
+    $activeTerminalId.set(id)
+  } else {
+    const created = newId()
+    $terminals.set([...$terminals.get(), { id: created, title: title || 'agent', auto: false, cwd: '', kind: 'agent', procId }])
+    frontNewTerminal(created)
   }
 
-  $activeTerminalId.set(id)
   setTerminalTakeover(true)
 }
 
@@ -267,13 +408,12 @@ export function selectTerminal(id: string): void {
   }
 }
 
-// Compare-ready form of a directory path: unified separators, trailing slashes
-// dropped (keeping roots intact), and Windows drive/UNC casing folded so
-// `C:\Repo\` and `c:/repo` match reliably across OSC 7 and session cwd updates.
+// Compare-ready form of a directory path: trimmed, trailing separators dropped
+// (keeping a bare root intact) so `/repo/` and `/repo` are the same place.
 const normalizePath = (value: string) => {
   const trimmed = value.trim()
 
-  return trimmed ? normalizePathKey(trimmed) : ''
+  return trimmed.length > 1 ? trimmed.replace(/[\\/]+$/, '') || trimmed : trimmed
 }
 
 /** The directory a tab points at right now — the live shell cwd once observed
@@ -286,26 +426,53 @@ const terminalCwd = (term: TerminalEntry) => normalizePath(term.restoreCwd || te
 // one, and never reveals the pane; a detached session (empty cwd) or a cwd no
 // tab lives in leaves the tabs exactly where they were. `listen` (not
 // `subscribe`) so boot keeps the persisted active tab.
-$currentCwd.listen(cwd => {
+//
+// A path names a directory on one host: `/repo` on the NAS is not `/repo` here,
+// so only tabs on the session's gateway (or a fresh tab that has not recorded
+// one yet) can match. The link follows the (host, cwd) pair, so picking another
+// gateway re-selects even when both hosts report the same path string.
+export function bindTerminalDefaultGateway(source: ReadableAtom<TerminalGateway | undefined>): void {
+  unbindDefaultGateway()
+  $defaultGateway = source
+  let host = source.get()?.connectionId
+
+  unbindDefaultGateway = source.listen(gateway => {
+    if (gateway?.connectionId !== host) {
+      host = gateway?.connectionId
+      followSessionCwd($currentCwd.get())
+    }
+  })
+}
+
+function followSessionCwd(cwd: string) {
   const target = normalizePath(cwd)
 
   if (!target) {
     return
   }
 
-  const list = $terminals.get()
-  const active = list.find(term => term.id === $activeTerminalId.get())
+  const host = $defaultGateway.get()?.connectionId
 
-  if (active?.kind === 'user' && terminalCwd(active) === target) {
+  const linked = (term: TerminalEntry | undefined) =>
+    term?.kind === 'user' &&
+    terminalCwd(term) === target &&
+    !term.gatewayRemoved &&
+    (!host || !term.connectionId || term.connectionId === host)
+
+  const list = $terminals.get()
+
+  if (linked(list.find(term => term.id === $activeTerminalId.get()))) {
     return
   }
 
-  const match = list.find(term => term.kind === 'user' && terminalCwd(term) === target)
+  const match = list.find(linked)
 
   if (match) {
     $activeTerminalId.set(match.id)
   }
-})
+}
+
+$currentCwd.listen(followSessionCwd)
 
 /** Move the active tab by `direction` (+1 next / -1 prev), wrapping around. */
 export function cycleTerminal(direction: 1 | -1): void {
@@ -323,9 +490,31 @@ export function cycleTerminal(direction: 1 | -1): void {
   $activeTerminalId.set(list[(current + direction + list.length) % list.length].id)
 }
 
-/** Drop a terminal. Focus slides to the neighbor that fills its slot; closing
+const closingTerminals = new Set<string>()
+
+/** Drop a terminal. Focus returns to the tab it was opened from when it is the
+ *  tab just opened, else slides to the neighbor that fills its slot; closing
  *  the last one closes the whole pane. */
 export function closeTerminal(id: string): void {
+  const entry = $terminals.get().find(term => term.id === id)
+  const closeSaved = window.hermesDesktop?.terminal?.closeSaved
+
+  if (entry?.kind !== 'user' || !closeSaved) {
+    removeExitedTerminal(id)
+
+    return
+  }
+
+  if (closingTerminals.has(id)) {return}
+  closingTerminals.add(id)
+  // Keep the tab and its resume handle until the server confirms termination.
+  void closeSaved(id).then(closed => {
+    if (!closed) {throw new Error('Terminal close was not confirmed; retry closing this tab')}
+    removeExitedTerminal(id)
+  }).catch(error => notifyError(error, 'Could not close terminal')).finally(() => closingTerminals.delete(id))
+}
+
+export function removeExitedTerminal(id: string): void {
   const list = $terminals.get()
   const index = list.findIndex(term => term.id === id)
 
@@ -333,18 +522,12 @@ export function closeTerminal(id: string): void {
     return
   }
 
-  const removed = list[index]
   const next = list.filter(term => term.id !== id)
-  reviveBuffers.delete(id)
-
-  if (removed?.kind === 'agent' && removed.procId) {
-    deleteAgentTerminalStream(removed.procId)
-  }
-
   $terminals.set(next)
 
   if ($activeTerminalId.get() === id) {
-    $activeTerminalId.set((next[index] ?? next[index - 1])?.id ?? null)
+    const slot = (next[index] ?? next[index - 1])?.id ?? null
+    $activeTerminalId.set(closeTarget(terminalOpener, id, next.map(term => term.id), slot))
   }
 
   if (!next.length) {
@@ -378,84 +561,46 @@ export function closeActiveTerminal(): void {
 }
 
 export function closeAllTerminals(): void {
-  if ($terminals.get().length === 0) {
-    return
-  }
-
-  reviveBuffers.clear()
-  $terminals.set([])
-  $activeTerminalId.set(null)
-  setTerminalTakeover(false)
+  $terminals.get().forEach(term => closeTerminal(term.id))
 }
 
 export function closeOtherTerminals(id: string): void {
   const keep = $terminals.get().find(term => term.id === id)
 
   if (keep) {
-    for (const key of reviveBuffers.keys()) {
-      if (key !== keep.id) {
-        reviveBuffers.delete(key)
-      }
-    }
-
-    $terminals.set([keep])
+    $terminals.get().filter(term => term.id !== id).forEach(term => closeTerminal(term.id))
     $activeTerminalId.set(keep.id)
   }
 }
 
-// Trim oversized scrollback from the front without splitting an ANSI CSI/OSC
-// escape sequence or leaving an orphaned UTF-16 low surrogate at index 0.
-function trimReviveBufferTail(reviveBuffer: string): string {
-  if (reviveBuffer.length <= MAX_REVIVE_BUFFER_CHARS) {
-    return reviveBuffer
-  }
-
-  let tail = reviveBuffer.slice(-MAX_REVIVE_BUFFER_CHARS)
-  const firstNewline = tail.indexOf('\n')
-
-  if (firstNewline >= 0 && firstNewline + 1 < tail.length) {
-    tail = tail.slice(firstNewline + 1)
-  }
-
-  while (tail.length > 0) {
-    const code = tail.charCodeAt(0)
-
-    if (code >= 0xdc00 && code <= 0xdfff) {
-      tail = tail.slice(1)
-    } else {
-      break
-    }
-  }
-
-  return tail
+/** Server replay replaces renderer-only history once persistence is negotiated. */
+export function markTerminalPersistent(id: string): void {
+  $terminals.set($terminals.get().map(term =>
+    term.id === id ? { ...term, persistent: true, reviveBuffer: undefined } : term
+  ))
 }
 
-/** Record the latest serialized scrollback for a tab so it can be replayed on
- *  the next launch. Oversized buffers are tail-trimmed to stay under the storage
- *  budget; only user tabs ever carry one. Kept out of `$terminals` with an
- *  equality check so streaming output never triggers subscriber re-renders or
- *  redundant localStorage serialization. */
 export function updateTerminalReviveBuffer(id: string, reviveBuffer: string): void {
-  const term = $terminals.get().find(entry => entry.id === id && entry.kind === 'user')
+  const terminals = $terminals.get()
+  const index = terminals.findIndex(term => term.id === id)
+  const term = terminals[index]
 
-  if (!term) {
+  if (!term || term.kind !== 'user' || term.persistent) {
     return
   }
 
-  const capped = trimReviveBufferTail(reviveBuffer)
-  const previous = reviveBuffers.get(id) ?? ''
+  const capped =
+    reviveBuffer.length > MAX_REVIVE_BUFFER_CHARS ? reviveBuffer.slice(-MAX_REVIVE_BUFFER_CHARS) : reviveBuffer
 
-  if (previous === capped) {
+  // Publishing also serializes every user tab and updates workspace subscribers.
+  // Stable TUI screens can produce identical snapshots for every capture.
+  if (term.reviveBuffer === capped) {
     return
   }
 
-  if (capped) {
-    reviveBuffers.set(id, capped)
-  } else {
-    reviveBuffers.delete(id)
-  }
-
-  persistTerminals($terminals.get(), $activeTerminalId.get())
+  const next = terminals.slice()
+  next[index] = { ...term, reviveBuffer: capped }
+  $terminals.set(next)
 }
 
 /** Record the shell's latest working directory for a tab so the next launch can

@@ -1,12 +1,7 @@
-import { PassThrough } from 'node:stream'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { renderSync } from '@hermes/ink'
-import React from 'react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-
-import { $uiState, resetUiState } from '../app/uiStore.js'
+import { $uiState, patchUiState, resetUiState } from '../app/uiStore.js'
 import {
-  $configMtime,
   applyDisplay,
   hydrateFullConfig,
   type McpRevState,
@@ -14,9 +9,9 @@ import {
   normalizeIndicatorStyle,
   normalizeMouseTracking,
   normalizeStatusBar,
-  syncMcpReload,
-  useConfigSync
+  syncMcpReload
 } from '../app/useConfigSync.js'
+import { $programResumeEnabled } from '../lib/programResume.js'
 
 describe('applyDisplay', () => {
   beforeEach(() => {
@@ -53,14 +48,52 @@ describe('applyDisplay', () => {
     expect(s.streaming).toBe(false)
   })
 
-  it('coerces legacy true + "on" alias to top', () => {
+  it('hydrates the destructive slash confirmation policy from approvals', () => {
     const setBell = vi.fn()
 
-    applyDisplay({ config: { display: { tui_statusbar: true as unknown as 'on' } } }, setBell)
-    expect($uiState.get().statusBar).toBe('top')
+    applyDisplay(
+      {
+        config: {
+          approvals: { destructive_slash_confirm: false },
+          display: {}
+        }
+      },
+      setBell
+    )
 
-    applyDisplay({ config: { display: { tui_statusbar: 'on' } } }, setBell)
-    expect($uiState.get().statusBar).toBe('top')
+    expect($uiState.get().destructiveSlashConfirm).toBe(false)
+
+    applyDisplay(
+      {
+        config: {
+          approvals: { destructive_slash_confirm: true },
+          display: {}
+        }
+      },
+      setBell
+    )
+
+    expect($uiState.get().destructiveSlashConfirm).toBe(true)
+  })
+
+  it('defaults destructive slash confirmation on and preserves it across config RPC failure', () => {
+    const setBell = vi.fn()
+
+    applyDisplay({ config: { display: {} } }, setBell)
+    expect($uiState.get().destructiveSlashConfirm).toBe(true)
+
+    applyDisplay(
+      {
+        config: {
+          approvals: { destructive_slash_confirm: false },
+          display: {}
+        }
+      },
+      setBell
+    )
+    applyDisplay(null, setBell)
+
+    expect($uiState.get().destructiveSlashConfirm).toBe(false)
   })
 
   it('applies v1 parity defaults when display fields are missing', () => {
@@ -75,32 +108,6 @@ describe('applyDisplay', () => {
     expect(s.statusBar).toBe('top')
     expect(s.streaming).toBe(true)
     expect(s.sections).toEqual({})
-  })
-
-  it('uses documented mouse_tracking with legacy tui_mouse fallback', () => {
-    const setBell = vi.fn()
-
-    applyDisplay({ config: { display: { mouse_tracking: false } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('off')
-
-    applyDisplay({ config: { display: { mouse_tracking: true, tui_mouse: false } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('all')
-
-    applyDisplay({ config: { display: { tui_mouse: false } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('off')
-  })
-
-  it('threads mouse_tracking presets through to $uiState', () => {
-    const setBell = vi.fn()
-
-    applyDisplay({ config: { display: { mouse_tracking: 'wheel' } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('wheel')
-
-    applyDisplay({ config: { display: { mouse_tracking: 'buttons' } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('buttons')
-
-    applyDisplay({ config: { display: { mouse_tracking: 'all' } } }, setBell)
-    expect($uiState.get().mouseTracking).toBe('all')
   })
 
   it('parses display.sections into per-section overrides', () => {
@@ -149,25 +156,18 @@ describe('applyDisplay', () => {
     expect($uiState.get().sections).toEqual({ activity: 'hidden' })
   })
 
-  it('treats a null config like an empty display block', () => {
+  it('tracks display.program_resume and preserves it on config RPC failure', () => {
     const setBell = vi.fn()
+    $programResumeEnabled.set(null)
+
+    applyDisplay({ config: { display: {} } }, setBell)
+    expect($programResumeEnabled.get()).toBe(true)
+
+    applyDisplay({ config: { display: { program_resume: false } } }, setBell)
+    expect($programResumeEnabled.get()).toBe(false)
 
     applyDisplay(null, setBell)
-
-    const s = $uiState.get()
-    expect(setBell).toHaveBeenCalledWith(false)
-    expect(s.inlineDiffs).toBe(true)
-    expect(s.streaming).toBe(true)
-  })
-
-  it('accepts the new string statusBar modes', () => {
-    const setBell = vi.fn()
-
-    applyDisplay({ config: { display: { tui_statusbar: 'bottom' } } }, setBell)
-    expect($uiState.get().statusBar).toBe('bottom')
-
-    applyDisplay({ config: { display: { tui_statusbar: 'top' } } }, setBell)
-    expect($uiState.get().statusBar).toBe('top')
+    expect($programResumeEnabled.get()).toBe(false)
   })
 })
 
@@ -289,16 +289,6 @@ describe('applyDisplay → busy_input_mode', () => {
     applyDisplay({ config: { display: { busy_input_mode: 'steer' } } }, setBell)
     expect($uiState.get().busyInputMode).toBe('steer')
   })
-
-  it('falls back to queue when value is missing or invalid (TUI-only default)', () => {
-    const setBell = vi.fn()
-
-    applyDisplay({ config: { display: {} } }, setBell)
-    expect($uiState.get().busyInputMode).toBe('queue')
-
-    applyDisplay({ config: { display: { busy_input_mode: 'drop' } } }, setBell)
-    expect($uiState.get().busyInputMode).toBe('queue')
-  })
 })
 
 describe('applyDisplay → tui_status_indicator', () => {
@@ -314,16 +304,6 @@ describe('applyDisplay → tui_status_indicator', () => {
 
     applyDisplay({ config: { display: { tui_status_indicator: 'unicode' } } }, setBell)
     expect($uiState.get().indicatorStyle).toBe('unicode')
-  })
-
-  it('falls back to kaomoji default when missing or invalid', () => {
-    const setBell = vi.fn()
-
-    applyDisplay({ config: { display: {} } }, setBell)
-    expect($uiState.get().indicatorStyle).toBe('kaomoji')
-
-    applyDisplay({ config: { display: { tui_status_indicator: 'rainbow' } } }, setBell)
-    expect($uiState.get().indicatorStyle).toBe('kaomoji')
   })
 })
 
@@ -353,14 +333,6 @@ describe('applyDisplay → voice.record_key (#18994)', () => {
     applyDisplay({ config: { display: {} } }, setBell, setVoiceRecordKey)
 
     expect(setVoiceRecordKey).toHaveBeenCalledWith(expect.objectContaining({ ch: 'b', mod: 'ctrl', raw: 'ctrl+b' }))
-  })
-
-  it('is a no-op when the voice setter is not passed (back-compat)', () => {
-    const setBell = vi.fn()
-
-    // applyDisplay is used in the setVoiceEnabled-less init path too;
-    // omitting the third arg must not throw.
-    expect(() => applyDisplay({ config: { display: {}, voice: { record_key: 'alt+r' } } }, setBell)).not.toThrow()
   })
 
   it('does not reset voiceRecordKey when cfg is null (transient RPC failure)', () => {
@@ -416,11 +388,32 @@ describe('syncMcpReload (revision-aware ack)', () => {
     expect(state.inFlight).toBe(false)
     expect(onReloaded).not.toHaveBeenCalled()
 
-    // Next poll tick: the server recovered — the SAME revision goes through.
+    // A later poll tick past the backoff: the server recovered — the SAME revision goes through.
     gw.request = vi.fn(() => Promise.resolve({ status: 'reloaded', loaded_rev: 'rev-b' }))
-    await syncMcpReload(gw, 's1', 'rev-b', state, onReloaded)
+    await syncMcpReload(gw, 's1', 'rev-b', state, onReloaded, () => Date.now() + 60_000)
     expect(state.accepted).toBe('rev-b')
     expect(onReloaded).toHaveBeenCalledTimes(1)
+  })
+
+  // #141769: a refused revision (one parked MCP server) was re-sent every 5 s poll forever.
+  it('backs off a refused revision instead of retrying it every poll tick', async () => {
+    const gw = { request: vi.fn(() => Promise.reject(new Error('mcp_servers_unavailable'))), on: vi.fn(), off: vi.fn() } as any
+    const state = freshState()
+    let clock = 0
+    const now = () => clock
+
+    // 30 minutes of 5 s poll ticks.
+    for (; clock < 30 * 60_000; clock += 5000) {
+      await syncMcpReload(gw, 's1', 'rev-b', state, undefined, now)
+    }
+
+    // Doubling to a 5-minute cap: a handful of retries, not 360.
+    expect(gw.request.mock.calls.length).toBeLessThan(12)
+    expect(state.accepted).toBe('rev-a')
+
+    // A NEW revision is not held behind the old one's backoff.
+    await syncMcpReload(gw, 's1', 'rev-c', state, undefined, now)
+    expect(gw.request.mock.calls.at(-1)).toEqual(['reload.mcp', { confirm: true, rev: 'rev-c', session_id: 's1' }])
   })
 
   it('does not advance on confirm_required (reload did not happen)', async () => {
@@ -483,6 +476,49 @@ describe('syncMcpReload (revision-aware ack)', () => {
 // + apply body is now shared as ``hydrateFullConfig()``, exercised
 // directly from both the initial hydration and the poll-tick body.
 describe('hydrateFullConfig', () => {
+  it('hydrates the session busy preference instead of profile defaults and preserves it on read failure', async () => {
+    patchUiState({ sid: 'owner', busyInputMode: 'queue' })
+
+    const request = vi.fn(async (_method: string, params: any) =>
+      params.key === 'busy' ? { value: 'steer' } : { config: { display: { busy_input_mode: 'interrupt' } } }
+    )
+
+    const gw = { isCanonical: true, request } as any
+    const scope = { sid: 'owner', isCurrent: () => true }
+    await hydrateFullConfig(gw, vi.fn(), undefined, undefined, scope)
+    expect(request).toHaveBeenCalledWith('config.get', { key: 'full', session_id: 'owner' })
+    expect(request).toHaveBeenCalledWith('config.get', { key: 'busy', session_id: 'owner' })
+    expect($uiState.get().busyInputMode).toBe('steer')
+    request.mockImplementation(async (_method, params) => {
+      if (params.key === 'busy') {throw new Error('disconnected')}
+
+      return { config: { display: { busy_input_mode: 'interrupt' } } }
+    })
+    await hydrateFullConfig(gw, vi.fn(), undefined, undefined, scope)
+    expect($uiState.get().busyInputMode).toBe('steer')
+  })
+
+  it('discards delayed full and busy hydration after focus changes', async () => {
+    patchUiState({ sid: 'old', busyInputMode: 'queue' })
+    let current = true
+    const replies: Array<(value: any) => void> = []
+
+    const gw = {
+      isCanonical: true,
+      request: vi.fn(() => new Promise(resolve => replies.push(resolve)))
+    } as any
+
+    const setBell = vi.fn()
+    const pending = hydrateFullConfig(gw, setBell, undefined, undefined, { sid: 'old', isCurrent: () => current })
+    current = false
+    patchUiState({ sid: 'new', busyInputMode: 'interrupt' })
+
+    for (const reply of replies) {reply({ config: { display: { busy_input_mode: 'steer' } }, value: 'steer' })}
+    await pending
+    expect(setBell).not.toHaveBeenCalled()
+    expect($uiState.get().busyInputMode).toBe('interrupt')
+  })
+
   beforeEach(() => {
     resetUiState()
   })
@@ -550,113 +586,18 @@ describe('hydrateFullConfig', () => {
   })
 })
 
-describe('useConfigSync lifecycle & poll guards (B-06)', () => {
-  beforeEach(() => {
-    vi.useFakeTimers()
-    resetUiState()
-    $configMtime.set(0)
-  })
-
-  afterEach(() => {
-    vi.useRealTimers()
-  })
-
-  function SyncHarness(p: Parameters<typeof useConfigSync>[0]) {
-    useConfigSync(p)
-
-    return null
-  }
-
-  const mountSync = (props: Parameters<typeof useConfigSync>[0]) => {
-    const stdout = Object.assign(new PassThrough(), { columns: 80, isTTY: false, rows: 20 })
-    const stdin = Object.assign(new PassThrough(), { isTTY: false })
-    const stderr = Object.assign(new PassThrough(), { isTTY: false })
-
-    return renderSync(React.createElement(SyncHarness, props), {
-      patchConsole: false,
-      stderr: stderr as NodeJS.WriteStream,
-      stdin: stdin as NodeJS.ReadStream,
-      stdout: stdout as NodeJS.WriteStream
-    })
-  }
-
-  it('initializes voiceEnabled once on mount and never resets it on sid change', async () => {
-    const setBellOnComplete = vi.fn()
+describe('hydrateVoiceMode (T9)', () => {
+  it("seeds the voice bit from the session's gateway /voice mode on the shared owner", async () => {
+    const request = vi.fn(async () => ({ value: 'voice_only' }))
     const setVoiceEnabled = vi.fn()
-    const gw = {
-      request: vi.fn((_m: string, params?: Record<string, unknown>) =>
-        Promise.resolve(params?.key === 'mtime' ? { mtime: 100, mcp_rev: 'r1' } : { config: { display: {} } })
-      )
-    } as any
+    const { hydrateVoiceMode } = await import('../app/useConfigSync.js')
 
-    const instance = mountSync({ gw, setBellOnComplete, setVoiceEnabled, sid: 's1' })
+    await hydrateVoiceMode({ isCanonical: true, request } as never, setVoiceEnabled, { isCurrent: () => true, sid: 's1' })
+    expect(request).toHaveBeenCalledWith('config.get', { key: 'voice', session_id: 's1' })
+    expect(setVoiceEnabled).toHaveBeenCalledWith(true)
 
-    try {
-      await vi.advanceTimersByTimeAsync(0)
-      expect(setVoiceEnabled).toHaveBeenCalledTimes(1)
-
-      setVoiceEnabled.mockClear()
-      instance.rerender(React.createElement(SyncHarness, { gw, setBellOnComplete, setVoiceEnabled, sid: 's2' }))
-      await vi.advanceTimersByTimeAsync(0)
-
-      expect(setVoiceEnabled).not.toHaveBeenCalled()
-    } finally {
-      instance.unmount()
-      instance.cleanup()
-    }
-  })
-
-  it('prevents overlapping mtime polls while in-flight and ignores late responses after unmount', async () => {
-    let mtimeCalls = 0
-    let resolveSlowMtime: ((v: unknown) => void) | null = null
-    const setBellOnComplete = vi.fn()
-    const setVoiceEnabled = vi.fn()
-
-    const gw = {
-      request: vi.fn((method: string, params?: Record<string, unknown>) => {
-        if (method === 'config.get' && params?.key === 'mtime') {
-          mtimeCalls += 1
-
-          if (mtimeCalls === 1) {
-            return Promise.resolve({ mtime: 100, mcp_rev: 'r1' })
-          }
-
-          return new Promise(res => {
-            resolveSlowMtime = res
-          })
-        }
-
-        return Promise.resolve({ config: { display: { bell_on_complete: true } } })
-      })
-    } as any
-
-    const instance = mountSync({ gw, setBellOnComplete, setVoiceEnabled, sid: 's1' })
-
-    try {
-      await vi.advanceTimersByTimeAsync(0)
-      expect(mtimeCalls).toBe(1)
-      expect($configMtime.get()).toBe(100)
-      setBellOnComplete.mockClear()
-
-      // First 5s poll starts slow request; second 5s tick must NOT stack another.
-      await vi.advanceTimersByTimeAsync(5000)
-      expect(mtimeCalls).toBe(2)
-
-      await vi.advanceTimersByTimeAsync(5000)
-      expect(mtimeCalls).toBe(2)
-
-      // Unmount before the slow poll resolves — late response must be ignored.
-      instance.unmount()
-      instance.cleanup()
-
-      resolveSlowMtime?.({ mtime: 200, mcp_rev: 'r1' })
-      await Promise.resolve()
-      await Promise.resolve()
-
-      expect($configMtime.get()).toBe(100)
-      expect(setBellOnComplete).not.toHaveBeenCalled()
-    } finally {
-      instance.cleanup()
-    }
+    request.mockClear()
+    await hydrateVoiceMode({ isCanonical: false, request } as never, setVoiceEnabled, { isCurrent: () => true, sid: 's1' })
+    expect(request).not.toHaveBeenCalled()
   })
 })

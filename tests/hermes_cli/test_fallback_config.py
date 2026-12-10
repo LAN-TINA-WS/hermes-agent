@@ -1,7 +1,7 @@
 """Tests for hermes_cli/fallback_config.py — fallback entry API-key resolution."""
 
 from agent.secret_scope import reset_secret_scope, set_secret_scope
-from hermes_cli.fallback_config import resolve_entry_api_key
+from hermes_cli.fallback_config import effective_runtime_provider, resolve_entry_api_key
 
 
 class TestResolveEntryApiKey:
@@ -39,34 +39,46 @@ class TestResolveEntryApiKey:
         assert resolve_entry_api_key({"key_env": "FB_KEY"}) == "env-key"
 
 
-class TestAutoModelFallbackFlag:
-    def test_auto_model_fallback_defaults_to_enabled(self):
-        from hermes_cli.fallback_config import get_fallback_chain, is_auto_model_fallback_enabled
+class TestEffectiveRuntimeProvider:
+    """Named custom fallback entries must keep their configured identity (#98739)."""
 
-        cfg = {
-            "fallback_providers": [{"provider": "deepseek", "model": "deepseek-flash"}],
-        }
-        assert is_auto_model_fallback_enabled(cfg) is True
-        assert get_fallback_chain(cfg) == [{"provider": "deepseek", "model": "deepseek-flash"}]
+    def test_named_custom_entry_keeps_configured_id(self):
+        entry = {"provider": "my-custom-provider", "model": "some-model"}
+        runtime = {"provider": "custom", "requested_provider": "my-custom-provider"}
+        assert effective_runtime_provider(entry, runtime) == "my-custom-provider"
 
-    def test_auto_model_fallback_disabled_suppresses_chain(self):
-        from hermes_cli.fallback_config import (
-            get_configured_fallback_chain,
-            get_fallback_chain,
-            is_auto_model_fallback_enabled,
-        )
+    def test_requested_provider_missing_falls_back_to_entry(self):
+        entry = {"provider": "my-custom-provider", "model": "some-model"}
+        runtime = {"provider": "custom"}
+        assert effective_runtime_provider(entry, runtime) == "my-custom-provider"
 
-        for raw in (False, "false", "0", "off", "no"):
-            cfg = {
-                "agent": {"auto_model_fallback": raw},
-                "fallback_providers": [{"provider": "deepseek", "model": "deepseek-flash"}],
-                "fallback_model": {"provider": "yeta", "model": "deepseek-v4"},
-            }
-            assert is_auto_model_fallback_enabled(cfg) is False
-            # Runtime lookup stays disabled
-            assert get_fallback_chain(cfg) == []
-            # Configured chain lookup preserves saved entries for CLI inspection/editing
-            assert get_configured_fallback_chain(cfg) == [
-                {"provider": "deepseek", "model": "deepseek-flash"},
-                {"provider": "yeta", "model": "deepseek-v4"},
-            ]
+    def test_builtin_provider_untouched(self):
+        entry = {"provider": "openrouter", "model": "glm"}
+        runtime = {"provider": "openrouter", "requested_provider": "openrouter"}
+        assert effective_runtime_provider(entry, runtime) == "openrouter"
+
+    def test_genuinely_bare_custom_stays_custom(self):
+        # Ad-hoc endpoint: user literally configured provider: custom.
+        entry = {"provider": "custom", "model": "some-model"}
+        runtime = {"provider": "custom", "requested_provider": "custom"}
+        assert effective_runtime_provider(entry, runtime) == "custom"
+
+    def test_none_inputs_are_safe(self):
+        assert effective_runtime_provider(None, None) == ""
+
+
+class TestFallbackEntryRuntimeKwargs:
+    """One kwargs shape for every resolution-time walker and ``hermes fallback check``."""
+
+    def test_carries_provider_model_base_url_and_entry_key(self, monkeypatch):
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        monkeypatch.setenv("FB_KEY", "entry-key")
+        assert fallback_entry_runtime_kwargs(
+            {"provider": " custom ", "model": " m ", "base_url": "http://h/v1", "key_env": "FB_KEY"}) == {
+            "requested": "custom", "target_model": "m", "explicit_base_url": "http://h/v1",
+            "explicit_api_key": "entry-key"}
+
+    def test_omits_absent_endpoint_and_key(self):
+        from hermes_cli.fallback_config import fallback_entry_runtime_kwargs
+        assert fallback_entry_runtime_kwargs({"provider": "nous", "model": "m"}) == {
+            "requested": "nous", "target_model": "m"}

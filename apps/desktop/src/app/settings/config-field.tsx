@@ -1,8 +1,8 @@
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { Input } from '@/components/ui/input'
+import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
 import { useI18n } from '@/i18n'
 import { prettyName } from '@/lib/text'
@@ -13,213 +13,32 @@ import { ComboboxInput } from './combobox-input'
 import { CONTROL_TEXT, EMPTY_SELECT_VALUE, FIELD_DESCRIPTIONS, FIELD_LABELS, FREE_INPUT_KEYS } from './constants'
 import { FallbackModelsField } from './fallback-models-field'
 import { fieldCopyForSchemaKey } from './field-copy'
-import { ListRow } from './primitives'
+import { ListRow, ToggleRow } from './primitives'
 import { SearchableSelect } from './searchable-select'
 
-const SIMPLE_ENUM_WORD_RE = /^[a-z]+(?:_[a-z]+)*$/
-
-function formatSelectOptionLabel(
-  option: string,
-  optionLabels: Record<string, string> | undefined,
-  localizedOptionLabels: Record<string, string> | undefined
-): string {
-  const custom = optionLabels?.[option]
-
-  if (custom) {
-    return custom
-  }
-
-  const localized = localizedOptionLabels?.[option]
-
-  if (localized) {
-    return localized
-  }
-
-  // Only humanize plain lowercase snake_case enum tokens; keep technical model
-  // IDs, voice IDs, and acronyms (e.g. gpt-4o-mini-tts, whisper-1, scribe_v2,
-  // en-US-AriaNeural) verbatim instead of mangling them through prettyName().
-  return SIMPLE_ENUM_WORD_RE.test(option) ? prettyName(option) : option
-}
-
-function NumberConfigControl({
-  value,
-  placeholder,
-  onChange
-}: {
+export interface ConfigFieldProps {
+  schemaKey: string
+  schema: ConfigFieldSchema
   value: unknown
-  placeholder: string
-  onChange: (value: number) => void
-}) {
-  const external = value === undefined || value === null ? '' : String(value)
-  const [draft, setDraft] = useState(external)
-  const [focused, setFocused] = useState(false)
-
-  useEffect(() => {
-    if (!focused) {
-      setDraft(external)
-    }
-  }, [external, focused])
-
-  return (
-    <Input
-      className={CONTROL_TEXT}
-      onBlur={() => {
-        setFocused(false)
-        const trimmed = draft.trim()
-
-        if (trimmed === '') {
-          onChange(0)
-          setDraft('0')
-
-          return
-        }
-
-        const parsed = Number(trimmed)
-
-        if (!Number.isNaN(parsed)) {
-          onChange(parsed)
-          setDraft(String(parsed))
-        } else {
-          setDraft(external)
-        }
-      }}
-      onChange={e => {
-        const raw = e.target.value
-        setDraft(raw)
-
-        if (raw.trim() === '') {
-          return
-        }
-
-        const n = Number(raw)
-
-        if (!Number.isNaN(n)) {
-          onChange(n)
-        }
-      }}
-      onFocus={() => setFocused(true)}
-      onKeyDown={e => {
-        if (e.key === 'Enter') {
-          e.currentTarget.blur()
-        }
-      }}
-      placeholder={placeholder}
-      type="number"
-      value={draft}
-    />
-  )
-}
-
-function ListConfigControl({
-  value,
-  placeholder,
-  onChange
-}: {
-  value: unknown
-  placeholder: string
-  onChange: (value: string[]) => void
-}) {
-  const external = Array.isArray(value) ? value.join(', ') : String(value ?? '')
-  const [draft, setDraft] = useState(external)
-  const [focused, setFocused] = useState(false)
-
-  useEffect(() => {
-    if (!focused) {
-      setDraft(external)
-    }
-  }, [external, focused])
-
-  const parseItems = (raw: string) =>
-    raw
-      .split(',')
-      .map(s => s.trim())
-      .filter(Boolean)
-
-  return (
-    <Input
-      className={CONTROL_TEXT}
-      onBlur={() => {
-        setFocused(false)
-        const items = parseItems(draft)
-        setDraft(items.join(', '))
-        onChange(items)
-      }}
-      onChange={e => {
-        const raw = e.target.value
-        setDraft(raw)
-        onChange(parseItems(raw))
-      }}
-      onFocus={() => setFocused(true)}
-      placeholder={placeholder}
-      value={draft}
-    />
-  )
-}
-
-function JsonObjectConfigControl({
-  value,
-  placeholder,
-  invalidJsonMessage,
-  onChange
-}: {
-  value: unknown
-  placeholder: string
-  invalidJsonMessage: string
+  enumOptions?: string[]
+  /** A switch the machine running Hermes cannot honour; the caller explains why in the description. */
+  disabled?: boolean
+  /** Options listed but not selectable on that machine (shown dimmed). */
+  disabledOptions?: readonly string[]
+  optionLabels?: Record<string, string>
   onChange: (value: unknown) => void
-}) {
-  const external = JSON.stringify(value, null, 2)
-  const [draft, setDraft] = useState(external)
-  const [focused, setFocused] = useState(false)
-  const [parseError, setParseError] = useState<string | null>(null)
+  descriptionExtra?: ReactNode
+  descriptionOverride?: string
+  /** Page-specific title (agent settings name rows as the Figma page draws them). */
+  labelOverride?: string
+  segmented?: boolean
+}
 
-  useEffect(() => {
-    if (!focused) {
-      setDraft(external)
-      setParseError(null)
-    }
-  }, [external, focused])
-
-  return (
-    <div className="grid gap-1">
-      <Textarea
-        aria-invalid={Boolean(parseError)}
-        className={cn(
-          'min-h-28 resize-y bg-background font-mono',
-          parseError && 'border-destructive focus-visible:ring-destructive',
-          CONTROL_TEXT
-        )}
-        onBlur={() => {
-          setFocused(false)
-
-          try {
-            const parsed: unknown = JSON.parse(draft)
-            setParseError(null)
-            setDraft(JSON.stringify(parsed, null, 2))
-            onChange(parsed)
-          } catch {
-            setParseError(invalidJsonMessage)
-          }
-        }}
-        onChange={e => {
-          const raw = e.target.value
-          setDraft(raw)
-
-          try {
-            const parsed: unknown = JSON.parse(raw)
-            setParseError(null)
-            onChange(parsed)
-          } catch {
-            setParseError(invalidJsonMessage)
-          }
-        }}
-        onFocus={() => setFocused(true)}
-        placeholder={placeholder}
-        spellCheck={false}
-        value={draft}
-      />
-      {parseError ? <p className="text-[11px] text-destructive">{parseError}</p> : null}
-    </div>
-  )
+export function parseListFieldDraft(raw: string): string[] {
+  return raw
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
 }
 
 /**
@@ -235,44 +54,43 @@ export function ConfigField({
   schema,
   value,
   enumOptions,
+  disabled,
+  disabledOptions,
   optionLabels,
   onChange,
-  descriptionExtra
-}: {
-  schemaKey: string
-  schema: ConfigFieldSchema
-  value: unknown
-  enumOptions?: string[]
-  optionLabels?: Record<string, string>
-  onChange: (value: unknown) => void
-  descriptionExtra?: ReactNode
-}) {
+  descriptionExtra,
+  descriptionOverride,
+  labelOverride,
+  segmented = false
+}: ConfigFieldProps) {
   const { t } = useI18n()
   const c = t.settings.config
 
   const label =
+    labelOverride ??
     fieldCopyForSchemaKey(t.settings.fieldLabels, schemaKey) ??
     fieldCopyForSchemaKey(FIELD_LABELS, schemaKey) ??
     prettyName(schemaKey.split('.').pop() ?? schemaKey)
 
-  const normalize = (v: string) => v.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, '')
+  const normalize = (v: string) =>
+    v
+      .toLowerCase()
+      .normalize('NFC')
+      .replace(/[^\p{L}\p{M}\p{N}]+/gu, '')
 
-  const explicitDescription = fieldCopyForSchemaKey(t.settings.fieldDescriptions, schemaKey)?.trim()
-
-  const fallbackDescription = (
+  const rawDescription = (
+    descriptionOverride ??
+    fieldCopyForSchemaKey(t.settings.fieldDescriptions, schemaKey) ??
     fieldCopyForSchemaKey(FIELD_DESCRIPTIONS, schemaKey) ??
     schema.description ??
     ''
   ).trim()
 
-  const normalizedFallback = normalize(fallbackDescription)
+  const normalizedDesc = normalize(rawDescription)
 
-  const description = explicitDescription
-    ? explicitDescription
-    : fallbackDescription &&
-        normalizedFallback !== normalize(label) &&
-        normalizedFallback !== normalize(schemaKey)
-      ? fallbackDescription
+  const description =
+    rawDescription && normalizedDesc !== normalize(label) && normalizedDesc !== normalize(schemaKey)
+      ? rawDescription
       : undefined
 
   const descriptionNode: ReactNode = descriptionExtra ? (
@@ -284,27 +102,48 @@ export function ConfigField({
     description
   )
 
-  const row = (action: ReactNode, wide = false) => (
-    <ListRow action={action} description={descriptionNode} title={label} wide={wide} />
+  // Every config row is addressable by its canonical schema key, so a tour can
+  // point at one setting (`[data-tour="field-model"]`) without hunting through
+  // the section for an nth-child path. See lib/tour.
+  const dataTour = `field-${schemaKey}`
+
+  const row = (action: ReactNode) => (
+    <ListRow action={action} data-tour={dataTour} description={descriptionNode} title={label} />
+  )
+
+  // Editors too big for the control column (textareas, structured lists) take
+  // the full width under the description.
+  const wideRow = (editor: ReactNode) => (
+    <ListRow
+      below={<div className="mt-3">{editor}</div>}
+      data-tour={dataTour}
+      description={descriptionNode}
+      title={label}
+      wide
+    />
   )
 
   // `fallback_providers` is a list of {provider, model} objects; the generic
   // `list` branch below would stringify them to "[object Object]". Render the
   // dedicated structured editor instead.
   if (schemaKey === 'fallback_providers') {
-    return row(<FallbackModelsField onChange={onChange} value={value} />, true)
+    return wideRow(<FallbackModelsField onChange={onChange} value={value} />)
   }
 
   if (schema.type === 'boolean') {
-    return row(
-      <div className="flex items-center justify-end">
-        <Switch checked={Boolean(value)} onCheckedChange={onChange} />
-      </div>
+    return (
+      <ToggleRow
+        checked={Boolean(value)}
+        data-tour={dataTour}
+        description={descriptionNode}
+        disabled={disabled}
+        label={label}
+        onChange={onChange}
+      />
     )
   }
 
   const selectOptions = enumOptions ?? (schema.type === 'select' ? (schema.options ?? []).map(String) : undefined)
-  const localizedOptionLabels = t.settings.fieldOptionLabels[schemaKey]
 
   // Large closed-world lists (e.g. ~590 IANA timezones) get a searchable
   // Popover + cmdk combobox instead of a closed Select dropdown.  The schema
@@ -333,7 +172,7 @@ export function ConfigField({
       <ComboboxInput
         className={CONTROL_TEXT}
         onChange={onChange}
-        optionLabels={optionLabels ?? localizedOptionLabels}
+        optionLabels={optionLabels}
         options={selectOptions.filter(o => o !== '')}
         placeholder={c.notSet}
         value={String(value ?? '')}
@@ -343,69 +182,187 @@ export function ConfigField({
 
   if (selectOptions) {
     return row(
-      <Select
-        onValueChange={next => onChange(next === EMPTY_SELECT_VALUE ? '' : next)}
-        value={String(value ?? '') || EMPTY_SELECT_VALUE}
-      >
-        <SelectTrigger className={CONTROL_TEXT}>
-          <SelectValue />
-        </SelectTrigger>
-        <SelectContent>
-          {selectOptions.map(option => (
-            <SelectItem key={option || EMPTY_SELECT_VALUE} value={option || EMPTY_SELECT_VALUE}>
-              {option
-                ? formatSelectOptionLabel(option, optionLabels, localizedOptionLabels)
-                : schemaKey === 'display.personality'
-                  ? c.none
-                  : schemaKey === 'memory.provider'
-                    ? c.builtinOnly
-                    : c.noneParen}
-            </SelectItem>
-          ))}
-        </SelectContent>
-      </Select>
+      <EnumControl
+        disabledOptions={disabledOptions}
+        onChange={onChange}
+        optionLabels={optionLabels}
+        options={selectOptions}
+        schemaKey={schemaKey}
+        segmented={segmented}
+        value={value}
+      />
     )
   }
 
   if (schema.type === 'number') {
-    return row(<NumberConfigControl key={schemaKey} onChange={onChange} placeholder={c.notSet} value={value} />)
+    return row(
+      <Input
+        className={CONTROL_TEXT}
+        onChange={e => {
+          const raw = e.target.value
+          const n = raw === '' ? 0 : Number(raw)
+
+          if (!Number.isNaN(n)) {
+            onChange(n)
+          }
+        }}
+        placeholder={c.notSet}
+        type="number"
+        value={value === undefined || value === null ? '' : String(value)}
+      />
+    )
   }
 
   if (schema.type === 'list') {
-    return row(<ListConfigControl key={schemaKey} onChange={onChange} placeholder={c.commaSeparated} value={value} />)
+    return row(<ListField onChange={onChange} placeholder={c.commaSeparated} value={value} />)
   }
 
   if (typeof value === 'object' && value !== null) {
-    return row(
-      <JsonObjectConfigControl
-        invalidJsonMessage={c.invalidJson}
-        key={schemaKey}
-        onChange={onChange}
+    return wideRow(
+      <Textarea
+        className={cn('min-h-28 resize-y bg-background font-mono', CONTROL_TEXT)}
+        onChange={e => {
+          try {
+            onChange(JSON.parse(e.target.value))
+          } catch {
+            /* keep last valid */
+          }
+        }}
         placeholder={c.notSet}
-        value={value}
-      />,
-      true
+        spellCheck={false}
+        value={JSON.stringify(value, null, 2)}
+      />
     )
   }
 
   const isLong = schema.type === 'text' || String(value ?? '').length > 100
 
-  return row(
-    isLong ? (
-      <Textarea
-        className={cn('min-h-24 resize-y bg-background', CONTROL_TEXT)}
-        onChange={e => onChange(e.target.value)}
-        placeholder={c.notSet}
-        value={String(value ?? '')}
+  return isLong
+    ? wideRow(
+        <Textarea
+          className={cn('min-h-24 resize-y bg-background', CONTROL_TEXT)}
+          onChange={e => onChange(e.target.value)}
+          placeholder={c.notSet}
+          value={String(value ?? '')}
+        />
+      )
+    : row(
+        <Input
+          className={CONTROL_TEXT}
+          onChange={e => onChange(e.target.value)}
+          placeholder={c.notSet}
+          value={String(value ?? '')}
+        />
+      )
+}
+
+function ListField({
+  value,
+  onChange,
+  placeholder
+}: {
+  value: unknown
+  onChange: (value: unknown) => void
+  placeholder: string
+}) {
+  const normalizedValue = Array.isArray(value) ? value.join(', ') : String(value ?? '')
+  const [draft, setDraft] = useState(normalizedValue)
+  const focusedRef = useRef(false)
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(normalizedValue)
+    }
+  }, [normalizedValue])
+
+  const commitDraft = () => {
+    const parsed = parseListFieldDraft(draft)
+    setDraft(parsed.join(', '))
+    onChange(parsed)
+  }
+
+  return (
+    <Input
+      className={CONTROL_TEXT}
+      onBlur={() => {
+        focusedRef.current = false
+        commitDraft()
+      }}
+      onChange={e => setDraft(e.target.value)}
+      onFocus={() => {
+        focusedRef.current = true
+      }}
+      onKeyDown={e => {
+        if (e.key === 'Enter') {
+          e.currentTarget.blur()
+        }
+      }}
+      placeholder={placeholder}
+      value={draft}
+    />
+  )
+}
+
+interface EnumControlProps {
+  schemaKey: string
+  value: unknown
+  options: string[]
+  disabledOptions?: readonly string[]
+  optionLabels?: Record<string, string>
+  onChange: (value: unknown) => void
+  segmented: boolean
+}
+
+function EnumControl({
+  schemaKey,
+  value,
+  options,
+  disabledOptions,
+  optionLabels,
+  onChange,
+  segmented
+}: EnumControlProps) {
+  const { t } = useI18n()
+  const c = t.settings.config
+  const selected = String(value ?? '') || EMPTY_SELECT_VALUE
+  const change = (next: string) => onChange(next === EMPTY_SELECT_VALUE ? '' : next)
+
+  const label = (option: string) =>
+    option
+      ? (optionLabels?.[option] ?? prettyName(option))
+      : schemaKey === 'display.personality'
+        ? c.none
+        : schemaKey === 'memory.provider'
+          ? c.builtinOnly
+          : c.noneParen
+
+  if (segmented) {
+    return (
+      <SegmentedControl
+        onChange={change}
+        options={options.map(option => ({ id: option || EMPTY_SELECT_VALUE, label: label(option) }))}
+        sizing="content"
+        value={selected}
       />
-    ) : (
-      <Input
-        className={CONTROL_TEXT}
-        onChange={e => onChange(e.target.value)}
-        placeholder={c.notSet}
-        value={String(value ?? '')}
-      />
-    ),
-    isLong
+    )
+  }
+
+  return (
+    <Select onValueChange={change} value={selected}>
+      <SelectTrigger className={CONTROL_TEXT}>
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map(option => (
+          <SelectItem
+            disabled={disabledOptions?.includes(option)}
+            key={option || EMPTY_SELECT_VALUE}
+            value={option || EMPTY_SELECT_VALUE}
+          >
+            {label(option)}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   )
 }

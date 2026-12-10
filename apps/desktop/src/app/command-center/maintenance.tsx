@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 
 import { PageLoader } from '@/components/page-loader'
 import { Badge } from '@/components/ui/badge'
@@ -12,6 +12,7 @@ import {
   getMemoryStatus,
   type MemoryStatusResponse,
   resetMemory,
+  resolveOwnerNow,
   runBackup,
   runCurator,
   runDebugShare,
@@ -23,13 +24,26 @@ import { useI18n } from '@/i18n'
 import { AlertCircle } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import { upsertDesktopActionTask } from '@/store/activity'
+import { confirm } from '@/store/confirm'
 import { notify, notifyError } from '@/store/notifications'
 import type { ActionStatusResponse } from '@/types/hermes'
 
-import { useOnProfileSwitch } from '../hooks/use-on-profile-switch'
+import { useHostSupport } from '../hooks/use-host-support'
+import { MemoryLayersSummary } from '../settings/memory/memory-layers'
 
 const ACTION_POLL_MS = 1200
 const ACTION_POLL_LIMIT = 240 // ~5 minutes of polling before giving up.
+
+type CuratorStateKey = 'active' | 'disabled' | 'paused'
+
+const CURATOR_BADGE: Record<CuratorStateKey, { className: string; variant: 'muted' | 'success' | 'warn' }> = {
+  active: { className: 'bg-ds-success/15 text-ds-success', variant: 'success' },
+  disabled: { className: 'bg-(--ui-bg-quinary) text-(--ui-text-tertiary)', variant: 'muted' },
+  paused: { className: 'bg-ds-warning/15 text-ds-warning', variant: 'warn' }
+}
+
+const curatorStateKey = (curator: CuratorStatusResponse): CuratorStateKey =>
+  !curator.enabled ? 'disabled' : curator.paused ? 'paused' : 'active'
 
 function formatBytes(size: number): string {
   if (size <= 0) {
@@ -51,94 +65,58 @@ function formatBytes(size: number): string {
  *  `backup` / `debug share` / `curator` / `memory` (the dashboard System page's
  *  ops section). Spawn-based actions tail their logs inline via the shared
  *  /api/actions status endpoint. */
+/** Backup copies config.yaml; a cloud agent on remote configuration has none (as in Settings), and
+ *  nothing runs before the machine has said which it is. */
+function useBackupGate() {
+  const support = useHostSupport()
+
+  return { blocked: support.pending || !support.configFile, unavailable: !support.configFile }
+}
+
 export function MaintenancePanel() {
   const { t } = useI18n()
   const mm = t.commandCenter.maintenance
+  const backup = useBackupGate()
 
-  const [actionTarget, setActionTarget] = useState<null | { name: string; runId: number }>(null)
-  const actionRunIdRef = useRef(0)
+  // A fresh object per launch: the backend reuses one fixed name per op, so a bare name
+  // would leave the tail effect's deps unchanged when the same op runs again.
+  const [tailTarget, setTailTarget] = useState<null | { name: string }>(null)
   const [actionStatus, setActionStatus] = useState<ActionStatusResponse | null>(null)
   const [curator, setCurator] = useState<CuratorStatusResponse | null>(null)
-  const [curatorError, setCuratorError] = useState('')
   const [curatorBusy, setCuratorBusy] = useState(false)
   const [memory, setMemory] = useState<MemoryStatusResponse | null>(null)
-  const [memoryError, setMemoryError] = useState('')
   const [memoryBusy, setMemoryBusy] = useState(false)
   const [share, setShare] = useState<DebugShareResponse | null>(null)
   const [sharing, setSharing] = useState(false)
   const [error, setError] = useState('')
-  const [profileEpoch, setProfileEpoch] = useState(0)
-  const curatorReqRef = useRef(0)
-  const memoryReqRef = useRef(0)
-
-  const loadCurator = useCallback(async () => {
-    const reqId = ++curatorReqRef.current
-    setCuratorError('')
-
-    try {
-      const next = await getCuratorStatus()
-
-      if (curatorReqRef.current === reqId) {
-        setCurator(next)
-      }
-    } catch (err) {
-      if (curatorReqRef.current === reqId) {
-        setCuratorError(err instanceof Error ? err.message : String(err))
-      }
-    }
-  }, [])
-
-  const loadMemory = useCallback(async () => {
-    const reqId = ++memoryReqRef.current
-    setMemoryError('')
-
-    try {
-      const next = await getMemoryStatus()
-
-      if (memoryReqRef.current === reqId) {
-        setMemory(next)
-      }
-    } catch (err) {
-      if (memoryReqRef.current === reqId) {
-        setMemoryError(err instanceof Error ? err.message : String(err))
-      }
-    }
-  }, [])
-
-  useOnProfileSwitch(() => {
-    curatorReqRef.current += 1
-    memoryReqRef.current += 1
-    actionRunIdRef.current += 1
-    setActionTarget(null)
-    setActionStatus(null)
-    setCurator(null)
-    setCuratorError('')
-    setMemory(null)
-    setMemoryError('')
-    setShare(null)
-    setError('')
-    setProfileEpoch(epoch => epoch + 1)
-  })
 
   useEffect(() => {
-    void loadCurator()
-    void loadMemory()
-  }, [loadCurator, loadMemory, profileEpoch])
+    let cancelled = false
 
-  // Tail the most recently launched spawn action (keyed by runId so running the
-  // same action name back-to-back always starts a fresh tail loop).
+    getCuratorStatus()
+      .then(next => !cancelled && setCurator(next))
+      .catch(() => {})
+    getMemoryStatus()
+      .then(next => !cancelled && setMemory(next))
+      .catch(() => {})
+
+    return () => void (cancelled = true)
+  }, [])
+
+  // Tail the most recently launched spawn action.
   useEffect(() => {
-    if (!actionTarget) {
+    if (!tailTarget) {
       return
     }
 
+    const { name } = tailTarget
     let cancelled = false
     let polls = 0
     let timer: null | number = null
 
     const poll = async () => {
       try {
-        const status = await getActionStatus(actionTarget.name, 200)
+        const status = await getActionStatus(name, 200)
 
         if (cancelled) {
           return
@@ -165,7 +143,7 @@ export function MaintenancePanel() {
         window.clearTimeout(timer)
       }
     }
-  }, [actionTarget])
+  }, [tailTarget])
 
   const launch = useCallback(
     async (label: string, start: () => Promise<ActionResponse>) => {
@@ -173,9 +151,8 @@ export function MaintenancePanel() {
 
       try {
         const started = await start()
-        const runId = ++actionRunIdRef.current
         setActionStatus(null)
-        setActionTarget({ name: started.name, runId })
+        setTailTarget({ name: started.name })
         notify({ kind: 'success', title: mm.actionStarted(label), message: '' })
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
@@ -186,12 +163,27 @@ export function MaintenancePanel() {
   )
 
   const shareDebug = useCallback(async () => {
+    // The backend refuses an unconfirmed upload; ask before anything leaves the machine.
+    // The consent covers the profile shown when it was asked, not one switched to behind the dialog.
+    const owner = resolveOwnerNow()
+
+    if (
+      !(await confirm({
+        confirmLabel: mm.debugShare,
+        description: mm.debugShareConfirmDesc,
+        destructive: true,
+        title: mm.debugShareConfirm
+      }))
+    ) {
+      return
+    }
+
     setSharing(true)
     setShare(null)
     setError('')
 
     try {
-      setShare(await runDebugShare())
+      setShare(await runDebugShare(owner))
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
       notifyError(err, mm.debugShareFailed)
@@ -220,7 +212,7 @@ export function MaintenancePanel() {
 
   const doResetMemory = useCallback(
     async (target: 'all' | 'memory' | 'user', label: string) => {
-      if (!window.confirm(mm.resetConfirm(label))) {
+      if (!(await confirm({ destructive: true, title: mm.resetConfirm(label) }))) {
         return
       }
 
@@ -263,16 +255,16 @@ export function MaintenancePanel() {
           onRun={() => void launch(mm.securityAudit, runSecurityAudit)}
         />
         <OpRow
-          description={mm.backupDesc}
-          disabled={actionStatus?.running === true}
-          label={mm.backup}
-          onRun={() => void launch(mm.backup, runBackup)}
-        />
-        <OpRow
           description={mm.debugShareDesc}
           disabled={sharing}
           label={sharing ? mm.debugShareRunning : mm.debugShare}
           onRun={() => void shareDebug()}
+        />
+        <OpRow
+          description={backup.unavailable ? t.settings.backup.unavailableHere : mm.backupDesc}
+          disabled={actionStatus?.running === true || backup.blocked}
+          label={mm.backup}
+          onRun={() => void launch(mm.backup, runBackup)}
         />
 
         {share && Object.keys(share.urls).length > 0 && (
@@ -319,32 +311,17 @@ export function MaintenancePanel() {
       <section>
         <SectionLabel>{mm.curator}</SectionLabel>
         {!curator ? (
-          curatorError ? (
-            <div className="flex items-center justify-between gap-3 py-2 text-[length:var(--conversation-caption-font-size)] text-destructive">
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <AlertCircle className="size-3.5 shrink-0" />
-                <span className="truncate">{curatorError}</span>
-              </span>
-              <Button onClick={() => void loadCurator()} size="xs" variant="text">
-                {t.commandCenter.retry}
-              </Button>
-            </div>
-          ) : (
-            <PageLoader className="min-h-16" label={mm.curator} />
-          )
+          <PageLoader className="min-h-16" label={mm.curator} />
         ) : (
           <div className="flex items-center justify-between gap-3 py-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <span className="text-[length:var(--conversation-text-font-size)] font-medium">{mm.curator}</span>
+                {/* The variant carries the state into the redesign, which paints badges by variant; the
+                    classes keep classic's own tints (the dark: pins hold its dark ink as it was). */}
                 <Badge
-                  className={cn(
-                    !curator.enabled
-                      ? 'bg-(--ui-bg-quinary) text-(--ui-text-tertiary)'
-                      : curator.paused
-                        ? 'bg-(--ui-yellow)/15 text-(--ui-yellow)'
-                        : 'bg-(--ui-green)/15 text-(--ui-green)'
-                  )}
+                  className={cn(CURATOR_BADGE[curatorStateKey(curator)].className)}
+                  variant={CURATOR_BADGE[curatorStateKey(curator)].variant}
                 >
                   {!curator.enabled ? mm.curatorDisabled : curator.paused ? mm.curatorPaused : mm.curatorActive}
                 </Badge>
@@ -377,26 +354,10 @@ export function MaintenancePanel() {
       <section>
         <SectionLabel>{mm.memoryData}</SectionLabel>
         {!memory ? (
-          memoryError ? (
-            <div className="flex items-center justify-between gap-3 py-2 text-[length:var(--conversation-caption-font-size)] text-destructive">
-              <span className="inline-flex min-w-0 items-center gap-1.5">
-                <AlertCircle className="size-3.5 shrink-0" />
-                <span className="truncate">{memoryError}</span>
-              </span>
-              <Button onClick={() => void loadMemory()} size="xs" variant="text">
-                {t.commandCenter.retry}
-              </Button>
-            </div>
-          ) : (
-            <PageLoader className="min-h-16" label={mm.memoryData} />
-          )
+          <PageLoader className="min-h-16" label={mm.memoryData} />
         ) : (
           <div>
-            <div className="py-1 text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-              {mm.memoryDataDesc}
-              {' · '}
-              {mm.memoryProvider(memory.active || mm.builtinMemory)}
-            </div>
+            <MemoryLayersSummary status={memory} />
             <MemoryFileRow
               busy={memoryBusy}
               label={mm.memoryFile}

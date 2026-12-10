@@ -1,168 +1,109 @@
-"""Custom / Ollama (local) provider profile.
+"""Custom / Ollama (local) provider profile: any endpoint registered as
+provider="custom" (Ollama, vLLM, llama.cpp, GLM-5.2 on ARK, …)."""
 
-Covers any endpoint registered as provider="custom", including local
-Ollama instances and OpenAI-compatible reasoning endpoints (GLM-5.2 on
-Volcengine ARK, vLLM, llama.cpp). Key quirks:
-  - ollama_num_ctx → extra_body.options.num_ctx (local context window)
-  - reasoning_config disabled → top-level reasoning_effort="none"
-    (Ollama /v1/chat/completions ignores think=False — ollama#14820)
-    + extra_body.think = False for /api/chat and proxies
-  - reasoning_config enabled + effort → top-level reasoning_effort
-    (the native OpenAI-compatible format GLM/ARK expect; unset omits it
-    so the endpoint's server default applies)
-"""
-
-import sys
 from typing import Any
+from urllib.parse import urlparse
 
+from agent.reasoning_effort import OPENAI_COMPAT_WIRE_EFFORTS, clamp_effort
 from providers import register_provider
 from providers.base import ProviderProfile
-
-_ANTHROPIC_REASONING_OPTIONAL_SUBSTRINGS = (
-    "claude-3",
-    "claude-opus-4-0", "claude-opus-4.0", "claude-opus-4-1", "claude-opus-4.1",
-    "claude-sonnet-4-0", "claude-sonnet-4.0",
-    "claude-opus-4-2025", "claude-sonnet-4-2025",
-    "claude-opus-4-5", "claude-opus-4.5",
-    "claude-sonnet-4-5", "claude-sonnet-4.5",
-    "claude-haiku-4-5", "claude-haiku-4.5",
-)
+from utils import base_url_host_matches
 
 
-def _is_openrouter_base_url(base_url: str | None) -> bool:
-    if not base_url:
+def _looks_like_ollama_endpoint(base_url: str | None) -> bool:
+    """True only for explicit Ollama signatures (port 11434 or an ``ollama`` host label).
+    ``think`` is Ollama-native; strict hosts (Mistral, Groq) 422 on it, and
+    arbitrary localhost may be llama.cpp / vLLM / LM Studio."""
+    raw = (base_url or "").strip()
+    if not raw:
         return False
-    from utils import base_url_host_matches
-    return base_url_host_matches(str(base_url), "openrouter.ai")
-
-
-def _anthropic_reasoning_is_mandatory(model: str | None) -> bool:
-    try:
-        from providers import get_provider_profile
-        or_profile = get_provider_profile("openrouter")
-        if or_profile is not None:
-            mod = sys.modules.get(type(or_profile).__module__)
-            fn = getattr(mod, "_anthropic_reasoning_is_mandatory", None)
-            if callable(fn):
-                return bool(fn(model))
-    except Exception:
-        pass
-    m = (model or "").lower()
-    if not m.startswith(("anthropic/", "claude")) and "claude" not in m:
+    parsed = urlparse(raw if "://" in raw else f"//{raw}")
+    try:  # urlparse raises ValueError on malformed ports ("host:99999"); treat as not-Ollama.
+        if parsed.port == 11434:
+            return True
+    except ValueError:
         return False
-    return not any(sub in m for sub in _ANTHROPIC_REASONING_OPTIONAL_SUBSTRINGS)
+    host = (parsed.hostname or "").lower().rstrip(".")
+    return bool(host) and (host == "ollama.com" or host.endswith(".ollama.com") or "ollama" in host.split("."))
+
+
+def _always_thinks(model: str | None) -> bool:
+    """Models that reject ``reasoning_effort: "none"`` (MiniMax-M4 / M3.1-Flash via any OpenAI-compatible host)."""
+    return str(model or "").strip().lower().rsplit("/", 1)[-1] in {"minimax-m4", "minimax-m3.1-flash"}
 
 
 class CustomProfile(ProviderProfile):
     """Custom/Ollama local provider — think=false and num_ctx support."""
 
-    def get_max_tokens(
-        self, model: str | None, *, base_url: str | None = None
-    ) -> int | None:
-        # OpenRouter manages per-model output ceilings natively (and Claude
-        # models get _ANTHROPIC_OUTPUT_LIMITS in the transport); do NOT inject
-        # the local-Ollama 65536 floor on openrouter.ai endpoints.
-        if _is_openrouter_base_url(base_url):
-            return None
-        return super().get_max_tokens(model)
+    def supported_reasoning_efforts(self, model: str | None) -> tuple[str, ...]:
+        """The OpenAI-compat wire set, mirroring this profile's own chat-completions clamp.
+
+        Without this declaration the Responses transport clamps onto the OpenAI
+        per-model ladder (``codex_supported_efforts``), where ``max`` is gpt-5.6-only —
+        so a custom relay's model had a configured ``max`` silently demoted to
+        ``xhigh`` while the same provider over chat-completions forwarded ``max``
+        unchanged (#114249). A custom endpoint's vocabulary is undiscoverable, so
+        the widest OpenAI-compat set is the honest ceiling; ``ultra`` still clamps
+        to ``max`` via the shared ``clamp_effort`` policy.
+        """
+        return OPENAI_COMPAT_WIRE_EFFORTS
+
+    def default_reasoning_config(self, model: str | None = None) -> dict | None:
+        """Unset ``agent.reasoning_effort`` → ``medium``, as on the Nous / OpenRouter profiles.
+
+        Leaving the field off lets the endpoint's own default apply, and for a hosted reasoning
+        model that default can be its ceiling: kimi-k3 behind an OpenAI-compatible relay defaults
+        to ``max`` — 3x the reasoning tokens and ~3x the latency of medium. The agent skips this
+        default for models the catalog marks non-reasoning (``agent.reasoning_params``).
+        """
+        return {"enabled": True, "effort": "medium"}
 
     def build_api_kwargs_extras(
-        self,
-        *,
-        reasoning_config: dict | None = None,
-        ollama_num_ctx: int | None = None,
-        supports_reasoning: bool = False,
-        model: str | None = None,
-        base_url: str | None = None,
-        **ctx: Any,
+        self, *, reasoning_config: dict | None = None, ollama_num_ctx: int | None = None, **ctx: Any
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         extra_body: dict[str, Any] = {}
         top_level: dict[str, Any] = {}
-
-        if _is_openrouter_base_url(base_url):
-            # Custom providers pointing at openrouter.ai (e.g. openrouter_flex)
-            # must follow OpenRouter's wire contract: never inject Ollama-only
-            # extra_body["think"] = False or top-level reasoning_effort
-            # alongside extra_body["reasoning"].
-            if supports_reasoning:
-                if _anthropic_reasoning_is_mandatory(model):
-                    cfg = reasoning_config or {}
-                    effort = cfg.get("effort")
-                    if cfg.get("enabled", True) is not False and effort and effort != "none":
-                        top_level["verbosity"] = effort
-                elif reasoning_config is not None and isinstance(reasoning_config, dict):
-                    extra_body["reasoning"] = dict(reasoning_config)
-                else:
-                    extra_body["reasoning"] = {"enabled": True, "effort": "medium"}
-            return extra_body, top_level
-
-        # Ollama context window
         if ollama_num_ctx:
-            options = extra_body.get("options", {})
-            options["num_ctx"] = ollama_num_ctx
-            extra_body["options"] = options
-
-        # Reasoning / thinking control for custom OpenAI-compatible endpoints
-        # (GLM-5.2 on Volcengine ARK, vLLM, Ollama, llama.cpp, …).
-        #
-        #   - disabled  → extra_body.think = False (Ollama's thinking-off flag)
-        #   - enabled + effort set → TOP-LEVEL reasoning_effort string, the
-        #     format GLM-5.2/ARK and other OpenAI-compatible reasoning APIs
-        #     expect (GLM documents "high" and "max"; "max" is its default).
-        #   - enabled + no effort  → omit both, so the endpoint applies its own
-        #     server-side default (do NOT force a level the user didn't pick).
-        #
-        # We deliberately do NOT emit ``think=True`` on enable: it is an
-        # Ollama-only flag and thinking is already server-default-on for these
-        # backends, so forcing it risks a 400 on GLM/vLLM endpoints that don't
-        # recognize it. Mirrors the DeepSeek/Zai profile precedent.
+            extra_body["options"] = {"num_ctx": ollama_num_ctx}
+        # disabled -> top-level reasoning_effort="none" (Ollama's /v1 ignores
+        # extra_body.think) plus think=False only on Ollama URLs; enabled+effort ->
+        # top-level reasoning_effort clamped to the OpenAI-compat wire (GLM/ARK,
+        # vLLM and SGLang all top out at "max"; "ultra" verbatim 400s); None ->
+        # omit so the server default applies (auxiliary calls without an effort, and
+        # the main loop after the route rejected the reasoning field — an unset main
+        # effort arrives here already filled by default_reasoning_config). Never emit
+        # think=True (Ollama-only flag).
         if reasoning_config and isinstance(reasoning_config, dict):
-            _effort = (reasoning_config.get("effort") or "").strip().lower()
-            _enabled = reasoning_config.get("enabled", True)
-            if _effort == "none" or _enabled is False:
-                # Ollama's /v1/chat/completions silently ignores
-                # extra_body.think (only /api/chat honours it — ollama#14820)
-                # but respects the top-level reasoning_effort field, so both
-                # are needed to actually stop a thinking-capable model from
-                # reasoning (#25758). Endpoints that recognize neither simply
-                # ignore them.
-                top_level["reasoning_effort"] = "none"
-                extra_body["think"] = False
-            elif _effort:
-                top_level["reasoning_effort"] = _effort
-
+            effort = (reasoning_config.get("effort") or "").strip().lower()
+            if effort == "none" or reasoning_config.get("enabled", True) is False:
+                # See #14820. MiniMax-M4 / M3.1-Flash always think and 400 on "none", so they get the lowest level.
+                top_level["reasoning_effort"] = "low" if _always_thinks(ctx.get("model")) else "none"
+                if _looks_like_ollama_endpoint(ctx.get("base_url")):
+                    extra_body["think"] = False
+            elif effort and base_url_host_matches(str(ctx.get("base_url") or ""), "api.groq.com"):
+                # Groq's OpenAI-compatible wire accepts top-level reasoning_effort only as
+                # "none" / "default"; any graded level ("medium", "high") 400s (#75089).
+                top_level["reasoning_effort"] = "default"
+            elif effort:
+                top_level["reasoning_effort"] = clamp_effort(effort, OPENAI_COMPAT_WIRE_EFFORTS)
         return extra_body, top_level
 
     def fetch_models(
-        self,
-        *,
-        api_key: str | None = None,
-        base_url: str | None = None,
-        timeout: float = 8.0,
+        self, *, api_key: str | None = None, base_url: str | None = None, timeout: float = 8.0
     ) -> list[str] | None:
-        """Custom/Ollama: base_url is user-configured; fetch if set."""
+        """base_url is user-configured; fetch only if set."""
         if not (base_url or self.base_url):
             return None
         return super().fetch_models(api_key=api_key, base_url=base_url, timeout=timeout)
 
 
 custom = CustomProfile(
-    name="custom",
-    aliases=(
-        "ollama",
-        "local",
-        "vllm",
-        "llamacpp",
-        "llama.cpp",
-        "llama-cpp",
-    ),
+    name="custom", aliases=("ollama", "local", "vllm", "llamacpp", "llama.cpp", "llama-cpp"),
     env_vars=(),  # No fixed key — custom endpoint
     base_url="",  # User-configured
-    # Without this, no max_tokens is sent and Ollama falls back to its internal
-    # num_predict=128, truncating responses after a few tokens (#39281). This is
-    # only a floor used when the user hasn't set model.max_tokens — they can
-    # override per-model — so we set it generously rather than lowballing it.
-    default_max_tokens=65536,
+    # An arbitrary client ceiling can exceed a local server's actual output limit.
+    # The endpoint owns its generation default.
+    relay_aware_catalog=True,  # _custom_catalog lists the configured endpoint itself
 )
 
 register_provider(custom)

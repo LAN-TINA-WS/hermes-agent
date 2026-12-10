@@ -15,7 +15,6 @@ type ExecFileOptions = {
    *  depend on collecting stdout/stderr content. Both will always be
    *  empty strings in this mode. */
   resolveOnExit?: boolean
-  windowsHide?: boolean
 }
 
 export function execFileNoThrow(
@@ -38,8 +37,7 @@ export function execFileNoThrow(
     const child: ChildProcess = spawn(file, args, {
       cwd: options.useCwd ? process.cwd() : undefined,
       env: options.env,
-      stdio: stdioConfig,
-      windowsHide: options.windowsHide ?? true
+      stdio: stdioConfig
     })
 
     let stdout = ''
@@ -60,7 +58,6 @@ export function execFileNoThrow(
 
       // Destroy any remaining streams to release FDs promptly.
       // After settle(), nobody reads from these anymore.
-      child.stdin?.destroy()
       child.stdout?.destroy()
       child.stderr?.destroy()
 
@@ -72,12 +69,14 @@ export function execFileNoThrow(
           timedOut = true
           child.kill('SIGTERM')
 
-          // When resolving on exit, SIGTERM-ing a child that has already
-          // exited is a no-op and `'exit'` won't fire again — settle here
-          // so the promise doesn't leak. Safe under settled-guard.
-          if (options.resolveOnExit) {
-            settle(124)
-          }
+          // Settle unconditionally: SIGTERM-ing the child does not
+          // guarantee 'close'/'exit' will fire. In the default
+          // (non-resolveOnExit) path a daemonized grandchild that
+          // inherited the stdio pipes keeps them open forever, so
+          // 'close' never fires and the promise leaked (#93134).
+          // The settled-guard makes this a no-op when the child's own
+          // 'exit'/'close' won the race.
+          settle(124)
         }, options.timeout)
       : null
 
@@ -107,22 +106,10 @@ export function execFileNoThrow(
       })
     }
 
-    child.stdin?.on('error', () => {
-      // Ignore EPIPE / EOF when the child exits before consuming stdin.
-    })
-
     if (options.input) {
-      try {
-        child.stdin?.write(options.input)
-      } catch {
-        // Ignore synchronous write errors on already-closed stdin.
-      }
+      child.stdin?.write(options.input)
     }
 
-    try {
-      child.stdin?.end()
-    } catch {
-      // Ignore synchronous end errors on already-closed stdin.
-    }
+    child.stdin?.end()
   })
 }

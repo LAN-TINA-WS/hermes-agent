@@ -1,4 +1,3 @@
-import { translateNow } from '@/i18n/runtime'
 import { type BitReader, type BitWriter, createLoadout, Dict, idxOf, indexBits, LoadoutError } from '@/lib/loadout'
 import type { StarmapEdge, StarmapGraph, StarmapNode } from '@/types/hermes'
 
@@ -21,7 +20,7 @@ const trim = (s: string): string => (s.length > MAX_LABEL ? s.slice(0, MAX_LABEL
 const KINDS = ['skill', 'memory'] as const
 const STATES = ['active', 'archived', 'disabled', 'draft'] as const
 const MEM_SOURCES = ['none', 'memory', 'profile'] as const
-const CREATED_BY = ['none', 'agent', 'user'] as const
+const CREATED_BY = ['none', 'agent', 'user', 'learn'] as const
 
 const REC_BITS = 12 // time position resolution: 1/4096 of the span — sub-pixel here.
 const REC_MAX = (1 << REC_BITS) - 1
@@ -169,23 +168,21 @@ function readGraph(r: BitReader): StarmapGraph {
 
 export class ShareCodeError extends LoadoutError {}
 
-function buildCodec() {
-  return createLoadout<StarmapGraph>({
-    error: ShareCodeError,
-    noun: translateNow('starmap.mapCodeNoun'),
-    prefix: PREFIX,
-    read: readGraph,
-    version: VERSION,
-    write: writeGraph
-  })
-}
+const codec = createLoadout<StarmapGraph>({
+  error: ShareCodeError,
+  noun: 'map code',
+  prefix: PREFIX,
+  read: readGraph,
+  version: VERSION,
+  write: writeGraph
+})
 
 // Serialize a star-map graph to a short, opaque, clipboard-safe loadout string.
 export function encodeShareCode(graph: StarmapGraph): string {
-  return buildCodec().encode(graph)
+  return codec.encode(graph)
 }
 
 // Parse a loadout string back into a (viz-complete, text-synthesized) graph.
 export function decodeShareCode(code: string): StarmapGraph {
-  return buildCodec().decode(code)
+  return codec.decode(code)
 }

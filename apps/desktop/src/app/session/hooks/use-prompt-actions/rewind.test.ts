@@ -1,483 +1,1334 @@
-import { describe, expect, it, vi } from 'vitest'
+import { JsonRpcGatewayError } from '@hermes/shared'
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest'
 
-import type { ClientSessionState } from '@/app/types'
-import { type ChatMessage, textPart } from '@/lib/chat-messages'
+import { hermesApi } from '@/api/client'
+import { type ChatMessage, finalizeInterruptedMessages, textPart } from '@/lib/chat-messages'
+import { createClientSessionState } from '@/lib/chat-runtime'
+import { readDesktopFileDataUrl } from '@/lib/desktop-fs'
+import { $connection } from '@/store/session'
 
 import {
+  appendMidTurnUserMessage,
   applyReloadOptimistic,
   applyRewindOptimistic,
-  canFallbackToPlainResend,
-  isStaleTargetError,
+  finalizeStoppedMessages,
+  finalizeUserInterruptedMessages,
+  planConfirmedEdit,
+  planConfirmedReload,
   planEdit,
   planReload,
   planRestore,
+  rebindSurvivorRowIds,
+  resolveDurableRowId,
+  revalidateEditPlan,
   runRewindSubmit,
+  survivorRowIdsFrom,
   truncateSubmitParams
 } from './rewind'
 
+vi.mock('@/api/client', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  hermesApi: vi.fn()
+}))
+
+vi.mock('@/lib/desktop-fs', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  readDesktopFileDataUrl: vi.fn()
+}))
+
+// Recovery resolves the stored session's profile through a gateway ladder the
+// unit test does not have: a bare resume is the behavior under test.
+vi.mock('../use-session-actions/utils', async importOriginal => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  resolveSessionProfile: vi.fn(async () => undefined)
+}))
+
+const row = (id: string, role: ChatMessage['role'], text: string, extra: Partial<ChatMessage> = {}): ChatMessage => ({
+  id,
+  role,
+  parts: [textPart(text)],
+  ...extra
+})
+
+type MidTurnState = { interimBoundaryPending: boolean; messages: ChatMessage[]; streamId: null | string }
+
+describe('appendMidTurnUserMessage', () => {
+  // #73793: a message typed while a turn streams must land AFTER the assistant
+  // output the user had already watched arrive — never spliced above it.
+  it('appends the mid-turn message after the live assistant output, sealed in place', () => {
+    const state: MidTurnState = {
+      interimBoundaryPending: false,
+      streamId: 'assistant-stream-1',
+      messages: [
+        row('user-1', 'user', 'long task'),
+        row('assistant-stream-1', 'assistant', 'two screens of output', { pending: true })
+      ]
+    }
+
+    const next = appendMidTurnUserMessage(state, row('user-2', 'user', 'urgently'))
+
+    expect(next.messages.map(message => message.id)).toEqual(['user-1', 'assistant-stream-1', 'user-2'])
+    // The sealed bubble stops streaming; the turn's next delta seeds a fresh
+    // bubble BELOW the correction instead of mutating the one above it.
+    expect(next.messages[1]).toMatchObject({ pending: false, interim: true })
+    expect(next.streamId).toBeNull()
+    expect(next.interimBoundaryPending).toBe(true)
+  })
+
+  // #83151: the retired insert-before splice fell back to the LAST assistant
+  // row anywhere in the transcript when the stream id was stale, landing the
+  // new prompt mid-thread. A stale/missing stream id must append at the tail.
+  it('appends at the live tail when the stream id is stale or missing', () => {
+    const state: MidTurnState = {
+      interimBoundaryPending: false,
+      streamId: 'assistant-stream-stale',
+      messages: [
+        row('user-1', 'user', 'old prompt'),
+        row('assistant-1', 'assistant', 'old committed reply'),
+        row('user-2', 'user', 'newer prompt'),
+        row('assistant-2', 'assistant', 'newer committed reply')
+      ]
+    }
+
+    const next = appendMidTurnUserMessage(state, row('user-3', 'user', 'mid-turn note'))
+
+    expect(next.messages.map(message => message.id)).toEqual([
+      'user-1',
+      'assistant-1',
+      'user-2',
+      'assistant-2',
+      'user-3'
+    ])
+    expect(next.messages.at(-1)?.id).toBe('user-3')
+    expect(next.interimBoundaryPending).toBe(false)
+  })
+
+  it('drops an empty pending stream placeholder instead of sealing it', () => {
+    const state: MidTurnState = {
+      interimBoundaryPending: false,
+      streamId: 'assistant-stream-1',
+      messages: [
+        row('user-1', 'user', 'task'),
+        { id: 'assistant-stream-1', role: 'assistant', parts: [], pending: true }
+      ]
+    }
+
+    const next = appendMidTurnUserMessage(state, row('user-2', 'user', 'correction'))
+
+    expect(next.messages.map(message => message.id)).toEqual(['user-1', 'user-2'])
+    expect(next.streamId).toBeNull()
+    expect(next.interimBoundaryPending).toBe(false)
+  })
+})
+
 describe('truncateSubmitParams', () => {
-  it('omits truncation fields when no ordinal or rowId is set', () => {
+  it('omits truncation fields when no ordinal is set', () => {
     expect(truncateSubmitParams(undefined)).toEqual({})
   })
 
-  it('requires confirm_empty_truncate only for ordinal 0', () => {
+  it('confirms intent for every ordinal, and the empty edge only for ordinal 0', () => {
     expect(truncateSubmitParams(0)).toEqual({
+      confirm_truncate: true,
       truncate_before_user_ordinal: 0,
       confirm_empty_truncate: true
     })
     expect(truncateSubmitParams(1)).toEqual({
+      confirm_truncate: true,
       truncate_before_user_ordinal: 1
     })
   })
 
-  it('attaches rowId and expectedText anchors when provided', () => {
-    expect(truncateSubmitParams(2, { expectedText: 'fix bug', rowId: 42 })).toEqual({
-      truncate_before_user_ordinal: 2,
-      truncate_before_row_id: 42,
-      truncate_expected_text: 'fix bug'
+  it('includes truncate_before_row_id when passed', () => {
+    expect(truncateSubmitParams(1, 'msg-123', 456)).toEqual({
+      confirm_truncate: true,
+      truncate_before_user_ordinal: 1,
+      truncate_before_message_id: 'msg-123',
+      truncate_before_row_id: 456
+    })
+    expect(truncateSubmitParams(undefined, undefined, 456)).toEqual({
+      confirm_truncate: true,
+      truncate_before_row_id: 456
+    })
+  })
+
+  it('drops renderer-synthetic message ids but keeps durable row ids', () => {
+    // chat-messages/hydration.ts: `${timestamp}-${index}-${role}`
+    expect(truncateSubmitParams(1, '1723456789-0-user', 456)).toEqual({
+      confirm_truncate: true,
+      truncate_before_user_ordinal: 1,
+      truncate_before_row_id: 456
+    })
+    expect(truncateSubmitParams(0, 'user-1723456789-0', undefined)).toEqual({
+      confirm_truncate: true,
+      truncate_before_user_ordinal: 0,
+      confirm_empty_truncate: true
     })
   })
 })
 
-describe('planRestore', () => {
-  it('ignores window-relative userOrdinal when messageId resolves in full $messages', () => {
-    const messages: ChatMessage[] = []
-
-    for (let i = 0; i < 25; i++) {
-      messages.push(
-        { id: `u${i}`, role: 'user', rowId: 100 + i * 2, parts: [textPart(`prompt ${i}`)] },
-        { id: `a${i}`, role: 'assistant', rowId: 101 + i * 2, parts: [textPart(`reply ${i}`)] }
-      )
-    }
-
-    // Windowed thread rendered U20..U24, so clicking U23 passes window-local ordinal 3.
-    // Must compute full ordinal 23 (never 3!) and carry durable rowId + expectedText.
-    const plan = planRestore(messages, 'u23', { text: 'prompt 23', userOrdinal: 3 })
-
-    expect(plan.sourceIndex).toBe(46)
-    expect(plan.truncateOrdinal).toBe(23)
-    expect(plan.rowId).toBe(146)
-    expect(plan.expectedText).toBe('prompt 23')
-    expect(plan.text).toBe('prompt 23')
+describe('survivorRowIdsFrom', () => {
+  it('returns undefined when the field is absent or not an array (older gateway)', () => {
+    expect(survivorRowIdsFrom(undefined)).toBeUndefined()
+    expect(survivorRowIdsFrom({ status: 'streaming' })).toBeUndefined()
+    expect(survivorRowIdsFrom({ survivor_user_row_ids: 'nope' })).toBeUndefined()
   })
 
-  it('preserves image attachmentRefs when restoring a prompt (including image-only)', () => {
-    const messages: ChatMessage[] = [
-      {
-        id: 'u0',
-        role: 'user',
-        rowId: 10,
-        parts: [textPart('describe this')],
-        attachmentRefs: ['@image:C:/tmp/cat.png']
-      },
-      {
-        id: 'u1',
-        role: 'user',
-        rowId: 12,
-        parts: [],
-        attachmentRefs: ['@image:C:/tmp/only.png']
-      }
-    ]
+  it('keeps integer ids and nulls anything else', () => {
+    expect(survivorRowIdsFrom({ survivor_user_row_ids: [7, null, 9.5, '11', 12] })).toEqual([7, null, null, null, 12])
+  })
 
-    const withCaption = planRestore(messages, 'u0')
-    expect(withCaption.text).toBe('describe this\n@image:C:/tmp/cat.png')
-    expect(withCaption.expectedText).toBe('describe this')
+  it('prefers the explicit old-to-new row id map', () => {
+    const parsed = survivorRowIdsFrom({
+      survivor_user_row_ids: [100, 200],
+      survivor_row_id_map: { '11': 101, '21': 201, '31': null }
+    })
 
-    const imageOnly = planRestore(messages, 'u1')
-    expect(imageOnly.text).toBe('@image:C:/tmp/only.png')
-    expect(imageOnly.rowId).toBe(12)
+    expect(parsed).toEqual(
+      new Map([
+        [11, 101],
+        [21, 201],
+        [31, null]
+      ])
+    )
   })
 })
 
-describe('runRewindSubmit', () => {
-  it('retries instead of accepting queued/redirected status on a truncating submit', async () => {
-    let attempts = 0
+describe('rebindSurvivorRowIds', () => {
+  const user = (id: string, rowId?: number, hidden?: boolean): ChatMessage => ({
+    id,
+    role: 'user',
+    parts: [textPart(`text ${id}`)],
+    ...(rowId !== undefined ? { rowId } : {}),
+    ...(hidden ? { hidden } : {})
+  })
 
-    const requestGateway = vi.fn(async (method: string) => {
+  const assistant = (id: string, rowId?: number): ChatMessage => ({
+    id,
+    role: 'assistant',
+    parts: [textPart(`reply ${id}`)],
+    ...(rowId !== undefined ? { rowId } : {})
+  })
+
+  it('rebinds surviving visible user turns positionally and clears the resubmitted turn', () => {
+    // Post-rewind state: two survivors + the resubmitted turn (stale rowId 5).
+    const messages = [user('u0', 1), assistant('a0', 2), user('u1', 3), assistant('a1', 4), user('u2', 5)]
+    const rebound = rebindSurvivorRowIds(messages, [7, 9])
+
+    expect(rebound[0].rowId).toBe(7)
+    expect(rebound[2].rowId).toBe(9)
+    // Resubmitted turn is past the survivor list — its durable id doesn't
+    // exist yet, and keeping the stale one would 4018 the next rewind.
+    expect(rebound[4].rowId).toBeUndefined()
+    // Assistant rows are untouched (only user turns are rewind targets).
+    expect(rebound[1].rowId).toBe(2)
+  })
+
+  it('clears the cached id for null entries instead of keeping a stale one', () => {
+    const messages = [user('u0', 1), user('u1', 3)]
+    const rebound = rebindSurvivorRowIds(messages, [null, 9])
+
+    expect(rebound[0].rowId).toBeUndefined()
+    expect(rebound[1].rowId).toBe(9)
+  })
+
+  it('skips hidden user turns — same visible-user filter as the ordinal math', () => {
+    const messages = [user('u0', 1), user('hidden', 2, true), user('u1', 3)]
+    const rebound = rebindSurvivorRowIds(messages, [7, 9])
+
+    expect(rebound[0].rowId).toBe(7)
+    expect(rebound[1].rowId).toBe(2) // hidden: untouched
+    expect(rebound[2].rowId).toBe(9)
+  })
+
+  it('preserves object identity when nothing changes', () => {
+    const messages = [user('u0', 7)]
+
+    expect(rebindSurvivorRowIds(messages, [7])[0]).toBe(messages[0])
+  })
+
+  it('rebinds a paged tail by previous row id instead of global position', () => {
+    const messages = [
+      user('archived-u250', 800),
+      user('tail-u298', 901),
+      assistant('tail-a298', 902),
+      user('edited', 903)
+    ]
+
+    const rebound = rebindSurvivorRowIds(
+      messages,
+      new Map([
+        [901, 1001],
+        [902, 1002],
+        [903, null]
+      ])
+    )
+
+    expect(rebound[0]).toBe(messages[0])
+    expect(rebound[0].rowId).toBe(800)
+    expect(rebound[1].rowId).toBe(1001)
+    expect(rebound[2].rowId).toBe(1002)
+    expect(rebound[3].rowId).toBeUndefined()
+  })
+})
+
+describe('finalizeInterruptedMessages', () => {
+  it('records when a stopped assistant turn and its active part ended', () => {
+    const [message] = finalizeInterruptedMessages(
+      [
+        {
+          id: 'assistant-live',
+          role: 'assistant',
+          parts: [{ type: 'text', text: 'partial answer', timestamp: 10 }],
+          pending: true,
+          timestamp: 10
+        }
+      ],
+      'assistant-live',
+      11.25
+    )
+
+    expect(message.completedAt).toBe(11.25)
+    expect(message.parts[0].completedAt).toBe(11.25)
+    expect(message.pending).toBe(false)
+  })
+
+  it('keeps and closes a tool-only assistant turn when it is stopped', () => {
+    const [message] = finalizeInterruptedMessages(
+      [
+        {
+          id: 'assistant-tool',
+          role: 'assistant',
+          parts: [
+            {
+              args: {} as never,
+              argsText: '{}',
+              timestamp: 10,
+              toolCallId: 'call-1',
+              toolName: 'terminal',
+              type: 'tool-call'
+            }
+          ],
+          pending: true,
+          timestamp: 10
+        }
+      ],
+      'assistant-tool',
+      11.25
+    )
+
+    expect(message.parts).toHaveLength(1)
+    expect(message.parts[0].completedAt).toBe(11.25)
+    expect(message.completedAt).toBe(11.25)
+  })
+})
+
+describe('finalizeUserInterruptedMessages', () => {
+  const toolTurn = (): ChatMessage => ({
+    id: 'assistant-tool',
+    role: 'assistant',
+    parts: [
+      {
+        args: {} as never,
+        argsText: '{}',
+        completedAt: 10.5,
+        result: 'listed',
+        timestamp: 10,
+        toolCallId: 'call-done',
+        toolName: 'terminal',
+        type: 'tool-call'
+      },
+      {
+        args: {} as never,
+        argsText: '{}',
+        timestamp: 10.5,
+        toolCallId: 'call-open',
+        toolName: 'terminal',
+        type: 'tool-call'
+      }
+    ],
+    pending: true,
+    timestamp: 10
+  })
+
+  it('marks only the tool calls still waiting on a result as interrupted', () => {
+    const [message] = finalizeUserInterruptedMessages([toolTurn()], 'assistant-tool', 11.25)
+    const [done, open] = message.parts
+
+    expect(done.interrupted).toBeUndefined()
+    expect(open.interrupted).toBe(true)
+    expect(open.completedAt).toBe(11.25)
+    expect(message.pending).toBe(false)
+  })
+
+  it('leaves settled turns alone', () => {
+    const settled = { ...toolTurn(), pending: false }
+    const [message] = finalizeUserInterruptedMessages([settled], null, 11.25)
+
+    expect(message.parts[1].interrupted).toBeUndefined()
+  })
+
+  it('flags the live reply as interrupted on stop, but not on a redirect finalize', () => {
+    const [stopped] = finalizeStoppedMessages([toolTurn()], 'assistant-tool', 11.25)
+    const [redirected] = finalizeUserInterruptedMessages([toolTurn()], 'assistant-tool', 11.25)
+
+    expect(stopped.interrupted).toBe(true)
+    expect(stopped.parts[1].interrupted).toBe(true)
+    expect(redirected.interrupted).toBeUndefined()
+  })
+
+  it('does not mark calls sealed by the non-user settle path', () => {
+    const [message] = finalizeInterruptedMessages([toolTurn()], 'assistant-tool', 11.25)
+
+    expect(message.parts[1].interrupted).toBeUndefined()
+  })
+
+  it('marks open tool calls when a mid-turn message seals the live stream', () => {
+    const state: MidTurnState = { interimBoundaryPending: false, messages: [toolTurn()], streamId: 'assistant-tool' }
+    const next = appendMidTurnUserMessage(state, row('user-2', 'user', 'start mode 2'))
+
+    expect(next.messages[0].parts[1].interrupted).toBe(true)
+  })
+})
+
+describe('failed-turn-aware ordinal space', () => {
+  const user = (id: string, rowId?: number): ChatMessage => ({
+    id,
+    role: 'user',
+    parts: [textPart(`text ${id}`)],
+    ...(rowId !== undefined ? { rowId } : {})
+  })
+
+  const assistant = (id: string, rowId?: number): ChatMessage => ({
+    id,
+    role: 'assistant',
+    parts: [textPart(`reply ${id}`)],
+    ...(rowId !== undefined ? { rowId } : {})
+  })
+
+  const failedAssistant = (id: string): ChatMessage => ({
+    id,
+    role: 'assistant',
+    parts: [textPart(`err ${id}`)],
+    error: 'provider down'
+  })
+
+  it('planEdit/planReload skip failed turns when counting ordinals (#41275)', () => {
+    // u0 failed (never persisted), u1/u2 succeeded. Backend counts u1 before
+    // u2, so editing u2 must aim at ordinal 1, not 2.
+    const messages: ChatMessage[] = [
+      user('u0', undefined),
+      failedAssistant('a0'),
+      user('u1', 11),
+      assistant('a1', 12),
+      user('u2', 13),
+      assistant('a2', 14)
+    ]
+
+    const reload = planReload(messages, 'a2')
+
+    expect(reload?.truncateOrdinal).toBe(1)
+    expect(reload?.truncateRowId).toBe(13)
+  })
+
+  it('planEdit still flags failed turns via the shared helper', () => {
+    const messages: ChatMessage[] = [user('u0', 11), assistant('a0', 12), user('u1', undefined), failedAssistant('a1')]
+
+    const plan = planEdit(messages, {
+      role: 'user',
+      sourceId: 'u1',
+      parentId: null,
+      content: [{ type: 'text', text: 'better text' }]
+    } as never)
+
+    expect(plan?.isFailedTurn).toBe(true)
+    expect(plan?.truncateOrdinal).toBeUndefined()
+    expect(plan?.sourceText).toBe('text u1')
+  })
+
+  it('rewinds a stored prompt whose turn failed instead of appending a copy below the card', () => {
+    // The gateway stores the prompt before its turn runs (#111868), so a rejected
+    // key leaves a real row. Retry must replace that turn, not add a second one.
+    const messages: ChatMessage[] = [
+      user('u0', 11),
+      assistant('a0', 12),
+      user('u1', 13),
+      { ...failedAssistant('a1'), errorSurface: { code: 'auth', layer: 'auth', retryable: false } }
+    ]
+
+    const plan = planReload(messages, 'a1')
+
+    expect(plan).toMatchObject({ truncateOrdinal: 1, truncateRowId: 13 })
+
+    const optimistic = applyReloadOptimistic(createClientSessionState(null, messages), plan!)
+
+    expect(optimistic.messages.map(m => m.id)).toEqual(['u0', 'a0', `user-${plan!.submissionId}`])
+  })
+
+  it('planReload degrades a failed turn to a plain resubmit (#86623)', () => {
+    const messages: ChatMessage[] = [user('u0', 11), assistant('a0', 12), user('u1', undefined), failedAssistant('a1')]
+
+    const reload = planReload(messages, 'a1')
+
+    expect(reload?.text).toBe('text u1')
+    expect(reload?.truncateOrdinal).toBeUndefined()
+    expect(reload?.truncateRowId).toBeUndefined()
+    expect(reload?.truncateMessageId).toBeUndefined()
+  })
+
+  it('rewinds only the admitted free-limit prompt, never its earlier identical neighbor', async () => {
+    const messages = [
+      row('u0', 'user', 'same question', { rowId: 11 }),
+      assistant('a0', 12),
+      row('u1', 'user', 'same question', { rowId: 13 }),
+      row('a1', 'assistant', '', {
+        error: '429',
+        errorSurface: { code: 'free_plan_limit', layer: 'provider', retryable: true }
+      })
+    ]
+    const confirm = vi.fn(async () => false)
+    const plan = await planConfirmedReload(messages, 'a1', confirm)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(plan).toMatchObject({ truncateOrdinal: 1, truncateRowId: 13, confirmDeepTruncate: false })
+    const optimistic = applyReloadOptimistic(createClientSessionState(null, messages), plan!)
+    expect(optimistic.messages.map(m => m.id)).toEqual(['u0', 'a0', `user-${plan!.submissionId}`])
+    expect(optimistic.messages.at(-1)?.rowId).toBeUndefined()
+    expect(optimistic.pendingBranchGroup).toBeNull()
+
+    const request = vi.fn().mockResolvedValue({ status: 'streaming' })
+    await runRewindSubmit(
+      request,
+      'session',
+      plan!.text,
+      plan!.truncateOrdinal,
+      plan!.truncateMessageId,
+      false,
+      undefined,
+      plan!.truncateRowId,
+      plan!.sourceText,
+      undefined,
+      plan!.confirmDeepTruncate,
+      plan!.submissionId
+    )
+
+    const [method, params] = request.mock.calls[0]
+    expect(params.submission_id).toBe(optimistic.messages.at(-1)?.submissionId)
+    expect(method).toBe('prompt.submit')
+    expect(params.truncate_before_row_id).toBe(13)
+    expect(params.confirm_deep_truncate).toBeUndefined()
+    expect(params.truncate_before_user_ordinal).toBeUndefined()
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('planRestore degrades a failed turn to a plain resubmit', () => {
+    const messages: ChatMessage[] = [user('u0', 11), assistant('a0', 12), user('u1', undefined), failedAssistant('a1')]
+
+    const plan = planRestore(messages, 'u1')
+
+    expect(plan.truncateOrdinal).toBeUndefined()
+    expect(plan.truncateRowId).toBeUndefined()
+    expect(plan.truncateMessageId).toBeUndefined()
+  })
+
+  it('rebindSurvivorRowIds skips failed turns — they hold no survivor slot', () => {
+    // A prompt that never reached the gateway has no stored row, so no row id.
+    const messages: ChatMessage[] = [user('u0', undefined), failedAssistant('a0'), user('u1', 3), assistant('a1', 4)]
+    const rebound = rebindSurvivorRowIds(messages, [9])
+
+    // u0 failed: untouched. u1 is survivor ordinal 0.
+    expect(rebound[0].rowId).toBeUndefined()
+    expect(rebound[2].rowId).toBe(9)
+  })
+})
+
+describe('resolveDurableRowId', () => {
+  const gatewayWith = (messages: unknown[]) => {
+    const request = (async (method: string) => {
+      expect(method).toBe('session.history')
+
+      return { messages }
+    }) as <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
+
+    return request
+  }
+
+  it('resolves a unique content match to its durable row id', async () => {
+    const request = gatewayWith([
+      { role: 'user', text: 'first prompt', row_id: 11 },
+      { role: 'assistant', text: 'reply', row_id: 12 },
+      { role: 'user', text: 'typo prompt', row_id: 13 }
+    ])
+
+    expect(await resolveDurableRowId(request, 'sid', 'typo prompt', 1)).toBe(13)
+  })
+
+  it('ignores synthetic user-role injections (display_kind rows)', async () => {
+    const request = gatewayWith([
+      { role: 'user', text: 'real prompt', row_id: 11 },
+      { role: 'user', text: 'real prompt', row_id: 12, display_kind: 'auto_continue' }
+    ])
+
+    expect(await resolveDurableRowId(request, 'sid', 'real prompt', 0)).toBe(11)
+  })
+
+  it('refuses ambiguous matches unless the target is provably the newest turn', async () => {
+    const request = gatewayWith([
+      { role: 'user', text: 'same text', row_id: 11 },
+      { role: 'user', text: 'same text', row_id: 13 }
+    ])
+
+    // Ambiguous + target not the latest -> undefined (plain resubmit).
+    expect(await resolveDurableRowId(request, 'sid', 'same text', 0)).toBeUndefined()
+    // Ambiguous + target IS the latest persisted turn -> last match wins.
+    expect(await resolveDurableRowId(request, 'sid', 'same text', 1)).toBe(13)
+  })
+
+  it('returns undefined on gateway failure or empty text', async () => {
+    const failing = (async () => {
+      throw new Error('boom')
+    }) as <T>(method: string) => Promise<T>
+
+    expect(await resolveDurableRowId(failing, 'sid', 'text', 0)).toBeUndefined()
+    expect(await resolveDurableRowId(gatewayWith([]), 'sid', '   ', 0)).toBeUndefined()
+  })
+})
+
+describe('runRewindSubmit durable-address discipline (#87059)', () => {
+  interface Call {
+    method: string
+    params?: Record<string, unknown>
+  }
+
+  const historyMessages = [
+    { role: 'user', text: 'first prompt', row_id: 11 },
+    { role: 'assistant', text: 'ok', row_id: 12 },
+    { role: 'user', text: 'typo prompt', row_id: 13 }
+  ]
+
+  const makeGateway = (calls: Call[]) =>
+    (async (method: string, params?: Record<string, unknown>) => {
+      calls.push({ method, params })
+
+      if (method === 'session.history') {
+        return { messages: historyMessages }
+      }
+
+      return { status: 'streaming' }
+    }) as <T>(method: string, params?: Record<string, unknown>, timeoutMs?: number) => Promise<T>
+
+  it('resolves a missing rowId by content before submitting, and drops the client ordinal', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      5,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'typo prompt'
+    )
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.truncate_before_row_id).toBe(13)
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+    expect(submit?.params?.confirm_truncate).toBe(true)
+  })
+
+  it('degrades to a plain resubmit when the row id cannot be resolved', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      5,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'unknown text'
+    )
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.truncate_before_row_id).toBeUndefined()
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+    expect(submit?.params?.confirm_truncate).toBeUndefined()
+  })
+
+  it('leaves a bound durable rowId untouched (no extra history call) and drops the client ordinal', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      1,
+      undefined,
+      false,
+      undefined,
+      13,
+      'typo prompt',
+      [11, 12, 13]
+    )
+
+    expect(calls.some(call => call.method === 'session.history')).toBe(false)
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.truncate_before_row_id).toBe(13)
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+    expect(submit?.params?.confirm_empty_truncate).toBe(true)
+    expect(submit?.params?.rebind_survivor_row_ids).toEqual([11, 12, 13])
+  })
+
+  it('drops the client ordinal whenever a durable row id is present, including a complete live transcript (#88082, #89244)', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      1, // display-lineage / window-relative — not the gateway tip
+      undefined,
+      false,
+      undefined,
+      13,
+      'typo prompt'
+    )
+
+    // No content-resolution read needed — the bubble already holds a durable id.
+    expect(calls.some(call => call.method === 'session.history')).toBe(false)
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.confirm_truncate).toBe(true)
+    expect(submit?.params?.truncate_before_row_id).toBe(13)
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+  })
+
+  it('drops the client ordinal when the cut is addressed by durable message id alone', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      1,
+      'durable-platform-msg-1',
+      false,
+      undefined,
+      undefined,
+      'typo prompt'
+    )
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.confirm_truncate).toBe(true)
+    expect(submit?.params?.truncate_before_message_id).toBe('durable-platform-msg-1')
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+  })
+
+  it('still confirms an empty truncate when the dropped ordinal was 0', async () => {
+    const calls: Call[] = []
+
+    await runRewindSubmit(
+      makeGateway(calls),
+      'sid',
+      'fixed prompt',
+      0,
+      'durable-platform-msg-1',
+      false,
+      undefined,
+      13,
+      'typo prompt'
+    )
+
+    const submit = calls.find(call => call.method === 'prompt.submit')
+
+    expect(submit?.params?.confirm_truncate).toBe(true)
+    expect(submit?.params?.confirm_empty_truncate).toBe(true)
+    expect(submit?.params?.truncate_before_row_id).toBe(13)
+    expect(submit?.params?.truncate_before_user_ordinal).toBeUndefined()
+  })
+
+  it('retries once without confirm_deep_truncate when an older backend rejects only that field', async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new JsonRpcGatewayError(
+          'invalid params for prompt.submit: confirm_deep_truncate: Extra inputs are not permitted',
+          { code: 4000 }
+        )
+      )
+      .mockResolvedValueOnce({ status: 'streaming' })
+
+    await runRewindSubmit(
+      request as never,
+      'sid',
+      'fixed prompt',
+      1,
+      undefined,
+      false,
+      undefined,
+      13,
+      'typo prompt',
+      undefined,
+      true
+    )
+
+    expect(request).toHaveBeenCalledTimes(2)
+    expect(request.mock.calls[0][1]).toMatchObject({
+      confirm_deep_truncate: true,
+      confirm_truncate: true,
+      truncate_before_row_id: 13
+    })
+    expect(request.mock.calls[1][1]).toMatchObject({
+      confirm_truncate: true,
+      truncate_before_row_id: 13
+    })
+    expect(request.mock.calls[1][1]).not.toHaveProperty('confirm_deep_truncate')
+  })
+
+  it('does not retry a different 4000 admission failure', async () => {
+    const failure = new JsonRpcGatewayError(
+      'invalid params for prompt.submit: some_other_field: Extra inputs are not permitted',
+      { code: 4000 }
+    )
+
+    const request = vi.fn().mockRejectedValue(failure)
+
+    await expect(
+      runRewindSubmit(
+        request as never,
+        'sid',
+        'fixed prompt',
+        1,
+        undefined,
+        false,
+        undefined,
+        13,
+        'typo prompt',
+        undefined,
+        true
+      )
+    ).rejects.toBe(failure)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  const DEEP_CONFIRM_REJECTED =
+    'invalid params for prompt.submit: confirm_deep_truncate: Extra inputs are not permitted'
+
+  it.each([
+    ['another code with the same message', DEEP_CONFIRM_REJECTED, 4018, true],
+    ['a 4000 that only mentions the field', 'prompt.submit failed near confirm_deep_truncate', 4000, true],
+    ['a submit that never sent the field', DEEP_CONFIRM_REJECTED, 4000, false]
+  ])('does not retry %s', async (_label, message, code, confirmDeep) => {
+    const failure = new JsonRpcGatewayError(message, { code })
+    const request = vi.fn().mockRejectedValue(failure)
+
+    await expect(
+      runRewindSubmit(
+        request as never,
+        'sid',
+        'fixed prompt',
+        1,
+        undefined,
+        false,
+        undefined,
+        13,
+        'typo prompt',
+        undefined,
+        confirmDeep
+      )
+    ).rejects.toBe(failure)
+    expect(request).toHaveBeenCalledTimes(1)
+  })
+
+  it('a busy retry after the fallback leaves the rejected field out', async () => {
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(new JsonRpcGatewayError(DEEP_CONFIRM_REJECTED, { code: 4000 }))
+      .mockRejectedValueOnce(new JsonRpcGatewayError('session busy', { code: 4009 }))
+      .mockResolvedValue({ status: 'streaming' })
+
+    await runRewindSubmit(
+      request as never,
+      'sid',
+      'fixed prompt',
+      1,
+      undefined,
+      false,
+      undefined,
+      13,
+      'typo prompt',
+      undefined,
+      true
+    )
+
+    // Field rejected, then busy without it, then accepted: no second rejected round trip.
+    const submits = request.mock.calls.filter(([method]) => method === 'prompt.submit').map(([, params]) => params)
+
+    expect(submits).toHaveLength(3)
+    expect(submits[2]).toMatchObject({ confirm_truncate: true, truncate_before_row_id: 13 })
+    expect(submits[2]).not.toHaveProperty('confirm_deep_truncate')
+  })
+})
+
+describe('optimistic rewind/reload turn-clock seeding (#86795)', () => {
+  // The no-payload settle gate in gateway-event/session-info.ts holds a running=false
+  // heartbeat off while an optimistically armed turn waits for the backend —
+  // but only for a bounded grace window measured from turnStartedAt. These
+  // transforms are the arm sites for restore/edit/regenerate, so they must
+  // seed the clock (and reset turnLive): an armed state without a clock is
+  // settled by the first heartbeat, and a STALE clock from a previous turn
+  // would let a heartbeat settle the fresh arm immediately.
+  const seeded = (extra: Partial<ReturnType<typeof createClientSessionState>>) => ({
+    ...createClientSessionState(null, [row('u1', 'user', 'first'), row('a1', 'assistant', 'answer')]),
+    ...extra
+  })
+
+  it('applyRewindOptimistic arms busy with a fresh turn clock', () => {
+    const before = Date.now()
+    const next = applyRewindOptimistic(seeded({ turnLive: true, turnStartedAt: before - 60_000 }), 0)
+
+    expect(next.busy).toBe(true)
+    expect(next.awaitingResponse).toBe(true)
+    expect(next.turnLive).toBe(false)
+    expect(next.turnStartedAt).toBeGreaterThanOrEqual(before)
+  })
+
+  it('applyReloadOptimistic arms busy with a fresh turn clock', () => {
+    const state = seeded({ turnLive: true, turnStartedAt: Date.now() - 60_000 })
+    const plan = planReload(state.messages, null)
+    const before = Date.now()
+
+    expect(plan).not.toBeNull()
+
+    const next = applyReloadOptimistic(state, plan!)
+
+    expect(next.busy).toBe(true)
+    expect(next.turnLive).toBe(false)
+    expect(next.turnStartedAt).toBeGreaterThanOrEqual(before)
+  })
+})
+
+describe('planConfirmedReload (#133716)', () => {
+  const transcript = [
+    row('u1', 'user', 'old prompt', { rowId: 11 }),
+    row('a1', 'assistant', 'old reply'),
+    row('u2', 'user', 'latest prompt', { rowId: 13 }),
+    row('a2', 'assistant', 'latest reply')
+  ]
+
+  const submitPlan = async (plan: Awaited<ReturnType<typeof planConfirmedReload>>) => {
+    const submits: Record<string, unknown>[] = []
+
+    const gateway = (async (method: string, params?: Record<string, unknown>) => {
       if (method === 'prompt.submit') {
-        attempts += 1
+        submits.push(params ?? {})
+      }
 
-        if (attempts === 1) {
-          return { status: 'redirected' }
+      return { status: 'streaming' }
+    }) as <T>(method: string, params?: Record<string, unknown>) => Promise<T>
+
+    if (plan) {
+      await runRewindSubmit(
+        gateway,
+        'sid',
+        plan.text,
+        plan.truncateOrdinal,
+        plan.truncateMessageId,
+        false,
+        undefined,
+        plan.truncateRowId,
+        plan.sourceText,
+        undefined,
+        plan.confirmDeepTruncate
+      )
+    }
+
+    return submits[0]
+  }
+
+  it('confirms a stale/deep regenerate before archiving later user turns; tail regenerate is unchanged', async () => {
+    let asked = 0
+
+    const askAndDecline = async () => {
+      asked += 1
+
+      return false
+    }
+
+    expect(await submitPlan(await planConfirmedReload(transcript, 'a1', askAndDecline))).toBeUndefined()
+    expect(asked).toBe(1)
+
+    expect(await submitPlan(await planConfirmedReload(transcript, 'a1', async () => true))).toMatchObject({
+      truncate_before_row_id: 11,
+      confirm_deep_truncate: true
+    })
+
+    const tail = await submitPlan(await planConfirmedReload(transcript, 'a2', askAndDecline))
+
+    expect(asked).toBe(1)
+    expect(tail).toMatchObject({ confirm_truncate: true, truncate_before_row_id: 13 })
+    expect(tail?.confirm_deep_truncate).toBeUndefined()
+
+    // A failed later turn is still a persisted user row the gateway counts.
+    const failedLater = [...transcript.slice(0, 3), { ...transcript[3], error: 'provider down' }]
+
+    expect(await submitPlan(await planConfirmedReload(failedLater, 'a1', askAndDecline))).toBeUndefined()
+    expect(asked).toBe(2)
+  })
+})
+
+describe('edit and server-refusal confirms (#133716 review)', () => {
+  const transcript = [
+    row('u1', 'user', 'old prompt', { rowId: 11 }),
+    row('a1', 'assistant', 'old reply'),
+    row('u2', 'user', 'latest prompt', { rowId: 13 }),
+    row('a2', 'assistant', 'latest reply')
+  ]
+
+  const editOf = (sourceId: string) =>
+    ({ role: 'user', sourceId, parentId: null, content: [{ type: 'text', text: 'edited' }] }) as never
+
+  it('asks before an edit that archives later user turns; a tail edit sends no deep confirm', async () => {
+    let asked = 0
+
+    const decline = async () => {
+      asked += 1
+
+      return false
+    }
+
+    expect(await planConfirmedEdit(transcript, editOf('u1'), decline)).toBeNull()
+    expect(asked).toBe(1)
+    expect(await planConfirmedEdit(transcript, editOf('u1'), async () => true)).toMatchObject({
+      confirmDeepTruncate: true,
+      truncateRowId: 11
+    })
+
+    expect(await planConfirmedEdit(transcript, editOf('u2'), decline)).toMatchObject({ confirmDeepTruncate: false })
+    expect(asked).toBe(1)
+  })
+})
+
+describe('revalidateEditPlan (#133716)', () => {
+  const planned = [
+    row('u1', 'user', 'old prompt', { rowId: 11 }),
+    row('a1', 'assistant', 'old reply'),
+    row('u2', 'user', 'latest prompt', { rowId: 13 }),
+    row('a2', 'assistant', 'latest reply')
+  ]
+
+  const edit = { role: 'user', sourceId: 'u1', parentId: null, content: [{ type: 'text', text: 'edited' }] } as never
+
+  it('follows a transcript a stream grew; refuses one that gained a later user turn', () => {
+    const plan = { ...planEdit(planned, edit)!, confirmDeepTruncate: true }
+    const streamed = [...planned, row('a2b', 'assistant', 'more')]
+
+    expect(revalidateEditPlan(plan, planned, streamed, edit)).toMatchObject({
+      confirmDeepTruncate: true,
+      truncateRowId: 11
+    })
+    expect(
+      revalidateEditPlan(plan, planned, [...streamed, row('u3', 'user', 'unseen', { rowId: 15 })], edit)
+    ).toBeNull()
+  })
+})
+
+describe('failed-turn notice retry payload', () => {
+  beforeEach(() => $connection.set(null))
+  afterEach(() => {
+    $connection.set(null)
+    vi.unstubAllGlobals()
+    vi.clearAllMocks()
+  })
+
+  const failedTurnPlan = () => {
+    const messages: ChatMessage[] = [
+      row('u1', 'user', 'look at these', { attachmentRefs: ['@file:/tmp/brief.pdf', '@image:/tmp/shot.png'] }),
+      row('a1', 'assistant', '', { error: 'provider down' })
+    ]
+
+    return planReload(messages, 'a1')!
+  }
+
+  const imageRetryPlan = () =>
+    planReload(
+      [
+        row('u1', 'user', '', { attachmentRefs: ['@image:/tmp/shot.png'] }),
+        row('a1', 'assistant', '', { error: 'no vision' })
+      ],
+      'a1'
+    )!
+
+  const submitCall = (request: Mock) =>
+    request.mock.calls.find(([method]) => method === 'prompt.submit')
+
+  it('stages a legacy image in the pending queue and keeps it out of attachments', async () => {
+    const plan = failedTurnPlan()
+
+    expect(plan.attachmentRefs).toEqual(['@file:/tmp/brief.pdf', '@image:/tmp/shot.png'])
+    expect(plan.text).toBe('look at these')
+    expect(plan.sourceText).toBe('@file:/tmp/brief.pdf\n@image:/tmp/shot.png\n\nlook at these')
+
+    const request = vi.fn(async (method: string) => {
+      if (method === 'image.attach') {
+        return { attached: true, path: '/gateway/cache/images/shot.png' }
+      }
+
+      return { status: 'streaming' }
+    })
+
+    await runRewindSubmit(
+      request as never,
+      'session',
+      plan.text,
+      plan.truncateOrdinal,
+      plan.truncateMessageId,
+      false,
+      undefined,
+      plan.truncateRowId,
+      plan.sourceText,
+      undefined,
+      plan.confirmDeepTruncate,
+      plan.submissionId,
+      plan.attachmentRefs
+    )
+
+    expect(request.mock.calls.map(([method]) => method)).toContain('image.attach')
+
+    const [, params] = submitCall(request)!
+    expect(params.text).toBe('@file:/tmp/brief.pdf\n@image:/tmp/shot.png\n\nlook at these')
+    expect(params).not.toHaveProperty('attachments')
+  })
+
+  it('uploads a canonical image read through the session FS route', async () => {
+    $connection.set({ mode: 'remote', wsUrl: 'wss://host.example/api/ws?native_dial=browser' } as never)
+    vi.mocked(readDesktopFileDataUrl).mockResolvedValue('data:image/png;base64,AAAA')
+    vi.mocked(hermesApi).mockResolvedValue({ path: '/profile/cache/images/shot.png', mime_type: 'image/png' })
+
+    const plan = failedTurnPlan()
+    const request = vi.fn(async () => ({ status: 'streaming' }))
+
+    await runRewindSubmit(
+      request as never,
+      'session',
+      plan.text,
+      plan.truncateOrdinal,
+      plan.truncateMessageId,
+      false,
+      undefined,
+      plan.truncateRowId,
+      plan.sourceText,
+      undefined,
+      plan.confirmDeepTruncate,
+      plan.submissionId,
+      plan.attachmentRefs
+    )
+
+    expect(readDesktopFileDataUrl).toHaveBeenCalledWith(
+      '/tmp/shot.png',
+      expect.objectContaining({ sessionId: 'session' })
+    )
+    expect(hermesApi).toHaveBeenCalledWith(
+      expect.objectContaining({
+        method: 'POST',
+        path: '/api/chat/image-upload',
+        body: expect.objectContaining({ data_url: 'data:image/png;base64,AAAA' })
+      })
+    )
+    const [, params] = submitCall(request)!
+    expect(params.text).toBe('@file:/tmp/brief.pdf\n\nlook at these')
+    expect(params.text).not.toContain('@image:')
+    expect(params.attachments).toEqual([{ path: '/profile/cache/images/shot.png', mime: 'image/png' }])
+  })
+
+  it('uses the image-only prompt when canonical attachment text is otherwise empty', async () => {
+    $connection.set({ mode: 'remote', wsUrl: 'wss://host.example/api/ws?native_dial=browser' } as never)
+    vi.mocked(readDesktopFileDataUrl).mockResolvedValue('data:image/png;base64,AAAA')
+    vi.mocked(hermesApi).mockResolvedValue({ path: '/profile/cache/images/shot.png', mime_type: 'image/png' })
+
+    const plan = planReload(
+      [
+        row('u1', 'user', '', { attachmentRefs: ['@image:/tmp/shot.png'] }),
+        row('a1', 'assistant', '', { error: 'no vision' })
+      ],
+      'a1'
+    )!
+    const request = vi.fn(async () => ({ status: 'streaming' }))
+
+    await runRewindSubmit(
+      request as never,
+      'session',
+      plan.text,
+      plan.truncateOrdinal,
+      plan.truncateMessageId,
+      false,
+      undefined,
+      plan.truncateRowId,
+      plan.sourceText,
+      undefined,
+      plan.confirmDeepTruncate,
+      plan.submissionId,
+      plan.attachmentRefs
+    )
+
+    const [, params] = submitCall(request)!
+    expect(params.text).toBe('What do you see in this image?')
+    expect(params.attachments).toEqual([{ path: '/profile/cache/images/shot.png', mime: 'image/png' }])
+  })
+
+  it('recovers a stale legacy runtime when image.attach reports session not found', async () => {
+    const plan = imageRetryPlan()
+    const onSessionRecovered = vi.fn()
+    const attachedFor: string[] = []
+    const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'image.attach') {
+        const sessionId = String(params.session_id)
+        attachedFor.push(sessionId)
+
+        if (sessionId === 'old') {
+          throw new Error('session not found')
+        }
+
+        return { attached: true, path: '/gateway/cache/images/shot.png' }
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: 'new' }
+      }
+
+      return { status: 'streaming' }
+    })
+
+    await runRewindSubmit(
+      request as never,
+      'old',
+      plan.text,
+      plan.truncateOrdinal,
+      plan.truncateMessageId,
+      false,
+      { storedSessionId: 'stored-attach', onSessionRecovered },
+      plan.truncateRowId,
+      plan.sourceText,
+      undefined,
+      plan.confirmDeepTruncate,
+      plan.submissionId,
+      plan.attachmentRefs
+    )
+
+    expect(attachedFor).toEqual(['old', 'new'])
+    expect(submitCall(request)![1].session_id).toBe('new')
+    expect(onSessionRecovered).toHaveBeenCalledWith('new')
+  })
+
+  it('stages legacy images again when prompt.submit recovers onto a new runtime', async () => {
+    const plan = imageRetryPlan()
+    const attachedFor: string[] = []
+    const request = vi.fn(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'image.attach') {
+        attachedFor.push(String(params.session_id))
+
+        return { attached: true, path: '/gateway/cache/images/shot.png' }
+      }
+
+      if (method === 'session.resume') {
+        return { session_id: 'new' }
+      }
+
+      if (method === 'prompt.submit') {
+        if (params.session_id === 'old') {
+          throw new Error('session not found')
         }
 
         return { status: 'streaming' }
       }
 
-      return { status: 'interrupted' }
+      return {}
     })
 
-    await runRewindSubmit(requestGateway as never, 'sid-1', 'retry prompt', 1, true, {
-      expectedText: 'retry prompt',
-      rowId: 55
-    })
-
-    expect(attempts).toBe(2)
-    expect(requestGateway).toHaveBeenCalledWith(
-      'prompt.submit',
-      {
-        session_id: 'sid-1',
-        text: 'retry prompt',
-        truncate_before_user_ordinal: 1,
-        truncate_before_row_id: 55,
-        truncate_expected_text: 'retry prompt'
-      },
-      1_800_000
+    await runRewindSubmit(
+      request as never,
+      'old',
+      plan.text,
+      plan.truncateOrdinal,
+      plan.truncateMessageId,
+      false,
+      { storedSessionId: 'stored-submit' },
+      plan.truncateRowId,
+      plan.sourceText,
+      undefined,
+      plan.confirmDeepTruncate,
+      plan.submissionId,
+      plan.attachmentRefs
     )
-  })
-})
 
-describe('applyRewindOptimistic', () => {
-  it('holds interrupted=true when rewinding a busy turn and clears stale stream state', () => {
-    const base = {
-      awaitingResponse: false,
-      busy: true,
-      interimBoundaryPending: true,
-      interrupted: false,
-      messages: [
-        { id: 'u0', role: 'user', parts: [textPart('hi')] },
-        { id: 'a0', role: 'assistant', parts: [textPart('old reply')] }
-      ],
-      pendingBranchGroup: 'bg-1',
-      sawAssistantPayload: true,
-      streamId: 'stream-old',
-      turnConfirmedByServer: true,
-      turnStartedAt: 100
-    } as unknown as ClientSessionState
-
-    const next = applyRewindOptimistic(base, 0, undefined, true)
-    expect(next.interrupted).toBe(true)
-    expect(next.streamId).toBeNull()
-    expect(next.interimBoundaryPending).toBe(false)
-    expect(next.messages.map(m => m.id)).toEqual(['u0'])
+    expect(attachedFor).toEqual(['old', 'new'])
+    const submits = request.mock.calls.filter(([method]) => method === 'prompt.submit')
+    expect(submits.at(-1)?.[1].session_id).toBe('new')
   })
 
-  it('P0-1: clears dead rowId on kept/edited user turn and reload user turn so 2nd rewind never sends soft-deleted rowId', () => {
-    const base = {
-      awaitingResponse: false,
-      busy: false,
-      interimBoundaryPending: false,
-      interrupted: false,
-      messages: [
-        { id: 'row-10-user', rowId: 10, role: 'user', parts: [textPart('first prompt')] },
-        { id: 'row-11-assistant', rowId: 11, role: 'assistant', parts: [textPart('first reply')] },
-        { id: 'row-12-user', rowId: 12, role: 'user', parts: [textPart('second prompt')] }
-      ],
-      pendingBranchGroup: null,
-      sawAssistantPayload: true,
-      streamId: null,
-      turnConfirmedByServer: false,
-      turnStartedAt: null
-    } as unknown as ClientSessionState
+  it('retries a legacy pre-admission submission_id refusal without the field', async () => {
+    $connection.set({ mode: 'remote', wsUrl: 'wss://host.example/api/ws?native_dial=browser' } as never)
+    const request = vi
+      .fn()
+      .mockRejectedValueOnce(
+        new JsonRpcGatewayError('invalid params for prompt.submit: submission_id: Extra inputs are not permitted', {
+          code: 4000
+        })
+      )
+      .mockResolvedValue({ status: 'streaming' })
 
-    // 1st restore sends rowId=10, optimistic state clears rowId on kept turn
-    const firstPlan = planRestore(base.messages, 'row-10-user')
-    expect(firstPlan.rowId).toBe(10)
+    await runRewindSubmit(
+      request as never,
+      'session',
+      'do the thing',
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      'do the thing',
+      undefined,
+      false,
+      'submission-1'
+    )
 
-    const afterFirstRestore = applyRewindOptimistic(base, firstPlan.sourceIndex, undefined, false)
-    expect(afterFirstRestore.messages[0].rowId).toBeUndefined()
+    const submits = request.mock.calls.filter(([method]) => method === 'prompt.submit').map(([, params]) => params)
 
-    // 2nd restore before hydration/new user_row_id must NOT send dead rowId=10
-    const secondPlan = planRestore(afterFirstRestore.messages, 'row-10-user')
-    expect(secondPlan.rowId).toBeUndefined()
-    expect(
-      truncateSubmitParams(secondPlan.truncateOrdinal, {
-        expectedText: secondPlan.expectedText,
-        rowId: secondPlan.rowId
+    expect(submits).toHaveLength(2)
+    expect(submits[0]).toMatchObject({ submission_id: 'submission-1' })
+    expect(submits[1]).not.toHaveProperty('submission_id')
+    expect(submits[1].text).toBe('do the thing')
+  })
+
+  it('treats a notice-only failed turn as admitted and clears its stale notice', () => {
+    const notice = 'Your request was not processed. Send it again if you still want me to carry it out.'
+    const messages: ChatMessage[] = [
+      row('u1', 'user', 'look at this', { attachmentRefs: ['@image:/tmp/shot.png'], rowId: 31 }),
+      row('s1', 'system', notice, {
+        failedTurnRetry: { prompt: 'look at this', attachmentRefs: ['@image:/tmp/shot.png'] }
       })
-    ).toEqual({
-      truncate_before_user_ordinal: 0,
-      confirm_empty_truncate: true,
-      truncate_expected_text: 'first prompt'
+    ]
+    const plan = planReload(messages, 's1')!
+
+    expect(plan.submissionId).toBeTruthy()
+    expect(plan.sourceText).toBe('@image:/tmp/shot.png\n\nlook at this')
+
+    const next = applyReloadOptimistic(createClientSessionState(null, messages), plan)
+
+    expect(next.messages).toHaveLength(1)
+    expect(next.messages[0]).toMatchObject({
+      id: `user-${plan.submissionId}`,
+      rowId: undefined,
+      submissionId: plan.submissionId
     })
-
-    // planEdit + applyRewindOptimistic also clear dead rowId and stale attachmentRefs
-    const editMessages: ChatMessage[] = [
-      {
-        id: 'row-20-user',
-        rowId: 20,
-        role: 'user',
-        parts: [textPart('old caption')],
-        attachmentRefs: ['@image:/tmp/old.png', 'data:image/png;base64,AAAA'],
-        replayRefs: ['@image:/tmp/old.png'],
-        submittedText: 'old caption'
-      },
-      { id: 'row-21-assistant', rowId: 21, role: 'assistant', parts: [textPart('old reply')] }
-    ]
-    const editPlan = planEdit(editMessages, {
-      role: 'user',
-      sourceId: 'row-20-user',
-      parentId: null,
-      content: [{ type: 'text', text: 'edited prompt only' }]
-    } as never)
-
-    expect(editPlan).not.toBeNull()
-    expect(editPlan!.rowId).toBe(20)
-    expect(editPlan!.editedMessage.rowId).toBeUndefined()
-    expect(editPlan!.editedMessage.attachmentRefs).toBeUndefined()
-    expect(editPlan!.editedMessage.replayRefs).toBeUndefined()
-    expect(editPlan!.editedMessage.submittedText).toBeUndefined()
-
-    // applyReloadOptimistic clears dead rowId on user turn too
-    const reloadPlan = planReload(base.messages, 'row-11-assistant')
-    expect(reloadPlan?.rowId).toBe(10)
-    const afterReload = applyReloadOptimistic(base, reloadPlan!)
-    expect(afterReload.messages[0].rowId).toBeUndefined()
-  })
-})
-
-describe('rewind P0-2 / P0-3 / P0-4 / P1-6 / P1-7 / P1-8 regressions', () => {
-  it('P0-2 & P1-7: excludes ancestor/compacted rows from active-tip ordinal and sets confirm_empty_truncate=true on first active tip turn', () => {
-    const messages: ChatMessage[] = [
-      {
-        id: 'row-1-user',
-        rowId: 1,
-        role: 'user',
-        sessionId: 'ancestor-1',
-        compacted: true,
-        rewindable: false,
-        parts: [textPart('old turn 1')]
-      },
-      {
-        id: 'row-2-assistant',
-        rowId: 2,
-        role: 'assistant',
-        sessionId: 'ancestor-1',
-        compacted: true,
-        rewindable: false,
-        parts: [textPart('old reply 1')]
-      },
-      {
-        id: 'row-3-user',
-        rowId: 3,
-        role: 'user',
-        sessionId: 'ancestor-1',
-        rewindable: false,
-        parts: [textPart('old turn 2')]
-      },
-      {
-        id: 'row-4-assistant',
-        rowId: 4,
-        role: 'assistant',
-        sessionId: 'ancestor-1',
-        rewindable: false,
-        parts: [textPart('old reply 2')]
-      },
-      { id: 'row-10-user', rowId: 10, role: 'user', sessionId: 'tip-1', parts: [textPart('active tip first')] },
-      { id: 'row-11-assistant', rowId: 11, role: 'assistant', sessionId: 'tip-1', parts: [textPart('active reply')] },
-      { id: 'user-live-2', role: 'user', parts: [textPart('active tip second')] }
-    ]
-
-    // Ancestor/compacted rows fail closed in planRestore, planEdit, planReload
-    expect(() => planRestore(messages, 'row-1-user')).toThrow(/compacted or archived/i)
-    expect(
-      planEdit(messages, {
-        role: 'user',
-        sourceId: 'row-1-user',
-        parentId: null,
-        content: [{ type: 'text', text: 'cannot edit ancestor' }]
-      } as never)
-    ).toBeNull()
-    expect(planReload(messages, 'row-2-assistant')).toBeNull()
-
-    // First active-tip turn gets ordinal 0 -> confirm_empty_truncate: true!
-    const tipFirst = planRestore(messages, 'row-10-user')
-    expect(tipFirst.truncateOrdinal).toBe(0)
-    expect(tipFirst.rowId).toBe(10)
-    expect(
-      truncateSubmitParams(tipFirst.truncateOrdinal, { expectedText: tipFirst.expectedText, rowId: tipFirst.rowId })
-    ).toEqual({
-      truncate_before_user_ordinal: 0,
-      confirm_empty_truncate: true,
-      truncate_before_row_id: 10,
-      truncate_expected_text: 'active tip first'
-    })
-
-    // Second active-tip turn gets ordinal 1 (NOT 3!)
-    const tipSecond = planRestore(messages, 'user-live-2')
-    expect(tipSecond.truncateOrdinal).toBe(1)
-  })
-
-  it('P0-3: never leaks data:image base64 into plan.text or plan.expectedText for live image-only/image+caption turns and preserves un-hoisted expectedText for attached context', () => {
-    const dataUrl = `data:image/png;base64,${'A'.repeat(120)}`
-    const messages: ChatMessage[] = [
-      {
-        id: 'user-img-only',
-        role: 'user',
-        parts: [textPart('')],
-        attachmentRefs: [dataUrl],
-        replayRefs: ['@image:/workspace/cat.png'],
-        submittedText: 'Describe this image.'
-      },
-      {
-        id: 'user-img-caption-no-replay',
-        role: 'user',
-        parts: [textPart('what is in this screenshot?')],
-        attachmentRefs: [dataUrl]
-      },
-      {
-        id: 'user-img-only-unsynced',
-        role: 'user',
-        parts: [textPart('')],
-        attachmentRefs: [dataUrl]
-      },
-      {
-        id: 'row-30-user',
-        rowId: 30,
-        role: 'user',
-        parts: [textPart('@file:src/main.ts\n\nexplain this file')],
-        rewindExpectedText: 'explain this file'
-      }
-    ]
-
-    const imgOnly = planRestore(messages, 'user-img-only')
-    expect(imgOnly.text).toBe('Describe this image.\n@image:/workspace/cat.png')
-    expect(imgOnly.expectedText).toBe('Describe this image.')
-    expect(imgOnly.text).not.toContain('data:image/')
-    expect(imgOnly.expectedText).not.toContain('data:image/')
-
-    const imgCaption = planRestore(messages, 'user-img-caption-no-replay')
-    expect(imgCaption.text).toBe('what is in this screenshot?')
-    expect(imgCaption.expectedText).toBe('what is in this screenshot?')
-    expect(imgCaption.text).not.toContain('data:image/')
-
-    // Defensive: raw data:image without submittedText/replayRefs refuses instead of sending base64
-    expect(() => planRestore(messages, 'user-img-only-unsynced')).toThrow()
-
-    // Persisted attached-context turn replays @file: ref while expectedText uses un-hoisted prose
-    const attached = planRestore(messages, 'row-30-user')
-    expect(attached.text).toBe('@file:src/main.ts\n\nexplain this file')
-    expect(attached.expectedText).toBe('explain this file')
-  })
-
-  it('P1-6: planRestore fails closed on stale id when window-relative ordinal disagrees and text is duplicated', () => {
-    const messages: ChatMessage[] = []
-
-    for (let i = 0; i < 12; i += 1) {
-      messages.push(
-        { id: `u${i}`, rowId: 100 + i * 2, role: 'user', parts: [textPart(i === 2 || i === 10 ? '继续' : `msg ${i}`)] },
-        { id: `a${i}`, rowId: 101 + i * 2, role: 'assistant', parts: [textPart(`ans ${i}`)] }
-      )
-    }
-
-    // Clicked stale id for u10 ("继续") with window-relative ordinal 1 (which in full array is u1 "msg 1").
-    // Since "继续" is ambiguous (u2 and u10), planRestore MUST fail closed instead of slicing u1!
-    expect(() => planRestore(messages, 'stale-user-id', { text: '继续', userOrdinal: 1 })).toThrow(
-      /could not find the message/i
-    )
-
-    // When the text is unique across full messages, fallback safely resolves that exact turn.
-    const uniquePlan = planRestore(messages, 'stale-user-id', { text: 'msg 11', userOrdinal: 1 })
-    expect(uniquePlan.sourceIndex).toBe(22)
-    expect(uniquePlan.truncateOrdinal).toBe(11)
-  })
-
-  it('P0-4 & P1-8: handles failed turns across intermediate system messages, excludes earlier unpersisted failed turns from ordinals, and resolves hydrated sourceId via parentId in planEdit', () => {
-    const messages: ChatMessage[] = [
-      { id: 'u-failed-old', role: 'user', parts: [textPart('failed earlier')] },
-      { id: 'sys-mid', role: 'system', parts: [textPart('model changed')] },
-      { id: 'a-err-old', role: 'assistant', parts: [], error: 'network down' },
-      { id: 'row-50-user', rowId: 50, role: 'user', parts: [textPart('real first turn')] },
-      { id: 'row-51-assistant', rowId: 51, role: 'assistant', parts: [textPart('real reply')] },
-      { id: 'u-failed-tail', role: 'user', parts: [textPart('failed latest')] },
-      { id: 'sys-tail', role: 'system', parts: [textPart('interrupted')] },
-      { id: 'a-err-tail', role: 'assistant', parts: [], error: 'timeout' }
-    ]
-
-    // Earlier unpersisted failed turn does NOT shift ordinal of row-50-user (ordinal 0)
-    const realFirst = planRestore(messages, 'row-50-user')
-    expect(realFirst.truncateOrdinal).toBe(0)
-
-    // Earlier non-trailing unpersisted failed turn cannot be rewound
-    expect(() => planRestore(messages, 'u-failed-old')).toThrow(/could not find/i)
-
-    // Trailing unpersisted failed turn (even with intermediate system notice) sets isFailedTurn=true for plain resend
-    const tailRestore = planRestore(messages, 'u-failed-tail')
-    expect(tailRestore.isFailedTurn).toBe(true)
-    expect(tailRestore.truncateOrdinal).toBeUndefined()
-    expect(tailRestore.rowId).toBeUndefined()
-
-    const tailEdit = planEdit(messages, {
-      role: 'user',
-      sourceId: 'u-failed-tail',
-      parentId: 'row-51-assistant',
-      content: [{ type: 'text', text: 'retry edited' }]
-    } as never)
-    expect(tailEdit?.isFailedTurn).toBe(true)
-    expect(tailEdit?.truncateOrdinal).toBeUndefined()
-
-    // Hydration rotated user-* -> row-60-user while edit composer was open; parentId resolves it cleanly
-    const hydrated: ChatMessage[] = [
-      { id: 'row-50-user', rowId: 50, role: 'user', parts: [textPart('turn 1')] },
-      { id: 'row-51-assistant', rowId: 51, role: 'assistant', parts: [textPart('reply 1')] },
-      { id: 'row-60-user', rowId: 60, role: 'user', parts: [textPart('turn 2')] }
-    ]
-    const rotatedEdit = planEdit(hydrated, {
-      role: 'user',
-      sourceId: 'user-optimistic-stale',
-      parentId: 'row-51-assistant',
-      content: [{ type: 'text', text: 'turn 2 edited' }]
-    } as never)
-    expect(rotatedEdit?.sourceIndex).toBe(2)
-    expect(rotatedEdit?.rowId).toBe(60)
-    expect(rotatedEdit?.truncateOrdinal).toBe(1)
-
-    // Helpers for stale target & plain resend gating
-    expect(isStaleTargetError(new Error('target user message is no longer in session history'))).toBe(true)
-    expect(
-      canFallbackToPlainResend(
-        [
-          { id: 'u1', role: 'user', parts: [textPart('hi')] },
-          { id: 's1', role: 'system', parts: [textPart('notice')] }
-        ],
-        { isFailedTurn: false, rowId: undefined, sourceIndex: 0 }
-      )
-    ).toBe(true)
-    expect(
-      canFallbackToPlainResend(
-        [
-          { id: 'u1', rowId: 10, role: 'user', parts: [textPart('hi')] },
-          { id: 'a1', role: 'assistant', parts: [textPart('reply')] }
-        ],
-        { isFailedTurn: false, rowId: 10, sourceIndex: 0 }
-      )
-    ).toBe(false)
-  })
-
-  it('excludes PROCESS_NOTIFICATION_RE and user-redirect-queued-* from countable ordinals and gates them off rewind/edit/reload', () => {
-    const messages: ChatMessage[] = [
-      {
-        id: 'row-1-user',
-        rowId: 1,
-        role: 'user',
-        parts: [textPart('[IMPORTANT: Background process proc_1 completed normally (exit code 0)]')]
-      },
-      { id: 'row-2-assistant', rowId: 2, role: 'assistant', parts: [textPart('handled process')] },
-      { id: 'row-3-user', rowId: 3, role: 'user', parts: [textPart('real first human prompt')] },
-      { id: 'row-4-assistant', rowId: 4, role: 'assistant', parts: [textPart('real reply')] },
-      {
-        id: 'user-redirect-queued-99',
-        role: 'user',
-        rewindable: false,
-        parts: [textPart('queued steer')]
-      }
-    ]
-
-    // Process notification does NOT shift real human prompt's ordinal (ordinal 0 -> confirm_empty_truncate: true)
-    const realFirst = planRestore(messages, 'row-3-user')
-    expect(realFirst.truncateOrdinal).toBe(0)
-
-    // Process notification and queued redirect bubbles cannot be restored, edited, or reloaded
-    expect(() => planRestore(messages, 'row-1-user')).toThrow(/could not find/i)
-    expect(() => planRestore(messages, 'user-redirect-queued-99')).toThrow(/could not find/i)
-    expect(
-      planEdit(messages, {
-        role: 'user',
-        sourceId: 'row-1-user',
-        parentId: null,
-        content: [{ type: 'text', text: 'cannot edit process note' }]
-      } as never)
-    ).toBeNull()
-    expect(planReload(messages, 'row-2-assistant')).toBeNull()
+    expect(next.messages.some(message => message.role === 'system')).toBe(false)
   })
 })

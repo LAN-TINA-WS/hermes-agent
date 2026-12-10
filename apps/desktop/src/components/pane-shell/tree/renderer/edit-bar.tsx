@@ -11,6 +11,7 @@ import { type PointerEvent as ReactPointerEvent, useCallback, useRef, useState }
 import { Button } from '@/components/ui/button'
 import { useI18n } from '@/i18n'
 import { formatCombo } from '@/lib/keybinds/combo'
+import { startPointerDrag } from '@/lib/pointer-drag'
 import { $bindings, bindingsFor } from '@/store/keybinds'
 
 import { $layoutEditMode } from '../../edit-mode'
@@ -61,13 +62,7 @@ export function TreeEditBar() {
       setPos(next)
     }
 
-    const onUp = () => {
-      window.removeEventListener('pointermove', onMove, true)
-      window.removeEventListener('pointerup', onUp, true)
-    }
-
-    window.addEventListener('pointermove', onMove, true)
-    window.addEventListener('pointerup', onUp, true)
+    startPointerDrag(onMove)
   }, [])
 
   if (!editMode) {
@@ -76,10 +71,9 @@ export function TreeEditBar() {
 
   return (
     <div
-      aria-label={t.zones.editTitle}
       className="absolute z-50 flex w-[26rem] max-w-[calc(100%-2rem)] flex-col rounded-xl border border-(--ui-stroke-secondary) bg-popover text-popover-foreground shadow-2xl [-webkit-app-region:no-drag]"
+      data-slot="layout-edit-card"
       ref={cardRef}
-      role="dialog"
       style={pos ? { left: pos.x, top: pos.y } : { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }}
     >
       {/* Header doubles as the drag handle (Panel-style title + actions). */}

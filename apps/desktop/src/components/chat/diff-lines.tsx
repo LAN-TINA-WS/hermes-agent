@@ -1,10 +1,12 @@
 'use client'
 
 import * as React from 'react'
-import type { ShikiTransformer, ThemedToken } from 'shiki/core'
+import type { BundledLanguage, ShikiTransformer, ThemedToken } from 'shiki'
 
 import { chunkLines, type LineChunk, useFixedRowWindow } from '@/components/chat/fixed-row-window'
 import { exceedsHighlightBudget, SHIKI_THEME } from '@/components/chat/shiki-highlighter'
+import { ErrorBoundary } from '@/components/error-boundary'
+import { useSeenOnce } from '@/hooks/use-seen-once'
 import { shikiLanguageForFilename } from '@/lib/markdown-code'
 import { cn } from '@/lib/utils'
 
@@ -51,7 +53,7 @@ const DIFF_KIND_TEXT: Record<DiffKind, string> = {
 }
 
 const DIFF_LINE_BASE = 'block min-w-max whitespace-pre border-l-2 px-2.5 py-px'
-const PREVIEW_DIFF_LINE_BASE = 'block h-5 min-w-max whitespace-pre border-l-2 px-2.5 leading-5'
+const PREVIEW_DIFF_LINE_BASE = 'block h-5 min-w-max whitespace-pre px-2.5 leading-5'
 const PREVIEW_CHUNK_LINES = 200
 const PREVIEW_LINE_PX = 20
 const PREVIEW_OVERSCAN_LINES = 400
@@ -63,7 +65,7 @@ const PREVIEW_OVERSCAN_LINES = 400
 // the page (no scroll-trap); `overscroll-x-contain` keeps a trackpad's sideways
 // overscroll on long code lines from firing browser back/forward navigation.
 const DIFF_BOX_CLASS =
-  '-mx-1.5 -mb-1.5 max-h-[12rem] max-w-none min-w-0 overflow-auto overscroll-x-contain overscroll-y-auto font-mono text-[0.7rem] leading-relaxed text-(--ui-text-secondary)'
+  '-mx-1.5 -mb-1.5 max-h-[12rem] max-w-none min-w-0 overflow-auto overscroll-x-contain overscroll-y-auto font-mono text-[length:calc(0.7rem*var(--conversation-meta-scale,1))] leading-relaxed text-(--ui-text-secondary)'
 
 function diffKind(line: string): DiffKind {
   if (line.startsWith('+') && !line.startsWith('+++')) {
@@ -324,14 +326,12 @@ function PreviewDiffRows({
   afterLines = 0,
   beforeLines = 0,
   chunks,
-  tokens,
-  tokensByChunk
+  tokens
 }: {
   afterLines?: number
   beforeLines?: number
   chunks: Array<LineChunk<DiffLine>>
   tokens?: ThemedToken[][] | null
-  tokensByChunk?: Record<number, ThemedToken[][]>
 }) {
   return (
     <>
@@ -340,17 +340,10 @@ function PreviewDiffRows({
         <div className="block" key={chunk.start}>
           {chunk.lines.map((line, offset) => {
             const index = chunk.start + offset
-            const rowTokens = tokensByChunk ? (tokensByChunk[chunk.start]?.[offset] ?? []) : (tokens?.[index] ?? [])
+            const rowTokens = tokens?.[index] ?? []
 
             return (
-              <span
-                className={cn(
-                  PREVIEW_DIFF_LINE_BASE,
-                  DIFF_KIND_TINT[line.kind],
-                  rowTokens.length === 0 && DIFF_KIND_TEXT[line.kind]
-                )}
-                key={`${index}-${line.text}`}
-              >
+              <span className={cn(PREVIEW_DIFF_LINE_BASE, DIFF_KIND_TINT[line.kind])} key={`${index}-${line.text}`}>
                 {rowTokens.length > 0
                   ? rowTokens.map((token, tokenIndex) => (
                       <span key={`${tokenIndex}-${token.offset}`} style={tokenStyle(token)}>
@@ -368,24 +361,6 @@ function PreviewDiffRows({
   )
 }
 
-const MAX_CHUNK_TOKEN_CACHE = 120
-const chunkTokenCache = new Map<string, ThemedToken[][]>()
-
-function setChunkTokensCached(key: string, value: ThemedToken[][]): void {
-  chunkTokenCache.delete(key)
-  chunkTokenCache.set(key, value)
-
-  while (chunkTokenCache.size > MAX_CHUNK_TOKEN_CACHE) {
-    const oldest = chunkTokenCache.keys().next().value
-
-    if (oldest === undefined) {
-      break
-    }
-
-    chunkTokenCache.delete(oldest)
-  }
-}
-
 function TokenizedDiffBody({
   afterLines,
   beforeLines,
@@ -401,72 +376,18 @@ function TokenizedDiffBody({
   language: string
   lines: DiffLine[]
 }) {
+  const code = React.useMemo(() => lines.map(line => line.text).join('\n'), [lines])
   const theme = useThemeName()
-  const activeChunks = React.useMemo(
-    () => (chunked ? (chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)) : []),
-    [chunked, chunks, lines]
-  )
-  const fullCode = React.useMemo(() => (chunked ? '' : lines.map(line => line.text).join('\n')), [chunked, lines])
   const [tokens, setTokens] = React.useState<ThemedToken[][] | null>(null)
-  const [tokensByChunk, setTokensByChunk] = React.useState<Record<number, ThemedToken[][]>>({})
 
   React.useEffect(() => {
     let cancelled = false
 
-    if (chunked) {
-      const cachedMap: Record<number, ThemedToken[][]> = {}
-      const missing: Array<{ cacheKey: string; code: string; start: number }> = []
-
-      for (const chunk of activeChunks) {
-        const chunkCode = chunk.lines.map(line => line.text).join('\n')
-        const cacheKey = `${language}:${theme}:${chunkCode}`
-        const hit = chunkTokenCache.get(cacheKey)
-
-        if (hit) {
-          chunkTokenCache.delete(cacheKey)
-          chunkTokenCache.set(cacheKey, hit)
-          cachedMap[chunk.start] = hit
-        } else {
-          missing.push({ cacheKey, code: chunkCode, start: chunk.start })
-        }
-      }
-
-      setTokensByChunk(cachedMap)
-
-      if (missing.length === 0) {
-        return
-      }
-
-      void import('./shiki-core')
-        .then(async ({ codeToTokens }) => {
-          const resolved: Record<number, ThemedToken[][]> = {}
-
-          for (const item of missing) {
-            if (cancelled) {
-              return
-            }
-
-            const result = await codeToTokens(item.code, { lang: language, theme })
-            setChunkTokensCached(item.cacheKey, result.tokens)
-            resolved[item.start] = result.tokens
-          }
-
-          if (!cancelled) {
-            setTokensByChunk(prev => ({ ...prev, ...resolved }))
-          }
-        })
-        .catch(() => undefined)
-
-      return () => {
-        cancelled = true
-      }
-    }
-
     setTokens(null)
-    // Dynamic import so the shiki core chunk stays off the cold-start
+    // Dynamic import so the multi-MB shiki chunk stays off the cold-start
     // path — this effect only runs once a highlightable diff is on screen.
-    void import('./shiki-core')
-      .then(({ codeToTokens }) => codeToTokens(fullCode, { lang: language, theme }))
+    void import('shiki')
+      .then(({ codeToTokens }) => codeToTokens(code, { lang: language as BundledLanguage, theme }))
       .then(result => {
         if (!cancelled) {
           setTokens(result.tokens)
@@ -481,21 +402,29 @@ function TokenizedDiffBody({
     return () => {
       cancelled = true
     }
-  }, [activeChunks, chunked, fullCode, language, theme])
+  }, [code, language, theme])
+
+  if (!tokens) {
+    return chunked ? (
+      <PreviewDiffRows
+        afterLines={afterLines}
+        beforeLines={beforeLines}
+        chunks={chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)}
+      />
+    ) : (
+      <DiffBody lines={lines} />
+    )
+  }
 
   if (chunked) {
     return (
       <PreviewDiffRows
         afterLines={afterLines}
         beforeLines={beforeLines}
-        chunks={activeChunks}
-        tokensByChunk={tokensByChunk}
+        chunks={chunks ?? chunkLines(lines, PREVIEW_CHUNK_LINES)}
+        tokens={tokens}
       />
     )
-  }
-
-  if (!tokens) {
-    return <DiffBody lines={lines} />
   }
 
   return (
@@ -504,14 +433,7 @@ function TokenizedDiffBody({
         const rowTokens = tokens[index] ?? []
 
         return (
-          <span
-            className={cn(
-              PREVIEW_DIFF_LINE_BASE,
-              DIFF_KIND_TINT[line.kind],
-              rowTokens.length === 0 && DIFF_KIND_TEXT[line.kind]
-            )}
-            key={`${index}-${line.text}`}
-          >
+          <span className={cn(PREVIEW_DIFF_LINE_BASE, DIFF_KIND_TINT[line.kind])} key={`${index}-${line.text}`}>
             {rowTokens.length > 0
               ? rowTokens.map((token, tokenIndex) => (
                   <span key={`${tokenIndex}-${token.offset}`} style={tokenStyle(token)}>
@@ -549,10 +471,18 @@ function SyntaxDiff({ language, lines }: { language: string; lines: DiffLine[] }
   // The Shiki hook lives in a lazily-loaded module (syntax-diff.tsx) so the
   // multi-MB shiki chunk stays off the cold-start path. Until it (and the
   // highlight itself) resolves, show the plain colored diff — no flash.
+  //
+  // A rejected dynamic import (e.g. a packaged app whose renderer window is
+  // pointed at the asar copy of dist/ while the chunk only exists in
+  // app.asar.unpacked, #93479) throws past Suspense, which only covers the
+  // pending state. Without a local boundary that throw reaches the workspace
+  // ContribBoundary and blanks the whole pane instead of just this diff.
   return (
-    <React.Suspense fallback={<DiffBody lines={lines} />}>
-      <LazySyntaxDiff language={language} lines={lines} />
-    </React.Suspense>
+    <ErrorBoundary fallback={() => <DiffBody lines={lines} />} label="syntax-diff">
+      <React.Suspense fallback={<DiffBody lines={lines} />}>
+        <LazySyntaxDiff language={language} lines={lines} />
+      </React.Suspense>
+    </ErrorBoundary>
   )
 }
 
@@ -676,12 +606,19 @@ export function FileDiffPanel({
   const visibleLineChunks = lineChunks.slice(startChunk, endChunk + 1)
 
   const language = shikiLanguageForFilename(path)
-  const combinedText = React.useMemo(() => lines.map(line => line.text).join('\n'), [lines])
-  const canHighlight = Boolean(language) && !exceedsHighlightBudget(combinedText)
+  const canHighlight = Boolean(language) && !exceedsHighlightBudget(fullText ?? diff)
   const windowed = showLineNumbers || virtualized
+  // Edit-tool cards open their diff by default, so a session full of file edits
+  // used to tokenize every diff in the loaded window on each switch (seconds of
+  // Shiki on the click path). The compact card keeps the plain colored rows
+  // until it is first on screen. Windowed panels are unchanged: they mount only
+  // the visible rows but still tokenize the whole diff.
+  const boxRef = React.useRef<HTMLDivElement>(null)
+  const seen = useSeenOnce(boxRef, canHighlight && !windowed)
 
   // Windowed: we own fixed-height rows and render only the visible chunks, so a
-  // large diff never mounts (or Shiki-highlights) every line. Compact tool cards
+  // large diff never mounts every line (TokenizedDiffBody still tokenizes the
+  // whole diff once). Compact tool cards
   // are small/clamped, so they let Shiki own the rows (SyntaxDiff).
   const windowedBody = canHighlight ? (
     <TokenizedDiffBody
@@ -696,7 +633,7 @@ export function FileDiffPanel({
     <PreviewDiffRows afterLines={afterRows} beforeLines={beforeRows} chunks={visibleLineChunks} />
   )
 
-  const compactBody = !canHighlight ? (
+  const compactBody = !canHighlight || !seen ? (
     <DiffBody lines={lines} />
   ) : fullText != null ? (
     <TokenizedDiffBody language={language} lines={lines} />
@@ -706,7 +643,7 @@ export function FileDiffPanel({
 
   if (!windowed) {
     return (
-      <div className={cn(DIFF_BOX_CLASS, className)} data-selectable-text="true" data-slot="file-diff-panel">
+      <div className={cn(DIFF_BOX_CLASS, className)} data-slot="file-diff-panel" ref={boxRef}>
         {compactBody}
       </div>
     )
@@ -718,18 +655,21 @@ export function FileDiffPanel({
   // a left column; the scroller owns scroll so the overview ruler (an absolute
   // sibling) stays viewport-fixed.
   return (
-    <div
-      className={cn(DIFF_BOX_CLASS, 'relative flex flex-col overflow-hidden', className)}
-      data-slot="file-diff-panel"
-    >
+    <div className={cn(DIFF_BOX_CLASS, 'relative overflow-hidden', className)} data-slot="file-diff-panel">
       <div
-        className={cn('min-h-0 flex-auto overflow-auto', showLineNumbers && 'pr-2.5')}
+        className={cn('absolute inset-0 overflow-auto', showLineNumbers && 'pr-2.5')}
         onScroll={onScroll}
         ref={scrollerRef}
       >
         {showLineNumbers ? (
           <div className="grid min-w-max grid-cols-[auto_minmax(0,1fr)]">
-            <div className="select-none py-3 text-muted-foreground/55">
+            <div
+              className="sticky left-0 z-1 select-none bg-(--ui-editor-surface-background) py-3 text-muted-foreground/55"
+              // Masks the code scrolling horizontally beneath it, so it has to
+              // stay opaque when window glass thins the field. See
+              // `[data-glass-opaque]` in styles.css.
+              data-glass-opaque=""
+            >
               {beforeRows > 0 && <div aria-hidden style={{ height: beforeRows * PREVIEW_LINE_PX }} />}
               {visibleLineChunks.map(chunk => (
                 <div className="block" key={chunk.start}>
@@ -749,14 +689,10 @@ export function FileDiffPanel({
               ))}
               {afterRows > 0 && <div aria-hidden style={{ height: afterRows * PREVIEW_LINE_PX }} />}
             </div>
-            <div className="min-w-0 py-3" data-selectable-text="true">
-              {windowedBody}
-            </div>
+            <div className="min-w-0">{windowedBody}</div>
           </div>
         ) : (
-          <div className="min-w-0" data-selectable-text="true">
-            {windowedBody}
-          </div>
+          <div className="min-w-0">{windowedBody}</div>
         )}
       </div>
       <DiffOverviewRuler lines={lines} />

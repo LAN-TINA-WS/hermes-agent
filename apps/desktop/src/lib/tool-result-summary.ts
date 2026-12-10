@@ -1,8 +1,6 @@
 // Heuristic JSON → human summary for tool results. Default view; technical
 // mode still gets the raw JSON section.
 
-import { TRANSLATIONS } from '@/i18n/catalog'
-import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { capitalize, normalize } from '@/lib/text'
 
 const WRAPPER_KEYS = ['data', 'result', 'output', 'response', 'payload'] as const
@@ -62,12 +60,7 @@ const titleCase = (k: string) =>
     .map(capitalize)
     .join(' ')
 
-function toolSummaryCopy() {
-  return TRANSLATIONS[getRuntimeI18nLocale()].assistantExtras.tool
-}
-
-const formatItemsCount = (n: number) => toolSummaryCopy().summaryItemsCount(n)
-const formatFieldsCount = (n: number) => toolSummaryCopy().summaryFieldsCount(n)
+const pluralize = (n: number, noun: string) => `${n} ${noun}${n === 1 ? '' : 's'}`
 
 function clipInline(value: string, max = 180): string {
   const c = value.replace(/\s+/g, ' ').trim()
@@ -129,7 +122,7 @@ function summarizeScalar(v: unknown): string {
 
 function summarizeRecordInline(record: Json, depth: number): string {
   if (depth > 3) {
-    return formatFieldsCount(Object.keys(record).length)
+    return pluralize(Object.keys(record).length, 'field')
   }
 
   const title = firstString(record, ['title', 'name', 'path', 'file', 'filepath', 'url', 'href', 'link', 'id'])
@@ -158,7 +151,7 @@ function summarizeRecordInline(record: Json, depth: number): string {
     .filter(Boolean)
     .slice(0, 2)
 
-  return pairs.length ? pairs.join(' · ') : formatFieldsCount(Object.keys(record).length)
+  return pairs.length ? pairs.join(' · ') : pluralize(Object.keys(record).length, 'field')
 }
 
 function summarizeListItem(item: unknown, depth: number): string {
@@ -177,7 +170,7 @@ function summarizeListItem(item: unknown, depth: number): string {
   }
 
   if (Array.isArray(v)) {
-    return formatItemsCount(v.length)
+    return pluralize(v.length, 'item')
   }
 
   if (isRecord(v)) {
@@ -212,7 +205,7 @@ function formatFieldValue(value: unknown, depth: number): string {
 
     const first = summarizeListItem(v[0], depth + 1)
 
-    return first ? `${formatItemsCount(v.length)} (${first})` : formatItemsCount(v.length)
+    return first ? `${pluralize(v.length, 'item')} (${first})` : pluralize(v.length, 'item')
   }
 
   if (isRecord(v)) {
@@ -243,7 +236,7 @@ function formatArraySummary(value: unknown[], depth: number): string {
 
   if (value.length > max) {
     const remaining = value.length - max
-    lines.push(toolSummaryCopy().summaryMoreItems(remaining))
+    lines.push(`- … ${remaining} more ${remaining === 1 ? 'item' : 'items'}`)
   }
 
   return lines.join('\n')
@@ -289,7 +282,7 @@ function formatRecordSummary(record: Json, depth: number): string {
 
   if (candidates.length > lines.length) {
     const remaining = candidates.length - lines.length
-    lines.push(toolSummaryCopy().summaryMoreFields(remaining))
+    lines.push(`- … ${remaining} more ${remaining === 1 ? 'field' : 'fields'}`)
   }
 
   return lines.join('\n')
@@ -382,7 +375,7 @@ function hasErrorSignal(record: Json): boolean {
   return (
     record.success === false ||
     record.ok === false ||
-    /\b(error|failed|failure|fatal|exception)\b/i.test(status) ||
+    /^(error|failed|failure|fatal|exception)$/i.test(status.trim()) ||
     ERROR_KEYS.some(k => hasMeaningfulErrorValue(record[k]))
   )
 }
@@ -409,7 +402,7 @@ function valueErrorText(value: unknown): string {
   return ''
 }
 
-function findNestedError(value: unknown, depth: number, seen: Set<unknown>): string {
+function findNestedError(value: unknown, depth: number, seen: Set<unknown>, failed = false): string {
   if (depth > 5) {
     return ''
   }
@@ -424,7 +417,7 @@ function findNestedError(value: unknown, depth: number, seen: Set<unknown>): str
 
   if (Array.isArray(v)) {
     for (const item of v) {
-      const nested = findNestedError(item, depth + 1, seen)
+      const nested = findNestedError(item, depth + 1, seen, failed)
 
       if (nested) {
         return nested
@@ -435,6 +428,10 @@ function findNestedError(value: unknown, depth: number, seen: Set<unknown>): str
   }
 
   const record = v as Json
+
+  if (record.success === true || record.ok === true) {
+    return ''
+  }
 
   for (const k of ERROR_KEYS) {
     if (!hasMeaningfulErrorValue(record[k])) {
@@ -456,8 +453,13 @@ function findNestedError(value: unknown, depth: number, seen: Set<unknown>): str
     }
   }
 
-  for (const k of [...ERROR_KEYS, ...WRAPPER_KEYS, 'details', 'meta']) {
-    const nested = findNestedError(record[k], depth + 1, seen)
+  // Returned data and stdout can describe failures without the tool failing.
+  // Only unwrap them to explain a failure already declared by the envelope.
+  const failureDeclared = failed || hasErrorSignal(record)
+  const nestedKeys = failureDeclared ? [...ERROR_KEYS, ...WRAPPER_KEYS, 'details'] : ERROR_KEYS
+
+  for (const k of nestedKeys) {
+    const nested = findNestedError(record[k], depth + 1, seen, failureDeclared)
 
     if (nested) {
       return nested

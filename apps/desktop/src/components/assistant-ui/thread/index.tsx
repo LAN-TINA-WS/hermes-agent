@@ -1,10 +1,15 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import './redesign.css'
 
+import { useStore } from '@nanostores/react'
+import { createContext, memo, useCallback, useContext, useMemo, useRef, useState } from 'react'
+
+import { ChatEmptySlot } from '@/components/assistant-ui/chat-empty-slot'
 import { AssistantMessage } from '@/components/assistant-ui/thread/assistant-message'
 import { ThreadMessageList } from '@/components/assistant-ui/thread/list'
 import { BackgroundResumeNotice, CenteredThreadSpinner } from '@/components/assistant-ui/thread/status'
 import { SystemMessage } from '@/components/assistant-ui/thread/system-message'
 import { ThreadTimeline } from '@/components/assistant-ui/thread/timeline'
+import { useTranscriptWindow } from '@/components/assistant-ui/thread/transcript-window'
 import { type RestoreMessageTarget } from '@/components/assistant-ui/thread/types'
 import { UserEditComposer } from '@/components/assistant-ui/thread/user-edit-composer'
 import { UserMessage } from '@/components/assistant-ui/thread/user-message'
@@ -12,9 +17,26 @@ import { Intro, type IntroProps } from '@/components/chat/intro'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import type { HermesGateway } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { $webappSignedOut } from '@/store/boot'
 import { notifyError } from '@/store/notifications'
 
 type ThreadLoadingState = 'response' | 'session'
+
+interface ThreadEditContextValue {
+  cwd: string | null
+  gateway: HermesGateway | null
+  sessionId: string | null
+}
+
+// Edit-composer context. The composer only exists while a message is being
+// edited, and it mounts deep inside the memo'd ThreadMessageList, so the
+// edit context can neither ride the component-map memo deps (that remints
+// the component types on every session switch and remounts the outgoing
+// transcript) nor sit in a render-time ref (a mounted composer never
+// re-reads it when a same-session change leaves every list prop
+// referentially equal). Context solves both: the component type stays
+// stable, and a changed value propagates straight to the mounted consumer.
+const ThreadEditContext = createContext<ThreadEditContextValue>({ cwd: null, gateway: null, sessionId: null })
 
 interface ThreadProps {
   clampToComposer?: boolean
@@ -26,8 +48,12 @@ interface ThreadProps {
   onCancel?: () => Promise<void> | void
   onDismissError?: (messageId: string) => void
   onRestoreToMessage?: (messageId: string, target?: RestoreMessageTarget) => Promise<void> | void
+  /** Reload from a failed-turn notice's anchor. The prompt action re-admits the
+   *  turn it closes (prompt + original attachment refs), never a newer one. */
+  onRetryFailedTurn?: (parentId: string | null) => Promise<void> | void
   sessionId?: string | null
   sessionKey?: string | null
+  scrollProfile?: string
 }
 
 // memo'd on purpose, and load-bearing for session-switch cost. ChatView
@@ -47,42 +73,44 @@ export const Thread = memo(function Thread({
   onCancel,
   onDismissError,
   onRestoreToMessage,
+  onRetryFailedTurn,
   sessionId = null,
+  scrollProfile,
   sessionKey
 }: ThreadProps) {
   const { t } = useI18n()
   const copy = t.assistant.thread
+  const { isHistorical } = useTranscriptWindow()
+  // A signed-out Webapp tab keeps no conversation on the page under its sign-in view; the
+  // messages mount again from the session once the tab signs back in.
+  const signedOut = useStore($webappSignedOut)
+
+  if (isHistorical) {
+    onBranchInNewChat = undefined
+    onCancel = undefined
+    onDismissError = undefined
+    onRestoreToMessage = undefined
+    onRetryFailedTurn = undefined
+  }
 
   const [restoreConfirmTarget, setRestoreConfirmTarget] = useState<
     (RestoreMessageTarget & { messageId: string }) | null
   >(null)
 
-  // Clear any open restore confirmation when switching sessions so Confirm
-  // cannot invoke onRestoreToMessage against the newly active session.
-  useEffect(() => {
-    setRestoreConfirmTarget(null)
-  }, [sessionId, sessionKey])
-
   const closeRestoreConfirm = useCallback(() => setRestoreConfirmTarget(null), [])
 
   const confirmRestore = useCallback(() => {
     if (!restoreConfirmTarget || !onRestoreToMessage) {
-      throw new Error(t.chatExtras.restoreUnavailable)
+      throw new Error('Restore is unavailable for this message.')
     }
 
     const { messageId, text, userOrdinal } = restoreConfirmTarget
 
     closeRestoreConfirm()
     void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
-      notifyError(error, t.chatExtras.restoreFailed)
+      notifyError(error, 'Restore failed')
     })
-  }, [
-    closeRestoreConfirm,
-    onRestoreToMessage,
-    restoreConfirmTarget,
-    t.chatExtras.restoreFailed,
-    t.chatExtras.restoreUnavailable
-  ])
+  }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget])
 
   const requestRestoreConfirm = useCallback((messageId: string, target: RestoreMessageTarget) => {
     setRestoreConfirmTarget({ messageId, ...target })
@@ -99,62 +127,69 @@ export const Thread = memo(function Thread({
   // Stop button, the restore-confirm affordance). Assigned during render
   // (the useStoreSelector pattern) so the ref never lags a render.
   //
-  // cwd / gateway / sessionId ride the same ref for the same reason, and it
-  // is load-bearing on the hot path: all three change on EVERY session
-  // switch, so listing them as deps re-minted these types mid-switch and
-  // remounted the entire OUTGOING transcript — thousands of renders of a
-  // thread that was about to be replaced, all of it before the resume RPC
-  // had even been sent. They are read inside the edit composer (which only
-  // exists while a message is being edited), never during a plain render,
-  // so a ref read is always current by the time it matters.
-  const callbacksRef = useRef({ onBranchInNewChat, onCancel, onDismissError, onRestoreToMessage })
-  callbacksRef.current = { onBranchInNewChat, onCancel, onDismissError, onRestoreToMessage }
+  // cwd / gateway / sessionId stay OUT of the memo deps for the same
+  // reason: all three change on EVERY session switch, so listing them
+  // re-minted these types mid-switch and remounted the entire OUTGOING
+  // transcript — thousands of renders of a thread that was about to be
+  // replaced, all of it before the resume RPC had even been sent. They
+  // reach the edit composer through ThreadEditContext instead (see above).
+  const callbacksRef = useRef({ onBranchInNewChat, onCancel, onDismissError, onRestoreToMessage, onRetryFailedTurn })
+  callbacksRef.current = { onBranchInNewChat, onCancel, onDismissError, onRestoreToMessage, onRetryFailedTurn }
 
-  const editContextRef = useRef({ cwd, gateway, sessionId })
-  editContextRef.current = { cwd, gateway, sessionId }
+  // Only changes identity when one of the three values does, so Thread
+  // re-renders for unrelated reasons never re-render the composer.
+  const editContext = useMemo(() => ({ cwd, gateway, sessionId }), [cwd, gateway, sessionId])
 
   const hasBranchInNewChat = Boolean(onBranchInNewChat)
   const hasCancel = Boolean(onCancel)
   const hasDismissError = Boolean(onDismissError)
   const hasRestoreToMessage = Boolean(onRestoreToMessage)
+  const hasRetryFailedTurn = Boolean(onRetryFailedTurn)
 
-  const messageComponents = useMemo(() => {
-    const stableOnBranchInNewChat = hasBranchInNewChat
-      ? (messageId: string) => callbacksRef.current.onBranchInNewChat?.(messageId)
-      : undefined
+  const messageComponents = useMemo(
+    () => ({
+      AssistantMessage: () => (
+        <AssistantMessage
+          onBranchInNewChat={
+            hasBranchInNewChat ? messageId => callbacksRef.current.onBranchInNewChat?.(messageId) : undefined
+          }
+          onDismissError={hasDismissError ? messageId => callbacksRef.current.onDismissError?.(messageId) : undefined}
+        />
+      ),
+      SystemMessage: () => (
+        <SystemMessage
+          onRetryFailedTurn={
+            hasRetryFailedTurn ? parentId => callbacksRef.current.onRetryFailedTurn?.(parentId) : undefined
+          }
+        />
+      ),
+      UserEditComposer: () => {
+        const { cwd: editCwd, gateway: editGateway, sessionId: editSessionId } = useContext(ThreadEditContext)
 
-    const stableOnDismissError = hasDismissError
-      ? (messageId: string) => callbacksRef.current.onDismissError?.(messageId)
-      : undefined
+        return <UserEditComposer cwd={editCwd} gateway={editGateway} sessionId={editSessionId} />
+      },
+      UserMessage: () => (
+        <UserMessage
+          onCancel={hasCancel ? () => callbacksRef.current.onCancel?.() : undefined}
+          onRequestRestoreConfirm={hasRestoreToMessage ? requestRestoreConfirm : undefined}
+        />
+      )
+    }),
+    [hasBranchInNewChat, hasCancel, hasDismissError, hasRestoreToMessage, hasRetryFailedTurn, requestRestoreConfirm]
+  )
 
-    const stableOnCancel = hasCancel ? () => callbacksRef.current.onCancel?.() : undefined
-    const stableOnRequestRestoreConfirm = hasRestoreToMessage ? requestRestoreConfirm : undefined
+  // Core's splash belongs to a fresh draft; a session that exists but has
+  // nothing in it yet gets whichever plugin owns it. The slot often renders
+  // nothing, which costs an empty container — harmless, since there is no
+  // content to lay out until the first message swaps this branch out.
+  const emptyBody = intro ? <Intro {...intro} /> : sessionId ? <ChatEmptySlot sessionId={sessionId} /> : null
 
-    const ThreadAssistantMessage = memo(function ThreadAssistantMessage() {
-      return <AssistantMessage onBranchInNewChat={stableOnBranchInNewChat} onDismissError={stableOnDismissError} />
-    })
-
-    const ThreadUserEditComposer = () => {
-      const { cwd: editCwd, gateway: editGateway, sessionId: editSessionId } = editContextRef.current
-
-      return <UserEditComposer cwd={editCwd} gateway={editGateway} sessionId={editSessionId} />
-    }
-
-    const ThreadUserMessage = memo(function ThreadUserMessage() {
-      return <UserMessage onCancel={stableOnCancel} onRequestRestoreConfirm={stableOnRequestRestoreConfirm} />
-    })
-
-    return {
-      AssistantMessage: ThreadAssistantMessage,
-      SystemMessage,
-      UserEditComposer: ThreadUserEditComposer,
-      UserMessage: ThreadUserMessage
-    }
-  }, [hasBranchInNewChat, hasCancel, hasDismissError, hasRestoreToMessage, requestRestoreConfirm])
-
-  const emptyPlaceholder = intro ? (
-    <div className="flex min-h-0 w-full flex-col items-center justify-center pt-[var(--composer-measured-height)]">
-      <Intro {...intro} />
+  const emptyPlaceholder = emptyBody ? (
+    <div
+      className="flex min-h-0 w-full flex-col items-center justify-center pt-[var(--composer-measured-height)]"
+      data-chat-empty-host={intro ? undefined : ''}
+    >
+      {emptyBody}
     </div>
   ) : undefined
 
@@ -166,25 +201,37 @@ export const Thread = memo(function Thread({
   const loadingIndicator = useMemo(() => <BackgroundResumeNotice />, [])
 
   return (
-    <div className="relative grid h-full min-h-0 max-w-full grid-rows-[minmax(0,1fr)] overflow-hidden bg-transparent contain-[layout_paint]">
-      <ThreadMessageList
-        clampToComposer={clampToComposer}
-        components={messageComponents}
-        emptyPlaceholder={emptyPlaceholder}
-        loadingIndicator={loadingIndicator}
-        sessionKey={sessionKey}
-      />
-      {loading === 'session' && <CenteredThreadSpinner />}
-      <ThreadTimeline />
-      <ConfirmDialog
-        confirmLabel={copy.restoreConfirm}
-        description={copy.restoreBody}
-        destructive
-        onClose={closeRestoreConfirm}
-        onConfirm={confirmRestore}
-        open={Boolean(restoreConfirmTarget)}
-        title={copy.restoreTitle}
-      />
-    </div>
+    <ThreadEditContext.Provider value={editContext}>
+      <div
+        className="relative grid h-full min-h-0 max-w-full grid-rows-[minmax(0,1fr)] overflow-hidden bg-transparent contain-[layout_paint]"
+        data-slot="thread"
+      >
+        {!signedOut && (
+          <>
+            <ThreadMessageList
+              clampToComposer={clampToComposer}
+              components={messageComponents}
+              emptyPlaceholder={emptyPlaceholder}
+              loadingIndicator={loadingIndicator}
+              scrollProfile={scrollProfile}
+              sessionId={sessionId}
+              sessionKey={sessionKey}
+              sessionLoading={loading === 'session'}
+            />
+            {loading === 'session' && <CenteredThreadSpinner />}
+            <ThreadTimeline />
+          </>
+        )}
+        <ConfirmDialog
+          confirmLabel={copy.restoreConfirm}
+          description={copy.restoreBody}
+          destructive
+          onClose={closeRestoreConfirm}
+          onConfirm={confirmRestore}
+          open={Boolean(restoreConfirmTarget)}
+          title={copy.restoreTitle}
+        />
+      </div>
+    </ThreadEditContext.Provider>
   )
 })

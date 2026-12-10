@@ -1,27 +1,9 @@
-import { createContext, useContext } from 'react'
+import { memo } from 'react'
 
 import type { LayoutNode } from '../model'
 
 import { TreeGroup } from './tree-group'
 import { TreeSplit } from './tree-split'
-
-/** True while an ancestor split wrapper is animating a pull-collapse exit.
- *  Lets nested splits freeze their visible children and lets nested `TreeGroup`s
- *  keep their last active pane mounted inside the shrinking/fading container
- *  instead of blanking out on frame 0 when panes also enter `$hiddenTreePanes`. */
-export const TreeLeavingContext = createContext(false)
-
-/** True while an ancestor split wrapper is animating a push-expand enter, so
- *  nested splits skip redundant inner axis animations and slide as one unit. */
-export const TreeEnteringContext = createContext(false)
-
-export function useTreeLeaving(): boolean {
-  return useContext(TreeLeavingContext)
-}
-
-export function useTreeEntering(): boolean {
-  return useContext(TreeEnteringContext)
-}
 
 /** Dispatch a layout node to its renderer — the split/group recursion point.
  *  `root` marks the tree's top split (side collapse applies only there).
@@ -31,39 +13,42 @@ export function useTreeEntering(): boolean {
  *  `parentAxis` is the containing split's orientation — a group collapses
  *  ALONG that axis, so it picks the minimized form (row → vertical rail,
  *  column → horizontal header). `railSide` is which half of that row the
- *  child sits in — the rail's divider stroke faces the content side. */
-export function TreeNode({
-  entering,
-  leaving,
+ *  child sits in — the rail's divider stroke faces the content side.
+ *
+ *  Memoized at the recursion boundary: a side toggle re-renders the root split,
+ *  but a subtree whose node and edge props did not change has nothing to say.
+ *  Without this, every ⌘B/⌘J or rail-panel click re-rendered the whole chat and
+ *  session list under the tree, which is what made opening the sidebar feel
+ *  like a freeze. */
+export const TreeNode = memo(function TreeNode({
   node,
   parentAxis,
   railSide,
   root,
-  rootRow
+  rootRow,
+  topEdge = false,
+  leftEdge = false,
+  rightEdge = false
 }: {
-  entering?: boolean
-  leaving?: boolean
   node: LayoutNode
   parentAxis?: 'column' | 'row'
   railSide?: 'left' | 'right'
   root?: boolean
   rootRow?: boolean
+  topEdge?: boolean
+  leftEdge?: boolean
+  rightEdge?: boolean
 }) {
-  const parentLeaving = useContext(TreeLeavingContext)
-  const parentEntering = useContext(TreeEnteringContext)
-  const effectiveLeaving = Boolean(leaving || parentLeaving)
-  const effectiveEntering = Boolean(entering || parentEntering)
-
-  const content =
-    node.type === 'split' ? (
-      <TreeSplit node={node} root={root} rootRow={rootRow} />
-    ) : (
-      <TreeGroup leaving={effectiveLeaving} node={node} parentAxis={parentAxis} railSide={railSide} />
-    )
-
-  return (
-    <TreeEnteringContext.Provider value={effectiveEntering}>
-      <TreeLeavingContext.Provider value={effectiveLeaving}>{content}</TreeLeavingContext.Provider>
-    </TreeEnteringContext.Provider>
+  return node.type === 'split' ? (
+    <TreeSplit leftEdge={leftEdge} node={node} rightEdge={rightEdge} root={root} rootRow={rootRow} topEdge={topEdge} />
+  ) : (
+    <TreeGroup
+      leftEdge={leftEdge}
+      node={node}
+      parentAxis={parentAxis}
+      railSide={railSide}
+      rightEdge={rightEdge}
+      topEdge={topEdge}
+    />
   )
-}
+})

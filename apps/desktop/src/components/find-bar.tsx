@@ -1,12 +1,11 @@
 import { useStore } from '@nanostores/react'
-import { AnimatePresence, motion } from 'motion/react'
 import { useEffect, useRef, useState } from 'react'
 import { useLocation } from 'react-router'
 
+import { appViewForPath, isOverlayView } from '@/app/routes'
 import { Tip } from '@/components/ui/tooltip'
 import { useI18n } from '@/i18n'
 import { findBarKeyAction, formatMatchLabel } from '@/lib/find-in-page'
-import { MOTION_EASE_IN, MOTION_EASE_OUT, motionSec } from '@/lib/motion'
 import { cn } from '@/lib/utils'
 import {
   $findInPage,
@@ -16,6 +15,7 @@ import {
   initFindInPageListener,
   setFindQuery
 } from '@/store/find-in-page'
+import { usePortalShell } from '@/store/shell-variant'
 
 /**
  * Find-in-page overlay (⌘F).
@@ -36,10 +36,13 @@ import {
  */
 export function FindBar() {
   const { t } = useI18n()
-  const { active, query, matchOrdinal, matchCount } = useStore($findInPage)
+  const { active, query, matchOrdinal, matchCount, focusRequest } = useStore($findInPage)
   const inputRef = useRef<HTMLInputElement>(null)
+  const nativeSearchRequestRef = useRef(0)
   const [localQuery, setLocalQuery] = useState('')
+  const [filesPaneRight, setFilesPaneRight] = useState<number | null>(null)
   const { pathname } = useLocation()
+  const portal = usePortalShell()
 
   // Navigating away (opening another session, a settings page, …) closes the
   // bar and clears the native highlight. Electron's findInPage selection is
@@ -55,18 +58,108 @@ export function FindBar() {
     return () => closeFindBar()
   }, [pathname])
 
-  // Focus input when find bar opens.
+  // Focus the input when the bar opens, and again when ⌘F repeats while it is
+  // already visible. focusRequest is the only thing that changes on a repeat
+  // open; active stays true, so it cannot be the sole dependency.
   useEffect(() => {
     if (active) {
-      setLocalQuery('')
+      // A repeat open must keep the typed query. Clearing here would wipe the
+      // input the store just preserved.
+      if (focusRequest === 0) {
+        setLocalQuery('')
+      }
+
       // Small delay so the DOM paints the input before we focus.
-      const id = requestAnimationFrame(() => inputRef.current?.focus())
+      const id = requestAnimationFrame(() => {
+        inputRef.current?.focus()
+
+        // Select the existing query so the next keystroke replaces it, matching
+        // Chrome / Safari / VS Code. A first open has nothing to select.
+        if (focusRequest > 0) {
+          inputRef.current?.select()
+        }
+      })
 
       return () => cancelAnimationFrame(id)
     }
 
     return undefined
-  }, [active])
+  }, [active, focusRequest])
+
+  // The files pane (right sidebar, `aside[aria-label="Right sidebar"]`) is a
+  // floating right rail. The find bar is `fixed right-4` by default, which
+  // would cover the files pane's header + first rows when it is open. Measure
+  // the pane's live rect and park the bar just left of it instead.
+  //
+  // The pane can open, close, or be drag-resized *while the bar is open* (its
+  // visibility lives in the contrib workspace registry, not a store we can
+  // subscribe to from here), so a window `resize` listener alone is not
+  // enough: a ResizeObserver tracks width drags of the current aside, and a
+  // body-scoped MutationObserver catches the aside mounting/unmounting and
+  // re-attaches the ResizeObserver to the new node. All paths coalesce into
+  // one rAF-batched measure; everything tears down when the bar closes.
+  useEffect(() => {
+    if (!active) {
+      setFilesPaneRight(null)
+
+      return undefined
+    }
+
+    let rafId: null | number = null
+    let observedAside: Element | null = null
+
+    const resizeObserver = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => scheduleMeasure())
+
+    const measure = () => {
+      rafId = null
+      const aside = document.querySelector('aside[aria-label="Right sidebar"]')
+
+      // The aside can be replaced wholesale (pane closed and reopened, panes
+      // flipped) — retarget the ResizeObserver whenever its identity changes.
+      if (aside !== observedAside) {
+        if (observedAside) {
+          resizeObserver?.unobserve(observedAside)
+        }
+
+        if (aside) {
+          resizeObserver?.observe(aside)
+        }
+
+        observedAside = aside
+      }
+
+      const rect = aside?.getBoundingClientRect()
+
+      if (rect && rect.width > 0 && rect.left < window.innerWidth) {
+        setFilesPaneRight(window.innerWidth - rect.left)
+      } else {
+        setFilesPaneRight(null)
+      }
+    }
+
+    const scheduleMeasure = () => {
+      rafId ??= requestAnimationFrame(measure)
+    }
+
+    // Catches the pane opening/closing while the bar is up. Scoped to
+    // childList mutations only (no attributes/characterData), and the bar is
+    // a transient overlay, so the observer lives only for the find session.
+    const mutationObserver = new MutationObserver(scheduleMeasure)
+    mutationObserver.observe(document.body, { childList: true, subtree: true })
+
+    measure()
+    window.addEventListener('resize', scheduleMeasure)
+
+    return () => {
+      window.removeEventListener('resize', scheduleMeasure)
+      mutationObserver.disconnect()
+      resizeObserver?.disconnect()
+
+      if (rafId != null) {
+        cancelAnimationFrame(rafId)
+      }
+    }
+  }, [active, pathname])
 
   // Subscribe to found-in-page results from the main process. Refcounted in
   // the store, so a remount (connection re-home) can't stack listeners; the
@@ -76,11 +169,49 @@ export function FindBar() {
 
   // Debounce search — fire findInPage 200ms after the user stops typing.
   useEffect(() => {
+    const requestId = ++nativeSearchRequestRef.current
+    const input = inputRef.current
+
     if (!active || !localQuery) {
+      if (input?.inert) {
+        input.inert = false
+      }
+
       return undefined
     }
 
-    const id = setTimeout(() => setFindQuery(localQuery), 200)
+    const id = setTimeout(() => {
+      if (!input) {
+        void setFindQuery(localQuery)
+
+        return
+      }
+
+      const hadFocus = document.activeElement === input
+      const selectionStart = input.selectionStart
+      const selectionEnd = input.selectionEnd
+
+      // The HTML inert contract excludes this truthful search control from
+      // find-in-page. Keep it inert until the IPC reply confirms Electron has
+      // started the request, then restore focus and selection.
+      input.inert = true
+
+      void setFindQuery(localQuery).finally(() => {
+        if (nativeSearchRequestRef.current !== requestId) {
+          return
+        }
+
+        input.inert = false
+
+        if (hadFocus && input.isConnected) {
+          input.focus({ preventScroll: true })
+
+          if (selectionStart !== null && selectionEnd !== null) {
+            input.setSelectionRange(selectionStart, selectionEnd)
+          }
+        }
+      })
+    }, 200)
 
     // Cleanup covers every exit: another keystroke, the bar closing, and
     // unmount. Nothing can fire a find after the bar is gone.
@@ -123,10 +254,7 @@ export function FindBar() {
     return () => window.removeEventListener('keydown', onKeyDown, { capture: true })
   }, [active])
 
-  const enterSec = motionSec(0.165)
-  const exitSec = motionSec(0.12)
-
-  if (!active && enterSec === 0) {
+  if (!active || isOverlayView(appViewForPath(pathname))) {
     return null
   }
 
@@ -136,7 +264,7 @@ export function FindBar() {
 
     // Empty query: clear highlights immediately rather than after the debounce.
     if (!value) {
-      setFindQuery('')
+      void setFindQuery('')
     }
   }
 
@@ -161,77 +289,78 @@ export function FindBar() {
 
   const matchLabel = formatMatchLabel(query, matchOrdinal, matchCount)
 
+  const barStyle = filesPaneRight != null ? { right: `calc(${filesPaneRight}px + 0.75rem)` } : undefined
+
   return (
-    <AnimatePresence>
-      {active && (
-        <motion.div
-          animate={{ opacity: 1, scale: 1, y: 0 }}
-          className={cn(
-            'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-height,0px)+0.5rem)] z-50',
-            'flex items-center gap-1 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1 shadow-md'
-          )}
-          data-native-motion="findbar"
-          exit={{ opacity: 0, scale: 0.97, transition: { duration: exitSec, ease: MOTION_EASE_IN }, y: -8 }}
-          initial={{ opacity: 0, scale: 0.97, y: -10 }}
-          key="find-bar"
-          role="search"
-          transition={{ duration: enterSec, ease: MOTION_EASE_OUT }}
-        >
-          <input
-            aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
-            className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) outline-none placeholder:text-(--ui-text-tertiary)"
-            onChange={onInput}
-            onKeyDown={onKeyDown}
-            placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
-            ref={inputRef}
-            type="text"
-            value={localQuery}
-          />
-
-          {matchLabel && (
-            <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
-              {matchLabel}
-            </span>
-          )}
-
-          <Tip label={t.findInPage.previous}>
-            <button
-              aria-label={t.findInPage.previous}
-              className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-              onClick={findPrevious}
-              type="button"
-            >
-              <svg height="12" viewBox="0 0 16 16" width="12">
-                <path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
-              </svg>
-            </button>
-          </Tip>
-
-          <Tip label={t.findInPage.next}>
-            <button
-              aria-label={t.findInPage.next}
-              className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-              onClick={findNext}
-              type="button"
-            >
-              <svg height="12" viewBox="0 0 16 16" width="12">
-                <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
-              </svg>
-            </button>
-          </Tip>
-
-          <button
-            aria-label={t.common.close}
-            className="flex h-5 w-5 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
-            onClick={closeFindBar}
-            type="button"
-          >
-            <svg height="10" viewBox="0 0 12 12" width="10">
-              <path d="M1 1l10 10M11 1L1 11" stroke="currentColor" strokeWidth="1.5" />
-            </svg>
-          </button>
-        </motion.div>
+    <div
+      className={cn(
+        // Floats BELOW the titlebar band (the root --titlebar-band-height: the
+        // bar mounts outside the shell subtree that scopes --titlebar-height).
+        // Inside the band it would sit under the native min/max/close overlay
+        // on Windows/Linux.
+        'pointer-events-auto fixed right-4 top-[calc(var(--titlebar-band-height)+0.5rem)] z-50',
+        // The redesign's taller band can still reach it with a drag region; no-drag keeps it clickable.
+        portal && '[-webkit-app-region:no-drag]',
+        'flex items-center gap-2 rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-surface-background) px-2 py-1.5 shadow-md'
       )}
-    </AnimatePresence>
+      data-slot="find-bar"
+      role="search"
+      style={barStyle}
+    >
+      <input
+        aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+        autoComplete="off"
+        className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+        onChange={onInput}
+        onKeyDown={onKeyDown}
+        placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+        ref={inputRef}
+        type="search"
+        value={localQuery}
+      />
+
+      {matchLabel && (
+        <span aria-live="polite" className="min-w-[3rem] text-center text-[0.6875rem] text-(--ui-text-tertiary)">
+          {matchLabel}
+        </span>
+      )}
+
+      <Tip label={t.findInPage.previous}>
+        <button
+          aria-label={t.findInPage.previous}
+          className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+          onClick={findPrevious}
+          type="button"
+        >
+          <svg height="14" viewBox="0 0 16 16" width="14">
+            <path d="M4 10l4-4 4 4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          </svg>
+        </button>
+      </Tip>
+
+      <Tip label={t.findInPage.next}>
+        <button
+          aria-label={t.findInPage.next}
+          className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+          onClick={findNext}
+          type="button"
+        >
+          <svg height="14" viewBox="0 0 16 16" width="14">
+            <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" strokeWidth="1.5" />
+          </svg>
+        </button>
+      </Tip>
+
+      <button
+        aria-label={t.common.close}
+        className="flex h-7 w-7 items-center justify-center rounded text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)"
+        onClick={closeFindBar}
+        type="button"
+      >
+        <svg height="12" viewBox="0 0 12 12" width="12">
+          <path d="M1 1l10 10M11 1L1 11" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </button>
+    </div>
   )
 }

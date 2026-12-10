@@ -12,13 +12,13 @@ import {
   applyZoomLevel,
   clampZoomLevel,
   DEFAULT_ZOOM_LEVEL,
-  installZoomReassertOnDisplayMetricsChanged,
-  installZoomReassertOnWebContentsEvents,
+  installZoomReassertOnNavigation,
   installZoomReassertOnWindowEvents,
+  isDebouncedReassertEvent,
   percentToZoomLevel,
-  ZOOM_REASSERT_WEB_CONTENTS_EVENTS,
+  ZOOM_REASSERT_MAX_SETTLE_CHECKS,
+  ZOOM_REASSERT_SETTLE_DELAY_MS,
   ZOOM_RESIZE_REASSERT_DELAY_MS,
-  ZOOM_STEP,
   ZOOM_STORAGE_KEY,
   zoomLevelToPercent,
   zoomReassertWindowEvents,
@@ -27,12 +27,6 @@ import {
 
 test('storage key stays stable so persisted zoom survives upgrades', () => {
   assert.equal(ZOOM_STORAGE_KEY, 'hermes:desktop:zoomLevel')
-})
-
-test('default zoom matches the Appearance 90% preset', () => {
-  assert.equal(ZOOM_STEP, 0.1)
-  assert.equal(zoomLevelToPercent(DEFAULT_ZOOM_LEVEL), 90)
-  assert.equal(DEFAULT_ZOOM_LEVEL, percentToZoomLevel(90))
 })
 
 test('clampZoomLevel rejects garbage and enforces bounds', () => {
@@ -48,6 +42,10 @@ test('clampZoomLevel rejects garbage and enforces bounds', () => {
 test('level 0 is exactly 100 percent (Chromium actual-size baseline)', () => {
   assert.equal(zoomLevelToPercent(0), 100)
   assert.equal(percentToZoomLevel(100), 0)
+})
+
+test('the shipped default zoom level is 100 percent', () => {
+  assert.equal(zoomLevelToPercent(DEFAULT_ZOOM_LEVEL), 100)
 })
 
 test('percentToZoomLevel rejects garbage by falling back to the shipped default', () => {
@@ -76,7 +74,7 @@ test('extreme percentages clamp to the level bounds', () => {
   assert.equal(percentToZoomLevel(1_000_000), 9)
 })
 
-test('installZoomReassertOnWindowEvents wires show, restore, focus, maximize, unmaximize, resize, and cross-display moves on macOS and Windows', () => {
+test('installZoomReassertOnWindowEvents wires Windows maximize transitions in addition to normal lifecycle events', () => {
   const handlers = new Map()
 
   const win = {
@@ -106,7 +104,21 @@ test('installZoomReassertOnWindowEvents wires show, restore, focus, maximize, un
   assert.equal(calls, 7)
 })
 
-test('installZoomReassertOnWindowEvents debounces Linux resize and move events at the trailing edge', () => {
+test('zoomReassertWindowEvents does not add Windows-only maximize events on macOS', () => {
+  assert.deepEqual(zoomReassertWindowEvents('darwin'), ['show', 'restore', 'focus', 'resized', 'moved'])
+})
+
+test('isDebouncedReassertEvent debounces focus only on Linux, not Windows/macOS', () => {
+  assert.equal(isDebouncedReassertEvent('focus', 'linux'), true)
+  assert.equal(isDebouncedReassertEvent('focus', 'win32'), false)
+  assert.equal(isDebouncedReassertEvent('focus', 'darwin'), false)
+  assert.equal(isDebouncedReassertEvent('resize', 'linux'), true)
+  assert.equal(isDebouncedReassertEvent('resize', 'win32'), true)
+  assert.equal(isDebouncedReassertEvent('show', 'linux'), false)
+  assert.equal(isDebouncedReassertEvent('restore', 'linux'), false)
+})
+
+test('installZoomReassertOnWindowEvents debounces Linux resize, move, and focus events at the trailing edge', () => {
   vi.useFakeTimers()
 
   try {
@@ -139,10 +151,102 @@ test('installZoomReassertOnWindowEvents debounces Linux resize and move events a
     vi.advanceTimersByTime(ZOOM_RESIZE_REASSERT_DELAY_MS / 2)
     assert.equal(calls, 1)
 
+    // focus on Linux is also debounced — a session switch fires focus but
+    // the reassert must not jump the zoom mid-interaction.
+    handlers.get('focus')()
+    vi.advanceTimersByTime(ZOOM_RESIZE_REASSERT_DELAY_MS / 2)
+    assert.equal(calls, 1)
+    vi.advanceTimersByTime(ZOOM_RESIZE_REASSERT_DELAY_MS / 2)
+    assert.equal(calls, 2)
+
     handlers.get('resize')()
     destroyed = true
     vi.advanceTimersByTime(ZOOM_RESIZE_REASSERT_DELAY_MS)
-    assert.equal(calls, 1)
+    assert.equal(calls, 2)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('installZoomReassertOnWindowEvents re-verifies Linux zoom after the debounced re-assert so a dropped re-apply is retried', () => {
+  vi.useFakeTimers()
+
+  try {
+    const handlers = new Map()
+
+    const win = {
+      isDestroyed: () => false,
+      on(event, listener) {
+        handlers.set(event, listener)
+      }
+    }
+
+    let calls = 0
+    installZoomReassertOnWindowEvents(
+      win,
+      () => {
+        calls += 1
+      },
+      'linux'
+    )
+
+    handlers.get('resize')()
+    vi.advanceTimersByTime(ZOOM_RESIZE_REASSERT_DELAY_MS)
+    assert.equal(calls, 1, 'debounced re-assert fires once')
+
+    // Cosmic tiling can drop the just-applied zoom mid-reconfigure; the
+    // settle-verify chain re-asserts on a bounded schedule until it converges:
+    // one initial re-assert plus ZOOM_REASSERT_MAX_SETTLE_CHECKS follow-ups.
+    for (let i = 1; i <= ZOOM_REASSERT_MAX_SETTLE_CHECKS; i++) {
+      vi.advanceTimersByTime(ZOOM_REASSERT_SETTLE_DELAY_MS)
+      assert.equal(calls, 1 + i, `settle check ${i} re-asserts`)
+    }
+
+    vi.advanceTimersByTime(ZOOM_REASSERT_SETTLE_DELAY_MS * 2)
+    assert.equal(calls, 1 + ZOOM_REASSERT_MAX_SETTLE_CHECKS, 'settle chain is bounded and stops')
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+test('installZoomReassertOnWindowEvents resets the settle chain on a fresh re-assert', () => {
+  vi.useFakeTimers()
+
+  try {
+    const handlers = new Map()
+
+    const win = {
+      isDestroyed: () => false,
+      on(event, listener) {
+        handlers.set(event, listener)
+      }
+    }
+
+    let calls = 0
+    installZoomReassertOnWindowEvents(
+      win,
+      () => {
+        calls += 1
+      },
+      'linux'
+    )
+
+    handlers.get('show')()
+    vi.advanceTimersByTime(ZOOM_REASSERT_SETTLE_DELAY_MS)
+    assert.equal(calls, 2, 'initial re-assert plus one settle check')
+
+    // A second transition while the first settle chain is still pending must
+    // restart the chain from zero instead of exhausting the budget.
+    handlers.get('restore')()
+    assert.equal(calls, 3, 'fresh transition re-asserts immediately')
+
+    for (let i = 1; i <= ZOOM_REASSERT_MAX_SETTLE_CHECKS; i++) {
+      vi.advanceTimersByTime(ZOOM_REASSERT_SETTLE_DELAY_MS)
+      assert.equal(calls, 3 + i, `restarted chain settle check ${i} re-asserts`)
+    }
+
+    vi.advanceTimersByTime(ZOOM_REASSERT_SETTLE_DELAY_MS * 2)
+    assert.equal(calls, 3 + ZOOM_REASSERT_MAX_SETTLE_CHECKS, 'restarted chain is bounded too')
   } finally {
     vi.useRealTimers()
   }
@@ -166,6 +270,34 @@ test('installZoomReassertOnWindowEvents skips destroyed windows', () => {
   destroyed = true
   handlers.get('show')()
   assert.equal(calls, 0)
+})
+
+test('installZoomReassertOnNavigation covers full loads and main-frame in-page routes', () => {
+  const handlers = new Map()
+  let destroyed = false
+  let calls = 0
+
+  const webContents = {
+    isDestroyed: () => destroyed,
+    on(event, listener) {
+      handlers.set(event, listener)
+    }
+  }
+
+  installZoomReassertOnNavigation(webContents, () => {
+    calls += 1
+  })
+
+  assert.deepEqual([...handlers.keys()], ['did-finish-load', 'did-navigate-in-page'])
+
+  handlers.get('did-finish-load')()
+  handlers.get('did-navigate-in-page')({}, 'file:///app/index.html#/new', true)
+  handlers.get('did-navigate-in-page')({}, 'file:///app/frame.html#anchor', false)
+  assert.equal(calls, 2)
+
+  destroyed = true
+  handlers.get('did-navigate-in-page')({}, 'file:///app/index.html#/session/next', true)
+  assert.equal(calls, 2)
 })
 
 // Zoom-wiring contract: chat windows keep global UI zoom while fixed-size
@@ -224,88 +356,4 @@ test('applyZoomLevel clamps garbage before applying and notifying', () => {
     ['setZoomLevel', clamped],
     ['send', 'hermes:zoom:changed', { level: clamped, percent: zoomLevelToPercent(clamped) }]
   ])
-})
-
-test('installZoomReassertOnWebContentsEvents re-asserts on top-level navigations and main-frame hash routes only', () => {
-  const handlers = new Map()
-  let destroyed = false
-
-  const wc = {
-    isDestroyed: () => destroyed,
-    on(event, listener) {
-      handlers.set(event, listener)
-    }
-  }
-
-  let calls = 0
-  installZoomReassertOnWebContentsEvents(wc, () => {
-    calls += 1
-  })
-
-  assert.deepEqual([...handlers.keys()], [...ZOOM_REASSERT_WEB_CONTENTS_EVENTS])
-
-  handlers.get('did-navigate')({}, 'file:///app/dist/index.html')
-  assert.equal(calls, 1)
-
-  // Main-frame HashRouter transition (file:// + #/command-center -> HostZoomMap drift)
-  handlers.get('did-navigate-in-page')({}, 'file:///app/dist/index.html#/command-center', true)
-  assert.equal(calls, 2)
-
-  // Subframe in-page navigation must be ignored
-  handlers.get('did-navigate-in-page')({}, 'https://example.com/#section', false)
-  assert.equal(calls, 2)
-
-  handlers.get('did-finish-load')()
-  assert.equal(calls, 3)
-
-  destroyed = true
-  handlers.get('did-navigate-in-page')({}, 'file:///app/dist/index.html#/', true)
-  handlers.get('did-finish-load')()
-  assert.equal(calls, 3)
-})
-
-test('installZoomReassertOnDisplayMetricsChanged re-asserts on DPI/display changes and cleans up on close', () => {
-  const screenHandlers = new Set<() => void>()
-  let closedListener: (() => void) | null = null
-  let destroyed = false
-
-  const screenEmitter = {
-    on(event: string, listener: () => void) {
-      assert.equal(event, 'display-metrics-changed')
-      screenHandlers.add(listener)
-    },
-    removeListener(event: string, listener: () => void) {
-      assert.equal(event, 'display-metrics-changed')
-      screenHandlers.delete(listener)
-    }
-  }
-
-  const win = {
-    isDestroyed: () => destroyed,
-    once(event: string, listener: () => void) {
-      assert.equal(event, 'closed')
-      closedListener = listener
-    }
-  }
-
-  let calls = 0
-  installZoomReassertOnDisplayMetricsChanged(win, screenEmitter, () => {
-    calls += 1
-  })
-
-  assert.equal(screenHandlers.size, 1)
-  for (const listener of screenHandlers) {
-    listener()
-  }
-  assert.equal(calls, 1)
-
-  destroyed = true
-  for (const listener of screenHandlers) {
-    listener()
-  }
-  assert.equal(calls, 1)
-
-  assert.ok(closedListener)
-  closedListener()
-  assert.equal(screenHandlers.size, 0)
 })

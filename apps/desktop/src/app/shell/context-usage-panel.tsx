@@ -1,76 +1,35 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { compactNumber } from '@hermes/shared'
+import { useContext, useMemo } from 'react'
 
+import { Button } from '@/components/ui/button'
+import { Codicon } from '@/components/ui/codicon'
 import { useI18n } from '@/i18n'
-import { compactNumber } from '@/lib/format'
+import { Loader2 } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 import type { ContextBreakdown, ContextUsageCategory, UsageStats } from '@/types/hermes'
 
+import type { CompactConversationAction } from './hooks/use-compact-conversation'
+import { StatusbarMenuCloseContext } from './statusbar-controls'
+
 interface ContextUsagePanelProps {
-  currentUsage: UsageStats
-  onUsageSnapshot?: (usage: Pick<UsageStats, 'context_max' | 'context_percent' | 'context_used'>) => void
-  requestGateway: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>
-  sessionId: string | null
+  breakdown: ContextBreakdown | null
+  /** Omitted by surfaces that cannot act on the session: numbers only. */
+  compact?: CompactConversationAction
+  loading: boolean
+  usage: UsageStats
 }
 
-export function ContextUsagePanel({
-  currentUsage,
-  onUsageSnapshot,
-  requestGateway,
-  sessionId
-}: ContextUsagePanelProps) {
+/** Presentational: the breakdown is fetched by the statusbar (see
+ *  `useContextBreakdown`) because the gauge's own label needs it, so the
+ *  popover opens with its numbers already in hand. `usage` is the gauge's
+ *  merged figure — measured occupancy when the backend has it, the estimate
+ *  otherwise — so the header and the bar can never disagree. */
+export function ContextUsagePanel({ breakdown, compact, loading, usage }: ContextUsagePanelProps) {
   const { t } = useI18n()
   const copy = t.shell.statusbar.contextUsagePanel
-  const [breakdown, setBreakdown] = useState<ContextBreakdown | null>(null)
-  const [loading, setLoading] = useState(false)
-  const onUsageSnapshotRef = useRef(onUsageSnapshot)
-  onUsageSnapshotRef.current = onUsageSnapshot
-
-  useEffect(() => {
-    if (!sessionId) {
-      setBreakdown(null)
-      setLoading(false)
-
-      return
-    }
-
-    let cancelled = false
-    setBreakdown(null)
-    setLoading(true)
-
-    void requestGateway<ContextBreakdown>('session.context_breakdown', { session_id: sessionId })
-      .then(data => {
-        if (!cancelled) {
-          setBreakdown(data)
-          onUsageSnapshotRef.current?.({
-            context_max: data.context_max,
-            context_percent: data.context_percent,
-            context_used: data.context_used
-          })
-        }
-      })
-      .catch(() => {
-        if (!cancelled) {
-          setBreakdown(null)
-        }
-      })
-      .finally(() => {
-        if (!cancelled) {
-          setLoading(false)
-        }
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [requestGateway, sessionId])
-
-  const contextMax = breakdown?.context_max ?? currentUsage.context_max ?? 0
-  const contextUsed = breakdown?.context_used ?? currentUsage.context_used ?? 0
-
-  const contextPercent = Math.max(
-    0,
-    Math.min(100, Math.round(breakdown?.context_percent ?? currentUsage.context_percent ?? 0))
-  )
+  const contextMax = usage.context_max ?? 0
+  const contextUsed = usage.context_used ?? 0
+  const contextPercent = Math.max(0, Math.min(100, Math.round(usage.context_percent ?? 0)))
 
   const categories = useMemo(
     () =>
@@ -81,27 +40,7 @@ export function ContextUsagePanel({
     [breakdown?.categories, copy]
   )
 
-  const segmentTotal = categories.reduce((sum, category) => sum + category.tokens, 0)
-  const barCapacity = Math.max(contextMax, segmentTotal, 1)
-
-  const cumulativeUncachedInput = Math.max(0, currentUsage.input ?? 0)
-  const cumulativeCacheRead = Math.max(0, currentUsage.cache_read ?? 0)
-  const cumulativeCacheWrite = Math.max(0, currentUsage.cache_write ?? 0)
-  const cumulativeOutput = Math.max(0, currentUsage.output ?? 0)
-
-  const cumulativePrompt = Math.max(
-    currentUsage.prompt ?? 0,
-    cumulativeUncachedInput + cumulativeCacheRead + cumulativeCacheWrite
-  )
-
-  const cumulativeTotal = Math.max(currentUsage.total ?? 0, cumulativePrompt + cumulativeOutput)
-
-  const sessionCacheHitPercent =
-    typeof currentUsage.session_cache_hit_percent === 'number'
-      ? Math.max(0, Math.min(100, Math.round(currentUsage.session_cache_hit_percent)))
-      : cumulativePrompt > 0 && (cumulativeCacheRead > 0 || (currentUsage.calls ?? 0) > 0)
-        ? Math.max(0, Math.min(100, Math.round((cumulativeCacheRead / cumulativePrompt) * 100)))
-        : null
+  const segmentTotal = categories.reduce((sum, category) => sum + category.tokens, 0) || contextUsed || 1
 
   return (
     <div className="flex w-72 flex-col gap-3 p-3 text-[0.75rem]" data-slot="context-usage-panel">
@@ -109,13 +48,31 @@ export function ContextUsagePanel({
         <p className="font-medium text-foreground">{copy.title}</p>
 
         <span className="text-[0.6875rem] text-muted-foreground">
-          {copy.tokenSummary(`~${compactNumber(contextUsed)}`, compactNumber(contextMax))}
+          {copy.tokenSummary(
+            `${usage.context_estimated ? '~' : ''}${compactNumber(contextUsed)}`,
+            compactNumber(contextMax)
+          )}
         </span>
       </div>
 
-      <p className="text-[0.6875rem] text-foreground">{copy.percentFull(contextPercent)}</p>
+      <p className="flex items-center justify-between gap-2 text-[0.6875rem] text-foreground">
+        <span>
+          {usage.context_estimated ? '~' : ''}
+          {copy.percentFull(contextPercent)}
+        </span>
 
-      <ContextUsageBar capacity={barCapacity} categories={categories} />
+        {usage.compressions !== undefined && (
+          <span
+            className="inline-flex items-center gap-1 text-muted-foreground"
+            data-testid="context-panel-compressions"
+          >
+            <Codicon aria-hidden="true" name="layers" size="0.6875rem" />
+            {t.shell.statusbar.compressions(usage.compressions)}
+          </span>
+        )}
+      </p>
+
+      <ContextUsageBar categories={categories} segmentTotal={segmentTotal} />
 
       <ul className="flex flex-col gap-1.5">
         {categories.map(category => (
@@ -126,82 +83,85 @@ export function ContextUsagePanel({
               <span className="truncate text-muted-foreground">{category.label}</span>
             </span>
 
-            <span className="shrink-0 tabular-nums text-foreground">{compactNumber(category.tokens)}</span>
+            <span className="shrink-0 tabular-nums text-foreground">~{compactNumber(category.tokens)}</span>
           </li>
         ))}
       </ul>
 
-      {loading && <p className="text-[0.6875rem] text-muted-foreground">{copy.loading}</p>}
+      {loading && !categories.length && <p className="text-[0.6875rem] text-muted-foreground">{copy.loading}</p>}
 
       {!loading && !categories.length && <p className="text-[0.6875rem] text-muted-foreground">{copy.empty}</p>}
 
-      <div
-        className="flex flex-col gap-1 border-t border-(--ui-stroke-tertiary) pt-2 text-[0.6875rem]"
-        data-slot="context-usage-telemetry"
-      >
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-muted-foreground">{copy.cacheHit}</span>
-          {typeof currentUsage.cache_hit_percent === 'number' ? (
-            <span className="tabular-nums text-foreground">
-              {Math.max(0, Math.min(100, Math.round(currentUsage.cache_hit_percent)))}%
-              {typeof currentUsage.last_prompt_tokens === 'number' && currentUsage.last_prompt_tokens > 0
-                ? ` (${compactNumber(currentUsage.last_cache_read ?? 0)} / ${compactNumber(currentUsage.last_prompt_tokens)})`
-                : currentUsage.last_cache_read
-                  ? t.shellExtras.cacheReadSuffix(compactNumber(currentUsage.last_cache_read))
-                  : cumulativeCacheRead > 0 && cumulativePrompt > 0
-                    ? ` (${compactNumber(cumulativeCacheRead)} / ${compactNumber(cumulativePrompt)})`
-                    : ''}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">{copy.pendingTurn}</span>
-          )}
-        </div>
-
-        {sessionCacheHitPercent !== null && cumulativePrompt > 0 && (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">{copy.sessionCacheHit}</span>
-            <span className="tabular-nums text-foreground">
-              {sessionCacheHitPercent}% ({compactNumber(cumulativeCacheRead)} / {compactNumber(cumulativePrompt)})
-            </span>
-          </div>
-        )}
-
-        {cumulativeTotal > 0 && (
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-muted-foreground">{copy.sessionTokens}</span>
-            <span className="tabular-nums text-foreground">
-              {copy.sessionTokenBreakdown(compactNumber(cumulativeUncachedInput), compactNumber(cumulativeOutput))}
-            </span>
-          </div>
-        )}
-
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-muted-foreground">{copy.lastTurnTps}</span>
-          {typeof currentUsage.last_tps === 'number' && currentUsage.last_tps > 0 ? (
-            <span className="tabular-nums text-foreground">
-              {currentUsage.last_tps.toFixed(1)} tok/s
-              {typeof currentUsage.last_output_tokens === 'number' &&
-              currentUsage.last_output_tokens > 0 &&
-              typeof currentUsage.last_latency_s === 'number' &&
-              currentUsage.last_latency_s > 0
-                ? ` (${compactNumber(currentUsage.last_output_tokens)} / ${currentUsage.last_latency_s.toFixed(1)}s)`
-                : ''}
-            </span>
-          ) : (
-            <span className="text-muted-foreground">{copy.pendingTurn}</span>
-          )}
-        </div>
-      </div>
+      {compact && <CompactConversationRow compact={compact} />}
     </div>
   )
 }
 
+function CompactConversationRow({ compact }: { compact: CompactConversationAction }) {
+  const { t } = useI18n()
+  const closeMenu = useContext(StatusbarMenuCloseContext)
+  const copy = t.shell.statusbar.contextUsagePanel.compact
+
+  return (
+    <div className="flex flex-col gap-1.5 border-t border-(--ui-stroke-tertiary) pt-2" data-slot="context-compact">
+      <p className="text-[0.6875rem] text-muted-foreground">{compact.busy ? copy.busyHint : copy.hint}</p>
+
+      {compact.pending ? (
+        <p
+          className="inline-flex items-center gap-1.5 text-[0.6875rem] text-muted-foreground"
+          data-testid="context-compact-pending"
+        >
+          <Loader2 className="size-3 animate-spin" />
+          {copy.working}
+        </p>
+      ) : (
+        // Close the dropdown first: left open under the shared confirmation, its
+        // modal layer keeps trapping pointer events and the meter cannot reopen.
+        <Button
+          className="w-full justify-start"
+          disabled={compact.busy || compact.unavailable}
+          onClick={() => {
+            closeMenu()
+            compact.onRequest()
+          }}
+          size="xs"
+          type="button"
+          variant="ghost"
+        >
+          <Codicon name="archive" size="0.75rem" />
+          {copy.action}
+        </Button>
+      )}
+    </div>
+  )
+}
+
+/** The statusbar meter's trailing `[bar] N%`, plus a quiet `layers N` once the
+ *  live session has compacted — the same glyph the sidebar puts on rows that
+ *  came from a compression, so the two read as one idea. Zero stays out of the
+ *  meter (every fresh session would carry noise); the panel shows it. */
+export function ContextMeterDetail({ bar, compressions }: { bar: string; compressions?: number }) {
+  if (!compressions) {
+    return bar
+  }
+
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      {bar}
+      <span className="inline-flex items-center gap-0.5 tabular-nums" data-testid="context-meter-compressions">
+        <Codicon aria-hidden="true" name="layers" size="0.6875rem" />
+        {compressions}
+      </span>
+    </span>
+  )
+}
+
 function ContextUsageBar({
-  capacity,
-  categories
+  categories,
+  segmentTotal
 }: {
-  capacity: number
   categories: readonly ContextUsageCategory[]
+  segmentTotal: number
 }) {
   return (
     <div
@@ -217,7 +177,7 @@ function ContextUsageBar({
           key={category.id}
           style={{
             background: category.color,
-            width: `${(category.tokens / capacity) * 100}%`
+            width: `${(category.tokens / segmentTotal) * 100}%`
           }}
         />
       ))}

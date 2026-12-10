@@ -1,14 +1,18 @@
-import { act, type ReactNode } from 'react'
-import { createRoot, type Root } from 'react-dom/client'
+import { act } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { beginLayoutTransition, endLayoutTransition, isLayoutTransitioning } from '@/components/pane-shell/geometry'
-import { $collapsedTreeSides, $hiddenTreePanes } from '@/components/pane-shell/tree/store'
+import { hiddenPaneProps, PANE_HIDDEN_ATTR } from '@/components/pane-shell/pane-visibility'
 import { $paneStates } from '@/store/panes'
+import { reactRoot } from '@/test/react-root'
 
+import { installWindowStateBridge, setDocumentHidden, type WindowStateBridge } from '../../../test/window-state'
 import { $terminalTakeover } from '../store'
 
 import { PersistentTerminal, TerminalSlot } from './persistent'
+
+vi.mock('../store', async () => ({
+  $terminalTakeover: (await import('nanostores')).atom(false)
+}))
 
 vi.mock('./terminals', () => ({
   ensureTerminal: vi.fn()
@@ -21,54 +25,8 @@ vi.mock('./workspace', () => ({
 let resizeObserverCallback: ResizeObserverCallback | null = null
 let mutationObserverCallback: MutationCallback | null = null
 let mutationObserveCalls: Array<{ options?: MutationObserverInit; target: Node }> = []
-let root: Root | null = null
-let container: HTMLDivElement | null = null
-let windowStateCallback: ((payload: { isMinimized?: boolean; isVisible?: boolean }) => void) | null = null
-
-function render(ui: ReactNode) {
-  container = document.createElement('div')
-  document.body.append(container)
-  root = createRoot(container)
-
-  act(() => {
-    root!.render(ui)
-  })
-}
-
-function cleanup() {
-  if (root) {
-    act(() => {
-      root!.unmount()
-    })
-  }
-
-  container?.remove()
-  root = null
-  container = null
-}
-
-function setVisibility(hidden: boolean) {
-  Object.defineProperty(document, 'hidden', { configurable: true, value: hidden })
-  Object.defineProperty(document, 'visibilityState', { configurable: true, value: hidden ? 'hidden' : 'visible' })
-}
-
-function installWindowStateBridge() {
-  windowStateCallback = null
-  Object.defineProperty(window, 'hermesDesktop', {
-    configurable: true,
-    value: {
-      onWindowStateChanged: vi.fn((callback: typeof windowStateCallback) => {
-        windowStateCallback = callback
-
-        return () => {
-          if (windowStateCallback === callback) {
-            windowStateCallback = null
-          }
-        }
-      })
-    }
-  })
-}
+const mount = reactRoot()
+let windowState: WindowStateBridge
 
 function rect(top: number, left: number, width: number, height: number): DOMRect {
   return {
@@ -120,6 +78,25 @@ function installRaf() {
   }
 }
 
+/** Fake `hermesDesktop.zoom`; `fire()` delivers one zoom change to the tracker. */
+function installZoomBridge() {
+  let zoomListener: (() => void) | null = null
+  ;(window as unknown as { hermesDesktop?: Record<string, unknown> }).hermesDesktop = {
+    ...((window as unknown as { hermesDesktop?: Record<string, unknown> }).hermesDesktop ?? {}),
+    zoom: {
+      onChanged: vi.fn((callback: () => void) => {
+        zoomListener = callback
+
+        return () => {
+          zoomListener = null
+        }
+      })
+    }
+  }
+
+  return { fire: () => zoomListener?.() }
+}
+
 function Harness() {
   return (
     <>
@@ -129,12 +106,23 @@ function Harness() {
   )
 }
 
+function HiddenPaneHarness({ hidden }: { hidden: boolean }) {
+  return (
+    <>
+      <div {...hiddenPaneProps(hidden)}>
+        <TerminalSlot className="slot" />
+      </div>
+      <PersistentTerminal onAddSelectionToChat={() => undefined} />
+    </>
+  )
+}
+
 describe('PersistentTerminal rect tracking', () => {
   beforeEach(() => {
     ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
-    setVisibility(false)
+    setDocumentHidden(false)
     vi.spyOn(document, 'hasFocus').mockReturnValue(true)
-    installWindowStateBridge()
+    windowState = installWindowStateBridge()
     resizeObserverCallback = null
     mutationObserverCallback = null
     mutationObserveCalls = []
@@ -167,25 +155,55 @@ describe('PersistentTerminal rect tracking', () => {
   })
 
   afterEach(() => {
-    cleanup()
-    while (isLayoutTransitioning()) {
-      endLayoutTransition()
-    }
-    $collapsedTreeSides.set(new Set())
-    $hiddenTreePanes.set(new Set())
+    mount.unmount()
     $terminalTakeover.set(false)
     vi.unstubAllGlobals()
     vi.restoreAllMocks()
-    setVisibility(false)
+    setDocumentHidden(false)
     delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+  })
+
+  it('hides immediately on close even before the slot geometry catches up, keeping the shell mounted', () => {
+    installRaf()
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
+    $terminalTakeover.set(true)
+    mount.render(<Harness />)
+    const overlay = mount.container!.lastElementChild as HTMLElement
+    const workspace = mount.container!.querySelector('[data-testid="terminal-workspace"]')
+    expect(overlay.style.visibility).toBe('visible')
+    act(() => $terminalTakeover.set(false))
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(overlay.hasAttribute('inert')).toBe(true)
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).toBe(workspace)
+    act(() => $terminalTakeover.set(true))
+    expect(overlay.style.visibility).toBe('visible')
+  })
+
+  it('does not read slot geometry while the terminal is closed', () => {
+    const raf = installRaf()
+    const box = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
+
+    mount.render(<Harness />)
+    expect(box).not.toHaveBeenCalled()
+
+    act(() => {
+      mutationObserverCallback?.([], {} as MutationObserver)
+      raf.runNext()
+    })
+    expect(box).not.toHaveBeenCalled()
+
+    act(() => $terminalTakeover.set(true))
+    expect(box).toHaveBeenCalled()
   })
 
   it('settles after rect changes instead of polling forever', () => {
     const raf = installRaf()
+    $terminalTakeover.set(true)
     let currentRect = rect(10, 20, 200, 100)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => currentRect)
 
-    render(<Harness />)
+    mount.render(<Harness />)
 
     expect(raf.request).toHaveBeenCalledTimes(1)
 
@@ -219,10 +237,11 @@ describe('PersistentTerminal rect tracking', () => {
 
   it('remeasures when layout moves the slot without resizing it', () => {
     const raf = installRaf()
+    $terminalTakeover.set(true)
     let currentRect = rect(10, 20, 200, 100)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => currentRect)
 
-    render(<Harness />)
+    mount.render(<Harness />)
 
     expect(mutationObserveCalls.length).toBeGreaterThan(0)
     expect(mutationObserveCalls.every(call => call.options?.subtree === false)).toBe(true)
@@ -231,7 +250,7 @@ describe('PersistentTerminal rect tracking', () => {
       raf.runNext()
     })
 
-    const overlay = container!.lastElementChild as HTMLElement
+    const overlay = mount.container!.lastElementChild as HTMLElement
     expect(overlay.style.top).toBe('10px')
     expect(overlay.style.left).toBe('20px')
     expect(raf.pending()).toBe(0)
@@ -259,10 +278,11 @@ describe('PersistentTerminal rect tracking', () => {
 
   it('remeasures from an explicit pane-layout state change', () => {
     const raf = installRaf()
+    $terminalTakeover.set(true)
     const before = $paneStates.get()
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
 
-    render(<Harness />)
+    mount.render(<Harness />)
     raf.runNext()
     expect(raf.pending()).toBe(0)
 
@@ -280,14 +300,15 @@ describe('PersistentTerminal rect tracking', () => {
 
   it('does not schedule rect RAFs while the Electron window is paused, then resumes when visible', () => {
     const raf = installRaf()
+    $terminalTakeover.set(true)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
 
-    render(<Harness />)
+    mount.render(<Harness />)
 
     expect(raf.request).toHaveBeenCalledTimes(1)
 
     act(() => {
-      windowStateCallback?.({ isMinimized: true, isVisible: false })
+      windowState.emit({ isMinimized: true, isVisible: false })
     })
 
     expect(raf.cancel).toHaveBeenCalledTimes(1)
@@ -300,7 +321,7 @@ describe('PersistentTerminal rect tracking', () => {
     expect(raf.request).toHaveBeenCalledTimes(1)
 
     act(() => {
-      windowStateCallback?.({ isMinimized: false, isVisible: true })
+      windowState.emit({ isMinimized: false, isVisible: true })
     })
 
     expect(raf.request).toHaveBeenCalledTimes(2)
@@ -308,9 +329,10 @@ describe('PersistentTerminal rect tracking', () => {
 
   it('suspends while unfocused and cancels every callback on unmount', () => {
     const raf = installRaf()
+    $terminalTakeover.set(true)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
 
-    render(<Harness />)
+    mount.render(<Harness />)
     expect(raf.pending()).toBe(1)
 
     act(() => window.dispatchEvent(new Event('blur')))
@@ -319,7 +341,7 @@ describe('PersistentTerminal rect tracking', () => {
     act(() => window.dispatchEvent(new Event('focus')))
     expect(raf.pending()).toBe(1)
 
-    cleanup()
+    mount.unmount()
     expect(raf.pending()).toBe(0)
 
     act(() => {
@@ -330,279 +352,229 @@ describe('PersistentTerminal rect tracking', () => {
     expect(raf.pending()).toBe(0)
   })
 
-  it('does not schedule an initial frame when mounted while unfocused', () => {
+  it('hides the overlay but keeps its workspace mounted when the terminal tab becomes inactive', () => {
     const raf = installRaf()
-    vi.mocked(document.hasFocus).mockReturnValue(false)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
-
-    render(<Harness />)
-
-    expect(raf.request).not.toHaveBeenCalled()
-
-    act(() => window.dispatchEvent(new Event('focus')))
-
-    expect(raf.pending()).toBe(1)
-  })
-
-  it('tracks, clips, fades, and hides in lockstep during right-sidebar pull-collapse without unmounting the terminal', () => {
-    const raf = installRaf()
     $terminalTakeover.set(true)
 
-    let wrapperRect = rect(36, 720, 280, 560)
-    let slotRect = rect(68, 720, 240, 480)
+    mount.render(<HiddenPaneHarness hidden={false} />)
 
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      if (this.hasAttribute('data-split-child-id')) {
-        return wrapperRect
-      }
+    const overlay = mount.container!.lastElementChild as HTMLElement
+    const workspace = mount.container!.querySelector('[data-testid="terminal-workspace"]')
 
-      if (this.hasAttribute('data-terminal-slot')) {
-        return slotRect
-      }
-
-      return rect(0, 0, 1000, 768)
-    })
-
-    render(
-      <>
-        <div
-          data-split-child-id="spl-right"
-          style={{ display: 'flex', opacity: '1', overflow: 'hidden', pointerEvents: 'auto' }}
-        >
-          <div data-tree-group="grp-terminal" style={{ overflow: 'hidden' }}>
-            <div data-pane-id="terminal">
-              <TerminalSlot className="slot" />
-            </div>
-          </div>
-        </div>
-        <PersistentTerminal onAddSelectionToChat={() => undefined} />
-      </>
-    )
-
-    const wrapper = container!.querySelector<HTMLElement>('[data-split-child-id="spl-right"]')!
-    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
-
-    // Confirm MutationObserver never walks up to document.body / documentElement or enables subtree.
-    expect(mutationObserveCalls.every(call => call.target !== document.body && call.target !== document.documentElement)).toBe(true)
-    expect(mutationObserveCalls.every(call => call.options?.subtree === false && call.options?.childList === false)).toBe(true)
-
-    // Initial settle at rest: visible, unclipped, workspace mounted.
-    act(() => raf.runNext())
-    expect(raf.pending()).toBe(0)
-    expect(overlay.style.left).toBe('720px')
-    expect(overlay.style.width).toBe('240px')
-    expect(overlay.style.clipPath).toBe('')
     expect(overlay.style.visibility).toBe('visible')
-    expect(overlay.getAttribute('aria-hidden')).toBe('false')
-    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+    expect(overlay.style.opacity).toBe('1')
+    expect(overlay.style.pointerEvents).toBe('auto')
+    expect(workspace).not.toBeNull()
+    expect(mutationObserveCalls.some(call => call.options?.attributeFilter?.includes(PANE_HIDDEN_ATTR))).toBe(true)
 
-    // Begin right-sidebar pull-collapse: wrapper locks inner width via --pane-anim-size
-    // (so ResizeObserver on the slot NEVER fires), fades opacity, disables pointer-events.
-    wrapper.setAttribute('data-pane-anim', 'row')
-    wrapper.style.pointerEvents = 'none'
+    // Let the initial changed-rect follow-up settle. The hidden-pane transition
+    // must wake the observer from an otherwise idle state.
     act(() => {
-      beginLayoutTransition()
+      raf.runNext()
+    })
+    expect(raf.pending()).toBe(0)
+
+    act(() => {
+      mount.root!.render(<HiddenPaneHarness hidden />)
+      mutationObserverCallback?.([], {} as MutationObserver)
     })
     expect(raf.pending()).toBe(1)
 
-    // Frame 1 (pre-movement warmup frame — double-rAF hasn't started CSS transition yet):
-    // must keep rAF alive while layout is transitioning instead of stopping early.
-    act(() => raf.runNext())
-    expect(overlay.style.pointerEvents).toBe('none')
-    expect(raf.pending()).toBe(1)
-
-    // Mid-collapse: wrapper shrinks to 140px at right edge (860..1000), opacity 0.45.
-    // Slot stays locked at width 240px (860..1100) so xterm never reflows.
-    wrapperRect = rect(36, 860, 140, 560)
-    slotRect = rect(68, 860, 240, 480)
-    wrapper.style.opacity = '0.45'
-    act(() => raf.runNext())
-
-    expect(overlay.style.left).toBe('860px')
-    expect(overlay.style.width).toBe('240px')
-    expect(overlay.style.clipPath).toBe('inset(0px 100px 0px 0px)')
-    expect(overlay.style.opacity).toBe('0.45')
-    expect(overlay.style.visibility).toBe('visible')
-    expect(overlay.style.pointerEvents).toBe('none')
-    expect(raf.pending()).toBe(1)
-
-    // Collapsed to 0px BEFORE endLayoutTransition timeout fires:
-    // overlay must ALREADY be hidden (never lingering over expanded chat).
-    wrapperRect = rect(36, 1000, 0, 560)
-    slotRect = rect(68, 1000, 240, 480)
-    wrapper.style.opacity = '0'
-    act(() => raf.runNext())
+    act(() => {
+      raf.runNext()
+    })
 
     expect(overlay.style.visibility).toBe('hidden')
     expect(overlay.style.opacity).toBe('0')
-    expect(overlay.getAttribute('aria-hidden')).toBe('true')
-    // VS Code parity: TerminalWorkspace stays mounted (PTY kept alive).
-    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+    expect(overlay.style.pointerEvents).toBe('none')
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).toBe(workspace)
 
-    // Settle timeout fires: wrapper flips to display:none and transition ends.
-    wrapper.style.display = 'none'
-    wrapper.removeAttribute('data-pane-anim')
     act(() => {
-      endLayoutTransition()
+      raf.runNext()
+    })
+    expect(raf.pending()).toBe(0)
+
+    act(() => {
+      mount.root!.render(<HiddenPaneHarness hidden={false} />)
+      mutationObserverCallback?.([], {} as MutationObserver)
     })
 
-    // Drain settle frames and confirm loop stops completely (0 idle RAFs).
-    while (raf.pending() > 0) {
-      act(() => raf.runNext())
-    }
+    act(() => {
+      raf.runNext()
+    })
 
-    expect(overlay.style.visibility).toBe('hidden')
-    expect(overlay.getAttribute('aria-hidden')).toBe('true')
-    expect(overlay.style.width).toBe('240px')
-    expect(overlay.style.height).toBe('480px')
-    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
+    expect(overlay.style.visibility).toBe('visible')
+    expect(overlay.style.opacity).toBe('1')
+    expect(overlay.style.pointerEvents).toBe('auto')
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).toBe(workspace)
   })
 
-  it('tracks smooth right-sidebar push-expand from frame 1 without staying blank until transition end', () => {
-    const raf = installRaf()
+  it('hides the overlay on a tab switch that happens while the window is unfocused', () => {
+    // The trap: the terminal is a tab in the main zone and the user clicks
+    // another tab without the window being focused (or right as it blurs).
+    // The rect chase is paused then — but visibility is correctness, not perf,
+    // so the overlay must still stand down instead of covering the chat with
+    // an opaque, pointer-interactive surface until something refocuses.
+    installRaf()
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(rect(10, 20, 200, 100))
     $terminalTakeover.set(true)
 
-    let wrapperRect = rect(0, 0, 0, 0)
-    let slotRect = rect(0, 0, 0, 0)
+    mount.render(<HiddenPaneHarness hidden={false} />)
 
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      if (this.hasAttribute('data-split-child-id')) {
-        return wrapperRect
-      }
+    const overlay = mount.container!.lastElementChild as HTMLElement
 
-      if (this.hasAttribute('data-terminal-slot')) {
-        return slotRect
-      }
-
-      return rect(0, 0, 1000, 768)
-    })
-
-    render(
-      <>
-        <div data-split-child-id="spl-right" style={{ display: 'none', overflow: 'hidden' }}>
-          <TerminalSlot className="slot" />
-        </div>
-        <PersistentTerminal onAddSelectionToChat={() => undefined} />
-      </>
-    )
-
-    const wrapper = container!.querySelector<HTMLElement>('[data-split-child-id="spl-right"]')!
-    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
-
-    // Boot while collapsed: hidden and TerminalWorkspace NOT prematurely mounted at 0x0.
-    while (raf.pending() > 0) {
-      act(() => raf.runNext())
-    }
-    expect(overlay.style.visibility).toBe('hidden')
-    expect(container!.querySelector('[data-testid="terminal-workspace"]')).toBeNull()
-
-    // Start open animation (`entering` phase): wrapper is 0px at right edge, opacity 0,
-    // inner slot is already locked at 240x480.
-    wrapper.style.display = 'flex'
-    wrapper.style.opacity = '0'
-    wrapper.setAttribute('data-pane-anim', 'row')
-    wrapperRect = rect(36, 1000, 0, 560)
-    slotRect = rect(68, 1000, 240, 480)
-    act(() => {
-      beginLayoutTransition()
-    })
-
-    // Two warmup frames while entering (no movement yet): stays hidden and keeps tracking.
-    act(() => raf.runNext())
-    expect(overlay.style.visibility).toBe('hidden')
-    expect(raf.pending()).toBe(1)
-    act(() => raf.runNext())
-    expect(overlay.style.visibility).toBe('hidden')
-    expect(raf.pending()).toBe(1)
-
-    // Mid-open (`entering-active`): wrapper slid open to 120px (880..1000), opacity 0.6.
-    // Overlay must be visibly sliding in IMMEDIATELY (not waiting for endLayoutTransition!).
-    wrapperRect = rect(36, 880, 120, 560)
-    slotRect = rect(68, 880, 240, 480)
-    wrapper.style.opacity = '0.6'
-    act(() => raf.runNext())
-
-    expect(overlay.style.visibility).toBe('visible')
-    expect(overlay.style.left).toBe('880px')
-    expect(overlay.style.width).toBe('240px')
-    expect(overlay.style.clipPath).toBe('inset(0px 120px 0px 0px)')
-    expect(overlay.style.opacity).toBe('0.6')
-    expect(overlay.getAttribute('aria-hidden')).toBe('false')
-    expect(container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
-
-    // Finish open animation: full 280px width, opacity 1, clip cleared, RAFs stop.
-    wrapperRect = rect(36, 720, 280, 560)
-    slotRect = rect(68, 720, 240, 480)
-    wrapper.style.opacity = '1'
-    wrapper.removeAttribute('data-pane-anim')
-    act(() => {
-      endLayoutTransition()
-    })
-
-    while (raf.pending() > 0) {
-      act(() => raf.runNext())
-    }
-
-    expect(overlay.style.left).toBe('720px')
-    expect(overlay.style.width).toBe('240px')
-    expect(overlay.style.clipPath).toBe('')
-    expect(overlay.style.opacity).toBe('')
     expect(overlay.style.visibility).toBe('visible')
     expect(overlay.style.pointerEvents).toBe('auto')
+
+    act(() => {
+      vi.mocked(document.hasFocus).mockReturnValue(false)
+      window.dispatchEvent(new Event('blur'))
+    })
+
+    act(() => {
+      mount.root!.render(<HiddenPaneHarness hidden />)
+    })
+
+    act(() => {
+      mutationObserverCallback?.([], {} as MutationObserver)
+    })
+
+    expect(overlay.style.visibility).toBe('hidden')
+    expect(overlay.style.opacity).toBe('0')
+    expect(overlay.style.pointerEvents).toBe('none')
+    // The PTY survives — only the overlay stands down.
+    expect(mount.container!.querySelector('[data-testid="terminal-workspace"]')).not.toBeNull()
   })
 
-  it('clips a left-docked collapsing sidebar and ignores fractional-zoom zero-width ghosts', () => {
+  it('converts slot bounds from screen px to layout px under Webapp CSS zoom and remeasures on zoom changes', () => {
     const raf = installRaf()
-    let wrapperRect = rect(36, 0, 280.4, 560)
-    let slotRect = rect(68.2, 0.3, 240.1, 480.3)
+    // The overlay is only measured while the terminal is open.
+    $terminalTakeover.set(true)
+    const zoom = installZoomBridge()
 
-    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
-      if (this.hasAttribute('data-split-child-id')) {
-        return wrapperRect
-      }
+    let currentRect = rect(150, 375, 1125, 750)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => currentRect)
+    window.document.documentElement.style.setProperty('--browser-ui-scale', '1.25')
 
-      if (this.hasAttribute('data-terminal-slot')) {
-        return slotRect
-      }
+    try {
+      mount.render(<Harness />)
 
-      return rect(0, 0, 1000, 768)
-    })
+      const overlay = mount.container!.lastElementChild as HTMLElement
+      expect(overlay.style.top).toBe('120px')
+      expect(overlay.style.left).toBe('300px')
+      expect(overlay.style.width).toBe('900px')
+      expect(overlay.style.height).toBe('600px')
 
-    render(
-      <>
-        <div data-split-child-id="spl-left" style={{ display: 'flex', overflow: 'hidden' }}>
-          <TerminalSlot className="slot" />
-        </div>
-        <PersistentTerminal onAddSelectionToChat={() => undefined} />
-      </>
-    )
+      act(() => {
+        raf.runNext()
+      })
+      expect(raf.pending()).toBe(0)
 
-    const overlay = container!.querySelector<HTMLElement>('[data-persistent-terminal]')!
+      // Live zoom change to 110%: IEEE-754 division (110 / 1.1 = 99.99999999999999)
+      // must still snap cleanly, and zoom triggers take a settle pass even if the
+      // first frame still reports the prior scale's rect (Blink 1-frame zoom lag).
+      act(() => {
+        zoom.fire()
+      })
+      expect(raf.pending()).toBe(1)
 
-    // At rest with fractional coordinates: no spurious clip-path.
-    act(() => raf.runNext())
-    expect(overlay.style.visibility).toBe('visible')
-    expect(overlay.style.clipPath).toBe('')
+      // Frame 1 still has the pre-zoom rect; settle frame must still be scheduled.
+      act(() => {
+        raf.runNext()
+      })
+      expect(raf.pending()).toBe(1)
 
-    // Left sidebar collapses to 140px while slot stays locked at 240px: clipped on the right edge.
-    wrapperRect = rect(36, 0, 140.4, 560)
-    act(() => {
-      $collapsedTreeSides.set(new Set(['left']))
-    })
-    expect(raf.pending()).toBe(1)
+      window.document.documentElement.style.setProperty('--browser-ui-scale', '1.1')
+      currentRect = rect(110, 330, 990, 660)
 
-    act(() => raf.runNext())
-    expect(overlay.style.left).toBe('0px')
-    expect(overlay.style.width).toBe('241px')
-    expect(overlay.style.clipPath).toBe('inset(0px 101px 0px 0px)')
+      act(() => {
+        raf.runNext()
+      })
 
-    // Fractional 0-width collapsed wrapper (e.g. 85% zoom) must hide cleanly without a 1px ghost.
-    wrapperRect = rect(36, 0.4, 0, 560)
-    act(() => {
-      $hiddenTreePanes.set(new Set(['terminal']))
-    })
-    act(() => raf.runNext())
-    expect(overlay.style.visibility).toBe('hidden')
-    expect(overlay.getAttribute('aria-hidden')).toBe('true')
+      expect(overlay.style.top).toBe('100px')
+      expect(overlay.style.left).toBe('300px')
+      expect(overlay.style.width).toBe('900px')
+      expect(overlay.style.height).toBe('600px')
+    } finally {
+      window.document.documentElement.style.removeProperty('--browser-ui-scale')
+    }
+  })
+
+  it('covers the slot at 150% when the layout box only knows whole pixels (WebKit, no currentCSSZoom)', () => {
+    installRaf()
+    // The overlay is only measured while the terminal is open.
+    $terminalTakeover.set(true)
+    // A narrow right pane at 600,40 sized 333.4 x 500.3 layout px, measured at 150%. offsetWidth and
+    // offsetHeight round to 333 x 500, so a factor taken from them (1.5009) is not the real 1.5.
+    const slotRect = rect(60, 900, 500.1, 750.45)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(slotRect)
+    vi.spyOn(HTMLElement.prototype, 'offsetWidth', 'get').mockReturnValue(333)
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(500)
+    window.document.documentElement.style.setProperty('--browser-ui-scale', '1.5')
+
+    try {
+      mount.render(<Harness />)
+
+      const overlay = mount.container!.lastElementChild as HTMLElement
+      const px = (value: string) => Number.parseFloat(value) * 1.5
+      const left = px(overlay.style.left)
+      const top = px(overlay.style.top)
+      expect(left).toBeLessThanOrEqual(slotRect.left)
+      expect(top).toBeLessThanOrEqual(slotRect.top)
+      expect(left + px(overlay.style.width)).toBeGreaterThanOrEqual(slotRect.right)
+      expect(top + px(overlay.style.height)).toBeGreaterThanOrEqual(slotRect.bottom)
+    } finally {
+      window.document.documentElement.style.removeProperty('--browser-ui-scale')
+    }
+  })
+
+  it('keeps the zoom settle pass when the zoom lands behind an already queued measure', () => {
+    const raf = installRaf()
+    // The overlay is only measured while the terminal is open.
+    $terminalTakeover.set(true)
+    const zoom = installZoomBridge()
+
+    let currentRect = rect(150, 375, 1125, 750)
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(() => currentRect)
+    window.document.documentElement.style.setProperty('--browser-ui-scale', '1.25')
+
+    try {
+      mount.render(<Harness />)
+
+      const overlay = mount.container!.lastElementChild as HTMLElement
+      act(() => {
+        raf.runNext()
+      })
+      expect(raf.pending()).toBe(0)
+
+      // A window resize queues a frame first; the zoom change arrives while it
+      // waits, and a later resize must not take the zoom's place again.
+      act(() => {
+        window.dispatchEvent(new Event('resize'))
+        zoom.fire()
+        window.dispatchEvent(new Event('resize'))
+      })
+      expect(raf.pending()).toBe(1)
+
+      // That frame still sees the pre-zoom rect, so only the zoom's settle pass
+      // can pick up the new scale.
+      act(() => {
+        raf.runNext()
+      })
+      expect(raf.pending()).toBe(1)
+
+      window.document.documentElement.style.setProperty('--browser-ui-scale', '1.1')
+      currentRect = rect(110, 330, 990, 660)
+
+      act(() => {
+        raf.runNext()
+      })
+
+      expect(overlay.style.top).toBe('100px')
+      expect(overlay.style.height).toBe('600px')
+    } finally {
+      window.document.documentElement.style.removeProperty('--browser-ui-scale')
+    }
   })
 })

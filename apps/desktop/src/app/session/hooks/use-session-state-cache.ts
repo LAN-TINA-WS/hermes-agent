@@ -1,94 +1,172 @@
 import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
+import { PRIMARY_SESSION_VIEW } from '@/app/chat/session-view'
 import type { ChatMessage } from '@/lib/chat-messages'
-import { preserveLocalAssistantErrors } from '@/lib/chat-messages'
+import { preserveLocalAssistantErrors, reconcileLocalAssistantTimeline } from '@/lib/chat-messages'
 import { createClientSessionState } from '@/lib/chat-runtime'
-import { clearInFlightTurnJournal, persistInFlightTurnState } from '@/lib/inflight-turn-journal'
+import { migrateInFlightTurnJournal, persistInFlightTurnState } from '@/lib/inflight-turn-journal'
 import { setMutableRef } from '@/lib/mutable-ref'
-import { primaryGatewayProfile } from '@/store/gateway'
-import { normalizeProfileKey } from '@/store/profile'
+import { adoptPendingRuntimeTabs, rekeyPreviewTabsSession } from '@/store/preview'
 import {
   $activeSessionId,
-  $busy,
+  $currentFastMode,
+  $currentModel,
+  $currentPersonality,
+  $currentProvider,
+  $currentReasoningEffort,
+  $currentReasoningEffortWire,
+  $currentServiceTier,
   $messages,
-  setActiveSessionId,
+  $yoloActive,
   setActiveSessionStoredIdRotation,
   setCurrentFastMode,
-  setCurrentModel,
+  setCurrentModelTransient,
   setCurrentPersonality,
-  setCurrentProvider,
+  setCurrentProviderTransient,
   setCurrentReasoningEffort,
+  setCurrentReasoningEffortWire,
   setCurrentServiceTier,
+  setSessionStartedAt,
   setTurnStartedAt,
   setYoloActive
 } from '@/store/session'
 import {
+  $parkedTileStoredIds,
+  $sessionStates,
   $sessionTiles,
-  clearAllSessionStates,
-  clearTileRuntimeBinding,
-  dropSessionState,
-  publishSessionState
+  isSessionInForeground,
+  publishSessionState,
+  rekeySessionTile,
+  releaseSessionTranscript
 } from '@/store/session-states'
 
 import type { ClientSessionState } from '../../types'
-import { cleanupSessionResources } from '../cleanup-session-resources'
+import { SessionStateCache } from '../session-state-cache'
 
+import {
+  invalidatePersistedDisplayTranscriptAuthority,
+  suppressTranscriptForView,
+  transcriptRowContentKey
+} from './use-session-actions/transcript-provenance'
 import { chatMessageArraysEquivalent } from './use-session-actions/utils'
+
+// A held transcript gate hides only the unproven CACHED prefix (the ids
+// captured when the hold was armed) — rows that arrive live during the hold
+// still paint, which is the point of the fix (#117867).
+interface TranscriptViewGate {
+  cutoffIds: ReadonlySet<string>
+  cutoffKeys: ReadonlySet<string>
+  token: symbol
+}
+
+/** Same rows by reference. The live fold keeps unchanged rows' identity, so
+ *  this is exact there and costs one pointer compare per row. */
+function sameMessageRows(next: readonly ChatMessage[], current: readonly ChatMessage[]): boolean {
+  if (next === current) {
+    return true
+  }
+
+  if (next.length !== current.length) {
+    return false
+  }
+
+  for (let index = 0; index < next.length; index += 1) {
+    if (next[index] !== current[index]) {
+      return false
+    }
+  }
+
+  return true
+}
 
 interface SessionStateCacheOptions {
   activeSessionId: string | null
   busyRef: MutableRefObject<boolean>
-  onEvictSessionRuntime?: (runtimeId: string, storedSessionId?: string | null) => void
   selectedStoredSessionId: string | null
   setAwaitingResponse: (awaiting: boolean) => void
   setBusy: (busy: boolean) => void
   setMessages: (messages: ChatMessage[]) => void
 }
 
-export const MAX_CACHED_IDLE_RUNTIMES = 20
+function syncRuntimeMetadataToView(state: ClientSessionState) {
+  // Transient: this runs on every session-state sync, including the periodic
+  // session.info heartbeat, whose reported model/provider is the runtime's
+  // resolved identity (e.g. the generic `custom` billing class), not a user
+  // pick. The persisting setters would silently overwrite the composer's
+  // sticky localStorage selection with that runtime value (#102793).
+  //
+  // This is called twice per published state (staging + flush) and on every
+  // streamed delta, while its inputs almost never change. Each persisting
+  // setter does a localStorage read+write, so compare against the live atom
+  // first: the value is mirrored only when it actually differs.
+  const model = state.model ?? ''
 
-function syncRuntimeMetadataToView(state: ClientSessionState, clearEmptyModel: boolean) {
-  // Never wipe `$currentModel` / `$currentProvider` on same-session refreshes or
-  // active optimistic turns (`state.busy === true`). Only clear stale model
-  // metadata when switching focus onto an idle cached session that has no
-  // recorded model/provider.
-  if (state.model) {
-    setCurrentModel(state.model)
-  } else if (clearEmptyModel) {
-    setCurrentModel('')
+  if ($currentModel.get() !== model) {
+    setCurrentModelTransient(model)
   }
 
-  if (state.provider) {
-    setCurrentProvider(state.provider)
-  } else if (clearEmptyModel) {
-    setCurrentProvider('')
+  const provider = state.provider ?? ''
+
+  if ($currentProvider.get() !== provider) {
+    setCurrentProviderTransient(provider)
   }
 
-  setCurrentReasoningEffort(state.reasoningEffort ?? '')
-  setCurrentServiceTier(state.serviceTier ?? '')
-  setCurrentFastMode(state.fast ?? false)
-  setYoloActive(state.yolo ?? false)
-  setCurrentPersonality(state.personality ?? '')
-}
+  const reasoningEffort = state.reasoningEffort ?? ''
 
-function touchMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
-  map.delete(key)
-  map.set(key, value)
+  // The effort setter also clears the wire level (an optimistic pick invalidates
+  // the gateway-stamped value). Only take that path when the effort itself
+  // moved; an unchanged effort must not flicker the wire atom.
+  if ($currentReasoningEffort.get() !== reasoningEffort) {
+    setCurrentReasoningEffort(reasoningEffort)
+  }
+
+  const reasoningEffortWire = state.reasoningEffortWire ?? ''
+
+  if ($currentReasoningEffortWire.get() !== reasoningEffortWire) {
+    setCurrentReasoningEffortWire(reasoningEffortWire)
+  }
+
+  const serviceTier = state.serviceTier ?? ''
+
+  if ($currentServiceTier.get() !== serviceTier) {
+    setCurrentServiceTier(serviceTier)
+  }
+
+  const fast = state.fast ?? false
+
+  if ($currentFastMode.get() !== fast) {
+    setCurrentFastMode(fast)
+  }
+
+  const yolo = state.yolo ?? false
+
+  if ($yoloActive.get() !== yolo) {
+    setYoloActive(yolo)
+  }
+
+  const personality = state.personality ?? ''
+
+  if ($currentPersonality.get() !== personality) {
+    setCurrentPersonality(personality)
+  }
 }
 
 export function useSessionStateCache({
   activeSessionId,
   busyRef,
-  onEvictSessionRuntime,
   selectedStoredSessionId,
   setAwaitingResponse,
   setBusy,
   setMessages
 }: SessionStateCacheOptions) {
-  const onEvictSessionRuntimeRef = useRef(onEvictSessionRuntime)
-  onEvictSessionRuntimeRef.current = onEvictSessionRuntime
-  const busy = useStore($busy)
+  const busy = useStore(PRIMARY_SESSION_VIEW.$busy)
+  const sessionTiles = useStore($sessionTiles)
+  // Parking is driven by pane-lifecycle when focus moves off a tile (onto a
+  // terminal pane, say). That changes neither the active/selected ids nor the
+  // tile list, so without subscribing here an idle window would keep the parked
+  // transcript pinned until some unrelated publish happened to re-run prune.
+  const parkedTileStoredIds = useStore($parkedTileStoredIds)
   const activeSessionIdRef = useRef<string | null>(activeSessionId)
   const selectedStoredSessionIdRef = useRef<string | null>(selectedStoredSessionId)
 
@@ -116,47 +194,68 @@ export function useSessionStateCache({
     selectedStoredSessionIdRef.current = selectedStoredSessionId
   }
 
-  const sessionStateByRuntimeIdRef = useRef(new Map<string, ClientSessionState>())
   const runtimeIdByStoredSessionIdRef = useRef(new Map<string, string>())
-  const pendingViewStateRef = useRef<{
-    preserveErrors: boolean
-    sessionId: string
-    state: ClientSessionState
-  } | null>(null)
+  const sessionStateByRuntimeIdRef = useRef<SessionStateCache>(null!)
+
+  if (sessionStateByRuntimeIdRef.current === null) {
+    sessionStateByRuntimeIdRef.current = new SessionStateCache({
+      isReferenced: (runtimeId, state) =>
+        runtimeId === activeSessionIdRef.current ||
+        state.storedSessionId === selectedStoredSessionIdRef.current ||
+        $sessionTiles
+          .get()
+          .some(
+            tile =>
+              !$parkedTileStoredIds.get().has(tile.storedSessionId) &&
+              (tile.runtimeId === runtimeId ||
+                (state.storedSessionId !== null && tile.storedSessionId === state.storedSessionId))
+          ),
+      // A connection death mid-turn leaves snapshots whose frozen busy flags
+      // will never settle (the respawned backend re-mints runtime ids), which
+      // pinned megabytes of warm transcript per reconnect cycle behind
+      // #isWarmSettled (#95189). Trust the cached in-flight flags only while
+      // the authoritative store still claims work for the same runtime id.
+      isAuthoritativelyActive: runtimeId => {
+        const live = $sessionStates.get()[runtimeId]
+
+        return Boolean(live && (live.busy || live.awaitingResponse))
+      },
+      onEvict: (runtimeId, state) => {
+        // Ownership is removed with the transcript, but only if both sides still
+        // describe this exact binding. A recycled runtime must not erase its
+        // new owner's reverse entry.
+        if (state.storedSessionId && runtimeIdByStoredSessionIdRef.current.get(state.storedSessionId) === runtimeId) {
+          runtimeIdByStoredSessionIdRef.current.delete(state.storedSessionId)
+        }
+
+        releaseSessionTranscript(runtimeId, state)
+      }
+    })
+  }
+
+  const sessionStateCache = sessionStateByRuntimeIdRef.current
+  const pendingViewStateRef = useRef<{ live: boolean; sessionId: string; state: ClientSessionState } | null>(null)
   const viewSyncRafRef = useRef<number | null>(null)
+  const transcriptViewGateByRuntimeIdRef = useRef(new Map<string, TranscriptViewGate>())
   // Runtime id whose transcript currently occupies `$messages` — lets the
   // flush below tell a same-session refresh from a thread switch.
   const viewSessionIdRef = useRef<string | null>(null)
-  // Durable storedSessionId whose messages currently occupy `$messages` — lets
-  // resumeSession tell whether `$messages.get()` actually belongs to the target
-  // session even if `selectedStoredSessionIdRef` already flipped before awaits.
-  const messagesOwnerStoredIdRef = useRef<string | null>(null)
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
     setMutableRef(busyRef, busy)
   }, [busy, busyRef])
 
   const ensureSessionState = useCallback(
-    (sessionId: string, storedSessionId?: string | null, profile?: string | null) => {
-      const normalizedProfile = profile?.trim() ? normalizeProfileKey(profile) : undefined
-      const existing = sessionStateByRuntimeIdRef.current.get(sessionId)
+    (sessionId: string, storedSessionId?: string | null) => {
+      const existing = sessionStateCache.get(sessionId)
 
       if (existing) {
-        const storedChanged = storedSessionId !== undefined && storedSessionId !== existing.storedSessionId
-        const profileChanged = normalizedProfile !== undefined && normalizedProfile !== existing.profile
-
-        if (storedChanged || profileChanged) {
-          // Stored id (e.g. auto-compression rotation) or owning profile changed.
-          // Create a NEW state object rather than mutating in place —
-          // updateSessionState needs the PREVIOUS state to detect transitions.
-          const updated = {
-            ...existing,
-            ...(storedChanged ? { storedSessionId } : {}),
-            ...(profileChanged ? { profile: normalizedProfile } : {})
-          }
-
-          touchMapEntry(sessionStateByRuntimeIdRef.current, sessionId, updated)
+        if (storedSessionId !== undefined && storedSessionId !== existing.storedSessionId) {
+          // Stored id changed (e.g. auto-compression rotated it). Create a NEW
+          // state object rather than mutating in place — updateSessionState needs
+          // the PREVIOUS state to detect transitions (busy→idle, id rotation).
+          const updated = invalidatePersistedDisplayTranscriptAuthority({ ...existing, storedSessionId })
 
           // Drop the obsolete stored→runtime reverse mapping as soon as the id
           // rotates (e.g. auto-compression forks a continuation). Leaving the
@@ -167,13 +266,34 @@ export function useSessionStateCache({
           // now skips publishSessionState (and thus handleTransition) when the
           // updater is a no-op — fire it here so the route-follow effect still
           // tracks compression without needing a dummy state write.
-          if (storedChanged && existing.storedSessionId && existing.storedSessionId !== storedSessionId) {
+          if (existing.storedSessionId && existing.storedSessionId !== storedSessionId) {
             runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
-            clearInFlightTurnJournal(existing.storedSessionId)
+
+            // The journal under the pre-rotation id is keyed by a stored id
+            // nothing will name again (the reverse mapping above is gone and
+            // lineage resolution follows the tip), so a later permanent delete
+            // could not reach it. Re-key it to the new id — copy first, then
+            // delete — so recovery survives the rotation AND the delete
+            // gesture still reaches every copy (#77486).
+            migrateInFlightTurnJournal(existing.storedSessionId, storedSessionId)
+
+            // Re-home any open tile keyed on the pre-rotation id (#98622).
+            // Ungated on the active runtime: a background tile's conversation
+            // rotates here too, and its pane would otherwise keep the stale id
+            // (duplicate/differently-titled tabs). Mirrors handleTransition's
+            // rekey, which this path can skip when the state updater is a no-op.
+            if (storedSessionId) {
+              rekeySessionTile(existing.storedSessionId, storedSessionId, sessionId)
+              rekeyPreviewTabsSession(existing.storedSessionId, storedSessionId)
+            }
 
             // A rotation event needs a real next id — a null/cleared stored id
             // is a detach, not a rotation the route-follow effect should chase.
-            if (storedSessionId && sessionId === $activeSessionId.get()) {
+            if (
+              storedSessionId &&
+              sessionId === $activeSessionId.get() &&
+              isSessionInForeground(existing.storedSessionId)
+            ) {
               setActiveSessionStoredIdRotation({
                 nextStoredSessionId: storedSessionId,
                 previousStoredSessionId: existing.storedSessionId,
@@ -182,27 +302,33 @@ export function useSessionStateCache({
             }
           }
 
-          if (storedChanged && storedSessionId) {
+          if (storedSessionId) {
             runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
+
+            // The runtime's stored id binding (null → id). Mirrors
+            // handleTransition's hand-over, which a no-op updater skips.
+            if (!existing.storedSessionId) {
+              adoptPendingRuntimeTabs(sessionId, storedSessionId)
+            }
           }
+
+          sessionStateCache.set(sessionId, updated)
         }
 
-        const latest = sessionStateByRuntimeIdRef.current.get(sessionId)!
-        touchMapEntry(sessionStateByRuntimeIdRef.current, sessionId, latest)
-
-        return latest
+        return sessionStateCache.get(sessionId)!
       }
 
-      const created = createClientSessionState(storedSessionId ?? null, [], normalizedProfile)
-      touchMapEntry(sessionStateByRuntimeIdRef.current, sessionId, created)
+      const created = createClientSessionState(storedSessionId ?? null)
 
       if (storedSessionId) {
         runtimeIdByStoredSessionIdRef.current.set(storedSessionId, sessionId)
       }
 
+      sessionStateCache.set(sessionId, created)
+
       return created
     },
-    []
+    [sessionStateCache]
   )
 
   const resetViewSync = useCallback(() => {
@@ -210,7 +336,6 @@ export function useSessionStateCache({
     // repaint over the chat the user just switched to (#47709 / #47743).
     pendingViewStateRef.current = null
     viewSessionIdRef.current = null
-    messagesOwnerStoredIdRef.current = null
 
     if (viewSyncRafRef.current !== null && typeof window !== 'undefined') {
       window.cancelAnimationFrame(viewSyncRafRef.current)
@@ -218,167 +343,24 @@ export function useSessionStateCache({
     }
   }, [])
 
-  const evictSessionRuntime = useCallback(
-    (runtimeId: string, options?: { preserveStoredResources?: boolean }) => {
-      const existing = sessionStateByRuntimeIdRef.current.get(runtimeId)
-      const wasActiveForeground = runtimeId === activeSessionIdRef.current || runtimeId === $activeSessionId.get()
-      const droppedStoredIds: string[] = []
-      sessionStateByRuntimeIdRef.current.delete(runtimeId)
+  const holdSessionTranscriptView = useCallback(
+    (runtimeId: string): (() => void) => {
+      const token = Symbol(runtimeId)
+      const cached = sessionStateCache.get(runtimeId)
 
-      if (existing?.storedSessionId) {
-        if (runtimeIdByStoredSessionIdRef.current.get(existing.storedSessionId) === runtimeId) {
-          runtimeIdByStoredSessionIdRef.current.delete(existing.storedSessionId)
-          droppedStoredIds.push(existing.storedSessionId)
-        }
-      }
-
-      for (const [storedId, mappedRuntimeId] of runtimeIdByStoredSessionIdRef.current.entries()) {
-        if (mappedRuntimeId === runtimeId) {
-          runtimeIdByStoredSessionIdRef.current.delete(storedId)
-          droppedStoredIds.push(storedId)
-        }
-      }
-
-      if (pendingViewStateRef.current?.sessionId === runtimeId) {
-        pendingViewStateRef.current = null
-
-        if (viewSyncRafRef.current !== null && typeof window !== 'undefined') {
-          window.cancelAnimationFrame(viewSyncRafRef.current)
-          viewSyncRafRef.current = null
-        }
-      }
-
-      if (viewSessionIdRef.current === runtimeId) {
-        viewSessionIdRef.current = null
-      }
-
-      // If the reclaimed/evicted runtime was the active foreground session,
-      // clear foreground runtime & busy state so `isTargetSessionBusy()` does
-      // not permanently fall back to stale `busyRef.current === true` and so
-      // `useRouteResume` can cleanly re-resume the routed session.
-      if (wasActiveForeground) {
-        if (activeSessionIdRef.current === runtimeId) {
-          activeSessionIdRef.current = null
-        }
-
-        if ($activeSessionId.get() === runtimeId) {
-          setActiveSessionId(null)
-        }
-
-        setBusy(false)
-        setMutableRef(busyRef, false)
-        setAwaitingResponse(false)
-        setTurnStartedAt(null)
-      }
-
-      dropSessionState(runtimeId)
-      clearTileRuntimeBinding(runtimeId)
-      const preservedStoredIds = options?.preserveStoredResources ? [] : droppedStoredIds
-      const evictedStoredId = preservedStoredIds[0]
-
-      cleanupSessionResources({
-        clearQueuesAndDrafts: false,
-        runtimeIds: [runtimeId],
-        storedIds: preservedStoredIds
+      transcriptViewGateByRuntimeIdRef.current.set(runtimeId, {
+        cutoffIds: new Set((cached?.messages ?? []).map(message => message.id)),
+        cutoffKeys: new Set((cached?.messages ?? []).map(transcriptRowContentKey)),
+        token
       })
-      onEvictSessionRuntimeRef.current?.(runtimeId, evictedStoredId)
-    },
-    [busyRef, setAwaitingResponse, setBusy]
-  )
 
-  const pruneIdleSessionRuntimes = useCallback(
-    (protectedRuntimeId?: string | null) => {
-      const cache = sessionStateByRuntimeIdRef.current
-
-      if (cache.size <= MAX_CACHED_IDLE_RUNTIMES) {
-        return
-      }
-
-      const activeId = activeSessionIdRef.current
-      const storeActiveId = $activeSessionId.get()
-      const tiledRuntimeIds = new Set<string>()
-
-      for (const tile of $sessionTiles.get()) {
-        if (tile.runtimeId) {
-          tiledRuntimeIds.add(tile.runtimeId)
+      return () => {
+        if (transcriptViewGateByRuntimeIdRef.current.get(runtimeId)?.token === token) {
+          transcriptViewGateByRuntimeIdRef.current.delete(runtimeId)
         }
-      }
-
-      const evictable: string[] = []
-      let idleCount = 0
-
-      for (const [runtimeId, state] of cache.entries()) {
-        if (
-          runtimeId === activeId ||
-          runtimeId === storeActiveId ||
-          tiledRuntimeIds.has(runtimeId) ||
-          state.busy ||
-          state.awaitingResponse ||
-          state.needsInput
-        ) {
-          continue
-        }
-
-        idleCount += 1
-
-        if (runtimeId !== protectedRuntimeId) {
-          evictable.push(runtimeId)
-        }
-      }
-
-      const overflow = Math.min(evictable.length, idleCount - MAX_CACHED_IDLE_RUNTIMES)
-
-      for (let i = 0; i < overflow; i += 1) {
-        evictSessionRuntime(evictable[i], { preserveStoredResources: true })
       }
     },
-    [evictSessionRuntime]
-  )
-
-  const clearSessionStateCache = useCallback(
-    (profile?: string | null) => {
-      if (profile) {
-        const targetProfile = normalizeProfileKey(profile)
-        const primaryProfile = normalizeProfileKey(primaryGatewayProfile())
-        const matchingRuntimeIds: string[] = []
-
-        for (const [runtimeId, state] of sessionStateByRuntimeIdRef.current.entries()) {
-          const stateProfile = state.profile ? normalizeProfileKey(state.profile) : primaryProfile
-
-          if (stateProfile === targetProfile) {
-            matchingRuntimeIds.push(runtimeId)
-          }
-        }
-
-        if (activeSessionIdRef.current && matchingRuntimeIds.includes(activeSessionIdRef.current)) {
-          resetViewSync()
-        }
-
-        for (const runtimeId of matchingRuntimeIds) {
-          evictSessionRuntime(runtimeId)
-        }
-
-        return
-      }
-
-      const runtimeIds = [...sessionStateByRuntimeIdRef.current.keys()]
-      const storedIds = [...runtimeIdByStoredSessionIdRef.current.keys()]
-
-      resetViewSync()
-      sessionStateByRuntimeIdRef.current.clear()
-      runtimeIdByStoredSessionIdRef.current.clear()
-      clearAllSessionStates()
-      cleanupSessionResources({ runtimeIds })
-
-      for (const runtimeId of runtimeIds) {
-        onEvictSessionRuntimeRef.current?.(runtimeId, undefined)
-      }
-
-      for (const storedId of storedIds) {
-        onEvictSessionRuntimeRef.current?.('', storedId)
-      }
-    },
-    [evictSessionRuntime, resetViewSync]
+    [sessionStateCache]
   )
 
   const flushPendingViewState = useCallback(() => {
@@ -403,32 +385,69 @@ export function useSessionStateCache({
     // jitter" bug).
     const currentMessages = $messages.get()
 
-    if (pending.state.messages !== currentMessages) {
-      // On a thread switch `$messages` still holds the *previous* thread, so
-      // preserving its local errors would graft that thread's failed turn (e.g.
-      // an out-of-funds error) onto this one — then cascade it everywhere as the
-      // polluted view becomes the next switch's baseline. Only carry errors
-      // across a same-session authoritative reconcile/refresh; live streaming
-      // delta flushes already mutate the active runtime's own `messages[]`
-      // incrementally and skip the O(N²) error-preservation scan.
-      const nextMessages =
-        pending.preserveErrors && viewSessionIdRef.current === pending.sessionId
-          ? preserveLocalAssistantErrors(pending.state.messages, currentMessages)
-          : pending.state.messages
+    // On a thread switch `$messages` still holds the *previous* thread, so
+    // preserving its local errors would graft that thread's failed turn (e.g.
+    // an out-of-funds error) onto this one — then cascade it everywhere as the
+    // polluted view becomes the next switch's baseline. Only carry errors
+    // across a same-session refresh; our cached state already keeps its own.
+    //
+    // A live stream delta is the projection path: the cached state is already
+    // the authoritative messages for this session (the delta mutated it), and
+    // its settled rows keep object identity. It still folds the view's live
+    // timing (completion stamps hydration does not carry) through the
+    // identity-preserving timeline reconciler, but skips the error splice and
+    // the whole-transcript deep compare. The one exception is a view-only local
+    // error row (a hydration merge that exists only in `$messages`): keep the
+    // full preserve+compare path there so a failed turn is never dropped
+    // mid-stream.
+    const sameSession = viewSessionIdRef.current === pending.sessionId
+    // Only an error the CACHE lacks can be lost by publishing it directly. A
+    // settled failure both sides carry (any session that has ever errored) must
+    // not disable the fast path for the rest of the conversation. Build the id
+    // set only when the view actually holds an error: most flushes have none.
+    let viewOnlyError = false
 
-      if (!chatMessageArraysEquivalent(nextMessages, currentMessages)) {
-        setMessages(nextMessages)
-      }
+    if (sameSession && pending.live && currentMessages.some(message => message.role === 'assistant' && message.error)) {
+      const cachedErrorIds = new Set(
+        pending.state.messages
+          .filter(message => message.role === 'assistant' && message.error)
+          .map(message => message.id)
+      )
+
+      viewOnlyError = currentMessages.some(
+        message => message.role === 'assistant' && message.error && !cachedErrorIds.has(message.id)
+      )
     }
 
-    const clearEmptyModel = viewSessionIdRef.current !== pending.sessionId && !pending.state.busy
-    viewSessionIdRef.current = pending.sessionId
-    messagesOwnerStoredIdRef.current = pending.state.storedSessionId ?? null
+    const liveDelta = sameSession && pending.live && !viewOnlyError
 
-    syncRuntimeMetadataToView(pending.state, clearEmptyModel)
+    const nextMessages = liveDelta
+      ? reconcileLocalAssistantTimeline(pending.state.messages, currentMessages)
+      : sameSession
+        ? preserveLocalAssistantErrors(pending.state.messages, currentMessages)
+        : pending.state.messages
+
+    // The live fold keeps every unchanged row's identity, so a row-wise
+    // reference compare is exact there and avoids the O(transcript) deep
+    // compare. Refresh/resume keeps it: those rebuild message objects without
+    // changing content and must not re-paint.
+    if (
+      liveDelta
+        ? !sameMessageRows(nextMessages, currentMessages)
+        : !chatMessageArraysEquivalent(nextMessages, currentMessages)
+    ) {
+      setMessages(nextMessages)
+    }
+
+    viewSessionIdRef.current = pending.sessionId
+
+    syncRuntimeMetadataToView(pending.state)
     setBusy(pending.state.busy)
     setMutableRef(busyRef, pending.state.busy)
     setAwaitingResponse(pending.state.awaitingResponse)
+    // Keep the foreground duration anchored to the runtime's first renderer
+    // attachment. Background state remains cached without stealing this view.
+    setSessionStartedAt(pending.state.runtimeStartedAt)
     // Mirror the focused session's per-session turn clock into the global
     // atom the statusbar timer reads. Keeps a backgrounded turn's elapsed
     // time intact on focus instead of zeroing it (the "timer restarts" bug).
@@ -436,7 +455,7 @@ export function useSessionStateCache({
   }, [busyRef, setAwaitingResponse, setBusy, setMessages])
 
   const syncSessionStateToView = useCallback(
-    (sessionId: string, state: ClientSessionState, immediate = false, preserveErrors = true) => {
+    (sessionId: string, state: ClientSessionState, liveDelta = false) => {
       // Only the currently-viewed session may stage into the shared `$messages`
       // view. A background session (e.g. one still busy and emitting stream /
       // error updates after the user toggled away) must update its own cache
@@ -450,25 +469,26 @@ export function useSessionStateCache({
         return
       }
 
-      const clearEmptyModel = viewSessionIdRef.current !== sessionId && !state.busy
-      syncRuntimeMetadataToView(state, clearEmptyModel)
-      const prevPending = pendingViewStateRef.current
+      const gate = transcriptViewGateByRuntimeIdRef.current.get(sessionId)
+      const viewState = suppressTranscriptForView(state, gate ?? null)
 
-      pendingViewStateRef.current = {
-        preserveErrors: preserveErrors || (prevPending?.sessionId === sessionId ? prevPending.preserveErrors : false),
-        sessionId,
-        state
-      }
+      syncRuntimeMetadataToView(viewState)
+      pendingViewStateRef.current = { live: liveDelta, sessionId, state: viewState }
 
       // Terminal / attention transitions (turn finished, error, or the agent is
-      // now waiting on the user) — and explicit/cross-session switches — MUST
-      // reach the view immediately. Electron throttles `requestAnimationFrame`
-      // to ~0 while the window is backgrounded, occluded, or unfocused, so an
-      // RAF-deferred flush can be stranded in `pendingViewStateRef` indefinitely
-      // — that's the "new chat stuck on Thinking until I refocus / F5" bug.
-      // Plain same-session busy heartbeats stay RAF-batched.
-      const isSessionSwitch = viewSessionIdRef.current !== null && viewSessionIdRef.current !== sessionId
-      const isCriticalTransition = !state.busy || state.needsInput || immediate || isSessionSwitch
+      // now waiting on the user) MUST reach the view immediately. Electron
+      // throttles `requestAnimationFrame` to ~0 while the window is
+      // backgrounded, occluded, or unfocused, so an RAF-deferred flush can be
+      // stranded in `pendingViewStateRef` indefinitely — that's the "new chat
+      // stuck on Thinking until I refocus / F5" bug. Flush these synchronously
+      // (cancelling any in-flight RAF, since we're about to publish the latest
+      // state anyway). The plain busy heartbeat stays RAF-batched: that
+      // coalescing exists only to keep periodic `session.info` updates from
+      // churning `$messages` and jerking the scroll position while reading.
+      // A sealed interim is also a completed reply: auto-speak must receive it
+      // while tools continue, without requiring per-token paint in a hidden window.
+      const isCriticalTransition =
+        !viewState.busy || viewState.needsInput || (viewState.interimBoundaryPending && !viewState.streamId)
 
       if (isCriticalTransition) {
         if (viewSyncRafRef.current !== null && typeof window !== 'undefined') {
@@ -514,10 +534,9 @@ export function useSessionStateCache({
       sessionId: string,
       updater: (state: ClientSessionState) => ClientSessionState,
       storedSessionId?: string | null,
-      profile?: string | null
+      liveDelta = false
     ) => {
-      const prevBeforeEnsure = sessionStateByRuntimeIdRef.current.get(sessionId)
-      const previous = ensureSessionState(sessionId, storedSessionId, profile)
+      const previous = ensureSessionState(sessionId, storedSessionId)
       // Give the updater the raw previous state so it can return the same
       // reference when nothing changed (the caller sees a no-op). Previously
       // the param was always a fresh spread, so every call looked like a
@@ -526,17 +545,15 @@ export function useSessionStateCache({
       const next = updater(previous)
 
       // If the updater returned the same reference, nothing changed for this
-      // session — skip the store write, publishSessionState, and view sync,
-      // unless ensureSessionState newly stamped or updated `profile`.
+      // session — skip the store write, publishSessionState, and view sync.
+      // The cache entry was already updated by ensureSessionState (if
+      // storedSessionId rotated); the caller gets its return value from the
+      // cache, so stale reads don't regress.
       if (next === previous) {
-        if (previous.profile !== prevBeforeEnsure?.profile) {
-          publishSessionState(sessionId, previous)
-        }
-
         return previous
       }
 
-      touchMapEntry(sessionStateByRuntimeIdRef.current, sessionId, next)
+      sessionStateCache.set(sessionId, next)
       // Crash-survivable turn progress: journal the running turn's visible
       // tail (throttled localStorage write; cleared the moment the turn
       // settles) so a renderer/app death mid-turn can be recovered on resume.
@@ -545,46 +562,42 @@ export function useSessionStateCache({
       // (watchdog, settle grace, unread marker, compression id rotation) inside
       // publishSessionState — no manual transition call needed.
       publishSessionState(sessionId, next)
-
-      const isLiveStreamDelta =
-        previous.busy &&
-        next.busy &&
-        next.streamId !== null &&
-        previous.streamId === next.streamId &&
-        next.messages !== previous.messages &&
-        next.messages.length >= previous.messages.length
-
-      syncSessionStateToView(sessionId, next, false, !isLiveStreamDelta)
-      pruneIdleSessionRuntimes(sessionId)
+      sessionStateCache.prune()
+      syncSessionStateToView(sessionId, next, liveDelta)
 
       return next
     },
-    [ensureSessionState, pruneIdleSessionRuntimes, syncSessionStateToView]
+    [ensureSessionState, sessionStateCache, syncSessionStateToView]
   )
 
-  const getRuntimeIdForStoredSession = useCallback((storedSessionId: string): string | null => {
-    const runtimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
+  useEffect(() => {
+    sessionStateCache.prune()
+  }, [activeSessionId, parkedTileStoredIds, selectedStoredSessionId, sessionStateCache, sessionTiles])
 
-    if (!runtimeId) {
-      return null
-    }
+  const getRuntimeIdForStoredSession = useCallback(
+    (storedSessionId: string): string | null => {
+      const runtimeId = runtimeIdByStoredSessionIdRef.current.get(storedSessionId)
 
-    const runtimeState = sessionStateByRuntimeIdRef.current.get(runtimeId)
+      if (!runtimeId) {
+        return null
+      }
 
-    return runtimeState?.storedSessionId === storedSessionId ? runtimeId : null
-  }, [])
+      const runtimeState = sessionStateCache.get(runtimeId)
+
+      return runtimeState?.storedSessionId === storedSessionId ? runtimeId : null
+    },
+    [sessionStateCache]
+  )
 
   return {
     activeSessionIdRef,
-    clearSessionStateCache,
     ensureSessionState,
-    evictSessionRuntime,
     getRuntimeIdForStoredSession,
-    messagesOwnerStoredIdRef,
+    holdSessionTranscriptView,
     resetViewSync,
     runtimeIdByStoredSessionIdRef,
     selectedStoredSessionIdRef,
-    sessionStateByRuntimeIdRef,
+    sessionStateByRuntimeIdRef: sessionStateByRuntimeIdRef as MutableRefObject<Map<string, ClientSessionState>>,
     syncSessionStateToView,
     updateSessionState
   }

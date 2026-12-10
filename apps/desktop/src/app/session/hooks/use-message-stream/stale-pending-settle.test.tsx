@@ -1,61 +1,26 @@
+import type { GatewayEvent } from '@hermes/shared'
 // A turn that ends WITHOUT its message.complete (turn crash, reconnect gap,
 // steer race) used to leave its streaming bubble pending:true forever. The
 // next user message then landed after it, stranding a live thinking indicator
 // mid-transcript — the dither block anywhere but the tail. session.info
 // running=false is the turn's finally-block signal and the only settle edge
 // those paths still emit, so it must finalize the bubble.
-import { QueryClient } from '@tanstack/react-query'
-import { act, cleanup, render } from '@testing-library/react'
-import { useEffect, useRef } from 'react'
+import { act, cleanup } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { ClientSessionState } from '@/app/types'
-import { createClientSessionState } from '@/lib/chat-runtime'
-import { $currentUsage, setCurrentUsage } from '@/store/session'
-import { $subagentsBySession } from '@/store/subagents'
-import type { RpcEvent } from '@/types/hermes'
+import { clearAllPrompts, sessionApprovalRequest, setApprovalRequest } from '@/store/prompts'
 
+import { type MessageStreamHarness, renderMessageStream } from './test-harness'
 import { STREAM_DELTA_FLUSH_MS } from './utils'
 
-import { useMessageStream } from './index'
-
 const SID = 'stale-pending-session'
+const OTHER_SID = 'other-session'
 
-let handleEvent: ((event: RpcEvent) => void) | null = null
-let states: Map<string, ClientSessionState>
-
-function Harness() {
-  const activeSessionIdRef = useRef<string | null>(SID)
-  const sessionStateByRuntimeIdRef = useRef(new Map<string, ClientSessionState>())
-  const queryClientRef = useRef(new QueryClient())
-
-  const stream = useMessageStream({
-    activeSessionIdRef,
-    hydrateFromStoredSession: vi.fn(async () => undefined),
-    queryClient: queryClientRef.current,
-    refreshHermesConfig: vi.fn(async () => undefined),
-    refreshSessions: vi.fn(async () => undefined),
-    sessionStateByRuntimeIdRef,
-    updateSessionState: (sessionId, updater) => {
-      const current = sessionStateByRuntimeIdRef.current.get(sessionId) ?? createClientSessionState()
-      const next = updater(current)
-      sessionStateByRuntimeIdRef.current.set(sessionId, next)
-
-      return next
-    }
-  })
-
-  useEffect(() => {
-    handleEvent = stream.handleGatewayEvent
-    states = sessionStateByRuntimeIdRef.current
-  }, [stream.handleGatewayEvent])
-
-  return null
-}
+let stream: MessageStreamHarness
 
 async function mountHarness() {
   vi.useFakeTimers()
-  render(<Harness />)
+  stream = renderMessageStream(SID)
   await act(async () => {
     await Promise.resolve()
   })
@@ -67,18 +32,16 @@ const flushDeltas = async () => {
   })
 }
 
-const emit = (event: RpcEvent) => act(() => handleEvent?.(event))
+const emit = (event: GatewayEvent) => act(() => stream.handleEvent(event))
 
 describe('turn end without message.complete (session.info running=false)', () => {
   beforeEach(() => {
-    handleEvent = null
-    states = new Map()
+    clearAllPrompts()
   })
 
   afterEach(() => {
     cleanup()
-    $subagentsBySession.set({})
-    setCurrentUsage({ calls: 0, input: 0, output: 0, total: 0 })
+    clearAllPrompts()
     vi.useRealTimers()
     vi.restoreAllMocks()
   })
@@ -90,16 +53,16 @@ describe('turn end without message.complete (session.info running=false)', () =>
     emit({ payload: { text: 'partial answer' }, session_id: SID, type: 'message.delta' })
     await flushDeltas()
 
-    expect(states.get(SID)?.messages.at(-1)?.pending).toBe(true)
+    expect(stream.state()?.messages.at(-1)?.pending).toBe(true)
 
     emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
 
-    const state = states.get(SID)
+    const state = stream.state()
     const tail = state?.messages.at(-1)
 
     expect(tail?.role).toBe('assistant')
     expect(tail?.pending).toBe(false)
-    expect(tail?.parts).toEqual([{ type: 'text', text: 'partial answer' }])
+    expect(tail?.parts).toMatchObject([{ type: 'text', text: 'partial answer' }])
     expect(state?.streamId).toBeNull()
     expect(state?.busy).toBe(false)
   })
@@ -122,7 +85,7 @@ describe('turn end without message.complete (session.info running=false)', () =>
 
     emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
 
-    const state = states.get(SID)
+    const state = stream.state()
 
     // Same math as Stop: an empty-text placeholder is dropped, nothing stays
     // pending, and the stream binding is released.
@@ -130,150 +93,48 @@ describe('turn end without message.complete (session.info running=false)', () =>
     expect(state?.streamId).toBeNull()
   })
 
-  it('settles busy=false when session.info running=false follows server confirmation before first payload', async () => {
+  // A turn whose message.complete was swallowed (reconnect gap, provider
+  // crash) used to leave its approval entry parked: the floating "needs
+  // approval" bar kept reappearing on a session the sidebar already showed
+  // as finished. running=false is the agent loop's finally-block edge — it
+  // must clear the turn's prompts just like message.complete does (#86577).
+  it('retires the finished session approval when message.complete was missed', async () => {
     await mountHarness()
 
-    // Optimistic submit sets awaitingResponse=true, sawAssistantPayload=false, turnConfirmedByServer=false.
-    states.set(SID, {
-      ...createClientSessionState(),
-      awaitingResponse: true,
-      busy: true,
-      sawAssistantPayload: false,
-      turnConfirmedByServer: false,
-      turnStartedAt: Date.now()
+    emit({ session_id: SID, type: 'message.start', payload: {} })
+    await act(async () => {
+      stream.handleRequest('approval', {
+        command: 'rm -rf stale',
+        description: 'stale request',
+        session_id: SID
+      })
     })
+    setApprovalRequest({ command: 'rm other', description: 'other request', sessionId: OTHER_SID })
 
-    // A pre-submit stale running=false (< 5s, unconfirmed) is still suppressed.
-    emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
-    expect(states.get(SID)?.busy).toBe(true)
-
-    // Server confirms turn started, then message.complete drops before any text payload.
-    emit({ payload: { running: true }, session_id: SID, type: 'session.info' })
-    expect(states.get(SID)?.turnConfirmedByServer).toBe(true)
+    expect(sessionApprovalRequest(SID).get()?.command).toBe('rm -rf stale')
 
     emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
-    expect(states.get(SID)?.busy).toBe(false)
-    expect(states.get(SID)?.awaitingResponse).toBe(false)
-    expect(states.get(SID)?.turnConfirmedByServer).toBe(false)
+
+    expect(sessionApprovalRequest(SID).get()).toBeNull()
+    // Bystander sessions keep their prompts: only the finished turn clears.
+    expect(sessionApprovalRequest(OTHER_SID).get()?.command).toBe('rm other')
   })
 
-  it('settles busy=false after 5s even if server confirmation and message.complete both drop', async () => {
+  // An idle session's running=false heartbeat carries no turn edge, so it
+  // must not retire a prompt another session's turn just raised.
+  it('does not clear prompts on a running=false heartbeat for a session that was never busy', async () => {
     await mountHarness()
-
-    states.set(SID, {
-      ...createClientSessionState(),
-      awaitingResponse: true,
-      busy: true,
-      sawAssistantPayload: false,
-      turnConfirmedByServer: false,
-      turnStartedAt: Date.now()
-    })
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(5_500)
+      stream.handleRequest('approval', {
+        command: 'tail -f log',
+        description: 'live request',
+        session_id: SID
+      })
     })
 
     emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
-    expect(states.get(SID)?.busy).toBe(false)
-    expect(states.get(SID)?.awaitingResponse).toBe(false)
-  })
 
-  it('clears state.interrupted when cancelled turn settles via session.info running=false or message.complete', async () => {
-    await mountHarness()
-
-    states.set(SID, {
-      ...createClientSessionState(),
-      busy: false,
-      interrupted: true
-    })
-
-    emit({ payload: { running: false }, session_id: SID, type: 'session.info' })
-    expect(states.get(SID)?.interrupted).toBe(false)
-
-    // Also verify message.complete clears interrupted.
-    states.set(SID, {
-      ...createClientSessionState(),
-      busy: false,
-      interrupted: true
-    })
-
-    emit({ payload: { text: 'late cancelled output' }, session_id: SID, type: 'message.complete' })
-    expect(states.get(SID)?.interrupted).toBe(false)
-    expect(states.get(SID)?.busy).toBe(false)
-  })
-
-  it('keeps ingesting background subagent progress/complete events and autonomous wakeup turns after Stop', async () => {
-    await mountHarness()
-
-    states.set(SID, {
-      ...createClientSessionState(),
-      busy: false,
-      interrupted: true
-    })
-
-    // Background subagent events must NOT be blocked by state.interrupted.
-    emit({
-      payload: { goal: 'bg research', status: 'running', subagent_id: 'sub-bg-1', tool_name: 'web_search' },
-      session_id: SID,
-      type: 'subagent.start'
-    })
-    emit({
-      payload: { status: 'completed', subagent_id: 'sub-bg-1', summary: 'found answer' },
-      session_id: SID,
-      type: 'subagent.complete'
-    })
-
-    expect($subagentsBySession.get()[SID]?.find(s => s.id === 'sub-bg-1')).toMatchObject({
-      status: 'completed',
-      summary: 'found answer'
-    })
-
-    // A stale message.start WITHOUT payload.user is still ignored while interrupted.
-    emit({ payload: {}, session_id: SID, type: 'message.start' })
-    expect(states.get(SID)?.interrupted).toBe(true)
-    expect(states.get(SID)?.busy).toBe(false)
-
-    // An autonomous wakeup message.start WITH payload.user clears interrupted and starts the turn!
-    emit({
-      payload: { user: '[Background task completed] Report findings' },
-      session_id: SID,
-      type: 'message.start'
-    })
-    expect(states.get(SID)?.interrupted).toBe(false)
-    expect(states.get(SID)?.busy).toBe(true)
-    expect(states.get(SID)?.turnConfirmedByServer).toBe(true)
-    expect(states.get(SID)?.messages.at(-1)?.role).toBe('user')
-  })
-
-  it('updates per-session state.usage on session.info for both foreground and background sessions', async () => {
-    await mountHarness()
-
-    // Background session: updates per-session state.usage without clobbering foreground $currentUsage.
-    emit({
-      payload: { usage: { calls: 2, context_used: 12_000, input: 8_000, output: 4_000, total: 12_000 } },
-      session_id: 'bg-tile-session',
-      type: 'session.info'
-    })
-
-    expect(states.get('bg-tile-session')?.usage).toMatchObject({
-      calls: 2,
-      context_used: 12_000,
-      total: 12_000
-    })
-    expect($currentUsage.get().total).toBe(0)
-
-    // Foreground session: updates BOTH per-session state.usage and $currentUsage.
-    emit({
-      payload: { usage: { calls: 5, context_used: 30_000, input: 20_000, output: 10_000, total: 30_000 } },
-      session_id: SID,
-      type: 'session.info'
-    })
-
-    expect(states.get(SID)?.usage).toMatchObject({
-      calls: 5,
-      context_used: 30_000,
-      total: 30_000
-    })
-    expect($currentUsage.get().total).toBe(30_000)
+    expect(sessionApprovalRequest(SID).get()?.command).toBe('tail -f log')
   })
 })

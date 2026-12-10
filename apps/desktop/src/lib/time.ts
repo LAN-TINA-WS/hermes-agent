@@ -1,60 +1,18 @@
-// Canonical time/date formatting. Shared `Intl` instances (cached per runtime
-// app locale, not created per-render) + relative-time helpers. Every surface
-// that shows a timestamp or an age pulls from here so the rendered strings stay
-// consistent app-wide and follow language switches dynamically.
-
-import { getRuntimeI18nLocale } from '@/i18n/runtime'
-import type { Locale } from '@/i18n/types'
+// Canonical time/date formatting. Shared `Intl` instances (created once, not
+// per-render) + relative-time helpers. Every surface that shows a timestamp or
+// an age pulls from here so the rendered strings stay consistent app-wide.
 
 export const SECOND = 1000
 export const MINUTE = 60_000
 export const HOUR = 3_600_000
 export const DAY = 86_400_000
 
-const INTL_LOCALE_TAG: Record<Locale, string> = {
-  ar: 'ar',
-  en: 'en-US',
-  ja: 'ja-JP',
-  zh: 'zh-CN',
-  'zh-hant': 'zh-TW'
-}
-
-export function intlLocaleTag(locale: Locale = getRuntimeI18nLocale()): string {
-  return INTL_LOCALE_TAG[locale] ?? 'en-US'
-}
-
-function createLocaleDateTimeFormat(options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
-  const cache = new Map<Locale, Intl.DateTimeFormat>()
-
-  const active = (): Intl.DateTimeFormat => {
-    const locale = getRuntimeI18nLocale()
-    let formatter = cache.get(locale)
-
-    if (!formatter) {
-      formatter = new Intl.DateTimeFormat(intlLocaleTag(locale), options)
-      cache.set(locale, formatter)
-    }
-
-    return formatter
-  }
-
-  return {
-    format: (date?: Date | number) => active().format(date),
-    formatRange: (startDate: Date | number | bigint, endDate: Date | number | bigint) =>
-      active().formatRange(startDate, endDate),
-    formatRangeToParts: (startDate: Date | number | bigint, endDate: Date | number | bigint) =>
-      active().formatRangeToParts(startDate, endDate),
-    formatToParts: (date?: Date | number) => active().formatToParts(date),
-    resolvedOptions: () => active().resolvedOptions()
-  }
-}
-
 // ── Absolute date/time formatters ──────────────────────────────────────────
 // `hh:mm` clock (thread today/yesterday lines).
-export const fmtClock = createLocaleDateTimeFormat({ hour: 'numeric', minute: '2-digit' })
+export const fmtClock = new Intl.DateTimeFormat(undefined, { hour: 'numeric', minute: '2-digit' })
 
 // Compact "day + clock", no year/seconds (artifacts, thread fallback, cron runs).
-export const fmtDayTime = createLocaleDateTimeFormat({
+export const fmtDayTime = new Intl.DateTimeFormat(undefined, {
   day: 'numeric',
   hour: 'numeric',
   minute: '2-digit',
@@ -62,35 +20,100 @@ export const fmtDayTime = createLocaleDateTimeFormat({
 })
 
 // Medium date + short time (command center session detail).
-export const fmtDateTime = createLocaleDateTimeFormat({ dateStyle: 'medium', timeStyle: 'short' })
+export const fmtDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+// Weekday + full date + clock (message time tooltips).
+export const fmtFullDateTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short' })
 
 // Date only, "5 Jun 2026" (starmap tooltip).
-export const fmtDate = createLocaleDateTimeFormat({ day: 'numeric', month: 'short', year: 'numeric' })
+export const fmtDate = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short', year: 'numeric' })
 
 // Month name alone / with year — session-list date-bucket dividers ("September",
 // "September 2025").
-export const fmtMonth = createLocaleDateTimeFormat({ month: 'long' })
-export const fmtMonthYear = createLocaleDateTimeFormat({ month: 'long', year: 'numeric' })
+export const fmtMonth = new Intl.DateTimeFormat(undefined, { month: 'long' })
+export const fmtMonthYear = new Intl.DateTimeFormat(undefined, { month: 'long', year: 'numeric' })
 
-// ── Relative time ──────────────────────────────────────────────────────────
-const rtfCache = new Map<Locale, Intl.RelativeTimeFormat>()
+// ── Locale-keyed safe formatters ───────────────────────────────────────────
+// Redesign surfaces render in the *app-selected* locale, which must beat the OS
+// one: an `undefined` locale picks the host's, mixing languages in a single
+// string ("morgen, 7:00 AM") and making output host-dependent. These mirror the
+// `fmt*` instances above but take a locale and a `Date`, cache one
+// `Intl.DateTimeFormat` per (kind, locale), and answer '' for a malformed date
+// instead of throwing `RangeError: Invalid time value`. The `fmt*` exports stay
+// for classic callers.
 
-function activeRelativeTimeFormat(): Intl.RelativeTimeFormat {
-  const locale = getRuntimeI18nLocale()
-  let formatter = rtfCache.get(locale)
+const safeFormats = new Map<string, Intl.DateTimeFormat>()
 
-  if (!formatter) {
-    formatter = new Intl.RelativeTimeFormat(intlLocaleTag(locale), { numeric: 'auto', style: 'short' })
-    rtfCache.set(locale, formatter)
+function safeFormat(date: Date, locale: string | undefined, kind: string, options: Intl.DateTimeFormatOptions): string {
+  if (Number.isNaN(date.valueOf())) {
+    return ''
   }
 
-  return formatter
+  const key = `${kind}\u0000${locale ?? ''}`
+  let format = safeFormats.get(key)
+
+  if (!format) {
+    format = new Intl.DateTimeFormat(locale, options)
+    safeFormats.set(key, format)
+  }
+
+  return format.format(date)
+}
+
+/** `hh:mm` clock in the chosen locale. */
+export function formatClock(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'clock', { hour: 'numeric', minute: '2-digit' })
+}
+
+/** Date only, "5 Jun 2026". */
+export function formatDate(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'date', { day: 'numeric', month: 'short', year: 'numeric' })
+}
+
+/** Medium date + short time. */
+export function formatDateTime(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'dateTime', { dateStyle: 'medium', timeStyle: 'short' })
+}
+
+/** Weekday + full date + clock. */
+export function formatFullDateTime(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'fullDateTime', { dateStyle: 'full', timeStyle: 'short' })
+}
+
+/** Compact "day + clock", no year. */
+export function formatDayTime(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'dayTime', { day: 'numeric', hour: 'numeric', minute: '2-digit', month: 'short' })
+}
+
+/** Compact "day + clock" whose year is kept, so a moment outside the current year never reads as this one. */
+export function formatDayTimeWithYear(date: Date, locale?: string): string {
+  return safeFormat(date, locale, 'dayTimeYear', {
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+    month: 'short',
+    year: 'numeric'
+  })
+}
+
+// ── Relative time ──────────────────────────────────────────────────────────
+const relativeFormats = new Map<string | undefined, Intl.RelativeTimeFormat>()
+
+function relativeFormat(locale?: string): Intl.RelativeTimeFormat {
+  let format = relativeFormats.get(locale)
+
+  if (!format) {
+    format = new Intl.RelativeTimeFormat(locale, { numeric: 'auto', style: 'short' })
+    relativeFormats.set(locale, format)
+  }
+
+  return format
 }
 
 // Localized bidirectional "in 5 min" / "2 hr ago" — coarsest sensible unit so a
 // daily job reads "in 14 hr", not "in 840 min".
-export function relativeTime(targetMs: number, nowMs = Date.now()): string {
-  const rtf = activeRelativeTimeFormat()
+export function relativeTime(targetMs: number, nowMs = Date.now(), locale?: string): string {
+  const rtf = relativeFormat(locale)
   const diff = targetMs - nowMs
   const abs = Math.abs(diff)
   const sign = diff < 0 ? -1 : 1
@@ -153,7 +176,7 @@ export const nominalDayStart = (ms: number): number => startOfLocalDay(ms - DAY_
 // Intl.Locale weekInfo reports 1=Mon … 7=Sun; unsupported → Monday.
 export function localeWeekStartDay(): number {
   try {
-    const locale = new Intl.Locale(intlLocaleTag())
+    const locale = new Intl.Locale(new Intl.DateTimeFormat().resolvedOptions().locale)
     const withWeekInfo = locale as { getWeekInfo?: () => { firstDay?: number }; weekInfo?: { firstDay?: number } }
     const firstDay = (withWeekInfo.getWeekInfo?.() ?? withWeekInfo.weekInfo)?.firstDay
 

@@ -1,29 +1,15 @@
 import { useEffect, useRef, useState } from 'react'
 
+import { useViewedInterval } from '@/hooks/use-viewed-interval'
+
 // Module-level registry so timers survive component unmount/remount (e.g.
 // when a tool row scrolls out and back). Keyed by caller-supplied timerKey;
 // anonymous timers (no key) start fresh each mount.
-const MAX_TIMER_ENTRIES = 500
 const startedAtByKey = new Map<string, number>()
 
 // Durations of things that have already finished, kept beside the origins that
 // measured them. See `useMeasuredDuration`.
 const durationByKey = new Map<string, number>()
-
-function setBounded<V>(map: Map<string, V>, key: string, value: V): void {
-  map.delete(key)
-  map.set(key, value)
-
-  while (map.size > MAX_TIMER_ENTRIES) {
-    const oldest = map.keys().next().value
-
-    if (oldest === undefined) {
-      break
-    }
-
-    map.delete(oldest)
-  }
-}
 
 function startedAt(key?: string): number {
   if (!key) {
@@ -37,7 +23,7 @@ function startedAt(key?: string): number {
   }
 
   const now = Date.now()
-  setBounded(startedAtByKey, key, now)
+  startedAtByKey.set(key, now)
 
   return now
 }
@@ -60,69 +46,29 @@ export function formatElapsed(seconds: number): string {
  * which is only the same number by accident.
  */
 export function useElapsedSeconds(active = true, timerKey?: string, since?: number): number {
-  const initialStart = since ?? (active ? startedAt(timerKey) : (timerKey ? startedAtByKey.get(timerKey) : undefined) ?? Date.now())
-  const start = useRef(initialStart)
+  const start = useRef(since ?? startedAt(timerKey))
   const lastKey = useRef(timerKey)
   const [elapsed, setElapsed] = useState(() => Math.max(0, Math.floor((Date.now() - start.current) / 1000)))
 
   if (lastKey.current !== timerKey) {
-    start.current =
-      since ?? (active ? startedAt(timerKey) : (timerKey ? startedAtByKey.get(timerKey) : undefined) ?? Date.now())
+    start.current = since ?? startedAt(timerKey)
     lastKey.current = timerKey
   }
 
-  // eslint-disable-next-line no-restricted-syntax -- legitimate non-atom ref write (see eslint rule comment)
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- timer origin is imperative state, not an atom mirror
   useEffect(() => {
-    if (!active) {
-      return
-    }
-
     if (since !== undefined) {
       start.current = since
     } else if (timerKey) {
       start.current = startedAt(timerKey)
     }
 
-    const tick = () => setElapsed(Math.max(0, Math.floor((Date.now() - start.current) / 1000)))
-    let id: number | null = null
-
-    const stop = () => {
-      if (id !== null) {
-        window.clearInterval(id)
-        id = null
-      }
-    }
-
-    const syncAndStart = () => {
-      tick()
-
-      if (id === null && (typeof document === 'undefined' || document.visibilityState === 'visible')) {
-        id = window.setInterval(tick, 1000)
-      }
-    }
-
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        syncAndStart()
-      } else {
-        stop()
-      }
-    }
-
-    syncAndStart()
-
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
-
-    return () => {
-      stop()
-
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibilityChange)
-      }
+    if (active) {
+      setElapsed(Math.max(0, Math.floor((Date.now() - start.current) / 1000)))
     }
   }, [active, since, timerKey])
+
+  useViewedInterval(() => setElapsed(Math.max(0, Math.floor((Date.now() - start.current) / 1000))), 1000, active)
 
   return elapsed
 }
@@ -152,11 +98,11 @@ export function useMeasuredDuration(active: boolean, timerKey: string): null | n
     if (active) {
       setWatching(true)
     } else if (watching) {
+      const finalElapsed = Math.max(elapsed, Math.floor((Date.now() - startedAt(timerKey)) / 1000))
+
       setWatching(false)
-      const origin = startedAtByKey.get(timerKey)
-      const finalSeconds = origin !== undefined ? Math.max(elapsed, Math.floor((Date.now() - origin) / 1000)) : elapsed
-      setBounded(durationByKey, timerKey, finalSeconds)
-      setMeasured(finalSeconds)
+      durationByKey.set(timerKey, finalElapsed)
+      setMeasured(finalElapsed)
     }
   }, [active, elapsed, timerKey, watching])
 

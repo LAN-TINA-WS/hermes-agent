@@ -1,14 +1,13 @@
 'use client'
 
-import { type ReactNode, useEffect, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Tip } from '@/components/ui/tooltip'
-import { useI18n } from '@/i18n'
 import { Check, Copy, Maximize, RefreshCw, X, ZoomIn, ZoomOut } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
-import { useZoomPan } from './use-zoom-pan'
+import { FIT_MIN_SCALE, useZoomPan } from './use-zoom-pan'
 
 interface ZoomableProps {
   /** Inline content; also the default full-view content. */
@@ -28,25 +27,21 @@ interface ZoomableProps {
  * (see useZoomPan) and optionally copied. Content-agnostic — wrap a diagram,
  * image, or any node.
  */
-export function Zoomable({ children, overlay, onCopy, label, className }: ZoomableProps) {
-  const { t } = useI18n()
-  const resolvedLabel = label ?? t.assistantExtras.uiFallbacks.openFullView
+export function Zoomable({ children, overlay, onCopy, label = 'Open full view', className }: ZoomableProps) {
   const [open, setOpen] = useState(false)
 
   return (
     <>
       <div className={cn('group/zoomable relative', className)}>
         {/* The whole content is the trigger — click anywhere to open, like an image. */}
-        <Tip label={resolvedLabel}>
-          <button
-            aria-label={resolvedLabel}
-            className="block w-full cursor-zoom-in text-left"
-            onClick={() => setOpen(true)}
-            type="button"
-          >
-            {children}
-          </button>
-        </Tip>
+        <button
+          aria-label={label}
+          className="block w-full cursor-zoom-in text-left"
+          onClick={() => setOpen(true)}
+          type="button"
+        >
+          {children}
+        </button>
         <span
           aria-hidden
           className="pointer-events-none absolute right-2 top-2 grid size-8 place-items-center rounded-full border border-border/70 bg-background/80 text-muted-foreground opacity-0 shadow-sm backdrop-blur transition-opacity group-hover/zoomable:opacity-100"
@@ -74,7 +69,12 @@ function ZoomPanViewer({
   onOpenChange: (open: boolean) => void
   open: boolean
 }) {
-  const { panning, reset, stageProps, style, zoomIn, zoomOut } = useZoomPan()
+  // minScale: a wide diagram's fitted view can shrink far below the default
+  // zoom-out floor; the fit (not the clamp) owns how small the view gets.
+  const { panning, ref, reset, setContentEl, stageProps, style, zoomIn, zoomOut } = useZoomPan<HTMLDivElement>({
+    enabled: open,
+    minScale: FIT_MIN_SCALE
+  })
 
   useEffect(() => {
     if (open) {
@@ -85,7 +85,7 @@ function ZoomPanViewer({
   return (
     <Dialog onOpenChange={onOpenChange} open={open}>
       <DialogContent
-        bodyClassName="flex min-h-0 flex-col gap-0 overflow-hidden p-0"
+        bodyClassName="flex min-h-0 flex-1 flex-col gap-0 overflow-hidden p-0"
         className="h-[85vh] w-[90vw] max-w-[90vw]"
         showCloseButton={false}
       >
@@ -94,10 +94,11 @@ function ZoomPanViewer({
             'relative flex-1 touch-none select-none overflow-hidden',
             panning ? 'cursor-grabbing' : 'cursor-grab'
           )}
+          ref={ref}
           {...stageProps}
         >
           <div className="absolute inset-0 grid place-items-center">
-            <div className="origin-center" style={style}>
+            <div className="origin-center" ref={setContentEl} style={style}>
               {children}
             </div>
           </div>
@@ -121,8 +122,23 @@ function Toolbar({
   zoomIn: () => void
   zoomOut: () => void
 }) {
-  const { t } = useI18n()
   const [copied, setCopied] = useState(false)
+  const resetRef = useRef<null | number>(null)
+
+  // Same reason as the close timer of ConfirmDialog. An unmount inside the
+  // 1500ms window used to leave this armed. The callback then called setState
+  // on a tree that is gone.
+  // The write below is a timer handle, and not a mirror of a reactive value.
+  // It happens on unmount only, and it clears the handle this component owns.
+  // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref
+  useEffect(() => {
+    return () => {
+      if (resetRef.current !== null) {
+        window.clearTimeout(resetRef.current)
+        resetRef.current = null
+      }
+    }
+  }, [])
 
   const copy = async () => {
     if (!onCopy) {
@@ -131,30 +147,38 @@ function Toolbar({
 
     await onCopy()
     setCopied(true)
-    window.setTimeout(() => setCopied(false), 1500)
+
+    if (resetRef.current !== null) {
+      window.clearTimeout(resetRef.current)
+    }
+
+    resetRef.current = window.setTimeout(() => {
+      resetRef.current = null
+      setCopied(false)
+    }, 1500)
   }
 
   return (
     <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border/70 bg-background/85 p-1 shadow-sm backdrop-blur">
-      <ToolbarButton label={t.ui.zoom.zoomOut} onClick={zoomOut}>
+      <ToolbarButton label="Zoom out" onClick={zoomOut}>
         <ZoomOut className="size-4" />
       </ToolbarButton>
-      <ToolbarButton label={t.ui.zoom.reset} onClick={reset}>
+      <ToolbarButton label="Reset" onClick={reset}>
         <RefreshCw className="size-4" />
       </ToolbarButton>
-      <ToolbarButton label={t.ui.zoom.zoomIn} onClick={zoomIn}>
+      <ToolbarButton label="Zoom in" onClick={zoomIn}>
         <ZoomIn className="size-4" />
       </ToolbarButton>
       {onCopy && (
         <>
           <Divider />
-          <ToolbarButton label={copied ? t.common.copied : t.common.copy} onClick={() => void copy()}>
+          <ToolbarButton label={copied ? 'Copied' : 'Copy'} onClick={() => void copy()}>
             {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
           </ToolbarButton>
         </>
       )}
       <Divider />
-      <ToolbarButton label={t.ui.zoom.close} onClick={onClose}>
+      <ToolbarButton label="Close" onClick={onClose}>
         <X className="size-4" />
       </ToolbarButton>
     </div>

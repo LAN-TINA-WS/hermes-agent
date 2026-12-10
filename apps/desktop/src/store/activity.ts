@@ -1,6 +1,5 @@
 import { atom } from 'nanostores'
 
-import { translateNow } from '@/i18n'
 import { sessionTitle } from '@/lib/chat-runtime'
 import type { PreviewServerRestart } from '@/store/preview'
 import type { ActionStatusResponse, SessionInfo } from '@/types/hermes'
@@ -42,8 +41,8 @@ export function buildRailTasks(
 
     return {
       id: `session:${id}`,
-      label: session ? sessionTitle(session) : translateNow('storeNotices.activity.sessionTask'),
-      detail: translateNow('storeNotices.activity.agentTaskRunning'),
+      label: session ? sessionTitle(session) : 'Session task',
+      detail: 'Agent task running',
       status: 'running',
       updatedAt: session?.last_active || Date.now() - index
     }
@@ -53,7 +52,7 @@ export function buildRailTasks(
     ? [
         {
           id: `preview:${previewRestart.taskId}`,
-          label: translateNow('storeNotices.activity.previewRestart'),
+          label: 'Preview restart',
           detail: previewRestart.message || previewRestart.url,
           status:
             previewRestart.status === 'error' ? 'error' : previewRestart.status === 'running' ? 'running' : 'success',
@@ -83,12 +82,10 @@ function actionStatus(status: ActionStatusResponse): RailTaskStatus {
 
 function actionDetail(status: ActionStatusResponse): string {
   if (status.running) {
-    return translateNow('storeNotices.activity.running')
+    return 'Running'
   }
 
-  return status.exit_code === 0
-    ? translateNow('storeNotices.activity.completed')
-    : translateNow('storeNotices.activity.failed', String(status.exit_code ?? translateNow('slashOutputs.unknownValue')))
+  return status.exit_code === 0 ? 'Completed' : `Failed (${status.exit_code ?? 'unknown'})`
 }
 
 function prune(tasks: Record<string, DesktopActionTask>): Record<string, DesktopActionTask> {
