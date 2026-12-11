@@ -901,15 +901,19 @@ class GatewayStartupMixin:
             faulthandler.enable()
         except (RuntimeError, ValueError, OSError):
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
-                faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
+                # Keep a strong reference on self: CPython's faulthandler only stores the
+                # integer fd, so an unnamed temporary file handle is immediately GC'd and closed.
+                self._faulthandler_log_file = self._open_faulthandler_log()
+                faulthandler.enable(file=self._faulthandler_log_file, all_threads=True)
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
         # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
         # dumps the stacks and then kills the gateway the operator was trying to inspect.
         _sigusr2 = getattr(signal, "SIGUSR2", None)
         if _sigusr2 is not None and hasattr(faulthandler, "register"):
             with _log_suppressed(logging.DEBUG, "Could not set up faulthandler file logging", exc_info=True):
+                self._faulthandler_sigusr2_file = self._open_faulthandler_log()
                 faulthandler.register(
-                    _sigusr2, file=self._open_faulthandler_log(), all_threads=True, chain=False,
+                    _sigusr2, file=self._faulthandler_sigusr2_file, all_threads=True, chain=False,
                 )
 
     async def _start_log_startup_environment(self) -> None:
