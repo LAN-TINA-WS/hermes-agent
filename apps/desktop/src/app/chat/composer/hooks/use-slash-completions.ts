@@ -137,7 +137,7 @@ export function useSlashCompletions(options: {
           text: entry.text,
           display: entry.display,
           meta: entry.meta,
-          group: 'Themes'
+          group: translateNow('settings.appearance.themes') || 'Themes'
         }))
 
         return { items, query }
@@ -221,7 +221,7 @@ export function useSlashCompletions(options: {
 
           for (const [command, meta] of catalog.pairs ?? []) {
             if (!categorized.has(command.toLowerCase()) && isDesktopSlashExtensionCommand(command)) {
-              skillRows.push({ text: command, display: command, group: 'Skills', meta })
+              skillRows.push({ text: command, display: command, group: translateNow('sidebar.skills'), meta })
             }
           }
 

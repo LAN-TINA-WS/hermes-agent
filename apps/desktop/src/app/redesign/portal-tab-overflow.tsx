@@ -259,7 +259,7 @@ export function PortalPanelNewTabButton({ floating = false }: { floating?: boole
 /** Engineer-mode `+` button at the far right of the side panel tab row (Figma J4: "Open in this panel").
  *  `shownPanes` are the panel's tabs: whether one is a Browser decides what "Browser" means here. */
 export function PortalPanelAddToolMenu({ groupId, shownPanes }: { groupId: string; shownPanes: readonly string[] }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const filesOpen = useStore($paneVisible('files'))
   const reviewOpen = useStore($paneVisible('review'))
   const terminalOpen = useStore($paneVisible('terminal'))
@@ -296,7 +296,7 @@ export function PortalPanelAddToolMenu({ groupId, shownPanes }: { groupId: strin
     {
       icon: 'globe',
       id: 'browser',
-      label: 'Browser',
+      label: locale === 'zh' ? '浏览器' : locale === 'zh-hant' ? '瀏覽器' : 'Browser',
       open: browserOpen,
       // With a Browser already a tab in this panel, in front or behind
       // Overview, this is the panel's way to a SECOND page (fronting the one
@@ -319,12 +319,14 @@ export function PortalPanelAddToolMenu({ groupId, shownPanes }: { groupId: strin
     }
   ]
 
+  const openInPanelLabel = locale === 'zh' ? '在此面板打开' : locale === 'zh-hant' ? '在此面板開啟' : 'Open in this panel'
+
   return (
     <DropdownMenu>
-      <Tip label="Open in this panel" placement="toolbar">
+      <Tip label={openInPanelLabel} placement="toolbar">
         <DropdownMenuTrigger asChild>
           <Button
-            aria-label="Open in this panel"
+            aria-label={openInPanelLabel}
             className="portal-panel-add-tool [-webkit-app-region:no-drag]"
             data-slot="portal-panel-add-tool"
             onPointerDown={event => event.stopPropagation()}
@@ -337,7 +339,7 @@ export function PortalPanelAddToolMenu({ groupId, shownPanes }: { groupId: strin
         </DropdownMenuTrigger>
       </Tip>
       <DropdownMenuContent align="end" className="portal-panel-add-menu" sideOffset={6}>
-        <DropdownMenuLabel className="normal-case tracking-normal">Open in this panel</DropdownMenuLabel>
+        <DropdownMenuLabel className="normal-case tracking-normal">{openInPanelLabel}</DropdownMenuLabel>
         {tools.map(tool => (
           <DropdownMenuItem key={tool.id} onSelect={tool.onSelect}>
             <Codicon name={tool.icon} size="0.875rem" />
@@ -352,16 +354,18 @@ export function PortalPanelAddToolMenu({ groupId, shownPanes }: { groupId: strin
 
 /** Engineer-mode `⋮` More menu right next to `+` in the side panel tab row (Figma 2366:20758). */
 export function PortalPanelMoreMenu({ shownPanes }: { shownPanes: readonly string[] }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const compact = useStore($widthClass) === 'compact'
   const closeable = shownPanes.filter(id => id !== OVERVIEW_PANE_ID)
+  const moreActionsLabel = locale === 'zh' ? '更多面板操作' : locale === 'zh-hant' ? '更多面板操作' : 'More panel actions'
+  const closeToolTabsLabel = locale === 'zh' ? '关闭工具标签页' : locale === 'zh-hant' ? '關閉工具分頁' : 'Close tool tabs'
 
   return (
     <DropdownMenu>
-      <Tip label="More panel actions" placement="toolbar">
+      <Tip label={moreActionsLabel} placement="toolbar">
         <DropdownMenuTrigger asChild>
           <Button
-            aria-label="More panel actions"
+            aria-label={moreActionsLabel}
             className="portal-panel-more-tool [-webkit-app-region:no-drag]"
             data-slot="portal-panel-more-tool"
             onPointerDown={event => event.stopPropagation()}
@@ -381,7 +385,7 @@ export function PortalPanelMoreMenu({ shownPanes }: { shownPanes: readonly strin
         {closeable.length > 0 && (
           <DropdownMenuItem onSelect={() => closeable.forEach(id => closeTabPane(id))}>
             <Codicon name="close-all" size="0.875rem" />
-            <span>Close tool tabs</span>
+            <span>{closeToolTabsLabel}</span>
           </DropdownMenuItem>
         )}
         {!compact && (

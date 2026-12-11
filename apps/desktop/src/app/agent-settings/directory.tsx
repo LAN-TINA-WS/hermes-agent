@@ -438,7 +438,7 @@ export function AgentDirectory({ onClose }: { onClose: () => void }) {
           />
         )}
         <div className="agent-directory-sections">
-          <PageSection meta={visible.length} title="Your agents">
+          <PageSection meta={visible.length} title={copy.yourAgentsTitle}>
             {visible.length === 0 ? (
               <PanelEmpty title={t.commandCenter.noResults} />
             ) : sectionsOf ? (
@@ -447,19 +447,19 @@ export function AgentDirectory({ onClose }: { onClose: () => void }) {
               <AgentDirectoryGrid agents={visible} isDefault={isDefault} />
             )}
           </PageSection>
-          <PageSection title="All agents">
+          <PageSection title={copy.allAgentsTitle}>
             <PageCard>
               <div className="agent-directory-shared-row">
                 <div className="agent-directory-card-copy">
-                  <span className="agent-directory-card-name">AI accounts &amp; keys</span>
-                  <span className="agent-directory-card-meta">Shared by all your agents. Managed in Settings.</span>
+                  <span className="agent-directory-card-name">{copy.sharedAccountsTitle}</span>
+                  <span className="agent-directory-card-meta">{copy.sharedAccountsDescription}</span>
                 </div>
                 <button
                   className="agent-directory-settings-link"
                   onClick={() => navigate(`${SETTINGS_ROUTE}?tab=billing`)}
                   type="button"
                 >
-                  Open in Settings
+                  {copy.openInSettings}
                 </button>
               </div>
             </PageCard>

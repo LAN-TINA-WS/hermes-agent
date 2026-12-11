@@ -3,14 +3,19 @@ import type { BundledLocale } from '@/i18n/types'
 
 interface AgentDirectoryCopy {
   addSection: string
+  allAgentsTitle: string
   createAgent: string
   importAgent: string
+  openInSettings: string
   sectionDialog: {
     create: string
     helper: string
     name: string
     title: string
   }
+  sharedAccountsDescription: string
+  sharedAccountsTitle: string
+  yourAgentsTitle: string
 }
 
 const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
@@ -18,6 +23,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'Add section',
     importAgent: 'Import agent from file…',
     createAgent: 'Create agent',
+    yourAgentsTitle: 'Your agents',
+    allAgentsTitle: 'All agents',
+    sharedAccountsTitle: 'AI accounts & keys',
+    sharedAccountsDescription: 'Shared by all your agents. Managed in Settings.',
+    openInSettings: 'Open in Settings',
     sectionDialog: {
       title: 'Add section',
       name: 'Section name',
@@ -30,6 +40,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'Ajouter une section',
     importAgent: 'Importer un agent depuis un fichier…',
     createAgent: 'Créer un agent',
+    yourAgentsTitle: 'Vos agents',
+    allAgentsTitle: 'Tous les agents',
+    sharedAccountsTitle: 'Comptes et clés IA',
+    sharedAccountsDescription: 'Partagés par tous vos agents. Gérés dans les Paramètres.',
+    openInSettings: 'Ouvrir dans les Paramètres',
     sectionDialog: {
       title: 'Ajouter une section',
       name: 'Nom de la section',
@@ -42,6 +57,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'Abschnitt hinzufügen',
     importAgent: 'Agent aus Datei importieren…',
     createAgent: 'Agent erstellen',
+    yourAgentsTitle: 'Deine Agenten',
+    allAgentsTitle: 'Alle Agenten',
+    sharedAccountsTitle: 'KI-Konten & Schlüssel',
+    sharedAccountsDescription: 'Von allen Agenten gemeinsam genutzt. In den Einstellungen verwaltet.',
+    openInSettings: 'In Einstellungen öffnen',
     sectionDialog: {
       title: 'Abschnitt hinzufügen',
       name: 'Name des Abschnitts',
@@ -54,6 +74,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'Añadir sección',
     importAgent: 'Importar agente desde archivo…',
     createAgent: 'Crear agente',
+    yourAgentsTitle: 'Tus agentes',
+    allAgentsTitle: 'Todos los agentes',
+    sharedAccountsTitle: 'Cuentas y claves de IA',
+    sharedAccountsDescription: 'Compartidas por todos tus agentes. Gestionadas en Ajustes.',
+    openInSettings: 'Abrir en Ajustes',
     sectionDialog: {
       title: 'Añadir sección',
       name: 'Nombre de la sección',
@@ -66,6 +91,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'セクションを追加',
     importAgent: 'ファイルからエージェントを読み込む…',
     createAgent: 'エージェントを作成',
+    yourAgentsTitle: 'エージェント一覧',
+    allAgentsTitle: 'すべてのエージェント',
+    sharedAccountsTitle: 'AI アカウントとキー',
+    sharedAccountsDescription: 'すべてのエージェントで共有され、設定で管理されます。',
+    openInSettings: '設定で開く',
     sectionDialog: {
       title: 'セクションを追加',
       name: 'セクション名',
@@ -78,6 +108,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: '添加分区',
     importAgent: '从文件导入智能体…',
     createAgent: '创建智能体',
+    yourAgentsTitle: '你的智能体',
+    allAgentsTitle: '全部智能体',
+    sharedAccountsTitle: 'AI 账户与密钥',
+    sharedAccountsDescription: '由所有智能体共享，在设置中统一管理。',
+    openInSettings: '在设置中打开',
     sectionDialog: {
       title: '添加分区',
       name: '分区名称',
@@ -89,6 +124,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: '新增分區',
     importAgent: '從檔案匯入智慧體…',
     createAgent: '建立智慧體',
+    yourAgentsTitle: '你的智慧體',
+    allAgentsTitle: '全部智慧體',
+    sharedAccountsTitle: 'AI 帳戶與金鑰',
+    sharedAccountsDescription: '由所有智慧體共享，在設定中統一管理。',
+    openInSettings: '在設定中開啟',
     sectionDialog: {
       title: '新增分區',
       name: '分區名稱',
@@ -100,6 +140,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'Добавить раздел',
     importAgent: 'Импортировать агента из файла…',
     createAgent: 'Создать агента',
+    yourAgentsTitle: 'Ваши агенты',
+    allAgentsTitle: 'Все агенты',
+    sharedAccountsTitle: 'Аккаунты и ключи ИИ',
+    sharedAccountsDescription: 'Общие для всех агентов. Управляются в настройках.',
+    openInSettings: 'Открыть в настройках',
     sectionDialog: {
       title: 'Добавить раздел',
       name: 'Название раздела',
@@ -112,6 +157,11 @@ const COPY: Record<BundledLocale, AgentDirectoryCopy> = {
     addSection: 'إضافة قسم',
     importAgent: 'استيراد وكيل من ملف…',
     createAgent: 'إنشاء وكيل',
+    yourAgentsTitle: 'وكلاؤك',
+    allAgentsTitle: 'جميع الوكلاء',
+    sharedAccountsTitle: 'حسابات ومفاتيح الذكاء الاصطناعي',
+    sharedAccountsDescription: 'مشتركة بين جميع وكلائك وتُدار من الإعدادات.',
+    openInSettings: 'فتح في الإعدادات',
     sectionDialog: {
       title: 'إضافة قسم',
       name: 'اسم القسم',

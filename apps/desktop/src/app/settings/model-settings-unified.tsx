@@ -86,13 +86,26 @@ export function FallbackModelsSection({
   title: string
   value: unknown
 }) {
+  const { locale } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const configured = countConfiguredFallbacks(value)
+  const meta =
+    configured > 0
+      ? isZh
+        ? `已配置 ${configured} 项`
+        : isZhHant
+          ? `已設定 ${configured} 項`
+          : `${configured} configured`
+      : isZh || isZhHant
+        ? '无'
+        : 'None'
 
   return (
     <SettingsGroup
       description={description}
       id="setting-field-fallback_providers"
-      meta={configured > 0 ? `${configured} configured` : 'None'}
+      meta={meta}
       title={title}
     >
       <FallbackModelsField onChange={onChange} value={value} variant="card" />
@@ -100,9 +113,11 @@ export function FallbackModelsSection({
   )
 }
 
-function auxiliarySummary(auxiliary: AuxiliaryModelsResponse | null): string {
+function auxiliarySummary(auxiliary: AuxiliaryModelsResponse | null, locale: string): string {
+  const autoLabel = locale === 'zh' ? '自动' : locale === 'zh-hant' ? '自動' : 'Auto'
+
   if (!auxiliary) {
-    return 'Auto'
+    return autoLabel
   }
 
   const custom = auxiliary.tasks.filter(task => {
@@ -111,12 +126,18 @@ function auxiliarySummary(auxiliary: AuxiliaryModelsResponse | null): string {
     return Boolean(provider && provider !== 'auto' && provider !== 'main')
   }).length
 
-  return custom > 0 ? `${custom} custom` : 'Auto'
+  if (custom > 0) {
+    return locale === 'zh' ? `${custom} 项自定义` : locale === 'zh-hant' ? `${custom} 項自訂` : `${custom} custom`
+  }
+
+  return autoLabel
 }
 
-function delegationSummary(config: HermesConfigRecord | undefined): string {
+function delegationSummary(config: HermesConfigRecord | undefined, locale: string): string {
+  const inheritLabel = locale === 'zh' ? '继承主模型' : locale === 'zh-hant' ? '繼承主模型' : 'Inherits main'
+
   if (!config) {
-    return 'Inherits main'
+    return inheritLabel
   }
 
   const backend = asText(getNested(config, 'delegation.backend'))
@@ -127,19 +148,21 @@ function delegationSummary(config: HermesConfigRecord | undefined): string {
 
   const model = asText(getNested(config, 'delegation.model'))
 
-  return model || 'Inherits main'
+  return model || inheritLabel
 }
 
-function moaSummary(moa: MoaConfigResponse | null): string {
+function moaSummary(moa: MoaConfigResponse | null, locale: string): string {
+  const offLabel = locale === 'zh' ? '关闭' : locale === 'zh-hant' ? '關閉' : 'Off'
+
   if (!moa) {
-    return 'Off'
+    return offLabel
   }
 
   const activeName = moa.active_preset || moa.default_preset
   const preset = activeName ? moa.presets[activeName] : undefined
 
   if (!preset || preset.enabled === false) {
-    return 'Off'
+    return offLabel
   }
 
   return activeName
@@ -156,29 +179,55 @@ export function MoreModelSettingsSection({
   moa: MoaConfigResponse | null
   onOpenSubpage: (page: ModelSettingsSubpage) => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
 
   return (
     <SettingsGroup
-      description="Specialized models for background tasks, delegation, and synthesis."
-      title="More model settings"
+      description={
+        isZh
+          ? '用于后台任务、子智能体委派与多模型合成的专用模型。'
+          : isZhHant
+            ? '用於背景任務、子智慧體委派與多模型合成的專用模型。'
+            : 'Specialized models for background tasks, delegation, and synthesis.'
+      }
+      title={isZh ? '更多模型设置' : isZhHant ? '更多模型設定' : 'More model settings'}
     >
       <SettingsCard data-slot="more-model-settings-card">
         <SettingsLinkRow
-          description="Vision, compression, web extraction, and background tasks"
-          meta={auxiliarySummary(auxiliary)}
+          description={
+            isZh
+              ? '视觉理解、上下文压缩、网页提取与后台任务'
+              : isZhHant
+                ? '視覺理解、上下文壓縮、網頁擷取與背景任務'
+                : 'Vision, compression, web extraction, and background tasks'
+          }
+          meta={auxiliarySummary(auxiliary, locale)}
           onClick={() => onOpenSubpage('auxiliary')}
           title={t.settings.subpages.modelAuxiliary}
         />
         <SettingsLinkRow
-          description="Model, provider, and routing rules for delegated subagents"
-          meta={delegationSummary(config)}
+          description={
+            isZh
+              ? '委派子智能体的模型、提供商与路由规则'
+              : isZhHant
+                ? '委派子智慧體的模型、供應商與路由規則'
+                : 'Model, provider, and routing rules for delegated subagents'
+          }
+          meta={delegationSummary(config, locale)}
           onClick={() => onOpenSubpage('delegation')}
           title={t.settings.subpages.advancedDelegation}
         />
         <SettingsLinkRow
-          description="Combine multiple reference models and an aggregator preset"
-          meta={moaSummary(moa)}
+          description={
+            isZh
+              ? '组合多个参考模型与聚合预设'
+              : isZhHant
+                ? '組合多個參考模型與聚合預設'
+                : 'Combine multiple reference models and an aggregator preset'
+          }
+          meta={moaSummary(moa, locale)}
           onClick={() => onOpenSubpage('moa')}
           title={t.settings.subpages.modelMoa}
         />
@@ -189,24 +238,53 @@ export function MoreModelSettingsSection({
 
 /** Surface global settings that have no top-level Settings Home row from Advanced › Desktop & startup. */
 export function AdvancedGlobalLinks() {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const navigate = useNavigate()
 
   return (
-    <SettingsGroup description="Additional workspace-wide tools and plugin configuration." title="More settings">
+    <SettingsGroup
+      description={
+        isZh
+          ? '更多工作区级工具与插件配置。'
+          : isZhHant
+            ? '更多工作區級工具與外掛設定。'
+            : 'Additional workspace-wide tools and plugin configuration.'
+      }
+      title={isZh ? '更多设置' : isZhHant ? '更多設定' : 'More settings'}
+    >
       <SettingsCard data-slot="advanced-global-links">
         <SettingsLinkRow
-          description="Back up or transfer your Hermes setup and agents"
+          description={
+            isZh
+              ? '备份或迁移你的 Hermes 配置与智能体'
+              : isZhHant
+                ? '備份或遷移你的 Hermes 設定與智慧體'
+                : 'Back up or transfer your Hermes setup and agents'
+          }
           onClick={() => void navigate(`${SETTINGS_ROUTE}?tab=backup`)}
           title={t.settings.nav.backup}
         />
         <SettingsLinkRow
-          description="Tool credentials, provider keys, and custom environment variables"
+          description={
+            isZh
+              ? '工具凭据、提供商密钥与自定义环境变量'
+              : isZhHant
+                ? '工具憑證、供應商金鑰與自訂環境變數'
+                : 'Tool credentials, provider keys, and custom environment variables'
+          }
           onClick={() => void navigate(`${SETTINGS_ROUTE}?tab=keys`)}
           title={t.settings.nav.apiKeys}
         />
         <SettingsLinkRow
-          description="Configure installed desktop and agent plugins"
+          description={
+            isZh
+              ? '配置已安装的桌面端与智能体插件'
+              : isZhHant
+                ? '設定已安裝的桌面端與智慧體外掛'
+                : 'Configure installed desktop and agent plugins'
+          }
           onClick={() => void navigate(`${SETTINGS_ROUTE}?tab=plugins`)}
           title={t.settings.nav.plugins}
         />

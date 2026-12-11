@@ -125,6 +125,7 @@ function useMachineLabel(owner: string | null) {
   const roster = useStore($fleetRoster)
   const registry = useStore($connectionsRegistry)
   const localTitle = t.settings.gateway.webappHostTitle
+  const localDeviceLabel = t.commandCenter.thisDevice
 
   // A stable identity so the agent roster's memo key below only changes when a label could.
   return useCallback(
@@ -132,13 +133,14 @@ function useMachineLabel(owner: string | null) {
       const registered = registry?.connections.find(connection => connection.id === connectionId)
 
       if (registered?.label) {
-        return registered.label
+        return registered.label === 'This device' ? localDeviceLabel : registered.label
       }
 
       const label = rosterLabel ?? roster?.sources.find(source => source.connectionId === connectionId)?.label
 
       if (!label) {
-        return gatewayLabel(connectionId ?? 'local', registry, localTitle)
+        const fallback = gatewayLabel(connectionId ?? 'local', registry, localTitle)
+        return fallback === 'This device' ? localDeviceLabel : fallback
       }
 
       const address =
@@ -146,9 +148,13 @@ function useMachineLabel(owner: string | null) {
           ? new URL(registered.url).host
           : registered?.host || (connectionId === owner && isBrowserHostedDesktop() ? window.location.host : '')
 
+      if (label === 'This device') {
+        return localDeviceLabel
+      }
+
       return label === address ? localTitle : label
     },
-    [localTitle, owner, registry, roster]
+    [localDeviceLabel, localTitle, owner, registry, roster]
   )
 }
 
