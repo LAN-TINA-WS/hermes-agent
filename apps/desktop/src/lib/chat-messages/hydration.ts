@@ -444,16 +444,20 @@ function asyncResultBody(content: string): string | undefined {
 }
 
 function timelineDisplayContent(message: SessionMessage, content: string): string {
+  const lang = typeof document !== 'undefined' ? document.documentElement.lang?.toLowerCase() ?? '' : ''
+  const isZhHant = lang === 'zh-hant' || lang === 'zh-tw' || lang === 'zh-hk'
+  const isZh = !isZhHant && lang.startsWith('zh')
+
   if (message.display_kind === 'model_switch') {
-    return 'model changed'
+    return isZh ? '已切换模型' : isZhHant ? '已切換模型' : 'model changed'
   }
 
   if (message.display_kind === 'auto_continue') {
-    return 'resumed interrupted turn'
+    return isZh ? '已恢复中断的对话' : isZhHant ? '已恢復中斷的對話' : 'resumed interrupted turn'
   }
 
   if (message.display_kind === 'personality_switch') {
-    return 'personality changed'
+    return isZh ? '已切换人格' : isZhHant ? '已切換人格' : 'personality changed'
   }
 
   if (message.display_kind === 'async_delegation_complete') {
@@ -462,13 +466,24 @@ function timelineDisplayContent(message: SessionMessage, content: string): strin
     return (
       timelineDisplayText(message.display_metadata) ??
       (count === undefined
-        ? 'background agent work finished'
-        : `${count} background agent${count === 1 ? '' : 's'} finished`)
+        ? isZh
+          ? '后台智能体任务已完成'
+          : isZhHant
+            ? '背景智能體任務已完成'
+            : 'background agent work finished'
+        : isZh
+          ? `${count} 个后台智能体已完成`
+          : isZhHant
+            ? `${count} 個背景智能體已完成`
+            : `${count} background agent${count === 1 ? '' : 's'} finished`)
     )
   }
 
   if (message.display_kind === 'process_complete') {
-    return timelineDisplayText(message.display_metadata) ?? 'background process finished'
+    return (
+      timelineDisplayText(message.display_metadata) ??
+      (isZh ? '后台进程已完成' : isZhHant ? '背景進程已完成' : 'background process finished')
+    )
   }
 
   if (message.display_kind === 'plugin_card') {

@@ -384,7 +384,11 @@ export function registerUiPreferencesIpc({ ipcMain, hermesHome, broadcast }: UiP
     if (watchTimer) clearTimeout(watchTimer)
     watchTimer = setTimeout(() => {
       watchTimer = null
-      void readUiPreferences(file).then(publish).catch(() => {})
+      try {
+        publish(readUiPreferences(file))
+      } catch {
+        // Ignore transient read errors while the file is mid-write.
+      }
     }, 150)
   }
 

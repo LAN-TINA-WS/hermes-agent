@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ErrorState } from '@/components/ui/error-state'
 import { Tip } from '@/components/ui/tooltip'
+import { useI18n } from '@/i18n'
 
 interface ContribBoundaryProps {
   children: ReactNode
@@ -39,6 +40,15 @@ export const ContribRender = memo(function ContribRender({ render }: ContribRend
  * every other failure, not a raw stack dump.
  */
 export function ContribBoundary({ children, id, variant = 'pane' }: ContribBoundaryProps) {
+  const { locale, t } = useI18n()
+  const renderFailedTitle =
+    locale === 'zh'
+      ? `“${id}” 渲染失败`
+      : locale === 'zh-hant'
+        ? `「${id}」渲染失敗`
+        : `“${id}” failed to render`
+  const retryLabel = locale === 'zh' ? t.common.retry : locale === 'zh-hant' ? t.common.retry : 'Retry'
+
   return (
     <ErrorBoundary
       fallback={({ error, reset }) =>
@@ -55,10 +65,10 @@ export function ContribBoundary({ children, id, variant = 'pane' }: ContribBound
           </Tip>
         ) : (
           <div className="grid h-full place-items-center p-6">
-            <ErrorState description={error.message} title={`“${id}” failed to render`}>
+            <ErrorState description={error.message} title={renderFailedTitle}>
               <Button className="justify-self-center" onClick={reset} size="sm" variant="outline">
                 <Codicon name="refresh" size="0.8rem" />
-                Retry
+                {retryLabel}
               </Button>
             </ErrorState>
           </div>

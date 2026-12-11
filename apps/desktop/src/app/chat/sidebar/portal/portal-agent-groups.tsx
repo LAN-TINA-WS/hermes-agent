@@ -208,7 +208,7 @@ function AgentCard({
   order,
   children
 }: AgentCardProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const c = useHiddenAgentCopy()
   const caretRef = useCaretFlip(open)
   const outlineRef = useAgentOutline(open, deviceOpen)
@@ -234,8 +234,15 @@ function AgentCard({
       : hydrating
         ? t.common.loading
         : t.simplifiedAgents.noChats
-  const summary =
-    projectCount > 0 ? `${projectCount === 1 ? '1 project' : `${projectCount} projects`} · ${chatSummary}` : chatSummary
+  const projectLabel =
+    locale === 'zh'
+      ? `${projectCount} 个项目`
+      : locale === 'zh-hant'
+        ? `${projectCount} 個專案`
+        : projectCount === 1
+          ? '1 project'
+          : `${projectCount} projects`
+  const summary = projectCount > 0 ? `${projectLabel} · ${chatSummary}` : chatSummary
   const bareCount = useCondensedChatCount(chats)
   const headerItems = useContributions(SIDEBAR_PROFILE_GROUP_HEADER_AREA)
   // The disclosure is offered only when folding would hide something: chats or plugin chrome.

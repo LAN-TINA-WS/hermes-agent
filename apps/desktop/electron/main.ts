@@ -3316,7 +3316,7 @@ const schedulePersistWindowState = debounce(persistWindowState, 250)
 // `focus` zoom re-assertions never incur synchronous main-thread disk I/O.
 const DESKTOP_ZOOM_STATE_PATH = path.join(app.getPath('userData'), 'zoom-state.json')
 const DESKTOP_LOCALE_STATE_PATH = path.join(app.getPath('userData'), 'locale.json')
-let cachedZoomState: number | undefined
+let cachedZoomState: number | null | undefined
 let legacyZoomMigrationInFlight = false
 
 function readPersistedLocaleFromDisk(): string | null {

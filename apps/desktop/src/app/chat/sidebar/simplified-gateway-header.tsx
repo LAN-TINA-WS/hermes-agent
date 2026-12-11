@@ -61,8 +61,9 @@ export function SimplifiedGatewayHeader({
   moveUpDisabled = false,
   onMove
 }: SimplifiedGatewayHeaderProps) {
-  const { connectionId, label, selected, state } = machine
+  const { connectionId, label: rawLabel, selected, state } = machine
   const { t } = useI18n()
+  const label = (!connectionId || connectionId === 'local') && rawLabel === 'This device' ? t.commandCenter.thisDevice : rawLabel
   const copy = t.shell.gatewayMenu
   const statusId = useId()
   const registry = useStore($connectionsRegistry)
