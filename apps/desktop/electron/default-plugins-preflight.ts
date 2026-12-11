@@ -13,6 +13,8 @@
  */
 
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import path from 'node:path'
 
 import { mountFreeEnv } from './relaunch-target'
 import { hiddenWindowsChildOptions, windowsShellCommand } from './windows-child-options'
@@ -539,6 +541,9 @@ export interface PreflightGatewayCallOptions {
   /** Run the preflight even after one settled in this app run (a restarted gateway may have
    * outlived `hermes update`, so its defaults may have changed). */
   recheck?: boolean
+  /** When true and plugins are already present on disk, run default-plugins ensure in the
+   * background instead of blocking local gateway attach/startup. */
+  nonBlockingWhenInstalled?: boolean
   onBefore?: () => Promise<void> | void
   onAfter?: () => Promise<void> | void
   timeoutSeconds?: number
@@ -591,19 +596,47 @@ export function createPreflightGatewayRunner<TResult>(deps: PreflightGatewayRunn
       }
 
       if (!settled || options.recheck) {
-        await options.onBefore?.()
+        let alreadyInstalled = false
+        if (options.nonBlockingWhenInstalled && !options.recheck) {
+          try {
+            const entries = fs.readdirSync(path.join(deps.hermesHome, 'plugins'))
+            alreadyInstalled = entries.length > 0
+          } catch {
+            alreadyInstalled = false
+          }
+        }
 
-        const result = await preflight(spawnBackend, {
-          cwd,
-          home: deps.hermesHome,
-          parentEnv,
-          log: deps.log,
-          signal,
-          ...(options.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {})
-        })
+        if (alreadyInstalled) {
+          void preflight(spawnBackend, {
+            cwd,
+            home: deps.hermesHome,
+            parentEnv,
+            log: deps.log,
+            signal,
+            ...(options.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {})
+          }).then(
+            result => {
+              if (!result.timedOut && result.exitCode !== null && SETTLED_PREFLIGHT_EXIT_CODES.has(result.exitCode)) {
+                settled = true
+              }
+            },
+            () => undefined
+          )
+        } else {
+          await options.onBefore?.()
 
-        throwIfPreflightAborted(signal, result.aborted)
-        settled = !result.timedOut && result.exitCode !== null && SETTLED_PREFLIGHT_EXIT_CODES.has(result.exitCode)
+          const result = await preflight(spawnBackend, {
+            cwd,
+            home: deps.hermesHome,
+            parentEnv,
+            log: deps.log,
+            signal,
+            ...(options.timeoutSeconds !== undefined ? { timeoutSeconds: options.timeoutSeconds } : {})
+          })
+
+          throwIfPreflightAborted(signal, result.aborted)
+          settled = !result.timedOut && result.exitCode !== null && SETTLED_PREFLIGHT_EXIT_CODES.has(result.exitCode)
+        }
       }
 
       await options.onAfter?.()

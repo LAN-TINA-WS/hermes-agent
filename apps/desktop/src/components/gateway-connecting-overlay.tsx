@@ -39,9 +39,9 @@ const WING_SETTINGS: DeepPartial<WingBreezeSettings> = {
 }
 
 // Exit choreography (ms): the wing dissolves to nothing while the copy fades, then the screen.
-const DISSOLVE_OUT_MS = 1000
-const DISSOLVE_DONE_MS = DISSOLVE_OUT_MS + 50
-const OVERLAY_OUT_MS = 450
+const DISSOLVE_OUT_MS = 160
+const DISSOLVE_DONE_MS = DISSOLVE_OUT_MS + 20
+const OVERLAY_OUT_MS = 120
 // Preview-only: how long to "connect" for, and the pause before replaying.
 const PREVIEW_CONNECT_MS = 2600
 const PREVIEW_REPLAY_MS = 1100

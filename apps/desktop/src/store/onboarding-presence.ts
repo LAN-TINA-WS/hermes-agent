@@ -8,11 +8,34 @@ const EMPTY: ReadonlySet<OnboardingSurface> = new Set()
 
 export const $onboardingSurfaces = atom<ReadonlySet<OnboardingSurface>>(EMPTY)
 
+const ONBOARDING_SETTLED_STORAGE_KEY = 'hermes:desktop:onboarding-settled-v1'
+
+export function hasPersistedOnboardingSettled(): boolean {
+  try {
+    return typeof window !== 'undefined' && window.localStorage?.getItem(ONBOARDING_SETTLED_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function persistOnboardingSettled(settled: boolean): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    if (settled) {
+      window.localStorage.setItem(ONBOARDING_SETTLED_STORAGE_KEY, '1')
+    } else {
+      window.localStorage.removeItem(ONBOARDING_SETTLED_STORAGE_KEY)
+    }
+  } catch {
+    // Best-effort storage hint only.
+  }
+}
+
 /**
  * First-run onboarding's due check has answered (or the person went on without it, or it does not
  * apply in this window). Until it has, every "not during setup" surface waits: onboarding may still open.
  */
-export const $onboardingDecided = atom(false)
+export const $onboardingDecided = atom(hasPersistedOnboardingSettled())
 
 /** How long after `gateway.ready` the boot overlay waits on the due check before it offers Continue.
  *  The backend waits up to 8 s on its boot record, then works the answer out live. */

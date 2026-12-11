@@ -252,11 +252,13 @@ async function openWebappTabProfile(desktop: Window['hermesDesktop'], primary: s
 // the WS URL on every attempt (OAuth tickets are single-use), instead of
 // failing the whole boot on the first transport error. Reauth failures
 // propagate immediately: more attempts with a dead ticket can never
+const INITIAL_CONNECT_RETRY_DELAYS_MS = [100, 200, 400, 800, 1_500, 3_000] as const
+
 // succeed. Exported for tests.
 export async function connectInitialGateway({
   attempts = 8,
   connect,
-  delayMs = 3_000,
+  delayMs,
   initialUrl,
   isCancelled
 }: {
@@ -283,7 +285,11 @@ export async function connectInitialGateway({
       lastConnectError = err
 
       if (attempt < attempts - 1) {
-        await new Promise(resolve => setTimeout(resolve, delayMs))
+        const waitMs =
+          delayMs !== undefined
+            ? delayMs
+            : INITIAL_CONNECT_RETRY_DELAYS_MS[Math.min(attempt, INITIAL_CONNECT_RETRY_DELAYS_MS.length - 1)]
+        await new Promise(resolve => setTimeout(resolve, waitMs))
       }
     }
   }
@@ -1723,26 +1729,15 @@ export function useGatewayBoot({
 
         recordPrimaryConnection(conn, primaryProfile)
 
-        // Seed the workspace BEFORE the gateway opens: every session-restore
-        // path is gated on gatewayState === 'open', so nothing can be active yet
-        // and ensureDefaultWorkspaceCwd's live-session guard passes. The
-        // post-connect seed could lose that race on a slow start (#71873). A
-        // resumed session's own cwd still supersedes this once its runtime
-        // arrives. Non-fatal: the remembered cwd is a fine fallback and the
-        // post-connect pass retries the sync.
-        try {
-          await ensureDefaultWorkspaceCwd()
-        } catch (err) {
-          console.warn('Failed to seed default workspace cwd pre-connect', err)
-        }
-
-        // Mint a fresh WS URL right before connecting. For OAuth gateways the
-        // ticket is single-use with a short TTL, so the ticket baked into
-        // conn.wsUrl is stale; resolveGatewayWsUrl() re-mints it rather than
-        // connecting with a dead ticket. Auth rejection asks for sign-in. This
-        // await is bounded like the reconnect path (#93454) so a wedged mint
-        // reaches the recovery affordance instead of hanging "Starting Hermes…".
-        const wsUrl = await mintBootGatewayWsUrl(desktop, conn, bootAbort.signal)
+        // Seed the workspace and mint the fresh WS URL concurrently before the
+        // gateway opens: both are independent IPC/store operations and running
+        // them in parallel shaves an extra round-trip off every cold/warm boot.
+        const [, wsUrl] = await Promise.all([
+          ensureDefaultWorkspaceCwd().catch(err => {
+            console.warn('Failed to seed default workspace cwd pre-connect', err)
+          }),
+          mintBootGatewayWsUrl(desktop, conn, bootAbort.signal)
+        ])
 
         // Only a valid WebSocket dial against a remote descriptor counts as a
         // transient renderer-side failure; URL and capability failures stay
