@@ -1,3 +1,5 @@
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 /** A drop item the composer could not attach: what was dropped, and why when it is known. */
 export interface DropFailure {
   name: string
@@ -24,7 +26,14 @@ function middleEllipsis(text: string, max: number): string {
 }
 
 function failureText({ name, reason }: DropFailure, maxName = Infinity, joined = false): string {
-  const label = `Could not attach ${middleEllipsis(name, maxName)}`
+  const locale = getRuntimeI18nLocale()
+  const shortName = middleEllipsis(name, maxName)
+  const label =
+    locale === 'zh'
+      ? `无法附加 ${shortName}`
+      : locale === 'zh-hant'
+        ? `無法附加 ${shortName}`
+        : `Could not attach ${shortName}`
   // A reason ends with a period, which reads '….;' before the '; ' that joins the next item.
   const text = joined ? reason?.replace(/\.$/, '') : reason
 

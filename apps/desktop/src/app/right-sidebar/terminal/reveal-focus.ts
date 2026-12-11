@@ -1,6 +1,7 @@
 import { paletteToggle } from '@/app/command-palette/contrib'
 import { hideDeveloperToolPanel, prepareDeveloperToolPanel } from '@/app/redesign/developer-tool-panel'
 import { isPaneVisible, restoreTreePane, togglePaneVisible } from '@/components/pane-shell/tree/store'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { Terminal } from '@/lib/icons'
 import { isFocusWithin } from '@/lib/keybinds/combo'
 import { trackArea } from '@/store/desktop-metrics'
@@ -78,6 +79,12 @@ export function toggleTerminalPane(): void {
  * Lives here, not inline in the contrib controller, so the reveal-focus test
  * drives the real row without importing the whole app graph.
  */
+function toggleTerminalLabel(): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '切换终端' : locale === 'zh-hant' ? '切換終端機' : 'Toggle terminal'
+}
+
 export const terminalPaletteToggle = paletteToggle({
   id: 'view.showTerminal',
   label: 'Toggle terminal',
@@ -86,4 +93,10 @@ export const terminalPaletteToggle = paletteToggle({
   keywords: ['terminal', 'shell', 'console', 'pty'],
   get: () => isPaneVisible('terminal'),
   set: () => toggleTerminalPane()
+})
+
+Object.defineProperty(terminalPaletteToggle.data, 'label', {
+  configurable: true,
+  enumerable: true,
+  get: toggleTerminalLabel
 })

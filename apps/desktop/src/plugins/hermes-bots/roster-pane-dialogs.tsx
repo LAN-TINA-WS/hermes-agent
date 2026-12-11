@@ -1,6 +1,8 @@
 import { ConfirmDialog, host } from '@hermes/plugin-sdk'
 import type { useI18n } from '@hermes/plugin-sdk'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { CreateAgentDialog, CreateGroupChatDialog, GroupDialog } from './create-dialog'
 import type { useRoster } from './data'
 import { EditProfileDialog } from './edit-profile-dialog'
@@ -54,6 +56,10 @@ export function renderRosterDialogs({
   activeSourceRoster,
   refetch
 }: renderRosterDialogsProps) {
+  const locale = getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+
   return (
     <>
       <CreateAgentDialog
@@ -103,20 +109,38 @@ export function renderRosterDialogs({
       />
       {grouping ? <GroupDialog bot={grouping} onClose={() => setGrouping(null)} onCreated={(group, origin) => openGroupChat(group, origin)} /> : null}
       <ConfirmDialog
-        busyLabel="Deleting…"
+        busyLabel={isZh ? '正在删除…' : isZhHant ? '正在刪除…' : 'Deleting…'}
         confirmLabel={t.common.delete}
         description={
           deleting ? (
-            <span>
-              {'This will permanently delete the bot '}
-              <span className="font-medium text-foreground">{deleting.name}</span>
-              {' and its associated Hermes profile at '}
-              <span className="font-mono text-xs">{deleting.path}</span>. This cannot be undone.
-            </span>
+            isZh ? (
+              <span>
+                {'这将永久删除机器人 '}
+                <span className="font-medium text-foreground">{deleting.name}</span>
+                {' 及其位于 '}
+                <span className="font-mono text-xs">{deleting.path}</span>
+                {' 的 Hermes 配置档案。此操作无法撤销。'}
+              </span>
+            ) : isZhHant ? (
+              <span>
+                {'這將永久刪除機器人 '}
+                <span className="font-medium text-foreground">{deleting.name}</span>
+                {' 及其位於 '}
+                <span className="font-mono text-xs">{deleting.path}</span>
+                {' 的 Hermes 設定檔。此操作無法復原。'}
+              </span>
+            ) : (
+              <span>
+                {'This will permanently delete the bot '}
+                <span className="font-medium text-foreground">{deleting.name}</span>
+                {' and its associated Hermes profile at '}
+                <span className="font-mono text-xs">{deleting.path}</span>. This cannot be undone.
+              </span>
+            )
           ) : null
         }
         destructive
-        doneLabel="Deleted"
+        doneLabel={isZh ? '已删除' : isZhHant ? '已刪除' : 'Deleted'}
         onClose={() => setDeleting(null)}
         onConfirm={async () => {
           if (!deleting) {
@@ -128,7 +152,7 @@ export function renderRosterDialogs({
           await refetch()
           host.notify({
             kind: 'success',
-            message: `Deleted profile ${name}`
+            message: isZh ? `已删除配置档案 ${name}` : isZhHant ? `已刪除設定檔 ${name}` : `Deleted profile ${name}`
           })
         }}
         open={Boolean(deleting)}

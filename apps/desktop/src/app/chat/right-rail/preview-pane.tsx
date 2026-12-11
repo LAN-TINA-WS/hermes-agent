@@ -12,6 +12,7 @@ import { PanelEmpty } from '@/app/overlays/panel'
 import { PreviewDocumentFrame } from '@/components/ui/preview-document-frame'
 import { Tip } from '@/components/ui/tooltip'
 import { type Translations, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { browserUiScale } from '@/lib/browser-zoom'
 import { guardGuestPointers } from '@/lib/guest-pointer-guard'
 import { hostHas } from '@/lib/host-capabilities'
@@ -612,14 +613,29 @@ export function PreviewPane({
     const guest = annotateGuest()
 
     if (isBrowserWindow()) {
+      const locale = getRuntimeI18nLocale()
       const result = tabId
         ? await handoffPreviewAnnotateStack(tabId, pins, currentUrl)
-        : { error: 'This Browser window has no tab identity.', ok: false }
+        : {
+            error:
+              locale === 'zh'
+                ? '此浏览器窗口没有标签页标识。'
+                : locale === 'zh-hant'
+                  ? '此瀏覽器視窗沒有分頁識別碼。'
+                  : 'This Browser window has no tab identity.',
+            ok: false
+          }
 
       if (!result.ok) {
         notify({
           kind: 'warning',
-          message: result.error || 'Could not add Browser comments to the original chat.',
+          message:
+            result.error ||
+            (locale === 'zh'
+              ? '无法将浏览器批注添加到原对话中。'
+              : locale === 'zh-hant'
+                ? '無法將瀏覽器批註新增至原對話中。'
+                : 'Could not add Browser comments to the original chat.'),
           title: copy.annotate
         })
 
@@ -912,7 +928,15 @@ export function PreviewPane({
       const webview = webviewRef.current
 
       if (!webview?.executeJavaScript) {
-        throw new Error('preview webview is not ready')
+        const locale = getRuntimeI18nLocale()
+
+        throw new Error(
+          locale === 'zh'
+            ? '预览页面尚未就绪'
+            : locale === 'zh-hant'
+              ? '預覽頁面尚未就緒'
+              : 'preview webview is not ready'
+        )
       }
 
       const text = await withPreviewDeadline(

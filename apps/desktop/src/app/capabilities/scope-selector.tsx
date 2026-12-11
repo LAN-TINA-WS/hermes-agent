@@ -59,6 +59,7 @@ export function useCapabilityScope({
   fixedConnection?: string
   fixedProfile?: string
 }): CapabilityScope {
+  const { locale } = useI18n()
   const redesign = usePortalShell()
   const activeProfile = useStore($activeGatewayProfile)
   const { search } = useLocation()
@@ -143,6 +144,9 @@ export function useCapabilityScope({
   // (connection, profile) agent from the union roster — the selected profile
   // is configured ON ITS OWN GATEWAY. Otherwise the legacy per-profile list.
   const options: ScopeOption[] = useMemo(() => {
+    const currentSuffix = locale === 'zh' ? '（当前）' : locale === 'zh-hant' ? '（目前）' : ' (current)'
+    const defaultLabel = locale === 'zh' ? 'Hermes（默认）' : locale === 'zh-hant' ? 'Hermes（預設）' : 'Hermes (default)'
+
     if (multiConnection && rosterData?.agents?.length) {
       const activeId = activeGatewayConnectionId() ?? 'local'
 
@@ -150,7 +154,7 @@ export function useCapabilityScope({
         key: `${agent.connectionId}::${agent.profile}`,
         label:
           agent.connectionId === activeId
-            ? `${agent.profile} — ${agent.connectionLabel} (current)`
+            ? `${agent.profile} — ${agent.connectionLabel}${currentSuffix}`
             : `${agent.profile} — ${agent.connectionLabel}`,
         value: `${agent.connectionId}::${agent.profile}`
       }))
@@ -158,10 +162,10 @@ export function useCapabilityScope({
 
     return (profilesData?.profiles ?? []).map(p => ({
       key: p.name,
-      label: p.is_default ? 'Hermes (default)' : p.name,
+      label: p.is_default ? defaultLabel : p.name,
       value: p.name
     }))
-  }, [multiConnection, profilesData, rosterData])
+  }, [locale, multiConnection, profilesData, rosterData])
 
   // The selector's current value must match one option's value exactly. On the
   // roster path an ambient (non-override) scope is the active gateway's

@@ -343,14 +343,21 @@ export function CustomEndpointsSettings({
   onConfigSaved,
   onMainModelChanged
 }: CustomEndpointsSettingsProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const redesign = usePortalShell()
   const ce = t.settings.customEndpoints
   const copyRef = useRef(ce)
   copyRef.current = ce
 
+  const autoDetectLabel =
+    locale === 'zh'
+      ? '自动检测'
+      : locale === 'zh-hant'
+        ? '自動偵測'
+        : ce.autoDetect || 'Auto-detect'
+
   const apiModeOptions = API_MODE_OPTIONS.map(option =>
-    option.id === '' ? { ...option, label: ce.autoDetect } : option
+    option.id === '' ? { ...option, label: autoDetectLabel } : option
   )
 
   // Shared settings "Applies to" scope: read/write this profile's endpoints,

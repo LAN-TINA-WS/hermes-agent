@@ -684,7 +684,16 @@ export { artistProfile, resolveArtist, trackCredit }
 export default {
   id: ID,
   name: 'Radio',
-  description: 'Free live radio with pinned stations, search, and an audio-reactive waveform.',
+  get description() {
+    const lang = typeof document !== 'undefined' ? (document.documentElement?.lang || '').toLowerCase() : ''
+    if (lang === 'zh-hant' || lang === 'zh-tw' || lang === 'zh-hk') {
+      return '免費即時電台，支援釘選電台、搜尋與音訊即時波形。'
+    }
+    if (lang === 'zh' || lang === 'zh-cn' || lang === 'zh-hans') {
+      return '免费实时电台，支持置顶电台、搜索与音频实时波形。'
+    }
+    return 'Free live radio with pinned stations, search, and an audio-reactive waveform.'
+  },
   defaultEnabled: false,
   register(ctx) {
     ctx.i18n.register(LOCALES)

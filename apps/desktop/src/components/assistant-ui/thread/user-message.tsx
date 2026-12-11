@@ -199,11 +199,15 @@ export async function resolveAgentAvatar(handle: string): Promise<null | string>
 }
 
 const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
+  const { locale } = useI18n()
   const match = AGENT_MESSAGE_RE.exec(text)
   const sender = (match?.[1] || match?.[3] || 'agent').trim()
   const handle = (match?.[2] || match?.[3] || sender).trim()
   const body = (match?.[4] || '').trim()
   const [avatar, setAvatar] = useState<null | string>(() => agentAvatarCache.get(handle.toLowerCase())?.url ?? null)
+  const messageFromText =
+    locale === 'zh' ? `来自 ${sender} 的消息` : locale === 'zh-hant' ? `來自 ${sender} 的訊息` : `Message from ${sender}`
+  const showMessageText = locale === 'zh' ? '查看消息' : locale === 'zh-hant' ? '顯示訊息' : 'show message'
 
   useEffect(() => {
     let live = true
@@ -237,12 +241,12 @@ const AgentMessageNote: FC<{ text: string }> = ({ text }) => {
             🤖
           </span>
         )}
-        <span className="wrap-anywhere">Message from {sender}</span>
+        <span className="wrap-anywhere">{messageFromText}</span>
       </span>
       {body && (
         <details className="self-center">
           <summary className="cursor-pointer select-none text-center text-muted-foreground/45 hover:text-muted-foreground/70">
-            show message
+            {showMessageText}
           </summary>
           <div className="mt-1 max-w-[36rem] rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2 text-left text-[0.75rem] leading-5 text-foreground/85">
             <UserMessageText text={body} />

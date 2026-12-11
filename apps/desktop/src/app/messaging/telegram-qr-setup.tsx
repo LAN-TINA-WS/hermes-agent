@@ -415,12 +415,22 @@ interface TelegramQrPanelProps {
 
 /** The scan code, its expiry and the deep link into Telegram. */
 function TelegramQrPanel({ deepLink, expiresIn, onCancel, phase, qrDataUrl }: TelegramQrPanelProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const q = t.messaging.telegramQr
 
   return (
     <div className="flex flex-col items-center gap-2">
-      <img alt="Telegram setup QR code" className="size-56 rounded-md bg-white p-2" src={qrDataUrl} />
+      <img
+        alt={
+          locale === 'zh'
+            ? 'Telegram 配置二维码'
+            : locale === 'zh-hant'
+              ? 'Telegram 設定 QR 碼'
+              : 'Telegram setup QR code'
+        }
+        className="size-56 rounded-md bg-white p-2"
+        src={qrDataUrl}
+      />
       <Badge variant={expiresIn ? 'outline' : 'destructive'}>
         {expiresIn ? q.expiresIn(expiresIn) : q.expired}
       </Badge>

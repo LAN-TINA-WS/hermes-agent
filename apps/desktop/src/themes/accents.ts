@@ -6,6 +6,8 @@
  * the pick. `custom:#rrggbb` names a colour that is not a swatch.
  */
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 export const NOUS_ACCENT = '#0053fd'
 
 export const CUSTOM_ACCENT_PREFIX = 'custom:'
@@ -15,18 +17,27 @@ interface Swatch {
   id: string
   light: string
   name: string
+  zh: string
+  zhHant: string
 }
 
 const SWATCHES: readonly Swatch[] = [
-  { id: 'mono', name: 'Mono', light: '#000000', dark: '#ffffff' },
-  { id: 'green', name: 'GitHub green', light: '#2ea043', dark: '#2ea043' },
-  { id: 'cyan', name: 'Cyber cyan', light: '#00d5ff', dark: '#00d5ff' },
-  { id: 'nous', name: 'Nous blue', light: NOUS_ACCENT, dark: NOUS_ACCENT },
-  { id: 'violet', name: 'Ultraviolet', light: '#8a2be2', dark: '#8a2be2' },
-  { id: 'pink', name: 'Barbie pink', light: '#e0218a', dark: '#e0218a' },
-  { id: 'red', name: 'Electric red', light: '#ff073a', dark: '#ff073a' },
-  { id: 'orange', name: 'Safety orange', light: '#ff6a00', dark: '#ff6a00' }
+  { id: 'mono', name: 'Mono', zh: '单色', zhHant: '單色', light: '#000000', dark: '#ffffff' },
+  { id: 'green', name: 'GitHub green', zh: 'GitHub 绿', zhHant: 'GitHub 綠', light: '#2ea043', dark: '#2ea043' },
+  { id: 'cyan', name: 'Cyber cyan', zh: '赛博青', zhHant: '賽博青', light: '#00d5ff', dark: '#00d5ff' },
+  { id: 'nous', name: 'Nous blue', zh: 'Nous 蓝', zhHant: 'Nous 藍', light: NOUS_ACCENT, dark: NOUS_ACCENT },
+  { id: 'violet', name: 'Ultraviolet', zh: '紫外紫', zhHant: '紫外紫', light: '#8a2be2', dark: '#8a2be2' },
+  { id: 'pink', name: 'Barbie pink', zh: '芭比粉', zhHant: '芭比粉', light: '#e0218a', dark: '#e0218a' },
+  { id: 'red', name: 'Electric red', zh: '电光红', zhHant: '電光紅', light: '#ff073a', dark: '#ff073a' },
+  { id: 'orange', name: 'Safety orange', zh: '安全橙', zhHant: '安全橘', light: '#ff6a00', dark: '#ff6a00' }
 ]
+
+function localizedSwatchName(swatch: Swatch): string {
+  const locale = getRuntimeI18nLocale()
+  if (locale === 'zh') return swatch.zh
+  if (locale === 'zh-hant') return swatch.zhHant
+  return swatch.name
+}
 
 export const ACCENT_SWATCH_IDS: readonly string[] = SWATCHES.map(swatch => swatch.id)
 
@@ -37,7 +48,7 @@ export interface AccentSwatchSpec {
 }
 
 export const accentsFor = (dark: boolean): AccentSwatchSpec[] =>
-  SWATCHES.map(({ dark: onDark, id, light, name }) => ({ hex: dark ? onDark : light, id, name }))
+  SWATCHES.map(swatch => ({ hex: dark ? swatch.dark : swatch.light, id: swatch.id, name: localizedSwatchName(swatch) }))
 
 /** A pick the agent or a card names: its hex on this surface and the id reported back (`null` = the theme's own). */
 export interface ResolvedAccent {
@@ -73,5 +84,6 @@ export function resolveAccentPick(value: string, dark: boolean): ResolvedAccent 
 
 /** The name a settled card shows for a reported accent id. */
 export function accentName(id: string): string {
-  return SWATCHES.find(swatch => swatch.id === id)?.name ?? id.replace(CUSTOM_ACCENT_PREFIX, '')
+  const swatch = SWATCHES.find(candidate => candidate.id === id)
+  return swatch ? localizedSwatchName(swatch) : id.replace(CUSTOM_ACCENT_PREFIX, '')
 }

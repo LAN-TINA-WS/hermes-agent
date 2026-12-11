@@ -10,6 +10,8 @@
 // running after the app quits, exactly like a remote URL or Hermes Cloud
 // backend, so those prompts say so instead of warning about lost work (#79579).
 
+import { getElectronLocale } from './i18n'
+
 const MAX_LISTED = 4
 
 export interface ActiveWork {
@@ -107,27 +109,71 @@ export function quitPromptFor(
     return null
   }
 
+  const locale = getElectronLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+
   const listed = work.titles.slice(0, MAX_LISTED)
   const remaining = work.count - listed.length
   const lines = listed.map(title => `• ${title}`)
 
   if (remaining > 0) {
-    lines.push(remaining === 1 ? '• 1 more' : `• ${remaining} more`)
+    lines.push(
+      isZh
+        ? remaining === 1
+          ? '• 另外 1 个'
+          : `• 另外 ${remaining} 个`
+        : isZhHant
+          ? remaining === 1
+            ? '• 另外 1 個'
+            : `• 另外 ${remaining} 個`
+          : remaining === 1
+            ? '• 1 more'
+            : `• ${remaining} more`
+    )
   }
 
   return {
-    buttons: backendOwned ? ['Keep Running', 'Quit Anyway'] : ['Cancel', 'Quit'],
+    buttons: backendOwned
+      ? isZh
+        ? ['继续运行', '仍然退出']
+        : isZhHant
+          ? ['繼續執行', '仍然結束']
+          : ['Keep Running', 'Quit Anyway']
+      : isZh
+        ? ['取消', '退出']
+        : isZhHant
+          ? ['取消', '結束']
+          : ['Cancel', 'Quit'],
     detail: [
       lines.join('\n'),
       lines.length > 0 ? '' : null,
       backendOwned
-        ? 'Quitting stops the agent mid-turn. Any work it has not finished writing is lost.'
-        : 'The agent keeps running on the gateway. Quitting only closes Hermes on this computer; reconnect later to see the results.'
+        ? isZh
+          ? '退出会在当前轮次中途停止代理，尚未完成写入的工作将会丢失。'
+          : isZhHant
+            ? '結束會在目前輪次中途停止代理，尚未完成寫入的工作將會遺失。'
+            : 'Quitting stops the agent mid-turn. Any work it has not finished writing is lost.'
+        : isZh
+          ? '代理会继续在网关上运行。退出只会关闭此电脑上的 Hermes，稍后重新连接即可查看结果。'
+          : isZhHant
+            ? '代理會繼續在閘道上執行。結束只會關閉此電腦上的 Hermes，稍後重新連線即可查看結果。'
+            : 'The agent keeps running on the gateway. Quitting only closes Hermes on this computer; reconnect later to see the results.'
     ]
       .filter(line => line !== null)
       .join('\n')
       .trim(),
-    message: work.count === 1 ? 'Hermes is still working on 1 chat.' : `Hermes is still working on ${work.count} chats.`
+    message: isZh
+      ? work.count === 1
+        ? 'Hermes 正在处理 1 个对话。'
+        : `Hermes 正在处理 ${work.count} 个对话。`
+      : isZhHant
+        ? work.count === 1
+          ? 'Hermes 正在處理 1 個對話。'
+          : `Hermes 正在處理 ${work.count} 個對話。`
+        : work.count === 1
+          ? 'Hermes is still working on 1 chat.'
+          : `Hermes is still working on ${work.count} chats.`
   }
 }
 

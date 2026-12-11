@@ -30,6 +30,8 @@ import {
   useValue
 } from '@hermes/plugin-sdk'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { $boardSlug, bindApi, boardKey, fetchBoard, useKanbanScope } from './api'
 import { KanbanBoardPage } from './board'
 import { KANBAN_LOCALES } from './i18n'
@@ -81,7 +83,16 @@ function KanbanCount() {
 const plugin: HermesPlugin = {
   id: 'kanban',
   name: 'Kanban',
-  description: 'Multi-agent task board — board page, sidebar entry, and a live in-flight count in the status bar.',
+  get description() {
+    const locale = getRuntimeI18nLocale()
+    if (locale === 'zh') {
+      return '多代理任务看板 — 看板页面、侧边栏入口以及状态栏实时进行中任务计数。'
+    }
+    if (locale === 'zh-hant') {
+      return '多代理任務看板 — 看板頁面、側邊欄入口以及狀態列即時進行中任務計數。'
+    }
+    return 'Multi-agent task board — board page, sidebar entry, and a live in-flight count in the status bar.'
+  },
   defaultEnabled: false,
   register(ctx) {
     ctx.i18n.register(KANBAN_LOCALES)

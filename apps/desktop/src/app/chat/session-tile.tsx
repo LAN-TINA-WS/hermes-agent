@@ -43,6 +43,7 @@ import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { type ResolvedOwner, transcribeAudio } from '@/hermes'
 import { runtimeTranslations, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { NEW_SESSION_TITLE, sessionTitle } from '@/lib/chat-runtime'
 import { transcribeAudioClientDirect } from '@/lib/voice-client-direct'
@@ -101,6 +102,20 @@ const NO_MESSAGES: ChatMessage[] = []
 export const WRONG_BACKEND_TILE_ERROR =
   'Wrong backend — this session lives on another connection. Reconnect to that backend to open it.'
 
+function localizeTileError(error: string, locale?: string): string {
+  if (error === WRONG_BACKEND_TILE_ERROR) {
+    if (locale === 'zh') {
+      return '后端不匹配 — 此会话位于另一个连接上。请重新连接到该后端以打开它。'
+    }
+
+    if (locale === 'zh-hant') {
+      return '後端不符 — 此工作階段位於另一個連線上。請重新連線至該後端以開啟它。'
+    }
+  }
+
+  return error
+}
+
 export function sessionTileResumeFailure(
   message: string,
   durableSessionFound: boolean | undefined,
@@ -119,11 +134,21 @@ export function sessionTileResumeFailure(
     return WRONG_BACKEND_TILE_ERROR
   }
 
+  const locale = getRuntimeI18nLocale()
+
   if (durableSessionFound) {
-    return 'Session is still available — retry resuming it.'
+    return locale === 'zh'
+      ? '会话仍然可用 — 请重试恢复。'
+      : locale === 'zh-hant'
+        ? '工作階段仍然可用 — 請重試恢復。'
+        : 'Session is still available — retry resuming it.'
   }
 
-  return 'Session unavailable — you can retry resuming it.'
+  return locale === 'zh'
+    ? '会话不可用 — 你可以重试恢复。'
+    : locale === 'zh-hant'
+      ? '工作階段不可用 — 你可以重試恢復。'
+      : 'Session unavailable — you can retry resuming it.'
 }
 
 /** True when a persisted tile's owner is a different backend than the one that
@@ -608,16 +633,24 @@ export function SessionTilePane({ storedSessionId }: { storedSessionId: string }
   }, [gatewayOpen, storedSessionId])
 
   if (tile?.error) {
+    const locale = getRuntimeI18nLocale()
+
     return (
       <div className="grid h-full place-items-center p-4">
         <div className="max-w-[24rem] space-y-2 text-center font-mono text-[11px]">
           {/* Classic keeps its fixed English; the redesign speaks the app's language. */}
           <div className="text-(--ui-danger,#f87171)">
-            {portal ? t.desktop.sessionOpenFailed : "Couldn't open this session"}
+            {portal
+              ? t.desktop.sessionOpenFailed
+              : locale === 'zh'
+                ? '无法打开此会话'
+                : locale === 'zh-hant'
+                  ? '無法開啟此工作階段'
+                  : "Couldn't open this session"}
           </div>
-          <div className="break-words text-(--ui-text-quaternary)">{tile.error}</div>
+          <div className="break-words text-(--ui-text-quaternary)">{localizeTileError(tile.error, locale)}</div>
           <Button onClick={() => patchSessionTile(storedSessionId, { error: undefined })} size="sm" variant="outline">
-            {portal ? t.common.retry : 'Retry'}
+            {portal ? t.common.retry : locale === 'zh' ? '重试' : locale === 'zh-hant' ? '重試' : 'Retry'}
           </Button>
         </div>
       </div>

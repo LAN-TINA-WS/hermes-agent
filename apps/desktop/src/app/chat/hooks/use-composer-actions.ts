@@ -5,6 +5,7 @@ import { droppedFileInlineRef } from '@/app/chat/composer/inline-refs'
 import { LARGE_PASTE_MAX_BYTES, LARGE_PASTE_TITLE_PREVIEW_CHARS, pasteSizeLabel } from '@/app/chat/composer/large-paste'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
 import { useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { attachmentPathNeedsUpload } from '@/lib/attachment-upload-policy'
 import { attachmentId, contextPath, pathLabel } from '@/lib/chat-runtime'
 import { readDesktopFileDataUrlLocalFirst, selectDesktopPaths } from '@/lib/desktop-fs'
@@ -138,7 +139,15 @@ export async function stageDroppedFilePath(candidate: DroppedFile): Promise<stri
 
   // A folder without a host path has no bytes to stage.
   if (candidate.isDirectory) {
-    throw new Error("Folders can't be attached by dropping them. Use Attach → Folder… instead.")
+    const locale = getRuntimeI18nLocale()
+
+    throw new Error(
+      locale === 'zh'
+        ? '无法通过拖放附加文件夹。请改用“附加 → 文件夹…”。'
+        : locale === 'zh-hant'
+          ? '無法透過拖放附加資料夾。請改用「附加 → 資料夾…」。'
+          : "Folders can't be attached by dropping them. Use Attach → Folder… instead."
+    )
   }
 
   if (!candidate.file || !window.hermesDesktop?.stageFileForAttach) {
@@ -461,7 +470,7 @@ export function useComposerActions({
   scope = MAIN_ACTIONS_SCOPE,
   storedSessionId
 }: ComposerActionsOptions) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.desktop
 
   /** Add to this scope's composer and focus it. All sidebar/picker/drop
@@ -757,7 +766,17 @@ export function useComposerActions({
         }
 
         // Over savePastedText's cap: drop it after the toast, as an attachable chat does.
-        notifyError(new Error(`Pasted text is too large (${pasteSizeLabel(text)})`), copy.pasteAttachFailed)
+        const sizeLabel = pasteSizeLabel(text)
+        notifyError(
+          new Error(
+            locale === 'zh'
+              ? `粘贴的文本过大（${sizeLabel}）`
+              : locale === 'zh-hant'
+                ? `貼上的文字過大（${sizeLabel}）`
+                : `Pasted text is too large (${sizeLabel})`
+          ),
+          copy.pasteAttachFailed
+        )
 
         return true
       }
@@ -788,7 +807,7 @@ export function useComposerActions({
         return /too large/i.test(err instanceof Error ? err.message : String(err))
       }
     },
-    [attachToMain, copy.pasteAttachFailed, copy.pastedContent, currentCwd, storedSessionId]
+    [attachToMain, copy.pasteAttachFailed, copy.pastedContent, currentCwd, locale, storedSessionId]
   )
 
   const attachContextFolderPath = useCallback(
@@ -819,7 +838,18 @@ export function useComposerActions({
 
       try {
         paths = await selectDesktopPaths({
-          title: kind === 'file' ? 'Add files as context' : 'Add folders as context',
+          title:
+            kind === 'file'
+              ? locale === 'zh'
+                ? '添加文件作为上下文'
+                : locale === 'zh-hant'
+                  ? '新增檔案作為上下文'
+                  : 'Add files as context'
+              : locale === 'zh'
+                ? '添加文件夹作为上下文'
+                : locale === 'zh-hant'
+                  ? '新增資料夾作為上下文'
+                  : 'Add folders as context',
           defaultPath: currentCwd || undefined,
           // Multi-select in one dialog (HADESK-593); the browser input honors
           // this flag, native maps it to multiSelections.

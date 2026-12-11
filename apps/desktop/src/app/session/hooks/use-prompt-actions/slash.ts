@@ -7,7 +7,7 @@ import { prepareDefaultNewSession, prepareNewSessionFor } from '@/app/session/ne
 import { invalidateContextBreakdown } from '@/app/shell/hooks/use-context-breakdown'
 import { getProfiles } from '@/hermes'
 import type { Translations } from '@/i18n'
-import { translateNow } from '@/i18n/runtime'
+import { getRuntimeI18nLocale, translateNow } from '@/i18n/runtime'
 import { type ChatMessage, toChatMessages } from '@/lib/chat-messages'
 import { sessionTitle } from '@/lib/chat-runtime'
 import {
@@ -110,37 +110,55 @@ const WAKE_START_TIMEOUT_MS = 180_000
 const compressNoticeAction = (summary: NonNullable<SessionCompressResponse['summary']>) =>
   summary.blocked_by_data_policy ? { action: RECOVERY_ACTIONS.openCompressionModel() } : {}
 
+function loc(en: string, zh: string, zhHant: string): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? zh : locale === 'zh-hant' ? zhHant : en
+}
+
 const wakeDeviceLabel = (device?: WakeInputDeviceStatus): string => {
+  const sysDefault = loc('system default', '系统默认', '系統預設')
+
   if (!device) {
-    return 'system default'
+    return sysDefault
   }
 
   const selector = device.selector
-  const name = device.name?.trim() || (selector == null ? 'system default' : String(selector))
+  const name = device.name?.trim() || (selector == null ? sysDefault : String(selector))
 
   return device.hostapi?.trim() ? `${name} (${device.hostapi.trim()})` : name
 }
 
 const renderWakeStatus = (status: WakeStatusResponse): string => {
+  const phrase = status.phrase?.trim() || 'hey hermes'
+  const provider = status.provider?.trim() || loc('unknown', '未知', '未知')
+  const surface = status.owner_surface?.trim() || status.configured_surface?.trim() || loc('auto', '自动', '自動')
+  const stateLabel = status.listening ? loc('LISTENING', '监听中', '監聽中') : loc('OFF', '已关闭', '已關閉')
   const lines = [
-    'Wake Word Status',
-    `State: ${status.listening ? 'LISTENING' : 'OFF'}`,
-    `Phrase: "${status.phrase?.trim() || 'hey hermes'}"`,
-    `Provider: ${status.provider?.trim() || 'unknown'}`,
-    `Surface: ${status.owner_surface?.trim() || status.configured_surface?.trim() || 'auto'}`,
-    `Input: ${wakeDeviceLabel(status.input_device)}`
+    loc('Wake Word Status', '唤醒词状态', '喚醒詞狀態'),
+    loc(`State: ${stateLabel}`, `状态：${stateLabel}`, `狀態：${stateLabel}`),
+    loc(`Phrase: "${phrase}"`, `唤醒词：“${phrase}”`, `喚醒詞：「${phrase}」`),
+    loc(`Provider: ${provider}`, `提供方：${provider}`, `提供者：${provider}`),
+    loc(`Surface: ${surface}`, `监听端：${surface}`, `監聽端：${surface}`),
+    loc(
+      `Input: ${wakeDeviceLabel(status.input_device)}`,
+      `输入设备：${wakeDeviceLabel(status.input_device)}`,
+      `輸入裝置：${wakeDeviceLabel(status.input_device)}`
+    )
   ]
 
   if (status.audio_silent) {
-    lines.push('Audio: silent')
+    lines.push(loc('Audio: silent', '音频：静音', '音訊：靜音'))
   }
 
   if (status.input_device?.error?.trim()) {
-    lines.push(`Input error: ${status.input_device.error.trim()}`)
+    const errText = status.input_device.error.trim()
+    lines.push(loc(`Input error: ${errText}`, `输入错误：${errText}`, `輸入錯誤：${errText}`))
   }
 
   if (status.hint?.trim()) {
-    lines.push(`Hint: ${status.hint.trim()}`)
+    const hintText = status.hint.trim()
+    lines.push(loc(`Hint: ${hintText}`, `提示：${hintText}`, `提示：${hintText}`))
   }
 
   return lines.join('\n')
@@ -213,10 +231,21 @@ function dispatchDisplayText(dispatch: CommandDispatch, message: string): string
   return projected || skillInvocationText(message) || undefined
 }
 
-const BUSY_KICKOFF_TEXT = {
-  queued: 'session busy — message queued to send when the current turn finishes',
-  busy: 'session busy — stop the current reply first (Stop button or Esc), then send this command'
-} as const
+function busyKickoffText(kind: 'busy' | 'queued'): string {
+  if (kind === 'queued') {
+    return loc(
+      'session busy — message queued to send when the current turn finishes',
+      '会话忙碌中 — 消息已加入队列，将在当前轮次结束后发送',
+      '工作階段忙碌中 — 訊息已加入佇列，將在目前輪次結束後傳送'
+    )
+  }
+
+  return loc(
+    'session busy — stop the current reply first (Stop button or Esc), then send this command',
+    '会话忙碌中 — 请先停止当前回复（点击停止按钮或按 Esc），然后再发送此命令',
+    '工作階段忙碌中 — 請先停止目前回覆（點擊停止按鈕或按 Esc），然後再傳送此指令'
+  )
+}
 
 export function useSlashCommand(deps: SlashCommandDeps) {
   const {
@@ -523,7 +552,7 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               })
 
           if (queued !== 'idle') {
-            renderSlashOutput(BUSY_KICKOFF_TEXT[queued])
+            renderSlashOutput(busyKickoffText(queued))
 
             return
           }
@@ -735,9 +764,12 @@ export function useSlashCommand(deps: SlashCommandDeps) {
                 }
               }
             ))
-            lines.push('Stopped the active turn.')
+            lines.push(loc('Stopped the active turn.', '已停止当前回复。', '已停止目前回覆。'))
           } catch (err) {
-            lines.push(`Could not stop the active turn: ${err instanceof Error ? err.message : String(err)}`)
+            const msg = err instanceof Error ? err.message : String(err)
+            lines.push(
+              loc(`Could not stop the active turn: ${msg}`, `无法停止当前回复：${msg}`, `無法停止目前回覆：${msg}`)
+            )
           }
 
           try {
@@ -748,7 +780,14 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               lines.push(processMessage)
             }
           } catch (err) {
-            lines.push(`Could not stop background processes: ${err instanceof Error ? err.message : String(err)}`)
+            const msg = err instanceof Error ? err.message : String(err)
+            lines.push(
+              loc(
+                `Could not stop background processes: ${msg}`,
+                `无法停止后台进程：${msg}`,
+                `無法停止背景程序：${msg}`
+              )
+            )
           }
 
           renderSlashOutput(lines.join('\n'))
@@ -770,7 +809,11 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           if (!question) {
             renderSlashOutput(
-              'Usage: /btw <question> — answered from a snapshot of this conversation without interrupting it.'
+              loc(
+                'Usage: /btw <question> — answered from a snapshot of this conversation without interrupting it.',
+                '用法：/btw <问题> — 基于当前对话快照作答，不会打断当前对话。',
+                '用法：/btw <問題> — 依據目前對話快照作答，不會中斷目前對話。'
+              )
             )
 
             return
@@ -784,8 +827,16 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
             renderSlashOutput(
               result.task_id
-                ? `btw ${result.task_id} — answering from a conversation snapshot`
-                : 'btw — answering from a conversation snapshot'
+                ? loc(
+                    `btw ${result.task_id} — answering from a conversation snapshot`,
+                    `顺带提问 ${result.task_id} — 正在基于对话快照作答`,
+                    `順帶提問 ${result.task_id} — 正在依據對話快照作答`
+                  )
+                : loc(
+                    'btw — answering from a conversation snapshot',
+                    '顺带提问 — 正在基于对话快照作答',
+                    '順帶提問 — 正在依據對話快照作答'
+                  )
             )
           } catch (err) {
             // Older gateways without the dedicated RPC still have the
@@ -822,7 +873,11 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           if (!text) {
             renderSlashOutput(
-              'Usage: /background <prompt> — the task runs in a separate session and the result appears here when done.'
+              loc(
+                'Usage: /background <prompt> — the task runs in a separate session and the result appears here when done.',
+                '用法：/background <提示词> — 任务将在独立会话中运行，完成后结果会显示在这里。',
+                '用法：/background <提示詞> — 任務將在獨立工作階段中執行，完成後結果會顯示在這裡。'
+              )
             )
 
             return
@@ -836,8 +891,16 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
             renderSlashOutput(
               result.task_id
-                ? `Background task ${result.task_id} started — you can continue chatting; the result will appear here when done.`
-                : 'Background task started — you can continue chatting; the result will appear here when done.'
+                ? loc(
+                    `Background task ${result.task_id} started — you can continue chatting; the result will appear here when done.`,
+                    `后台任务 ${result.task_id} 已启动 — 你可以继续聊天，完成后结果会显示在这里。`,
+                    `背景任務 ${result.task_id} 已啟動 — 你可以繼續聊天，完成後結果會顯示在這裡。`
+                  )
+                : loc(
+                    'Background task started — you can continue chatting; the result will appear here when done.',
+                    '后台任务已启动 — 你可以继续聊天，完成后结果会显示在这里。',
+                    '背景任務已啟動 — 你可以繼續聊天，完成後結果會顯示在這裡。'
+                  )
             )
           } catch (err) {
             // Older gateways without the dedicated RPC still have the
@@ -888,7 +951,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             durationMs: 0,
             id: noticeId,
             kind: 'info',
-            message: focusTopic ? `compressing context for: ${focusTopic}` : 'compressing context...'
+            message: focusTopic
+              ? loc(
+                  `compressing context for: ${focusTopic}`,
+                  `正在压缩上下文（聚焦主题：${focusTopic}）…`,
+                  `正在壓縮上下文（聚焦主題：${focusTopic}）…`
+                )
+              : loc('compressing context...', '正在压缩上下文…', '正在壓縮上下文…')
           })
 
           try {
@@ -936,7 +1005,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               // runs for a deferred compress.
               markCompressDeferred(sessionId)
 
-              const pendingMessage = result.message || 'compression still running in the background'
+              const pendingMessage =
+                result.message ||
+                loc(
+                  'compression still running in the background',
+                  '上下文压缩仍在后台运行',
+                  '上下文壓縮仍在背景執行'
+                )
               notify({ durationMs: 8_000, id: noticeId, kind: 'info', message: pendingMessage })
 
               return
@@ -1021,7 +1096,10 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             }
 
             const removed = result?.removed ?? 0
-            const message = removed > 0 ? `compressed ${removed} messages` : 'nothing to compress'
+            const message =
+              removed > 0
+                ? loc(`compressed ${removed} messages`, `已压缩 ${removed} 条消息`, `已壓縮 ${removed} 則訊息`)
+                : loc('nothing to compress', '没有可压缩的内容', '沒有可壓縮的內容')
             renderSlashOutput(message)
             notify({
               durationMs: 5_000,
@@ -1130,7 +1208,9 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           const requested = ctx.arg.trim().toLowerCase()
 
           if (requested && !['on', 'off', 'status'].includes(requested)) {
-            renderSlashOutput('usage: /wake [on|off|status]')
+            renderSlashOutput(
+              loc('usage: /wake [on|off|status]', '用法：/wake [on|off|status]', '用法：/wake [on|off|status]')
+            )
 
             return
           }
@@ -1165,8 +1245,14 @@ export function useSlashCommand(deps: SlashCommandDeps) {
               applyWakeStartResult(started)
 
               if (!started?.started) {
+                const reason =
+                  started?.hint?.trim() || started?.reason?.trim() || loc('unknown error', '未知错误', '未知錯誤')
                 renderSlashOutput(
-                  `Failed to start wake word: ${started?.hint?.trim() || started?.reason?.trim() || 'unknown error'}`
+                  loc(
+                    `Failed to start wake word: ${reason}`,
+                    `启动唤醒词失败：${reason}`,
+                    `啟動喚醒詞失敗：${reason}`
+                  )
                 )
 
                 return
@@ -1404,7 +1490,11 @@ export function useSlashCommand(deps: SlashCommandDeps) {
 
           if (!['connect', 'disconnect', 'status'].includes(cmdAction)) {
             renderSlashOutput(
-              'usage: /browser [connect|disconnect|status] [url] · persistent: set browser.cdp_url in config.yaml'
+              loc(
+                'usage: /browser [connect|disconnect|status] [url] · persistent: set browser.cdp_url in config.yaml',
+                '用法：/browser [connect|disconnect|status] [url] · 持久化配置：在 config.yaml 中设置 browser.cdp_url',
+                '用法：/browser [connect|disconnect|status] [url] · 持久化設定：在 config.yaml 中設定 browser.cdp_url'
+              )
             )
 
             return
@@ -1419,7 +1509,13 @@ export function useSlashCommand(deps: SlashCommandDeps) {
           const url = cmdAction === 'connect' ? rest.join(' ').trim() || 'http://127.0.0.1:9222' : undefined
 
           if (url) {
-            renderSlashOutput(`checking Chromium-family browser remote debugging at ${url}...`)
+            renderSlashOutput(
+              loc(
+                `checking Chromium-family browser remote debugging at ${url}...`,
+                `正在检查 ${url} 处的 Chromium 内核浏览器远程调试端口…`,
+                `正在檢查 ${url} 處的 Chromium 核心瀏覽器遠端偵錯連接埠…`
+              )
+            )
           }
 
           try {
@@ -1434,25 +1530,43 @@ export function useSlashCommand(deps: SlashCommandDeps) {
             result?.messages?.forEach(message => renderSlashOutput(message))
 
             if (cmdAction === 'status') {
+              const endpoint = result?.url || loc('(url unavailable)', '（地址不可用）', '（網址不可用）')
               renderSlashOutput(
                 result?.connected
-                  ? `browser connected: ${result.url || '(url unavailable)'}`
-                  : 'browser not connected (try /browser connect <url> or set browser.cdp_url in config.yaml)'
+                  ? loc(`browser connected: ${endpoint}`, `浏览器已连接：${endpoint}`, `瀏覽器已連線：${endpoint}`)
+                  : loc(
+                      'browser not connected (try /browser connect <url> or set browser.cdp_url in config.yaml)',
+                      '浏览器未连接（请尝试 /browser connect <url> 或在 config.yaml 中设置 browser.cdp_url）',
+                      '瀏覽器未連線（請嘗試 /browser connect <url> 或在 config.yaml 中設定 browser.cdp_url）'
+                    )
               )
 
               return
             }
 
             if (cmdAction === 'disconnect') {
-              renderSlashOutput('browser disconnected')
+              renderSlashOutput(loc('browser disconnected', '浏览器已断开连接', '瀏覽器已中斷連線'))
 
               return
             }
 
             if (result?.connected) {
-              renderSlashOutput('Browser connected to live Chromium-family browser via CDP')
-              renderSlashOutput(`Endpoint: ${result.url || '(url unavailable)'}`)
-              renderSlashOutput('next browser tool call will use this CDP endpoint')
+              const endpoint = result.url || loc('(url unavailable)', '（地址不可用）', '（網址不可用）')
+              renderSlashOutput(
+                loc(
+                  'Browser connected to live Chromium-family browser via CDP',
+                  '已通过 CDP 连接到正在运行的 Chromium 内核浏览器',
+                  '已透過 CDP 連線至執行中的 Chromium 核心瀏覽器'
+                )
+              )
+              renderSlashOutput(loc(`Endpoint: ${endpoint}`, `端点：${endpoint}`, `端點：${endpoint}`))
+              renderSlashOutput(
+                loc(
+                  'next browser tool call will use this CDP endpoint',
+                  '下一次浏览器工具调用将使用此 CDP 端点',
+                  '下一次瀏覽器工具呼叫將使用此 CDP 端點'
+                )
+              )
             }
           } catch (err) {
             renderSlashOutput(`error: ${err instanceof Error ? err.message : String(err)}`)

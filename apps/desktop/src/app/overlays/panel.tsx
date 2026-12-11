@@ -315,15 +315,19 @@ export function renderPanelMenuItems(items: PanelMenuItem[]) {
 // (size-5 ghost trigger + kebab-vertical codicon + w-40 content). Hidden until
 // the row is hovered/focused (or the menu is open). Returns null with no items
 // (e.g. the default profile, which can't be renamed/deleted).
-export function PanelRowMenu({ items, label = 'Actions' }: { items: PanelMenuItem[]; label?: string }) {
+export function PanelRowMenu({ items, label }: { items: PanelMenuItem[]; label?: string }) {
+  const { locale } = useI18n()
+
   if (items.length === 0) {
     return null
   }
 
+  const resolvedLabel = label ?? (locale === 'zh' || locale === 'zh-hant' ? '操作' : 'Actions')
+
   return (
-    <ActionsMenu ariaLabel={label} contentClassName="w-40" items={renderPanelMenuItems(items)}>
+    <ActionsMenu ariaLabel={resolvedLabel} contentClassName="w-40" items={renderPanelMenuItems(items)}>
       <Button
-        aria-label={label}
+        aria-label={resolvedLabel}
         className="size-5 rounded-[4px] bg-transparent text-(--ui-text-tertiary) opacity-0 transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:opacity-100 group-hover/row:opacity-100 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground data-[state=open]:opacity-100 [&_svg]:size-3.5!"
         size="icon"
         variant="ghost"

@@ -50,6 +50,7 @@ export function PortalTabOverflowChip({
   searchable = false,
   tabs
 }: PortalTabOverflowChipProps) {
+  const { locale } = useI18n()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(0)
@@ -82,6 +83,22 @@ export function PortalTabOverflowChip({
     return null
   }
 
+  const moreTabsLabel =
+    locale === 'zh'
+      ? `另外 ${hiddenCount} 个标签页`
+      : locale === 'zh-hant'
+        ? `另外 ${hiddenCount} 個分頁`
+        : `${hiddenCount} more tabs`
+  const searchTabsLabel =
+    locale === 'zh'
+      ? `搜索 ${tabs.length} 个标签页`
+      : locale === 'zh-hant'
+        ? `搜尋 ${tabs.length} 個分頁`
+        : `Search ${tabs.length} tabs`
+  const closeTabLabel = (label: string) =>
+    locale === 'zh' ? `关闭 ${label}` : locale === 'zh-hant' ? `關閉 ${label}` : `Close ${label}`
+  const closeAllLabel = locale === 'zh' ? '全部关闭' : locale === 'zh-hant' ? '全部關閉' : 'Close all'
+
   const pick = (entry: OverflowTabEntry) => {
     entry.onSelect()
     setOpen(false)
@@ -92,7 +109,7 @@ export function PortalTabOverflowChip({
       <DropdownMenuTrigger asChild>
         <button
           aria-expanded={open}
-          aria-label={`${hiddenCount} more tabs`}
+          aria-label={moreTabsLabel}
           className="portal-tab-overflow-chip [-webkit-app-region:no-drag]"
           data-open={open || undefined}
           data-slot="portal-tab-overflow-chip"
@@ -126,10 +143,10 @@ export function PortalTabOverflowChip({
           <div className="portal-tab-overflow-search">
             <Codicon name="search" size="0.75rem" />
             <input
-              aria-label={`Search ${tabs.length} tabs`}
+              aria-label={searchTabsLabel}
               onChange={event => setQuery(event.target.value)}
               onKeyDown={event => event.stopPropagation()}
-              placeholder={`Search ${tabs.length} tabs`}
+              placeholder={searchTabsLabel}
               ref={inputRef}
               type="text"
               value={query}
@@ -160,7 +177,7 @@ export function PortalTabOverflowChip({
                 </span>
                 {entry.closeable && entry.onClose && (
                   <button
-                    aria-label={`Close ${entry.label}`}
+                    aria-label={closeTabLabel(entry.label)}
                     className="portal-tab-overflow-close"
                     onClick={event => {
                       event.stopPropagation()
@@ -186,7 +203,7 @@ export function PortalTabOverflowChip({
               }}
               type="button"
             >
-              Close all
+              {closeAllLabel}
             </button>
           </>
         )}

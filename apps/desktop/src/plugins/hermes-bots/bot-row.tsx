@@ -30,6 +30,8 @@ import {
   useValue
 } from '@hermes/plugin-sdk'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { avatarColor, botAppearance, BotFace } from './avatar'
 import { isBackfilledFacePng } from './avatar-image'
 import {
@@ -103,7 +105,10 @@ interface BotRowProps {
 }
 
 export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandle }: BotRowProps) {
-  const { t } = useI18n()
+  const { locale: i18nLocale, t } = useI18n()
+  const locale = i18nLocale ?? getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const b = useBots()
   const focusedOwner = focusedRosterOwner(useValue($focusedBotOwner))
   const selectedRosterKey = useValue($selectedRosterKey)
@@ -400,7 +405,11 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
           onSelect={() => {
             host.notify({
               kind: 'info',
-              message: `Duplicating ${displayName(bot, meta)}…`
+              message: isZh
+                ? `正在复制 ${displayName(bot, meta)}…`
+                : isZhHant
+                  ? `正在複製 ${displayName(bot, meta)}…`
+                  : `Duplicating ${displayName(bot, meta)}…`
             })
             duplicateBot(bot, $lastRoster.get())
               .then(name => {
@@ -409,7 +418,11 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
                 })
                 host.notify({
                   kind: 'success',
-                  message: `Created ${name} — full copy of ${bot.name}`
+                  message: isZh
+                    ? `已创建 ${name} — ${bot.name} 的完整副本`
+                    : isZhHant
+                      ? `已建立 ${name} — ${bot.name} 的完整複本`
+                      : `Created ${name} — full copy of ${bot.name}`
                 })
               })
               .catch(err => host.notifyError(err, b.bot.duplicateFailed))
@@ -431,7 +444,7 @@ export function BotRow({ bot, onDelete, onEdit, onGroup, onNewSection, showHandl
             a delegated job, a side thread — without moving the row click off
             the canonical Bot Chat. */}
         <ContextMenuItem disabled={!botRecentSession(bot)} onSelect={() => void openBotRecentSession(bot)}>
-          Open recent session
+          {isZh ? '打开最近会话' : isZhHant ? '開啟最近工作階段' : 'Open recent session'}
         </ContextMenuItem>
         <ContextMenuSeparator />
         {/* Filing. Membership is one field on the bot's meta (`sectionId`), so

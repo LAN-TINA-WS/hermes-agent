@@ -79,7 +79,7 @@ export const Thread = memo(function Thread({
   scrollProfile,
   sessionKey
 }: ThreadProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.assistant.thread
   const { isHistorical } = useTranscriptWindow()
   // A signed-out Webapp tab keeps no conversation on the page under its sign-in view; the
@@ -105,16 +105,25 @@ export const Thread = memo(function Thread({
 
   const confirmRestore = useCallback(() => {
     if (!restoreConfirmTarget || !onRestoreToMessage) {
-      throw new Error('Restore is unavailable for this message.')
+      const unavailableMsg =
+        locale === 'zh'
+          ? '此消息无法恢复。'
+          : locale === 'zh-hant'
+            ? '此訊息無法還原。'
+            : 'Restore is unavailable for this message.'
+
+      throw new Error(unavailableMsg)
     }
 
     const { messageId, text, userOrdinal } = restoreConfirmTarget
+    const restoreFailedTitle =
+      locale === 'zh' ? '恢复失败' : locale === 'zh-hant' ? '還原失敗' : 'Restore failed'
 
     closeRestoreConfirm()
     void Promise.resolve(onRestoreToMessage(messageId, { text, userOrdinal })).catch((error: unknown) => {
-      notifyError(error, 'Restore failed')
+      notifyError(error, restoreFailedTitle)
     })
-  }, [closeRestoreConfirm, onRestoreToMessage, restoreConfirmTarget])
+  }, [closeRestoreConfirm, locale, onRestoreToMessage, restoreConfirmTarget])
 
   const requestRestoreConfirm = useCallback((messageId: string, target: RestoreMessageTarget) => {
     setRestoreConfirmTarget({ messageId, ...target })

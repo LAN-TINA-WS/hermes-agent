@@ -139,6 +139,7 @@ const API_KEY_OPTIONS: ApiKeyOption[] = [
 // OAuth / external providers are intentionally excluded here — they go through
 // the OAuth picker / sign-in flow, not a pasted key.
 function useApiKeyCatalog(scope: OnboardingContext['scope']): ApiKeyOption[] {
+  const { locale } = useI18n()
   const [rows, setRows] = useState<ModelOptionProvider[]>([])
 
   useEffect(() => {
@@ -186,7 +187,12 @@ function useApiKeyCatalog(scope: OnboardingContext['scope']): ApiKeyOption[] {
         id: row.slug,
         name: row.name,
         envKey,
-        description: `Direct API access to ${row.name}.`,
+        description:
+          locale === 'zh'
+            ? `直接通过 API 访问 ${row.name}。`
+            : locale === 'zh-hant'
+              ? `直接透過 API 存取 ${row.name}。`
+              : `Direct API access to ${row.name}.`,
         docsUrl: ''
       })
     }
@@ -195,8 +201,22 @@ function useApiKeyCatalog(scope: OnboardingContext['scope']): ApiKeyOption[] {
     // long tail is scannable.
     derived.sort((a, b) => a.name.localeCompare(b.name))
 
-    return [...API_KEY_OPTIONS.filter(o => curatedByEnv.has(o.envKey)), ...derived]
-  }, [rows])
+    const curated = API_KEY_OPTIONS.filter(o => curatedByEnv.has(o.envKey)).map(o =>
+      o.id === 'local'
+        ? {
+            ...o,
+            name:
+              locale === 'zh'
+                ? '本地 / 自定义端点'
+                : locale === 'zh-hant'
+                  ? '本機 / 自訂端點'
+                  : o.name
+          }
+        : o
+    )
+
+    return [...curated, ...derived]
+  }, [rows, locale])
 }
 
 // Exit choreography, mirroring the gateway "connecting" overlay's timing:

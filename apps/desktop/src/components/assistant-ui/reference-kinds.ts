@@ -13,6 +13,8 @@
  * is why `@` and `/` looked like features from different apps.
  */
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 /** Every kind of thing the composer can reference. */
 export type ReferenceKind =
   | 'file'
@@ -126,8 +128,58 @@ export function referenceKind(type: string | undefined): ReferenceKind {
   return type && KNOWN.has(type) ? (type as ReferenceKind) : 'other'
 }
 
+const REFERENCE_LABELS_ZH: Record<ReferenceKind, string> = {
+  command: '命令',
+  diff: '变更',
+  emoji: '表情',
+  file: '文件',
+  folder: '文件夹',
+  git: 'Git',
+  image: '图片',
+  line: '行',
+  other: '其他',
+  session: '会话',
+  skill: '技能',
+  staged: '已暂存',
+  terminal: '终端',
+  theme: '主题',
+  tool: '工具',
+  url: '链接'
+}
+
+const REFERENCE_LABELS_ZH_HANT: Record<ReferenceKind, string> = {
+  command: '指令',
+  diff: '變更',
+  emoji: '表情符號',
+  file: '檔案',
+  folder: '資料夾',
+  git: 'Git',
+  image: '圖片',
+  line: '行',
+  other: '其他',
+  session: '工作階段',
+  skill: '技能',
+  staged: '已暫存',
+  terminal: '終端機',
+  theme: '主題',
+  tool: '工具',
+  url: '連結'
+}
+
 export function referenceStyle(type: string | undefined): ReferenceStyle {
-  return REFERENCE_STYLES[referenceKind(type)]
+  const kind = referenceKind(type)
+  const base = REFERENCE_STYLES[kind]
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return { ...base, label: REFERENCE_LABELS_ZH[kind] }
+  }
+
+  if (locale === 'zh-hant') {
+    return { ...base, label: REFERENCE_LABELS_ZH_HANT[kind] }
+  }
+
+  return base
 }
 
 /**

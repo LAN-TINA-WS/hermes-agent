@@ -2,6 +2,7 @@ import type { AppendMessage } from '@assistant-ui/react'
 import { JsonRpcGatewayError } from '@hermes/shared'
 
 import { translateNow, type Translations } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import type { ChatMessage } from '@/lib/chat-messages'
 import { isReadFileErrorResult } from '@/lib/desktop-fs'
 import { type CommandsCatalogLike, filterDesktopCommandsCatalog } from '@/lib/desktop-slash-commands'
@@ -722,7 +723,15 @@ export function renderCommandsCatalog(catalog: CommandsCatalogLike, copy: Transl
     .filter(Boolean)
     .join('\n')
 
-  return [body || 'No desktop commands available.', tail].filter(Boolean).join('\n\n')
+  const locale = getRuntimeI18nLocale()
+  const emptyLabel =
+    locale === 'zh'
+      ? '暂无可用的桌面端命令。'
+      : locale === 'zh-hant'
+        ? '目前沒有可用的桌面端指令。'
+        : 'No desktop commands available.'
+
+  return [body || emptyLabel, tail].filter(Boolean).join('\n\n')
 }
 
 export function slashStatusText(command: string, output: string): string {
@@ -772,19 +781,41 @@ export function renderRpcResult(response: unknown, name: string): string {
     return lines.join('\n')
   }
 
+  const locale = getRuntimeI18nLocale()
+
   // session.steer — { status: 'queued' | 'rejected', text }
   if (r.status === 'queued' || r.status === 'rejected') {
     const text = typeof r.text === 'string' ? r.text : ''
 
     if (r.status === 'queued') {
+      if (locale === 'zh') {
+        return text ? `已引导 · “${text}” 已加入下一次工具调用队列` : '已引导下一次工具调用'
+      }
+
+      if (locale === 'zh-hant') {
+        return text ? `已引導 · 「${text}」已加入下一次工具呼叫佇列` : '已引導下一次工具呼叫'
+      }
+
       return text ? `Steered · "${text}" queued for next tool call` : 'Steered next tool call'
     }
 
-    return 'Steer rejected — agent declined input'
+    return locale === 'zh'
+      ? '引导被拒绝 — 智能体拒绝了该输入'
+      : locale === 'zh-hant'
+        ? '引導被拒絕 — 智能體拒絕了該輸入'
+        : 'Steer rejected — agent declined input'
   }
 
   // process.stop — { killed: number }
   if ('killed' in r && typeof r.killed === 'number') {
+    if (locale === 'zh') {
+      return r.killed > 0 ? `已停止 ${r.killed} 个后台进程。` : '没有可停止的后台进程。'
+    }
+
+    if (locale === 'zh-hant') {
+      return r.killed > 0 ? `已停止 ${r.killed} 個背景程序。` : '沒有可停止的背景程序。'
+    }
+
     return r.killed > 0
       ? `Stopped ${r.killed} background process${r.killed === 1 ? '' : 'es'}.`
       : 'No background processes to stop.'
@@ -792,7 +823,11 @@ export function renderRpcResult(response: unknown, name: string): string {
 
   // session.save — { file }
   if (typeof r.file === 'string' && r.file) {
-    return `Saved transcript to ${r.file}`
+    return locale === 'zh'
+      ? `已将对话记录保存至 ${r.file}`
+      : locale === 'zh-hant'
+        ? `已將對話紀錄儲存至 ${r.file}`
+        : `Saved transcript to ${r.file}`
   }
 
   // session.status — { output }
@@ -808,7 +843,11 @@ export function renderRpcResult(response: unknown, name: string): string {
     const total = Number(r.total ?? 0)
 
     const lines: string[] = [
-      `Usage: ${calls.toLocaleString()} calls · ${input.toLocaleString()} in / ${output.toLocaleString()} out · ${total.toLocaleString()} total`
+      locale === 'zh'
+        ? `用量：${calls.toLocaleString()} 次调用 · 输入 ${input.toLocaleString()} / 输出 ${output.toLocaleString()} · 总计 ${total.toLocaleString()}`
+        : locale === 'zh-hant'
+          ? `用量：${calls.toLocaleString()} 次呼叫 · 輸入 ${input.toLocaleString()} / 輸出 ${output.toLocaleString()} · 總計 ${total.toLocaleString()}`
+          : `Usage: ${calls.toLocaleString()} calls · ${input.toLocaleString()} in / ${output.toLocaleString()} out · ${total.toLocaleString()} total`
     ]
 
     if (Array.isArray(r.credits_lines)) {
@@ -825,7 +864,11 @@ export function renderRpcResult(response: unknown, name: string): string {
   // agents.list — { processes: [{ session_id, command, status, uptime }] }
   if (Array.isArray(r.processes)) {
     if (r.processes.length === 0) {
-      return 'No background tasks running.'
+      return locale === 'zh'
+        ? '当前没有运行中的后台任务。'
+        : locale === 'zh-hant'
+          ? '目前沒有執行中的背景任務。'
+          : 'No background tasks running.'
     }
 
     return r.processes

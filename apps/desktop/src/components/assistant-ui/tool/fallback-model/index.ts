@@ -1,6 +1,7 @@
 import { stripAnsi } from '@hermes/shared/ansi'
 
 import { type ToolTitleKey, translateNow } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { normalizeExternalUrl } from '@/lib/external-link'
 import { isLocalFilesystemImageTarget, mediaKind } from '@/lib/media'
 import { shellCopy } from '@/lib/shell-copy'
@@ -930,7 +931,64 @@ function formatCronTime(iso: string): string {
   })
 }
 
+function fallbackModelCopy() {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return {
+      changedFile: '已修改文件',
+      clickedOnPage: '已点击页面',
+      details: '详情',
+      errorDetails: '错误详情',
+      executedCommand: '已执行命令',
+      fetchedWebpage: '已获取网页',
+      filledPageInput: '已填写页面输入',
+      navigatedInBrowser: '已在浏览器中导航',
+      nextRun: '下次运行',
+      noCronJobs: '暂无定时任务',
+      noCronJobsScheduled: '未安排定时任务',
+      queriedWebSources: '已查询网页来源',
+      snapshotSummary: '快照摘要'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      changedFile: '已修改檔案',
+      clickedOnPage: '已點擊頁面',
+      details: '詳細資訊',
+      errorDetails: '錯誤詳細資訊',
+      executedCommand: '已執行指令',
+      fetchedWebpage: '已擷取網頁',
+      filledPageInput: '已填寫頁面輸入',
+      navigatedInBrowser: '已在瀏覽器中導覽',
+      nextRun: '下次執行',
+      noCronJobs: '尚無排程工作',
+      noCronJobsScheduled: '尚未安排排程工作',
+      queriedWebSources: '已查詢網頁來源',
+      snapshotSummary: '快照摘要'
+    }
+  }
+
+  return {
+    changedFile: 'Changed file',
+    clickedOnPage: 'Clicked on page',
+    details: 'Details',
+    errorDetails: 'Error details',
+    executedCommand: 'Executed command',
+    fetchedWebpage: 'Fetched webpage',
+    filledPageInput: 'Filled page input',
+    navigatedInBrowser: 'Navigated in browser',
+    nextRun: 'Next run',
+    noCronJobs: 'No cron jobs',
+    noCronJobsScheduled: 'No cron jobs scheduled',
+    queriedWebSources: 'Queried web sources',
+    snapshotSummary: 'Snapshot summary'
+  }
+}
+
 function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
+  const copy = fallbackModelCopy()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
@@ -939,7 +997,7 @@ function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Reco
           classic: `${jobs.length} cron job${jobs.length === 1 ? '' : 's'}`,
           redesign: translateNow('cron.count', jobs.length)
         })
-      : shellCopy({ classic: 'No cron jobs', redesign: translateNow('cron.emptyTitleNew') })
+      : shellCopy({ classic: copy.noCronJobs, redesign: translateNow('cron.emptyTitleNew') })
   }
 
   const message = firstStringField(resultRecord, ['message'])
@@ -958,11 +1016,12 @@ function cronjobSubtitle(argsRecord: Record<string, unknown>, resultRecord: Reco
 }
 
 function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record<string, unknown>): string {
+  const copy = fallbackModelCopy()
   const jobs = Array.isArray(resultRecord.jobs) ? resultRecord.jobs : null
 
   if (jobs) {
     if (!jobs.length) {
-      return shellCopy({ classic: 'No cron jobs scheduled', redesign: translateNow('cron.emptyTitleNew') })
+      return shellCopy({ classic: copy.noCronJobsScheduled, redesign: translateNow('cron.emptyTitleNew') })
     }
 
     return jobs
@@ -987,7 +1046,7 @@ function cronjobDetail(argsRecord: Record<string, unknown>, resultRecord: Record
     ['Schedule', cronScalar(resultRecord.schedule)],
     ['Repeat', cronScalar(resultRecord.repeat)],
     ['Delivery', cronScalar(resultRecord.deliver)],
-    ['Next run', nextRun ? formatCronTime(nextRun) : '']
+    [copy.nextRun, nextRun ? formatCronTime(nextRun) : '']
   ]
 
   const lines = rows.filter(([, value]) => value).map(([key, value]) => `${key}: ${value}`)
@@ -1000,6 +1059,7 @@ function toolSubtitle(
   argsRecord: Record<string, unknown>,
   resultRecord: Record<string, unknown>
 ): string {
+  const copy = fallbackModelCopy()
   const toolName = part.toolName
 
   if (toolName === 'browser_navigate') {
@@ -1008,7 +1068,7 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : 'Navigated in browser'
+    return url ? hostnameOf(url) : copy.navigatedInBrowser
   }
 
   if (toolName === 'browser_snapshot') {
@@ -1021,7 +1081,7 @@ function toolSubtitle(
     const clicked = firstStringField(resultRecord, ['clicked']) || firstStringField(argsRecord, ['ref', 'target'])
 
     if (!clicked) {
-      return 'Clicked on page'
+      return copy.clickedOnPage
     }
 
     return clicked.startsWith('@') ? `Clicked page element (internal ref ${clicked})` : `Clicked ${clicked}`
@@ -1033,14 +1093,14 @@ function toolSubtitle(
 
     return (
       [field && `Field: ${field}`, value && `Value: ${compactPreview(value, 42)}`].filter(Boolean).join(' · ') ||
-      'Filled page input'
+      copy.filledPageInput
     )
   }
 
   if (toolName === 'web_search') {
     const query = firstStringField(argsRecord, ['search_term', 'query']) || contextValue(argsRecord)
 
-    return query ? `Query: ${query}` : 'Queried web sources'
+    return query ? `Query: ${query}` : copy.queriedWebSources
   }
 
   if (toolName === 'terminal' || toolName === 'execute_code') {
@@ -1065,7 +1125,7 @@ function toolSubtitle(
 
     const command = firstStringField(argsRecord, ['context', 'preview', 'command', 'code']) || contextValue(argsRecord)
 
-    return command ? '' : 'Executed command'
+    return command ? '' : copy.executedCommand
   }
 
   if (toolName === 'read_file' || isFileEditTool(toolName)) {
@@ -1083,7 +1143,7 @@ function toolSubtitle(
       return fallbackDetailText(argsRecord, resultRecord)
     }
 
-    return inlineDiffFromResult(resultRecord) ? 'Changed file' : ''
+    return inlineDiffFromResult(resultRecord) ? copy.changedFile : ''
   }
 
   if (toolName === 'web_extract') {
@@ -1092,7 +1152,7 @@ function toolSubtitle(
       firstStringField(resultRecord, ['url']) ||
       findFirstUrl(argsRecord, resultRecord)
 
-    return url ? hostnameOf(url) : 'Fetched webpage'
+    return url ? hostnameOf(url) : copy.fetchedWebpage
   }
 
   if (toolName === 'memory') {
@@ -1115,12 +1175,14 @@ function toolSubtitle(
 }
 
 function toolDetailLabel(toolName: string): string {
+  const copy = fallbackModelCopy()
+
   if (toolName === 'web_search') {
-    return 'Details'
+    return copy.details
   }
 
   if (toolName === 'browser_snapshot') {
-    return 'Snapshot summary'
+    return copy.snapshotSummary
   }
 
   return ''
@@ -1579,7 +1641,7 @@ export function buildToolView(part: ToolPart, inlineDiff: string): ToolView {
   return {
     countLabel: resultCount ? formatCountLabel(resultCount) : undefined,
     detail,
-    detailLabel: error ? 'Error details' : toolDetailLabel(part.toolName),
+    detailLabel: error ? fallbackModelCopy().errorDetails : toolDetailLabel(part.toolName),
     durationLabel: durationLabel(resultRecord),
     icon: meta.icon,
     imageUrl: toolImageUrl(argsRecord, resultRecord),

@@ -22,6 +22,8 @@
  * never itself fail on a torn install.
  */
 
+import { getElectronLocale } from './i18n'
+
 export interface RendererLoadErrorDetails {
   /** Chromium error code, e.g. -6 (ERR_FILE_NOT_FOUND) or its name. */
   errorCode?: number | string | undefined
@@ -61,12 +63,16 @@ function escapeInlineScriptJson(value: string): string {
 }
 
 function reloadButtonJs(details: RendererLoadErrorDetails): string {
+  const locale = getElectronLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+  const reloadLabel = isZh ? '重新加载' : isZhHant ? '重新載入' : 'Reload'
   const target = details.reloadUrl
     ? `location.replace(${escapeInlineScriptJson(JSON.stringify(details.reloadUrl))})`
     : 'location.reload()'
 
   return (
-    '<button id="reload" type="button">Reload</button>\n' +
+    `<button id="reload" type="button">${reloadLabel}</button>\n` +
     `  <script>document.getElementById("reload").addEventListener("click", () => ${target})</script>`
   )
 }
@@ -86,7 +92,24 @@ function missingAssetsList(missingAssets?: string[]): string {
     return ''
   }
 
+  const locale = getElectronLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const items = assets.map(asset => `<li><code>${escapeHtml(asset)}</code></li>`).join('')
+
+  if (isZh) {
+    return (
+      `<p>渲染器资源包缺少 ${missingAssets!.length} 个模块文件` +
+      `（显示前 ${assets.length} 个）——上次更新替换应用时相关文件被占用。</p><ul>${items}</ul>`
+    )
+  }
+
+  if (isZhHant) {
+    return (
+      `<p>算繪器資源套件缺少 ${missingAssets!.length} 個模組檔案` +
+      `（顯示前 ${assets.length} 個）——上次更新取代應用程式時相關檔案被佔用。</p><ul>${items}</ul>`
+    )
+  }
 
   return (
     `<p>The renderer bundle is missing ${missingAssets!.length} module file(s) ` +
@@ -101,16 +124,39 @@ function missingAssetsList(missingAssets?: string[]): string {
  * origin with zero network access.
  */
 export function buildRendererLoadErrorPage(details: RendererLoadErrorDetails = {}): string {
+  const locale = getElectronLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+  const htmlLang = isZh ? 'zh-CN' : isZhHant ? 'zh-Hant' : 'en'
+
   const code =
     details.errorCode === undefined || details.errorCode === null ? '' : ` (${escapeHtml(details.errorCode)})`
 
-  const title = escapeHtml(details.title || 'Hermes couldn\u2019t start the desktop UI')
-  const description = escapeHtml(details.errorDescription || 'The desktop renderer failed to load.')
+  const defaultTitle = isZh
+    ? 'Hermes 无法启动桌面界面'
+    : isZhHant
+      ? 'Hermes 無法啟動桌面介面'
+      : 'Hermes couldn\u2019t start the desktop UI'
+  const defaultDescription = isZh
+    ? '桌面渲染进程加载失败。'
+    : isZhHant
+      ? '桌面算繪程序載入失敗。'
+      : 'The desktop renderer failed to load.'
+
+  const title = escapeHtml(details.title || defaultTitle)
+  const description = escapeHtml(details.errorDescription || defaultDescription)
   const url = details.url ? `<p><code>${escapeHtml(details.url)}</code></p>` : ''
-  const repair = details.repairHint ? `<p>Repair with: <code>hermes desktop --force-build</code></p>` : ''
+  const repair = details.repairHint
+    ? `<p>${isZh ? '修复命令：' : isZhHant ? '修復指令：' : 'Repair with: '}<code>hermes desktop --force-build</code></p>`
+    : ''
+  const helpParagraph = isZh
+    ? '<p>如果问题持续出现，请查看 <code>logs/desktop.log</code> 并尝试运行\n  <code>hermes desktop --force-build</code>，然后重启应用。</p>'
+    : isZhHant
+      ? '<p>如果問題持續發生，請查看 <code>logs/desktop.log</code> 並嘗試執行\n  <code>hermes desktop --force-build</code>，然後重新啟動應用程式。</p>'
+      : '<p>If this keeps happening, check <code>logs/desktop.log</code> and try\n  <code>hermes desktop --force-build</code>, then restart the app.</p>'
 
   return `<!doctype html>
-<html lang="en">
+<html lang="${htmlLang}">
 <head>
 <meta charset="utf-8">
 <title>${title}</title>
@@ -165,8 +211,7 @@ export function buildRendererLoadErrorPage(details: RendererLoadErrorDetails = {
   ${url}
   ${missingAssetsList(details.missingAssets)}
   ${repair}
-  <p>If this keeps happening, check <code>logs/desktop.log</code> and try
-  <code>hermes desktop --force-build</code>, then restart the app.</p>
+  ${helpParagraph}
   ${reloadButtonJs(details)}
 </main>
 </body>

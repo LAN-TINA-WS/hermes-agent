@@ -1,6 +1,7 @@
 import type { PointerEvent } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 interface WindowControlsProps {
@@ -29,11 +30,15 @@ const stopTitlebarDrag = (event: PointerEvent<HTMLButtonElement>) => {
 }
 
 export function WindowControls({ isFullscreen, isMaximized }: WindowControlsProps) {
+  const { locale } = useI18n()
   const controls = window.hermesDesktop?.windowControls
 
   if (!controls || isFullscreen) {
     return null
   }
+
+  const pick = (en: string, zh: string, zhHant: string) =>
+    locale === 'zh' ? zh : locale === 'zh-hant' ? zhHant : en
 
   // Call the bridge with NO arguments: contextBridge structured-clones every
   // argument into the preload world and a React SyntheticEvent (DOM nodes,
@@ -42,13 +47,13 @@ export function WindowControls({ isFullscreen, isMaximized }: WindowControlsProp
   // and the button silently does nothing.
   return (
     <div
-      aria-label="Window controls"
+      aria-label={pick('Window controls', '窗口控制', '視窗控制')}
       className="pointer-events-auto fixed right-0 top-0 z-(--z-window-controls) flex h-[2.125rem] w-[8.625rem] items-stretch overflow-hidden bg-transparent text-[10px] select-none [-webkit-app-region:no-drag]"
       data-window-controls=""
       role="group"
     >
       <button
-        aria-label="Minimize window"
+        aria-label={pick('Minimize window', '最小化窗口', '最小化視窗')}
         className={BUTTON_CLASS}
         onClick={() => controls.minimize()}
         onPointerDown={stopTitlebarDrag}
@@ -57,7 +62,11 @@ export function WindowControls({ isFullscreen, isMaximized }: WindowControlsProp
         <Codicon name="chrome-minimize" size="0.75rem" />
       </button>
       <button
-        aria-label={isMaximized ? 'Restore window' : 'Maximize window'}
+        aria-label={
+          isMaximized
+            ? pick('Restore window', '还原窗口', '還原視窗')
+            : pick('Maximize window', '最大化窗口', '最大化視窗')
+        }
         className={BUTTON_CLASS}
         onClick={() => controls.toggleMaximize()}
         onPointerDown={stopTitlebarDrag}
@@ -67,7 +76,7 @@ export function WindowControls({ isFullscreen, isMaximized }: WindowControlsProp
         <Codicon name={isMaximized ? 'chrome-restore' : 'chrome-maximize'} size="0.625rem" />
       </button>
       <button
-        aria-label="Close window"
+        aria-label={pick('Close window', '关闭窗口', '關閉視窗')}
         className={cn(
           BUTTON_CLASS,
           'hover:bg-[#c42b1c] hover:text-white active:bg-[#b3271a] active:text-white dark:hover:bg-[#c42b1c]'

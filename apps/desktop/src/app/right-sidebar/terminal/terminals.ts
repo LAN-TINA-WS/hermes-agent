@@ -3,6 +3,7 @@ import type { WebglAddon } from '@xterm/addon-webgl'
 import type { Terminal } from '@xterm/xterm'
 import { atom, computed, type ReadableAtom } from 'nanostores'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { readKey, writeKey } from '@/lib/storage'
 import { closeTarget, keepOpener, openedFrom, type TabOpener } from '@/lib/tab-opener'
 import { notifyError } from '@/store/notifications'
@@ -181,6 +182,35 @@ function persistedGateway(record: Record<string, unknown>): Pick<PersistedTermin
   return connectionId ? { connectionId, ...(profile ? { profile } : {}) } : {}
 }
 
+function defaultTerminalTitle(): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '终端' : locale === 'zh-hant' ? '終端機' : 'Terminal'
+}
+
+function terminalCloseMessages(): { fallback: string; unconfirmed: string } {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return {
+      fallback: '无法关闭终端',
+      unconfirmed: '终端关闭未获确认，请重试关闭此标签页'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      fallback: '無法關閉終端機',
+      unconfirmed: '終端機關閉未獲確認，請重試關閉此分頁'
+    }
+  }
+
+  return {
+    fallback: 'Could not close terminal',
+    unconfirmed: 'Terminal close was not confirmed; retry closing this tab'
+  }
+}
+
 function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return null
@@ -206,7 +236,7 @@ function sanitizePersistedTerminal(value: unknown): PersistedTerminalEntry | nul
     ...(restoreCwd ? { restoreCwd } : {}),
     ...(reviveBuffer ? { reviveBuffer } : {}),
     ...(record.persistent === true ? { persistent: true } : {}),
-    title: title || 'Terminal'
+    title: title || defaultTerminalTitle()
   }
 }
 
@@ -314,7 +344,7 @@ let unbindDefaultGateway = () => {}
 export function createTerminal(cwd: string = $currentCwd.get(), gateway?: TerminalGateway): string {
   const id = newId()
   const owner = gateway ?? $defaultGateway.get()
-  $terminals.set([...$terminals.get(), { id, title: 'Terminal', auto: true, cwd, kind: 'user', ...owner }])
+  $terminals.set([...$terminals.get(), { id, title: defaultTerminalTitle(), auto: true, cwd, kind: 'user', ...owner }])
   frontNewTerminal(id)
 
   return id
@@ -509,9 +539,9 @@ export function closeTerminal(id: string): void {
   closingTerminals.add(id)
   // Keep the tab and its resume handle until the server confirms termination.
   void closeSaved(id).then(closed => {
-    if (!closed) {throw new Error('Terminal close was not confirmed; retry closing this tab')}
+    if (!closed) {throw new Error(terminalCloseMessages().unconfirmed)}
     removeExitedTerminal(id)
-  }).catch(error => notifyError(error, 'Could not close terminal')).finally(() => closingTerminals.delete(id))
+  }).catch(error => notifyError(error, terminalCloseMessages().fallback)).finally(() => closingTerminals.delete(id))
 }
 
 export function removeExitedTerminal(id: string): void {

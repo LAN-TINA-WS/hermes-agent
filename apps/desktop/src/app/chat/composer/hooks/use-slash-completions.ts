@@ -137,7 +137,9 @@ export function useSlashCompletions(options: {
           text: entry.text,
           display: entry.display,
           meta: entry.meta,
-          group: translateNow('settings.appearance.themes') || 'Themes'
+          group:
+            translateNow('settings.appearance.themes') ||
+            (locale === 'zh' ? '主题' : locale === 'zh-hant' ? '主題' : 'Themes')
         }))
 
         return { items, query }
@@ -287,6 +289,22 @@ export function useSlashCompletions(options: {
             meta: isArgCompletion ? textValue(item.meta) : desktopSlashDescription(item.text, textValue(item.meta))
           }))
 
+        const localizeGroup = (group: string | undefined) => {
+          if (group === 'Commands') {
+            return locale === 'zh' ? '命令' : locale === 'zh-hant' ? '指令' : 'Commands'
+          }
+
+          if (group === 'Skills') {
+            return locale === 'zh' ? '技能' : locale === 'zh-hant' ? '技能' : 'Skills'
+          }
+
+          if (group === 'Options') {
+            return locale === 'zh' ? '选项' : locale === 'zh-hant' ? '選項' : 'Options'
+          }
+
+          return group
+        }
+
         // Keep each group contiguous so headers render once: Commands before
         // Skills (stable within a group, preserving backend relevance order).
         // Do not re-sort skills by usage here — complete.slash already ranked
@@ -295,19 +313,19 @@ export function useSlashCompletions(options: {
         const groupOrder = ['Commands', 'Skills', 'Options']
 
         if (isArgCompletion) {
-          return { items: decorated, query }
+          return { items: decorated.map(item => ({ ...item, group: localizeGroup(item.group) })), query }
         }
 
-        const items = [...decorated].sort(
-          (a, b) => groupOrder.indexOf(a.group ?? '') - groupOrder.indexOf(b.group ?? '')
-        )
+        const items = [...decorated]
+          .sort((a, b) => groupOrder.indexOf(a.group ?? '') - groupOrder.indexOf(b.group ?? ''))
+          .map(item => ({ ...item, group: localizeGroup(item.group) }))
 
         return { items, query }
       } catch {
         return { items: [], query }
       }
     },
-    [gateway, skinThemes, activeSkin, keysFor, sessionId, sessionParams]
+    [gateway, skinThemes, activeSkin, keysFor, sessionId, sessionParams, locale]
   )
 
   const toItem = useCallback((entry: CompletionEntry, index: number): Unstable_TriggerItem => {

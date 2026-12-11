@@ -209,7 +209,7 @@ export function VoiceActivity({ state }: { state: VoiceActivityState }) {
 }
 
 export function VoicePlaybackActivity() {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const playback = useStore($voicePlayback)
 
   if (playback.status === 'idle') {
@@ -250,7 +250,7 @@ export function VoicePlaybackActivity() {
         variant="ghost"
       >
         <VolumeX className={iconSize.xs} />
-        Stop
+        {locale === 'zh' ? '停止' : locale === 'zh-hant' ? '停止' : 'Stop'}
       </Button>
     </div>
   )

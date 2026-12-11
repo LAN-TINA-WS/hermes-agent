@@ -442,7 +442,7 @@ interface MainModelDefaultsProps {
 }
 
 function MainModelDefaults({ config, extraRows, mainModel, onChange, providers, unifiedLayout }: MainModelDefaultsProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.model
 
   // Capabilities of the APPLIED main model — gates the profile-default
@@ -494,7 +494,15 @@ function MainModelDefaults({ config, extraRows, mainModel, onChange, providers, 
               </SelectContent>
             </Select>
           }
-          description={unifiedLayout ? 'How hard the main model thinks before responding.' : undefined}
+          description={
+            unifiedLayout
+              ? locale === 'zh'
+                ? '主模型在回复前的思考深度。'
+                : locale === 'zh-hant'
+                  ? '主模型在回覆前的思考深度。'
+                  : 'How hard the main model thinks before responding.'
+              : undefined
+          }
           title={m.reasoning}
         />
       )}
@@ -602,7 +610,7 @@ function AuxiliaryModelsSection({
   subpage,
   switchStaleAux
 }: AuxiliaryModelsSectionProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const m = t.settings.model
   const portal = usePortalShell()
 
@@ -687,7 +695,16 @@ function AuxiliaryModelsSection({
                             onValueChange={value => onSetDraft(prev => ({ ...prev, provider: value, model: '' }))}
                             value={findCatalogProvider(providers, auxDraft.provider)?.slug ?? auxDraft.provider}
                           >
-                            <SelectTrigger aria-label={`${copy.label} provider`} className={cn('min-w-32', CONTROL_TEXT)}>
+                            <SelectTrigger
+                              aria-label={
+                                locale === 'zh'
+                                  ? `${copy.label} 提供商`
+                                  : locale === 'zh-hant'
+                                    ? `${copy.label} 供應商`
+                                    : `${copy.label} provider`
+                              }
+                              className={cn('min-w-32', CONTROL_TEXT)}
+                            >
                               <SelectValue placeholder={m.provider} />
                             </SelectTrigger>
                             <SelectContent>
@@ -699,7 +716,9 @@ function AuxiliaryModelsSection({
                             </SelectContent>
                           </Select>
                           <ModelSelect
-                            aria-label={`${copy.label} model`}
+                            aria-label={
+                              locale === 'zh' || locale === 'zh-hant' ? `${copy.label} 模型` : `${copy.label} model`
+                            }
                             className="min-w-48"
                             models={auxDraftProviderModels}
                             onValueChange={value => onSetDraft(prev => ({ ...prev, model: value }))}
@@ -715,7 +734,13 @@ function AuxiliaryModelsSection({
                             value={auxDraft.reasoningEffort}
                           >
                             <SelectTrigger
-                              aria-label={`${copy.label} reasoning effort`}
+                              aria-label={
+                                locale === 'zh'
+                                  ? `${copy.label} 推理强度`
+                                  : locale === 'zh-hant'
+                                    ? `${copy.label} 推理強度`
+                                    : `${copy.label} reasoning effort`
+                              }
                               className={cn('min-w-32', CONTROL_TEXT)}
                             >
                               <SelectValue />

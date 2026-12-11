@@ -8,6 +8,7 @@ import { PixelIcon } from '@/components/ui/pixel-icon'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tip } from '@/components/ui/tooltip'
+import { useI18n } from '@/i18n'
 import { readDesktopFileText } from '@/lib/desktop-fs'
 import { ESCAPE_PRIORITY, isTopEscapeLayer } from '@/lib/escape-layers'
 import { fmtDateTime } from '@/lib/time'
@@ -42,6 +43,11 @@ export function MarkdownPreviewView({
   onOpenExternal
 }: MarkdownPreviewViewProps) {
   const copy = useLibraryCopy()
+  const { locale } = useI18n()
+  const previewLabel = locale === 'zh' ? '预览' : locale === 'zh-hant' ? '預覽' : 'Preview'
+  const sourceLabel = locale === 'zh' ? '源码' : locale === 'zh-hant' ? '原始碼' : 'Source'
+  const retryLabel = locale === 'zh' ? '重试' : locale === 'zh-hant' ? '重試' : 'Retry'
+  const openFileLabel = locale === 'zh' ? '打开文件' : locale === 'zh-hant' ? '開啟檔案' : 'Open file'
   const chat = chatOfItem(chats, item)
   const ownerConnectionId = chat?.connectionId
   const ownerProfile = chat?.profile ?? item.profile
@@ -110,8 +116,8 @@ export function MarkdownPreviewView({
           <SegmentedControl
             onChange={next => setMode(next as MarkdownViewMode)}
             options={[
-              { id: 'rendered', label: 'Preview' },
-              { id: 'source', label: 'Source' }
+              { id: 'rendered', label: previewLabel },
+              { id: 'source', label: sourceLabel }
             ]}
             value={mode}
           />
@@ -131,10 +137,10 @@ export function MarkdownPreviewView({
             <p>{state.error}</p>
             <div className="flex items-center gap-2">
               <Button onClick={() => setReloadKey(count => count + 1)} size="sm" variant="secondary">
-                Retry
+                {retryLabel}
               </Button>
               <Button onClick={() => onOpenExternal(item)} size="sm" variant="ghost">
-                Open file
+                {openFileLabel}
               </Button>
             </div>
           </div>
@@ -180,7 +186,7 @@ export function MarkdownPreviewView({
             </Button>
           </Tip>
           <Button onClick={() => onOpenExternal(item)} size="sm" variant="secondary">
-            Open file
+            {openFileLabel}
           </Button>
           <Button onClick={() => onOpenChat(item)}>{copy.openChat}</Button>
         </div>

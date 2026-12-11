@@ -34,6 +34,7 @@ import { type MenuKit, renderActionItem } from '@/components/ui/actions-menu'
 import { FileTypeIcon } from '@/components/ui/file-type-icon'
 import { ToolIcon } from '@/components/ui/tool-icon'
 import { translateNow } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { openExternalLink } from '@/lib/external-link'
 import { $rightRailActiveTabId, type RightRailTabId, selectRightRailTab } from '@/store/layout'
 import { openOverviewPane, OVERVIEW_PANE_ID } from '@/store/overview-pane'
@@ -150,25 +151,37 @@ function previewTabMenuPrefix(tabId: string) {
  *  navigating doesn't re-register the pane on every hop. A file names the
  *  file; an artifact is titled rather than located, so its label is the whole
  *  name. */
+function defaultPreviewTitle(): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '预览' : locale === 'zh-hant' ? '預覽' : 'Preview'
+}
+
+function defaultBrowserTitle(): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '浏览器' : locale === 'zh-hant' ? '瀏覽器' : 'Browser'
+}
+
 function previewTitle(tabId: string): string {
   const target = targetFor(tabId)
 
   if (!target) {
-    return 'Preview'
+    return defaultPreviewTitle()
   }
 
   if (target.kind === 'url') {
-    return 'Browser'
+    return defaultBrowserTitle()
   }
 
   if (target.kind === 'artifact') {
-    return target.label || 'Preview'
+    return target.label || defaultPreviewTitle()
   }
 
   const value = target.label || target.path || target.source || target.url
   const tail = value.split(/[\\/]/).filter(Boolean).at(-1)
 
-  return tail || value || 'Preview'
+  return tail || value || defaultPreviewTitle()
 }
 
 /**
@@ -189,10 +202,10 @@ export function browserTabLabel(target: PreviewTarget, page?: BrowserPage): stri
   }
 
   try {
-    return new URL(url).hostname.replace(/^www\./, '') || 'Browser'
+    return new URL(url).hostname.replace(/^www\./, '') || defaultBrowserTitle()
   } catch {
     // `about:blank` and half-typed addresses have no host to fall back to.
-    return 'Browser'
+    return defaultBrowserTitle()
   }
 }
 
@@ -453,7 +466,7 @@ const watchPreviewTileMirror = paneMirror<{ id: string }>({
     const target = targetFor(tabId)
 
     if (!target) {
-      return 'Preview'
+      return defaultPreviewTitle()
     }
 
     return target.kind === 'url' ? browserTabLabel(target, $browserPages.get()[tabId]) : previewTitle(tabId)

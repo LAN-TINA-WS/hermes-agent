@@ -5477,10 +5477,16 @@ async function saveImageFromUrl(rawUrl) {
     // Downloads directory to offer.
   }
 
+  const electronLocale = getElectronLocale()
+  const isZh = electronLocale === 'zh'
+  const isZhHant = electronLocale === 'zh-hant'
   const saveOpts = {
-    title: 'Save Image',
+    title: tElectron('dialog.saveImage'),
     defaultPath: downloadsDir ? path.join(downloadsDir, fallbackName) : fallbackName,
-    filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] }, { name: 'All Files', extensions: ['*'] }]
+    filters: [
+      { name: isZh ? '图片' : isZhHant ? '圖片' : 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] },
+      { name: isZh ? '所有文件' : isZhHant ? '所有檔案' : 'All Files', extensions: ['*'] }
+    ]
   }
   const result = await (mainWindow ? dialog.showSaveDialog(mainWindow, saveOpts) : dialog.showSaveDialog(saveOpts))
 
@@ -6314,7 +6320,7 @@ function buildApplicationMenu() {
         ? ([
             { type: 'separator' },
             {
-              label: 'Substitutions',
+              label: getElectronLocale() === 'zh' ? '替换' : getElectronLocale() === 'zh-hant' ? '替代' : 'Substitutions',
               submenu: [{ role: 'showSubstitutions' }, { type: 'separator' }, { role: 'toggleTextReplacement' }]
             }
           ] satisfies MenuItemConstructorOptions[])
@@ -6676,14 +6682,17 @@ function installDownloadHandling() {
     const filename = `${suggested}${extension}`
 
     try {
+      const electronLocale = getElectronLocale()
+      const isZh = electronLocale === 'zh'
+      const isZhHant = electronLocale === 'zh-hant'
       item.setSaveDialogOptions({
-        title: 'Save File',
+        title: isZh ? '保存文件' : isZhHant ? '儲存檔案' : 'Save File',
         defaultPath: path.join(app.getPath('downloads'), filename),
         filters:
           extension || /^image\//i.test(item.getMimeType() || '')
             ? [
-                { name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] },
-                { name: 'All Files', extensions: ['*'] }
+                { name: isZh ? '图片' : isZhHant ? '圖片' : 'Images', extensions: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'] },
+                { name: isZh ? '所有文件' : isZhHant ? '所有檔案' : 'All Files', extensions: ['*'] }
               ]
             : undefined
       })
@@ -15671,7 +15680,7 @@ ipcMain.handle('hermes:selectPaths', async (_event, options: any = {}) => {
   }
 
   const openOpts = {
-    title: options?.title || 'Add context',
+    title: options?.title || tElectron('dialog.addContext'),
     defaultPath: resolvedDefaultPath,
     properties: properties as any,
     filters: Array.isArray(options?.filters) ? options.filters : undefined
@@ -16258,7 +16267,7 @@ ipcMain.handle('hermes:setting:defaultProjectDir:set', async (_event, dir) => {
 
 ipcMain.handle('hermes:setting:defaultProjectDir:pick', async () => {
   const result = await dialog.showOpenDialog({
-    title: 'Choose default project directory',
+    title: tElectron('dialog.chooseDefaultProjectDir'),
     properties: ['openDirectory', 'createDirectory'],
     defaultPath: readDefaultProjectDir() || app.getPath('home')
   })

@@ -229,6 +229,7 @@ const DRAFTING_REVEAL_MS = 200
  * it's rarer, slower, and explains a transcript that looks like it reset.
  */
 function useStatusHint(compacting: boolean, drafting: DraftingTool | null, providerWait: string): string {
+  const { locale } = useI18n()
   const [revealed, setRevealed] = useState(false)
   const name = drafting?.name ?? ''
 
@@ -245,7 +246,7 @@ function useStatusHint(compacting: boolean, drafting: DraftingTool | null, provi
   }, [name])
 
   if (compacting) {
-    return COMPACTION_LABEL
+    return locale === 'zh' ? '正在总结对话' : locale === 'zh-hant' ? '正在摘要對話' : COMPACTION_LABEL
   }
 
   if (providerWait) {

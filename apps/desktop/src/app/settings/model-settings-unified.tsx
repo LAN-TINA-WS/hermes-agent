@@ -360,7 +360,9 @@ function MainModelActionControl({
   selectedProviderRow?: ModelOptionProvider
   setupIsApiKey: boolean
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const m = t.settings.model
 
   if (!needsSetup) {
@@ -385,6 +387,8 @@ function MainModelActionControl({
     )
   }
 
+  const keyName = selectedProviderRow?.key_env ?? (isZh ? 'API 密钥' : isZhHant ? 'API 金鑰' : 'API key')
+
   return (
     <div className="grid w-full min-w-0 max-w-full @2xl:w-72 justify-items-end gap-2">
       <Input
@@ -396,13 +400,23 @@ function MainModelActionControl({
             onActivateApiKey()
           }
         }}
-        placeholder={`Paste ${selectedProviderRow?.key_env ?? 'API key'}`}
+        placeholder={isZh ? `粘贴 ${keyName}` : isZhHant ? `貼上 ${keyName}` : `Paste ${keyName}`}
         type="password"
         value={apiKeyDraft}
       />
       <Button disabled={!apiKeyDraft.trim() || activating} onClick={onActivateApiKey} size="sm">
         {activating && <Loader2 className="size-3.5 animate-spin" />}
-        {activating ? 'Activating...' : 'Activate'}
+        {activating
+          ? isZh
+            ? '正在激活...'
+            : isZhHant
+              ? '正在啟用...'
+              : 'Activating...'
+          : isZh
+            ? '激活'
+            : isZhHant
+              ? '啟用'
+              : 'Activate'}
       </Button>
     </div>
   )
@@ -417,6 +431,10 @@ function MainModelSetupNote({
   selectedProviderRow?: ModelOptionProvider
   setupIsApiKey: boolean
 }) {
+  const { locale } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+
   if (!needsSetup || setupIsApiKey || !selectedProviderRow) {
     return null
   }
@@ -424,8 +442,16 @@ function MainModelSetupNote({
   return (
     <p className="mt-2 text-xs text-muted-foreground">
       {selectedProviderRow.auth_type === 'api_key'
-        ? `${selectedProviderRow.name} needs an API key — set it up to choose a model.`
-        : `${selectedProviderRow.name} signs in through your browser — Hermes runs the flow for you.`}
+        ? isZh
+          ? `${selectedProviderRow.name} 需要 API 密钥 — 请先完成设置以选择模型。`
+          : isZhHant
+            ? `${selectedProviderRow.name} 需要 API 金鑰 — 請先完成設定以選擇模型。`
+            : `${selectedProviderRow.name} needs an API key — set it up to choose a model.`
+        : isZh
+          ? `${selectedProviderRow.name} 通过浏览器登录 — Hermes 会为你自动完成流程。`
+          : isZhHant
+            ? `${selectedProviderRow.name} 透過瀏覽器登入 — Hermes 會為你自動完成流程。`
+            : `${selectedProviderRow.name} signs in through your browser — Hermes runs the flow for you.`}
     </p>
   )
 }

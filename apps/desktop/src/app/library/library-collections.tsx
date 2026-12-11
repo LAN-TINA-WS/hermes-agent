@@ -3,6 +3,7 @@ import { memo, useEffect, useState } from 'react'
 import { CopyButton } from '@/components/ui/copy-button'
 import { PathText } from '@/components/ui/path-text'
 import { PixelIcon } from '@/components/ui/pixel-icon'
+import { useI18n } from '@/i18n'
 import { ExternalLink, hostPathLabel, urlSlugTitleLabel, useLinkTitle } from '@/lib/external-link'
 import { resolveMediaDisplaySrc } from '@/lib/media'
 import { fmtDayTime } from '@/lib/time'
@@ -144,7 +145,9 @@ interface ItemTableRowProps {
 }
 
 const ItemTableRow = memo(function ItemTableRow({ chat, copyPathLabel, item, onOpen, onOpenChat }: ItemTableRowProps) {
+  const { locale } = useI18n()
   const link = item.kind === 'link'
+  const copyUrlLabel = locale === 'zh' ? '复制链接' : locale === 'zh-hant' ? '複製連結' : 'Copy URL'
 
   return (
     <tr>
@@ -177,9 +180,9 @@ const ItemTableRow = memo(function ItemTableRow({ chat, copyPathLabel, item, onO
             appearance="icon"
             buttonSize="icon-xs"
             className="shrink-0"
-            label={link ? 'Copy URL' : copyPathLabel}
+            label={link ? copyUrlLabel : copyPathLabel}
             text={item.value}
-            title={link ? 'Copy URL' : copyPathLabel}
+            title={link ? copyUrlLabel : copyPathLabel}
           />
         </div>
       </td>

@@ -13,6 +13,7 @@ import {
   DropdownMenuTrigger
 } from '@/components/ui/dropdown-menu'
 import { deleteLearningNode, editLearningNode, getLearningNode } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { notifyError } from '@/store/notifications'
 import { evictStarmapNode, loadStarmapGraph } from '@/store/starmap'
 
@@ -40,6 +41,7 @@ interface EditState {
 
 /** Right-click actions for a star-map node: edit (modal) or delete (confirm). */
 export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextMenuProps) {
+  const { locale } = useI18n()
   const [editing, setEditing] = useState<EditState | null>(null)
   const [deleting, setDeleting] = useState<Omit<NodeMenuTarget, 'x' | 'y'> | null>(null)
   const [loading, setLoading] = useState(false)
@@ -111,6 +113,49 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
     }
   }
 
+  const copy =
+    locale === 'zh'
+      ? {
+          archiveSkill: '归档技能',
+          cancel: '取消',
+          deleteConfirm: '删除',
+          deleteMemory: '删除记忆',
+          deleteMemoryDesc: '此记忆将被永久移除。',
+          deleteTitle: (label: string) => `删除 ${label}？`,
+          editMemory: '编辑记忆…',
+          editSkill: '编辑技能…',
+          editTitle: (label: string) => `编辑 ${label}`,
+          save: '保存',
+          saving: '正在保存…'
+        }
+      : locale === 'zh-hant'
+        ? {
+            archiveSkill: '封存技能',
+            cancel: '取消',
+            deleteConfirm: '刪除',
+            deleteMemory: '刪除記憶',
+            deleteMemoryDesc: '此記憶將被永久移除。',
+            deleteTitle: (label: string) => `刪除 ${label}？`,
+            editMemory: '編輯記憶…',
+            editSkill: '編輯技能…',
+            editTitle: (label: string) => `編輯 ${label}`,
+            save: '儲存',
+            saving: '正在儲存…'
+          }
+        : {
+            archiveSkill: 'Archive skill',
+            cancel: 'Cancel',
+            deleteConfirm: 'Delete',
+            deleteMemory: 'Delete memory',
+            deleteMemoryDesc: 'This memory is removed permanently.',
+            deleteTitle: (label: string) => `Delete ${label}?`,
+            editMemory: 'Edit memory…',
+            editSkill: 'Edit skill…',
+            editTitle: (label: string) => `Edit ${label}`,
+            save: 'Save',
+            saving: 'Saving…'
+          }
+
   const menuOpen = target && !editing && !deleting
 
   return (
@@ -143,13 +188,13 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
                 void openEdit()
               }}
             >
-              Edit {noun}…
+              {target.kind === 'memory' ? copy.editMemory : copy.editSkill}
             </DropdownMenuItem>
             <DropdownMenuItem
               onSelect={() => setDeleting({ id: target.id, kind: target.kind, label: target.label })}
               variant="destructive"
             >
-              {target.kind === 'skill' ? 'Archive skill' : 'Delete memory'}
+              {target.kind === 'skill' ? copy.archiveSkill : copy.deleteMemory}
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>
@@ -158,7 +203,7 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
       <Dialog onOpenChange={value => !value && !saving && setEditing(null)} open={Boolean(editing)}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>Edit {editing?.label}</DialogTitle>
+            <DialogTitle>{copy.editTitle(editing?.label ?? '')}</DialogTitle>
           </DialogHeader>
           <div className="h-80">
             {editing && (
@@ -176,10 +221,10 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
           {error ? <p className="text-xs text-destructive">{error}</p> : null}
           <DialogFooter>
             <Button disabled={saving} onClick={() => setEditing(null)} type="button" variant="ghost">
-              Cancel
+              {copy.cancel}
             </Button>
             <Button disabled={saving} onClick={() => void save()}>
-              {saving ? 'Saving…' : 'Save'}
+              {saving ? copy.saving : copy.save}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -200,8 +245,8 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
         />
       ) : (
         <ConfirmDialog
-          confirmLabel="Delete"
-          description="This memory is removed permanently."
+          confirmLabel={copy.deleteConfirm}
+          description={copy.deleteMemoryDesc}
           destructive
           dismissOnConfirm
           onClose={() => setDeleting(null)}
@@ -225,7 +270,7 @@ export function NodeContextMenu({ onClose, onNodeRemoved, target }: NodeContextM
             )
           }}
           open={Boolean(deleting)}
-          title={`Delete ${deleting?.label ?? ''}?`}
+          title={copy.deleteTitle(deleting?.label ?? '')}
         />
       )}
     </>

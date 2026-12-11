@@ -3,6 +3,7 @@ import { type FC, useEffect, useState } from 'react'
 
 import { messageContentText } from '@/components/assistant-ui/thread/content'
 import { AGENT_MESSAGE_RE, agentAvatarCache, resolveAgentAvatar } from '@/components/assistant-ui/thread/user-message'
+import { useI18n } from '@/i18n'
 
 // Sender-side inter-agent delivery: `hermes -p <agent> chat … -q "Message
 // from 🤖 <sender>…"` run through the terminal tool IS the messaging
@@ -151,6 +152,7 @@ const AgentGlyph: FC<{ handle: string }> = ({ handle }) => {
  *  command run via the terminal tool. Returns null when the command is not
  *  a delivery — caller falls through to the normal terminal row. */
 export const AgentDeliveryNotice: FC<ToolCallMessagePartProps> = props => {
+  const { locale } = useI18n()
   const command = typeof props.args?.command === 'string' ? props.args.command : ''
   const target = deliveryTargetFromCommand(command)
 
@@ -162,27 +164,37 @@ export const AgentDeliveryNotice: FC<ToolCallMessagePartProps> = props => {
   const reply = pending ? '' : replyTextFromResult(props.result)
   // Strip a leading agent-message prefix if the recipient echoed one back.
   const replyBody = AGENT_MESSAGE_RE.exec(reply)?.[4] ?? reply
+  const deliveryText =
+    locale === 'zh'
+      ? pending
+        ? `正在向 ${target} 发送消息…`
+        : `已向 ${target} 发送消息`
+      : locale === 'zh-hant'
+        ? pending
+          ? `正在向 ${target} 傳送訊息…`
+          : `已向 ${target} 傳送訊息`
+        : `${pending ? 'Messaging' : 'Messaged'} ${target}${pending ? '…' : ''}`
+  const messageFromText =
+    locale === 'zh' ? `来自 ${target} 的消息` : locale === 'zh-hant' ? `來自 ${target} 的訊息` : `Message from ${target}`
+  const showMessageText = locale === 'zh' ? '查看消息' : locale === 'zh-hant' ? '顯示訊息' : 'show message'
 
   return (
     <div className="flex w-full min-w-0 flex-col items-stretch gap-0.5">
       <div className={NOTICE_CLASS} data-slot="aui_agent-delivery-notice">
         <span className="flex items-center justify-center gap-1.5">
           <AgentGlyph handle={target} />
-          <span className="wrap-anywhere">
-            {pending ? 'Messaging' : 'Messaged'} {target}
-            {pending ? '…' : ''}
-          </span>
+          <span className="wrap-anywhere">{deliveryText}</span>
         </span>
       </div>
       {!pending && replyBody && (
         <div className={NOTICE_CLASS} data-slot="aui_agent-reply-notice">
           <span className="flex items-center justify-center gap-1.5">
             <AgentGlyph handle={target} />
-            <span className="wrap-anywhere">Message from {target}</span>
+            <span className="wrap-anywhere">{messageFromText}</span>
           </span>
           <details className="self-center">
             <summary className="cursor-pointer select-none text-center text-muted-foreground/45 hover:text-muted-foreground/70">
-              show message
+              {showMessageText}
             </summary>
             <div className="mt-1 max-w-[36rem] whitespace-pre-wrap rounded-lg border border-(--ui-stroke-tertiary) px-3 py-2 text-left text-[0.75rem] leading-5 text-foreground/85">
               {replyBody}

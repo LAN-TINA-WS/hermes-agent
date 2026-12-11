@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
+import { useI18n } from '@/i18n'
 import { PORTAL_AGENT_MASKS, portalAgentSwatch } from '@/lib/portal-profile-color'
 import { clampAvatarIndex, PORTAL_AVATAR_COUNT } from '@/store/portal-agent-avatar'
 
@@ -36,9 +37,9 @@ export interface AgentOrbPickerProps {
 
 /** Shared artwork orb + 8-color mask + invert picker for Agent Settings and Bot Mode dialogs. */
 export function AgentOrbPicker({
-  artworkLabel = 'Agent artwork',
+  artworkLabel,
   color,
-  colorLabel = 'Color mask',
+  colorLabel,
   disableColors = false,
   index,
   inverted,
@@ -48,6 +49,16 @@ export function AgentOrbPicker({
   profile,
   showGrid = true
 }: AgentOrbPickerProps) {
+  const { locale } = useI18n()
+  const resolvedArtworkLabel =
+    artworkLabel ?? (locale === 'zh' ? '智能体形象' : locale === 'zh-hant' ? '智能體形象' : 'Agent artwork')
+  const resolvedColorLabel =
+    colorLabel ?? (locale === 'zh' ? '颜色滤镜' : locale === 'zh-hant' ? '顏色濾鏡' : 'Color mask')
+  const invertLabel = locale === 'zh' ? '反色' : locale === 'zh-hant' ? '反色' : 'Invert'
+  const randomArtworkLabel =
+    locale === 'zh' ? '随机形象' : locale === 'zh-hant' ? '隨機形象' : 'Random artwork'
+  const avatarItemLabel = (n: number) =>
+    locale === 'zh' ? `形象 ${n}` : locale === 'zh-hant' ? `形象 ${n}` : `Avatar ${n}`
   const currentMask = portalAgentSwatch(color)
   const clampedIndex = clampAvatarIndex(index)
   const gridRef = useRef<HTMLDivElement | null>(null)
@@ -72,7 +83,7 @@ export function AgentOrbPicker({
   return (
     <div className="portal-orb-picker" data-slot="agent-orb-picker">
       <div className="portal-orb-picker-controls">
-        <div aria-label={colorLabel} className="portal-orb-mask-row" role="group">
+        <div aria-label={resolvedColorLabel} className="portal-orb-mask-row" role="group">
           {PORTAL_AGENT_MASKS.map(mask => (
             <button
               aria-label={mask.label}
@@ -96,10 +107,10 @@ export function AgentOrbPicker({
             type="button"
             variant={inverted ? 'default' : 'secondary'}
           >
-            Invert
+            {invertLabel}
           </Button>
           <Button
-            aria-label="Random artwork"
+            aria-label={randomArtworkLabel}
             className="text-sm"
             onClick={pickRandom}
             size="sm"
@@ -112,10 +123,10 @@ export function AgentOrbPicker({
       </div>
 
       {showGrid ? (
-        <div aria-label={artworkLabel} className="portal-orb-grid" ref={gridRef} role="group">
+        <div aria-label={resolvedArtworkLabel} className="portal-orb-grid" ref={gridRef} role="group">
           {ALL_AVATAR_INDICES.map(i => (
             <button
-              aria-label={`Avatar ${i + 1}`}
+              aria-label={avatarItemLabel(i + 1)}
               aria-pressed={i === clampedIndex}
               className="portal-orb-grid-item"
               key={i}

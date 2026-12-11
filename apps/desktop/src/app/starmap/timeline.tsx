@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef } from 'react'
 
 import { Codicon } from '@/components/ui/codicon'
+import { useI18n } from '@/i18n'
 
 import type { TimeAxis } from './time-axis'
 
@@ -109,6 +110,7 @@ export const Timeline = memo(function Timeline({
   revealStore,
   ringStops = []
 }: TimelineProps) {
+  const { locale } = useI18n()
   const trackRef = useRef<HTMLDivElement | null>(null)
   const draggingRef = useRef(false)
   const markerRefs = useRef<HTMLDivElement[]>([])
@@ -180,10 +182,14 @@ export const Timeline = memo(function Timeline({
 
   const colorFor = (kind: Star['kind']) => (kind === 'skill' ? 'var(--theme-primary)' : memoryColor)
 
+  const pauseLabel = locale === 'zh' ? '暂停' : locale === 'zh-hant' ? '暫停' : 'Pause'
+  const playLabel = locale === 'zh' ? '播放时间线' : locale === 'zh-hant' ? '播放時間軸' : 'Play timeline'
+  const scrubberLabel = locale === 'zh' ? '时间线进度条' : locale === 'zh-hant' ? '時間軸進度條' : 'Timeline scrubber'
+
   return (
     <div className="pointer-events-auto flex w-[28rem] max-w-full items-center gap-3 [-webkit-app-region:no-drag]">
       <button
-        aria-label={playing ? 'Pause' : 'Play timeline'}
+        aria-label={playing ? pauseLabel : playLabel}
         className="flex size-5 shrink-0 items-center justify-center text-foreground/75 transition-colors hover:text-foreground"
         onClick={onTogglePlay}
         type="button"
@@ -192,7 +198,7 @@ export const Timeline = memo(function Timeline({
       </button>
 
       <div
-        aria-label="Timeline scrubber"
+        aria-label={scrubberLabel}
         aria-valuemax={100}
         aria-valuemin={0}
         aria-valuenow={Math.round(revealStore.get() * 100)}

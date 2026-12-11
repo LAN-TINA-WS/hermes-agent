@@ -3,6 +3,8 @@ import path from 'node:path'
 
 import { app, BrowserWindow, ipcMain, Menu, nativeImage, Tray } from 'electron'
 
+import { getElectronLocale } from './i18n'
+
 export interface MinimizeToTrayStatus {
   enabled: boolean
   available: boolean
@@ -184,12 +186,15 @@ export function createMinimizeToTray(options: Options) {
           })
         )
         tray.setToolTip('Hermes')
+        const locale = getElectronLocale()
+        const isZh = locale === 'zh'
+        const isZhHant = locale === 'zh-hant'
         tray.setContextMenu(
           Menu.buildFromTemplate([
-            { label: 'Show Hermes', click: restore },
+            { label: isZh ? '显示 Hermes' : isZhHant ? '顯示 Hermes' : 'Show Hermes', click: restore },
             { type: 'separator' },
             // Do not bypass the ordinary active-work confirmation or teardown.
-            { label: 'Quit Hermes', click: () => app.quit() }
+            { label: isZh ? '退出 Hermes' : isZhHant ? '結束 Hermes' : 'Quit Hermes', click: () => app.quit() }
           ])
         )
 

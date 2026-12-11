@@ -27,6 +27,8 @@ import {
 } from '@hermes/plugin-sdk'
 import type { ChatEmptyProps, PluginContext, ProfileGroupRoute } from '@hermes/plugin-sdk'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { startFaceClock, stopFaceClock } from './avatar'
 import {
   $botChatFocused,
@@ -118,8 +120,16 @@ interface ComposerDraftPayload {
 export default {
   id: ID,
   name: translateNow('common.bots'),
-  description:
-    'Bot Mode — a one-chat-per-agent roster with avatars, routines, group chats, and bot-to-bot messaging. Ships with the app; disable here if unwanted.',
+  get description() {
+    const locale = getRuntimeI18nLocale()
+    if (locale === 'zh') {
+      return '机器人模式 — 每个代理对应一个专属对话，支持头像、定时任务、群聊以及机器人互发消息。应用内置，如不需要可在此禁用。'
+    }
+    if (locale === 'zh-hant') {
+      return '機器人模式 — 每個代理對應一個專屬對話，支援頭像、排程任務、群聊以及機器人互傳訊息。應用程式內建，如不需要可在此停用。'
+    }
+    return 'Bot Mode — a one-chat-per-agent roster with avatars, routines, group chats, and bot-to-bot messaging. Ships with the app; disable here if unwanted.'
+  },
   register(ctx: PluginContext) {
     setPluginCtx(ctx)
     // The user's own roster sections. Read once at register; every mutation
@@ -816,7 +826,12 @@ export default {
       area: PALETTE_AREA,
       data: {
         id: `${ID}.new-agent`,
-        label: 'New bot…',
+        get label() {
+          const locale = getRuntimeI18nLocale()
+          if (locale === 'zh') return '新建机器人…'
+          if (locale === 'zh-hant') return '新增機器人…'
+          return 'New bot…'
+        },
         keywords: ['bot', 'agent', 'profile', 'teammate', 'create'],
         run: () => {
           host.notify({
@@ -864,12 +879,18 @@ export default {
             // property — and silently resolved to null on every turn: /new
             // reset the forever-chat instead of compacting it.
             if (activeBot && isCanonicalChatOnScreen(row, host.state.focusedStoredSessionId.get())) {
+              const locale = getRuntimeI18nLocale()
+              const isZh = locale === 'zh'
+              const isZhHant = locale === 'zh-hant'
               host.notify({
                 kind: 'info',
-                title: 'This chat never resets',
-                message:
-                  'Bot chats are one continuous conversation — compacting instead. ' +
-                  'For a throwaway session with this bot, use Sessions mode.'
+                title: isZh ? '此对话永不重置' : isZhHant ? '此對話永不重設' : 'This chat never resets',
+                message: isZh
+                  ? '机器人对话是一段持续进行的会话，已改为执行压缩。如需与该机器人开启临时会话，请切换到会话模式。'
+                  : isZhHant
+                    ? '機器人對話是一段持續進行的工作階段，已改為執行壓縮。如需與該機器人開啟臨時工作階段，請切換至工作階段模式。'
+                    : 'Bot chats are one continuous conversation — compacting instead. ' +
+                      'For a throwaway session with this bot, use Sessions mode.'
               })
 
               return {

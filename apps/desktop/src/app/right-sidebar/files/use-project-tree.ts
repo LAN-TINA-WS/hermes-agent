@@ -2,6 +2,7 @@ import { useStore } from '@nanostores/react'
 import { atom } from 'nanostores'
 import { useCallback, useEffect, useMemo } from 'react'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { $connection } from '@/store/session'
 import { $workspaceChangeTick, consumeWorkspaceChange } from '@/store/workspace-events'
@@ -78,14 +79,26 @@ function mergeChildren(existing: TreeNode[], entries: ProjectTreeEntry[]): TreeN
 }
 
 function placeholderChild(parentId: string): TreeNode {
-  return { id: `${parentId}::${PLACEHOLDER_ID}`, isDirectory: false, name: 'Loading…', placeholder: 'loading' }
+  const locale = getRuntimeI18nLocale()
+  const name = locale === 'zh' ? '加载中…' : locale === 'zh-hant' ? '載入中…' : 'Loading…'
+
+  return { id: `${parentId}::${PLACEHOLDER_ID}`, isDirectory: false, name, placeholder: 'loading' }
 }
 
 function errorChild(parentId: string, error: string | undefined): TreeNode {
+  const locale = getRuntimeI18nLocale()
+  const reason = error || 'read-error'
+  const name =
+    locale === 'zh'
+      ? `无法读取 (${reason})`
+      : locale === 'zh-hant'
+        ? `無法讀取 (${reason})`
+        : `Unable to read (${reason})`
+
   return {
     id: `${parentId}::${ERROR_PLACEHOLDER_ID}`,
     isDirectory: false,
-    name: `Unable to read (${error || 'read-error'})`,
+    name,
     placeholder: 'error'
   }
 }

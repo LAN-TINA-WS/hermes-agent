@@ -15,7 +15,7 @@ import {
   resolveInitialLocale
 } from './languages'
 import { $appLocaleVersion, normalizeLocaleId, resolveTranslations, shellWordingFor } from './registry'
-import { $requestedLocale, setRuntimeI18nLocale } from './runtime'
+import { $requestedLocale, readCachedLocale, setRuntimeI18nLocale, writeCachedLocale } from './runtime'
 import type { Locale, Translations } from './types'
 
 export interface I18nConfigClient {
@@ -71,6 +71,7 @@ function toError(error: unknown): Error {
 export interface I18nContextValue {
   configLoadError: Error | null
   isLoadingConfig: boolean
+  isLocaleHydrated: boolean
   isSavingLocale: boolean
   locale: Locale
   saveError: Error | null
@@ -81,6 +82,7 @@ export interface I18nContextValue {
 const I18nContext = createContext<I18nContextValue>({
   configLoadError: null,
   isLoadingConfig: false,
+  isLocaleHydrated: false,
   isSavingLocale: false,
   locale: DEFAULT_LOCALE,
   saveError: null,
@@ -102,8 +104,17 @@ export function I18nProvider({
   initialLocale,
   scopeKey
 }: I18nProviderProps) {
-  const [locale, setLocaleState] = useState<Locale>(() => normalizeLocale(initialLocale))
+  const usesDefaultConfigClient = configClient === defaultConfigClient
+  const [locale, setLocaleState] = useState<Locale>(() => {
+    const initial =
+      initialLocale !== undefined ? normalizeLocale(initialLocale) : (readCachedLocale() ?? DEFAULT_LOCALE)
+
+    setRuntimeI18nLocale(initial)
+
+    return initial
+  })
   const [isLoadingConfig, setIsLoadingConfig] = useState(false)
+  const [isLocaleHydrated, setIsLocaleHydrated] = useState(() => !configClient)
   const [isSavingLocale, setIsSavingLocale] = useState(false)
   const [configLoadError, setConfigLoadError] = useState<Error | null>(null)
   const [saveError, setSaveError] = useState<Error | null>(null)
@@ -143,8 +154,12 @@ export function I18nProvider({
 
     if (next !== localeRef.current) {
       setLocaleState(next)
+
+      if (usesDefaultConfigClient) {
+        writeCachedLocale(next)
+      }
     }
-  }, [registryVersion])
+  }, [registryVersion, usesDefaultConfigClient])
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- scope-local request generation and user intent, not an atom mirror
   useEffect(() => {
@@ -155,6 +170,8 @@ export function I18nProvider({
     setIsSavingLocale(false)
 
     if (!configClient) {
+      setIsLocaleHydrated(true)
+
       return
     }
 
@@ -191,7 +208,14 @@ export function I18nProvider({
 
           // A saved choice needs no machine probe and always takes precedence.
           if (isSupportedLocaleValue(saved)) {
-            setLocaleState(normalizeLocale(saved))
+            const next = normalizeLocale(saved)
+
+            setLocaleState(next)
+            setIsLocaleHydrated(true)
+
+            if (usesDefaultConfigClient) {
+              writeCachedLocale(next)
+            }
 
             return
           }
@@ -202,7 +226,14 @@ export function I18nProvider({
           const machineProfile = await window.hermesDesktop?.getMachineProfile?.().catch(() => null)
 
           if (!cancelled && !userLocaleRef.current) {
-            setLocaleState(resolveInitialLocale(requestedRef.current, machineProfile?.locale))
+            const next = resolveInitialLocale(requestedRef.current, machineProfile?.locale)
+
+            setLocaleState(next)
+            setIsLocaleHydrated(true)
+
+            if (usesDefaultConfigClient) {
+              writeCachedLocale(next)
+            }
           }
         })
         .catch(error => {
@@ -211,7 +242,10 @@ export function I18nProvider({
           }
 
           setConfigLoadError(toError(error))
-          setLocaleState(DEFAULT_LOCALE)
+
+          if (!usesDefaultConfigClient || readCachedLocale() === null) {
+            setLocaleState(DEFAULT_LOCALE)
+          }
 
           if (retryCount < MAX_LOCALE_RETRIES) {
             retryCount += 1
@@ -237,7 +271,7 @@ export function I18nProvider({
         clearTimeout(retryTimer)
       }
     }
-  }, [configClient, initialLocale, scopeKey])
+  }, [configClient, initialLocale, scopeKey, usesDefaultConfigClient])
 
   const setLocale = useCallback(
     async (next: Locale) => {
@@ -247,6 +281,12 @@ export function I18nProvider({
       userLocaleRef.current = true
       setSaveError(null)
       setLocaleState(next)
+      setIsLocaleHydrated(true)
+
+      if (usesDefaultConfigClient) {
+        writeCachedLocale(next)
+      }
+
       requestedRef.current = next
       $requestedLocale.set(next)
 
@@ -270,6 +310,11 @@ export function I18nProvider({
         // outcome must not roll another profile's chrome back to this one.
         if (generation === scopeGenerationRef.current) {
           setLocaleState(previousLocale)
+
+          if (usesDefaultConfigClient) {
+            writeCachedLocale(previousLocale)
+          }
+
           setSaveError(nextError)
         }
 
@@ -280,13 +325,14 @@ export function I18nProvider({
         }
       }
     },
-    [configClient]
+    [configClient, usesDefaultConfigClient]
   )
 
   const value = useMemo<I18nContextValue>(
     () => ({
       configLoadError,
       isLoadingConfig,
+      isLocaleHydrated,
       isSavingLocale,
       locale,
       saveError,
@@ -296,7 +342,17 @@ export function I18nProvider({
     // `registryVersion` is the registry's change token: a pack landing after
     // first paint re-resolves `t` without a locale change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [configLoadError, isLoadingConfig, isSavingLocale, locale, registryVersion, saveError, setLocale, shell]
+    [
+      configLoadError,
+      isLoadingConfig,
+      isLocaleHydrated,
+      isSavingLocale,
+      locale,
+      registryVersion,
+      saveError,
+      setLocale,
+      shell
+    ]
   )
 
   return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>

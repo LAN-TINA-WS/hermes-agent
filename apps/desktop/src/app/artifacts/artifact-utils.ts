@@ -1,5 +1,6 @@
 import { fileUrlToNativePath } from '@hermes/shared'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { mediaTagValues } from '@/lib/chat-messages/parts'
 import {
   downloadGatewayMediaFile,
@@ -130,7 +131,10 @@ function looksLikeArtifact(value: string, explicit = false): boolean {
 }
 
 export function artifactSessionTitle(session: SessionInfo): string {
-  return session.title?.trim() || session.preview?.trim() || 'Untitled session'
+  const locale = getRuntimeI18nLocale()
+  const untitled = locale === 'zh' ? '未命名会话' : locale === 'zh-hant' ? '未命名工作階段' : 'Untitled session'
+
+  return session.title?.trim() || session.preview?.trim() || untitled
 }
 
 function normalizeValue(value: string): string {

@@ -103,6 +103,7 @@ function AgentScopeSearchList({
   profiles: readonly ProfileInfo[]
   selected: string
 }) {
+  const { locale } = useI18n()
   const [query, setQuery] = useState('')
   const [highlighted, setHighlighted] = useState(0)
   const needle = query.trim().toLowerCase()
@@ -156,7 +157,9 @@ function AgentScopeSearchList({
       </div>
       <div aria-label={listboxLabel} className="portal-scope-options" role="listbox">
         {filtered.length === 0 ? (
-          <p className="portal-scope-empty">No matching agents</p>
+          <p className="portal-scope-empty">
+            {locale === 'zh' ? '没有匹配的智能体' : locale === 'zh-hant' ? '沒有相符的智慧體' : 'No matching agents'}
+          </p>
         ) : (
           filtered.map((profile, index) => {
             const isActive = normalizeProfileKey(profile.name) === selected
@@ -199,6 +202,7 @@ function OverflowAgentPicker({
   profiles: readonly ProfileInfo[]
   selected: string
 }) {
+  const { locale } = useI18n()
   const [open, setOpen] = useState(false)
   const inline = profiles.slice(0, OVERFLOW_INLINE_COUNT)
   const overflow = profiles.slice(OVERFLOW_INLINE_COUNT)
@@ -242,7 +246,13 @@ function OverflowAgentPicker({
                 </span>
               </>
             ) : (
-              <span>{`+${overflow.length} more`}</span>
+              <span>
+                {locale === 'zh'
+                  ? `还有 ${overflow.length} 个`
+                  : locale === 'zh-hant'
+                    ? `還有 ${overflow.length} 個`
+                    : `+${overflow.length} more`}
+              </span>
             )}
             <ChevronDown aria-hidden className="size-3.5 shrink-0 opacity-70" />
           </button>
@@ -256,7 +266,13 @@ function OverflowAgentPicker({
               setSettingsScope(name)
               setOpen(false)
             }}
-            placeholder={`Search ${overflow.length} agents…`}
+            placeholder={
+              locale === 'zh'
+                ? `搜索 ${overflow.length} 个智能体…`
+                : locale === 'zh-hant'
+                  ? `搜尋 ${overflow.length} 個智慧體…`
+                  : `Search ${overflow.length} agents…`
+            }
             profiles={overflow}
             selected={selected}
           />
@@ -283,6 +299,7 @@ function ComboboxAgentPicker({
   selectedName: string
   selectedProfileName: string
 }) {
+  const { locale } = useI18n()
   const [open, setOpen] = useState(false)
 
   return (
@@ -297,7 +314,13 @@ function ComboboxAgentPicker({
           >
             <AgentOrb connectionId={connectionId} profile={selectedProfileName} size={18} />
             <span className="min-w-0 flex-1 truncate text-left">{selectedName}</span>
-            <span className="portal-scope-combobox-count">{`${profiles.length} agents`}</span>
+            <span className="portal-scope-combobox-count">
+              {locale === 'zh'
+                ? `${profiles.length} 个智能体`
+                : locale === 'zh-hant'
+                  ? `${profiles.length} 個智慧體`
+                  : `${profiles.length} agents`}
+            </span>
             <ChevronDown aria-hidden className="size-3.5 shrink-0 opacity-70" />
           </button>
         </PopoverTrigger>
@@ -310,7 +333,13 @@ function ComboboxAgentPicker({
               setSettingsScope(name)
               setOpen(false)
             }}
-            placeholder={`Search ${profiles.length} agents…`}
+            placeholder={
+              locale === 'zh'
+                ? `搜索 ${profiles.length} 个智能体…`
+                : locale === 'zh-hant'
+                  ? `搜尋 ${profiles.length} 個智慧體…`
+                  : `Search ${profiles.length} agents…`
+            }
             profiles={profiles}
             selected={selected}
           />

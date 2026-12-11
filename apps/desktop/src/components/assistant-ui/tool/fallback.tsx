@@ -155,7 +155,9 @@ function ToolPayloadDisclosure({
   maxChars?: number
   result: unknown
 }) {
+  const { locale } = useI18n()
   const [open, setOpen] = useState(false)
+  const payloadLabel = locale === 'zh' ? '工具载荷' : locale === 'zh-hant' ? '工具酬載' : 'Tool payload'
 
   return (
     // `py-0.5` tops up the parent's `p-1.5` to an even block on both edges.
@@ -170,7 +172,7 @@ function ToolPayloadDisclosure({
         type="button"
       >
         <DisclosureCaret className="text-(--ui-text-tertiary)" open={open} size="0.625rem" />
-        Tool payload
+        {payloadLabel}
       </button>
       {open && (
         <pre className={cn(TOOL_PAYLOAD_PRE_CLASS, 'mt-1 whitespace-pre-wrap wrap-anywhere')}>
@@ -653,8 +655,10 @@ function ToolEntry({ part }: ToolEntryProps) {
     view.status !== 'error' &&
     (part.toolName === 'terminal' || part.toolName === 'execute_code' || part.toolName === 'read_file')
 
+  const { locale } = useI18n()
   const hasSearchHits = Boolean(view.searchHits?.length)
-  const searchResultsLabel = part.toolName === 'web_search' ? 'Search results' : view.detailLabel
+  const webSearchLabel = locale === 'zh' ? '搜索结果' : locale === 'zh-hant' ? '搜尋結果' : 'Search results'
+  const searchResultsLabel = part.toolName === 'web_search' ? webSearchLabel : view.detailLabel
 
   const hasExpandableContent = hasExpandableToolContent({
     hasSearchHits,
@@ -962,6 +966,7 @@ function ToolEntryBody({
   toolViewMode,
   view
 }: ToolEntryBodyProps) {
+  const { locale } = useI18n()
   const hasCopyableOutput = typeof copyAction.text === 'function' || Boolean(copyAction.text)
 
   return (
@@ -993,7 +998,9 @@ function ToolEntryBody({
         <div className="max-w-full text-[length:calc(0.75rem*var(--conversation-meta-scale,1))] leading-relaxed text-(--ui-text-secondary)">
           {view.searchQuery && (
             <p className="mb-1 flex min-w-0 gap-1.5 wrap-anywhere">
-              <span className="shrink-0 font-medium text-(--ui-text-tertiary)">Search</span>
+              <span className="shrink-0 font-medium text-(--ui-text-tertiary)">
+                {locale === 'zh' ? '搜索' : locale === 'zh-hant' ? '搜尋' : 'Search'}
+              </span>
               <span>{view.searchQuery}</span>
             </p>
           )}
@@ -1033,9 +1040,14 @@ interface TerminalTranscriptProps {
 }
 
 function TerminalTranscript({ command, exitCode }: TerminalTranscriptProps) {
+  const { locale } = useI18n()
+
   if (!command && exitCode === undefined) {
     return null
   }
+
+  const exitText =
+    locale === 'zh' ? `退出码 ${exitCode}` : locale === 'zh-hant' ? `結束碼 ${exitCode}` : `exit ${exitCode}`
 
   return (
     <div className="flex min-w-0 items-center gap-2 rounded-[0.25rem] border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) px-2 py-1.5 font-mono text-[length:calc(0.7rem*var(--conversation-meta-scale,1))] leading-relaxed">
@@ -1054,7 +1066,7 @@ function TerminalTranscript({ command, exitCode }: TerminalTranscriptProps) {
             exitCode === 0 ? 'text-ds-success' : 'text-ds-warning'
           )}
         >
-          exit {exitCode}
+          {exitText}
         </span>
       )}
     </div>
@@ -1137,6 +1149,8 @@ function ToolRunHeader({
   userDevice: boolean
 }) {
   const portal = usePortalShell()
+  const { locale } = useI18n()
+  const stepsLabel = locale === 'zh' ? `${count} 步` : locale === 'zh-hant' ? `${count} 步` : `${count} steps`
 
   if (portal) {
     return (
@@ -1167,7 +1181,7 @@ function ToolRunHeader({
             <DrawerSummary instant={instant} text={summary} />
           </FadeText>
           {userDevice && <UserDeviceMark />}
-          <span className="tool-summary-count">{count} steps</span>
+          <span className="tool-summary-count">{stepsLabel}</span>
           <span className="tool-summary-duration">
             <TimelineTimestamp completedAt={completedAt} timestamp={startedAt} />
           </span>

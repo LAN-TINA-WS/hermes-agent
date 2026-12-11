@@ -162,7 +162,7 @@ export function CommandCenterView({
   onLoadMoreSessions,
   onOpenSession
 }: CommandCenterViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const cc = t.commandCenter
   // $sessions ticks on every streaming token (title updates, new sessions),
   // but we only need the data on the Sessions tab. Subscribe conditionally so
@@ -535,7 +535,14 @@ export function CommandCenterView({
                         onChange={id => setLogLevel(id as (typeof LOG_LEVELS)[number])}
                         tabs={LOG_LEVELS.map(value => ({
                           id: value,
-                          label: value === 'ALL' ? 'all' : value.toLowerCase()
+                          label:
+                            value === 'ALL'
+                              ? locale === 'zh'
+                                ? '全部'
+                                : locale === 'zh-hant'
+                                  ? '全部'
+                                  : 'all'
+                              : value.toLowerCase()
                         }))}
                         value={logLevel}
                       />
@@ -593,7 +600,7 @@ interface UsagePanelProps {
 
 /** Today's Usage panel, rendered as-is by the Command Center (classic) and Settings ▸ Usage (redesign). */
 export function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const cc = t.commandCenter
   const daily = useMemo(() => usage?.daily ?? [], [usage])
   const totals = usage?.totals
@@ -675,7 +682,13 @@ export function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePa
                   <div
                     className="group relative flex h-24 min-w-0 flex-1 flex-col justify-end"
                     key={entry.day}
-                    title={`${entry.day} · in ${compactNumber(entry.input_tokens)} · out ${compactNumber(entry.output_tokens)}`}
+                    title={
+                      locale === 'zh'
+                        ? `${entry.day} · 输入 ${compactNumber(entry.input_tokens)} · 输出 ${compactNumber(entry.output_tokens)}`
+                        : locale === 'zh-hant'
+                          ? `${entry.day} · 輸入 ${compactNumber(entry.input_tokens)} · 輸出 ${compactNumber(entry.output_tokens)}`
+                          : `${entry.day} · in ${compactNumber(entry.input_tokens)} · out ${compactNumber(entry.output_tokens)}`
+                    }
                   >
                     <div
                       className="w-full rounded-t-[1px] bg-[color:var(--dt-primary)]/50"

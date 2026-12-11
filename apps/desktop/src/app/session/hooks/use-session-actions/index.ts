@@ -20,6 +20,7 @@ import {
   setSessionArchived
 } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import {
   type ChatMessage,
   preserveLocalAssistantErrors,
@@ -3105,7 +3106,17 @@ export function useSessionActions({
         !profile?.trim() &&
         $profiles.get().filter(item => item.name.trim()).length > 1
       ) {
-        notifyError(new Error('Session ownership could not be resolved'), copy.deleteFailed)
+        const locale = getRuntimeI18nLocale()
+        notifyError(
+          new Error(
+            locale === 'zh'
+              ? '无法确定会话归属'
+              : locale === 'zh-hant'
+                ? '無法確定工作階段歸屬'
+                : 'Session ownership could not be resolved'
+          ),
+          copy.deleteFailed
+        )
 
         return
       }
@@ -3272,7 +3283,17 @@ export function useSessionActions({
         !profile?.trim() &&
         $profiles.get().filter(item => item.name.trim()).length > 1
       ) {
-        notifyError(new Error('Session ownership could not be resolved'), copy.archiveFailed)
+        const locale = getRuntimeI18nLocale()
+        notifyError(
+          new Error(
+            locale === 'zh'
+              ? '无法确定会话归属'
+              : locale === 'zh-hant'
+                ? '無法確定工作階段歸屬'
+                : 'Session ownership could not be resolved'
+          ),
+          copy.archiveFailed
+        )
 
         return
       }

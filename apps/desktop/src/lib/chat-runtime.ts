@@ -5,6 +5,7 @@ import { SLASH_COMMAND_RE } from '@hermes/shared'
 import type { QuickModelOption } from '@/app/chat/composer/types'
 import type { ClientSessionState } from '@/app/types'
 import { formatRefValue } from '@/components/assistant-ui/directive-text'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { type ChatMessage, type ChatMessagePart, chatMessageText, textPart } from '@/lib/chat-messages'
 import { foldPersonalityName } from '@/lib/personalities'
 import type { ComposerAttachment } from '@/store/composer'
@@ -63,12 +64,26 @@ export function markReasoningEffortPending(state: ClientSessionState): ClientSes
 }
 
 export function sessionTitle(session: SessionInfo): string {
-  return session.title?.trim() || session.preview?.trim() || 'Untitled session'
+  const explicit = session.title?.trim() || session.preview?.trim()
+
+  if (explicit) {
+    return explicit
+  }
+
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '未命名会话' : locale === 'zh-hant' ? '未命名對話' : 'Untitled session'
 }
 
 /** What a session is called before it has been sent — and before its composer
  *  has been typed into, which is the only thing that can name it earlier. */
 export const NEW_SESSION_TITLE = 'New session'
+
+export function newSessionTitle(): string {
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '新会话' : locale === 'zh-hant' ? '新對話' : NEW_SESSION_TITLE
+}
 
 export function coerceGatewayText(value: unknown): string {
   if (typeof value === 'string') {

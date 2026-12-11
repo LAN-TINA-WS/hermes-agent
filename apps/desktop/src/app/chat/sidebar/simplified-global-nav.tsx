@@ -235,7 +235,8 @@ function GlobalNavWingBadge({
   navId: string
   onToggle: () => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const navCopy = globalNavCopy(locale)
   const glyph = (
     <span
       aria-hidden
@@ -260,7 +261,7 @@ function GlobalNavWingBadge({
       <button
         aria-controls={navId}
         aria-expanded={!collapsed}
-        aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+        aria-label={collapsed ? navCopy.expandSidebar : navCopy.collapseSidebar}
         className="portal-nav-wing-badge"
         data-slot="global-nav-badge"
         onClick={onToggle}
@@ -288,8 +289,55 @@ const COLLAPSING_LABEL_START = 0.45
 
 const clamp01 = (value: number) => Math.min(1, Math.max(0, value))
 
-function describeNavWidth(collapsed: boolean, width: number): string {
-  return collapsed ? 'Collapsed' : `Expanded, ${Math.round(width)} pixels wide`
+function globalNavCopy(locale?: string) {
+  if (locale === 'zh') {
+    return {
+      collapseSidebar: '收起侧边栏',
+      collapsed: '已收起',
+      dragToCollapse: '拖动调整大小 · 点击收起',
+      dragToExpand: '拖动调整大小 · 点击展开',
+      expandSidebar: '展开侧边栏',
+      expandedWidth: (px: number) => `已展开，宽度 ${px} 像素`,
+      releaseToCollapse: '松开以收起',
+      resizeOrCollapse: '调整大小或收起侧边栏',
+      sidebarCollapsed: '侧边栏已收起',
+      sidebarExpanded: '侧边栏已展开'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      collapseSidebar: '收合側邊欄',
+      collapsed: '已收合',
+      dragToCollapse: '拖曳調整大小 · 點擊收合',
+      dragToExpand: '拖曳調整大小 · 點擊展開',
+      expandSidebar: '展開側邊欄',
+      expandedWidth: (px: number) => `已展開，寬度 ${px} 像素`,
+      releaseToCollapse: '放開以收合',
+      resizeOrCollapse: '調整大小或收合側邊欄',
+      sidebarCollapsed: '側邊欄已收合',
+      sidebarExpanded: '側邊欄已展開'
+    }
+  }
+
+  return {
+    collapseSidebar: 'Collapse sidebar',
+    collapsed: 'Collapsed',
+    dragToCollapse: 'Drag to resize · click to collapse',
+    dragToExpand: 'Drag to resize · click to expand',
+    expandSidebar: 'Expand sidebar',
+    expandedWidth: (px: number) => `Expanded, ${px} pixels wide`,
+    releaseToCollapse: 'Release to collapse',
+    resizeOrCollapse: 'Resize or collapse sidebar',
+    sidebarCollapsed: 'Sidebar collapsed',
+    sidebarExpanded: 'Sidebar expanded'
+  }
+}
+
+function describeNavWidth(collapsed: boolean, width: number, locale?: string): string {
+  const copy = globalNavCopy(locale)
+
+  return collapsed ? copy.collapsed : copy.expandedWidth(Math.round(width))
 }
 
 type NavDirection = 'collapsing' | 'expanding'
@@ -346,6 +394,8 @@ function hasKeyboardFocus(): boolean {
 /** Manages global nav sidebar width CSS var sync, `[` keyboard toggle, edge drag-resize/collapse and
  *  the splitter's keyboard/resize contract (HADESK-326). */
 function useGlobalNavResize() {
+  const { locale } = useI18n()
+  const navCopy = globalNavCopy(locale)
   const widthClass = useStore($widthClass)
   const compact = widthClass === 'compact'
   const storedCollapsed = useStore($globalNavCollapsed)
@@ -358,7 +408,7 @@ function useGlobalNavResize() {
   const [direction, setDirection] = useState<NavDirection>('expanding')
   const [suppressHover, setSuppressHover] = useState(false)
   const [announcement, setAnnouncement] = useState('')
-  const [ariaValueText, setAriaValueText] = useState(() => describeNavWidth(collapsed, effectiveWidth))
+  const [ariaValueText, setAriaValueText] = useState(() => describeNavWidth(collapsed, effectiveWidth, locale))
   const dragRef = useRef<{ moved: boolean; startX: number; startWidth: number } | null>(null)
   const navRef = useRef<HTMLElement | null>(null)
   const cleanupDragRef = useRef<(() => void) | null>(null)
@@ -432,27 +482,31 @@ function useGlobalNavResize() {
    *  width: a per-frame width change relaid out the workspace, the transcript and the terminal
    *  (with every ResizeObserver they own) 15–30 times for a motion the user reads in two. The
    *  rail's own label/count fades ride the compositor (portal-shell.css) instead. */
-  const settle = useCallback((nextCollapsed: boolean, width: number) => {
-    const start = $globalNavEffectiveWidth.get()
-    const target = nextCollapsed ? GLOBAL_NAV_COLLAPSED_WIDTH : clampGlobalNavWidth(width)
+  const settle = useCallback(
+    (nextCollapsed: boolean, width: number) => {
+      const start = $globalNavEffectiveWidth.get()
+      const target = nextCollapsed ? GLOBAL_NAV_COLLAPSED_WIDTH : clampGlobalNavWidth(width)
+      const copy = globalNavCopy(locale)
 
-    setDirection(target < start ? 'collapsing' : 'expanding')
-    setAriaValueText(describeNavWidth(nextCollapsed, target))
+      setDirection(target < start ? 'collapsing' : 'expanding')
+      setAriaValueText(describeNavWidth(nextCollapsed, target, locale))
 
-    if (nextCollapsed !== $globalNavCollapsed.get()) {
-      setAnnouncement(nextCollapsed ? 'Sidebar collapsed' : 'Sidebar expanded')
-    }
+      if (nextCollapsed !== $globalNavCollapsed.get()) {
+        setAnnouncement(nextCollapsed ? copy.sidebarCollapsed : copy.sidebarExpanded)
+      }
 
-    setGlobalNavCollapsed(nextCollapsed)
+      setGlobalNavCollapsed(nextCollapsed)
 
-    if (!nextCollapsed) {
-      setGlobalNavWidth(width)
-    }
+      if (!nextCollapsed) {
+        setGlobalNavWidth(width)
+      }
 
-    // Clear LAST: while it is set the painted width is already the target, so neither the old
-    // expanded width nor the collapsed strip can flash between the store writes.
-    $globalNavDragWidth.set(null)
-  }, [])
+      // Clear LAST: while it is set the painted width is already the target, so neither the old
+      // expanded width nor the collapsed strip can flash between the store writes.
+      $globalNavDragWidth.set(null)
+    },
+    [locale]
+  )
 
   const toggleNav = useCallback(() => {
     // Compact lays the rail out at its icon width; there is no remembered width to open here, and
@@ -753,7 +807,7 @@ function useGlobalNavResize() {
   }
 
   const collapsingPreview = !collapsed && dragging && dragWidth !== null && dragWidth < GLOBAL_NAV_COLLAPSE_SNAP_PX
-  const resizeHint = collapsed ? 'Drag to resize · click to expand' : 'Drag to resize · click to collapse'
+  const resizeHint = collapsed ? navCopy.dragToExpand : navCopy.dragToCollapse
 
   return {
     announcement,
@@ -785,7 +839,8 @@ function useGlobalNavResize() {
  *  labelled sidebar that resizes 200–240px and collapses to an 80px icon strip, one row tree at
  *  every width so the glyphs and their labels interpolate instead of swapping. */
 export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const navCopy = globalNavCopy(locale)
   const { pathname, search } = useLocation()
   const focusedSessionIsTile = useStore($focusedSessionIsTile)
   // Chats goes to the main chat's route, never a tile's: the route names the main chat, so a focused
@@ -1032,14 +1087,14 @@ export function SimplifiedGlobalNav({ onNavigate, footer }: SimplifiedGlobalNavP
         <>
           <div aria-hidden className="portal-nav-collapse-outline" data-slot="global-nav-collapse-outline" />
           <span aria-hidden className="portal-nav-drag-pill" data-slot="global-nav-drag-pill">
-            Release to collapse
+            {navCopy.releaseToCollapse}
           </span>
         </>
       )}
       <Tip label={resizeHint} onOpenChange={onResizeTipOpenChange} open={tipOpen} placement="left-rail">
         <div
           aria-controls={navId}
-          aria-label={collapsed ? 'Expand sidebar' : 'Resize or collapse sidebar'}
+          aria-label={collapsed ? navCopy.expandSidebar : navCopy.resizeOrCollapse}
           aria-orientation="vertical"
           aria-valuemax={GLOBAL_NAV_MAX_WIDTH}
           aria-valuemin={GLOBAL_NAV_COLLAPSED_WIDTH}

@@ -1,6 +1,7 @@
 import type { ModelOptionProvider } from '@hermes/shared'
 import { atom } from 'nanostores'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { readJson, writeJson } from '@/lib/storage'
 
 import type { ModelPickerCopy } from './copy'
@@ -38,7 +39,13 @@ export function modelPickerKey(provider: string, model: string): string {
 /** Display bare lowercase `custom` provider names as `Custom` in the picker UI
  *  without touching backend payloads or deliberate provider casing. */
 export function providerDisplayName(name: string): string {
-  return name.trim() === 'custom' ? 'Custom' : name
+  if (name.trim() !== 'custom') {
+    return name
+  }
+
+  const locale = getRuntimeI18nLocale()
+
+  return locale === 'zh' ? '自定义' : locale === 'zh-hant' ? '自訂' : 'Custom'
 }
 
 const RECENT_STORAGE_KEY = 'hermes.desktop.modelPicker.recents.v1'

@@ -321,6 +321,7 @@ function PortalMoveToProjectItems({
   sessionId: string
   title: string
 }) {
+  const { locale } = useI18n()
   const allProjects = useStore($portalAgentProjects)
   const backendSupport = useStore($portalProjectBackendSupport)
   const optimisticMap = useStore($portalOptimisticSessionProject)
@@ -353,9 +354,13 @@ function PortalMoveToProjectItems({
   })
   const activeProjects = entry.projects.filter(project => !project.archived)
 
+  const undoLabel = locale === 'zh' ? '撤销' : locale === 'zh-hant' ? '復原' : 'Undo'
+  const projectsHeading =
+    locale === 'zh' ? `${agentLabel} 的项目` : locale === 'zh-hant' ? `${agentLabel} 的專案` : `${agentLabel} projects`
+
   return (
     <>
-      <div className="portal-project-submenu-heading">{agentLabel} projects</div>
+      <div className="portal-project-submenu-heading">{projectsHeading}</div>
       {activeProjects.map(project => {
         const active = project.id === currentProjectId
 
@@ -386,12 +391,17 @@ function PortalMoveToProjectItems({
 
                 notify({
                   action: {
-                    label: 'Undo',
+                    label: undoLabel,
                     onClick: () => void restorePortalSessionMembershipSynced(owner, sessionId, prior)
                   },
                   durationMs: 4_000,
                   kind: 'success',
-                  message: `Moved to ${project.name}.`
+                  message:
+                    locale === 'zh'
+                      ? `已移动到 ${project.name}。`
+                      : locale === 'zh-hant'
+                        ? `已移至 ${project.name}。`
+                        : `Moved to ${project.name}.`
                 })
               })
             }}
@@ -427,18 +437,25 @@ function PortalMoveToProjectItems({
 
               notify({
                 action: {
-                  label: 'Undo',
+                  label: undoLabel,
                   onClick: () => void restorePortalSessionMembershipSynced(owner, sessionId, prior)
                 },
                 durationMs: 4_000,
                 kind: 'info',
-                message: 'Removed from project.'
+                message:
+                  locale === 'zh'
+                    ? '已从项目中移除。'
+                    : locale === 'zh-hant'
+                      ? '已從專案中移除。'
+                      : 'Removed from project.'
               })
             })
           }}
         >
           <Codicon aria-hidden name="close" size="0.875rem" />
-          <span>Remove from project</span>
+          <span>
+            {locale === 'zh' ? '从项目中移除' : locale === 'zh-hant' ? '從專案中移除' : 'Remove from project'}
+          </span>
         </kit.Item>
       ) : null}
       {activeProjects.length > 0 && <kit.Separator />}
@@ -454,7 +471,7 @@ function PortalMoveToProjectItems({
         }}
       >
         <Codicon aria-hidden name="add" size="0.875rem" />
-        <span>New project…</span>
+        <span>{locale === 'zh' ? '新建项目…' : locale === 'zh-hant' ? '新增專案…' : 'New project…'}</span>
       </kit.Item>
     </>
   )

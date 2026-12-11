@@ -5,6 +5,7 @@ import { PetHeartField, playVibeHearts } from '@/components/chat/vibe-hearts'
 import { PetBubble } from '@/components/pet/pet-bubble'
 import { PetSprite } from '@/components/pet/pet-sprite'
 import { type PetZoomAnchor, usePetZoomGesture } from '@/components/pet/use-pet-zoom-gesture'
+import { useI18n } from '@/i18n'
 import { Mail } from '@/lib/icons'
 import { isSubmitEnter } from '@/lib/ime'
 import { $petActivity, $petInfo, setPetInfo } from '@/store/pet'
@@ -63,6 +64,7 @@ interface DragState {
 }
 
 export function PetOverlayApp() {
+  const { locale } = useI18n()
   const info = useStore($petInfo)
   const [composerOpen, setComposerOpen] = useState(false)
   const [draft, setDraft] = useState('')
@@ -400,7 +402,7 @@ export function PetOverlayApp() {
               setComposerOpen(false)
             }
           }}
-          placeholder="Message…"
+          placeholder={locale === 'zh' ? '发消息…' : locale === 'zh-hant' ? '傳送訊息…' : 'Message…'}
           ref={inputRef}
           style={{
             background: 'var(--ui-bg-elevated)',
@@ -449,7 +451,7 @@ export function PetOverlayApp() {
               stopPropagation keeps a click from starting a window drag. */}
           {unread && (
             <button
-              aria-label="Open in Hermes"
+              aria-label={locale === 'zh' ? '在 Hermes 中打开' : locale === 'zh-hant' ? '在 Hermes 中開啟' : 'Open in Hermes'}
               onClick={openApp}
               onPointerDown={e => e.stopPropagation()}
               onPointerUp={e => e.stopPropagation()}

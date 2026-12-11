@@ -10,6 +10,7 @@
  * header is a small regex.
  */
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { capitalize } from '@/lib/text'
 
 export type CommitGroupId = 'new' | 'fixed' | 'faster' | 'improved' | 'other'
@@ -48,6 +49,50 @@ const GROUP_META: Record<CommitGroupId, { label: string; order: number }> = {
   faster: { label: 'Faster', order: 2 },
   improved: { label: 'Improved', order: 3 },
   other: { label: 'Other improvements', order: 4 }
+}
+
+const GROUP_LABELS_ZH: Record<CommitGroupId, string> = {
+  new: '新增功能',
+  fixed: '问题修复',
+  faster: '性能优化',
+  improved: '体验改进',
+  other: '其他改进'
+}
+
+const GROUP_LABELS_ZH_HANT: Record<CommitGroupId, string> = {
+  new: '新增功能',
+  fixed: '問題修復',
+  faster: '效能最佳化',
+  improved: '體驗改進',
+  other: '其他改進'
+}
+
+function defaultGroupLabel(id: CommitGroupId): string {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return GROUP_LABELS_ZH[id]
+  }
+
+  if (locale === 'zh-hant') {
+    return GROUP_LABELS_ZH_HANT[id]
+  }
+
+  return GROUP_META[id].label
+}
+
+function defaultFallbackGroup(): CommitGroup {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return { id: 'other', items: ['功能改进与问题修复'], label: '本次更新' }
+  }
+
+  if (locale === 'zh-hant') {
+    return { id: 'other', items: ['功能改進與問題修復'], label: '本次更新' }
+  }
+
+  return FALLBACK_GROUP
 }
 
 const TYPE_TO_GROUP: Record<string, CommitGroupId> = {
@@ -171,19 +216,20 @@ export function buildCommitChangelog(
   }
 
   const result = Array.from(groups.entries())
-    .map(([id, items]) => ({ id, items, label: GROUP_META[id].label, order: GROUP_META[id].order }))
+    .map(([id, items]) => ({ id, items, label: defaultGroupLabel(id), order: GROUP_META[id].order }))
     .sort((a, b) => a.order - b.order)
     .slice(0, maxGroups)
     .map(({ id, items, label }): CommitGroup => ({ id, items, label: options.labels?.[id] ?? label }))
 
   if (result.length === 0) {
     const fallback = options.fallback
+    const fallbackDefault = defaultFallbackGroup()
 
     return [
       {
-        ...FALLBACK_GROUP,
-        label: fallback?.label ?? FALLBACK_GROUP.label,
-        items: [fallback?.item ?? FALLBACK_GROUP.items[0]]
+        ...fallbackDefault,
+        label: fallback?.label ?? fallbackDefault.label,
+        items: [fallback?.item ?? fallbackDefault.items[0]]
       }
     ]
   }

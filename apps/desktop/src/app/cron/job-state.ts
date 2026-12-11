@@ -1,4 +1,5 @@
 import { translateNow } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { shellCopy } from '@/lib/shell-copy'
 import type { CronJob } from '@/types/cron'
 
@@ -36,13 +37,17 @@ export function truncateText(value: string, max: number): string {
 // One source for the sidebar row and the Cron page so the two never drift.
 export function jobTitle(job: CronJob): string {
   const pick = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
+  const locale = getRuntimeI18nLocale()
 
   return (
     pick(job.name) ||
     truncateText(pick(job.prompt), 60) ||
     truncateText(pick(job.script), 60) ||
     job.id ||
-    shellCopy({ classic: 'Cron job', redesign: translateNow('assistant.tool.titles.cronjob.done') })
+    shellCopy({
+      classic: locale === 'zh' ? '定时任务' : locale === 'zh-hant' ? '排程任務' : 'Cron job',
+      redesign: translateNow('assistant.tool.titles.cronjob.done')
+    })
   )
 }
 

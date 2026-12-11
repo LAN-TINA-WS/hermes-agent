@@ -38,7 +38,7 @@ import { installTitlebarBandProperty } from './app/shell/use-touch-titlebar'
 import { RootErrorBoundary } from './components/error-boundary'
 import { HapticsProvider } from './components/haptics-provider'
 import { RootTooltipProvider } from './components/ui/tooltip'
-import { useI18n } from './i18n'
+import { DEFAULT_LOCALE, useI18n } from './i18n'
 import { ProfileI18nProvider as I18nProvider } from './i18n/profile-provider'
 import { installClipboardShim } from './lib/clipboard'
 import { listenForCloudSignIn } from './lib/cloud-signin'
@@ -122,11 +122,15 @@ if (isTransparentWindow()) {
 }
 
 function ElectronLocaleBridge() {
-  const { locale } = useI18n()
+  const { isLocaleHydrated, locale } = useI18n()
 
   useEffect(() => {
+    if (locale === DEFAULT_LOCALE && !isLocaleHydrated) {
+      return
+    }
+
     window.hermesDesktop?.setLocale?.(locale)
-  }, [locale])
+  }, [isLocaleHydrated, locale])
 
   return null
 }

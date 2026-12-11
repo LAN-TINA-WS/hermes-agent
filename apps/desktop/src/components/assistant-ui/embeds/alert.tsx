@@ -1,5 +1,6 @@
 import { cloneElement, isValidElement, type ReactNode } from 'react'
 
+import { useI18n } from '@/i18n'
 import { AlertCircle, AlertTriangle, type IconComponent, Info, Zap } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -106,9 +107,28 @@ export function extractAlert(children: ReactNode): { body: ReactNode; type: Aler
   return { body: stripMarker(children, { done: false }), type: match[1].toLowerCase() as AlertType }
 }
 
+const ALERT_LABELS_ZH: Record<AlertType, string> = {
+  caution: '谨慎',
+  important: '重要',
+  note: '说明',
+  tip: '提示',
+  warning: '警告'
+}
+
+const ALERT_LABELS_ZH_HANT: Record<AlertType, string> = {
+  caution: '謹慎',
+  important: '重要',
+  note: '說明',
+  tip: '提示',
+  warning: '警告'
+}
+
 export function MarkdownAlert({ children, type }: { children: ReactNode; type: AlertType }) {
+  const { locale } = useI18n()
   const style = ALERT_STYLES[type]
   const Icon = style.icon
+  const label =
+    locale === 'zh' ? ALERT_LABELS_ZH[type] : locale === 'zh-hant' ? ALERT_LABELS_ZH_HANT[type] : style.label
 
   return (
     <div
@@ -117,7 +137,7 @@ export function MarkdownAlert({ children, type }: { children: ReactNode; type: A
     >
       <div className={cn('mb-1 flex items-center gap-1.5 text-[0.8125rem] font-semibold', style.accent)}>
         <Icon className="size-4 shrink-0" />
-        {style.label}
+        {label}
       </div>
       {children}
     </div>

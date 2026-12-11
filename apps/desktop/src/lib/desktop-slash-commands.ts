@@ -1,6 +1,6 @@
 import { hyphenatedSlashName, lookupSlashName } from '@hermes/shared/slash'
 
-import { translateNow } from '@/i18n/runtime'
+import { getRuntimeI18nLocale, translateNow } from '@/i18n/runtime'
 import { peekCachedSlashCompletion } from '@/lib/slash-completion-cache'
 
 import {
@@ -632,18 +632,72 @@ function isAliasCommand(command: string): boolean {
 }
 
 const UNAVAILABLE_MESSAGE: Record<DesktopUnavailableReason, (command: string) => string> = {
-  advanced: command =>
-    `${command} is not shown in the desktop slash palette. Use the relevant desktop control or terminal interface instead.`,
-  'composer-voice': () =>
-    'Voice chat lives in the composer here: click the microphone button and choose "Start voice chat", or use the voice shortcut from Settings → Keyboard Shortcuts.',
-  messaging: command => `${command} is only used from messaging platforms.`,
-  settings: command => `${command} is managed from the desktop sidebar.`,
-  terminal: command => `${command} is only available in the terminal interface.`
+  advanced: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 未在桌面端斜杠命令面板中显示，请改用对应的桌面端控件或终端界面。`
+      : locale === 'zh-hant'
+        ? `${command} 未在桌面端斜線指令面板中顯示，請改用對應的桌面端控制項或終端介面。`
+        : `${command} is not shown in the desktop slash palette. Use the relevant desktop control or terminal interface instead.`
+  },
+  'composer-voice': () => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? '语音对话已集成在输入框中：点击麦克风按钮并选择“开始语音对话”，或在“设置 → 快捷键”中使用语音快捷键。'
+      : locale === 'zh-hant'
+        ? '語音對話已整合在輸入框中：點擊麥克風按鈕並選擇「開始語音對話」，或在「設定 → 快捷鍵」中使用語音快捷鍵。'
+        : 'Voice chat lives in the composer here: click the microphone button and choose "Start voice chat", or use the voice shortcut from Settings → Keyboard Shortcuts.'
+  },
+  messaging: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 仅可在消息平台中使用。`
+      : locale === 'zh-hant'
+        ? `${command} 僅可在通訊平台中使用。`
+        : `${command} is only used from messaging platforms.`
+  },
+  settings: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 请在桌面端侧边栏中管理。`
+      : locale === 'zh-hant'
+        ? `${command} 請在桌面端側邊欄中管理。`
+        : `${command} is managed from the desktop sidebar.`
+  },
+  terminal: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 仅在终端界面中可用。`
+      : locale === 'zh-hant'
+        ? `${command} 僅在終端介面中可用。`
+        : `${command} is only available in the terminal interface.`
+  }
 }
 
 const PICKER_UNAVAILABLE_MESSAGE: Record<DesktopPickerId, (command: string) => string> = {
-  model: command => `${command} uses the desktop model picker instead of a slash command.`,
-  session: command => `${command} uses the desktop session picker instead of a slash command.`
+  model: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 在桌面端请使用模型选择器而非斜杠命令。`
+      : locale === 'zh-hant'
+        ? `${command} 在桌面端請使用模型選擇器而非斜線指令。`
+        : `${command} uses the desktop model picker instead of a slash command.`
+  },
+  session: command => {
+    const locale = getRuntimeI18nLocale()
+
+    return locale === 'zh'
+      ? `${command} 在桌面端请使用会话选择器而非斜杠命令。`
+      : locale === 'zh-hant'
+        ? `${command} 在桌面端請使用工作階段選擇器而非斜線指令。`
+        : `${command} uses the desktop session picker instead of a slash command.`
+  }
 }
 
 export function canonicalDesktopSlashCommand(command: string): string {
@@ -688,19 +742,32 @@ export function desktopSubcommandUnavailableMessage(command: string, arg: string
   }
 
   const display = command.trim().startsWith('/') ? command.trim() : `/${command.trim()}`
+  const locale = getRuntimeI18nLocale()
 
   if (allowed.length === 0) {
-    return `${display} is not available in the desktop app — use the terminal for it.`
+    return locale === 'zh'
+      ? `${display} 在桌面端不可用，请在终端中使用。`
+      : locale === 'zh-hant'
+        ? `${display} 在桌面端不可用，請在終端中使用。`
+        : `${display} is not available in the desktop app — use the terminal for it.`
   }
 
   const first = arg.trim().split(/\s+/)[0]?.toLowerCase() ?? ''
 
   if (!first) {
-    return `${display} needs a subcommand here: ${allowed.join(', ')}.`
+    return locale === 'zh'
+      ? `${display} 需要指定子命令：${allowed.join(', ')}。`
+      : locale === 'zh-hant'
+        ? `${display} 需要指定子指令：${allowed.join(', ')}。`
+        : `${display} needs a subcommand here: ${allowed.join(', ')}.`
   }
 
   if (!allowed.some(sub => sub.toLowerCase() === first)) {
-    return `${display} ${first} is not available in the desktop app — use the terminal for it. Available here: ${allowed.join(', ')}.`
+    return locale === 'zh'
+      ? `${display} ${first} 在桌面端不可用，请在终端中使用。此处可用：${allowed.join(', ')}。`
+      : locale === 'zh-hant'
+        ? `${display} ${first} 在桌面端不可用，請在終端中使用。此處可用：${allowed.join(', ')}。`
+        : `${display} ${first} is not available in the desktop app — use the terminal for it. Available here: ${allowed.join(', ')}.`
   }
 
   return null
@@ -943,11 +1010,94 @@ export function desktopSlashUnavailableMessage(command: string): string | null {
   return null
 }
 
+const DESKTOP_COMMAND_DESC_ZH: Readonly<Record<string, string>> = {
+  '/new': '开始新的桌面端对话',
+  '/stop': '停止当前回合和后台进程',
+  '/branch': '从最新消息分支出新对话',
+  '/yolo': '切换 YOLO — 自动批准高风险命令',
+  '/reasoning': '推理强度或显示方式 [<level> [--global]|show|hide|full|clamp]',
+  '/wake': '控制桌面端唤醒词监听 [on|off|status]',
+  '/handoff': '将此会话交接至消息平台',
+  '/profile': '切换当前活跃的 Hermes 配置文件',
+  '/skin': '切换桌面端主题或循环至下一个主题',
+  '/title': '重命名当前会话',
+  '/help': '显示桌面端斜杠命令',
+  '/browser': '管理智能体浏览器 [connect|disconnect|status]',
+  '/journey': '打开记忆图谱 — 随时间演化的技能与记忆',
+  '/model': '切换当前会话的模型',
+  '/resume': '恢复已保存的会话',
+  '/compress': '压缩当前对话上下文',
+  '/btw': '在不中断当前对话的情况下提出旁白问题',
+  '/bg': '在后台会话中运行提示词',
+  '/undo': '回退 N 个用户回合后重新提问（默认 1）',
+  '/retry': '重试上一条消息（重新发送给智能体）',
+  '/steer': '在不中断的情况下于下一次工具调用后插入消息',
+  '/queue': '将提示词加入下一回合队列',
+  '/pet': '切换或领养桌面宠物（/pet、/pet list、/pet boba）',
+  '/hatch': '生成新宠物（打开宠物生成器）',
+  '/rollback': '列出、对比或恢复文件系统检查点 [list|diff <n>|<n> [file] [--all]]',
+  '/agents': '显示活跃子智能体与后台进程',
+  '/config': '显示当前配置',
+  '/history': '显示对话历史',
+  '/save': '将对话记录保存为文件 [json|md|html] [filename] [redact]',
+  '/export': '将配置文件导出为可分享的归档',
+  '/import': '将分享的配置文件归档导入为新配置文件',
+  '/timestamps': '切换消息时间戳 [on|off|status]',
+  '/palette': '打开命令面板',
+  '/status': '显示当前会话状态',
+  '/skills': '审核暂存的技能写入与审批模式'
+}
+
+const DESKTOP_COMMAND_DESC_ZH_HANT: Readonly<Record<string, string>> = {
+  '/new': '開始新的桌面端對話',
+  '/stop': '停止目前回合與背景程序',
+  '/branch': '從最新訊息分支出新對話',
+  '/yolo': '切換 YOLO — 自動核准高風險指令',
+  '/reasoning': '推理強度或顯示方式 [<level> [--global]|show|hide|full|clamp]',
+  '/wake': '控制桌面端喚醒詞監聽 [on|off|status]',
+  '/handoff': '將此工作階段交接至通訊平台',
+  '/profile': '切換目前啟用的 Hermes 設定檔',
+  '/skin': '切換桌面端主題或輪換至下一個主題',
+  '/title': '重新命名目前工作階段',
+  '/help': '顯示桌面端斜線指令',
+  '/browser': '管理代理瀏覽器 [connect|disconnect|status]',
+  '/journey': '開啟記憶圖譜 — 隨時間演進的技能與記憶',
+  '/model': '切換目前工作階段的模型',
+  '/resume': '恢復已儲存的工作階段',
+  '/compress': '壓縮目前對話上下文',
+  '/btw': '在不中斷目前對話的情況下提出側邊問題',
+  '/bg': '在背景工作階段中執行提示詞',
+  '/undo': '回退 N 個使用者回合並重新提問（預設 1）',
+  '/retry': '重試上一則訊息（重新傳送給代理）',
+  '/steer': '在不中斷的情況下於下一次工具呼叫後插入訊息',
+  '/queue': '將提示詞加入下一回合佇列',
+  '/pet': '切換或領養桌面寵物（/pet、/pet list、/pet boba）',
+  '/hatch': '產生新寵物（開啟寵物產生器）',
+  '/rollback': '列出、比對或還原檔案系統檢查點 [list|diff <n>|<n> [file] [--all]]',
+  '/agents': '顯示運作中的子代理與背景程序',
+  '/config': '顯示目前設定',
+  '/history': '顯示對話紀錄',
+  '/save': '將對話紀錄儲存為檔案 [json|md|html] [filename] [redact]',
+  '/export': '將設定檔匯出為可分享的封存檔',
+  '/import': '將分享的設定檔封存檔匯入為新設定檔',
+  '/timestamps': '切換訊息時間戳記 [on|off|status]',
+  '/palette': '開啟指令面板',
+  '/status': '顯示目前工作階段狀態',
+  '/skills': '審核暫存的技能寫入與核准模式'
+}
+
 export function desktopSlashDescription(command: string, fallback = ''): string {
   const canonical = canonicalDesktopSlashCommand(command)
+  const locale = getRuntimeI18nLocale()
   const key = `composer.commandDescs.${canonical}`
   const translated = translateNow(key)
-  const description = translated !== key ? translated : SPEC_BY_NAME.get(canonical)?.description
+  const localizedSpec =
+    locale === 'zh'
+      ? DESKTOP_COMMAND_DESC_ZH[canonical]
+      : locale === 'zh-hant'
+        ? DESKTOP_COMMAND_DESC_ZH_HANT[canonical]
+        : undefined
+  const description = localizedSpec ?? (translated !== key ? translated : SPEC_BY_NAME.get(canonical)?.description)
 
   if (!description) {
     return fallback
@@ -969,22 +1119,37 @@ export function desktopSkinSlashCompletions(
   argPrefix: string
 ): DesktopSlashCompletion[] {
   const prefix = argPrefix.trim().toLowerCase()
+  const locale = getRuntimeI18nLocale()
+
+  const listMeta =
+    locale === 'zh'
+      ? '显示可用的桌面端主题'
+      : locale === 'zh-hant'
+        ? '顯示可用的桌面端主題'
+        : 'Show available desktop themes'
+  const nextMeta =
+    locale === 'zh'
+      ? '切换到下一个桌面端主题'
+      : locale === 'zh-hant'
+        ? '切換至下一個桌面端主題'
+        : 'Cycle to the next desktop theme'
+  const currentTag = locale === 'zh' ? '（当前）' : locale === 'zh-hant' ? '（目前）' : ' (current)'
 
   const commands: DesktopSlashCompletion[] = [
     {
       text: '/skin list',
       display: '/skin list',
-      meta: 'Show available desktop themes'
+      meta: listMeta
     },
     {
       text: '/skin next',
       display: '/skin next',
-      meta: 'Cycle to the next desktop theme'
+      meta: nextMeta
     },
     ...themes.map(theme => ({
       text: `/skin ${theme.name}`,
       display: `/skin ${theme.name}`,
-      meta: `${theme.label}${theme.name === activeThemeName ? ' (current)' : ''} - ${theme.description}`
+      meta: `${theme.label}${theme.name === activeThemeName ? currentTag : ''} - ${theme.description}`
     }))
   ]
 

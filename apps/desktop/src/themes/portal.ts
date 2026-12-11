@@ -1,3 +1,5 @@
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { EMOJI_FALLBACK, THAI_SANS_FALLBACK } from './font-stacks'
 import type { DesktopTheme } from './types'
 
@@ -6,7 +8,12 @@ import type { DesktopTheme } from './types'
 export const portalTheme: DesktopTheme = {
   name: 'portal',
   label: 'Hermes Portal',
-  description: 'Portal typography and the new Hermes desktop surfaces',
+  get description() {
+    const locale = getRuntimeI18nLocale()
+    if (locale === 'zh') return 'Portal 排版风格与全新 Hermes 桌面界面'
+    if (locale === 'zh-hant') return 'Portal 排版風格與全新 Hermes 桌面介面'
+    return 'Portal typography and the new Hermes desktop surfaces'
+  },
   colors: {
     background: '#f2f2f2',
     foreground: '#171719',

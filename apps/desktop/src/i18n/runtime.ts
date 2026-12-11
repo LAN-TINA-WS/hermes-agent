@@ -1,11 +1,43 @@
 import { isRecord } from '@hermes/shared/i18n'
 import { atom } from 'nanostores'
 
-import { DEFAULT_LOCALE } from './languages'
+import { DEFAULT_LOCALE, isSupportedLocaleValue, normalizeLocale } from './languages'
 import { resolveTranslations } from './registry'
 import type { Locale, Translations } from './types'
 
-const $runtimeLocale = atom<Locale>(DEFAULT_LOCALE)
+const LOCALE_CACHE_KEY = 'hermes.desktop.locale'
+
+export function readCachedLocale(): Locale | null {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return null
+    }
+
+    const cached = window.localStorage.getItem(LOCALE_CACHE_KEY)
+
+    if (!cached || !isSupportedLocaleValue(cached)) {
+      return null
+    }
+
+    return normalizeLocale(cached)
+  } catch {
+    return null
+  }
+}
+
+export function writeCachedLocale(locale: Locale): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) {
+      return
+    }
+
+    window.localStorage.setItem(LOCALE_CACHE_KEY, locale)
+  } catch {
+    // Ignore storage failures in restricted, SSR, or test environments.
+  }
+}
+
+const $runtimeLocale = atom<Locale>(readCachedLocale() ?? DEFAULT_LOCALE)
 
 /** The language `display.language` asked for, normalized but NOT yet checked
  *  against what the app can render. A pack-only language (`pl`) lands here

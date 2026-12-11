@@ -85,7 +85,7 @@ function PortalAgentMenuItems({
   onOpen,
   pending
 }: PortalAgentMenuProps & { kit: AgentMenuKit }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const c = useHiddenAgentCopy()
   const owner = agentOwner(agent)
   const ownerKey = agentSidebarKey(owner)
@@ -130,7 +130,7 @@ function PortalAgentMenuItems({
       </kit.Item>
       <kit.Item onSelect={() => openPortalCreateProjectDialog({ agentLabel: agent.label, owner })}>
         <Codicon aria-hidden name="folder" size="1rem" />
-        New project
+        {locale === 'zh' ? '新建项目' : locale === 'zh-hant' ? '新增專案' : 'New project'}
       </kit.Item>
       {showRetryImport && (
         <kit.Item

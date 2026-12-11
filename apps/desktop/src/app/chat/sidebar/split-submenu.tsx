@@ -11,6 +11,7 @@ import {
   DropdownMenuSubContent,
   DropdownMenuSubTrigger
 } from '@/components/ui/dropdown-menu'
+import { useI18n } from '@/i18n'
 import { triggerHaptic } from '@/lib/haptics'
 import type { SplitDir } from '@/store/session-states'
 
@@ -38,11 +39,11 @@ export const CONTEXT_SPLIT_KIT: SplitMenuKit = {
 }
 
 // Ordered so the default (right) sits first, one hop away.
-const SPLIT_DIRS: { dir: SplitDir; icon: string; label: string }[] = [
-  { dir: 'right', icon: 'arrow-right', label: 'Right' },
-  { dir: 'bottom', icon: 'arrow-down', label: 'Down' },
-  { dir: 'left', icon: 'arrow-left', label: 'Left' },
-  { dir: 'top', icon: 'arrow-up', label: 'Up' }
+const SPLIT_DIRS: { dir: SplitDir; icon: string; label: string; zh: string; zhHant: string }[] = [
+  { dir: 'right', icon: 'arrow-right', label: 'Right', zh: '向右', zhHant: '向右' },
+  { dir: 'bottom', icon: 'arrow-down', label: 'Down', zh: '向下', zhHant: '向下' },
+  { dir: 'left', icon: 'arrow-left', label: 'Left', zh: '向左', zhHant: '向左' },
+  { dir: 'top', icon: 'arrow-up', label: 'Up', zh: '向上', zhHant: '向上' }
 ]
 
 interface SplitSubmenuProps {
@@ -60,6 +61,7 @@ interface SplitSubmenuProps {
  * submenu picks any edge. Shared by session rows and page nav rows.
  */
 export function SplitSubmenu({ close, disabled, kit, label, onSplit }: SplitSubmenuProps) {
+  const { locale } = useI18n()
   const { Item, Sub, SubContent, SubTrigger } = kit
 
   const split = (dir: SplitDir) => {
@@ -80,10 +82,10 @@ export function SplitSubmenu({ close, disabled, kit, label, onSplit }: SplitSubm
         <span>{label}</span>
       </SubTrigger>
       <SubContent>
-        {SPLIT_DIRS.map(({ dir, icon, label: dirLabel }) => (
+        {SPLIT_DIRS.map(({ dir, icon, label: dirLabel, zh, zhHant }) => (
           <Item key={dir} onSelect={() => split(dir)}>
             <Codicon name={icon} size="0.875rem" />
-            <span>{dirLabel}</span>
+            <span>{locale === 'zh' ? zh : locale === 'zh-hant' ? zhHant : dirLabel}</span>
           </Item>
         ))}
       </SubContent>

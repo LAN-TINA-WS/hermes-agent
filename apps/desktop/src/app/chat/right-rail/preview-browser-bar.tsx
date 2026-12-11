@@ -548,7 +548,7 @@ function BrowserMoreMenu({
   | 'onToggleDevTools'
   | 'url'
 >) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.preview.web
   const advanced = useStore($showsAdvancedChrome)
   const canOpenExternal = Boolean(url) && !NON_EXTERNAL_ADDRESS.test(url)
@@ -557,7 +557,7 @@ function BrowserMoreMenu({
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <PortalBarButton aria-label="More actions">
+        <PortalBarButton aria-label={locale === 'zh' ? '更多操作' : locale === 'zh-hant' ? '更多操作' : 'More actions'}>
           <Codicon name="ellipsis" size="0.8125rem" />
         </PortalBarButton>
       </DropdownMenuTrigger>
@@ -581,7 +581,9 @@ function BrowserMoreMenu({
         {advanced ? (
           <>
             <DropdownMenuSeparator />
-            <DropdownMenuLabel data-slot="preview-browser-developer">Developer</DropdownMenuLabel>
+            <DropdownMenuLabel data-slot="preview-browser-developer">
+              {locale === 'zh' ? '开发者' : locale === 'zh-hant' ? '開發者' : 'Developer'}
+            </DropdownMenuLabel>
             <DropdownMenuItem onSelect={onToggleConsole}>
               <Codicon name="terminal" size="0.8125rem" />
               <span>{consoleOpen ? copy.hideConsole : copy.showConsole}</span>

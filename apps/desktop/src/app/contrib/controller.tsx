@@ -55,7 +55,8 @@ import { discoverBundledPlugins } from '@/contrib/plugins'
 import { Slot } from '@/contrib/react/slot'
 import { registry } from '@/contrib/registry'
 import { discoverRuntimePlugins } from '@/contrib/runtime-loader'
-import { LocalizedTabTitle, translateNow } from '@/i18n'
+import { LocalizedTabTitle, translateNow, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale, subscribeRuntimeI18nLocale } from '@/i18n/runtime'
 import { NEW_SESSION_TITLE, sessionTitle as storedSessionTitle } from '@/lib/chat-runtime'
 import {
   Download,
@@ -269,6 +270,65 @@ registry.registerMany([
 // tool panel has one shared width (redesign/developer-tool-panel.ts), classic sizes each pane on its
 // own. A shell flip re-registers them in place; the render functions are shared constants, so the
 // panes keep their mounted bodies.
+function controllerCopy() {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return {
+      exportProfile: '导出配置文件…',
+      importProfile: '导入配置文件…',
+      keyboardShortcuts: '键盘快捷键',
+      overview: '概览',
+      reloadDesktopPlugins: '重新加载桌面插件',
+      resetLayout: '重置布局',
+      toggleLayoutEditMode: '切换布局编辑模式',
+      toggleLogs: '切换日志',
+      toggleProfileRail: '切换配置栏',
+      toggleStatusBar: '切换状态栏',
+      toggleTabs: '切换标签栏',
+      toggleYolo: '切换自动批准（YOLO）'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      exportProfile: '匯出設定檔…',
+      importProfile: '匯入設定檔…',
+      keyboardShortcuts: '鍵盤快速鍵',
+      overview: '概覽',
+      reloadDesktopPlugins: '重新載入桌面外掛',
+      resetLayout: '重設版面配置',
+      toggleLayoutEditMode: '切換版面編輯模式',
+      toggleLogs: '切換記錄',
+      toggleProfileRail: '切換設定檔列',
+      toggleStatusBar: '切換狀態列',
+      toggleTabs: '切換分頁列',
+      toggleYolo: '切換自動核准（YOLO）'
+    }
+  }
+
+  return {
+    exportProfile: 'Export profile…',
+    importProfile: 'Import profile…',
+    keyboardShortcuts: 'Keyboard shortcuts',
+    overview: 'Overview',
+    reloadDesktopPlugins: 'Reload desktop plugins',
+    resetLayout: 'Reset layout',
+    toggleLayoutEditMode: 'Toggle layout edit mode',
+    toggleLogs: 'Toggle logs',
+    toggleProfileRail: 'Toggle profile rail',
+    toggleStatusBar: 'Toggle status bar',
+    toggleTabs: 'Toggle tabs',
+    toggleYolo: 'Toggle yolo'
+  }
+}
+
+function OverviewTabTitle() {
+  const { locale } = useI18n()
+
+  return <>{locale === 'zh' ? '概览' : locale === 'zh-hant' ? '概覽' : 'Overview'}</>
+}
+
 const renderOverviewPane = () => idle(<OverviewPane />)
 const renderTerminalPane = () => <WiredPane part="terminal" />
 const renderFilesPane = () => idle(<FilesPane />)
@@ -278,7 +338,7 @@ const toolPanes = (portal: boolean) => [
   {
     id: OVERVIEW_PANE_ID,
     area: 'panes',
-    title: 'Overview',
+    title: controllerCopy().overview,
     // Pinned leftmost tab of the consolidated right side panel (Figma M0–M6): uncloseable,
     // non-draggable, and hidden in classic shell.
     data: {
@@ -290,8 +350,8 @@ const toolPanes = (portal: boolean) => [
         ? developerToolSizing('17.5rem')
         : { width: FILE_BROWSER_DEFAULT_WIDTH, minWidth: FILE_BROWSER_MIN_WIDTH, maxWidth: FILE_BROWSER_MAX_WIDTH }),
       tabLead: portal ? () => <Codicon name="dashboard" size="0.8125rem" /> : undefined,
-      tabTitle: () => 'Overview',
-      tabTitleText: () => 'Overview'
+      tabTitle: () => <OverviewTabTitle />,
+      tabTitleText: () => controllerCopy().overview
     },
     render: renderOverviewPane
   },
@@ -365,144 +425,154 @@ installDeveloperToolPanelWidth()
 // auto-discovered by discoverBundledPlugins() below.
 // ---------------------------------------------------------------------------
 
-registry.registerMany([
-  // Titlebar center stays empty on purpose: session title lives in tabs +
-  // sidebar; place/cwd lives in the sidebar project tree. Center is drag
-  // chrome (plugins can still contribute to titleBar.center if needed).
-  // Layout edit mode registers through the SAME declarative surfaces plugins
-  // use: a rebindable keybind (collision-checked in the panel) + a ⌘K row
-  // whose hotkey hint tracks the live binding.
-  {
-    id: 'layout.editMode',
-    area: KEYBINDS_AREA,
-    data: {
+const registerCoreCommands = () => {
+  const copy = controllerCopy()
+
+  return registry.registerMany([
+    // Titlebar center stays empty on purpose: session title lives in tabs +
+    // sidebar; place/cwd lives in the sidebar project tree. Center is drag
+    // chrome (plugins can still contribute to titleBar.center if needed).
+    // Layout edit mode registers through the SAME declarative surfaces plugins
+    // use: a rebindable keybind (collision-checked in the panel) + a ⌘K row
+    // whose hotkey hint tracks the live binding.
+    {
       id: 'layout.editMode',
-      label: 'Toggle layout edit mode',
-      defaults: ['mod+shift+\\'],
-      run: toggleLayoutEditMode
-    } satisfies KeybindContribution
-  },
-  paletteToggle({
-    id: 'layout.editMode',
-    label: 'Toggle layout edit mode',
-    action: 'layout.editMode',
-    icon: LayoutDashboard,
-    keywords: ['layout', 'zones', 'panes', 'edit', 'rearrange'],
-    get: () => $layoutEditMode.get(),
-    set: enabled => $layoutEditMode.set(enabled)
-  }),
-  // The agent's write -> see loop: rescan <hermes home>/desktop-plugins
-  // without relaunching (same-id reloads dispose the previous incarnation).
-  {
-    id: 'plugins.reload',
-    area: PALETTE_AREA,
-    data: {
-      id: 'plugins.reload',
-      label: 'Reload desktop plugins',
-      keywords: ['plugins', 'reload', 'refresh', 'desktop'],
-      run: () => void discoverRuntimePlugins()
-    } satisfies PaletteContribution
-  },
-  // The core `::preview{file="…"}` transcript directive — the model (or a
-  // skill) renders a workspace HTML file LIVE inside its own message
-  // (sandboxed srcdoc iframe; falls back to the classic preview card for
-  // non-HTML targets and remote gateways). Also the reference consumer for
-  // the `transcript.directives` area plugins register into.
-  {
-    id: 'transcript.preview',
-    area: TRANSCRIPT_DIRECTIVE_AREA,
-    data: {
-      name: 'preview',
-      render: ({ attrs, streaming }) => <InlinePreviewDirective attrs={attrs} streaming={streaming} />
-    } satisfies TranscriptDirectiveContribution
-  },
-  {
-    id: 'layout.reset',
-    area: PALETTE_AREA,
-    data: {
-      id: 'layout.reset',
-      label: 'Reset layout',
+      area: KEYBINDS_AREA,
+      data: {
+        id: 'layout.editMode',
+        label: copy.toggleLayoutEditMode,
+        defaults: ['mod+shift+\\'],
+        run: toggleLayoutEditMode
+      } satisfies KeybindContribution
+    },
+    paletteToggle({
+      id: 'layout.editMode',
+      label: copy.toggleLayoutEditMode,
+      action: 'layout.editMode',
       icon: LayoutDashboard,
-      keywords: ['layout', 'reset', 'default', 'panes'],
-      run: resetLayoutTree
-    } satisfies PaletteContribution
-  },
-  // Hiding the bar removes the surface that would otherwise offer it back, so
-  // ⌘K is the guaranteed door in (alongside the rebindable ⌘⇧S). A shell with no
-  // strip does not offer the action, so the palette drops the row there. The
-  // redesign flips its own bar, the same store ⌘⇧S uses — not the classic
-  // preference, which its shell never reads.
-  paletteToggle({
-    id: 'view.toggleStatusbar',
-    label: 'Toggle status bar',
-    action: 'view.toggleStatusbar',
-    icon: PanelBottom,
-    keywords: ['status bar', 'statusbar', 'bottom bar', 'hide', 'show', 'chrome'],
-    get: () =>
-      $portalShell.get() ? $showsAdvancedChrome.get() && $portalStatusBarOpen.get() : $statusbarVisible.get(),
-    set: enabled =>
-      $portalShell.get()
-        ? $showsAdvancedChrome.get() && setPortalStatusBarOpen(enabled)
-        : $statusbarVisible.set(enabled)
-  }),
-  paletteToggle({
-    id: 'view.toggleProfileRail',
-    label: 'Toggle profile rail',
-    action: 'view.toggleProfileRail',
-    icon: Users,
-    keywords: ['profile rail', 'profile bar', 'profile strip', 'profiles', 'sidebar', 'hide', 'show', 'chrome'],
-    get: () => $profileRailVisible.get(),
-    set: enabled => $profileRailVisible.set(enabled)
-  }),
-  paletteToggle({
-    id: 'view.toggleTabStrip',
-    label: 'Toggle tabs',
-    action: 'view.toggleTabStrip',
-    icon: PanelTop,
-    keywords: ['tab strip', 'tab bar', 'tabs', 'header', 'zone', 'hide', 'show', 'chrome'],
-    // On-screen truth for the zone the verbs target, not a stored flag: a zone
-    // on auto has no stored value, and the row must read as "what pressing
-    // this does to what I can see".
-    get: () => Boolean(targetZoneTabStripVisible()),
-    set: () => void toggleTargetZoneTabStrip()
-  }),
-  // The keybind panel's non-titlebar door (the keyboard icon is gone).
-  {
-    id: 'keybinds.panel',
-    area: PALETTE_AREA,
-    data: {
+      keywords: ['layout', 'zones', 'panes', 'edit', 'rearrange'],
+      get: () => $layoutEditMode.get(),
+      set: enabled => $layoutEditMode.set(enabled)
+    }),
+    // The agent's write -> see loop: rescan <hermes home>/desktop-plugins
+    // without relaunching (same-id reloads dispose the previous incarnation).
+    {
+      id: 'plugins.reload',
+      area: PALETTE_AREA,
+      data: {
+        id: 'plugins.reload',
+        label: copy.reloadDesktopPlugins,
+        keywords: ['plugins', 'reload', 'refresh', 'desktop'],
+        run: () => void discoverRuntimePlugins()
+      } satisfies PaletteContribution
+    },
+    // The core `::preview{file="…"}` transcript directive — the model (or a
+    // skill) renders a workspace HTML file LIVE inside its own message
+    // (sandboxed srcdoc iframe; falls back to the classic preview card for
+    // non-HTML targets and remote gateways). Also the reference consumer for
+    // the `transcript.directives` area plugins register into.
+    {
+      id: 'transcript.preview',
+      area: TRANSCRIPT_DIRECTIVE_AREA,
+      data: {
+        name: 'preview',
+        render: ({ attrs, streaming }) => <InlinePreviewDirective attrs={attrs} streaming={streaming} />
+      } satisfies TranscriptDirectiveContribution
+    },
+    {
+      id: 'layout.reset',
+      area: PALETTE_AREA,
+      data: {
+        id: 'layout.reset',
+        label: copy.resetLayout,
+        icon: LayoutDashboard,
+        keywords: ['layout', 'reset', 'default', 'panes'],
+        run: resetLayoutTree
+      } satisfies PaletteContribution
+    },
+    // Hiding the bar removes the surface that would otherwise offer it back, so
+    // ⌘K is the guaranteed door in (alongside the rebindable ⌘⇧S). A shell with no
+    // strip does not offer the action, so the palette drops the row there. The
+    // redesign flips its own bar, the same store ⌘⇧S uses — not the classic
+    // preference, which its shell never reads.
+    paletteToggle({
+      id: 'view.toggleStatusbar',
+      label: copy.toggleStatusBar,
+      action: 'view.toggleStatusbar',
+      icon: PanelBottom,
+      keywords: ['status bar', 'statusbar', 'bottom bar', 'hide', 'show', 'chrome'],
+      get: () =>
+        $portalShell.get() ? $showsAdvancedChrome.get() && $portalStatusBarOpen.get() : $statusbarVisible.get(),
+      set: enabled =>
+        $portalShell.get()
+          ? $showsAdvancedChrome.get() && setPortalStatusBarOpen(enabled)
+          : $statusbarVisible.set(enabled)
+    }),
+    paletteToggle({
+      id: 'view.toggleProfileRail',
+      label: copy.toggleProfileRail,
+      action: 'view.toggleProfileRail',
+      icon: Users,
+      keywords: ['profile rail', 'profile bar', 'profile strip', 'profiles', 'sidebar', 'hide', 'show', 'chrome'],
+      get: () => $profileRailVisible.get(),
+      set: enabled => $profileRailVisible.set(enabled)
+    }),
+    paletteToggle({
+      id: 'view.toggleTabStrip',
+      label: copy.toggleTabs,
+      action: 'view.toggleTabStrip',
+      icon: PanelTop,
+      keywords: ['tab strip', 'tab bar', 'tabs', 'header', 'zone', 'hide', 'show', 'chrome'],
+      // On-screen truth for the zone the verbs target, not a stored flag: a zone
+      // on auto has no stored value, and the row must read as "what pressing
+      // this does to what I can see".
+      get: () => Boolean(targetZoneTabStripVisible()),
+      set: () => void toggleTargetZoneTabStrip()
+    }),
+    // The keybind panel's non-titlebar door (the keyboard icon is gone).
+    {
       id: 'keybinds.panel',
-      label: 'Keyboard shortcuts',
-      keywords: ['keybinds', 'shortcuts', 'hotkeys', 'keyboard'],
-      run: () => window.dispatchEvent(new CustomEvent('hermes:open-keybinds'))
-    } satisfies PaletteContribution
-  },
-  // Profile sharing: bundle the active profile (config, skills, theme, layout)
-  // into a portable archive, or adopt someone else's. Both open native dialogs,
-  // so the palette closing on select is correct.
-  {
-    id: 'profile.export',
-    area: PALETTE_AREA,
-    data: {
+      area: PALETTE_AREA,
+      data: {
+        id: 'keybinds.panel',
+        label: copy.keyboardShortcuts,
+        keywords: ['keybinds', 'shortcuts', 'hotkeys', 'keyboard'],
+        run: () => window.dispatchEvent(new CustomEvent('hermes:open-keybinds'))
+      } satisfies PaletteContribution
+    },
+    // Profile sharing: bundle the active profile (config, skills, theme, layout)
+    // into a portable archive, or adopt someone else's. Both open native dialogs,
+    // so the palette closing on select is correct.
+    {
       id: 'profile.export',
-      label: 'Export profile…',
-      icon: Upload,
-      keywords: ['profile', 'export', 'share', 'bundle', 'theme', 'settings', 'backup'],
-      run: () => void runExportProfileFlow()
-    } satisfies PaletteContribution
-  },
-  {
-    id: 'profile.import',
-    area: PALETTE_AREA,
-    data: {
+      area: PALETTE_AREA,
+      data: {
+        id: 'profile.export',
+        label: copy.exportProfile,
+        icon: Upload,
+        keywords: ['profile', 'export', 'share', 'bundle', 'theme', 'settings', 'backup'],
+        run: () => void runExportProfileFlow()
+      } satisfies PaletteContribution
+    },
+    {
       id: 'profile.import',
-      label: 'Import profile…',
-      icon: Download,
-      keywords: ['profile', 'import', 'share', 'bundle', 'archive', 'restore'],
-      run: () => void runImportProfileFlow()
-    } satisfies PaletteContribution
-  }
-])
+      area: PALETTE_AREA,
+      data: {
+        id: 'profile.import',
+        label: copy.importProfile,
+        icon: Download,
+        keywords: ['profile', 'import', 'share', 'bundle', 'archive', 'restore'],
+        run: () => void runImportProfileFlow()
+      } satisfies PaletteContribution
+    }
+  ])
+}
+
+registerCoreCommands()
+subscribeRuntimeI18nLocale(() => {
+  registry.registerMany(toolPanes($portalShell.get()))
+  registerCoreCommands()
+})
 
 registerLayoutPresets()
 installDesignSystemPaletteRow()
@@ -767,21 +837,25 @@ registerPaneOpener('logs', () => $logsOpen.set(true))
 syncLogsPane($logsOpen.get())
 $logsOpen.listen(syncLogsPane)
 
-registry.register(
-  paletteToggle({
-    id: 'logs.toggle',
-    label: 'Toggle logs',
-    icon: FileText,
-    keywords: ['logs', 'agent log', 'tail', 'debug'],
-    // On-screen, not the store's boolean. Summon-only keeps the two in step
-    // while logs sits in its own zone, but the user can still drag it into the
-    // terminal's strip or minimize its zone — and then `$logsOpen` reads true
-    // with nothing visible, so the row would show "on" and its press would
-    // spend itself re-asserting a value it already held.
-    get: () => isPaneVisible('logs'),
-    set: () => togglePaneVisible('logs')
-  })
-)
+const registerLogsToggle = () =>
+  registry.register(
+    paletteToggle({
+      id: 'logs.toggle',
+      label: controllerCopy().toggleLogs,
+      icon: FileText,
+      keywords: ['logs', 'agent log', 'tail', 'debug'],
+      // On-screen, not the store's boolean. Summon-only keeps the two in step
+      // while logs sits in its own zone, but the user can still drag it into the
+      // terminal's strip or minimize its zone — and then `$logsOpen` reads true
+      // with nothing visible, so the row would show "on" and its press would
+      // spend itself re-asserting a value it already held.
+      get: () => isPaneVisible('logs'),
+      set: () => togglePaneVisible('logs')
+    })
+  )
+
+registerLogsToggle()
+subscribeRuntimeI18nLocale(registerLogsToggle)
 
 // Hide-only chrome tabs (sessions / Bots) get a ⌘K toggle each — the palette
 // door onto the same show/hide the zone menu offers. Auto-registered from the
@@ -844,16 +918,20 @@ registry.register(
 // YOLO (dangerous-command approval bypass) is a status-bar zap and a /yolo
 // command; ⌘K is the third door onto the SAME store function, so a user who
 // lives in the palette never has to hunt for the pill.
-registry.register(
-  paletteToggle({
-    id: 'session.yolo',
-    label: 'Toggle yolo',
-    icon: Zap,
-    keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands'],
-    get: () => $yoloActive.get(),
-    set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
-  })
-)
+const registerYoloToggle = () =>
+  registry.register(
+    paletteToggle({
+      id: 'session.yolo',
+      label: controllerCopy().toggleYolo,
+      icon: Zap,
+      keywords: ['yolo', 'approvals', 'auto-approve', 'bypass', 'dangerous', 'commands'],
+      get: () => $yoloActive.get(),
+      set: enabled => void setYoloEnabled(enabled).catch(() => undefined)
+    })
+  )
+
+registerYoloToggle()
+subscribeRuntimeI18nLocale(registerYoloToggle)
 
 // Sessions/files Close = collapse their SIDE (⌘B/⌘J truthful, titlebar button
 // flips back) — but only while the pane actually lives in that root side

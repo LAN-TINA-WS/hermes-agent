@@ -4,6 +4,8 @@ import { useCallback } from 'react'
 import { refChipLabel } from '@/components/assistant-ui/directive-text'
 import { useContributions } from '@/contrib/react/use-contributions'
 import type { HermesGateway } from '@/hermes'
+import { useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { cachedPathCompletion, hasCachedPathCompletion } from '@/lib/slash-completion-cache'
 import { normalize } from '@/lib/text'
 
@@ -19,16 +21,26 @@ const REF_STARTERS = new Set(['file', 'folder', 'url', 'image', 'tool', 'git'])
 // These bare tokens are context actions, not profile handles.
 const SIMPLE_CONTEXT_REFS = new Set(['@diff', '@staged'])
 
-const STARTER_META: Record<string, string> = {
-  file: 'Attach a file reference',
-  folder: 'Attach a folder reference',
-  url: 'Attach a URL reference',
-  image: 'Attach an image reference',
-  tool: 'Attach a tool reference',
-  git: 'Attach git context'
+const STARTER_META: Record<string, { en: string; zh: string; zhHant: string }> = {
+  file: { en: 'Attach a file reference', zh: '附加文件引用', zhHant: '附加檔案參照' },
+  folder: { en: 'Attach a folder reference', zh: '附加文件夹引用', zhHant: '附加資料夾參照' },
+  url: { en: 'Attach a URL reference', zh: '附加链接引用', zhHant: '附加連結參照' },
+  image: { en: 'Attach an image reference', zh: '附加图片引用', zhHant: '附加圖片參照' },
+  tool: { en: 'Attach a tool reference', zh: '附加工具引用', zhHant: '附加工具參照' },
+  git: { en: 'Attach git context', zh: '附加 Git 上下文', zhHant: '附加 Git 上下文' }
 }
 
-function starterEntries(query: string): CompletionEntry[] {
+function starterMeta(kind: string, locale?: string): string {
+  const entry = STARTER_META[kind]
+
+  if (!entry) {
+    return ''
+  }
+
+  return locale === 'zh' ? entry.zh : locale === 'zh-hant' ? entry.zhHant : entry.en
+}
+
+function starterEntries(query: string, locale: string = getRuntimeI18nLocale()): CompletionEntry[] {
   const q = normalize(query)
   const kinds = Array.from(REF_STARTERS)
   const filtered = q ? kinds.filter(kind => kind.startsWith(q)) : kinds
@@ -36,7 +48,7 @@ function starterEntries(query: string): CompletionEntry[] {
   return filtered.map(kind => ({
     text: `@${kind}:`,
     display: `@${kind}:`,
-    meta: STARTER_META[kind] || ''
+    meta: starterMeta(kind, locale)
   }))
 }
 
@@ -130,6 +142,7 @@ export function useAtCompletions(options: {
   cwd: string | null
 }): { adapter: Unstable_TriggerAdapter; loading: boolean } {
   const { gateway, sessionId, cwd } = options
+  const { locale } = useI18n()
   const enabled = Boolean(gateway)
 
   const contributed = useContributions(COMPOSER_AREAS.atCompletions)
@@ -205,7 +218,7 @@ export function useAtCompletions(options: {
 
   const fetcher = useCallback(
     async (query: string): Promise<CompletionPayload> => {
-      const starters = starterEntries(query)
+      const starters = starterEntries(query, locale)
       const { entries: extras, claimedHandles } = contributedEntries(query)
 
       if (!gateway) {
@@ -241,7 +254,7 @@ export function useAtCompletions(options: {
         return { items: mergeCompletionEntries(extras, starters, claimedHandles), query }
       }
     },
-    [cacheKey, contributedEntries, gateway, sessionId, cwd]
+    [cacheKey, contributedEntries, gateway, sessionId, cwd, locale]
   )
 
   const toItem = useCallback((entry: CompletionEntry, index: number): Unstable_TriggerItem => {

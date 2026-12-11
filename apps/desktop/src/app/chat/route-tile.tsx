@@ -102,11 +102,32 @@ const humanizePath = (path: string): string =>
     .map(word => word.charAt(0).toUpperCase() + word.slice(1))
     .join(' ') || path
 
+const BUILTIN_TITLE_I18N: Record<string, { zh: string; zhHant: string }> = {
+  Artifacts: { zh: '产物', zhHant: '產物' },
+  Messaging: { zh: '消息', zhHant: '訊息' },
+  Connections: { zh: '连接', zhHant: '連線' },
+  Capabilities: { zh: '能力', zhHant: '能力' },
+  Inbox: { zh: '收件箱', zhHant: '收件匣' },
+  Routines: { zh: '定时任务', zhHant: '排程任務' },
+  Agents: { zh: '智能体', zhHant: '智能體' },
+  Settings: { zh: '设置', zhHant: '設定' }
+}
+
+function localizedBuiltinTitle(title: string, locale: string = getRuntimeI18nLocale()): string {
+  const entry = BUILTIN_TITLE_I18N[title]
+
+  if (!entry) {
+    return title
+  }
+
+  return locale === 'zh' ? entry.zh : locale === 'zh-hant' ? entry.zhHant : title
+}
+
 /** Title for a route tile: the built-in name, the contribution's own `title`,
  *  else a humanized path — never the internal `${source}:${id}` key. */
 function routeTitle(path: string): string {
   if (BUILTIN_PAGES[path]) {
-    return BUILTIN_PAGES[path].title
+    return localizedBuiltinTitle(BUILTIN_PAGES[path].title)
   }
 
   return contributedRoutes().find(r => r.path === path)?.title ?? humanizePath(path)
@@ -114,10 +135,10 @@ function routeTitle(path: string): string {
 
 /** A built-in page's tab label, live: it follows a language or shell switch without re-registering. */
 function BuiltinPageTitle({ page }: { page: BuiltinPage }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const portal = usePortalShell()
 
-  return <>{portal ? page.label(t) : page.title}</>
+  return <>{portal ? page.label(t) : localizedBuiltinTitle(page.title, locale)}</>
 }
 
 // A page docked beside the chat is still a page: its links (dialogs included)

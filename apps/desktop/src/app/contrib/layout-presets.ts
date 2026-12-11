@@ -1,5 +1,6 @@
 import { group, mirrorTreeHorizontal, split } from '@/components/pane-shell/tree/model'
 import { registerBundledPresets } from '@/components/pane-shell/tree/presets'
+import { getRuntimeI18nLocale, subscribeRuntimeI18nLocale } from '@/i18n/runtime'
 
 // ---------------------------------------------------------------------------
 // Layout presets — CHAT (main) always dominates.
@@ -94,31 +95,94 @@ export const QUAD_TREE = split(
   [3, 1]
 )
 
+function presetTitles() {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return {
+      basic: '基础',
+      default: '默认',
+      demo: '演示',
+      focus: '专注',
+      quad: '四宫格',
+      sidebarLeft: '左侧栏',
+      sidebarRight: '右侧栏',
+      terminalDeck: '终端工作台'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      basic: '基礎',
+      default: '預設',
+      demo: '示範',
+      focus: '專注',
+      quad: '四宮格',
+      sidebarLeft: '左側欄',
+      sidebarRight: '右側欄',
+      terminalDeck: '終端工作台'
+    }
+  }
+
+  return {
+    basic: 'Basic',
+    default: 'Default',
+    demo: 'Demo',
+    focus: 'Focus',
+    quad: 'Quad',
+    sidebarLeft: 'Sidebar left',
+    sidebarRight: 'Sidebar right',
+    terminalDeck: 'Terminal deck'
+  }
+}
+
 export function registerLayoutPresets() {
   // Simple is always the Basic arrangement; its one choice is which side the
   // sidebar sits. The decks are Advanced — arranging tooling is the point.
-  return registerBundledPresets([
-    { id: 'sidebar-left', title: 'Sidebar left', order: 0, tree: BASIC_TREE, resting: BASIC_RESTING, tier: 'simple' },
-    {
-      id: 'sidebar-right',
-      title: 'Sidebar right',
-      order: 1,
-      tree: mirrorTreeHorizontal(BASIC_TREE),
-      resting: BASIC_RESTING,
-      tier: 'simple'
-    },
-    { id: 'default', title: 'Default', order: 0, tree: DEFAULT_TREE, tier: 'advanced' },
-    { id: 'basic', title: 'Basic', order: 5, tree: BASIC_TREE, resting: BASIC_RESTING, tier: 'advanced' },
-    { id: 'focus', title: 'Focus', order: 10, tree: FOCUS_TREE, resting: ['terminal'], tier: 'advanced' },
-    {
-      id: 'terminal-deck',
-      title: 'Terminal deck',
-      order: 20,
-      tree: TERMINAL_TREE,
-      resting: TERMINAL_RESTING,
-      tier: 'advanced'
-    },
-    { id: 'quad', title: 'Quad', order: 30, tree: QUAD_TREE, tier: 'advanced' },
-    { id: DEMO_LAYOUT_ID, listed: false, title: 'Demo', order: 40, tree: DEMO_TREE }
-  ])
+  const register = () => {
+    const titles = presetTitles()
+
+    return registerBundledPresets([
+      {
+        id: 'sidebar-left',
+        title: titles.sidebarLeft,
+        order: 0,
+        tree: BASIC_TREE,
+        resting: BASIC_RESTING,
+        tier: 'simple'
+      },
+      {
+        id: 'sidebar-right',
+        title: titles.sidebarRight,
+        order: 1,
+        tree: mirrorTreeHorizontal(BASIC_TREE),
+        resting: BASIC_RESTING,
+        tier: 'simple'
+      },
+      { id: 'default', title: titles.default, order: 0, tree: DEFAULT_TREE, tier: 'advanced' },
+      { id: 'basic', title: titles.basic, order: 5, tree: BASIC_TREE, resting: BASIC_RESTING, tier: 'advanced' },
+      { id: 'focus', title: titles.focus, order: 10, tree: FOCUS_TREE, resting: ['terminal'], tier: 'advanced' },
+      {
+        id: 'terminal-deck',
+        title: titles.terminalDeck,
+        order: 20,
+        tree: TERMINAL_TREE,
+        resting: TERMINAL_RESTING,
+        tier: 'advanced'
+      },
+      { id: 'quad', title: titles.quad, order: 30, tree: QUAD_TREE, tier: 'advanced' },
+      { id: DEMO_LAYOUT_ID, listed: false, title: titles.demo, order: 40, tree: DEMO_TREE }
+    ])
+  }
+
+  let dispose = register()
+  const stopLocale = subscribeRuntimeI18nLocale(() => {
+    dispose()
+    dispose = register()
+  })
+
+  return () => {
+    stopLocale()
+    dispose()
+  }
 }

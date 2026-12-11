@@ -20,6 +20,7 @@ import { useContributions } from '@/contrib/react/use-contributions'
 import { pluginSettingsRouteHref, SETTINGS_PLUGINS_AREA } from '@/contrib/settings-pages'
 import type { ProfileScope } from '@/hermes'
 import { useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { triggerHaptic } from '@/lib/haptics'
 import { AlertTriangle, CheckCircle2, FolderOpen, Loader2, Monitor, MoreHorizontal, Package, RefreshCw, Trash2 } from '@/lib/icons'
 import { queryClient } from '@/lib/query-client'
@@ -113,13 +114,29 @@ function reveal(file: string) {
 }
 
 async function revealPluginsDir() {
+  const locale = getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+  const resolveFailed = isZh
+    ? '无法解析插件文件夹'
+    : isZhHant
+      ? '無法解析外掛資料夾'
+      : 'Could not resolve the plugins folder'
+
   try {
     // Electron owns the app-level plugin root — deriving it from the backend's
     // hermes_home breaks against a remote backend (#66899).
     const dir = await window.hermesDesktop?.desktopPluginsRoot?.()
 
     if (!dir) {
-      notifyError('Desktop plugins are unavailable', 'Could not resolve the plugins folder')
+      notifyError(
+        isZh
+          ? '桌面端插件不可用'
+          : isZhHant
+            ? '桌面端外掛不可用'
+            : 'Desktop plugins are unavailable',
+        resolveFailed
+      )
 
       return
     }
@@ -127,10 +144,17 @@ async function revealPluginsDir() {
     const result = await window.hermesDesktop?.openDir?.(dir)
 
     if (result && !result.ok) {
-      notifyError(result.error ?? 'unknown error', 'Could not open the plugins folder')
+      notifyError(
+        result.error ?? (isZh ? '未知错误' : isZhHant ? '未知錯誤' : 'unknown error'),
+        isZh
+          ? '无法打开插件文件夹'
+          : isZhHant
+            ? '無法開啟外掛資料夾'
+            : 'Could not open the plugins folder'
+      )
     }
   } catch (err) {
-    notifyError(err, 'Could not resolve the plugins folder')
+    notifyError(err, resolveFailed)
   }
 }
 

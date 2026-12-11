@@ -35,7 +35,8 @@ import { usePortalShell } from '@/store/shell-variant'
  * accelerator set is testable without a DOM.
  */
 export function FindBar() {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const findInPageFallback = locale === 'zh' ? '在页面中查找' : locale === 'zh-hant' ? '在頁面中尋找' : 'Find in page'
   const { active, query, matchOrdinal, matchCount, focusRequest } = useStore($findInPage)
   const inputRef = useRef<HTMLInputElement>(null)
   const nativeSearchRequestRef = useRef(0)
@@ -308,12 +309,12 @@ export function FindBar() {
       style={barStyle}
     >
       <input
-        aria-label={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+        aria-label={t.keybinds.actions['view.findInPage'] ?? findInPageFallback}
         autoComplete="off"
         className="h-6 w-40 bg-transparent text-xs text-(--ui-text-primary) placeholder:text-(--ui-text-tertiary) focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         onChange={onInput}
         onKeyDown={onKeyDown}
-        placeholder={t.keybinds.actions['view.findInPage'] ?? 'Find in page'}
+        placeholder={t.keybinds.actions['view.findInPage'] ?? findInPageFallback}
         ref={inputRef}
         type="search"
         value={localQuery}

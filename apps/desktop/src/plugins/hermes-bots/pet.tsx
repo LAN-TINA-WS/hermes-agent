@@ -6,6 +6,8 @@
 import { Button, cn, GlyphSpinner, host, Input, LruCache, RowButton, useQuery } from '@hermes/plugin-sdk'
 import { useEffect, useState } from 'react'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { useBots } from './i18n'
 import { ID } from './shared'
 
@@ -131,6 +133,9 @@ interface PetTabProps {
 
 export function PetTab({ image, onImage }: PetTabProps) {
   const b = useBots()
+  const locale = getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   // Selection is dialog-local: committed by the dialog's Save like any
   // uploaded/generated image (a direct meta write here gets clobbered by
   // Save's own image state).
@@ -159,7 +164,11 @@ export function PetTab({ image, onImage }: PetTabProps) {
   if (!pets.length) {
     return (
       <div className="px-2 py-3 text-center text-xs text-(--ui-text-tertiary)">
-        No pets in the petdex gallery. Run `hermes pets` to explore.
+        {isZh
+          ? '宠物图鉴中没有找到宠物。运行 `hermes pets` 探索更多。'
+          : isZhHant
+            ? '寵物圖鑑中找不到寵物。執行 `hermes pets` 探索更多。'
+            : 'No pets in the petdex gallery. Run `hermes pets` to explore.'}
       </div>
     )
   }
@@ -196,7 +205,7 @@ export function PetTab({ image, onImage }: PetTabProps) {
           setQuery(event.target.value)
           setLimit(24)
         }}
-        placeholder={`Search ${pets.length} pets…`}
+        placeholder={isZh ? `搜索 ${pets.length} 只宠物…` : isZhHant ? `搜尋 ${pets.length} 隻寵物…` : `Search ${pets.length} pets…`}
         value={query}
       />
       {image && selectedSlug ? (
@@ -214,7 +223,9 @@ export function PetTab({ image, onImage }: PetTabProps) {
         </Button>
       ) : null}
       {filtered.length === 0 ? (
-        <div className="py-3 text-center text-xs text-(--ui-text-quaternary)">No pets match.</div>
+        <div className="py-3 text-center text-xs text-(--ui-text-quaternary)">
+          {isZh ? '没有匹配的宠物。' : isZhHant ? '找不到符合的寵物。' : 'No pets match.'}
+        </div>
       ) : (
         <div
           className="overflow-y-auto"
@@ -260,7 +271,13 @@ export function PetTab({ image, onImage }: PetTabProps) {
             ))}
           </div>
           {limit < ranked.length ? (
-            <div className="py-2 text-center text-[0.65rem] text-(--ui-text-quaternary)">{`Scroll for more (${limit} of ${ranked.length})`}</div>
+            <div className="py-2 text-center text-[0.65rem] text-(--ui-text-quaternary)">
+              {isZh
+                ? `向下滚动查看更多（已显示 ${limit} / ${ranked.length}）`
+                : isZhHant
+                  ? `向下捲動查看更多（已顯示 ${limit} / ${ranked.length}）`
+                  : `Scroll for more (${limit} of ${ranked.length})`}
+            </div>
           ) : null}
         </div>
       )}

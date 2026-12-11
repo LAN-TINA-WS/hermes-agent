@@ -19,7 +19,7 @@ interface PreviewStatusRowProps {
 
 /** One detected artifact, single line, always visible: filename + open + close. */
 export const PreviewStatusRow = memo(function PreviewStatusRow({ item, onDismiss }: PreviewStatusRowProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const openSources = useStore($previewTabSources)
   const [opening, setOpening] = useState(false)
   // A tab open IS a pane in the tree now, so its presence is the whole answer.
@@ -29,7 +29,13 @@ export const PreviewStatusRow = memo(function PreviewStatusRow({ item, onDismiss
     const target = await normalizeOrLocalPreviewTarget(item.target, item.cwd || undefined)
 
     if (!target) {
-      throw new Error(`Could not open preview target: ${item.target}`)
+      throw new Error(
+        locale === 'zh'
+          ? `无法打开预览目标：${item.target}`
+          : locale === 'zh-hant'
+            ? `無法開啟預覽目標：${item.target}`
+            : `Could not open preview target: ${item.target}`
+      )
     }
 
     return target

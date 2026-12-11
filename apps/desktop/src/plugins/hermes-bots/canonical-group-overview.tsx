@@ -18,6 +18,8 @@ import {
 } from '@hermes/plugin-sdk'
 import { useMemo, useState } from 'react'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { downloadCanonicalAttachment } from './canonical-attachment-download'
 import { type CanonicalDriverStatus, canonicalMemberName } from './canonical-group-activity'
 import { canonicalApprovalPreview } from './canonical-group-approval'
@@ -464,7 +466,14 @@ function GroupOverviewItemsSection({ itemRows }: { itemRows: readonly GroupItemR
       )}
       <div className="portal-overview-card">
         {visibleItems.length === 0 ? (
-          <p className="portal-overview-empty">Files from this chat show up here</p>
+          <p className="portal-overview-empty">
+            {(() => {
+              const locale = getRuntimeI18nLocale()
+              if (locale === 'zh') return '此对话中的文件会显示在这里'
+              if (locale === 'zh-hant') return '此對話中的檔案會顯示在這裡'
+              return 'Files from this chat show up here'
+            })()}
+          </p>
         ) : (
           visibleItems.map(row => (
             <button className="portal-overview-row" key={row.key} onClick={row.onOpen} type="button">
@@ -483,6 +492,9 @@ function GroupOverviewItemsSection({ itemRows }: { itemRows: readonly GroupItemR
  *  exact same `overview-pane.css` primitives, geometry, and tokens as the single-agent Overview. */
 export function CanonicalGroupOverview({ group }: { group: ActiveGroupOverview }) {
   const labels = useCanonicalGroupLabels()
+  const locale = sdk.useI18n?.()?.locale ?? getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const members = group.room.members ?? EMPTY_MEMBERS
   const statusLine = resolveGroupOverviewStatus(group, labels)
   const memberById = useMemo(() => new Map(members.map(member => [member.member_id, member])), [members])
@@ -496,7 +508,11 @@ export function CanonicalGroupOverview({ group }: { group: ActiveGroupOverview }
   const Plus = sdk.icons?.Plus
 
   return (
-    <section aria-label="Overview" className="portal-overview" data-overview-kind="group">
+    <section
+      aria-label={isZh ? '概览' : isZhHant ? '概覽' : 'Overview'}
+      className="portal-overview"
+      data-overview-kind="group"
+    >
       <div className="portal-overview-inner">
         <header className="portal-overview-agent" data-section="agent">
           <GroupOverviewAvatarStack
@@ -515,7 +531,9 @@ export function CanonicalGroupOverview({ group }: { group: ActiveGroupOverview }
 
         {pendingActions.length > 0 && (
           <section className="portal-overview-section" data-section="needs">
-            <h3 className="portal-overview-section-label">Needs you</h3>
+            <h3 className="portal-overview-section-label">
+              {isZh ? '需要你处理' : isZhHant ? '需要你處理' : 'Needs you'}
+            </h3>
             <div className="portal-overview-needs">
               {pendingActions.map(action => (
                 <div
@@ -529,7 +547,7 @@ export function CanonicalGroupOverview({ group }: { group: ActiveGroupOverview }
                     onClick={() => group.onReviewAction?.(action)}
                     type="button"
                   >
-                    Review
+                    {isZh ? '查看' : isZhHant ? '檢視' : 'Review'}
                   </button>
                 </div>
               ))}

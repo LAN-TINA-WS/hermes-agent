@@ -1,6 +1,8 @@
 import { host, useI18n, useValue } from '@hermes/plugin-sdk'
 import { useEffect, useRef, useState } from 'react'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { BotRow } from './bot-row'
 import {
   $botChatFocused,
@@ -232,7 +234,10 @@ function useReconcileRosterOwner(
 }
 
 export function BotsPane() {
-  const { t } = useI18n()
+  const { locale: i18nLocale, t } = useI18n()
+  const locale = i18nLocale ?? getRuntimeI18nLocale()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const b = useBots()
   const { data, error, isLoading, refetch } = useRoster()
   const gatewayState = useValue(host.state.gateway)
@@ -420,8 +425,12 @@ export function BotsPane() {
 
   const staleNotice =
     error && !live && (roster.length || gatewayRooms.length)
-      ? 'Roster refresh failed — showing the last good list.' +
-        (gatewayUp ? '' : ' Waiting for the gateway to reconnect…')
+      ? isZh
+        ? '列表刷新失败 — 当前显示上次成功获取的列表。' + (gatewayUp ? '' : ' 正在等待网关重新连接…')
+        : isZhHant
+          ? '清單重新整理失敗 — 目前顯示上次成功取得的清單。' + (gatewayUp ? '' : ' 正在等待閘道重新連線…')
+          : 'Roster refresh failed — showing the last good list.' +
+            (gatewayUp ? '' : ' Waiting for the gateway to reconnect…')
       : null
 
   const groupChatMembers = groupChatName ? groupChatMemberBots(groupChatName, roster, allMeta) : []

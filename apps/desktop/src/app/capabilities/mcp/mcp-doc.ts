@@ -1,3 +1,4 @@
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { type McpServerEntry, type McpServers, isServerShape as namesAServer, normalizeEntry } from '@/lib/mcp-servers'
 
 export const STARTER_ENTRY = { command: 'npx', args: ['-y', '@modelcontextprotocol/server-filesystem', '/path/to/dir'] }
@@ -5,17 +6,30 @@ export const STARTER_ENTRY = { command: 'npx', args: ['-y', '@modelcontextprotoc
 export const wrapDoc = (entries: McpServers) => JSON.stringify({ mcpServers: entries }, null, 2)
 
 export function parseServersDoc(raw: string): McpServers {
+  const locale = getRuntimeI18nLocale()
   const parsed: unknown = JSON.parse(raw)
 
   if (!(parsed instanceof Object) || Array.isArray(parsed)) {
-    throw new Error('Expected a JSON object')
+    throw new Error(
+      locale === 'zh'
+        ? '需要一个 JSON 对象'
+        : locale === 'zh-hant'
+          ? '需要一個 JSON 物件'
+          : 'Expected a JSON object'
+    )
   }
 
   // SAFETY: an object and not an array, checked on the line above; every property read below is optional.
   const doc = parsed as McpServerEntry
 
   if (namesAServer(doc)) {
-    throw new Error('Wrap the server in {"mcpServers": {"name": …}} so it has a name')
+    throw new Error(
+      locale === 'zh'
+        ? '请将服务器包裹在 {"mcpServers": {"name": …}} 中以便为其命名'
+        : locale === 'zh-hant'
+          ? '請將伺服器包裹在 {"mcpServers": {"name": …}} 中以便為其命名'
+          : 'Wrap the server in {"mcpServers": {"name": …}} so it has a name'
+    )
   }
 
   const wrapper = doc.mcpServers ?? doc.mcp_servers

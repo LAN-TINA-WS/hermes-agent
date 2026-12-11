@@ -1,3 +1,5 @@
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 /** Which model/provider pair a picker should mark "current". SessionView state
  *  also drives the composer label, so a complete pair there wins over an older
  *  `model.options` response. During initial hydration (or pre-session startup),
@@ -46,8 +48,29 @@ export const PROVIDER_DISPLAY_NAMES: Readonly<Record<string, string>> = {
   'xai-oauth': 'xAI Grok'
 }
 
+const PROVIDER_DISPLAY_NAMES_ZH: Readonly<Record<string, string>> = {
+  anthropic: 'Anthropic 账户',
+  'claude-code': 'Anthropic OAuth：使用订阅需额外用量额度',
+  'openai-codex': 'ChatGPT 或 Codex 订阅'
+}
+
+const PROVIDER_DISPLAY_NAMES_ZH_HANT: Readonly<Record<string, string>> = {
+  anthropic: 'Anthropic 帳戶',
+  'claude-code': 'Anthropic OAuth：使用訂閱需額外用量額度',
+  'openai-codex': 'ChatGPT 或 Codex 訂閱'
+}
+
 export function providerDisplayName(provider: string): string {
   const normalized = provider.trim().toLowerCase()
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh' && normalized in PROVIDER_DISPLAY_NAMES_ZH) {
+    return PROVIDER_DISPLAY_NAMES_ZH[normalized]
+  }
+
+  if (locale === 'zh-hant' && normalized in PROVIDER_DISPLAY_NAMES_ZH_HANT) {
+    return PROVIDER_DISPLAY_NAMES_ZH_HANT[normalized]
+  }
 
   return PROVIDER_DISPLAY_NAMES[normalized] ?? provider.trim()
 }
@@ -196,7 +219,10 @@ export function modelDisplayParts(model: string): { name: string; tag: string } 
   // Drop a trailing date-pin (`…-20251101`) — snapshot noise, not a name.
   base = base.replace(/-\d{8}$/, '')
 
-  return { name: prettifyBase(base) || model.trim() || 'No model', tag: tags.join(' ') }
+  const locale = getRuntimeI18nLocale()
+  const noModelLabel = locale === 'zh' ? '未选择模型' : locale === 'zh-hant' ? '未選擇模型' : 'No model'
+
+  return { name: prettifyBase(base) || model.trim() || noModelLabel, tag: tags.join(' ') }
 }
 
 /** Friendly one-line model name for menus and the status bar. The variant

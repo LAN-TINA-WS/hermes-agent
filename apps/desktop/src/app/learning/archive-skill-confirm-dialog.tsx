@@ -1,6 +1,7 @@
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { deleteLearningNode, type ProfileScope } from '@/hermes'
 import { type Translations, useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { notify } from '@/store/notifications'
 
 export const ARCHIVE_SKILL_DESCRIPTION = 'The skill is archived and can be restored with `hermes curator restore`.'
@@ -13,7 +14,10 @@ export async function archiveLearningSkill(id: string, profile?: ProfileScope): 
   const res = await deleteLearningNode(id, profile)
 
   if (!res.ok) {
-    throw new Error(res.message || 'Archive failed')
+    const locale = getRuntimeI18nLocale()
+    const fallback = locale === 'zh' ? '归档失败' : locale === 'zh-hant' ? '封存失敗' : 'Archive failed'
+
+    throw new Error(res.message || fallback)
   }
 }
 
@@ -50,12 +54,21 @@ export function ArchiveSkillConfirmDialog({
   skillId,
   skillName
 }: ArchiveSkillConfirmDialogProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const confirmLabel = locale === 'zh' ? '归档' : locale === 'zh-hant' ? '封存' : 'Archive'
+  const description =
+    locale === 'zh'
+      ? '该技能将被归档，可使用 `hermes curator restore` 恢复。'
+      : locale === 'zh-hant'
+        ? '此技能將被封存，可使用 `hermes curator restore` 還原。'
+        : ARCHIVE_SKILL_DESCRIPTION
+  const title =
+    locale === 'zh' ? `归档 ${skillName}？` : locale === 'zh-hant' ? `封存 ${skillName}？` : `Archive ${skillName}?`
 
   return (
     <ConfirmDialog
-      confirmLabel="Archive"
-      description={ARCHIVE_SKILL_DESCRIPTION}
+      confirmLabel={confirmLabel}
+      description={description}
       destructive
       dismissOnConfirm
       onClose={onClose}
@@ -72,7 +85,7 @@ export function ArchiveSkillConfirmDialog({
         )
       }}
       open={open}
-      title={`Archive ${skillName}?`}
+      title={title}
     />
   )
 }

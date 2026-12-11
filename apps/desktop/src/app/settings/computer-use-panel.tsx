@@ -19,9 +19,24 @@ interface ComputerUsePanelProps {
 
 // Per-OS one-liner shown when there's no TCC grant flow (Windows/Linux). macOS
 // drives the permission rows instead, so it has no entry here.
-const PLATFORM_NOTE: Record<string, string> = {
-  linux: 'Drives your desktop via the X11/XWayland accessibility stack — no permission prompt.',
-  win32: 'First run may trigger a Windows SmartScreen prompt for the cua-driver UIAccess worker — allow it.'
+function platformNote(platform: string, locale: string): string {
+  if (platform === 'linux') {
+    return locale === 'zh'
+      ? '通过 X11/XWayland 辅助功能栈驱动桌面 — 无需权限弹窗。'
+      : locale === 'zh-hant'
+        ? '透過 X11/XWayland 輔助使用堆疊驅動桌面 — 無需權限彈窗。'
+        : 'Drives your desktop via the X11/XWayland accessibility stack — no permission prompt.'
+  }
+
+  if (platform === 'win32') {
+    return locale === 'zh'
+      ? '首次运行可能会触发 cua-driver UIAccess 工作进程的 Windows SmartScreen 提示 — 请允许运行。'
+      : locale === 'zh-hant'
+        ? '首次執行可能會觸發 cua-driver UIAccess 工作處理程序的 Windows SmartScreen 提示 — 請允許執行。'
+        : 'First run may trigger a Windows SmartScreen prompt for the cua-driver UIAccess worker — allow it.'
+  }
+
+  return ''
 }
 
 function tone(granted: boolean | null) {
@@ -34,7 +49,34 @@ function GrantIcon({ granted }: { granted: boolean | null }) {
   return <Icon className="size-3" />
 }
 
-function PermissionRow({ granted, label, hint }: { granted: boolean | null; label: string; hint: string }) {
+function PermissionRow({
+  granted,
+  label,
+  hint,
+  locale
+}: {
+  granted: boolean | null
+  label: string
+  hint: string
+  locale: string
+}) {
+  const statusLabel =
+    granted === true
+      ? locale === 'zh'
+        ? '已授权'
+        : locale === 'zh-hant'
+          ? '已授權'
+          : 'Granted'
+      : granted === false
+        ? locale === 'zh'
+          ? '未授权'
+          : locale === 'zh-hant'
+            ? '未授權'
+            : 'Not granted'
+        : locale === 'zh' || locale === 'zh-hant'
+          ? '未知'
+          : 'Unknown'
+
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-background/55 p-2.5">
       <div className="min-w-0">
@@ -43,7 +85,7 @@ function PermissionRow({ granted, label, hint }: { granted: boolean | null; labe
       </div>
       <Pill tone={tone(granted)}>
         <GrantIcon granted={granted} />
-        {granted === true ? 'Granted' : granted === false ? 'Not granted' : 'Unknown'}
+        {statusLabel}
       </Pill>
     </div>
   )
@@ -63,7 +105,9 @@ function PermissionRow({ granted, label, hint }: { granted: boolean | null; labe
  * below this card (the generic ToolsetConfigPanel).
  */
 export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePanelProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const [status, setStatus] = useState<ComputerUseStatus | null>(null)
   const [loading, setLoading] = useState(true)
   const [granting, setGranting] = useState(false)
@@ -73,11 +117,18 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
     try {
       setStatus(await getComputerUseStatus(profile))
     } catch (err) {
-      notifyError(err, 'Could not read Computer Use status')
+      notifyError(
+        err,
+        isZh
+          ? '无法读取 Computer Use 状态'
+          : isZhHant
+            ? '無法讀取 Computer Use 狀態'
+            : 'Could not read Computer Use status'
+      )
     } finally {
       setLoading(false)
     }
-  }, [profile])
+  }, [isZh, isZhHant, profile])
 
   // eslint-disable-next-line hermes-desktop/no-atom-mirrored-ref -- legitimate non-atom ref write (see eslint rule comment)
   useEffect(() => {
@@ -94,15 +145,22 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
       const started = await grantComputerUsePermissions(profile)
 
       if (!started.ok) {
-        notifyError(new Error('spawn failed'), 'Could not request permissions')
+        notifyError(
+          new Error('spawn failed'),
+          isZh ? '无法请求权限' : isZhHant ? '無法請求權限' : 'Could not request permissions'
+        )
 
         return
       }
 
       notify({
         kind: 'info',
-        title: 'Approve in System Settings',
-        message: 'macOS will show a permission dialog attributed to CuaDriver. Approve it, then return here.'
+        title: isZh ? '请在系统设置中批准' : isZhHant ? '請在系統設定中核准' : 'Approve in System Settings',
+        message: isZh
+          ? 'macOS 将弹出归属于 CuaDriver 的权限对话框。批准后返回此处即可。'
+          : isZhHant
+            ? 'macOS 將彈出歸屬於 CuaDriver 的權限對話框。核准後返回此處即可。'
+            : 'macOS will show a permission dialog attributed to CuaDriver. Approve it, then return here.'
       })
 
       // The driver waits for the user to flip the switch — poll until it exits.
@@ -127,20 +185,24 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
       }
     } catch (err) {
       if (activeRef.current) {
-        notifyError(err, 'Could not request permissions')
+        notifyError(err, isZh ? '无法请求权限' : isZhHant ? '無法請求權限' : 'Could not request permissions')
       }
     } finally {
       if (activeRef.current) {
         setGranting(false)
       }
     }
-  }, [onConfiguredChange, profile, refresh])
+  }, [isZh, isZhHant, onConfiguredChange, profile, refresh])
 
   if (loading) {
     return (
       <div className="flex items-center gap-2 px-1 text-xs text-muted-foreground">
         <Loader2 className="size-3.5 animate-spin" />
-        Checking Computer Use status…
+        {isZh
+          ? '正在检查 Computer Use 状态…'
+          : isZhHant
+            ? '正在檢查 Computer Use 狀態…'
+            : 'Checking Computer Use status…'}
       </div>
     )
   }
@@ -152,7 +214,11 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
   if (!status.platform_supported) {
     return (
       <p className="px-1 text-xs text-muted-foreground">
-        Computer Use isn&apos;t supported on this platform ({status.platform}).
+        {isZh
+          ? `当前平台（${status.platform}）不支持 Computer Use。`
+          : isZhHant
+            ? `目前平台（${status.platform}）不支援 Computer Use。`
+            : `Computer Use isn't supported on this platform (${status.platform}).`}
       </p>
     )
   }
@@ -160,8 +226,17 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
   if (!status.installed) {
     return (
       <p className="px-1 text-xs text-muted-foreground">
-        Install the cua-driver backend below to drive this machine.
-        {status.can_grant && ' Then grant Accessibility and Screen Recording here.'}
+        {isZh
+          ? '请在下方安装 cua-driver 后端以控制此设备。'
+          : isZhHant
+            ? '請在下方安裝 cua-driver 後端以控制此裝置。'
+            : 'Install the cua-driver backend below to drive this machine.'}
+        {status.can_grant &&
+          (isZh
+            ? ' 然后在此处授予辅助功能和屏幕录制权限。'
+            : isZhHant
+              ? ' 然後在此處授予輔助使用與螢幕錄製權限。'
+              : ' Then grant Accessibility and Screen Recording here.')}
       </p>
     )
   }
@@ -174,17 +249,20 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
         <div className="min-w-0">
           {status.can_grant ? (
             <p className="text-[0.72rem] text-muted-foreground">
-              Grants attach to CuaDriver&apos;s own identity (com.trycua.driver), not Hermes — so the dialog is
-              attributed to the process that drives your Mac.
+              {isZh
+                ? '权限绑定到 CuaDriver 自身身份（com.trycua.driver），而非 Hermes — 因此弹窗会显示为实际控制你 Mac 的进程。'
+                : isZhHant
+                  ? '權限綁定至 CuaDriver 自身身分（com.trycua.driver），而非 Hermes — 因此彈窗會顯示為實際控制你 Mac 的處理程序。'
+                  : "Grants attach to CuaDriver's own identity (com.trycua.driver), not Hermes — so the dialog is attributed to the process that drives your Mac."}
             </p>
           ) : (
-            <p className="text-[0.72rem] text-muted-foreground">{PLATFORM_NOTE[status.platform] ?? ''}</p>
+            <p className="text-[0.72rem] text-muted-foreground">{platformNote(status.platform, locale)}</p>
           )}
           {status.version && <p className="text-[0.68rem] text-muted-foreground/80">{status.version}</p>}
         </div>
         <Button onClick={() => void refresh()} size="sm" variant="text">
           <RefreshCw className="size-3.5" />
-          Recheck
+          {isZh ? '重新检查' : isZhHant ? '重新檢查' : 'Recheck'}
         </Button>
       </div>
 
@@ -192,13 +270,27 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
         <>
           <PermissionRow
             granted={status.accessibility}
-            hint="Lets cua-driver post clicks, keystrokes, and read the accessibility tree."
+            hint={
+              isZh
+                ? '允许 cua-driver 发送点击、按键并读取辅助功能树。'
+                : isZhHant
+                  ? '允許 cua-driver 發送點擊、按鍵並讀取輔助使用樹。'
+                  : 'Lets cua-driver post clicks, keystrokes, and read the accessibility tree.'
+            }
             label={t.settings.computerUse.accessibility}
+            locale={locale}
           />
           <PermissionRow
             granted={status.screen_recording}
-            hint="Lets cua-driver capture screenshots of app windows."
+            hint={
+              isZh
+                ? '允许 cua-driver 截取应用窗口屏幕截图。'
+                : isZhHant
+                  ? '允許 cua-driver 擷取應用程式視窗螢幕截圖。'
+                  : 'Lets cua-driver capture screenshots of app windows.'
+            }
             label={t.settings.computerUse.screenRecording}
+            locale={locale}
           />
         </>
       ) : (
@@ -206,7 +298,21 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
           <span className="text-sm font-medium">{t.settings.computerUse.driverHealth}</span>
           <Pill tone={tone(status.ready)}>
             <GrantIcon granted={status.ready} />
-            {status.ready === true ? 'Ready' : status.ready === false ? 'Not ready' : 'Unknown'}
+            {status.ready === true
+              ? isZh
+                ? '就绪'
+                : isZhHant
+                  ? '就緒'
+                  : 'Ready'
+              : status.ready === false
+                ? isZh
+                  ? '未就绪'
+                  : isZhHant
+                    ? '未就緒'
+                    : 'Not ready'
+                : isZh || isZhHant
+                  ? '未知'
+                  : 'Unknown'}
           </Pill>
         </div>
       )}
@@ -228,13 +334,27 @@ export function ComputerUsePanel({ onConfiguredChange, profile }: ComputerUsePan
       {status.ready ? (
         <div className="flex items-center gap-1.5 px-1 text-xs text-muted-foreground">
           <Check className="size-3.5" />
-          Computer Use is ready. Ask the agent to capture an app and click around.
+          {isZh
+            ? 'Computer Use 已就绪。你可以让智能体截取应用画面并执行点击操作。'
+            : isZhHant
+              ? 'Computer Use 已就緒。你可以讓智慧體擷取應用程式畫面並執行點擊操作。'
+              : 'Computer Use is ready. Ask the agent to capture an app and click around.'}
         </div>
       ) : (
         status.can_grant && (
           <Button disabled={granting} onClick={() => void grant()} size="sm">
             {granting ? <Loader2 className="size-3.5 animate-spin" /> : <ExternalLink className="size-3.5" />}
-            {granting ? 'Waiting for approval…' : 'Grant permissions'}
+            {granting
+              ? isZh
+                ? '等待批准…'
+                : isZhHant
+                  ? '等待核准…'
+                  : 'Waiting for approval…'
+              : isZh
+                ? '授予权限'
+                : isZhHant
+                  ? '授予權限'
+                  : 'Grant permissions'}
           </Button>
         )
       )}

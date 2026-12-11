@@ -1,34 +1,70 @@
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { fmtDate } from '@/lib/time'
 import type { StarmapNode } from '@/types/hermes'
 
+function starmapTextCopy() {
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh') {
+    return {
+      learned: '已学习',
+      memory: '记忆',
+      pinned: '已置顶',
+      profileMemory: '配置记忆',
+      unknown: '未知'
+    }
+  }
+
+  if (locale === 'zh-hant') {
+    return {
+      learned: '已學習',
+      memory: '記憶',
+      pinned: '已釘選',
+      profileMemory: '設定檔記憶',
+      unknown: '未知'
+    }
+  }
+
+  return {
+    learned: 'learned',
+    memory: 'memory',
+    pinned: 'pinned',
+    profileMemory: 'profile memory',
+    unknown: 'unknown'
+  }
+}
+
 export function formatDate(ts?: null | number): string {
+  const copy = starmapTextCopy()
+
   if (!ts) {
-    return 'unknown'
+    return copy.unknown
   }
 
   try {
     return fmtDate.format(new Date(ts * 1000))
   } catch {
-    return 'unknown'
+    return copy.unknown
   }
 }
 
 // Tag-style badge items for the hover tooltip — date first. Use-count is NOT a
 // badge (rendered separately, right-aligned) so it's excluded here.
 export function metaBadges(n: StarmapNode): string[] {
+  const copy = starmapTextCopy()
   const out: string[] = [formatDate(n.timestamp)]
 
   if (n.kind === 'memory') {
-    out.push(n.memorySource === 'profile' ? 'profile memory' : 'memory')
+    out.push(n.memorySource === 'profile' ? copy.profileMemory : copy.memory)
   } else {
     out.push(n.category)
 
     if (n.createdBy === 'agent' || n.createdBy === 'learn') {
-      out.push('learned')
+      out.push(copy.learned)
     }
 
     if (n.pinned) {
-      out.push('pinned')
+      out.push(copy.pinned)
     }
   }
 

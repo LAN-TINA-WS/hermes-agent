@@ -1,5 +1,7 @@
 import { useEffect, useReducer, useRef } from 'react'
 
+import { useI18n } from '@/i18n'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import { isSubmitEnter } from '@/lib/ime'
 import {
   initialQuickComposerState,
@@ -10,6 +12,9 @@ import {
   type QuickComposerState,
   quickEntryResultEvent
 } from '@/store/quick-entry'
+
+const pickLocale = (locale: string, en: string, zh: string, zhHant: string): string =>
+  locale === 'zh' ? zh : locale === 'zh-hant' ? zhHant : en
 
 // Native select popups do not reliably inherit the closed control's colors.
 // Paint both sides of the contrast pair on every option so Chromium cannot
@@ -36,6 +41,7 @@ const QUICK_TARGET_OPTION_STYLE = {
  * the primary renderer's normal prompt-submit path.
  */
 export function QuickEntryApp() {
+  const { locale } = useI18n()
   const inputRef = useRef<HTMLInputElement>(null)
   const submitIdRef = useRef(0)
 
@@ -83,7 +89,14 @@ export function QuickEntryApp() {
 
     const offLateResult = api?.onLateResult(payload => {
       dispatch({
-        message: payload?.result?.message ?? 'Hermes could not deliver the prompt.',
+        message:
+          payload?.result?.message ??
+          pickLocale(
+            getRuntimeI18nLocale(),
+            'Hermes could not deliver the prompt.',
+            'Hermes 无法发送该提示。',
+            'Hermes 無法傳送該提示。'
+          ),
         ok: payload?.result?.ok === true,
         type: 'late-result'
       })
@@ -141,7 +154,7 @@ export function QuickEntryApp() {
             ›
           </span>
           <input
-            aria-label="Quick Entry"
+            aria-label={pickLocale(locale, 'Quick Entry', '快速输入', '快速輸入')}
             autoCapitalize="off"
             autoComplete="off"
             autoCorrect="off"
@@ -162,7 +175,16 @@ export function QuickEntryApp() {
                 dispatch({ type: 'dismiss' })
               }
             }}
-            placeholder={state.connected ? 'Ask Hermes…' : 'Not connected — open Hermes to reconnect'}
+            placeholder={
+              state.connected
+                ? pickLocale(locale, 'Ask Hermes…', '向 Hermes 提问…', '向 Hermes 提問…')
+                : pickLocale(
+                    locale,
+                    'Not connected — open Hermes to reconnect',
+                    '未连接 — 请打开 Hermes 以重新连接',
+                    '未連線 — 請開啟 Hermes 以重新連線'
+                  )
+            }
             ref={inputRef}
             spellCheck={false}
             style={{
@@ -188,10 +210,10 @@ export function QuickEntryApp() {
               userSelect: 'none'
             }}
           >
-            Send to
+            {pickLocale(locale, 'Send to', '发送至', '傳送至')}
           </label>
           <select
-            aria-label="Target session"
+            aria-label={pickLocale(locale, 'Target session', '目标会话', '目標工作階段')}
             disabled={!state.connected}
             id="quick-entry-target"
             onChange={event => dispatch({ target: event.target.value, type: 'target' })}
@@ -213,10 +235,10 @@ export function QuickEntryApp() {
             value={state.target}
           >
             <option style={QUICK_TARGET_OPTION_STYLE} value={QUICK_TARGET_CURRENT}>
-              Current chat
+              {pickLocale(locale, 'Current chat', '当前对话', '目前對話')}
             </option>
             <option style={QUICK_TARGET_OPTION_STYLE} value={QUICK_TARGET_NEW}>
-              New session
+              {pickLocale(locale, 'New session', '新建会话', '新增工作階段')}
             </option>
             {state.sessions.map(session => (
               <option key={session.id} style={QUICK_TARGET_OPTION_STYLE} value={session.id}>

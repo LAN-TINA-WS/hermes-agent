@@ -54,7 +54,10 @@ import { $focusedStoredSessionId } from '@/store/session-focus'
 import { $sessionStates } from '@/store/session-states'
 import { $toolProgress } from '@/store/tool-progress'
 
-import { OVERVIEW_STATUS_LABELS, useDebouncedOverviewStatus } from './overview-status'
+import { overviewStatusLabel, useDebouncedOverviewStatus } from './overview-status'
+
+const pickLocale = (locale: string, en: string, zh: string, zhHant: string): string =>
+  locale === 'zh' ? zh : locale === 'zh-hant' ? zhHant : en
 
 export const OVERVIEW_PANE_ID = 'portal-overview'
 
@@ -78,7 +81,10 @@ interface NeedsItem {
 }
 
 /** The review card that belongs to the active chat, when the chat has one. */
-const approvalLabel = (request: { command?: string; description?: string; risk?: string; target?: unknown }): string => {
+const approvalLabel = (
+  request: { command?: string; description?: string; risk?: string; target?: unknown },
+  locale: string
+): string => {
   const target = request.target
 
   if (target && typeof target === 'object') {
@@ -91,10 +97,16 @@ const approvalLabel = (request: { command?: string; description?: string; risk?:
     }
   }
 
-  return request.description?.trim() || request.command?.trim() || request.risk?.trim() || 'Approval needed'
+  return (
+    request.description?.trim() ||
+    request.command?.trim() ||
+    request.risk?.trim() ||
+    pickLocale(locale, 'Approval needed', '需要审批', '需要核准')
+  )
 }
 
 function useNeedsItems(runtimeId: null | string, focusedId: null | string): NeedsItem[] {
+  const { locale } = useI18n()
   const approvals = useStore($approvalRequests)
   const clarify = useStore($clarifyRequests)
   const sudo = useStore($sudoRequests)
@@ -118,13 +130,17 @@ function useNeedsItems(runtimeId: null | string, focusedId: null | string): Need
       const approval = approvals[key]
 
       if (approval) {
-        add(`approval:${approval.requestId ?? key}`, approvalLabel(approval))
+        add(`approval:${approval.requestId ?? key}`, approvalLabel(approval, locale))
       }
 
       const question = clarify[key]
 
       if (question) {
-        add(`clarify:${question.requestId}`, question.questions[0]?.question || 'A question needs your answer')
+        add(
+          `clarify:${question.requestId}`,
+          question.questions[0]?.question ||
+            pickLocale(locale, 'A question needs your answer', '有一个问题需要你回答', '有一個問題需要你回答')
+        )
       }
 
       const password = sudo[key]
@@ -132,7 +148,9 @@ function useNeedsItems(runtimeId: null | string, focusedId: null | string): Need
       if (password) {
         add(
           `sudo:${password.requestId}`,
-          password.description?.trim() || password.command?.trim() || 'Administrator password'
+          password.description?.trim() ||
+            password.command?.trim() ||
+            pickLocale(locale, 'Administrator password', '管理员密码', '管理員密碼')
         )
       }
 
@@ -144,7 +162,7 @@ function useNeedsItems(runtimeId: null | string, focusedId: null | string): Need
     }
 
     return items
-  }, [approvals, clarify, focusedId, runtimeId, secret, sudo])
+  }, [approvals, clarify, focusedId, locale, runtimeId, secret, sudo])
 }
 
 function reachesAgent(roster: DesktopAgentRoster | null, connectionId: null | string | undefined): boolean {
@@ -361,7 +379,7 @@ function OverviewRoutinesSection({
   profile,
   routines
 }: OverviewRoutinesSectionProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const ownerKey = `${normalizeRoutineConnectionId(connectionId) ?? ''}\u0000${profile ?? ''}`
 
   const { retry, retrying: retryingHere } = useRoutinesLoadRetry(ownerKey, async () => {
@@ -379,7 +397,7 @@ function OverviewRoutinesSection({
     <section className="portal-overview-section" data-section="routines">
       <h3 className="portal-overview-section-label portal-overview-routines-label">
         <button className="portal-overview-heading-link" onClick={onOpenPage} type="button">
-          Routines
+          {pickLocale(locale, 'Routines', '例行任务', '例行任務')}
           <span aria-hidden className="portal-overview-chevron">
             ›
           </span>
@@ -429,7 +447,7 @@ function OverviewRoutinesSection({
                   {routineTitle(job)}
                 </button>
                 <Switch
-                  aria-label={`${paused ? 'Enable' : 'Disable'} ${routineTitle(job)}`}
+                  aria-label={`${paused ? pickLocale(locale, 'Enable', '启用', '啟用') : pickLocale(locale, 'Disable', '停用', '停用')} ${routineTitle(job)}`}
                   checked={!paused}
                   className="portal-overview-switch"
                   disabled={pending.has(key)}
@@ -446,6 +464,7 @@ function OverviewRoutinesSection({
 }
 
 function OverviewPaneContent() {
+  const { locale } = useI18n()
   const advancedChrome = useStore($showsAdvancedChrome)
   const copy = useChatItemsCopy()
   const navigate = useNavigate()
@@ -499,7 +518,7 @@ function OverviewPaneContent() {
       icon: (item.kind === 'image' ? 'image' : 'file') as PixelIconName,
       key: `item:${item.id}`,
       kind: 'files' as const,
-      meta: itemType(item),
+      meta: itemType(item, locale),
       onOpen: () => openItem(item),
       title: item.label
     })),
@@ -507,7 +526,7 @@ function OverviewPaneContent() {
       icon: 'globe' as PixelIconName,
       key: `item:${item.id}`,
       kind: 'links' as const,
-      meta: itemType(item),
+      meta: itemType(item, locale),
       onOpen: () => openExternalLink(item.href),
       title: item.label
     }))
@@ -524,7 +543,7 @@ function OverviewPaneContent() {
 
   return (
     <section
-      aria-label="Overview"
+      aria-label={pickLocale(locale, 'Overview', '概览', '概覽')}
       className="portal-overview"
       // Simple mode draws no zone header above the overview-only side panel, so the pane gets a
       // thin drag band at its top edge; Advanced already has the strip's drag band above it.
@@ -544,21 +563,23 @@ function OverviewPaneContent() {
           <p aria-live="polite" className="portal-overview-status">
             <span aria-hidden className="portal-overview-status-dot" data-status={status} />
             <span className="portal-overview-status-word" data-status={status}>
-              {OVERVIEW_STATUS_LABELS[status]}
+              {overviewStatusLabel(status, locale)}
             </span>
           </p>
         </header>
 
         {needs.length > 0 && (
           <section className="portal-overview-section" data-section="needs">
-            <h3 className="portal-overview-section-label">Needs you</h3>
+            <h3 className="portal-overview-section-label">
+              {pickLocale(locale, 'Needs you', '需要你处理', '需要你處理')}
+            </h3>
             <div className="portal-overview-needs">
               {needs.map(item => (
                 <div className="portal-overview-need" key={item.key}>
                   <PixelIcon className="portal-overview-need-icon" name="warning-diamond" />
                   <span className="portal-overview-need-label">{item.label}</span>
                   <button className="portal-overview-review" onClick={focusReviewTarget} type="button">
-                    Review
+                    {pickLocale(locale, 'Review', '查看', '檢視')}
                   </button>
                 </div>
               ))}
@@ -612,7 +633,14 @@ function OverviewPaneContent() {
           )}
           <div className="portal-overview-card">
             {visibleItems.length === 0 ? (
-              <p className="portal-overview-empty">Files from this chat show up here</p>
+              <p className="portal-overview-empty">
+                {pickLocale(
+                  locale,
+                  'Files from this chat show up here',
+                  '此对话中的文件会显示在这里',
+                  '此對話中的檔案會顯示在這裡'
+                )}
+              </p>
             ) : (
               visibleItems.map(row => (
                 <button className="portal-overview-row" key={row.key} onClick={row.onOpen} type="button">
@@ -630,9 +658,9 @@ function OverviewPaneContent() {
 }
 
 /** The row's short kind tag: the file extension where it has one, else its kind. */
-function itemType(item: { kind: string; value: string }): string {
+function itemType(item: { kind: string; value: string }, locale: string): string {
   if (item.kind === 'link') {
-    return 'LINK'
+    return pickLocale(locale, 'LINK', '链接', '連結')
   }
 
   const path = item.value.split(/[?#]/)[0] ?? ''

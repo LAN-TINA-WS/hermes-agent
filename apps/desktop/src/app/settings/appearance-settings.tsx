@@ -218,7 +218,7 @@ function MarketplaceThemeResults({
   installs: ReadonlyMap<string, DesktopTheme>
   onInstalled: (name: string) => void
 }) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.commandCenter.installTheme
   const debounced = useDebounced(query.trim(), 300)
   const [installingId, setInstallingId] = useState<string | null>(null)
@@ -271,7 +271,11 @@ function MarketplaceThemeResults({
 
   const header = (
     <p className="mb-2 mt-4 text-[length:var(--conversation-caption-font-size)] font-medium text-(--ui-text-tertiary)">
-      From the VS Code Marketplace
+      {locale === 'zh'
+        ? '来自 VS Code Marketplace'
+        : locale === 'zh-hant'
+          ? '來自 VS Code Marketplace'
+          : 'From the VS Code Marketplace'}
     </p>
   )
 
@@ -540,7 +544,11 @@ function AppearanceThemeSettings({
             {filteredThemes.length === 0 ? (
               needle ? (
                 <p className="text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-                  No installed themes match "{query.trim()}".
+                  {locale === 'zh'
+                    ? `没有已安装的主题匹配“${query.trim()}”。`
+                    : locale === 'zh-hant'
+                      ? `沒有已安裝的主題符合「${query.trim()}」。`
+                      : `No installed themes match "${query.trim()}".`}
                 </p>
               ) : null
             ) : (

@@ -286,7 +286,7 @@ export function ModelCatalogMenu({
   request,
   sessionId = null
 }: ModelCatalogMenuProps): ReactElement {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const copy = t.shell.modelMenu
   const copyPicker = t.modelPicker
   const portal = usePortalShell()
@@ -874,7 +874,9 @@ export function ModelCatalogMenu({
       {!hideCatalog && shownMoaPresets.length > 0 ? (
         <div>
           {hasList ? <DropdownMenuSeparator className="mx-0" /> : null}
-          <DropdownMenuLabel className={dropdownMenuSectionLabel} data-model-picker-heading="true">MoA presets</DropdownMenuLabel>
+          <DropdownMenuLabel className={dropdownMenuSectionLabel} data-model-picker-heading="true">
+            {locale === 'zh' ? 'MoA 预设' : locale === 'zh-hant' ? 'MoA 預設' : 'MoA presets'}
+          </DropdownMenuLabel>
           {shownMoaPresets.map(preset => {
             const isCurrentMoa = current.provider === 'moa' && current.model === preset
 

@@ -346,30 +346,60 @@ const MAX_AVATAR_BYTES = 15_000_000
 const ALLOWED_AVATAR_MIME = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
 /** Downscale a picked photo to a 256×256 centre crop for profiles.set_asset. */
-function normalizeAvatarPhoto(file: File, edge = 256): Promise<string> {
+function normalizeAvatarPhoto(file: File, edge = 256, locale?: string): Promise<string> {
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
+
   if (file.size > MAX_AVATAR_BYTES) {
-    return Promise.reject(new Error('Image too large (max 15 MB).'))
+    return Promise.reject(
+      new Error(
+        isZh
+          ? '图片过大（最大 15 MB）。'
+          : isZhHant
+            ? '圖片過大（最大 15 MB）。'
+            : 'Image too large (max 15 MB).'
+      )
+    )
   }
 
   if (file.type && !ALLOWED_AVATAR_MIME.has(file.type.toLowerCase())) {
-    return Promise.reject(new Error('Unsupported image type. Use PNG, JPEG, WebP, or GIF.'))
+    return Promise.reject(
+      new Error(
+        isZh
+          ? '不支持的图片格式。请使用 PNG、JPEG、WebP 或 GIF。'
+          : isZhHant
+            ? '不支援的圖片格式。請使用 PNG、JPEG、WebP 或 GIF。'
+            : 'Unsupported image type. Use PNG, JPEG, WebP, or GIF.'
+      )
+    )
   }
+
+  const readError = () =>
+    new Error(isZh ? '无法读取该照片。' : isZhHant ? '無法讀取該照片。' : 'Could not read the photo.')
 
   const { promise, reject, resolve } = Promise.withResolvers<string>()
   const reader = new FileReader()
 
-  reader.onerror = () => reject(reader.error ?? new Error('Could not read the photo.'))
+  reader.onerror = () => reject(reader.error ?? readError())
   reader.onload = () => {
     const image = new Image()
 
-    image.onerror = () => reject(new Error('Could not read the photo.'))
+    image.onerror = () => reject(readError())
     image.onload = () => {
       try {
         const width = image.naturalWidth || image.width
         const height = image.naturalHeight || image.height
 
         if (width <= 0 || height <= 0) {
-          reject(new Error('Could not read the photo dimensions.'))
+          reject(
+            new Error(
+              isZh
+                ? '无法读取照片尺寸。'
+                : isZhHant
+                  ? '無法讀取照片尺寸。'
+                  : 'Could not read the photo dimensions.'
+            )
+          )
 
           return
         }
@@ -415,6 +445,9 @@ function PortalColorSwatches({ owner, label }: PortalAppearanceProps) {
 
 /** Redesign artwork orb selector inside Agent Settings → General → Identity (HADESK-232). */
 export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
+  const { locale } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const { connectionId, profile } = owner
   const storedAvatars = useStore($portalAgentAvatars)
   useStore($portalAgentPhotos)
@@ -438,10 +471,13 @@ export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
     setUploading(true)
 
     try {
-      const image = await normalizeAvatarPhoto(file)
+      const image = await normalizeAvatarPhoto(file, 256, locale)
       await applyAppearance({ image })
     } catch (error) {
-      notifyError(error, 'Could not save that photo.')
+      notifyError(
+        error,
+        isZh ? '无法保存该照片。' : isZhHant ? '無法儲存該照片。' : 'Could not save that photo.'
+      )
     } finally {
       setUploading(false)
 
@@ -464,7 +500,15 @@ export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
               type="button"
               variant="secondary"
             >
-              {pickerOpen ? 'Done' : 'Choose artwork'}
+              {pickerOpen
+                ? isZh || isZhHant
+                  ? '完成'
+                  : 'Done'
+                : isZh
+                  ? '选择图案'
+                  : isZhHant
+                    ? '選擇圖案'
+                    : 'Choose artwork'}
             </Button>
             <Button
               disabled={uploading}
@@ -473,7 +517,17 @@ export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
               type="button"
               variant="secondary"
             >
-              {uploading ? 'Uploading…' : 'Upload photo'}
+              {uploading
+                ? isZh
+                  ? '正在上传…'
+                  : isZhHant
+                    ? '正在上傳…'
+                    : 'Uploading…'
+                : isZh
+                  ? '上传照片'
+                  : isZhHant
+                    ? '上傳照片'
+                    : 'Upload photo'}
             </Button>
             {resolved.image ? (
               <Button
@@ -483,7 +537,7 @@ export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
                 type="button"
                 variant="ghost"
               >
-                Remove photo
+                {isZh || isZhHant ? '移除照片' : 'Remove photo'}
               </Button>
             ) : null}
             <input
@@ -496,8 +550,14 @@ export function PortalAvatarRow({ owner, label }: PortalAppearanceProps) {
             />
           </div>
         }
-        description="Pick one of 256 cyanotype artworks and mask mode for this agent."
-        title="Artwork"
+        description={
+          isZh
+            ? '为此智能体挑选 256 款蓝晒图案与遮罩模式之一。'
+            : isZhHant
+              ? '為此智慧體挑選 256 款藍曬圖案與遮罩模式之一。'
+              : 'Pick one of 256 cyanotype artworks and mask mode for this agent.'
+        }
+        title={isZh ? '图案' : isZhHant ? '圖案' : 'Artwork'}
       />
       {pickerOpen ? (
         <div className="agent-avatar-picker-panel">

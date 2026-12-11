@@ -89,7 +89,49 @@ const OWN_PANE_VIEW: Partial<Record<ProviderView, true>> = { 'custom-endpoints':
 // Only entries that resolve to neither (the "Other" bucket) are skipped.
 const providerKeyElementId = (name: string) => `provider-key-${name.replace(/\W+/g, '-')}`
 
-function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGroup[] {
+const PROVIDER_DESCRIPTION_I18N: Record<string, { zh: string; 'zh-hant': string }> = {
+  'Nous Portal': { zh: '托管的 Hermes 与 Nous 训练模型', 'zh-hant': '託管的 Hermes 與 Nous 訓練模型' },
+  'Fireworks AI': { zh: 'OpenAI 兼容的直连模型 API', 'zh-hant': 'OpenAI 相容的直連模型 API' },
+  OpenRouter: { zh: '汇聚数百个前沿模型的统一聚合平台', 'zh-hant': '匯聚數百個前沿模型的統一聚合平台' },
+  Anthropic: { zh: 'Claude API 访问（Sonnet、Opus、Haiku）', 'zh-hant': 'Claude API 存取（Sonnet、Opus、Haiku）' },
+  xAI: { zh: 'Grok 模型（SuperGrok / Premium+ 请使用 OAuth）', 'zh-hant': 'Grok 模型（SuperGrok / Premium+ 請使用 OAuth）' },
+  Gemini: { zh: 'Google AI Studio（Gemini 1.5 / 2.0 / 2.5）', 'zh-hant': 'Google AI Studio（Gemini 1.5 / 2.0 / 2.5）' },
+  DeepSeek: { zh: 'DeepSeek 官方直连 API（V3.x、R1）', 'zh-hant': 'DeepSeek 官方直連 API（V3.x、R1）' },
+  'DashScope (Qwen)': { zh: '阿里云百炼 DashScope — 通义千问及多厂商模型', 'zh-hant': '阿里雲百煉 DashScope — 通義千問及多廠商模型' },
+  'GLM / Z.AI': { zh: '智谱 GLM-4.6 与 Z.AI 托管端点', 'zh-hant': '智譜 GLM-4.6 與 Z.AI 託管端點' },
+  'Kimi / Moonshot': { zh: '月之暗面 Kimi K2 / 编程模型端点', 'zh-hant': '月之暗面 Kimi K2 / 程式設計模型端點' },
+  'Kimi (China)': { zh: '月之暗面中国区端点', 'zh-hant': '月之暗面中國區端點' },
+  MiniMax: { zh: 'MiniMax-M2 与海螺国际版端点', 'zh-hant': 'MiniMax-M2 與海螺國際版端點' },
+  'MiniMax (China)': { zh: 'MiniMax 中国大陆端点', 'zh-hant': 'MiniMax 中國大陸端點' },
+  'Hugging Face': {
+    zh: 'Inference Providers — 通过 router.huggingface.co 访问 20+ 开源模型',
+    'zh-hant': 'Inference Providers — 透過 router.huggingface.co 存取 20+ 開源模型'
+  },
+  'OpenCode Zen': { zh: '按量付费访问精选编程模型', 'zh-hant': '按量付費存取精選程式設計模型' },
+  'OpenCode Go': { zh: '$10/月订阅开源编程模型', 'zh-hant': '$10/月訂閱開源程式設計模型' },
+  'NVIDIA NIM': { zh: 'build.nvidia.com 或自建本地 NIM 端点', 'zh-hant': 'build.nvidia.com 或自建本機 NIM 端點' },
+  'Ollama Cloud': { zh: '来自 ollama.com 的云端托管开源模型', 'zh-hant': '來自 ollama.com 的雲端託管開源模型' },
+  'LM Studio': { zh: '本地 LM Studio 服务（OpenAI 兼容）', 'zh-hant': '本機 LM Studio 服務（OpenAI 相容）' },
+  StepFun: { zh: '阶跃星辰 Step Plan 编程模型', 'zh-hant': '階躍星辰 Step Plan 程式設計模型' },
+  'Xiaomi MiMo': { zh: 'MiMo-V2.5 及小米自研模型', 'zh-hant': 'MiMo-V2.5 及小米自研模型' },
+  'Arcee AI': { zh: 'Arcee 托管的中小型模型', 'zh-hant': 'Arcee 託管的中小型模型' },
+  'GMI Cloud': { zh: 'GMI Cloud GPU 与模型推理服务', 'zh-hant': 'GMI Cloud GPU 與模型推理服務' },
+  'Azure Foundry': {
+    zh: 'Azure AI Foundry 自定义端点（兼容 OpenAI / Anthropic）',
+    'zh-hant': 'Azure AI Foundry 自訂端點（相容 OpenAI / Anthropic）'
+  },
+  'AWS Bedrock': { zh: '通过 AWS 配置文件与区域进行认证', 'zh-hant': '透過 AWS 設定檔與區域進行驗證' }
+}
+
+function localizedProviderDescription(name: string, locale?: string): string | undefined {
+  if (locale !== 'zh' && locale !== 'zh-hant') {
+    return undefined
+  }
+
+  return PROVIDER_DESCRIPTION_I18N[name]?.[locale]
+}
+
+function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>, locale?: string): ProviderKeyGroup[] {
   const buckets = new Map<string, [string, EnvVarInfo][]>()
 
   for (const [key, info] of Object.entries(vars)) {
@@ -149,7 +191,7 @@ function buildProviderKeyGroups(vars: Record<string, EnvVarInfo>): ProviderKeyGr
       advanced: entries
         .filter(([k, i]) => k !== primary[0] && (!isKeyVar(k, i) || i.is_set))
         .sort(([a], [b]) => a.localeCompare(b)),
-      description: meta?.description ?? primary[1].description,
+      description: localizedProviderDescription(name, locale) ?? meta?.description ?? primary[1].description,
       docsUrl: meta?.docsUrl ?? primary[1].url ?? undefined,
       hasAnySet: entries.some(([, i]) => i.is_set),
       name,
@@ -901,7 +943,16 @@ export function ProvidersSettings({
         : await disconnectOAuthProvider(provider.id, requestScope)
 
       if (!result?.ok) {
-        notifyError(new Error('No stored credentials were removed'), copy.failedRemove(name))
+        notifyError(
+          new Error(
+            locale === 'zh'
+              ? '未移除任何已存储的凭据'
+              : locale === 'zh-hant'
+                ? '未移除任何已儲存的憑證'
+                : 'No stored credentials were removed'
+          ),
+          copy.failedRemove(name)
+        )
 
         return
       }
@@ -926,7 +977,7 @@ export function ProvidersSettings({
   // providers there's nothing for the "Accounts" view to show, so fall to keys.
   const showApiKeys = view === 'keys' || (!hasOauth && !OWN_PANE_VIEW[view])
 
-  const keyGroups = buildProviderKeyGroups(vars)
+  const keyGroups = buildProviderKeyGroups(vars, locale)
   const viewTabs = redesign && showViewSwitcher ? (
     <SettingsSubviewTabs
       label={t.settings.nav.providers}

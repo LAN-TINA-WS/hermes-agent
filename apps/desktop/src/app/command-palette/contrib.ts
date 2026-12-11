@@ -7,6 +7,7 @@
 import { useStore } from '@nanostores/react'
 
 import { useContributions } from '@/contrib/react/use-contributions'
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
 import type { IconComponent } from '@/lib/icons'
 import { $offeredKeybindActions, keybindAction, type KeybindActionMeta } from '@/lib/keybinds/actions'
 
@@ -68,10 +69,23 @@ export function paletteToggle(
 
   const data: PaletteContribution = {
     ...rest,
-    detail: () => (get() ? 'on' : 'off'),
+    detail: () => {
+      const enabled = get()
+      const locale = getRuntimeI18nLocale()
+
+      if (locale === 'zh') {
+        return enabled ? '开启' : '关闭'
+      }
+
+      if (locale === 'zh-hant') {
+        return enabled ? '開啟' : '關閉'
+      }
+
+      return enabled ? 'on' : 'off'
+    },
     detailVariant: 'state',
     keepOpen: true,
-    keywords: [...keywords, 'on', 'off', 'enable', 'disable'],
+    keywords: [...keywords, 'on', 'off', 'enable', 'disable', '开启', '关闭', '開啟', '關閉'],
     run: () => set(!get())
   }
 

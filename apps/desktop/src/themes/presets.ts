@@ -20,10 +20,19 @@
 
 import { THEME_PRESET_PALETTES } from '@hermes/shared'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { EMOJI_FALLBACK, THAI_SANS_FALLBACK } from './font-stacks'
 import { portalTheme } from './portal'
 import { skinToDesktopTheme } from './skin'
 import type { DesktopTheme, DesktopThemeTypography } from './types'
+
+function locThemeDesc(en: string, zh: string, zhHant: string): string {
+  const locale = getRuntimeI18nLocale()
+  if (locale === 'zh') return zh
+  if (locale === 'zh-hant') return zhHant
+  return en
+}
 
 export { EMOJI_FALLBACK, THAI_SANS_FALLBACK } from './font-stacks'
 
@@ -65,7 +74,9 @@ export const DEFAULT_TYPOGRAPHY: DesktopThemeTypography = { fontSans: SYSTEM_SAN
 export const githubTheme: DesktopTheme = {
   name: 'github',
   label: 'GitHub',
-  description: 'GitHub Light Default and Dark Default',
+  get description() {
+    return locThemeDesc('GitHub Light Default and Dark Default', 'GitHub 默认浅色与默认深色', 'GitHub 預設淺色與預設深色')
+  },
   ...THEME_PRESET_PALETTES.github,
   typography: {
     fontSans: SYSTEM_SANS,
@@ -128,7 +139,9 @@ export const githubTheme: DesktopTheme = {
 export const nousTheme: DesktopTheme = {
   name: 'nous',
   label: 'Nous',
-  description: 'GitHub chrome, Nous blue accent',
+  get description() {
+    return locThemeDesc('GitHub chrome, Nous blue accent', 'GitHub 界面框架，Nous 蓝强调色', 'GitHub 介面框架，Nous 藍強調色')
+  },
   ...THEME_PRESET_PALETTES.nous,
   typography: {
     fontSans: SYSTEM_SANS,
@@ -179,7 +192,9 @@ export const nousTheme: DesktopTheme = {
 export const catppuccinTheme: DesktopTheme = {
   name: 'catppuccin',
   label: 'Catppuccin',
-  description: 'Soothing pastels — Latte and Mocha',
+  get description() {
+    return locThemeDesc('Soothing pastels — Latte and Mocha', '柔和粉彩色系 — Latte 与 Mocha', '柔和粉彩色系 — Latte 與 Mocha')
+  },
   ...THEME_PRESET_PALETTES.catppuccin,
   terminal: {
     foreground: '#4c4f69',
@@ -229,7 +244,9 @@ export const catppuccinTheme: DesktopTheme = {
 export const everforestTheme: DesktopTheme = {
   name: 'everforest',
   label: 'Everforest',
-  description: 'Warm, low-contrast forest greens',
+  get description() {
+    return locThemeDesc('Warm, low-contrast forest greens', '温暖、低对比度的森林绿', '溫暖、低對比度的森林綠')
+  },
   ...THEME_PRESET_PALETTES.everforest,
   terminal: {
     foreground: '#5c6a72',
@@ -277,7 +294,9 @@ export const everforestTheme: DesktopTheme = {
 export const solarizedTheme: DesktopTheme = {
   name: 'solarized',
   label: 'Solarized',
-  description: 'Fixed-contrast light and dark',
+  get description() {
+    return locThemeDesc('Fixed-contrast light and dark', '固定对比度的浅色与深色', '固定對比度的淺色與深色')
+  },
   ...THEME_PRESET_PALETTES.solarized,
   terminal: {
     foreground: '#657b83',
@@ -328,7 +347,9 @@ export const solarizedTheme: DesktopTheme = {
 export const nousAltTheme: DesktopTheme = {
   name: 'nous-alt',
   label: 'Nous Alt',
-  description: 'Glass neutrals, cream on mission-blue',
+  get description() {
+    return locThemeDesc('Glass neutrals, cream on mission-blue', '玻璃感中性色，深海蓝底配奶油白', '玻璃感中性色，深海藍底配奶油白')
+  },
   ...THEME_PRESET_PALETTES['nous-alt'],
   typography: {
     fontSans: SYSTEM_SANS,
@@ -377,7 +398,9 @@ const classicPalette = (colors: Record<string, string>) => skinToDesktopTheme({ 
 export const classicTheme: DesktopTheme = {
   name: 'classic',
   label: 'Classic Hermes',
-  description: "Gold on navy, the CLI's original look",
+  get description() {
+    return locThemeDesc("Gold on navy, the CLI's original look", '深蓝底配金色，CLI 原版经典外观', '深藍底配金色，CLI 原版經典外觀')
+  },
   colors: classicPalette(CLASSIC_LIGHT_SKIN_COLORS),
   darkColors: classicPalette(CLASSIC_DARK_SKIN_COLORS)
 }
@@ -389,7 +412,9 @@ export const classicTheme: DesktopTheme = {
 export const midnightTheme: DesktopTheme = {
   name: 'midnight',
   label: 'Midnight',
-  description: 'Deep blue-violet with cool accents',
+  get description() {
+    return locThemeDesc('Deep blue-violet with cool accents', '深邃蓝紫色搭配冷色调强调色', '深邃藍紫色搭配冷色調強調色')
+  },
   ...THEME_PRESET_PALETTES.midnight,
   typography: {
     fontMono: `"JetBrains Mono", ${SYSTEM_MONO}`,
@@ -400,7 +425,9 @@ export const midnightTheme: DesktopTheme = {
 export const emberTheme: DesktopTheme = {
   name: 'ember',
   label: 'Ember',
-  description: 'Warm crimson and bronze — forge vibes',
+  get description() {
+    return locThemeDesc('Warm crimson and bronze — forge vibes', '温暖绯红与古铜色 — 熔炉质感', '溫暖緋紅與古銅色 — 熔爐質感')
+  },
   ...THEME_PRESET_PALETTES.ember,
   typography: {
     fontMono: `"IBM Plex Mono", ${SYSTEM_MONO}`,
@@ -412,7 +439,9 @@ export const emberTheme: DesktopTheme = {
 export const monoTheme: DesktopTheme = {
   name: 'mono',
   label: 'Mono',
-  description: 'Clean grayscale — minimal and focused',
+  get description() {
+    return locThemeDesc('Clean grayscale — minimal and focused', '纯净灰度 — 极简专注', '純淨灰階 — 極簡專注')
+  },
   ...THEME_PRESET_PALETTES.mono
 }
 
@@ -426,7 +455,9 @@ export const monoTheme: DesktopTheme = {
 export const noirTheme: DesktopTheme = {
   name: 'noir',
   label: 'Noir',
-  description: 'Pure black and graphite — a true neutral, zero tint',
+  get description() {
+    return locThemeDesc('Pure black and graphite — a true neutral, zero tint', '纯黑与石墨灰 — 纯正中性，零偏色', '純黑與石墨灰 — 純正中性，零偏色')
+  },
   colors: {
     background: '#fafafa',
     foreground: '#181818',
@@ -493,7 +524,9 @@ export const noirTheme: DesktopTheme = {
 export const cyberpunkTheme: DesktopTheme = {
   name: 'cyberpunk',
   label: 'Cyberpunk',
-  description: 'Neon green on black — matrix terminal',
+  get description() {
+    return locThemeDesc('Neon green on black — matrix terminal', '黑底霓虹绿 — 矩阵终端风格', '黑底霓虹綠 — 矩陣終端風格')
+  },
   ...THEME_PRESET_PALETTES.cyberpunk,
   typography: {
     fontMono: `"Courier New", Courier, ${SYSTEM_MONO}`,
@@ -505,7 +538,9 @@ export const cyberpunkTheme: DesktopTheme = {
 export const slateTheme: DesktopTheme = {
   name: 'slate',
   label: 'Slate',
-  description: 'Cool slate blue — focused developer theme',
+  get description() {
+    return locThemeDesc('Cool slate blue — focused developer theme', '冷峻板岩蓝 — 专注开发者主题', '冷峻板岩藍 — 專注開發者主題')
+  },
   ...THEME_PRESET_PALETTES.slate,
   typography: {
     fontMono: `"JetBrains Mono", ${SYSTEM_MONO}`

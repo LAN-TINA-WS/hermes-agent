@@ -8,6 +8,8 @@
  * one of the eleven parent groups. Anything the table does not know lands in
  * "Other", last.
  */
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 export type CategoryCheckState = 'checked' | 'mixed' | 'unchecked'
 
 export interface SkillCategory {
@@ -304,6 +306,29 @@ export const SKILLS_CATEGORY_PARENTS: ReadonlyArray<readonly [string, readonly s
 
 const PARENT_ORDER = new Map(SKILLS_CATEGORY_PARENTS.map(([parent], index) => [parent, index]))
 
+const CATEGORY_GROUP_I18N: Record<string, { zh: string; 'zh-hant': string }> = {
+  Other: { zh: '其他', 'zh-hant': '其他' },
+  'Science & research': { zh: '科学与研究', 'zh-hant': '科學與研究' },
+  AI: { zh: '人工智能', 'zh-hant': '人工智慧' },
+  'Developer tools': { zh: '开发工具', 'zh-hant': '開發工具' },
+  'Travel & places': { zh: '出行与地点', 'zh-hant': '旅遊與地點' },
+  Shopping: { zh: '购物', 'zh-hant': '購物' },
+  'Money & business': { zh: '金融与商业', 'zh-hant': '金融與商業' },
+  Entertainment: { zh: '娱乐', 'zh-hant': '娛樂' },
+  Government: { zh: '政务与公共服务', 'zh-hant': '政府與公共服務' },
+  'Food & dining': { zh: '美食与餐饮', 'zh-hant': '美食與餐飲' },
+  'Jobs & learning': { zh: '职场与学习', 'zh-hant': '職場與學習' },
+  'Health & fitness': { zh: '健康与健身', 'zh-hant': '健康與健身' }
+}
+
+export function localizeCategoryGroupLabel(label: string, locale: string = getRuntimeI18nLocale()): string {
+  if (locale !== 'zh' && locale !== 'zh-hant') {
+    return label
+  }
+
+  return CATEGORY_GROUP_I18N[label]?.[locale] ?? label
+}
+
 /** Feed keys that normalise differently but mean the same category. */
 const KEY_ALIASES: Record<string, string> = {
   educacion: 'education'
@@ -484,9 +509,25 @@ export function skillCategoryGrouping(
       )
     })
 
+  const locale = getRuntimeI18nLocale()
+  const localizedGroups =
+    locale === 'zh' || locale === 'zh-hant'
+      ? groups.map(group => {
+          const localizedLabel = localizeCategoryGroupLabel(group.label, locale)
+          return {
+            ...group,
+            label: localizedLabel,
+            categories: group.categories.map(category => ({
+              ...category,
+              parent: localizedLabel
+            }))
+          }
+        })
+      : groups
+
   return {
-    groups,
-    categories: groups.flatMap(group => group.categories),
+    groups: localizedGroups,
+    categories: localizedGroups.flatMap(group => group.categories),
     total: categories.size
   }
 }

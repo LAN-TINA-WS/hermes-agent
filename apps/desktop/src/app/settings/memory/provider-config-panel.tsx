@@ -4,6 +4,7 @@ import { PageLoader } from '@/components/page-loader'
 import { Button } from '@/components/ui/button'
 import { DisclosureCaret } from '@/components/ui/disclosure-caret'
 import { getMemoryProviderConfig, saveMemoryProviderConfig } from '@/hermes'
+import { useI18n } from '@/i18n'
 import { SlidersHorizontal } from '@/lib/icons'
 import { refreshMemoryStatus } from '@/store/memory-status'
 import { notifyError } from '@/store/notifications'
@@ -23,6 +24,9 @@ function seedValues(config: MemoryProviderConfig): Record<string, string> {
 }
 
 export function ProviderConfigPanel({ profile: requestedProfile, provider }: { profile?: string; provider: string }) {
+  const { locale } = useI18n()
+  const isZh = locale === 'zh'
+  const isZhHant = locale === 'zh-hant'
   const profile = useSettingsRequestScope(requestedProfile)
   const [config, setConfig] = useState<MemoryProviderConfig | null>(null)
   const [loadError, setLoadError] = useState<null | string>(null)
@@ -41,9 +45,17 @@ export function ProviderConfigPanel({ profile: requestedProfile, provider }: { p
       setLoadError(null)
     } catch (err) {
       setConfig(null)
-      setLoadError(err instanceof Error ? err.message : 'Memory provider settings failed to load')
+      setLoadError(
+        err instanceof Error
+          ? err.message
+          : isZh
+            ? '记忆提供商设置加载失败'
+            : isZhHant
+              ? '記憶供應商設定載入失敗'
+              : 'Memory provider settings failed to load'
+      )
     }
-  }, [profile, provider])
+  }, [isZh, isZhHant, profile, provider])
 
   useEffect(() => {
     setConfig(null)
@@ -80,10 +92,17 @@ export function ProviderConfigPanel({ profile: requestedProfile, provider }: { p
           setSaved(current => ({ ...current, [field.key]: value }))
         }
       } catch (err) {
-        notifyError(err, `Failed to save ${field.label}`)
+        notifyError(
+          err,
+          isZh
+            ? `保存 ${field.label} 失败`
+            : isZhHant
+              ? `儲存 ${field.label} 失敗`
+              : `Failed to save ${field.label}`
+        )
       }
     },
-    [profile, provider, saved]
+    [isZh, isZhHant, profile, provider, saved]
   )
 
   // Providers without a declared config surface (e.g. builtin) render nothing.
@@ -96,16 +115,31 @@ export function ProviderConfigPanel({ profile: requestedProfile, provider }: { p
       return (
         <div className="flex items-center justify-between gap-3 py-2">
           <span className="text-[length:var(--conversation-caption-font-size)] text-muted-foreground">
-            Memory provider settings failed to load: {loadError}
+            {isZh
+              ? `记忆提供商设置加载失败：${loadError}`
+              : isZhHant
+                ? `記憶供應商設定載入失敗：${loadError}`
+                : `Memory provider settings failed to load: ${loadError}`}
           </span>
           <Button onClick={() => void refresh()} size="sm" type="button" variant="secondary">
-            Retry
+            {isZh || isZhHant ? '重试' : 'Retry'}
           </Button>
         </div>
       )
     }
 
-    return <PageLoader className="min-h-24" label="Loading memory provider settings..." />
+    return (
+      <PageLoader
+        className="min-h-24"
+        label={
+          isZh
+            ? '正在加载记忆提供商设置...'
+            : isZhHant
+              ? '正在載入記憶供應商設定...'
+              : 'Loading memory provider settings...'
+        }
+      />
+    )
   }
 
   const inlineFields = config.fields.filter(field => field.inline)
@@ -123,16 +157,28 @@ export function ProviderConfigPanel({ profile: requestedProfile, provider }: { p
         >
           <DisclosureCaret open={expanded} />
           <span className="text-[length:var(--conversation-text-font-size)] font-medium text-foreground">
-            {config.label} settings
+            {isZh ? `${config.label} 设置` : isZhHant ? `${config.label} 設定` : `${config.label} settings`}
           </span>
           {secretFields.map(field => (
-            <Pill key={field.key}>{field.is_set ? `${field.label} set` : `${field.label} not set`}</Pill>
+            <Pill key={field.key}>
+              {field.is_set
+                ? isZh
+                  ? `${field.label} 已设置`
+                  : isZhHant
+                    ? `${field.label} 已設定`
+                    : `${field.label} set`
+                : isZh
+                  ? `${field.label} 未设置`
+                  : isZhHant
+                    ? `${field.label} 未設定`
+                    : `${field.label} not set`}
+            </Pill>
           ))}
         </button>
         {hasFullConfig && (
           <Button onClick={() => setShowModal(true)} size="sm" type="button" variant="secondary">
             <SlidersHorizontal className="size-3.5" />
-            Full config…
+            {isZh ? '完整配置…' : isZhHant ? '完整設定…' : 'Full config…'}
           </Button>
         )}
       </div>

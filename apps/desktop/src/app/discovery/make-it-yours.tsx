@@ -132,7 +132,13 @@ export function AccentSwatches({ legend }: { legend: string }) {
 
 /** The artwork strip (the default theme's backgrounds, plus none), shared by Make it yours and Appearance. */
 export function ArtworkPicker() {
+  const { locale } = useI18n()
   const copy = useFirstTimeCopy().splash.theme
+  const noBackgroundLabel = locale === 'zh' ? '无背景' : locale === 'zh-hant' ? '無背景' : 'No background'
+  const scrollLeftLabel =
+    locale === 'zh' ? '向左滚动背景' : locale === 'zh-hant' ? '向左捲動背景' : 'Scroll backgrounds left'
+  const scrollRightLabel =
+    locale === 'zh' ? '向右滚动背景' : locale === 'zh-hant' ? '向右捲動背景' : 'Scroll backgrounds right'
   const { renderedMode } = useTheme()
   const choice = useStore($artworkChoice)
   const painted = useStore($paintedArtwork)
@@ -201,7 +207,7 @@ export function ArtworkPicker() {
                   return (
                     <label className="discovery-artwork" data-artwork="none" key={NO_ARTWORK}>
                       <input
-                        aria-label="No background"
+                        aria-label={noBackgroundLabel}
                         checked={noArtworkSelected}
                         className="sr-only"
                         name={`${group}-artwork`}
@@ -219,7 +225,7 @@ export function ArtworkPicker() {
                         </span>
                       )}
                       <span aria-hidden className="discovery-artwork-none-label">
-                        No background
+                        {noBackgroundLabel}
                       </span>
                     </label>
                   )
@@ -253,7 +259,7 @@ export function ArtworkPicker() {
             </div>
             {scrollEdges.left && (
               <button
-                aria-label="Scroll backgrounds left"
+                aria-label={scrollLeftLabel}
                 className="discovery-artworks-nav"
                 data-dir="prev"
                 onClick={() => scrollTrack(-1)}
@@ -264,7 +270,7 @@ export function ArtworkPicker() {
             )}
             {scrollEdges.right && (
               <button
-                aria-label="Scroll backgrounds right"
+                aria-label={scrollRightLabel}
                 className="discovery-artworks-nav"
                 data-dir="next"
                 onClick={() => scrollTrack(1)}

@@ -9,6 +9,8 @@
 import * as sdk from '@hermes/plugin-sdk'
 import { atom, host, queryClient, useQuery, useValue } from '@hermes/plugin-sdk'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 import { isBackfilledFacePng } from './avatar-image'
 import { botsText } from './i18n'
 import { displayName } from './labels'
@@ -1751,8 +1753,24 @@ interface BotSourceStatus {
  *  to lean on and the ctx may not be installed yet — the English text is the
  *  floor, not the intended reading. Guard `i18n` as well as the ctx: this runs
  *  on every roster row, and a throw here paints an empty rail. */
-function sourceLabel(key: string, fallback: string): string {
-  return getPluginCtx()?.i18n?.t(`roster.${key}`) ?? fallback
+function sourceLabel(key: string, fallback: string, zh?: string, zhHant?: string): string {
+  const translated = getPluginCtx()?.i18n?.t(`roster.${key}`)
+
+  if (translated) {
+    return translated
+  }
+
+  const locale = getRuntimeI18nLocale()
+
+  if (locale === 'zh' && zh) {
+    return zh
+  }
+
+  if (locale === 'zh-hant' && zhHant) {
+    return zhHant
+  }
+
+  return fallback
 }
 
 export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSourceStatus {
@@ -1762,7 +1780,7 @@ export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSou
     return {
       available: false,
       key: 'missing',
-      label: sourceLabel('gatewayRemoved', 'Gateway removed'),
+      label: sourceLabel('gatewayRemoved', 'Gateway removed', '网关已移除', '閘道已移除'),
       tone: 'bad'
     }
   }
@@ -1771,7 +1789,7 @@ export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSou
     return {
       available: true,
       key: 'on-demand',
-      label: sourceLabel('onDemand', 'On demand'),
+      label: sourceLabel('onDemand', 'On demand', '按需', '隨需'),
       tone: 'muted'
     }
   }
@@ -1780,7 +1798,7 @@ export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSou
     return {
       available: false,
       key: 'unavailable',
-      label: sourceLabel('unavailable', 'Unavailable'),
+      label: sourceLabel('unavailable', 'Unavailable', '不可用', '無法使用'),
       tone: 'warn'
     }
   }
@@ -1789,7 +1807,7 @@ export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSou
     return {
       available: true,
       key: 'ready',
-      label: sourceLabel('ready', 'Ready'),
+      label: sourceLabel('ready', 'Ready', '就绪', '就緒'),
       tone: 'good'
     }
   }
@@ -1797,7 +1815,7 @@ export function botSourceStatus(bot: BotSourceFields | null | undefined): BotSou
   return {
     available: true,
     key: 'unknown',
-    label: sourceLabel('statusUnknown', 'Status unknown'),
+    label: sourceLabel('statusUnknown', 'Status unknown', '状态未知', '狀態未知'),
     tone: 'muted'
   }
 }

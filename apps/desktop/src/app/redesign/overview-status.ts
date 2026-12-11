@@ -1,5 +1,8 @@
 import { useEffect, useState } from 'react'
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+import type { Locale } from '@/i18n/types'
+
 /** The seven things the Overview status line can say about the current chat's agent (Figma M6). */
 export type OverviewStatus =
   | 'background'
@@ -19,6 +22,38 @@ export const OVERVIEW_STATUS_LABELS: Record<OverviewStatus, string> = {
   'still-working': 'Still working',
   thinking: 'Thinking',
   working: 'Working'
+}
+
+const OVERVIEW_STATUS_LABELS_ZH: Record<OverviewStatus, string> = {
+  background: '后台运行中',
+  'needs-you': '需要你处理',
+  offline: '离线',
+  ready: '就绪',
+  'still-working': '仍在处理中',
+  thinking: '思考中',
+  working: '处理中'
+}
+
+const OVERVIEW_STATUS_LABELS_ZH_HANT: Record<OverviewStatus, string> = {
+  background: '背景執行中',
+  'needs-you': '需要你處理',
+  offline: '離線',
+  ready: '就緒',
+  'still-working': '仍在處理中',
+  thinking: '思考中',
+  working: '處理中'
+}
+
+export function overviewStatusLabel(status: OverviewStatus, locale: Locale = getRuntimeI18nLocale()): string {
+  if (locale === 'zh') {
+    return OVERVIEW_STATUS_LABELS_ZH[status]
+  }
+
+  if (locale === 'zh-hant') {
+    return OVERVIEW_STATUS_LABELS_ZH_HANT[status]
+  }
+
+  return OVERVIEW_STATUS_LABELS[status]
 }
 
 /** The strict precedence from M6: the first state whose condition holds wins. */

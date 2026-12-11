@@ -4,6 +4,7 @@ import { type ReactNode, useEffect, useRef, useState } from 'react'
 
 import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { Tip } from '@/components/ui/tooltip'
+import { useI18n } from '@/i18n'
 import { Check, Copy, Maximize, RefreshCw, X, ZoomIn, ZoomOut } from '@/lib/icons'
 import { cn } from '@/lib/utils'
 
@@ -27,15 +28,18 @@ interface ZoomableProps {
  * (see useZoomPan) and optionally copied. Content-agnostic — wrap a diagram,
  * image, or any node.
  */
-export function Zoomable({ children, overlay, onCopy, label = 'Open full view', className }: ZoomableProps) {
+export function Zoomable({ children, overlay, onCopy, label, className }: ZoomableProps) {
+  const { locale } = useI18n()
   const [open, setOpen] = useState(false)
+  const resolvedLabel =
+    label ?? (locale === 'zh' ? '全屏查看' : locale === 'zh-hant' ? '全螢幕檢視' : 'Open full view')
 
   return (
     <>
       <div className={cn('group/zoomable relative', className)}>
         {/* The whole content is the trigger — click anywhere to open, like an image. */}
         <button
-          aria-label={label}
+          aria-label={resolvedLabel}
           className="block w-full cursor-zoom-in text-left"
           onClick={() => setOpen(true)}
           type="button"
@@ -122,8 +126,15 @@ function Toolbar({
   zoomIn: () => void
   zoomOut: () => void
 }) {
+  const { locale } = useI18n()
   const [copied, setCopied] = useState(false)
   const resetRef = useRef<null | number>(null)
+  const copyLabels =
+    locale === 'zh'
+      ? { close: '关闭', copied: '已复制', copy: '复制', reset: '重置', zoomIn: '放大', zoomOut: '缩小' }
+      : locale === 'zh-hant'
+        ? { close: '關閉', copied: '已複製', copy: '複製', reset: '重設', zoomIn: '放大', zoomOut: '縮小' }
+        : { close: 'Close', copied: 'Copied', copy: 'Copy', reset: 'Reset', zoomIn: 'Zoom in', zoomOut: 'Zoom out' }
 
   // Same reason as the close timer of ConfirmDialog. An unmount inside the
   // 1500ms window used to leave this armed. The callback then called setState
@@ -160,25 +171,25 @@ function Toolbar({
 
   return (
     <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1 rounded-full border border-border/70 bg-background/85 p-1 shadow-sm backdrop-blur">
-      <ToolbarButton label="Zoom out" onClick={zoomOut}>
+      <ToolbarButton label={copyLabels.zoomOut} onClick={zoomOut}>
         <ZoomOut className="size-4" />
       </ToolbarButton>
-      <ToolbarButton label="Reset" onClick={reset}>
+      <ToolbarButton label={copyLabels.reset} onClick={reset}>
         <RefreshCw className="size-4" />
       </ToolbarButton>
-      <ToolbarButton label="Zoom in" onClick={zoomIn}>
+      <ToolbarButton label={copyLabels.zoomIn} onClick={zoomIn}>
         <ZoomIn className="size-4" />
       </ToolbarButton>
       {onCopy && (
         <>
           <Divider />
-          <ToolbarButton label={copied ? 'Copied' : 'Copy'} onClick={() => void copy()}>
+          <ToolbarButton label={copied ? copyLabels.copied : copyLabels.copy} onClick={() => void copy()}>
             {copied ? <Check className="size-4" /> : <Copy className="size-4" />}
           </ToolbarButton>
         </>
       )}
       <Divider />
-      <ToolbarButton label="Close" onClick={onClose}>
+      <ToolbarButton label={copyLabels.close} onClick={onClose}>
         <X className="size-4" />
       </ToolbarButton>
     </div>

@@ -4,7 +4,27 @@
 // mask by hue. Each mask carries both its luminous Figma hex (dark mode) and a high-contrast shade
 // for light mode and swatches (HADESK-233), backed by CSS tokens in tokens/color.css.
 
+import { getRuntimeI18nLocale } from '@/i18n/runtime'
+
 export type PortalAgentMaskId = 'blue' | 'violet' | 'pink' | 'red' | 'orange' | 'yellow' | 'green' | 'cyan'
+
+const MASK_LABELS: Record<PortalAgentMaskId, { en: string; zh: string; 'zh-hant': string }> = {
+  blue: { en: 'Blue', zh: '蓝色', 'zh-hant': '藍色' },
+  violet: { en: 'Violet', zh: '紫色', 'zh-hant': '紫色' },
+  pink: { en: 'Pink', zh: '粉色', 'zh-hant': '粉色' },
+  red: { en: 'Red', zh: '红色', 'zh-hant': '紅色' },
+  orange: { en: 'Orange', zh: '橙色', 'zh-hant': '橘色' },
+  yellow: { en: 'Yellow', zh: '黄色', 'zh-hant': '黃色' },
+  green: { en: 'Green', zh: '绿色', 'zh-hant': '綠色' },
+  cyan: { en: 'Cyan', zh: '青色', 'zh-hant': '青色' }
+}
+
+export function portalAgentMaskLabel(id: PortalAgentMaskId): string {
+  const locale = getRuntimeI18nLocale()
+  const entry = MASK_LABELS[id]
+
+  return locale === 'zh' ? entry.zh : locale === 'zh-hant' ? entry['zh-hant'] : entry.en
+}
 
 export interface PortalAgentSwatch {
   id: PortalAgentMaskId
@@ -23,7 +43,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#0000f2',
       id: 'blue',
-      label: 'Blue',
+      get label() {
+        return portalAgentMaskLabel('blue')
+      },
       solid: '#0000f2',
       token: 'var(--portal-orb-mask-blue, #0000f2)'
     }
@@ -33,7 +55,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#6d28d9',
       id: 'violet',
-      label: 'Violet',
+      get label() {
+        return portalAgentMaskLabel('violet')
+      },
       solid: '#6d28d9',
       token: 'var(--portal-orb-mask-violet, #6d28d9)'
     }
@@ -43,7 +67,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#b0124f',
       id: 'pink',
-      label: 'Pink',
+      get label() {
+        return portalAgentMaskLabel('pink')
+      },
       solid: '#b0124f',
       token: 'var(--portal-orb-mask-pink, #b0124f)'
     }
@@ -53,7 +79,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#c40d0d',
       id: 'red',
-      label: 'Red',
+      get label() {
+        return portalAgentMaskLabel('red')
+      },
       solid: '#c40d0d',
       token: 'var(--portal-orb-mask-red, #c40d0d)'
     }
@@ -63,7 +91,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#a33f00',
       id: 'orange',
-      label: 'Orange',
+      get label() {
+        return portalAgentMaskLabel('orange')
+      },
       solid: '#a33f00',
       token: 'var(--portal-orb-mask-orange, #a33f00)'
     }
@@ -73,7 +103,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#f2f200',
       id: 'yellow',
-      label: 'Yellow',
+      get label() {
+        return portalAgentMaskLabel('yellow')
+      },
       solid: '#9e7400',
       token: 'var(--portal-orb-mask-yellow, #9e7400)'
     }
@@ -83,7 +115,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#00f279',
       id: 'green',
-      label: 'Green',
+      get label() {
+        return portalAgentMaskLabel('green')
+      },
       solid: '#007a3d',
       token: 'var(--portal-orb-mask-green, #007a3d)'
     }
@@ -93,7 +127,9 @@ const MASKS: readonly { at: number; swatch: PortalAgentSwatch }[] = [
     swatch: {
       hue: '#00f2f2',
       id: 'cyan',
-      label: 'Cyan',
+      get label() {
+        return portalAgentMaskLabel('cyan')
+      },
       solid: '#00696b',
       token: 'var(--portal-orb-mask-cyan, #00696b)'
     }

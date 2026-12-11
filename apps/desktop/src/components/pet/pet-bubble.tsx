@@ -1,6 +1,7 @@
 import { useStore } from '@nanostores/react'
 import { useEffect, useState } from 'react'
 
+import { useI18n } from '@/i18n'
 import { AlertCircle, Clock, type IconComponent } from '@/lib/icons'
 import { $petActivity, $petState, type PetState } from '@/store/pet'
 import { $petPluginMessage, type PetMessageTone } from '@/store/pet-plugin-messages'
@@ -73,6 +74,100 @@ const SPECS: Partial<Record<PetState, Spec>> = {
   }
 }
 
+const SPECS_ZH: Partial<Record<PetState, Spec>> = {
+  run: {
+    lines: [
+      '干活中…',
+      '马上来…',
+      '计算中…',
+      '捣鼓中…',
+      '正在发力…',
+      '埋头苦干…',
+      '接线中…',
+      '推进中…',
+      '专注处理…',
+      '敲代码中…'
+    ]
+  },
+  review: {
+    lines: [
+      '思考中…',
+      '阅读中…',
+      '审阅中…',
+      '琢磨中…',
+      '梳理线索…',
+      '评估中…',
+      '追踪中…',
+      '权衡中…',
+      '构思中…',
+      '嗯…'
+    ]
+  },
+  failed: {
+    glyph: AlertCircle,
+    lines: ['遇到点状况', '哎呀', '这里出错了', '糟糕', '卡住了'],
+    tone: 'error'
+  },
+  waiting: {
+    glyph: Clock,
+    lines: ['轮到你了', '交给你了', '该你上场', '等你决定', '等待指令'],
+    tone: 'wait'
+  }
+}
+
+const SPECS_ZH_HANT: Partial<Record<PetState, Spec>> = {
+  run: {
+    lines: [
+      '處理中…',
+      '馬上好…',
+      '運算中…',
+      '研究中…',
+      '正在推進…',
+      '埋頭苦幹…',
+      '串接中…',
+      '動工中…',
+      '專注處理…',
+      '敲程式碼中…'
+    ]
+  },
+  review: {
+    lines: [
+      '思考中…',
+      '閱讀中…',
+      '檢閱中…',
+      '琢磨中…',
+      '串聯線索…',
+      '評估中…',
+      '追蹤中…',
+      '權衡中…',
+      '構思中…',
+      '嗯…'
+    ]
+  },
+  failed: {
+    glyph: AlertCircle,
+    lines: ['遇到狀況了', '哎呀', '這裡出錯了', '糟糕', '卡住了'],
+    tone: 'error'
+  },
+  waiting: {
+    glyph: Clock,
+    lines: ['輪到你了', '交給你了', '換你上場', '等你決定', '等待指令'],
+    tone: 'wait'
+  }
+}
+
+function specsForLocale(locale: string): Partial<Record<PetState, Spec>> {
+  if (locale === 'zh') {
+    return SPECS_ZH
+  }
+
+  if (locale === 'zh-hant') {
+    return SPECS_ZH_HANT
+  }
+
+  return SPECS
+}
+
 const TONE_COLOR: Record<Tone, string> = {
   error: 'var(--ui-red)',
   info: 'currentColor',
@@ -119,22 +214,24 @@ export interface PetBubbleProps {
 }
 
 export function PetBubble({ showStatus = true }: PetBubbleProps = {}) {
+  const { locale } = useI18n()
   const state = useStore($petState)
   const activity = useStore($petActivity)
   const pluginLine = useStore($petPluginMessage)
   const [line, setLine] = useState('')
+  const activeSpecs = specsForLocale(locale)
 
   // Finish beats are carried by the sprite/mail icon; idle only speaks up when
   // it's actually the user's turn. Everything else maps to a mood spec.
   const specKey: null | PetState =
-    state in SPECS ? state : state === 'idle' && activity.awaitingInput ? 'waiting' : null
+    state in activeSpecs ? state : state === 'idle' && activity.awaitingInput ? 'waiting' : null
 
   const rotating = specKey === 'run' || specKey === 'review'
 
   // Pick a fresh line on every mood change, then keep rotating (random, no
   // repeat) only while the agent is actively working/thinking.
   useEffect(() => {
-    const spec = specKey ? SPECS[specKey] : null
+    const spec = specKey ? activeSpecs[specKey] : null
 
     if (!spec) {
       setLine('')
@@ -151,9 +248,9 @@ export function PetBubble({ showStatus = true }: PetBubbleProps = {}) {
     const id = window.setInterval(() => setLine(prev => pick(spec.lines, prev)), 2600)
 
     return () => window.clearInterval(id)
-  }, [specKey, rotating])
+  }, [specKey, rotating, activeSpecs])
 
-  const spec = specKey ? SPECS[specKey] : null
+  const spec = specKey ? activeSpecs[specKey] : null
 
   if (pluginLine && !PRIORITY_TONES.has(spec?.tone)) {
     const Glyph = TONE_GLYPH[pluginLine.tone]

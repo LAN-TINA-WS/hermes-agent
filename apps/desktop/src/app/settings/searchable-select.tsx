@@ -12,6 +12,7 @@ import {
 } from '@/components/ui/command'
 import { controlVariants } from '@/components/ui/control'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 /**
@@ -50,8 +51,8 @@ export function SearchableSelect({
   value,
   onChange,
   options,
-  placeholder = 'Search…',
-  emptyMessage = 'No results found.',
+  placeholder,
+  emptyMessage,
   clearLabel
 }: {
   value: string
@@ -63,6 +64,11 @@ export function SearchableSelect({
    *  Matches the existing <Select> pattern of EMPTY_SELECT_VALUE + "(none)". */
   clearLabel?: string
 }) {
+  const { locale } = useI18n()
+  const resolvedPlaceholder =
+    placeholder ?? (locale === 'zh' ? '搜索…' : locale === 'zh-hant' ? '搜尋…' : 'Search…')
+  const resolvedEmptyMessage =
+    emptyMessage ?? (locale === 'zh' ? '未找到结果。' : locale === 'zh-hant' ? '找不到結果。' : 'No results found.')
   const [open, setOpen] = useState(false)
   const triggerRef = useRef<HTMLButtonElement>(null)
 
@@ -74,7 +80,7 @@ export function SearchableSelect({
     [onChange]
   )
 
-  const displayValue = value !== '' && value !== undefined ? value : placeholder
+  const displayValue = value !== '' && value !== undefined ? value : resolvedPlaceholder
 
   return (
     <Popover onOpenChange={setOpen} open={open}>
@@ -108,9 +114,9 @@ export function SearchableSelect({
           trigger wider than that. */}
       <PopoverContent align="start" className="min-w-(--radix-popover-trigger-width)" variant="menu">
         <Command filter={rankSearchOption} variant="menu">
-          <CommandInput autoFocus placeholder={placeholder} />
+          <CommandInput autoFocus placeholder={resolvedPlaceholder} />
           <CommandList>
-            <CommandEmpty>{emptyMessage}</CommandEmpty>
+            <CommandEmpty>{resolvedEmptyMessage}</CommandEmpty>
             <CommandGroup>
               {clearLabel && (
                 <CommandItem onSelect={() => handleSelect('')} value={clearLabel}>
