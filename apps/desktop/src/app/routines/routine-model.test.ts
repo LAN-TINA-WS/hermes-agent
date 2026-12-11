@@ -56,6 +56,12 @@ describe('needs attention', () => {
   it('never calls a paused routine overdue', () => {
     expect(routineIssue(job({ next_run_at: '2026-11-01T00:00:00Z', state: 'paused' }), NOW)).toBeNull()
   })
+
+  it('never keeps a paused routine stuck in attention over a past delivery or run error', () => {
+    expect(routineIssue(job({ last_delivery_error: 'rate limited', state: 'paused' }), NOW)).toBeNull()
+    expect(routineIssue(job({ last_status: 'error', state: 'paused' }), NOW)).toBeNull()
+    expect(routineGroup(job({ last_delivery_error: 'rate limited', state: 'paused' }), NOW)).toBe('paused')
+  })
 })
 
 describe('grouping by status', () => {
