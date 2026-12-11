@@ -279,6 +279,8 @@ export const KEYBIND_ACTIONS: readonly KeybindActionMeta[] = [
   { id: 'view.toggleTabStrip', category: 'view', defaults: ['mod+alt+t'] },
   // Unbound: the rail is a one-time preference, not something to flip mid-chat.
   { id: 'view.toggleProfileRail', category: 'view', defaults: [] },
+  // Alt+B — pairs with Mod+B (sessions sidebar) to collapse/restore the leftmost Portal nav rail.
+  { id: 'view.toggleNavRail', category: 'view', defaults: ['alt+b'] },
   // Unbound for the same reason: Simple ↔ Advanced is a stance, not a view
   // toggle; ⌘K, the layout editor and Settings → Appearance are its doors.
   { id: 'view.toggleSimpleMode', category: 'view', defaults: [] },

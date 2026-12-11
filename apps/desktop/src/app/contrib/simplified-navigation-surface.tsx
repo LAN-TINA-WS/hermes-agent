@@ -4,6 +4,7 @@ import { useLocation } from 'react-router'
 
 import { $hiddenStripTabs, $hiddenTreePanes, setTreePaneHidden } from '@/components/pane-shell/tree/store'
 import { setPaneRouteCollapsed } from '@/components/pane-shell/tree/store-route-collapse'
+import { $navRailVisible } from '@/store/nav-rail-prefs'
 import { $focusedSessionIsTile } from '@/store/session-focus'
 import { usePortalShell } from '@/store/shell-variant'
 import { $signInFailed } from '@/store/visitor-access'
@@ -29,6 +30,7 @@ export function SimplifiedNavigationSurface(props: Props) {
 
 function NavigationWithChatSidebar(props: Props) {
   const { pathname } = useLocation()
+  const navRailVisible = useStore($navRailVisible)
   const focusedChat = useStore($focusedSessionIsTile)
   const hiddenTabs = useStore($hiddenStripTabs)
   const hiddenPanes = useStore($hiddenTreePanes)
@@ -75,7 +77,7 @@ function NavigationWithChatSidebar(props: Props) {
 
   return (
     <div className="flex shrink-0" style={{ '--titlebar-height': `${titlebarHeight}px` } as CSSProperties}>
-      <SimplifiedGlobalNav {...props} />
+      {navRailVisible ? <SimplifiedGlobalNav {...props} /> : null}
       <ShellSheetController />
     </div>
   )

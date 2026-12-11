@@ -90,6 +90,7 @@ import {
 import { $overviewOpen, closeOverviewPane, openOverviewPane, OVERVIEW_PANE_ID } from '@/store/overview-pane'
 import { $portalStatusBarOpen, setPortalStatusBarOpen } from '@/store/portal-status-bar'
 import { $profiles } from '@/store/profile'
+import { $navRailVisible } from '@/store/nav-rail-prefs'
 import { $profileRailVisible } from '@/store/profile-rail-prefs'
 import { runExportProfileFlow, runImportProfileFlow } from '@/store/profile-share'
 import {
@@ -283,6 +284,7 @@ function controllerCopy() {
       resetLayout: '重置布局',
       toggleLayoutEditMode: '切换布局编辑模式',
       toggleLogs: '切换日志',
+      toggleNavRail: '切换导航栏',
       toggleProfileRail: '切换配置栏',
       toggleStatusBar: '切换状态栏',
       toggleTabs: '切换标签栏',
@@ -300,6 +302,7 @@ function controllerCopy() {
       resetLayout: '重設版面配置',
       toggleLayoutEditMode: '切換版面編輯模式',
       toggleLogs: '切換記錄',
+      toggleNavRail: '切換導覽列',
       toggleProfileRail: '切換設定檔列',
       toggleStatusBar: '切換狀態列',
       toggleTabs: '切換分頁列',
@@ -316,6 +319,7 @@ function controllerCopy() {
     resetLayout: 'Reset layout',
     toggleLayoutEditMode: 'Toggle layout edit mode',
     toggleLogs: 'Toggle logs',
+    toggleNavRail: 'Toggle navigation rail',
     toggleProfileRail: 'Toggle profile rail',
     toggleStatusBar: 'Toggle status bar',
     toggleTabs: 'Toggle tabs',
@@ -516,6 +520,15 @@ const registerCoreCommands = () => {
       keywords: ['profile rail', 'profile bar', 'profile strip', 'profiles', 'sidebar', 'hide', 'show', 'chrome'],
       get: () => $profileRailVisible.get(),
       set: enabled => $profileRailVisible.set(enabled)
+    }),
+    paletteToggle({
+      id: 'view.toggleNavRail',
+      label: copy.toggleNavRail,
+      action: 'view.toggleNavRail',
+      icon: PanelTop,
+      keywords: ['nav rail', 'navigation rail', 'icon bar', 'left bar', 'sidebar', 'hide', 'show', 'chrome', '导航栏'],
+      get: () => $navRailVisible.get(),
+      set: enabled => $navRailVisible.set(enabled)
     }),
     paletteToggle({
       id: 'view.toggleTabStrip',
