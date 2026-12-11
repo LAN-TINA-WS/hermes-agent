@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import crypto from 'node:crypto'
+import fsSync from 'node:fs'
 
 import { profileCollectionRoute, profileRouteSuffix } from './profile-routes'
 import { mountFreeEnv } from './relaunch-target'
@@ -12,11 +13,128 @@ import { hiddenWindowsChildOptions, windowsShellCommand } from './windows-child-
 const GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS = 60_000
 const GATEWAY_ENSURE_CLIENT_GRACE_MS = 15_000
 
+const FAST_IDENTIFY_TIMEOUT_MS = 300
+
+function isDefaultGatewayEnsureArgs(args: unknown): boolean {
+  if (!Array.isArray(args) || args.length < 3) { return false }
+  const tail = args.slice(-3)
+  if (tail[0] !== 'gateway' || tail[1] !== 'ensure' || tail[2] !== '--json') { return false }
+  const head = args.slice(0, -3)
+  return head.length === 0 || (head.length === 2 && head[0] === '--profile' && head[1] === 'default')
+}
+
+function readGitHeadShaSync(cwd: string): string | null {
+  try {
+    const gitDir = path.join(cwd, '.git')
+    const headRaw = fsSync.readFileSync(path.join(gitDir, 'HEAD'), 'utf8').trim()
+    if (!headRaw) { return null }
+    if (!headRaw.startsWith('ref:')) { return headRaw }
+    const ref = headRaw.slice(4).trim()
+    const refPath = path.join(gitDir, ...ref.split('/'))
+    if (fsSync.existsSync(refPath)) {
+      return fsSync.readFileSync(refPath, 'utf8').trim() || null
+    }
+    const packed = fsSync.readFileSync(path.join(gitDir, 'packed-refs'), 'utf8')
+    for (const line of packed.split(/\r?\n/)) {
+      if (!line || line.startsWith('#') || line.startsWith('^')) { continue }
+      const [sha, name] = line.split(' ')
+      if (name === ref && sha) { return sha }
+    }
+  } catch {
+    // Non-git installs or unreadable refs simply omit client_code_sha.
+  }
+  return null
+}
+
+function tryFastWindowsGatewayIdentify(
+  backend: { args?: unknown },
+  cwd: string,
+  home: string
+): Promise<{ code: number; stdout: string; stderr: string } | null> {
+  if (process.platform !== 'win32' || !isDefaultGatewayEnsureArgs(backend?.args)) {
+    return Promise.resolve(null)
+  }
+
+  let resolvedHome = path.resolve(home)
+  try {
+    resolvedHome = fsSync.realpathSync.native(resolvedHome)
+  } catch {
+    // Keep path.resolve(home) if realpath fails.
+  }
+  const homeHash = crypto.createHash('sha256').update(resolvedHome.toLowerCase(), 'utf8').digest('hex').slice(0, 16)
+  const pipePath = `\\\\.\\pipe\\hermes-gateway-${homeHash}`
+
+  return new Promise(resolve => {
+    let settled = false
+    const finish = (val: { code: number; stdout: string; stderr: string } | null) => {
+      if (settled) { return }
+      settled = true
+      clearTimeout(timer)
+      socket.destroy()
+      resolve(val)
+    }
+
+    const socket = net.connect(pipePath, () => {
+      socket.write('{"protocol":1,"verb":"identify","id":1}\n')
+    })
+
+    const timer = setTimeout(() => finish(null), FAST_IDENTIFY_TIMEOUT_MS)
+    let buf = ''
+
+    socket.on('data', chunk => {
+      buf += chunk.toString('utf8')
+      if (buf.length > 524_288) { finish(null); return }
+      const nl = buf.indexOf('\n')
+      if (nl === -1) { return }
+      try {
+        const msg = JSON.parse(buf.slice(0, nl))
+        const res = msg?.result
+        if (
+          msg?.ok === true &&
+          msg?.protocol === 1 &&
+          res &&
+          res.state === 'ready' &&
+          res.runtime_protocol === 1 &&
+          typeof res.api_origin === 'string' &&
+          typeof res.instance_id === 'string' &&
+          Array.isArray(res.capabilities) &&
+          res.capabilities.includes('session-authority-v1')
+        ) {
+          const profileId = typeof res.hermes_home === 'string' && res.hermes_home ? res.hermes_home : resolvedHome
+          const endpoint = {
+            ...res,
+            profile_id: res.profile_id || profileId,
+            control_home: res.control_home || profileId
+          }
+          const clientCodeSha = readGitHeadShaSync(cwd)
+          const payload: Record<string, unknown> = { state: 'ready', endpoint }
+          if (clientCodeSha) {
+            payload.client_code_sha = clientCodeSha
+          }
+          finish({ code: 0, stdout: JSON.stringify(payload), stderr: '' })
+          return
+        }
+      } catch {
+        // Fall back to canonical CLI ensure.
+      }
+      finish(null)
+    })
+
+    socket.on('error', () => finish(null))
+    socket.on('close', () => finish(null))
+  })
+}
+
 /** Run one bounded `hermes ... gateway <verb>` client (`ensure` by default; `restart` for a stale owner). */
-export function runGatewayEnsure(
+export async function runGatewayEnsure(
   backend, cwd: string, home: string, parentEnv: NodeJS.ProcessEnv = process.env,
   { timeoutMs = GATEWAY_ENSURE_PROTOCOL_DEADLINE_MS + GATEWAY_ENSURE_CLIENT_GRACE_MS, label = 'hermes gateway ensure', execPath = process.execPath }: { timeoutMs?: number; label?: string; execPath?: string } = {}
 ): Promise<{ code: number; stdout: string; stderr: string }> {
+  const fast = await tryFastWindowsGatewayIdentify(backend, cwd, home)
+  if (fast) {
+    return fast
+  }
+
   return new Promise((resolve, reject) => {
     // The gateway this starts outlives a dev session and Desktop reaches it without an Origin
     // (main-process HTTP, Origin-stripped socket dials): it never trusts the dev renderer.

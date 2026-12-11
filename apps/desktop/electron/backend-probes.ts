@@ -1,6 +1,7 @@
 /** Bounded backend probes. A file on disk is not proof of a usable runtime. */
 
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 
 import { buildDesktopBackendEnv } from './backend-env'
 import { windowsShellCommand } from './windows-child-options'
@@ -163,27 +164,63 @@ function shouldTrustHermesOverride(hermesOverride?: string) {
   return typeof hermesOverride === 'string' && hermesOverride.trim().length > 0
 }
 
+const verifiedCliCache = new Map<string, Promise<boolean>>()
+
+function clearVerifyHermesCliCache(): void {
+  verifiedCliCache.clear()
+}
+
+function cliCacheKey(hermesCommand: string, shell: boolean): string | null {
+  try {
+    const stat = fs.statSync(hermesCommand)
+    return `${hermesCommand}\0${shell ? '1' : '0'}\0${stat.mtimeMs}\0${stat.size}`
+  } catch {
+    return null
+  }
+}
+
 async function verifyHermesCli(hermesCommand: string | null | undefined, opts?: { shell?: boolean }) {
   if (!hermesCommand) {
     return false
   }
 
-  try {
-    await execProbe(windowsShellCommand(hermesCommand, Boolean(opts?.shell)), ['--version'], {
-      stdio: 'ignore',
-      timeout: PROBE_TIMEOUT_MS,
-      shell: Boolean(opts?.shell),
-      windowsHide: true
-    })
-
-    return true
-  } catch {
-    return false
+  const useShell = Boolean(opts?.shell)
+  const key = cliCacheKey(hermesCommand, useShell)
+  if (key) {
+    const cached = verifiedCliCache.get(key)
+    if (cached) {
+      return cached
+    }
   }
+
+  const probe = (async () => {
+    try {
+      await execProbe(windowsShellCommand(hermesCommand, useShell), ['--version'], {
+        stdio: 'ignore',
+        timeout: PROBE_TIMEOUT_MS,
+        shell: useShell,
+        windowsHide: true
+      })
+
+      return true
+    } catch {
+      if (key) {
+        verifiedCliCache.delete(key)
+      }
+      return false
+    }
+  })()
+
+  if (key) {
+    verifiedCliCache.set(key, probe)
+  }
+
+  return probe
 }
 
 export {
   canImportHermesCli,
+  clearVerifyHermesCliCache,
   DEFAULT_PROBE_TIMEOUT_MS,
   execProbe,
   isTimeoutError,

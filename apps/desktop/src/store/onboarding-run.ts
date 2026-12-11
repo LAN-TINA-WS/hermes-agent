@@ -27,7 +27,9 @@ import { clearFreeTierIntro } from './onboarding'
 import { $decideExit } from './onboarding-intro'
 import { $onboardingPhase } from './onboarding-phase'
 import {
+  hasPersistedOnboardingSettled,
   markOnboardingDecided,
+  persistOnboardingSettled,
   ONBOARDING_DECIDE_OFFER_MS,
   resetOnboardingDecided,
   setOnboardingSurfaceActive
@@ -284,7 +286,11 @@ async function readAndStart(
   options?: StartOptions
 ): Promise<void> {
   const currentMode = modeGeneration
-  resetOnboardingDecided()
+  // Returning users whose onboarding already settled should not be held behind
+  // the boot overlay while onboarding.state resolves in the background.
+  if (!hasPersistedOnboardingSettled() || assumeFreshInstall()) {
+    resetOnboardingDecided()
+  }
   // Continue on the boot overlay released this launch: a late answer opens nothing, and onboarding
   // stays due on the backend for the next launch or Settings' Run onboarding again.
   let released = false
@@ -305,10 +311,12 @@ async function readAndStart(
     disarm()
 
     if (!released && currentMode === modeGeneration && !$setupGuideOnboarding.get() && state.run && state.eligible) {
+      persistOnboardingSettled(false)
       await startOnboarding(request, resume, { ...options, freshLaunch: options?.freshLaunch ?? true })
     }
 
     if (currentMode === modeGeneration && !$setupGuideOnboarding.get() && !state.run) {
+      persistOnboardingSettled(true)
       endOnboarding('done')
     }
   } catch (error) {
