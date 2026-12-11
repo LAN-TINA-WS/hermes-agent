@@ -12,6 +12,7 @@ import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import { $shellChoice } from '@/store/shell-variant'
 import { $tipsEnabled } from '@/store/tips'
 import { $toursEnabled } from '@/store/tours'
+import { $zoomPercent } from '@/store/zoom'
 import { modePref, ThemeProvider } from '@/themes/context'
 
 import { APPEARANCE_AREAS } from './appearance-contrib'
@@ -271,5 +272,47 @@ describe('Theme search', () => {
     document.documentElement.dataset.hermesDesktopHost = 'browser'
     renderPage('theme')
     expect(search()).toBeTruthy()
+  })
+})
+
+describe('UI scale slider', () => {
+  const initialZoom = $zoomPercent.get()
+
+  afterEach(() => {
+    $zoomPercent.set(initialZoom)
+    delete (window as unknown as { hermesDesktop?: unknown }).hermesDesktop
+  })
+
+  it('renders a continuous 50%–200% slider below presets and commits values below 90%', () => {
+    const setPercent = vi.fn((percent: number) => {
+      $zoomPercent.set(percent)
+    })
+    ;(window as unknown as { hermesDesktop?: unknown }).hermesDesktop = {
+      zoom: { setPercent }
+    }
+    $zoomPercent.set(100)
+
+    const { container } = renderPage('general')
+    const advanced = container.querySelector('details')!
+    fireEvent.click(advanced.querySelector('summary')!)
+    const uiScaleRow = container.ownerDocument.getElementById(settingElementId(SETTING_IDS.appearance.uiScale))!
+
+    const slider = within(uiScaleRow).getByTestId('ui-scale-slider') as HTMLInputElement
+    expect(slider.min).toBe('50')
+    expect(slider.max).toBe('200')
+    expect(slider.step).toBe('1')
+    expect(slider.value).toBe('100')
+    expect(within(uiScaleRow).getByTestId('ui-scale-value').textContent).toBe('100%')
+
+    fireEvent.change(slider, { target: { value: '72' } })
+    expect(within(uiScaleRow).getByTestId('ui-scale-value').textContent).toBe('72%')
+
+    fireEvent.pointerUp(slider)
+    expect(setPercent).toHaveBeenCalledWith(72)
+    expect($zoomPercent.get()).toBe(72)
+
+    fireEvent.click(within(uiScaleRow).getByRole('button', { name: '90%' }))
+    expect(setPercent).toHaveBeenCalledWith(90)
+    expect(within(uiScaleRow).getByTestId('ui-scale-value').textContent).toBe('90%')
   })
 })

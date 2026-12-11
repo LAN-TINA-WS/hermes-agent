@@ -1,6 +1,6 @@
 import { useStore } from '@nanostores/react'
 import { useQuery } from '@tanstack/react-query'
-import { type ReactNode, useContext, useEffect, useMemo, useState } from 'react'
+import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
 import { useDebounced } from '@/app/hooks/use-debounced'
 import { LanguageSwitcher } from '@/components/language-switcher'
@@ -190,6 +190,10 @@ function ThemePreview({ name, mode }: { name: string; mode: 'light' | 'dark' }) 
 }
 
 const UI_SCALE_PRESETS = ['90', '100', '110', '125', '150', '175'] as const
+const UI_SCALE_MIN = 50
+const UI_SCALE_MAX = 200
+const UI_SCALE_STEP = 1
+const UI_SCALE_DRAG_THROTTLE_MS = 60
 const ids = SETTING_IDS.appearance
 type UiScalePreset = (typeof UI_SCALE_PRESETS)[number]
 
@@ -636,22 +640,105 @@ function UiScaleRow({ copy }: RowProps) {
   const { t } = useI18n()
   const a = t.settings.appearance
   const zoomPercent = useStore($zoomPercent)
+  const [draftPercent, setDraftPercent] = useState<number | null>(null)
+  const commitTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const pendingPercentRef = useRef<number | null>(null)
+
+  const cancelPendingCommit = () => {
+    if (commitTimerRef.current !== null) {
+      clearTimeout(commitTimerRef.current)
+      commitTimerRef.current = null
+    }
+    pendingPercentRef.current = null
+  }
+
+  useEffect(() => {
+    return () => {
+      if (commitTimerRef.current !== null) {
+        clearTimeout(commitTimerRef.current)
+      }
+    }
+  }, [])
+
+  // Clear local drag preview once store catches up to the committed zoom value.
+  useEffect(() => {
+    if (draftPercent !== null && pendingPercentRef.current === null && zoomPercent === draftPercent) {
+      setDraftPercent(null)
+    }
+  }, [draftPercent, zoomPercent])
+
+  const scheduleZoomCommit = (next: number) => {
+    pendingPercentRef.current = next
+    if (commitTimerRef.current !== null) return
+    commitTimerRef.current = setTimeout(() => {
+      commitTimerRef.current = null
+      const target = pendingPercentRef.current
+      pendingPercentRef.current = null
+      if (target !== null) {
+        setZoomPercent(target)
+      }
+    }, UI_SCALE_DRAG_THROTTLE_MS)
+  }
+
+  const flushDraftCommit = () => {
+    const target = pendingPercentRef.current ?? draftPercent
+    cancelPendingCommit()
+    if (target !== null && target !== zoomPercent) {
+      setZoomPercent(target)
+    }
+    setDraftPercent(null)
+  }
+
+  const displayPercent = draftPercent ?? zoomPercent
+  const clampedSliderValue = Math.min(UI_SCALE_MAX, Math.max(UI_SCALE_MIN, displayPercent))
   const uiScaleOptions = UI_SCALE_PRESETS.map(preset => ({ id: preset, label: `${preset}%` }))
-  const matchedScalePreset = matchUiScalePreset(zoomPercent)
+  const matchedScalePreset = matchUiScalePreset(displayPercent)
 
   return (
     <ListRow
       action={
-        <SegmentedControl
-          onChange={id => {
-            triggerHaptic('selection')
-            setZoomPercent(Number(id))
-          }}
-          options={uiScaleOptions}
-          value={matchedScalePreset ?? ('' as UiScalePreset)}
-        />
+        <div className="flex w-full flex-col items-stretch gap-2.5 @2xl:w-auto @2xl:items-end">
+          <SegmentedControl
+            onChange={id => {
+              cancelPendingCommit()
+              setDraftPercent(null)
+              triggerHaptic('selection')
+              setZoomPercent(Number(id))
+            }}
+            options={uiScaleOptions}
+            value={matchedScalePreset ?? ('' as UiScalePreset)}
+          />
+          <div className="flex w-full items-center gap-3 @2xl:w-auto">
+            <span className="text-[length:var(--conversation-caption-font-size)] tabular-nums text-(--ui-text-tertiary)">
+              {UI_SCALE_MIN}%
+            </span>
+            <Slider
+              aria-label={copy?.[0] ?? a.uiScaleTitle}
+              className="min-w-0 flex-1 @2xl:w-44 @2xl:flex-none"
+              data-testid="ui-scale-slider"
+              max={UI_SCALE_MAX}
+              min={UI_SCALE_MIN}
+              onBlur={flushDraftCommit}
+              onChange={e => {
+                const next = Number(e.target.value)
+                setDraftPercent(next)
+                scheduleZoomCommit(next)
+              }}
+              onKeyUp={flushDraftCommit}
+              onPointerUp={flushDraftCommit}
+              step={UI_SCALE_STEP}
+              value={clampedSliderValue}
+            />
+            <span
+              className="w-10 text-right text-[length:var(--conversation-caption-font-size)] font-medium tabular-nums text-(--ui-text-secondary)"
+              data-testid="ui-scale-value"
+            >
+              {displayPercent}%
+            </span>
+          </div>
+        </div>
       }
-      description={copy?.[1] ?? a.uiScaleDesc(zoomPercent)}
+      description={copy?.[1] ?? a.uiScaleDesc(displayPercent)}
       id={settingElementId(ids.uiScale)}
       title={copy?.[0] ?? a.uiScaleTitle}
     />
