@@ -110,7 +110,10 @@ def audio_attach_tool(audio_path: str, note: str = "") -> dict[str, Any]:
             f"Supported: {', '.join(sorted(_AUDIO_MIME_TYPES))}"
         )
 
-    size = p.stat().st_size
+    try:
+        size = p.stat().st_size
+    except OSError as exc:
+        return tool_error(f"Cannot inspect audio file {p}: {exc}")
     if size == 0:
         return tool_error(f"Audio file is empty: {p}")
     max_bytes = _get_max_bytes()

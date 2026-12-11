@@ -739,6 +739,7 @@ $sessionStates.subscribe(states => {
               recordTurnBase(cwd, sha)
             }
           })
+          .catch(() => {})
       }
     }
   }

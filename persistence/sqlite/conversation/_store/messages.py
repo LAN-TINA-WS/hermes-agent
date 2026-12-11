@@ -59,6 +59,24 @@ def _bump_conversation_generation(holder: StoreHolder, conn, session_id: str, en
         conn.execute(_BUMP_GENERATION_SQL, (source, session_key))
 
 
+_OVERSIZED_MEDIA_DATA_URL_THRESHOLD = 65_536
+
+def _strip_oversized_media_data_urls(obj: Any) -> Any:
+    """Replace >64 KiB inline data:(audio|video)/...;base64,... blobs before SQLite insert to prevent DB bloat."""
+    if isinstance(obj, str):
+        if len(obj) > _OVERSIZED_MEDIA_DATA_URL_THRESHOLD and (
+            obj.startswith("data:audio/") or obj.startswith("data:video/")
+        ):
+            header = obj.split(",", 1)[0][:64]
+            return f"[omitted {header} ({len(obj)} bytes)]"
+        return obj
+    if isinstance(obj, list):
+        return [_strip_oversized_media_data_urls(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _strip_oversized_media_data_urls(v) for k, v in obj.items()}
+    return obj
+
+
 def _encode_content(content: Any) -> Any:
     """Serialize list/dict content (multimodal parts) as a sentinel-prefixed JSON string (sqlite3 binds
     only scalars). Lone UTF-16 surrogates (unsanitized web-scraped tool results) are scrubbed here: left
@@ -77,7 +95,7 @@ def _encode_content(content: Any) -> Any:
     elif content is None or isinstance(content, (bytes, int, float)):
         return content
     try:
-        return _CONTENT_JSON_PREFIX + json.dumps(content)  # ensure_ascii escapes surrogates: bindable
+        return _CONTENT_JSON_PREFIX + json.dumps(_strip_oversized_media_data_urls(content))  # ensure_ascii escapes surrogates: bindable
     except (TypeError, ValueError):
         return _sanitize_surrogates(str(content))
 

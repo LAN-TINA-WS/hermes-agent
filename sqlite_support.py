@@ -36,7 +36,7 @@ logger = logging.getLogger("hermes_state")
 # "not authorized": some FUSE mounts block the WAL pragma outright.
 _WAL_INCOMPAT_MARKERS = ("locking protocol", "not authorized", "disk i/o error")
 # SQLite's default journal_size_limit is -1 (unlimited); see _apply_wal_size_limit.
-_WAL_SIZE_LIMIT_BYTES = 64 * 1024 * 1024  # 64 MiB
+_WAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024  # 16 MiB
 
 # Once-per-process-per-db_label dedup sets (kanban_db.connect() runs on every kanban operation, so an undeduped
 # line would repeat per connection). Tests clear these sets by name.
@@ -777,6 +777,18 @@ def apply_database_pragmas(conn: sqlite3.Connection, *, db_label: str = "state.d
         cfg = load_config_readonly()
     except Exception:
         return
+    _DEFAULT_PRAGMAS = {
+        "cache_size": -32768,   # 32 MiB page cache (16x SQLite's 2 MiB default)
+        "temp_store": 2,        # MEMORY for sort/FTS/temp B-trees
+    }
+    for pragma_name, default_val in _DEFAULT_PRAGMAS.items():
+        if cfg_get(cfg, "database", pragma_name, default=None) is None:
+            with contextlib.suppress(sqlite3.OperationalError):
+                conn.execute(f"PRAGMA {pragma_name}={default_val}")
+    if sys.platform != "darwin" and cfg_get(cfg, "database", "synchronous", default=None) is None:
+        with contextlib.suppress(sqlite3.OperationalError):
+            if _mode_from_row(conn.execute("PRAGMA journal_mode").fetchone()) == "wal":
+                conn.execute("PRAGMA synchronous=NORMAL")
     for pragma_name in ("cache_size", "mmap_size", "temp_store", "wal_autocheckpoint", "journal_size_limit"):
         if (raw_value := cfg_get(cfg, "database", pragma_name, default=None)) is None:
             continue
@@ -846,6 +858,7 @@ def open_db(
                     if str(exc).lower() != "database is locked" or attempt + 1 == wal_lock_retries:
                         raise
                     time.sleep(0.01 * (2**attempt))
+        apply_database_pragmas(conn, db_label=db_label)
         if foreign_keys:
             conn.execute("PRAGMA foreign_keys=ON")
         if synchronous_full:

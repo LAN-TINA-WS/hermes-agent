@@ -97,11 +97,13 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
   const [scrollMargin, setScrollMargin] = useState(0)
   const density = useStore($sessionListDensity)
 
+  const hasScrollHeader = Boolean(scrollHeader)
+
   useLayoutEffect(() => {
     const header = headerRef.current
 
-    if (!header || !scrollHeader) {
-      setScrollMargin(0)
+    if (!header || !hasScrollHeader) {
+      setScrollMargin(prev => (prev === 0 ? prev : 0))
 
       return
     }
@@ -121,7 +123,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     ro.observe(header)
 
     return () => ro.disconnect()
-  }, [scrollHeader])
+  }, [hasScrollHeader])
 
   const virtualizer = useVirtualizer({
     count: listRows.length,
@@ -137,7 +139,7 @@ export const VirtualSessionList: FC<VirtualSessionListProps> = ({
     getItemKey: index => {
       const row = listRows[index]
 
-      return row ? (row.kind === 'divider' ? row.key : row.entry.session.id) : index
+      return row ? (row.kind === 'divider' ? row.key : `${row.entry.session.profile ?? ''}::${row.entry.session.id}`) : index
     },
     getScrollElement: () => scrollerRef.current,
     // jsdom-friendly default; the real rect takes over on first observe.

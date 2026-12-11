@@ -51,7 +51,7 @@ def _main_model_fields(model_cfg) -> tuple[str, str]:
 
 
 def _load_config_scoped(profile: Optional[str]) -> dict:
-    with _profile_scope(profile):
+    with _config_profile_scope(profile):
         return load_config()
 
 
@@ -70,7 +70,10 @@ def _free_tier_pins_main_model(profile: Optional[str]) -> bool:
 # provider probes, each with its own multi-second timeout, so an unreachable or
 # blackholed model.base_url can hold this response for tens of seconds — and the
 # Desktop Model Settings page waits on it (#63214).
-_MODEL_INFO_PROBE_BUDGET_S = 5.0
+_MODEL_INFO_PROBE_BUDGET_S = 2.5
+_MODEL_INFO_CACHE_TTL_S = 30.0
+_model_info_probe_pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="model-info-probe")
+_model_info_ctx_cache: dict[tuple[str, str, str, str], tuple[float, int]] = {}
 
 
 def _context_length_with_endpoint_key(model: str, model_cfg, base_url: str, provider: str,
@@ -101,24 +104,26 @@ def _bounded_context_length_probe(model: str, model_cfg, base_url: str, provider
     by its own per-request timeouts) while the response degrades to
     ``auto_context_length = 0`` ("auto-detected: unknown").
     """
-    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-info-probe")
+    import time as _time
+    cache_key = (model or "", base_url or "", provider or "", profile or "")
+    now = _time.monotonic()
+    cached = _model_info_ctx_cache.get(cache_key)
+    if cached is not None and (now - cached[0]) < _MODEL_INFO_CACHE_TTL_S:
+        return cached[1]
     try:
-        # copy_context: an unnamed profile is the request's effective home, which may be a
-        # task-local override the bare worker thread would not see.
-        return pool.submit(
+        val = _model_info_probe_pool.submit(
             contextvars.copy_context().run, _context_length_with_endpoint_key, model, model_cfg, base_url,
             provider, profile,
         ).result(timeout=_MODEL_INFO_PROBE_BUDGET_S)
+        if val > 0:
+            _model_info_ctx_cache[cache_key] = (_time.monotonic(), val)
+        return val
     except concurrent.futures.TimeoutError:
         _log.warning(
             "GET /api/model/info: context-length probe for %r at %s exceeded %.1fs — returning unknown",
             model, base_url or "<default>", _MODEL_INFO_PROBE_BUDGET_S,
         )
         return 0
-    finally:
-        # wait=False: never block the response (or interpreter exit) on the
-        # abandoned probe.
-        pool.shutdown(wait=False)
 
 
 @router.get("/api/model/info")

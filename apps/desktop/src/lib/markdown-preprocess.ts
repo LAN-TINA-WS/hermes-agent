@@ -1372,7 +1372,32 @@ function normalizeFenceBlocks(text: string): string {
   return out.join('\n')
 }
 
+const PREPROCESS_CACHE_LIMIT = 256
+const preprocessCache = new Map<string, string>()
+
 export function preprocessMarkdown(text: string): string {
+  if (!text) {
+    return ''
+  }
+
+  const cached = preprocessCache.get(text)
+  if (cached !== undefined) {
+    // Refresh LRU position
+    preprocessCache.delete(text)
+    preprocessCache.set(text, cached)
+    return cached
+  }
+
+  const result = preprocessMarkdownUncached(text)
+  if (preprocessCache.size >= PREPROCESS_CACHE_LIMIT) {
+    const oldest = preprocessCache.keys().next().value
+    if (oldest !== undefined) preprocessCache.delete(oldest)
+  }
+  preprocessCache.set(text, result)
+  return result
+}
+
+function preprocessMarkdownUncached(text: string): string {
   const cleaned = stripReasoningBlocks(text).replace(PREVIEW_MARKER_RE, '')
   const scrubbed = scrubBacktickNoise(cleaned)
   const normalizedFences = normalizeFenceBlocks(scrubbed)

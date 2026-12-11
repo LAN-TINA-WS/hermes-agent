@@ -604,6 +604,8 @@ button.portal-section-title:hover {
   position: relative;
   display: flex;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 32px;
 }
 
 .portal-session-cluster {

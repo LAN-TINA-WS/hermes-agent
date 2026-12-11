@@ -288,7 +288,7 @@ function debounce(fn, delayMs) {
 // is what the trailing debounce above is for — and once a burst collapses to a
 // single trailing run, the settled events add nothing the debounce hasn't
 // already given us.
-const GEOMETRY_EVENTS = ['move', 'resize']
+const GEOMETRY_EVENTS = process.platform === 'win32' || process.platform === 'darwin' ? ['moved', 'resized'] : ['move', 'resize']
 
 // Bind `schedule` to every geometry event, on a BrowserWindow or any emitter
 // with `.on`. One call site per window so the platform reasoning above can't be

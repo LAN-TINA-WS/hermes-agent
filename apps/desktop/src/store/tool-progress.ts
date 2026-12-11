@@ -36,22 +36,34 @@ export function $toolProgressFor(sessionId: string, toolCallId: string): Readabl
   return cached
 }
 
-export function setToolProgress(sessionId: string, toolCallId: string, progress: ToolProgress): void {
-  if (!sessionId || !toolCallId) {
-    return
-  }
+const pendingProgress = new Map<string, ToolProgress>()
+let progressFlushTimer: ReturnType<typeof setTimeout> | null = null
 
-  const key = progressKey(sessionId, toolCallId)
+function flushPendingProgress(): void {
+  progressFlushTimer = null
+  if (pendingProgress.size === 0) return
   const rows = $toolProgress.get()
-  const previous = rows[key]
-
-  // MCP progress notifications can repeat the same reading; publishing a fresh
-  // record for it churns every per-call computed for no visible change.
-  if (previous && previous.message === progress.message && previous.percent === progress.percent) {
-    return
+  let next: Record<string, ToolProgress> | null = null
+  for (const [key, progress] of pendingProgress) {
+    const prev = rows[key]
+    if (!prev || prev.message !== progress.message || prev.percent !== progress.percent) {
+      if (!next) next = { ...rows }
+      next[key] = progress
+    }
   }
+  pendingProgress.clear()
+  if (next) $toolProgress.set(next)
+}
 
-  $toolProgress.set({ ...rows, [key]: progress })
+export function setToolProgress(sessionId: string, toolCallId: string, progress: ToolProgress): void {
+  if (!sessionId || !toolCallId) return
+  const key = progressKey(sessionId, toolCallId)
+  const existing = pendingProgress.get(key) ?? $toolProgress.get()[key]
+  if (existing && existing.message === progress.message && existing.percent === progress.percent) return
+  pendingProgress.set(key, progress)
+  if (progressFlushTimer === null) {
+    progressFlushTimer = setTimeout(flushPendingProgress, 48)
+  }
 }
 
 export function clearToolProgress(sessionId: string, toolCallId: string): void {

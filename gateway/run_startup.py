@@ -901,7 +901,8 @@ class GatewayStartupMixin:
             faulthandler.enable()
         except (RuntimeError, ValueError, OSError):
             with _log_suppressed(logging.DEBUG, "faulthandler.enable() unavailable", exc_info=True):
-                faulthandler.enable(file=self._open_faulthandler_log(), all_threads=True)
+                self._faulthandler_log_file = self._open_faulthandler_log()
+                faulthandler.enable(file=self._faulthandler_log_file, all_threads=True)
         # SIGUSR2 stack dump to file for service managers that drop stderr; POSIX-only.
         # chain=False: SIGUSR2's default disposition is "terminate", so chaining to it
         # dumps the stacks and then kills the gateway the operator was trying to inspect.

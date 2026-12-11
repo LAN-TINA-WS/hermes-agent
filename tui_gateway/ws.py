@@ -283,9 +283,10 @@ class WSTransport:
         ahead of it in the SAME batch so nothing slips between."""
         if self._closed:
             return False
+        encoded = serialize_frame(obj, self._peer, _log)
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
-            batch.append(serialize_frame(obj, self._peer, _log))
+            batch.append(encoded)
         await self._safe_send_many(batch)
         return not self._closed
 
@@ -297,10 +298,11 @@ class WSTransport:
         """Recheck the batch's owner at each send without gating other producers' buffered tokens."""
         if self._closed:
             return False
+        encoded_frames = [serialize_frame(frame, self._peer, _log) for frame in frames]
         with self._token_lock:
             batch, self._pending_tokens = self._pending_tokens, []
             unguarded_prefix = len(batch)
-            batch.extend(serialize_frame(frame, self._peer, _log) for frame in frames)
+            batch.extend(encoded_frames)
         await self._safe_send_many(batch, is_current=is_current, unguarded_prefix=unguarded_prefix)
         return not self._closed
 

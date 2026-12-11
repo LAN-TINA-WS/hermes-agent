@@ -11,18 +11,26 @@ logger = logging.getLogger("run_agent")  # origin module's logger name: log reco
 
 
 def _socket_is_dead(sock) -> bool:
-    """Probe socket health with a non-blocking recv peek."""
+    """Probe socket health with a non-blocking recv peek (Windows-safe)."""
     import socket as _socket
+    prev_timeout = None
+    has_timeout = hasattr(sock, "gettimeout") and hasattr(sock, "settimeout")
     try:
+        if has_timeout:
+            prev_timeout = sock.gettimeout()
         sock.setblocking(False)
-        return sock.recv(1, _socket.MSG_PEEK | _socket.MSG_DONTWAIT) == b""
+        flags = _socket.MSG_PEEK | getattr(_socket, "MSG_DONTWAIT", 0)
+        return sock.recv(1, flags) == b""
     except BlockingIOError:
         return False  # no data available: socket is healthy
     except OSError:
         return True
     finally:
         with contextlib.suppress(OSError):
-            sock.setblocking(True)
+            if has_timeout:
+                sock.settimeout(prev_timeout)
+            else:
+                sock.setblocking(True)
 
 
 def _count_dead_pool_sockets(client: Any) -> int:

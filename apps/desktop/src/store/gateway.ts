@@ -697,10 +697,10 @@ function rearmSecondary(entry: Secondary, priority: SpawnPriority = 'foreground'
   // its scope before dialing, so clearing it here would lift the throttle on each poll.
   if (priority === 'foreground') {
     g.dialFailures.delete(entry.scope)
+    entry.stalledDials = 0
   }
 
   entry.wantOpen = true
-  entry.stalledDials = 0
 }
 
 /** Dial a request's secondary if it is down. Both request paths (a plain profile via
@@ -773,6 +773,7 @@ async function reconnectSecondary(entry: Secondary, wake = false): Promise<void>
     recordDialFailure(entry, error)
 
     if (isGatewayReauthRequired(error)) {
+      entry.wantOpen = false
       notifyError(error, translateNow('boot.errors.gatewaySignInRequired'), { action: RECOVERY_ACTIONS.openGateways() })
 
       return

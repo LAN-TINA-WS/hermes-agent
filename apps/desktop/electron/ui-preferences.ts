@@ -379,9 +379,32 @@ export function registerUiPreferencesIpc({ ipcMain, hermesHome, broadcast }: UiP
     return snapshot
   })
 
-  const onStat = () => publish(tryReadUiPreferences(file))
+  let watchTimer: ReturnType<typeof setTimeout> | null = null
+  const scheduleAsyncPublish = () => {
+    if (watchTimer) clearTimeout(watchTimer)
+    watchTimer = setTimeout(() => {
+      watchTimer = null
+      void readUiPreferences(file).then(publish).catch(() => {})
+    }, 150)
+  }
 
-  fs.watchFile(file, { interval: WATCH_INTERVAL_MS, persistent: false }, onStat)
+  let watcher: fs.FSWatcher | null = null
+  try {
+    watcher = fs.watch(path.dirname(file), { persistent: false }, (_eventType, filename) => {
+      if (!filename || filename === path.basename(file)) {
+        scheduleAsyncPublish()
+      }
+    })
+  } catch {
+    fs.watchFile(file, { interval: WATCH_INTERVAL_MS, persistent: false }, scheduleAsyncPublish)
+  }
 
-  return () => fs.unwatchFile(file, onStat)
+  return () => {
+    if (watchTimer) clearTimeout(watchTimer)
+    if (watcher) {
+      watcher.close()
+    } else {
+      fs.unwatchFile(file, scheduleAsyncPublish)
+    }
+  }
 }

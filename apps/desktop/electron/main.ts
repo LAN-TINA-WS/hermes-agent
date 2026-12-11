@@ -3369,8 +3369,12 @@ function readZoomState() {
       return level
     }
 
+    cachedZoomState = null
+
     return null
   } catch {
+    cachedZoomState = null
+
     return null
   }
 }

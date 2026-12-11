@@ -458,7 +458,9 @@ class StreamDeliveryMixin:
             # Check the parts list, not the joined property (joining per token copies the whole reply).
             if not prepended_break and not getattr(self, "_streamed_assistant_text_parts", None):
                 text = text.lstrip("\n")
-        if not text:
+        if not text or (prepended_break and not text.strip()):
+            if prepended_break:
+                self._stream_needs_break = True
             return
         delivered = self._deliver_to_stream_callbacks(text)
         self._enqueue_stream_hook("on_stream_delta", delta=text, kind="text")

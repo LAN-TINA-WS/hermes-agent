@@ -110,7 +110,10 @@ def video_attach_tool(video_path: str, note: str = "") -> dict[str, Any]:
             f"Supported: {', '.join(sorted(_VIDEO_MIME_TYPES))}"
         )
 
-    size = p.stat().st_size
+    try:
+        size = p.stat().st_size
+    except OSError as exc:
+        return tool_error(f"Cannot inspect video file {p}: {exc}")
     if size == 0:
         return tool_error(f"Video file is empty: {p}")
     max_bytes = _get_max_bytes()

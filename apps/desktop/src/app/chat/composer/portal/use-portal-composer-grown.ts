@@ -34,32 +34,43 @@ function trackWidth(editor: HTMLElement, style: CSSStyleDeclaration): number {
 }
 
 /** The editor's single-line width for a string, measured with its own type styles. */
-function unwrappedWidth(editor: HTMLElement, text: string): number {
-  if (!text) {
-    return 0
+let cachedMeasureCtx: CanvasRenderingContext2D | null | undefined
+
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (cachedMeasureCtx !== undefined) return cachedMeasureCtx
+  try {
+    cachedMeasureCtx = document.createElement('canvas').getContext('2d')
+  } catch {
+    cachedMeasureCtx = null
   }
+  return cachedMeasureCtx
+}
 
-  const style = getComputedStyle(editor)
+function unwrappedWidth(editor: HTMLElement, text: string, style?: CSSStyleDeclaration): number {
+  if (!text) return 0
+  const s = style ?? getComputedStyle(editor)
+  const ctx = getMeasureCtx()
+  if (ctx) {
+    ctx.font = `${s.fontStyle || 'normal'} ${s.fontWeight || '400'} ${s.fontSize || '14px'} ${s.fontFamily || 'sans-serif'}`
+    const base = ctx.measureText(text).width
+    const ls = parseFloat(s.letterSpacing)
+    return Number.isFinite(ls) && ls !== 0 ? base + ls * Math.max(0, text.length - 1) : base
+  }
   const probe = document.createElement('span')
-
   probe.textContent = text
   probe.style.position = 'absolute'
   probe.style.visibility = 'hidden'
   probe.style.whiteSpace = 'pre'
   probe.style.pointerEvents = 'none'
-  probe.style.fontFamily = style.fontFamily
-  probe.style.fontSize = style.fontSize
-  probe.style.fontStyle = style.fontStyle
-  probe.style.fontWeight = style.fontWeight
-  probe.style.letterSpacing = style.letterSpacing
-  probe.style.lineHeight = style.lineHeight
-
+  probe.style.fontFamily = s.fontFamily
+  probe.style.fontSize = s.fontSize
+  probe.style.fontStyle = s.fontStyle
+  probe.style.fontWeight = s.fontWeight
+  probe.style.letterSpacing = s.letterSpacing
+  probe.style.lineHeight = s.lineHeight
   document.body.appendChild(probe)
-
   const width = probe.getBoundingClientRect().width
-
   probe.remove()
-
   return width
 }
 
@@ -134,26 +145,40 @@ export function usePortalComposerGrown(editorRef: RefObject<HTMLDivElement | nul
 
       const latched = singleRowWidthRef.current
 
-      if (latched > 0 && !text.includes('\n') && unwrappedWidth(editor, text) <= latched - COLLAPSE_HYSTERESIS_PX) {
+      if (latched > 0 && !text.includes('\n') && unwrappedWidth(editor, text, style) <= latched - COLLAPSE_HYSTERESIS_PX) {
         applyGrown(false)
+      }
+    }
+
+    let rafId: number | null = null
+    const scheduleMeasure = () => {
+      if (rafId !== null) return
+      if (typeof requestAnimationFrame === 'function') {
+        rafId = requestAnimationFrame(() => {
+          rafId = null
+          measure()
+        })
+      } else {
+        measure()
       }
     }
 
     measure()
 
-    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
-    // Programmatic draft writes (a queued edit, a restored draft, clearing) do not always emit an
-    // input event; watch the text nodes so the row still collapses.
-    const mutations = typeof MutationObserver === 'undefined' ? null : new MutationObserver(measure)
+    const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleMeasure)
+    const mutations = typeof MutationObserver === 'undefined' ? null : new MutationObserver(scheduleMeasure)
 
     observer?.observe(editor)
     mutations?.observe(editor, { characterData: true, childList: true, subtree: true })
-    editor.addEventListener('input', measure)
+    editor.addEventListener('input', scheduleMeasure)
 
     return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
       observer?.disconnect()
       mutations?.disconnect()
-      editor.removeEventListener('input', measure)
+      editor.removeEventListener('input', scheduleMeasure)
     }
   }, [attachmentCount, editorRef])
 

@@ -37,8 +37,21 @@ import http from 'node:http'
 import https from 'node:https'
 
 // JSON pool: many small concurrent calls (session lists, config, prompts).
-const HTTP_JSON_AGENT = new http.Agent({ keepAlive: true, maxSockets: 50 })
-const HTTPS_JSON_AGENT = new https.Agent({ keepAlive: true, maxSockets: 50 })
+const HTTP_JSON_AGENT = new http.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 50,
+  maxFreeSockets: 16,
+  scheduling: 'lifo',
+  family: 4
+})
+const HTTPS_JSON_AGENT = new https.Agent({
+  keepAlive: true,
+  keepAliveMsecs: 15_000,
+  maxSockets: 50,
+  maxFreeSockets: 16,
+  scheduling: 'lifo'
+})
 
 // Download pool: few long-lived streaming bodies. Isolated from the JSON pool
 // so saturating it with large file downloads can't block interactive calls.

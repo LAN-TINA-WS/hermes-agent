@@ -346,13 +346,12 @@
   background: var(--artwork-panel-noise), linear-gradient(var(--portal-sidebar-panel-background));
 }
 
-/* Page bodies, the docked composer's floor, and the sticky prompt fade carry the veiled artwork. */
+/* Page bodies, the docked composer's floor, and the sticky prompt fade use flattened fills so Chromium keeps GPU fast-scroll. */
 :root[data-shell='portal'] [data-overlay-surface][data-page-surface] [data-glass-raised],
 :root[data-shell='portal'] [data-slot='composer-dock'][data-redesigned-composer]:not([data-popped-out])::before,
 :root[data-shell='portal'] [data-slot='aui_sticky-prompt-edge'] {
-  background: var(--artwork-stage-noise), linear-gradient(var(--artwork-veil)), var(--artwork-paint);
+  background: linear-gradient(var(--artwork-veil)), var(--portal-surface-canvas);
   background-color: var(--portal-surface-canvas);
-  background-blend-mode: normal, normal, var(--artwork-blend);
 }
 
 /* A page's non-scrolling nav panel (Settings 16292:19818) uses the sidebar's veil over full-strength art. */

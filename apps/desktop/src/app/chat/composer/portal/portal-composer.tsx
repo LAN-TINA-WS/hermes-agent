@@ -98,10 +98,8 @@ export function PortalComposer(props: PortalComposerProps) {
   const advanced = useStore($interfaceMode) === 'advanced'
   const scope = useComposerScope()
   const { connectionId: effectiveConnectionId, profile: effectiveProfile } = composerOwner(scope, profile)
-  const text = useAuiState(selector => selector.composer.text)
-  // A stray newline is not a draft: the editor's own scaffolding (and a Shift+Enter the person
-  // then undid) must not keep the dictation card in its two-row shape.
-  const empty = text.trim().length === 0
+  // Narrow to boolean so typing doesn't re-render PortalComposer on every keystroke.
+  const empty = useAuiState(selector => selector.composer.text.trim().length === 0)
   const grown = usePortalComposerGrown(editorRef, attachments.length)
   const agent = useAgentName(effectiveProfile, effectiveConnectionId)
   const [touched, setTouched] = useState(false)
